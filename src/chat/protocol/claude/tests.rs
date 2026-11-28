@@ -12710,11 +12710,11 @@ fn converted_chat_applies_configured_auto_before_its_first_prompt() {
         assert!(!actual.iter().any(|arg| arg == "--permission-mode"));
     }
 
-    for supplied in [
-        vec!["--system-prompt", "--settings"],
-        vec!["--system-prompt", "--permission-mode"],
-        vec!["--system-prompt", "--dangerously-skip-permissions"],
-        vec![
+    let ordinary_options: &[&[&str]] = &[
+        &["--system-prompt", "--settings"],
+        &["--system-prompt", "--permission-mode"],
+        &["--system-prompt", "--dangerously-skip-permissions"],
+        &[
             "--permission-prompt-tool",
             "stdio",
             "--include-partial-messages",
@@ -12722,8 +12722,9 @@ fn converted_chat_applies_configured_auto_before_its_first_prompt() {
             "--system-prompt",
             "--settings",
         ],
-    ] {
-        launch.recipe.arguments = supplied.into_iter().map(str::to_owned).collect();
+    ];
+    for supplied in ordinary_options {
+        launch.recipe.arguments = supplied.iter().copied().map(str::to_owned).collect();
         assert!(
             arguments(&launch)
                 .unwrap()
