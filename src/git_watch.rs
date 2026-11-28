@@ -3471,6 +3471,7 @@ mod tests {
             std::fs::create_dir_all(&worktree.git_dir).unwrap();
         }
         let primary = project.worktrees[0].id;
+        let metadata_only = project.worktrees[1].id;
         let expected = BTreeSet::from([primary, project.worktrees[2].id]);
         let (wake, woken) = mpsc::sync_channel(1);
         let (handler, incoming) = mpsc::channel();
@@ -3543,7 +3544,11 @@ mod tests {
         wait_for(&monitor, id, "full rearm", |change| {
             assert_eq!(change.coverage, Some(true));
             recovering(change);
-            assert_eq!(change.worktrees, expected);
+            // Operations may have started while its direct administrative
+            // watch was down, even for a checkout without content watches.
+            let mut rearmed = expected.clone();
+            rearmed.insert(metadata_only);
+            assert_eq!(change.worktrees, rearmed);
             true
         });
     }
