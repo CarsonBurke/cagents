@@ -243,9 +243,18 @@ Check with `git --version`; if Git is missing or older, install a current one,
 for example with the Xcode Command Line Tools (`xcode-select --install`) or
 Homebrew.
 
-Run this in Terminal. It looks up the latest release once, downloads that
-release's installer, archive and checksum manifest, checks both files against
-the manifest, and then installs the checked archive without downloading again:
+**Install from a disk image.** If the [release assets](https://github.com/CarsonBurke/cagents/releases/latest)
+include `Cagents-VERSION-arm64.dmg`, download and open it. Drag Cagents to
+Applications and open that copy in Finder. If macOS blocks the ad hoc signed
+app, open **System Settings → Privacy & Security**, select **Open Anyway** for
+Cagents, and confirm. On macOS 11 and 12, use **System Preferences → Security
+& Privacy → General**. The first launch installs the command-line tool and the
+daemon login item.
+
+**Install from Terminal.** Use this method for releases without a disk image,
+or to verify the installer and archive before running them. It downloads the
+files and checksum manifest from one release and installs the verified archive
+offline:
 
 ```sh
 (
@@ -301,10 +310,6 @@ It installs as your user, without `sudo`:
 - a login item that starts the cagents daemon when you log in. The installer
   also starts it now unless you pass `--no-start`.
 
-The release is signed ad hoc, not notarized by Apple. Installing from Terminal
-avoids Gatekeeper's warning about an unidentified developer; a copy of the app
-downloaded with a browser and opened from Finder is blocked instead.
-
 **Updating or reinstalling.** When a newer release is out, cagents says so
 and shows its installer command; copy it and run it in Terminal. The installer
 won't replace a running installation. First save your work, finish or close
@@ -324,6 +329,7 @@ accident. To end the remaining sessions on purpose, use
 installer again to remove cagents. `--uninstall` removes the app, its links and
 the login item and keeps your settings, sessions and transcripts; `--purge`
 removes those too. Stop the daemon first, as for an update.
+If you dragged Cagents from a disk image, move that copy to the Trash as well.
 
 ```sh
 curl -fsSL --proto '=https' https://github.com/CarsonBurke/cagents/releases/latest/download/install-macos.sh | sh -s -- --uninstall
