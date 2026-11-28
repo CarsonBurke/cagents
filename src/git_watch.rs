@@ -2110,8 +2110,9 @@ mod tests {
         let known = linked.join("completed");
         std::fs::create_dir(&known).unwrap();
         wait(|change| change.topology);
+        let known_id = WorktreeId::new();
         project.worktrees.push(Worktree {
-            id: WorktreeId::new(),
+            id: known_id,
             root: directory.path().join("separate-checkout"),
             metadata: WorktreeMetadata::read(&known).unwrap(),
             git_dir: known.clone(),
@@ -2120,6 +2121,22 @@ mod tests {
         project.administration =
             LinkedAdministration::read(&project.common_dir, &project.worktrees).unwrap();
         std::fs::create_dir(known.join("rebase-merge")).unwrap();
+
+        // An acquired watch must request this worktree even when its status
+        // is otherwise current and the monitor has the same plan as before.
+        let mut catch_up = Change::default();
+        project.catch_up_administrative_watches(
+            &BTreeMap::from([(
+                known.clone(),
+                RegisteredPath {
+                    identity: directory_identity(&known).unwrap().unwrap(),
+                    acquired: true,
+                    mode: RecursiveMode::NonRecursive,
+                },
+            )]),
+            &mut catch_up,
+        );
+        assert_eq!(catch_up.worktrees, BTreeSet::from([known_id]));
         monitor.configure(vec![Arc::new(project)]);
         wait(|change| change.coverage == Some(true) && change.topology && change.membership);
     }
