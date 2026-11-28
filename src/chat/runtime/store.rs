@@ -227,6 +227,7 @@ pub struct Store {
     child_file_ordinal: i64,
     child_files_seen: bool,
     file_index_incomplete: bool,
+    file_history_incomplete: bool,
     file_keys: usize,
     applied_files: usize,
     pub(super) file_cwd: Option<PathBuf>,
@@ -280,6 +281,8 @@ pub struct Store {
     history_opening: Option<crate::chat::OpeningTitle>,
     /// Recognizes delivered messages as they enter the transcript.
     messages: Option<std::sync::Arc<crate::agent_execution::mailbox::Recognizer>>,
+    #[cfg(test)]
+    after_history_item_commit: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// A reader of the live cache. Each request sees one committed WAL snapshot,
@@ -606,6 +609,7 @@ impl Store {
                 child_file_ordinal: 0,
                 child_files_seen: false,
                 file_index_incomplete: false,
+                file_history_incomplete: false,
                 file_keys: 0,
                 applied_files: 0,
                 file_cwd: None,
@@ -649,6 +653,8 @@ impl Store {
                 opening_title: None,
                 opening_history_complete: false,
                 history_opening: None,
+                #[cfg(test)]
+                after_history_item_commit: None,
             })
         })();
         if result.is_err() {
@@ -910,6 +916,10 @@ impl Store {
         indexed?;
         self.changed(&item.id);
         self.dirty = true;
+        #[cfg(test)]
+        if older && let Some(observe) = self.after_history_item_commit.take() {
+            observe();
+        }
         Ok(warning)
     }
 
@@ -1197,12 +1207,12 @@ impl Store {
         self.apply_inner(event).map_err(Into::into)
     }
 
-    fn set_provider_earlier(&mut self, has_earlier: bool) -> Result<(), StoreError> {
-        if self.provider_earlier == has_earlier {
+    fn set_file_history_incomplete(&mut self, incomplete: bool) -> Result<(), StoreError> {
+        if self.file_history_incomplete == incomplete {
             return Ok(());
         }
         self.with_file_index(|store| {
-            store.provider_earlier = has_earlier;
+            store.file_history_incomplete = incomplete;
             Ok(())
         })
     }
@@ -1446,20 +1456,20 @@ impl Store {
                     self.pending_earlier = None;
                     self.pending_pivot = None;
                 }
-                // A newly incomplete history is visible from the start
-                // of ingestion. A final page becomes complete only after
-                // all its edits have committed.
-                if has_earlier {
-                    self.set_provider_earlier(true)?;
+                // Retained readers can see each committed item during the
+                // merge. Publish partial coverage before the first write and
+                // keep it through a failed merge. Paging follows the provider.
+                if has_earlier || !items.is_empty() {
+                    self.set_file_history_incomplete(true)?;
                 }
+                self.provider_earlier |= has_earlier;
                 self.fill = Fill::Idle;
                 let mut seen = std::collections::BTreeSet::new();
                 items.retain(|item| seen.insert(item.id.clone()));
                 let oldest = items.first().map(|item| item.id.clone());
                 let warnings = self.merge_history(items, earlier)?;
-                if !has_earlier {
-                    self.set_provider_earlier(false)?;
-                }
+                self.set_file_history_incomplete(has_earlier)?;
+                self.provider_earlier = has_earlier;
                 if let Some(oldest) = oldest {
                     self.provider_floor = self.ordinal(&oldest)?;
                 }
@@ -1543,7 +1553,6 @@ impl Store {
                 let copy_cache = uuid::Uuid::new_v4();
                 self.with_file_index(|store| {
                     store.files_reset()?;
-                    store.provider_earlier = false;
                     store.db.execute("DELETE FROM copy_sources", [])?;
                     store.db.execute(
                         "UPDATE copy_cache SET id=?1",
@@ -1562,6 +1571,7 @@ impl Store {
                 self.forward = None;
                 self.slide = None;
                 self.paging = false;
+                self.provider_earlier = false;
                 self.provider_unfetched = None;
                 self.provider_floor = None;
                 self.item_count = 0;
