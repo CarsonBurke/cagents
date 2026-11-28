@@ -249,6 +249,8 @@ fn npm_prefix(provider: Provider, resolved: &Path) -> Option<&Path> {
                 "@openai/codex",
                 "@openai/codex-linux-x64",
                 "@openai/codex-linux-arm64",
+                "@openai/codex-darwin-x64",
+                "@openai/codex-darwin-arm64",
             ]
             .iter()
             .any(|name| package.starts_with(name)),
@@ -359,6 +361,9 @@ mod tests {
         for target in [
             "@openai/codex/bin/codex.js",
             "@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
+            "@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex",
+            "@openai/codex-darwin-x64/vendor/x86_64-apple-darwin/bin/codex",
+            "@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
             "@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex",
         ] {
             let binary = fixture.file(prefix.join("lib/node_modules").join(target), b"fake");
@@ -368,7 +373,8 @@ mod tests {
                 status.install_method,
                 ProviderInstallMethod::Npm {
                     prefix: prefix.canonicalize().unwrap()
-                }
+                },
+                "{target}"
             );
             assert_eq!(
                 status.resolved_executable,
