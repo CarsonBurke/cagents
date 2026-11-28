@@ -945,10 +945,7 @@ mod tests {
 
     #[test]
     fn holder_absence_census_keeps_missing_unknown_and_unsafe_paths_distinct() {
-        let private = tempfile::Builder::new()
-            .prefix("hc-")
-            .tempdir_in("/var/tmp")
-            .unwrap();
+        let private = crate::fixture_tempdir().unwrap();
         fs::set_permissions(private.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let missing = private.path().join("missing");
         assert!(holder_directory_empty(&missing).unwrap());

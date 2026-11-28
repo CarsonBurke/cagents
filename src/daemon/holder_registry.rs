@@ -800,7 +800,7 @@ mod tests {
 
     #[test]
     fn retained_close_receipts_do_not_spend_the_discovery_budget() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = crate::test_fixture::tempdir_with_prefix("holder-census-").unwrap();
         let directory = root.path().join("holders");
         crate::secure_file::prepare_private_directory(&directory).unwrap();
         let live = Record {
