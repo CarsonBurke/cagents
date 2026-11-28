@@ -6900,6 +6900,95 @@ fn direct_provider_non_reaping_observation_preserves_exit_status() {
 }
 
 #[test]
+fn a_signalled_direct_provider_fails_its_unsettled_run() {
+    use crate::agent_execution::{ProviderEvent, State, Update as ExecutionUpdate};
+    use crate::model::RunId;
+
+    struct StartsRun;
+    impl Adapter for StartsRun {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err("a correlated run is required".into())
+        }
+
+        fn command_for_run(&mut self, run: RunId, _: Command) -> Result<Step, String> {
+            Ok(Step {
+                writes: vec![serde_json::json!({"prompt": "start"})],
+                events: vec![Event::Execution {
+                    run,
+                    event: ProviderEvent::Started {
+                        key: "provider-turn".into(),
+                    },
+                }],
+                ..Step::default()
+            })
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Err("the provider ended without sending a response".into())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), r#"read -r line && kill -TERM "$$""#.into()],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+        unset_environment: Default::default(),
+    });
+    let mut adapter = StartsRun;
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (finished, result) = crossbeam_channel::bounded(1);
+    let handle = LocalHandle::start(
+        spec,
+        Box::new(adapter),
+        initial,
+        store,
+        None,
+        move |update| {
+            if let Update::Execution {
+                run,
+                update: ExecutionUpdate::Finished { state, result },
+            } = update
+            {
+                let _ = finished.try_send((run, state, result));
+            }
+        },
+    )
+    .unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    let run = RunId::new();
+    handle
+        .command_for_run(
+            run,
+            Command::Prompt {
+                text: "Start the provider turn".into(),
+                attachments: Vec::new(),
+                mode: crate::chat::PromptMode::Send,
+            },
+        )
+        .unwrap();
+    let (settled, state, result) = result.recv_timeout(crate::test_timing::EVENTUALLY).unwrap();
+    handle.close().unwrap();
+    assert_eq!(settled, run);
+    assert_eq!(state, State::Failed);
+    assert_eq!(
+        result.diagnostic.as_deref(),
+        Some(
+            "The provider was terminated by signal 15 before reporting this prompt's final result"
+        )
+    );
+}
+
+#[test]
 fn codex_stdio_overrides_temporary_variables_in_the_launch_directory() {
     use std::{
         io::{BufRead, BufReader},
