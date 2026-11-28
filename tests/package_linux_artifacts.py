@@ -380,8 +380,12 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                         self.assertEqual(path.read_bytes(), original)
 
     def test_release_reuses_shared_products_without_overwriting_variant_bytes(self):
+        gzip = shutil.which("gzip", path=os.defpath)
+        self.assertIsNotNone(gzip)
+        self.tool("gzip", f"os.execv({gzip!r}, sys.argv)\n")
         result = self.package_release()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.events("gzip"), [["-n", "-8", "-c"]] * 3)
         products = [args[args.index("--bin") + 1] if "--bin" in args else "ceditor"
                     for args in self.builds()]
         self.assertEqual(products, [*PRODUCTS, *PRODUCTS[:3]])
@@ -431,7 +435,7 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
         self.assertEqual(archive.read_bytes(), b"previous archive")
         self.assertEqual(list(self.dist.iterdir()), [archive])
 
-    def test_streaming_keeps_the_spooled_archive_bytes_at_both_compression_levels(self):
+    def test_streaming_keeps_the_spooled_archive_bytes_at_each_compression_level(self):
         stage = self.directory / "staged packages"
         tree = stage / "fixture"
         tree.mkdir(parents=True)
@@ -446,7 +450,7 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
         self.dist.mkdir()
         archive = self.dist / "fixture.tar.gz"
         helper = self.checkout / "scripts/package-portable-linux"
-        for level in ("-1", "-9"):
+        for level in ("-1", "-8", "-9"):
             with self.subTest(level=level):
                 before = subprocess.check_output(
                     ["gzip", "-n", level, "-c", str(spool)],

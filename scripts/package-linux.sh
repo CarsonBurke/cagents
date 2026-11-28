@@ -126,7 +126,7 @@ done
 if [ "$ARCHIVE_ONLY" = 1 ]; then
     GZIP_LEVEL=-1
 else
-    GZIP_LEVEL=-9
+    GZIP_LEVEL=-8
 fi
 
 BUILD_SECONDS=skipped
