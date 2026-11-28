@@ -106,25 +106,48 @@ impl Install {
     /// with the same lock used by the daemon's updater.
     pub fn inspect(&self, clean: bool) -> io::Result<ProviderStorage> {
         let limit_bytes = storage_limit_bytes()?;
-        if !self.root.try_exists()? {
-            return Ok(ProviderStorage {
-                root: self.root.clone(),
-                published: Vec::new(),
-                limit_bytes,
-                staging_directories: 0,
-                removed_staging_directories: 0,
-            });
-        }
-        let _lock = self.lock()?;
-        let published = self.published()?;
-        let removed_staging_directories = if clean { self.clean_staging()? } else { 0 };
-        Ok(ProviderStorage {
+        secure_file::reject_symlink_components(&self.root)?;
+        let mut storage = ProviderStorage {
             root: self.root.clone(),
-            published,
+            published: Vec::new(),
             limit_bytes,
-            staging_directories: self.staging_directories()?.len() as u64,
-            removed_staging_directories,
-        })
+            staging_directories: 0,
+            removed_staging_directories: 0,
+        };
+        match secure_file::validate_owned_directory(&self.root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(storage),
+            Err(error) => return Err(error),
+        }
+
+        let lock_path = self.root.join("update.lock");
+        let lock = if clean {
+            Some(self.lock()?)
+        } else {
+            match secure_file::open_owned_regular_file_readonly(&lock_path) {
+                Ok((file, _)) => Some(crate::instance::owned_file_lock(
+                    file,
+                    libc::LOCK_SH | libc::LOCK_NB,
+                )?),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            }
+        };
+        storage.published = self.published()?;
+        if clean {
+            storage.removed_staging_directories = self.clean_staging()?;
+        }
+        storage.staging_directories = self.staging_directories()?.len() as u64;
+        if lock.is_none() {
+            // A writer that raced the unlocked read needed to create
+            // this file before it could change the installation.
+            match fs::symlink_metadata(&lock_path) {
+                Ok(_) => return Err(io::ErrorKind::WouldBlock.into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(storage)
     }
 
     pub fn lock(&self) -> io::Result<OwnedLock> {
@@ -397,8 +420,9 @@ struct Check {
 pub fn storage_limit_bytes() -> io::Result<u64> {
     let path = crate::instance::settings_path()
         .ok_or_else(|| io::Error::other("The settings path is unavailable"))?;
-    let settings = crate::settings::load(path).map_err(io::Error::other)?;
-    Ok(u64::from(settings.provider_cli_storage_limit_mib) * 1024 * 1024)
+    let limit_mib =
+        crate::settings::provider_cli_storage_limit_mib(&path).map_err(io::Error::other)?;
+    Ok(u64::from(limit_mib) * 1024 * 1024)
 }
 
 pub fn parse_version(value: &str) -> Result<Version, String> {

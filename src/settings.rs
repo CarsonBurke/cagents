@@ -3420,9 +3420,28 @@ fn save_unlocked(path: &Path, settings: &AppSettings) -> Result<(), SettingsErro
     Ok(())
 }
 
+/// Reads the storage limit from a single TOML snapshot. Legacy JSON predates
+/// this setting, so an absent TOML file supplies the default.
+pub(crate) fn provider_cli_storage_limit_mib(path: &Path) -> Result<u32, SettingsError> {
+    reject_symlink_components(path)?;
+    let mut file = match crate::secure_file::open_owned_regular_file_readonly(path) {
+        Ok((file, _)) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(default_provider_cli_storage_limit_mib());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(parse_toml(&bytes)?.settings.provider_cli_storage_limit_mib)
+}
+
 fn load_toml(path: &Path) -> Result<Loaded, SettingsError> {
-    let bytes = read_private_file(path)?;
-    let document = std::str::from_utf8(&bytes)?;
+    parse_toml(&read_private_file(path)?)
+}
+
+fn parse_toml(bytes: &[u8]) -> Result<Loaded, SettingsError> {
+    let document = std::str::from_utf8(bytes)?;
     let settings = match toml::from_str::<SettingsHeader>(document)?.schema_version {
         LEGACY_SETTINGS_SCHEMA_VERSION => {
             AppSettings::from(toml::from_str::<V1TomlSettings>(document)?)

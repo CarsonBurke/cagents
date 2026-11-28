@@ -204,15 +204,20 @@ pub(crate) fn open_existing_private_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Inspection must not repair permissions or change the receipt's metadata.
-/// An unsafe or multiply linked file is unavailable, never silently migrated.
-pub fn open_existing_private_file_readonly(path: &Path) -> io::Result<File> {
+pub(crate) fn open_owned_regular_file_readonly(path: &Path) -> io::Result<(File, fs::Metadata)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK | libc::O_CLOEXEC)
         .open(path)?;
     let metadata = file.metadata()?;
     validate_owned_regular_file(path, &metadata)?;
+    Ok((file, metadata))
+}
+
+/// Inspection must not repair permissions or change the receipt's metadata.
+/// An unsafe or multiply linked file is unavailable, never silently migrated.
+pub fn open_existing_private_file_readonly(path: &Path) -> io::Result<File> {
+    let (file, metadata) = open_owned_regular_file_readonly(path)?;
     if metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
         return Err(storage_error(
             path,

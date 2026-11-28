@@ -40,7 +40,7 @@ use std::{
     ffi::OsString,
     fs,
     io::Write,
-    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -429,10 +429,12 @@ fn the_daemon_keeps_running_claude_versions_and_preserves_update_failures() {
             Some(Deferred)
         );
         assert_eq!(fixture.status(), managed);
-        assert_eq!(
-            fixture.storage(true).unwrap_err()["kind"],
-            "provider_storage_busy"
-        );
+        for clean in [false, true] {
+            assert_eq!(
+                fixture.storage(clean).unwrap_err()["kind"],
+                "provider_storage_busy"
+            );
+        }
         let settings = fixture.path("home/.claude/settings.json");
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
         fs::write(&settings, r#"{"requiredMaximumVersion":"1.0.0"}"#).unwrap();
@@ -531,6 +533,82 @@ fn the_daemon_keeps_running_claude_versions_and_preserves_update_failures() {
     );
     assert_eq!(fixture.status().version.as_deref(), Some("5.0.0"));
     assert_eq!(fixture.catalog_id(), "fixture-5.0.0");
+}
+
+#[test]
+fn hosted_provider_storage_inspection_leaves_settings_and_installation_untouched() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let config = fixture.path("config").join(STORAGE_NAME);
+    let toml = config.join("settings.toml");
+    let config_lock = config.join("settings.toml.lock");
+    fs::remove_file(&toml).unwrap();
+    fs::remove_file(&config_lock).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o750)).unwrap();
+    let legacy = config.join("settings.json");
+    let legacy_contents = br#"{"terminal_font_size":18.0,"default_column_fraction":0.65}"#;
+    fs::write(&legacy, legacy_contents).unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let inspect = || {
+        let output = fixture.cli_as("local", Some(AUTHORITY_ENV), &["storage", "claude"]);
+        assert_eq!(
+            output.exit_code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        serde_json::from_value::<ProviderStorage>(response["data"].clone()).unwrap()
+    };
+    let stamp = |path: &Path| {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        (metadata.mode(), metadata.ctime(), metadata.ctime_nsec())
+    };
+    let config_before = stamp(&config);
+    let legacy_before = stamp(&legacy);
+    let storage = inspect();
+    assert!(storage.published.is_empty());
+    assert_eq!(
+        storage.limit_bytes,
+        u64::from(AppSettings::default().provider_cli_storage_limit_mib) * 1024 * 1024
+    );
+    assert!(!fixture.install().exists());
+    assert!(!fixture.socket().exists());
+    assert_eq!(fs::read(&legacy).unwrap(), legacy_contents);
+    assert_eq!(stamp(&legacy), legacy_before);
+    assert_eq!(stamp(&config), config_before);
+    assert!(!toml.exists() && !config_lock.exists());
+
+    let install = fixture.install();
+    let stage = install.join(".stage-Ab1cd2");
+    fs::create_dir_all(&stage).unwrap();
+    fs::set_permissions(&install, fs::Permissions::from_mode(0o750)).unwrap();
+    let install_before = stamp(&install);
+    let update_lock = install.join("update.lock");
+    assert_eq!(inspect().staging_directories, 1);
+    assert!(!update_lock.exists());
+    assert_eq!(stamp(&install), install_before);
+    assert_eq!(stamp(&legacy), legacy_before);
+    assert!(!toml.exists() && !config_lock.exists());
+
+    fixture.settings(3);
+    fs::remove_file(&config_lock).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(&toml, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::write(&update_lock, b"existing update lock").unwrap();
+    fs::set_permissions(&update_lock, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = [&config, &toml, &install, &update_lock].map(|path| stamp(path));
+    assert_eq!(inspect().limit_bytes, 3 * 1024 * 1024);
+    assert_eq!(
+        [&config, &toml, &install, &update_lock].map(|path| stamp(path)),
+        before
+    );
+    assert_eq!(fs::read(&update_lock).unwrap(), b"existing update lock");
+    assert!(!config_lock.exists() && !fixture.socket().exists());
+    assert!(stage.is_dir());
 }
 
 #[test]
