@@ -1878,14 +1878,19 @@ impl Registry {
         &self,
         id: AgentId,
     ) -> Result<Option<crate::model::TerminalId>, String> {
+        Ok(self
+            .open_agent(id)?
+            .and_then(|agent| agent.session.map(|session| session.id())))
+    }
+
+    pub(in crate::host) fn open_agent(&self, id: AgentId) -> Result<Option<Agent>, String> {
         let record: Option<String> = self
             .db
             .prepare_cached("SELECT record FROM agents WHERE id = ?1 AND closed = 0")
             .and_then(|mut query| query.query_row([id.to_string()], |row| row.get(0)))
             .optional()
             .map_err(|error| error.to_string())?;
-        let agent = record.as_deref().map(decode::<Agent>).transpose()?;
-        Ok(agent.and_then(|agent| agent.session.map(|session| session.id())))
+        record.as_deref().map(decode).transpose()
     }
 
     #[cfg(test)]

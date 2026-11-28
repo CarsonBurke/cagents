@@ -10,15 +10,18 @@ use crate::host::file_revision::FileRevision;
 use crate::{
     agent::Provider,
     agent_execution::{
-        Authority,
-        directory::{Member, Relation, Scope},
+        Authority, HostedSession, Lineage, Placement, Surface,
+        directory::{
+            Delegation, Entry as DirectoryEntry, Member, Owner, Relation, Scope,
+            Surface as DirectorySurface,
+        },
         transcript::{Builder, Entry, MAX_LIMIT, Page, Query, matches_cursor},
     },
     chat::{
         self, Item, ItemContent, Launch,
         protocol::codex::rollout::{Batch, Rollout},
     },
-    model::TerminalId,
+    model::{AgentId, TerminalId},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -62,13 +65,17 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
             }
         }
     }
-    let mut session = resolve(&listing, &conversations, &query.session)?;
-    let source = source(
-        host,
-        session.session.id,
-        true,
-        listing.saved.get(&session.session.id),
-    )?;
+    let (mut session, source) = if let Some(member) =
+        resolve(&listing, &conversations, &query.session)?
+    {
+        let id = member.session.id;
+        (member, source(host, id, true, listing.saved.get(&id))?)
+    } else {
+        saved_console(host, authority, &query.session)?.ok_or_else(|| {
+            let handle = query.session.to_ascii_lowercase();
+            format!("No session with a conversation matches {handle}; list them with `cagents ls --channel` or `cagents ls --all`")
+        })?
+    };
     let recognizer = super::mailbox::recognizer(host, session.session.id);
     let rollouts = host
         .lock()
@@ -145,7 +152,7 @@ fn resolve(
     listing: &directory::Listing,
     conversations: &HashMap<TerminalId, String>,
     handle: &str,
-) -> Result<Member, String> {
+) -> Result<Option<Member>, String> {
     if handle == "parent" {
         // A parent relaunched in its card leaves the exited original listed
         // beside it; the live one is the parent now.
@@ -161,7 +168,7 @@ fn resolve(
         let chosen = if live.is_empty() { parents } else { live };
         let mut parents = chosen.into_iter();
         return match (parents.next(), parents.next()) {
-            (Some(parent), None) => Ok(parent.clone()),
+            (Some(parent), None) => Ok(Some(parent.clone())),
             (None, _) if listing.caller.is_none() => {
                 Err("Not running inside a cagents session, so there is no parent".into())
             }
@@ -204,22 +211,110 @@ fn resolve(
         .filter(|member| !member.exited)
         .collect();
     match (found.as_slice(), by_id.as_slice(), live.as_slice()) {
-        ([only], _, _) | (_, [only], _) => Ok((*only).clone()),
+        ([only], _, _) | (_, [only], _) => Ok(Some((*only).clone())),
         (many, _, [only])
             if many
                 .iter()
                 .all(|member| member.session.lineage == only.session.lineage) =>
         {
-            Ok((**only).clone())
+            Ok(Some((**only).clone()))
         }
-        ([], _, _) => Err(format!(
-            "No session with a conversation matches {handle}; list them with `cagents ls --channel` or `cagents ls --all`"
-        )),
+        ([], _, _) => Ok(None),
         (many, _, _) => Err(format!(
             "{} sessions match {handle}; give more of the ID",
             many.len()
         )),
     }
+}
+
+/// An exact agent ID can name a console after its terminal and provider have
+/// left the directory. Read the provider history from that durable binding.
+fn saved_console(
+    host: &SharedHost,
+    authority: &Authority,
+    handle: &str,
+) -> Result<Option<(Member, Source)>, String> {
+    let Ok(id) = handle.parse::<AgentId>() else {
+        return Ok(None);
+    };
+    let (origin, _) = super::caller(host, authority)?;
+    let registry = super::registry(host)?;
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(agent) = store.open_agent(id)? else {
+        return Ok(None);
+    };
+    let (Some(HostedSession::Chat(session)), Some(console)) = (&agent.session, &agent.console)
+    else {
+        return Ok(None);
+    };
+    if !super::resume::may_resume(&origin, Some(&agent))
+        || agent.spec.surface != Surface::Terminal
+        || session.launch.provider != agent.spec.provider
+        || session.id != console.id
+        || crate::agent_execution::console_agent(&console.launch) != Some(id)
+        || session.launch.session_id.is_none()
+    {
+        return Ok(None);
+    }
+    let lineage = store
+        .session_lineage(session.id)?
+        .unwrap_or(Lineage(session.id));
+    let run = store.latest_agent_run(id)?;
+    drop(store);
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_live(&session.id)
+    {
+        return Ok(None);
+    }
+    let channel = agent.channel();
+    let worktree = match &agent.placement {
+        Placement::Worktree { path, .. } => Some(path.clone()),
+        Placement::Channel(_) => None,
+    };
+    let member = Member {
+        session: DirectoryEntry {
+            id: session.id,
+            surface: DirectorySurface::Terminal,
+            provider: Some(session.launch.provider),
+            title: agent.name,
+            channel,
+            view_scope: Some(agent.placement),
+            channel_repository: channel.map(|_| agent.spec.target.repository.clone()),
+            lineage_channel: None,
+            state: crate::agent::ActivityState::Idle,
+            directory: Some(session.launch.recipe.working_directory.clone()),
+            worktree,
+            project: Some(agent.spec.target.repository),
+            project_name: None,
+            delegation: Some(Delegation {
+                agent: id,
+                owner: Owner::from(&agent.origin),
+                run: Some(run.id),
+                run_state: Some(run.state),
+            }),
+            relation: if agent.origin == origin {
+                Relation::Child
+            } else {
+                Relation::Peer
+            },
+            lineage,
+        },
+        exited: true,
+        failure: None,
+        active_at: None,
+        limit: None,
+        account: None,
+        cache: None,
+        context: None,
+    };
+    Ok(Some((
+        member,
+        Source {
+            launch: session.launch.clone(),
+        },
+    )))
 }
 
 /// What locates a session's saved provider history.
@@ -954,19 +1049,20 @@ mod tests {
         ]);
         let id = |handle| {
             resolve(&relaunched, &HashMap::new(), handle)
-                .map(|member| member.session.id.to_string())
+                .map(|member| member.map(|member| member.session.id.to_string()))
         };
-        assert_eq!(id("parent").unwrap(), RELAUNCH);
-        assert_eq!(id("2222").unwrap(), RELAUNCH);
-        assert_eq!(id("3333").unwrap(), OTHER);
+        assert_eq!(id("parent").unwrap().as_deref(), Some(RELAUNCH));
+        assert_eq!(id("2222").unwrap().as_deref(), Some(RELAUNCH));
+        assert_eq!(id("3333").unwrap().as_deref(), Some(OTHER));
         // A session ID names that exact session, even an exited one.
-        assert_eq!(id("1111").unwrap(), ORIGINAL);
+        assert_eq!(id("1111").unwrap().as_deref(), Some(ORIGINAL));
         assert!(id("111").unwrap_err().contains("at least 4"));
-        assert!(id("4444").unwrap_err().contains("cagents ls --channel"));
+        assert!(id("4444").unwrap().is_none());
 
         let exited_only = listing(vec![member(ORIGINAL, ORIGINAL, Relation::Parent, true)]);
         assert_eq!(
             resolve(&exited_only, &HashMap::new(), "parent")
+                .unwrap()
                 .unwrap()
                 .session
                 .id
