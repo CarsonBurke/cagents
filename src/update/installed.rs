@@ -309,6 +309,11 @@ impl Candidate<'_> {
     }
 }
 
+pub(super) enum Origin<'a> {
+    Window,
+    Terminal { window_owner_bin: Option<&'a Path> },
+}
+
 pub(super) fn perform(
     installation: &Installation,
     state: &Path,
@@ -316,8 +321,12 @@ pub(super) fn perform(
     candidate: Candidate<'_>,
     handoff: &mut Option<crate::daemon::lease_handoff::LeaseHandoff>,
     survivors: &mut floor::Survivors,
-    terminal: bool,
+    origin: Origin<'_>,
 ) -> Result<Completion, UpdateError> {
+    let (terminal, window_owner_bin) = match origin {
+        Origin::Window => (false, None),
+        Origin::Terminal { window_owner_bin } => (true, window_owner_bin),
+    };
     let root = candidate.root();
     let layout = locate(&crate::process::current_executable()?)?;
     let (source_protocol, _) = source::inspect_identity(None)?;
@@ -372,7 +381,7 @@ pub(super) fn perform(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(unsupported_install)?;
-    let context = ReviewContext::capture(selected_version)?;
+    let context = ReviewContext::capture(selected_version, window_owner_bin)?;
     let confirmed = confirmation::wait(state, job, terminal, |policy| {
         Ok(context.apply(observe(policy)?.with_inspection(&inspection)))
     })?;
@@ -380,6 +389,9 @@ pub(super) fn perform(
     recovery.capture(state, job)?;
     let mut guard = crate::instance::UiUpdateGuard::acquire()?;
     confirmation::check_cancelled(state, job)?;
+    if let Some(expected) = window_owner_bin {
+        verify_installed_window_owner(&layout, expected, &guard.verified_windows()?)?;
+    }
     let native_startup_verified = windows::verify_candidate(
         state,
         job,

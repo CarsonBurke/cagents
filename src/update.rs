@@ -762,8 +762,14 @@ fn unmanaged_reason(error: UpdateError) -> String {
 enum UpdateRequest {
     Release(Release),
     ReleaseFromTerminal(Release),
-    Installed { root: PathBuf },
-    InstalledFromTerminal { root: PathBuf },
+    Installed {
+        root: PathBuf,
+    },
+    InstalledFromTerminal {
+        root: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_owner_bin: Option<PathBuf>,
+    },
 }
 
 /// Whether this build checks for updates. Development only checks when
@@ -829,13 +835,17 @@ fn apply_installed_from(window_candidate: Option<&Path>) -> Result<UpdateJob, Up
     } else {
         locate(&served.join("bin/cagents-ui"))?
     };
-    installation.version =
+    let (version, window_owner_bin) =
         installed_entry_worker(&source_layout, &candidate, window_candidate.is_none())?;
+    installation.version = version;
     start_job(
         &installation,
         &installation.version,
         &if window_candidate.is_none() {
-            UpdateRequest::InstalledFromTerminal { root: candidate }
+            UpdateRequest::InstalledFromTerminal {
+                root: candidate,
+                window_owner_bin,
+            }
         } else {
             UpdateRequest::Installed { root: served }
         },
@@ -846,7 +856,7 @@ fn installed_entry_worker(
     window: &InstallLayout,
     served: &Path,
     terminal: bool,
-) -> Result<String, UpdateError> {
+) -> Result<(String, Option<PathBuf>), UpdateError> {
     installed::validated_programs(served)?;
     let source = source::inspect_installed_identity()?;
     let owner = installed_daemon_owner(window)?;
@@ -874,13 +884,17 @@ fn installed_entry_worker(
     } else {
         None
     };
-    installed_candidate_version(
+    let version = installed_candidate_version(
         window_owner.as_ref().unwrap_or(window),
         served,
         owner.as_ref(),
         source.protocol,
         source.proof.as_ref(),
-    )
+    )?;
+    Ok((
+        version,
+        window_owner.map(|owner| owner.version_root.join("bin")),
+    ))
 }
 
 /// Return the served candidate's version after source admission and the no-op
@@ -2786,7 +2800,13 @@ fn perform_update(
             installed::Candidate::Release(&candidate),
             handoff,
             survivors,
-            terminal,
+            if terminal {
+                installed::Origin::Terminal {
+                    window_owner_bin: None,
+                }
+            } else {
+                installed::Origin::Window
+            },
         );
     }
     let selected = match request {
@@ -2802,10 +2822,13 @@ fn perform_update(
                 installed::Candidate::Local(&root),
                 handoff,
                 survivors,
-                false,
+                installed::Origin::Window,
             );
         }
-        UpdateRequest::InstalledFromTerminal { root } => {
+        UpdateRequest::InstalledFromTerminal {
+            root,
+            window_owner_bin,
+        } => {
             return installed::perform(
                 installation,
                 state,
@@ -2813,7 +2836,9 @@ fn perform_update(
                 installed::Candidate::Local(&root),
                 handoff,
                 survivors,
-                true,
+                installed::Origin::Terminal {
+                    window_owner_bin: window_owner_bin.as_deref(),
+                },
             );
         }
     };
@@ -2869,7 +2894,7 @@ fn perform_update(
         staged.verify_compatible_handshake(&cancellation)?;
     }
     let inspection = reconcile_saved_sources(staged.identity.protocol, false)?;
-    let context = ReviewContext::capture(&installation.version)?;
+    let context = ReviewContext::capture(&installation.version, None)?;
     let mut turns = source::TurnReview::default();
     let mut observe = |policy| {
         Installation::detect()?;
@@ -3233,10 +3258,16 @@ struct ReviewContext {
 }
 
 impl ReviewContext {
-    fn capture(selected_version: &str) -> Result<Self, UpdateError> {
+    fn capture(
+        selected_version: &str,
+        window_owner_bin: Option<&Path>,
+    ) -> Result<Self, UpdateError> {
         let guard = crate::instance::UiUpdateGuard::acquire()?;
         let windows = guard.verified_windows()?;
         let layout = locate(&crate::process::current_executable()?)?;
+        if let Some(expected) = window_owner_bin {
+            verify_installed_window_owner(&layout, expected, &windows)?;
+        }
         let from_version = installed_daemon_owner(&layout)?
             .map(|owner| owner.version)
             .or_else(|| {
@@ -3256,6 +3287,20 @@ impl ReviewContext {
         preview.windows = self.windows;
         preview
     }
+}
+
+fn verify_installed_window_owner(
+    layout: &InstallLayout,
+    expected: &Path,
+    windows: &[crate::instance::VerifiedWindow],
+) -> Result<(), UpdateError> {
+    if crate::install_guard::window_owner_bin(&layout.prefix, windows)?.as_deref() != Some(expected)
+    {
+        return Err(invalid(
+            "The application windows changed; review the staged update again",
+        ));
+    }
+    Ok(())
 }
 
 /// Invoke only the matched host implementation: SQLite stays out of the CLI
@@ -5720,12 +5765,32 @@ sys.exit(7)
         // window still holds its lease. The CLI can admit the candidate's
         // worker. Mixed ownership and a window already on target stay fenced.
         let mut old = start_window(&old_window, "primary");
-        assert_eq!(
-            installed_entry_worker(&window, &served, true).unwrap(),
-            "new"
-        );
+        let (version, window_owner_bin) = installed_entry_worker(&window, &served, true).unwrap();
+        assert_eq!(version, "new");
+        assert_eq!(window_owner_bin, Some(old_window.version_root.join("bin")));
+        let request = serde_json::to_vec(&UpdateRequest::InstalledFromTerminal {
+            root: served.clone(),
+            window_owner_bin,
+        })
+        .unwrap();
+        let UpdateRequest::InstalledFromTerminal {
+            root: target,
+            window_owner_bin: Some(expected),
+        } = serde_json::from_slice(&request).unwrap()
+        else {
+            panic!("the worker request should retain the verified old window owner");
+        };
+        assert_eq!(target, served);
+        let verify_before_preparation = || {
+            let guard = crate::instance::UiUpdateGuard::acquire()?;
+            verify_installed_window_owner(&window, &expected, &guard.verified_windows()?)
+        };
+        verify_before_preparation().unwrap();
         assert!(installed_entry_worker(&window, &served, false).is_err());
         let mut new = start_window(&window, "second");
+        assert!(verify_before_preparation().is_err());
+        assert!(old.child.try_wait().unwrap().is_none());
+        assert!(new.child.try_wait().unwrap().is_none());
         let mixed = installed_entry_worker(&window, &served, true).unwrap_err();
         assert!(
             mixed
@@ -5733,6 +5798,7 @@ sys.exit(7)
                 .contains("live windows belong to different")
         );
         old.finish();
+        assert!(verify_before_preparation().is_err());
         assert!(installed_entry_worker(&window, &served, true).is_err());
         new.finish();
         assert!(installed_entry_worker(&window, &served, true).is_err());
@@ -5873,7 +5939,7 @@ finally:
         let mut fixture = start(&executable, true, true, 2, None);
         assert_eq!(
             installed_entry_worker(&old_window, &served, true).unwrap(),
-            "new"
+            ("new".into(), None)
         );
         fixture.finish();
         let mut fixture = start(&executable, true, false, 2, None);
