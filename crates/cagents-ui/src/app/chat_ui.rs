@@ -6,7 +6,9 @@ use crate::app::account_ui::ChatAccounts;
 use crate::chat::client::{ClientHandle, Wake};
 use crate::chat::{self, Attachment, Command, ItemContent, PromptMode, Snapshot};
 use crate::file_drop;
-use crate::model::{ChatDraftModel, ExitedQueueKey, RestoredQueue, SavedQueue, SentAfter};
+use crate::model::{
+    ChatDraftDelivery, ChatDraftModel, ExitedQueueKey, RestoredQueue, SavedQueue, SentAfter,
+};
 use crate::performance::chat_stage::{self, Stage};
 use crate::update::in_flight::ResumePoint;
 use base64::Engine as _;
@@ -1735,6 +1737,8 @@ pub(super) struct State {
     /// still sending as it closed, with what the reader had said before it.
     /// Their composer drops it once the transcript shows it arrived.
     sending_on_close: HashMap<CardId, SentAfter>,
+    /// Delivery checks waiting for their composer runtime to attach.
+    draft_deliveries: HashMap<CardId, ChatDraftDelivery>,
     /// Drafts another window started, whose cards are attaching to that
     /// conversation. Their carried-over unsent text may repeat its first
     /// message, which is checked once the transcript shows it.
@@ -1818,6 +1822,7 @@ impl Default for State {
             completed_queues: HashMap::new(),
             confirmed_losses: HashMap::new(),
             sending_on_close: HashMap::new(),
+            draft_deliveries: HashMap::new(),
             started_elsewhere: HashSet::new(),
             default_chats: HashSet::new(),
             parked: HashMap::new(),
@@ -1845,6 +1850,9 @@ impl State {
         )
         .with_waiting_messages(workspace.chat_waiting_messages.clone())
         .with_draft_models(workspace.chat_draft_models.clone());
+        state
+            .draft_deliveries
+            .clone_from(&workspace.chat_draft_deliveries);
         if !workspace.pending_chat_pane_removals.is_empty() {
             state
                 .hidden_returns
@@ -3736,9 +3744,10 @@ fn sent_after(snapshot: &Snapshot, sent: &str) -> SentAfter {
 enum DraftEcho {
     /// The first, which another window started the conversation with.
     First,
-    /// The latest, which the conversation's last card was still sending as it
-    /// closed, after the message this says the reader had sent before it.
-    Latest(SentAfter),
+    /// A different prompt the previous runtime was still sending.
+    Latest,
+    /// A prompt that can only be identified by its position after an earlier copy.
+    Repeat(ChatDraftDelivery),
 }
 
 /// Where the next confirmed receipt belongs in this unsent draft.
@@ -5538,25 +5547,60 @@ impl Runtime {
         self.settle_draft_echo();
     }
 
+    fn await_reconnected_draft_echo(&mut self, source: &chat::Session, after: SentAfter) {
+        match after {
+            SentAfter::Different => self.await_draft_echo(DraftEcho::Latest),
+            SentAfter::Same(anchor) => {
+                if let Some(delivery) =
+                    ChatDraftDelivery::new(source, anchor, &self.composer.text())
+                {
+                    self.await_draft_echo(DraftEcho::Repeat(delivery));
+                }
+            }
+            SentAfter::Unseen => self.draft_echo = None,
+        }
+    }
+
+    fn pending_draft_delivery(
+        &self,
+        text: &str,
+        attachments: &[Attachment],
+    ) -> Option<&ChatDraftDelivery> {
+        let (revision, DraftEcho::Repeat(delivery)) = self.draft_echo.as_ref()? else {
+            return None;
+        };
+        (*revision == self.revision
+            && attachments.is_empty()
+            && self.attachment_jobs.is_empty()
+            && delivery.matches_session(&self.session)
+            && delivery.matches_draft(text))
+        .then_some(delivery)
+    }
+
     /// Drops from the composer the message it may repeat, which the
     /// conversation already has, so it is not offered again: the whole text
     /// where it is exactly that message, or, for one still being sent as its
     /// chat closed, the lines it leads. Any other text is the reader's own
     /// and stays.
     fn settle_draft_echo(&mut self) {
-        let Some((revision, echo)) = self.draft_echo.take() else {
+        let Some((revision, mut echo)) = self.draft_echo.take() else {
             return;
         };
         if revision != self.revision
             || !self.attachments.is_empty()
             || !self.attachment_jobs.is_empty()
         {
-            // Edited since, or more than the text: no longer a copy.
+            // The original composer has changed.
+            return;
+        }
+        if let DraftEcho::Repeat(delivery) = &mut echo
+            && !delivery.rebind_session(&self.session)
+        {
             return;
         }
         if self.snapshot.history_loading
             || !self.visible.load(Ordering::Relaxed)
-            || (self.snapshot.has_later && matches!(echo, DraftEcho::Latest(SentAfter::Same(_))))
+            || (self.snapshot.has_later && matches!(echo, DraftEcho::Repeat(_)))
         {
             self.draft_echo = Some((revision, echo));
             return;
@@ -5569,12 +5613,12 @@ impl Runtime {
                     .next()
                     .filter(|_| !self.snapshot.has_earlier)
                     .map(|(_, text)| text),
-                DraftEcho::Latest(SentAfter::Different) => sent.next_back().map(|(_, text)| text),
-                DraftEcho::Latest(SentAfter::Same(before)) => {
+                DraftEcho::Latest => sent.next_back().map(|(_, text)| text),
+                DraftEcho::Repeat(delivery) => {
                     let items = &self.snapshot.items;
                     let anchor = items.iter().enumerate().rev().find_map(|(index, item)| {
                         let (id, text) = user_message(item)?;
-                        (id == before).then_some((index, text))
+                        (id == delivery.anchor).then_some((index, text))
                     });
                     if anchor.is_none() && sent.next_back().is_some() {
                         // An unrecognizable or paged-out anchor proves no
@@ -5599,8 +5643,6 @@ impl Runtime {
                     };
                     Some(original)
                 }
-                // Nothing told the message apart as it was sent.
-                DraftEcho::Latest(SentAfter::Unseen) => return,
             };
             let Some(message) = message else {
                 if !self.snapshot.has_earlier {
@@ -5614,9 +5656,12 @@ impl Runtime {
             // A message still being sent leads what was written after it,
             // which is the reader's own however it went.
             let composer = self.composer.text();
+            if matches!(&echo, DraftEcho::Repeat(delivery) if !delivery.matches_draft(&composer)) {
+                return;
+            }
             match &echo {
                 DraftEcho::First => (composer.trim() == message.trim()).then(String::new),
-                DraftEcho::Latest(_) => {
+                DraftEcho::Latest | DraftEcho::Repeat(_) => {
                     leading(&composer, message).map(|rest| rest.trim_end().to_owned())
                 }
             }
@@ -11148,46 +11193,44 @@ impl Cagents {
             .filter(|(card, attachments)| open_cards.contains(card) && !attachments.is_empty())
             .map(|(card, attachments)| (*card, attachments.clone()))
             .collect::<HashMap<_, _>>();
-        for (card, runtime) in &self.chat_ui.parked {
-            if open_cards.contains(card) {
-                if let Some(model) = runtime.draft_model() {
-                    chat_draft_models.insert(*card, model);
-                } else if !runtime.session.is_unstarted() {
-                    chat_draft_models.remove(card);
-                }
-                let (draft, attachments) = runtime.persistent_draft();
-                if attachments.is_empty() {
-                    chat_draft_attachments.remove(card);
-                } else {
-                    chat_draft_attachments.insert(*card, attachments);
-                }
-                if draft.is_empty() {
-                    chat_drafts.remove(card);
-                } else {
-                    chat_drafts.insert(*card, draft);
-                }
+        let mut chat_draft_deliveries = self
+            .chat_ui
+            .draft_deliveries
+            .iter()
+            .filter(|(card, _)| open_cards.contains(card))
+            .map(|(card, delivery)| (*card, delivery.clone()))
+            .collect::<HashMap<_, _>>();
+        let open_chat_runtimes = self
+            .cards
+            .iter()
+            .filter_map(|(card, runtime)| match runtime {
+                CardRuntime::Chat(runtime) => Some((card, runtime)),
+                _ => None,
+            });
+        for (card, runtime) in self.chat_ui.parked.iter().chain(open_chat_runtimes) {
+            if !open_cards.contains(card) {
+                continue;
             }
-        }
-        for (card, card_runtime) in &self.cards {
-            if let CardRuntime::Chat(runtime) = card_runtime
-                && open_cards.contains(card)
-            {
-                if let Some(model) = runtime.draft_model() {
-                    chat_draft_models.insert(*card, model);
-                } else if !runtime.session.is_unstarted() {
-                    chat_draft_models.remove(card);
-                }
-                let (draft, attachments) = runtime.persistent_draft();
-                if attachments.is_empty() {
-                    chat_draft_attachments.remove(card);
-                } else {
-                    chat_draft_attachments.insert(*card, attachments);
-                }
-                if draft.is_empty() {
-                    chat_drafts.remove(card);
-                } else {
-                    chat_drafts.insert(*card, draft);
-                }
+            if let Some(model) = runtime.draft_model() {
+                chat_draft_models.insert(*card, model);
+            } else if !runtime.session.is_unstarted() {
+                chat_draft_models.remove(card);
+            }
+            let (draft, attachments) = runtime.persistent_draft();
+            if let Some(delivery) = runtime.pending_draft_delivery(&draft, &attachments) {
+                chat_draft_deliveries.insert(*card, delivery.clone());
+            } else {
+                chat_draft_deliveries.remove(card);
+            }
+            if attachments.is_empty() {
+                chat_draft_attachments.remove(card);
+            } else {
+                chat_draft_attachments.insert(*card, attachments);
+            }
+            if draft.is_empty() {
+                chat_drafts.remove(card);
+            } else {
+                chat_drafts.insert(*card, draft);
             }
         }
         // A message to resume stopped work, held until the conversation
@@ -11195,6 +11238,7 @@ impl Cagents {
         // never sent automatically once restored.
         for (card, held) in &self.chat_ui.held_for_start {
             if open_cards.contains(card) {
+                chat_draft_deliveries.remove(card);
                 let draft = chat_drafts.entry(*card).or_default();
                 *draft = if draft.is_empty() {
                     held.text.clone()
@@ -11286,6 +11330,9 @@ impl Cagents {
         }
         if chat_draft_attachments != self.durable.chat_draft_attachments {
             Arc::make_mut(&mut self.durable).chat_draft_attachments = chat_draft_attachments;
+        }
+        if chat_draft_deliveries != self.durable.chat_draft_deliveries {
+            Arc::make_mut(&mut self.durable).chat_draft_deliveries = chat_draft_deliveries;
         }
         if chat_waiting_messages != self.durable.chat_waiting_messages {
             Arc::make_mut(&mut self.durable).chat_waiting_messages = chat_waiting_messages;
@@ -11947,6 +11994,9 @@ impl Cagents {
         let Some((text, mut attachments, notice)) = RestoredWaiting::collect(restored) else {
             return;
         };
+        if !text.is_empty() || !attachments.is_empty() {
+            self.chat_ui.draft_deliveries.remove(&card);
+        }
         if !text.is_empty() {
             let draft = self.chat_ui.drafts.entry(card).or_default();
             *draft = if draft.trim().is_empty() {
@@ -11997,6 +12047,19 @@ impl Cagents {
     /// carried from a draft another window started is checked against that
     /// conversation's first message, once.
     pub(super) fn restore_saved_draft(&mut self, card: CardId, runtime: &mut Runtime) {
+        let delivery = self
+            .chat_ui
+            .draft_deliveries
+            .remove(&card)
+            .filter(|delivery| {
+                delivery.matches_session(&runtime.session)
+                    && self
+                        .chat_ui
+                        .drafts
+                        .get(&card)
+                        .is_some_and(|text| delivery.matches_draft(text))
+            });
+
         if let Some(draft) = self.chat_ui.drafts.remove(&card)
             && !draft.is_empty()
         {
@@ -12018,8 +12081,10 @@ impl Cagents {
         }
         if self.chat_ui.started_elsewhere.remove(&card) {
             runtime.await_draft_echo(DraftEcho::First);
-        } else if let Some(after) = self.chat_ui.sending_on_close.remove(&card) {
-            runtime.await_draft_echo(DraftEcho::Latest(after));
+        } else if self.chat_ui.sending_on_close.remove(&card) == Some(SentAfter::Different) {
+            runtime.await_draft_echo(DraftEcho::Latest);
+        } else if let Some(delivery) = delivery {
+            runtime.await_draft_echo(DraftEcho::Repeat(delivery));
         }
     }
 
@@ -12117,6 +12182,7 @@ impl Cagents {
 
     /// Drops the saved text and attachments of chat `card`, which is going.
     pub(super) fn forget_saved_chat_draft(&mut self, card: CardId) {
+        self.chat_ui.draft_deliveries.remove(&card);
         self.chat_ui.drafts.remove(&card);
         self.chat_ui.draft_attachments.remove(&card);
     }
@@ -12125,6 +12191,7 @@ impl Cagents {
     /// retired, to chat `to`, whose own draft is empty.
     pub(super) fn move_unsent_chat(&mut self, from: CardId, to: CardId) {
         self.stash_unsent_chat(from);
+        let delivery = self.chat_ui.draft_deliveries.remove(&from);
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&to) {
@@ -12134,9 +12201,19 @@ impl Cagents {
             if let Some(attachments) = attachments {
                 runtime.replace_attachments(attachments);
             }
+            if let Some(delivery) = delivery.filter(|delivery| {
+                delivery.matches_session(&runtime.session)
+                    && delivery.matches_draft(&runtime.composer.text())
+            }) {
+                runtime.await_draft_echo(DraftEcho::Repeat(delivery));
+            }
             return;
         }
         if let Some(text) = text {
+            self.chat_ui.draft_deliveries.remove(&to);
+            if let Some(delivery) = delivery {
+                self.chat_ui.draft_deliveries.insert(to, delivery);
+            }
             self.chat_ui.drafts.insert(to, text);
         }
         if let Some(attachments) = attachments {
@@ -12214,6 +12291,12 @@ impl Cagents {
                 self.chat_ui.draft_models.remove(&card);
             }
             let (draft, attachments) = runtime.persistent_draft();
+            if let Some(delivery) = runtime.pending_draft_delivery(&draft, &attachments) {
+                self.chat_ui.draft_deliveries.insert(card, delivery.clone());
+            } else {
+                self.chat_ui.draft_deliveries.remove(&card);
+            }
+
             if attachments.is_empty() {
                 self.chat_ui.draft_attachments.remove(&card);
             } else {
@@ -12291,11 +12374,10 @@ impl Cagents {
             _ => {}
         }
         self.chat_forget(card);
-        self.chat_ui.drafts.remove(&card);
+        self.forget_saved_chat_draft(card);
         self.chat_ui.draft_models.remove(&card);
         self.chat_ui.held_for_start.remove(&card);
         self.chat_ui.resuming_on_attach.remove(&card);
-        self.chat_ui.draft_attachments.remove(&card);
         self.chat_ui.waiting.remove(&card);
         self.chat_ui.restored_queues.remove(&card);
         self.chat_ui.restored_draft_queues.remove(&card);
@@ -16256,7 +16338,8 @@ impl Cagents {
                                 runtime.restored_queue = None;
                             }
                             runtime.complete_exit_queue = false;
-                            runtime.session = session.clone();
+                            let previous_session =
+                                std::mem::replace(&mut runtime.session, session.clone());
                             runtime.disconnected = false;
                             // Whatever the old handle was still sending may
                             // or may not have arrived. It comes back to the
@@ -16267,7 +16350,7 @@ impl Cagents {
                             if !unsent.is_empty() {
                                 runtime.restore_outgoing(unsent);
                                 if let Some(after) = after {
-                                    runtime.await_draft_echo(DraftEcho::Latest(after));
+                                    runtime.await_reconnected_draft_echo(&previous_session, after);
                                 }
                             }
                             // Request generations belong to the old handle. A
@@ -16342,7 +16425,9 @@ impl Cagents {
                             unaccounted(&snapshot, waiting)
                         };
                         let mut restored_waiting = !waiting.is_empty();
+                        let mut draft_echo_settled = false;
                         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                            draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
                             if stopped_in_place {
                                 restored_waiting |=
                                     runtime.restore_confirmed_queue(&snapshot, &waiting);
@@ -16376,6 +16461,7 @@ impl Cagents {
                         // without them are written together.
                         if title.is_some_and(|title| self.apply_reported_title(target.card, title))
                             || restored_waiting
+                            || draft_echo_settled
                         {
                             self.persist();
                         }

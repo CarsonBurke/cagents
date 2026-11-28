@@ -1764,6 +1764,90 @@ impl ChatDraftModel {
     }
 }
 
+/// The transcript position for a repeated prompt restored to an open composer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatDraftDelivery {
+    pub anchor: String,
+    provider: crate::agent::Provider,
+    provider_session: String,
+    working_directory: PathBuf,
+    provider_home: Option<PathBuf>,
+    draft_hash: [u8; 32],
+}
+
+impl ChatDraftDelivery {
+    pub fn new(session: &crate::chat::Session, anchor: String, draft: &str) -> Option<Self> {
+        let launch = &session.launch;
+        Some(Self {
+            anchor,
+            provider: launch.provider,
+            provider_session: launch.session_id.clone()?,
+            working_directory: launch.recipe.working_directory.clone(),
+            provider_home: Self::provider_home(launch),
+            draft_hash: Self::draft_hash(draft),
+        })
+    }
+
+    pub fn matches_session(&self, session: &crate::chat::Session) -> bool {
+        self.matches_conversation_id(session)
+            && self.matches_home(Self::provider_home(&session.launch).as_deref())
+    }
+
+    /// Keep the current spelling once an equivalent provider home is proved.
+    /// Subsequent transcript updates can use the path equality fast path.
+    pub fn rebind_session(&mut self, session: &crate::chat::Session) -> bool {
+        if !self.matches_conversation_id(session) {
+            return false;
+        }
+        let home = Self::provider_home(&session.launch);
+        if !self.matches_home(home.as_deref()) {
+            return false;
+        }
+        self.provider_home = home;
+        true
+    }
+
+    fn matches_conversation_id(&self, session: &crate::chat::Session) -> bool {
+        let launch = &session.launch;
+        launch.provider == self.provider
+            && launch.session_id.as_deref() == Some(self.provider_session.as_str())
+            && launch.recipe.working_directory == self.working_directory
+    }
+
+    fn matches_home(&self, home: Option<&Path>) -> bool {
+        let saved = self.provider_home.as_deref();
+        saved == home
+            || saved.zip(home).is_some_and(|(saved, current)| {
+                saved
+                    .canonicalize()
+                    .ok()
+                    .zip(current.canonicalize().ok())
+                    .is_some_and(|(saved, current)| saved == current)
+            })
+    }
+
+    pub fn matches_draft(&self, text: &str) -> bool {
+        Self::draft_hash(text) == self.draft_hash
+    }
+
+    fn draft_hash(text: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(text.as_bytes()).into()
+    }
+
+    fn provider_home(launch: &crate::chat::Launch) -> Option<PathBuf> {
+        launch.provider.session_root(&launch.recipe).or_else(|| {
+            let variable = crate::account::home_variable(launch.provider)?;
+            let home = launch
+                .recipe
+                .environment
+                .get(variable)
+                .filter(|home| !home.is_empty())?;
+            Some(launch.recipe.working_directory.join(home))
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkspaceState {
     pub schema_version: u32,
@@ -1798,6 +1882,9 @@ pub struct WorkspaceState {
     pub chat_drafts: HashMap<CardId, String>,
     #[serde(default)]
     pub chat_draft_attachments: HashMap<CardId, Vec<crate::chat::Attachment>>,
+    /// Delivery checks that still apply to the saved open composers.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub chat_draft_deliveries: HashMap<CardId, ChatDraftDelivery>,
     /// The model and effort each unstarted chat's draft shows, keyed by its card.
     #[serde(default)]
     pub chat_draft_models: HashMap<CardId, ChatDraftModel>,
@@ -1869,6 +1956,7 @@ impl Default for WorkspaceState {
             card_scopes: Default::default(),
             chat_drafts: HashMap::new(),
             chat_draft_attachments: HashMap::new(),
+            chat_draft_deliveries: HashMap::new(),
             chat_draft_models: HashMap::new(),
             chat_waiting_messages: HashMap::new(),
             kept_chat_drafts: HashMap::new(),
