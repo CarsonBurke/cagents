@@ -583,16 +583,26 @@ impl Runtime {
         let delivered = self
             .handle()
             .is_some_and(|handle| handle.has_accepted_user_input());
-        let (text, attachments) =
-            self.unsent_with_held(self.queued.as_ref().filter(|_| with_first && !delivered));
+        let first = self.queued.as_ref().filter(|_| with_first && !delivered);
+        let (text, attachments) = self.unsent_with_held(first);
         // The first message still on its way leads what is kept, ahead of
         // anything written after it, which stays however it went.
         let sending = self
             .commands
-            .iter()
-            .find_map(|pending| Some((pending.sent.as_deref()?, &pending.sent_after)))
+            .sending_draft(first.is_some())
             .filter(|(sent, _)| attachments.is_empty() && leading(&text, sent).is_some())
-            .map(|(_, after)| after.clone());
+            .map(|(_, after)| after.clone())
+            .or_else(|| {
+                // A second close can also beat delivery. Carry the anchor
+                // only if this is still the restored draft on its own.
+                let Some((revision, DraftEcho::Latest(after @ SentAfter::Same(_)))) =
+                    &self.draft_echo
+                else {
+                    return None;
+                };
+                (*revision == self.revision && attachments.is_empty() && text == self.unsent_text())
+                    .then(|| after.clone())
+            });
         (text, attachments, sending)
     }
 }
@@ -995,6 +1005,134 @@ mod tests {
                 "arrived {arrived}"
             );
         }
+    }
+
+    #[test]
+    fn a_repeated_message_that_arrives_after_reopening_leaves_the_untouched_draft() {
+        let project = tempfile::tempdir().unwrap();
+        let previous = vec![
+            user_said("u-1:0", "continue"),
+            Arc::new(chat::Item {
+                id: "u-1:1".into(),
+                role: chat::Role::User,
+                at: None,
+                started_at: None,
+                content: ItemContent::Image {
+                    path: String::new(),
+                    description: "Previous attachment".into(),
+                    reference: None,
+                },
+            }),
+        ];
+        let repeat = user_said("u-2", "continue");
+        for edit in [false, true] {
+            let (mut app, card) = close_sending_continue(project.path(), previous.clone(), |_| {});
+            let reopened = reopen_with_page(&mut app, card, previous.clone(), true);
+            assert_eq!(
+                chat_runtime(&app, reopened).composer.text().trim_end(),
+                "continue"
+            );
+            if edit {
+                write(&mut app, reopened, "More detail\n");
+            }
+            let draft = chat_runtime(&app, reopened).composer.text();
+            app.persist();
+            assert_eq!(
+                app.durable.chat_drafts[&reopened].trim_end(),
+                draft.trim_end()
+            );
+            let (target, handle) = {
+                let runtime = chat_runtime(&app, reopened);
+                (runtime.target, runtime.handle().unwrap().clone())
+            };
+            let mut snapshot = (*handle.snapshot()).clone();
+            snapshot.generation += 1;
+            snapshot.items.extend([
+                user_said("q-1:0", "continue"),
+                user_said("q-1:1", "with additional input"),
+            ]);
+            handle.replace_snapshot_for_test(snapshot.clone());
+            drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+            assert_eq!(chat_runtime(&app, reopened).composer.text(), draft);
+
+            snapshot.generation += 1;
+            snapshot
+                .items
+                .extend([repeat.clone(), user_said("u-3", "next task")]);
+            handle.replace_snapshot_for_test(snapshot);
+            drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+            assert_eq!(chat_runtime(&app, reopened).snapshot.items.len(), 6);
+            if edit {
+                assert_eq!(chat_runtime(&app, reopened).composer.text(), draft);
+            } else {
+                assert!(chat_runtime(&app, reopened).composer.is_empty());
+                assert!(!app.durable.chat_drafts.contains_key(&reopened));
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeat_waiting_behind_a_local_command_is_kept_as_unsent() {
+        let project = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        let original = user_said("u-1", "continue");
+        let runtime = chat_runtime(&app, card);
+        let target = runtime.target;
+        let mut snapshot = (*runtime.handle().unwrap().snapshot()).clone();
+        snapshot.items.push(original.clone());
+        super::super::show_chat_snapshot_for_test(&mut app, card, snapshot);
+        drop(app.chat_send(target, Command::Refresh, false));
+        write(&mut app, card, "continue");
+        submit(&mut app, card);
+        assert_eq!(chat_runtime(&app, card).commands.waiting(), 1);
+        close(&mut app, card);
+        assert!(!app.durable.kept_chat_drafts[&card].sending);
+        let reopened = reopen_with(&mut app, card, vec![original, user_said("u-2", "continue")]);
+        assert_eq!(
+            chat_runtime(&app, reopened).composer.text().trim_end(),
+            "continue"
+        );
+    }
+
+    #[test]
+    fn a_late_message_cannot_remove_only_the_first_line_of_the_original_prompt() {
+        let project = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("kept"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let original = user_said("u-1", "continue\nwith the plan");
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.items.push(original.clone());
+        super::super::show_chat_snapshot_for_test(&mut app, card, snapshot);
+        write(&mut app, card, "continue\nwith the plan");
+        submit(&mut app, card);
+        close(&mut app, card);
+        let reopened = reopen_with(&mut app, card, vec![original]);
+        let handle = chat_runtime(&app, reopened).handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.items.push(user_said("u-2", "continue"));
+        super::super::show_chat_snapshot_for_test(&mut app, reopened, snapshot);
+        assert_eq!(
+            chat_runtime(&app, reopened).composer.text().trim_end(),
+            "continue\nwith the plan"
+        );
+    }
+
+    #[test]
+    fn an_untouched_repeat_can_settle_after_closing_and_reopening_twice() {
+        let project = tempfile::tempdir().unwrap();
+        let original = user_said("u-1", "continue");
+        let (mut app, card) =
+            close_sending_continue(project.path(), vec![original.clone()], |_| {});
+        let reopened = reopen_with(&mut app, card, vec![original.clone()]);
+        close(&mut app, reopened);
+        let again = reopen_with(
+            &mut app,
+            reopened,
+            vec![original, user_said("u-2", "continue")],
+        );
+        assert!(chat_runtime(&app, again).composer.is_empty());
     }
 
     /// Where the reopened conversation can't show that a `continue` came

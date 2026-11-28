@@ -636,6 +636,13 @@ impl Commands {
         self.in_flight.take()
     }
 
+    /// The window could not anchor this dispatch to the live transcript.
+    pub(super) fn forget_draft_position(&mut self) {
+        if let Some(pending) = &mut self.in_flight {
+            pending.sent_after = SentAfter::Unseen;
+        }
+    }
+
     /// Whether a message the provider took has yet to start the turn it
     /// asks for.
     pub(super) fn turn_coming(&self, snapshot: &Snapshot) -> bool {
@@ -680,6 +687,19 @@ impl Commands {
                 }
             }
             let (mut pending, command) = self.waiting.pop_front()?;
+            if let Some(sent) = &pending.sent {
+                // Anchor the draft when it actually goes. A preceding send
+                // with the same text may still arrive first.
+                let repeat = self
+                    .accepted()
+                    .chain(self.unconfirmed.iter().map(|message| &message.outgoing))
+                    .any(|outgoing| outgoing.prompt.text().trim() == sent.trim());
+                pending.sent_after = if repeat {
+                    SentAfter::Unseen
+                } else {
+                    super::sent_after(snapshot, sent)
+                };
+            }
             if let Some(outgoing) = &mut pending.outgoing {
                 outgoing.leaves_after(snapshot);
             }
@@ -954,18 +974,29 @@ impl Commands {
             .filter(|outgoing| !outgoing.arrived)
     }
 
-    /// What the reader had said before the first message the provider has
-    /// not accepted, which tells that message apart once it arrives.
-    pub(super) fn first_unsent_after(&self) -> SentAfter {
-        self.iter()
-            .find(|pending| {
-                pending
-                    .outgoing
-                    .as_ref()
-                    .is_some_and(|outgoing| !outgoing.arrived)
-            })
-            .map(|pending| pending.sent_after.clone())
-            .unwrap_or_default()
+    /// The restored draft's leading message whose delivery is uncertain.
+    /// Commands still waiting locally cannot have reached the provider.
+    pub(super) fn sending_draft(&self, include_first: bool) -> Option<(&str, &SentAfter)> {
+        let pending = self.in_flight.as_ref()?;
+        if pending
+            .outgoing
+            .as_ref()
+            .is_some_and(|outgoing| !outgoing.arrived)
+            || (include_first && pending.queued == Some(QueuedStep::Prompt))
+        {
+            Some((pending.sent.as_deref()?, &pending.sent_after))
+        } else {
+            None
+        }
+    }
+
+    /// The anchor for a send `abandon` puts back in the composer. A retry
+    /// instead goes back to the unconfirmed messages.
+    pub(super) fn reconnecting_draft_position(&self) -> Option<SentAfter> {
+        if self.in_flight.as_ref()?.sent_again() {
+            return None;
+        }
+        self.sending_draft(false).map(|(_, after)| after.clone())
     }
 
     /// The choice of a model, or else of a permission mode, given last,
@@ -1833,6 +1864,15 @@ mod tests {
                 assert!(send(&mut commands, 1, outgoing("Later"), prompt("Later")).is_some());
             }
             let _ = send(&mut commands, 2, again, command);
+            if !waiting {
+                // Closing keeps this retry with the draft. Reconnecting
+                // leaves it with the unconfirmed messages instead.
+                assert_eq!(
+                    commands.sending_draft(false),
+                    Some(("Only once", &SentAfter::Different))
+                );
+                assert!(commands.reconnecting_draft_position().is_none());
+            }
             let unsent = commands.abandon();
             assert_eq!(
                 unsent
