@@ -9422,7 +9422,12 @@ mod tests {
     #[cfg(feature = "host")]
     #[test]
     fn migration_labels_distinguish_untitled_console_terminals_by_recorded_start() {
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = crate::test_fixture::tempdir().unwrap();
+        let selected_root = fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert_eq!(
+            fs::canonicalize(root.path()).unwrap().parent(),
+            Some(selected_root.as_path())
+        );
         let path = root.path().join("window.sqlite");
         let store = StateStore::open(&path, boot("chat-boot")).unwrap();
         let config = root.path().join("claude-fixture");
@@ -9639,7 +9644,7 @@ mod tests {
 
     #[test]
     fn an_adopted_replacement_does_not_reopen_on_the_drafts_choice() {
-        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let directory = crate::test_fixture::tempdir().unwrap();
         let path = directory.path().join("adopted-model.sqlite3");
         let store = StateStore::open(&path, boot("chat-boot")).unwrap();
         let (mut workspace, mut source) = agent_workspace(crate::agent::Provider::Claude);
@@ -9878,7 +9883,7 @@ mod tests {
 
     #[test]
     fn retained_chat_copy_checkpoint_keeps_model_without_workspace_snapshot() {
-        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let directory = crate::test_fixture::tempdir().unwrap();
         let path = directory.path().join("model-copy.sqlite3");
         let store = StateStore::open(&path, boot("chat-boot")).unwrap();
         let (mut workspace, mut source) = agent_workspace(crate::agent::Provider::Claude);
