@@ -468,6 +468,7 @@ fn holders_empty() -> bool {
 /// Absence observation must never repair permissions, parse away uncertainty,
 /// remove a stale holder's still-live root evidence, or contact a process.
 fn holder_directory_empty(directory: &std::path::Path) -> std::io::Result<bool> {
+    use crate::daemon::holder_registry::is_discovery_record;
     use std::{fs, io, os::unix::fs::MetadataExt};
     crate::secure_file::reject_symlink_components(directory)?;
     let private = |metadata: &fs::Metadata| {
@@ -508,18 +509,10 @@ fn holder_directory_empty(directory: &std::path::Path) -> std::io::Result<bool> 
     }
     // Readdir is bound to the already-validated directory, even if its public
     // name is replaced while scanning. No record bytes or targets are opened.
-    let (names, more) =
-        crate::fs_safety::first_entries_beneath(&held, std::path::Path::new(""), 8192)
-            .map_err(|error| io::Error::other(error.to_string()))?;
-    if names.iter().any(|name| {
-        std::path::Path::new(name)
-            .extension()
-            .is_some_and(|extension| extension == "json")
-    }) {
+    if crate::fs_safety::any_entry_within(&held, is_discovery_record)
+        .map_err(|error| io::Error::other(error.to_string()))?
+    {
         return Ok(false);
-    }
-    if more {
-        return Err(io::Error::other("holder absence census limit exceeded"));
     }
     let after = fs::symlink_metadata(directory)?;
     if !private(&after) || (after.dev(), after.ino()) != (opened.dev(), opened.ino()) {
@@ -931,7 +924,7 @@ mod tests {
 
     #[test]
     fn holder_absence_census_keeps_missing_unknown_and_unsafe_paths_distinct() {
-        let private = tempfile::Builder::new().prefix("hc-").tempdir().unwrap();
+        let private = crate::fixture_tempdir().unwrap();
         fs::set_permissions(private.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let missing = private.path().join("missing");
         assert!(holder_directory_empty(&missing).unwrap());
@@ -939,6 +932,9 @@ mod tests {
         let directory = private.path().join("holders");
         fs::create_dir(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        for index in 0..8193 {
+            File::create(directory.join(format!("old-{index}.closed"))).unwrap();
+        }
         let unknown = directory.join("unknown.json");
         fs::write(&unknown, b"not a record; do not delete").unwrap();
         assert!(!holder_directory_empty(&directory).unwrap());
