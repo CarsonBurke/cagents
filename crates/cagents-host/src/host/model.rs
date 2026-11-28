@@ -327,6 +327,39 @@ impl Registry {
         Ok(view)
     }
 
+    /// The canonical pane that supplied the source of a terminal handoff.
+    pub(super) fn chat_handoff_pane(
+        &self,
+        source: crate::model::TerminalId,
+    ) -> Result<Option<crate::model::CardId>, String> {
+        views::store::chat_pane(&self.db, source)
+    }
+
+    /// A window can save the return before or after its shared edit arrives.
+    pub(super) fn pane_still_matches_chat_handoff(
+        &self,
+        card: crate::model::CardId,
+        source: crate::model::TerminalId,
+        replacement: crate::model::TerminalId,
+    ) -> Result<bool, String> {
+        self.db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM panes WHERE id = ?1 AND
+                  ((kind = 'chat' AND resource = ?2) OR (kind = 'terminal' AND resource = ?3)))",
+            )
+            .and_then(|mut statement| {
+                statement.query_row(
+                    rusqlite::params![
+                        card.to_string(),
+                        source.to_string(),
+                        replacement.to_string()
+                    ],
+                    |row| row.get(0),
+                )
+            })
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn title_channel_for_chat(
         &self,
         id: crate::model::TerminalId,

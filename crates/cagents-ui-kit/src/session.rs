@@ -2206,7 +2206,7 @@ impl SessionStore for StateStore {
         adoptions: &[crate::persistence::TerminalPaneAdoption],
         restorations: &[crate::persistence::TerminalPaneRestoration],
     ) -> Result<crate::persistence::WorkspaceCommit, StoreError> {
-        StateStore::save_workspace_with_terminal_panes(self, state, base, adoptions, restorations)
+        StateStore::save_window_workspace(self, state, base, adoptions, restorations)
     }
     fn save_project(&self, project: &ProjectState) -> Result<u64, StoreError> {
         Self::save_project(self, project)
@@ -2336,7 +2336,7 @@ impl SessionStore for Arc<StateStore> {
         adoptions: &[crate::persistence::TerminalPaneAdoption],
         restorations: &[crate::persistence::TerminalPaneRestoration],
     ) -> Result<crate::persistence::WorkspaceCommit, StoreError> {
-        StateStore::save_workspace_with_terminal_panes(self, state, base, adoptions, restorations)
+        StateStore::save_window_workspace(self, state, base, adoptions, restorations)
     }
     fn save_project(&self, project: &ProjectState) -> Result<u64, StoreError> {
         StateStore::save_project(self, project)
