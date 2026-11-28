@@ -9,11 +9,9 @@ use semver::Version;
 use serde_json::Value;
 
 use crate::{
-    account::{home::Homes, registry::Store},
+    account::{home::Homes, provider_install::claude_storage::parse_version, registry::Store},
     agent::Provider,
 };
-
-use super::release::parse_version;
 
 const CONFIG_LIMIT: u64 = 8 * 1024 * 1024;
 
