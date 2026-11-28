@@ -24,7 +24,7 @@ use std::{
     fs,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -290,6 +290,7 @@ fn actual_same_generation_inspection_and_upgrade_keep_the_original_saved_pty() {
     if std::env::var(CHILD).as_deref() != Ok("private-child") {
         let root = tempfile::Builder::new()
             .prefix("up-")
+            .permissions(fs::Permissions::from_mode(0o700))
             .tempdir()
             .unwrap()
             .keep();
