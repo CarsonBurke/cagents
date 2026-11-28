@@ -341,6 +341,8 @@ struct Startup {
     working_directory: PathBuf,
     directory_fd: Option<RawFd>,
     directory_identity: Option<crate::agent_execution::DirectoryIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_account: Option<crate::account::scope::LaunchAccountScope>,
     mailbox_recognition: Option<crate::agent_execution::mailbox::RetainedRecognition>,
     #[serde(default)]
     mailbox_recipients: Vec<crate::model::TerminalId>,
@@ -1267,6 +1269,10 @@ impl RemoteActor {
                 .map(|context| context.directory_identity())
                 .transpose()?
                 .flatten(),
+            prepared_account: spec
+                .execution
+                .as_ref()
+                .and_then(|context| context.prepared_account().cloned()),
             mailbox_recognition: spec
                 .messages
                 .as_ref()
@@ -3201,8 +3207,11 @@ impl Server {
         operational.recipe.working_directory = startup.working_directory.clone();
         operational.recipe.environment = startup.environment.clone();
         operational.recipe.unset_environment.clear();
-        let mut spec_and_adapter =
-            chat::protocol::claude::create_prepared(&operational, startup.prepared_identity)?;
+        let mut spec_and_adapter = chat::protocol::claude::create_prepared(
+            &operational,
+            startup.prepared_identity,
+            startup.prepared_account.as_ref(),
+        )?;
         if !matches!(spec_and_adapter.0.transport, TransportSpec::JsonLines) {
             return Err("Retained actor requires stream-json transport".into());
         }
@@ -3214,6 +3223,11 @@ impl Server {
             None => ExecutionContext::new(None),
         };
         execution.directory = directory.clone();
+        if let Some(account) = startup.prepared_account {
+            execution
+                .bind_prepared_account(account)
+                .map_err(|error| error.to_string())?;
+        }
         if startup.provider_directory_observed {
             execution.observe_provider_directory(&startup.working_directory)?;
         }

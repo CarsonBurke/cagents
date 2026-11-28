@@ -5384,6 +5384,33 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
             source: card.clone(),
         },
     );
+    let home = root.join("home/.claude");
+    let parked = root.join("home/original-claude");
+    fs::rename(&home, &parked).unwrap();
+    fs::create_dir(&home).unwrap();
+    let refusal = process(
+        &host,
+        2,
+        ClientRequest::ChatStart {
+            session: successor.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    );
+    fs::remove_dir(&home).unwrap();
+    fs::rename(&parked, &home).unwrap();
+    let Err(refusal) = refusal else {
+        panic!("the same-boot successor started on a replacement home");
+    };
+    assert!(refusal.retryable);
+    assert!(
+        refusal
+            .message
+            .contains("account home changed after Resume")
+    );
+    assert_eq!(lines("launches"), ["new"]);
+
     let ServerResponse::ChatAttached {
         session: started,
         snapshot,

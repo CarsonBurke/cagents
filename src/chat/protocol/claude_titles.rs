@@ -37,7 +37,12 @@ struct Transcript {
 }
 
 impl ClaudeTitles {
+    #[cfg(test)]
     pub(super) fn new(launch: &Launch) -> Option<Self> {
+        Self::for_launch(launch, None)
+    }
+
+    pub(super) fn for_launch(launch: &Launch, prepared_config: Option<&Path>) -> Option<Self> {
         let recipe = &launch.recipe;
         if !recipe.working_directory.is_absolute() {
             return None;
@@ -48,15 +53,18 @@ impl ClaudeTitles {
                 .flatten()
                 .filter(|value| !value.is_empty())
         };
-        let config = match value("CLAUDE_CONFIG_DIR") {
-            Some(config) => recipe.working_directory.join(config),
-            None => {
-                let home = std::path::Path::new(value("HOME")?);
-                if !home.is_absolute() {
-                    return None;
+        let config = match prepared_config {
+            Some(config) => config.to_owned(),
+            None => match value("CLAUDE_CONFIG_DIR") {
+                Some(config) => recipe.working_directory.join(config),
+                None => {
+                    let home = std::path::Path::new(value("HOME")?);
+                    if !home.is_absolute() {
+                        return None;
+                    }
+                    home.join(".claude")
                 }
-                home.join(".claude")
-            }
+            },
         };
         Some(Self {
             config,

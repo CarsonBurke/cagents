@@ -19,6 +19,9 @@ pub enum ScopeError {
     Invalid(String),
     Unavailable(String),
 }
+
+#[cfg(feature = "host")]
+pub const PREPARED_CLAUDE_HOME_CHANGED: &str = "The Claude account home changed after Resume was prepared. Restore the original account home and retry";
 impl std::fmt::Display for ScopeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -109,40 +112,8 @@ impl LaunchAccountScope {
         registry: Option<&Registry>,
         homes: Option<&Homes>,
     ) -> Result<Self, ScopeError> {
-        if !cwd.is_absolute() {
-            return Err(
-                "The provider launch needs an absolute working directory for account scope".into(),
-            );
-        }
-        let variable = super::home_variable(provider)
-            .ok_or("This provider has no attested credential-directory scope")?;
-        let selected = environment(variable).filter(|value| !value.is_empty());
-        let path = match selected {
-            Some(path) => cwd.join(path),
-            None => {
-                let home = environment("HOME")
-                    .filter(|value| !value.is_empty())
-                    .ok_or("The provider launch has no effective credential home")?;
-                cwd.join(home).join(if provider == Provider::Claude {
-                    ".claude"
-                } else {
-                    ".codex"
-                })
-            }
-        };
-        let canonical_home = path.canonicalize().map_err(|error| {
-            ScopeError::Unavailable(format!(
-                "Cannot identify the selected provider home: {error}"
-            ))
-        })?;
-        let metadata = std::fs::metadata(&canonical_home).map_err(|error| {
-            ScopeError::Unavailable(format!(
-                "Cannot identify the selected provider home: {error}"
-            ))
-        })?;
-        if !metadata.is_dir() {
-            return Err("The selected provider home is not a directory".into());
-        }
+        let selector = Self::home_selector(provider, environment)?;
+        let (canonical_home, metadata) = Self::physical_home(cwd, &selector)?;
         let mut scope = Self {
             provider,
             canonical_home,
@@ -181,6 +152,76 @@ impl LaunchAccountScope {
         }
         scope.revalidate_for_start()?;
         Ok(scope)
+    }
+
+    fn home_selector(
+        provider: Provider,
+        environment: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<PathBuf, ScopeError> {
+        let variable = super::home_variable(provider)
+            .ok_or("This provider has no attested credential-directory scope")?;
+        let selected = environment(variable).filter(|value| !value.is_empty());
+        Ok(match selected {
+            Some(path) => PathBuf::from(path),
+            None => {
+                let home = environment("HOME")
+                    .filter(|value| !value.is_empty())
+                    .ok_or("The provider launch has no effective credential home")?;
+                PathBuf::from(home).join(if provider == Provider::Claude {
+                    ".claude"
+                } else {
+                    ".codex"
+                })
+            }
+        })
+    }
+
+    fn physical_home(
+        cwd: &Path,
+        selector: &Path,
+    ) -> Result<(PathBuf, std::fs::Metadata), ScopeError> {
+        if !cwd.is_absolute() {
+            return Err(
+                "The provider launch needs an absolute working directory for account scope".into(),
+            );
+        }
+        let path = cwd.join(selector);
+        let canonical_home = path.canonicalize().map_err(|error| {
+            ScopeError::Unavailable(format!(
+                "Cannot identify the selected provider home: {error}"
+            ))
+        })?;
+        let metadata = std::fs::metadata(&canonical_home).map_err(|error| {
+            ScopeError::Unavailable(format!(
+                "Cannot identify the selected provider home: {error}"
+            ))
+        })?;
+        if !metadata.is_dir() {
+            return Err("The selected provider home is not a directory".into());
+        }
+        Ok((canonical_home, metadata))
+    }
+
+    /// Return the verified selector as the child will see it from its cwd.
+    /// The prepared scope already records the physical account identity.
+    #[cfg(feature = "host")]
+    pub(crate) fn verified_resume_selector(
+        &self,
+        cwd: &Path,
+        environment: &std::collections::BTreeMap<String, String>,
+    ) -> Result<PathBuf, ScopeError> {
+        let selector = Self::home_selector(self.provider, |name| {
+            environment.get(name).map(OsString::from)
+        })?;
+        let (home, metadata) = Self::physical_home(cwd, &selector)?;
+        if home == self.canonical_home
+            && metadata.dev() == self.device
+            && metadata.ino() == self.inode
+        {
+            Ok(selector)
+        } else {
+            Err(ScopeError::Unavailable(PREPARED_CLAUDE_HOME_CHANGED.into()))
+        }
     }
 
     /// Refuse retained launch use after this pathname was replaced by another home.

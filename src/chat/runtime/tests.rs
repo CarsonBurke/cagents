@@ -3196,6 +3196,37 @@ fn identity_only_context_never_recaptures_a_replacement_directory() {
     assert!(spawn_provider(&spec, &AtomicBool::new(false), None, false).is_err());
 }
 
+#[test]
+fn prepared_claude_scope_refuses_a_home_replaced_before_spawn() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let home = root.path().join("claude");
+    std::fs::create_dir(&home).unwrap();
+    let recipe = crate::model::LaunchRecipe {
+        program: "/bin/true".into(),
+        arguments: Vec::new(),
+        working_directory: root.path().into(),
+        environment: BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), home.to_str().unwrap().into())]),
+        unset_environment: Default::default(),
+    };
+    let account = crate::account::scope::LaunchAccountScope::resolve(
+        crate::agent::Provider::Claude,
+        root.path(),
+        |name| recipe.environment.get(name).map(Into::into),
+    )
+    .unwrap();
+    let context = super::super::protocol::ExecutionContext::new(None);
+    context.bind_prepared_account(account).unwrap();
+    let mut spec = ProcessSpec::from(&recipe);
+    spec.execution = Some(Arc::new(context));
+    std::fs::rename(&home, root.path().join("parked")).unwrap();
+    std::fs::create_dir(home).unwrap();
+
+    let Err(refusal) = spawn_provider(&spec, &AtomicBool::new(false), None, false) else {
+        panic!("provider started after its prepared account directory was replaced");
+    };
+    assert!(refusal.contains("account home changed after Resume"));
+}
+
 struct Echo;
 #[test]
 fn successful_history_retry_clears_its_error_but_preserves_unrelated_errors() {
