@@ -4215,7 +4215,6 @@ fn bounded_command_with_stderr(
         let start = Instant::now();
         let mut total = 0u64;
         let mut buffer = [0u8; 64 * 1024];
-        let mut eof = false;
         loop {
             if cancellation.cancelled() {
                 return Err(UpdateError::Cancelled);
@@ -4224,7 +4223,7 @@ fn bounded_command_with_stderr(
                 return Err(UpdateError::Timeout(operation));
             }
             match pipe.read(&mut buffer) {
-                Ok(0) => eof = true,
+                Ok(0) => (),
                 Ok(length) => {
                     total += length as u64;
                     if total > limit {
@@ -4233,16 +4232,33 @@ fn bounded_command_with_stderr(
                     file.write_all(&buffer[..length])?;
                     continue;
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let mut watched = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: the pipe owns fd and watched holds one pollfd.
+                    // Recheck cancellation and the deadline after a bounded wait.
+                    if unsafe { libc::poll(&mut watched, 1, 20) } < 0 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() != io::ErrorKind::Interrupted {
+                            return Err(error.into());
+                        }
+                    }
+                    continue;
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error.into()),
             }
-            if eof && let Some(status) = child.observed_exit_status()? {
+            if let Some(status) = child.observed_exit_status()? {
                 if !status.success() {
                     return Err(UpdateError::Exited { operation, status });
                 }
                 break;
             }
+            // Stdout reached EOF, but the child may still be running. A
+            // readability wait on a hung-up pipe would wake immediately.
             thread::sleep(Duration::from_millis(20));
         }
         let mut file = seal_file(file)?;
@@ -4935,9 +4951,9 @@ mod tests {
         not(any(target_os = "linux", target_os = "macos")),
         ignore = "self-update runs only on Linux and macOS"
     )]
-    fn bounded_stream_preserves_success_and_size_failure() {
+    fn bounded_stream_preserves_delayed_output_and_size_failure() {
         let mut file = bounded_command(
-            Command::new("/bin/sh").args(["-c", "printf fixture"]),
+            Command::new("/bin/sh").args(["-c", "printf fix; /bin/sleep 0.05; printf ture"]),
             "owned fixture",
             7,
             Duration::from_secs(2),
@@ -4958,6 +4974,24 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("size limit")
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos")),
+        ignore = "self-update runs only on Linux and macOS"
+    )]
+    fn bounded_stream_waits_for_delayed_exit_after_stdout_closes() {
+        let result = bounded_command(
+            Command::new("/bin/sh").args(["-c", "exec 1>&-; /bin/sleep 0.05; exit 7"]),
+            "closed stdout fixture",
+            1,
+            Duration::from_secs(2),
+            &CancellationToken::new(),
+        );
+        assert!(
+            matches!(result, Err(UpdateError::Exited { status, .. }) if status.code() == Some(7))
         );
     }
 
