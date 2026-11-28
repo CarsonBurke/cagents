@@ -364,7 +364,35 @@ class SmokeBoundary(unittest.TestCase):
         self.assertEqual(unexpected.read_text(), "preserve me\n")
         self.assertEqual(self.recorded(), [])
         unexpected.unlink()
-        for entry in (".lock", ".cagents-release-smoke-cache", "ubuntu-base.tar.gz"):
+        unrelated_lock = cache / ".lock"
+        unrelated_lock.write_text("unrelated lock data\n")
+        refused = self.invoke(PREPARE, ["--cache", str(cache)])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("unmarked nonempty", refused.stderr)
+        self.assertEqual(unrelated_lock.read_text(), "unrelated lock data\n")
+        unrelated_lock.unlink()
+        unrelated_lock.touch(mode=0o600)
+        marker = cache / ".cagents-release-smoke-cache"
+        marker.touch(mode=0o600)
+        for name, contents in (("unrelated", b"keep"), (marker.name + ".pending", b"wrong identity")):
+            with self.subTest(name=name):
+                extra = cache / name
+                extra.touch(mode=0o600)
+                extra.write_bytes(contents)
+                if name.endswith(".pending"):
+                    with unrelated_lock.open("r+") as stream:
+                        fcntl.flock(stream, fcntl.LOCK_EX)
+                        blocked = self.invoke(PREPARE, ["--cache", str(cache)])
+                        self.assertIn("another preparation owns this cache", blocked.stderr)
+                refused = self.invoke(PREPARE, ["--cache", str(cache)])
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("unmarked nonempty", refused.stderr)
+                self.assertEqual(extra.read_bytes(), contents)
+                self.assertEqual(marker.read_bytes(), b"")
+                extra.unlink()
+        marker.unlink()
+        unrelated_lock.unlink()
+        for entry in (".lock", marker.name, marker.name + ".pending", "ubuntu-base.tar.gz"):
             with self.subTest(entry=entry):
                 link = cache / entry
                 link.symlink_to(self.base / "base-sentinel")
@@ -375,6 +403,70 @@ class SmokeBoundary(unittest.TestCase):
         self.assertNotEqual(self.invoke(PREPARE, ["--cache", str(cache)]).returncode, 0)
         self.assertEqual(self.recorded(), [])
         self.assertFalse(self.network_calls.exists())
+
+    def test_preparation_recovers_interrupted_first_cache_publication(self):
+        for leftover, contents in (
+            (None, b""),
+            (".cagents-release-smoke-cache", b""),
+            (".cagents-release-smoke-cache.pending", SMOKE_CACHE_ID[:18].encode()),
+        ):
+            with self.subTest(leftover=leftover):
+                cache = self.directory / (leftover or "lock-only")
+                cache.mkdir(mode=0o700)
+                lock = cache / ".lock"
+                lock.touch(mode=0o600)
+                marker = cache / ".cagents-release-smoke-cache"
+                if leftover is not None:
+                    pending = cache / leftover
+                    pending.touch(mode=0o600)
+                    pending.write_bytes(contents)
+                self.network_calls.unlink(missing_ok=True)
+                arguments = ["--cache", str(cache)]
+
+                with lock.open("r+") as stream:
+                    fcntl.flock(stream, fcntl.LOCK_EX)
+                    blocked = self.invoke(PREPARE, arguments)
+                    self.assertNotEqual(blocked.returncode, 0)
+                    self.assertIn("another preparation owns this cache", blocked.stderr)
+                    self.assertEqual(marker.exists(), leftover == marker.name)
+                    self.assertFalse(self.network_calls.exists())
+
+                resumed = self.invoke(PREPARE, arguments)
+                # The offline downloader records entry to the next stage and stops.
+                self.assertEqual(resumed.returncode, 99, resumed.stderr)
+                self.assertEqual(marker.read_text(), SMOKE_CACHE_ID)
+                self.assertFalse((cache / (marker.name + ".pending")).exists())
+                self.assertEqual(self.network_calls.read_text(), "unexpected network\n")
+                self.assertEqual(self.recorded(), [])
+
+    def test_preparation_observes_a_writer_publishing_during_the_prelock_scan(self):
+        cache = self.directory / "parallel-smoke-cache"
+        cache.mkdir(mode=0o700)
+        marker = cache / ".cagents-release-smoke-cache"
+        hook = self.directory / "publish-before-cache-glob.bash"
+        # Complete the existing writer at the deterministic pre-lock glob boundary.
+        hook.write_text(
+            'shopt() {\n'
+            '  if [[ $* == "-s nullglob dotglob" && ! -e $FIXTURE_MARKER ]]; then\n'
+            '    printf "%s\\n" "$FIXTURE_CACHE_ID" > "$FIXTURE_MARKER.pending"\n'
+            '    mv -- "$FIXTURE_MARKER.pending" "$FIXTURE_MARKER"\n'
+            '    mkdir -- "${FIXTURE_MARKER%/*}/rootfs"\n'
+            '  fi\n'
+            '  builtin shopt "$@"\n'
+            '}\n'
+        )
+        with (cache / ".lock").open("w") as lock:
+            os.fchmod(lock.fileno(), 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            blocked = self.invoke(
+                PREPARE, ["--cache", str(cache)], BASH_ENV=str(hook),
+                FIXTURE_MARKER=str(marker), FIXTURE_CACHE_ID=SMOKE_CACHE_ID.rstrip("\n"),
+            )
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("another preparation owns this cache", blocked.stderr)
+        self.assertEqual(marker.read_text(), SMOKE_CACHE_ID)
+        self.assertFalse(self.network_calls.exists())
+        self.assertEqual(self.recorded(), [])
 
     def test_previous_runtime_cache_is_rejected_before_fetch_or_execution(self):
         cache = self.directory / "old-runtime-cache"
@@ -393,6 +485,7 @@ class SmokeBoundary(unittest.TestCase):
         result = self.invoke(PREPARE, ["--cache", str(cache)])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cache marker does not match", result.stderr)
+        self.assertFalse((cache / ".lock").exists())
         self.assertEqual(marker.read_text(), old)
         self.assertEqual(provision_marker.read_text(), old)
         self.assertEqual(sentinel.read_text(), "preserve\n")

@@ -40,18 +40,54 @@ for path in .lock .cagents-release-smoke-cache ubuntu-base.tar.gz; do
     [[ ! -L $CACHE/$path && ( ! -e $CACHE/$path || -f $CACHE/$path ) ]] \
         || fail "unsafe cache entry: $path"
 done
-if [[ -e $CACHE/.cagents-release-smoke-cache ]]; then
-    [[ $(cat "$CACHE/.cagents-release-smoke-cache") == "$CACHE_ID" ]] \
+lock=$CACHE/.lock
+marker=$CACHE/.cagents-release-smoke-cache
+pending_marker=$marker.pending
+first_preparation_only() (
+    shopt -s nullglob dotglob
+    for entry in "$CACHE"/*; do
+        case $entry in
+            "$lock"|"$marker"|"$pending_marker") ;;
+            *) return 1 ;;
+        esac
+        [[ -f $entry && ! -L $entry && $(stat -c '%u:%a:%h' -- "$entry") == "$CALLER_UID:600:1" ]] \
+            || return 1
+        [[ $entry == "$pending_marker" || ! -s $entry ]] || return 1
+    done
+    [[ ( ! -e $marker && ! -e $pending_marker ) || -e $lock ]]
+)
+pending_identity_matches() {
+    [[ -e $pending_marker ]] || return 0
+    # Read only after taking the lock. A stopped write can leave an identity prefix.
+    local size partial_identity=
+    size=$(stat -c %s -- "$pending_marker") || return 1
+    ((size <= ${#CACHE_ID} + 1)) || return 1
+    if IFS= read -r -d '' partial_identity < "$pending_marker"; then
+        return 1
+    fi
+    [[ ${#partial_identity} == "$size" && $CACHE_ID$'\n' == "$partial_identity"* ]]
+}
+cache_identity_matches() {
+    [[ -f $marker && ! -L $marker && $(cat -- "$marker") == "$CACHE_ID" ]]
+}
+# Keep foreign caches untouched before opening the lock. A writer can mark
+# its cache during the scan, so check for a matching identity again if it fails.
+if [[ -s $marker ]]; then
+    cache_identity_matches \
+        || fail 'cache marker does not match this runtime; use a different cache'
+elif ! first_preparation_only && ! cache_identity_matches; then
+    fail 'refusing to adopt an unmarked nonempty cache'
+fi
+exec 9>>"$lock"
+flock -n 9 || fail 'another preparation owns this cache'
+if [[ -s $marker ]]; then
+    cache_identity_matches \
         || fail 'cache marker does not match this runtime; use a different cache'
 else
-    shopt -s nullglob dotglob
-    entries=("$CACHE"/*)
-    ((${#entries[@]} == 0)) || fail 'refusing to adopt an unmarked nonempty cache'
-    shopt -u nullglob dotglob
+    first_preparation_only && pending_identity_matches || fail 'refusing to adopt an unmarked nonempty cache'
+    printf '%s\n' "$CACHE_ID" > "$pending_marker"
+    mv -T -- "$pending_marker" "$marker"
 fi
-exec 9>"$CACHE/.lock"
-flock -n 9 || fail 'another preparation owns this cache'
-printf '%s\n' "$CACHE_ID" > "$CACHE/.cagents-release-smoke-cache"
 # A previous preparation can leave its scratch tree if it was killed. Every
 # writer uses this lock, and smoke runs only read the published rootfs.
 (
