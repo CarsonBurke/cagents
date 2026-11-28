@@ -13987,8 +13987,9 @@ fn folder_projects_participate_in_workspace_history_alongside_git_and_channels()
 #[test]
 fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
     let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let loaded = load_project(&root, None, CancellationToken::default(), None).unwrap();
+    let root = directory.path().canonicalize().unwrap().join("directory");
+    std::fs::create_dir(&root).unwrap();
+    let loaded = load_project(&root, None, CancellationToken::default(), |_| None).unwrap();
     assert_eq!(loaded.project.kind, ProjectKind::Folder);
     assert!(loaded.repository.is_none());
     assert!(loaded.worktrees.is_empty());
@@ -14026,16 +14027,21 @@ fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
 
     std::fs::create_dir(root.join(".git")).unwrap();
     std::fs::write(root.join(".git/HEAD"), "invalid ref\n").unwrap();
+    let alias = directory.path().join("alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
     let refreshed = load_project(
-        &root,
+        &alias,
         Some(project),
         CancellationToken::default(),
-        Some(ProjectKind::Folder),
+        |canonical| {
+            assert_eq!(canonical, root);
+            Some(ProjectKind::Folder)
+        },
     )
     .unwrap();
     assert_eq!(refreshed.project.kind, ProjectKind::Folder);
     assert_eq!(refreshed.project.repository, root);
-    assert!(load_project(&root, None, CancellationToken::default(), None).is_err());
+    assert!(load_project(&root, None, CancellationToken::default(), |_| None).is_err());
 }
 
 #[test]
