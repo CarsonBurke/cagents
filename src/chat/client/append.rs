@@ -1,4 +1,4 @@
-//! Bounded local proof of append-only lineage between immutable item versions.
+//! Bounded local proof of append and observation-time lineage between item versions.
 //! Only validated wire append operations create edges. Weak pointers prevent
 //! retained transcript bodies, and keep pointer identities immune to reuse.
 use super::super::{
@@ -10,14 +10,28 @@ use std::sync::{Arc, Weak};
 
 const LIMIT: usize = 256;
 
-type Candidate = (Weak<Item>, Option<String>, String);
+type Edge = (Weak<Item>, Weak<Item>);
+
+pub(super) struct Candidate {
+    old: Weak<Item>,
+    old_index: usize,
+    child: Option<String>,
+    id: String,
+    text_append: bool,
+    timestamp_only: bool,
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Lineage {
-    edges: VecDeque<(Weak<Item>, Weak<Item>)>,
+    edges: VecDeque<Edge>,
+    timestamps: VecDeque<Edge>,
 }
 
-fn item<'a>(snapshot: &'a Snapshot, child: Option<&str>, id: &str) -> Option<&'a Arc<Item>> {
+fn item<'a>(
+    snapshot: &'a Snapshot,
+    child: Option<&str>,
+    id: &str,
+) -> Option<(usize, &'a Arc<Item>)> {
     let items = match child {
         Some(child) => {
             &snapshot
@@ -28,18 +42,40 @@ fn item<'a>(snapshot: &'a Snapshot, child: Option<&str>, id: &str) -> Option<&'a
         }
         None => &snapshot.items,
     };
-    items.iter().find(|item| item.id == id)
+    items.iter().enumerate().find(|(_, item)| item.id == id)
+}
+
+fn copy_source<'a>(
+    snapshot: &'a Snapshot,
+    child: Option<&str>,
+    index: usize,
+) -> Option<&'a TextCopySource> {
+    let sources = &snapshot.text_copy_sources;
+    match child {
+        Some(child) => sources.children.get(child)?,
+        None => &sources.conversation,
+    }
+    .get(index)?
+    .as_ref()
+}
+
+fn record_edge(edges: &mut VecDeque<Edge>, old: Weak<Item>, next: &Arc<Item>) {
+    if edges.len() == LIMIT {
+        edges.pop_front();
+    }
+    edges.push_back((old, Arc::downgrade(next)));
 }
 
 impl Lineage {
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.edges.is_empty()
+        self.edges.is_empty() && self.timestamps.is_empty()
     }
 
     #[cfg(test)]
     pub(super) fn clear(&mut self) {
         self.edges.clear();
+        self.timestamps.clear();
     }
 
     pub fn candidates(update: &Presentation, previous: &Snapshot) -> Vec<Candidate> {
@@ -47,21 +83,30 @@ impl Lineage {
             changes
                 .iter()
                 .filter_map(|change| {
-                    let ItemChange::Append { item: next, .. } = change else {
+                    let ItemChange::Append {
+                        item: next, suffix, ..
+                    } = change
+                    else {
                         return None;
                     };
-                    let old = item(previous, child, &next.id)?;
+                    let (old_index, old) = item(previous, child, &next.id)?;
                     // The UI markdown cache only consumes Text append proofs.
-                    matches!(
+                    let text_append = matches!(
                         (&old.content, &next.content),
                         (ItemContent::Text { .. }, ItemContent::Text { .. })
-                    )
-                    .then(|| {
-                        (
-                            Arc::downgrade(old),
-                            child.map(str::to_owned),
-                            next.id.clone(),
-                        )
+                    );
+                    let timestamp_only = suffix.is_empty()
+                        && old.at != next.at
+                        && old.started_at == next.started_at
+                        && old.role == next.role
+                        && TranscriptPart::parse(&next.id).is_none();
+                    (text_append || timestamp_only).then(|| Candidate {
+                        old: Arc::downgrade(old),
+                        old_index,
+                        child: child.map(str::to_owned),
+                        id: next.id.clone(),
+                        text_append,
+                        timestamp_only,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -74,13 +119,28 @@ impl Lineage {
     }
 
     /// Call only after Presentation::apply accepted the complete transaction.
-    pub fn record(&mut self, candidates: Vec<Candidate>, next: &Snapshot) {
-        for (old, child, id) in candidates {
-            if let Some(next) = item(next, child.as_deref(), &id) {
-                if self.edges.len() == LIMIT {
-                    self.edges.pop_front();
-                }
-                self.edges.push_back((old, Arc::downgrade(next)));
+    pub fn record(&mut self, candidates: Vec<Candidate>, previous: &Snapshot, next: &Snapshot) {
+        for candidate in candidates {
+            let child = candidate.child.as_deref();
+            let Some((index, item)) = item(next, child, &candidate.id) else {
+                continue;
+            };
+            // An empty append also carries tool status, input and other
+            // metadata. Compare the validated immutable items on the reader
+            // thread before a retained UI action may inherit its authority.
+            if candidate.timestamp_only
+                && previous.session_id == next.session_id
+                && copy_source(previous, child, candidate.old_index)
+                    == copy_source(next, child, index)
+                && candidate
+                    .old
+                    .upgrade()
+                    .is_some_and(|old| old.content == item.content)
+            {
+                record_edge(&mut self.timestamps, candidate.old.clone(), item);
+            }
+            if candidate.text_append {
+                record_edge(&mut self.edges, candidate.old, item);
             }
         }
     }
@@ -153,12 +213,7 @@ impl Lineage {
                         if a == b && x == y && after.len() > before.len()
                             && after.starts_with(before.as_str()));
                 if grew {
-                    if edges.edges.len() == LIMIT {
-                        edges.edges.pop_front();
-                    }
-                    edges
-                        .edges
-                        .push_back((Arc::downgrade(old), Arc::downgrade(item)));
+                    record_edge(&mut edges.edges, Arc::downgrade(old), item);
                 }
             }
         }
@@ -185,9 +240,17 @@ impl Lineage {
     }
 
     pub fn proves(&self, previous: &Arc<Item>, current: &Arc<Item>) -> bool {
+        Self::connects(&self.edges, previous, current)
+    }
+
+    pub fn proves_timestamp(&self, previous: &Arc<Item>, current: &Arc<Item>) -> bool {
+        Self::connects(&self.timestamps, previous, current)
+    }
+
+    fn connects(edges: &VecDeque<Edge>, previous: &Arc<Item>, current: &Arc<Item>) -> bool {
         let mut cursor = Arc::downgrade(previous);
         let target = Arc::downgrade(current);
-        for (old, next) in &self.edges {
+        for (old, next) in edges {
             if !Weak::ptr_eq(old, &cursor) {
                 continue;
             }
@@ -318,7 +381,7 @@ mod tests {
         let candidates = Lineage::candidates(&update, &previous);
         let next = update.apply(&previous).unwrap();
         let mut lineage = Lineage::default();
-        lineage.record(candidates, &next);
+        lineage.record(candidates, &previous, &next);
         assert!(lineage.proves(&first, &next.items[0]));
         let rewrite = Presentation {
             base_generation: 4,
@@ -334,8 +397,57 @@ mod tests {
         let candidates = Lineage::candidates(&rewrite, &next);
         assert!(candidates.is_empty());
         let rewritten = rewrite.apply(&next).unwrap();
-        lineage.record(candidates, &rewritten);
+        lineage.record(candidates, &next, &rewritten);
         assert!(!lineage.proves(&first, &rewritten.items[0]));
+    }
+
+    #[test]
+    fn timestamp_proof_survives_coalescing_but_ends_at_a_rewrite_or_removal() {
+        let mut lineage = Lineage::default();
+        let first = text("original");
+        let previous = Snapshot {
+            items: vec![first.clone()],
+            ..Snapshot::default()
+        };
+        let mut apply = |previous: &Snapshot, next: Option<Item>| {
+            let update = Presentation {
+                base_generation: previous.generation,
+                file_changes_unchanged: true,
+                metadata: Snapshot {
+                    generation: previous.generation + 1,
+                    ..Snapshot::default()
+                },
+                order: next.iter().map(|item| item.id.clone()).collect(),
+                children: vec![],
+                changes: next
+                    .iter()
+                    .map(|item| ItemChange::between(previous.items.first().map(Arc::as_ref), item))
+                    .collect(),
+            };
+            let candidates = Lineage::candidates(&update, previous);
+            let next = update.apply(previous).unwrap();
+            lineage.record(candidates, previous, &next);
+            next
+        };
+        let update_at = |previous: &Snapshot, at| Item {
+            at: Some(at),
+            ..previous.items[0].as_ref().clone()
+        };
+        let first_observation = apply(&previous, Some(update_at(&previous, 100)));
+        let second_observation =
+            apply(&first_observation, Some(update_at(&first_observation, 200)));
+        let mut rewritten = update_at(&second_observation, 250);
+        // This still has an empty append suffix, but its rendering changed.
+        let ItemContent::Text { thinking, .. } = &mut rewritten.content else {
+            unreachable!()
+        };
+        *thinking = true;
+        let rewrite = apply(&second_observation, Some(rewritten));
+        let removed = apply(&second_observation, None);
+        let reinserted = apply(&removed, Some(update_at(&second_observation, 300)));
+        assert!(lineage.proves_timestamp(&first, &second_observation.items[0]));
+        assert!(!lineage.proves_timestamp(&first, &rewrite.items[0]));
+        assert!(!lineage.proves_timestamp(&first, &reinserted.items[0]));
     }
 
     #[test]
@@ -349,9 +461,10 @@ mod tests {
                 items: vec![next.clone()],
                 ..Snapshot::default()
             };
-            lineage.record(
-                vec![(Arc::downgrade(&last), None, "answer".into())],
-                &snapshot,
+            record_edge(
+                &mut lineage.edges,
+                Arc::downgrade(&last),
+                &snapshot.items[0],
             );
             last = next;
         }

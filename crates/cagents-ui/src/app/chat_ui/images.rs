@@ -1374,16 +1374,17 @@ impl Gallery {
                 .map(run_for)
                 .find(|run| !run.is_empty())
                 .unwrap_or_default();
-            let before =
-                rest.iter()
-                    .filter(|item| {
-                        old[..self.selected].iter().flatten().any(|entry| {
-                            entry.row.as_ref().is_some_and(|row| {
-                                row.is(item, runtime.selected_subagent.as_deref())
-                            })
-                        })
+            let before = rest
+                .iter()
+                .filter(|item| {
+                    old[..self.selected].iter().flatten().any(|entry| {
+                        entry
+                            .row
+                            .as_ref()
+                            .is_some_and(|row| runtime.owns_row(row, item))
                     })
-                    .count();
+                })
+                .count();
             for (index, item) in rest.into_iter().enumerate() {
                 if index == before {
                     self.selected = entries.len();
@@ -1400,7 +1401,7 @@ impl Gallery {
                 if shown
                     .as_ref()
                     .and_then(|entry| entry.row.as_ref())
-                    .is_some_and(|row| row.is(item, runtime.selected_subagent.as_deref()))
+                    .is_some_and(|row| runtime.owns_row(row, item))
                 {
                     self.selected = entries.len();
                     let mut entry = shown.take();

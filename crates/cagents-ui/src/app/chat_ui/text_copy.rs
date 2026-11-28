@@ -64,7 +64,7 @@ impl CopyKey {
                 if row.test_by_id {
                     return row.id == item.id;
                 }
-                row.is(item, runtime.selected_subagent.as_deref())
+                runtime.owns_row(row, item)
             }
             #[cfg(test)]
             Self::Item(id) | Self::Block(id, _) => {
