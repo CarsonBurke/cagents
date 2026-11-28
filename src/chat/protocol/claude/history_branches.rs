@@ -523,6 +523,22 @@ pub(super) fn index_activity(
                 .map(|node| node.range.0),
         );
     }
+    let follows_call_in_turn = |frame: &serde_json::Value, call, offset| {
+        let Some(parent) = frame["parentUuid"].as_str().and_then(|id| nodes.get(id)) else {
+            return turn_boundaries.range(call..offset).next().is_none();
+        };
+        let mut cursor = Some(parent);
+        while let Some(node) = cursor.filter(|node| !node.turn_boundary) {
+            if node.range.0 == call {
+                return true;
+            }
+            cursor = node
+                .original_parent()
+                .and_then(|id| nodes.get(id))
+                .filter(|parent| parent.first_order < node.first_order);
+        }
+        false
+    };
     let mut ended = HashMap::new();
     let mut warned = HashSet::new();
     for (offset, notice) in updates {
@@ -660,7 +676,7 @@ pub(super) fn index_activity(
                     if let Some(call) = starts_pending_at_stop.remove(&identity)
                         && call < offset
                         && ended.get(&identity) == Some(&ToolStatus::Stopped)
-                        && turn_boundaries.range(call..offset).next().is_none()
+                        && follows_call_in_turn(&frame, call, offset)
                     {
                         continue;
                     }

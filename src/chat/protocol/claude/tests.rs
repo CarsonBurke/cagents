@@ -15558,6 +15558,7 @@ fn a_saved_stop_respects_a_scheduled_turn_boundary_and_sibling_branch() {
         json!({"type":"user","uuid":"timer","parentUuid":"before-timer","isMeta":true,
             "promptSource":"system","turnOrigin":"scheduled","message":{"content":"Scheduled wakeup"}}),
         agent,
+        json!({"type":"user","uuid":"sibling-prompt","parentUuid":"root","message":{"content":"Branch elsewhere"}}),
         json!({"type":"system","subtype":"task_started","uuid":"agent-started",
             "parentUuid":"stopped","task_id":"agent-task","tool_use_id":"stopped"}),
         call("sibling", "root"),
