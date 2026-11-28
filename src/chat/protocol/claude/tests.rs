@@ -15522,15 +15522,11 @@ fn a_saved_stop_settles_only_its_tools_across_older_pages() {
         }
         if !history_only {
             assert_eq!(
-                adapter.tools[&ScopedId::new(None, "active")]
-                    .content
-                    .status(),
+                adapter.tools[&ScopedId::new(None, "active")].status,
                 Some(ToolStatus::Running)
             );
             assert_eq!(
-                adapter.tools[&ScopedId::new(None, "active-denied")]
-                    .content
-                    .status(),
+                adapter.tools[&ScopedId::new(None, "active-denied")].status,
                 Some(ToolStatus::Denied)
             );
             let live_stop = adapter
