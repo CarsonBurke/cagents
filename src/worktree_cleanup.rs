@@ -428,6 +428,28 @@ impl Protection {
         self._locks.len() + self._directories.len()
     }
 
+    #[cfg(feature = "ui")]
+    fn retain_displaced_directory(&mut self, mut previous: Self) {
+        use std::os::unix::fs::MetadataExt;
+        let same_directories =
+            self._directories.len() == previous._directories.len()
+                && self._directories.iter().zip(&previous._directories).all(
+                    |(current, previous)| {
+                        let (Ok(current), Ok(previous)) = (current.metadata(), previous.metadata())
+                        else {
+                            return false;
+                        };
+                        (current.dev(), current.ino()) == (previous.dev(), previous.ino())
+                    },
+                );
+        if !same_directories {
+            // An editor can still be using a directory moved away from its
+            // admitted pathname. Keep its original leases with that scope.
+            self._locks.append(&mut previous._locks);
+            self._directories.append(&mut previous._directories);
+        }
+    }
+
     /// Worker-side proof that this already-acquired lease protects the exact
     /// model-open root; lexical path equality is insufficient after replacement.
     pub(crate) fn protects_root(&self, root: &crate::fs_safety::Root) -> io::Result<bool> {
@@ -860,9 +882,12 @@ impl WindowProtections {
             }
         }
         let mut paths = Vec::with_capacity(leases.len());
-        for (path, prepared) in leases {
-            // Restoring the current scope may have acquired its explicit
-            // admission lease already. Keep it until the new lease is held.
+        for (path, mut prepared) in leases {
+            // Restoring the current scope may have admitted a different
+            // directory at the same path before preparation began.
+            if let Some(previous) = self.directories.remove(&path) {
+                prepared.lease.retain_displaced_directory(previous);
+            }
             self.directories.insert(path.clone(), prepared.lease);
             paths.push(path);
         }
@@ -1057,6 +1082,7 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let runtime = fixture.path().canonicalize().unwrap();
         let selected = runtime.join("selected");
+        let moved = runtime.join("moved");
         let restored = runtime.join("restored");
         std::fs::create_dir(&selected).unwrap();
         std::fs::create_dir(&restored).unwrap();
@@ -1064,6 +1090,8 @@ mod tests {
         protections.use_fixture_runtime(runtime.clone());
         protections.protect_next(&selected).unwrap();
         assert!(protections.protects_path(&selected, &selected));
+        std::fs::rename(&selected, &moved).unwrap();
+        std::fs::create_dir(&selected).unwrap();
         let read = InitialWindowProtection::read_in_runtime(
             BTreeSet::from([selected.clone(), restored.clone()]),
             &runtime,
@@ -1073,7 +1101,7 @@ mod tests {
         assert!(
             protections
                 .install_initial_sync_with(read, || {
-                    for path in [&selected, &restored] {
+                    for path in [&selected, &moved, &restored] {
                         assert!(
                             acquire(&runtime, path, true)
                                 .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
@@ -1085,6 +1113,10 @@ mod tests {
         );
         assert!(protections.ready.is_some());
         assert!(protections.protects_path(&restored, &restored));
+        assert!(
+            acquire(&runtime, &moved, true)
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        );
     }
 
     #[cfg(feature = "ui")]
