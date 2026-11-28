@@ -770,7 +770,7 @@ mod tests {
             at("brain/0ab4e7b5-91eb-4a02-981a-0190827ccaa1"),
         )
         .unwrap();
-        forget(data.path());
+        forget(&Root::open_local(data.path()).unwrap()).unwrap();
         let left = |directory: &str| {
             let mut names = std::fs::read_dir(at(directory))
                 .unwrap()
