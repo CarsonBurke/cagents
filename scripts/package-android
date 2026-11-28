@@ -226,9 +226,9 @@ def stage(directory: Path, output: Path, version: str, commit: str):
     assets = (apk_name(version), ALIAS, CHECKSUMS)
     if any(os.path.lexists(output / name) for name in assets):
         raise Refused("the release bundle already contains Android assets")
-    # Verify the copied bytes, so an interrupted or concurrent transfer
-    # cannot leave a bundle with files from two builds.
-    with tempfile.TemporaryDirectory(prefix=".android-", dir=output.parent) as temporary:
+    # Verify a private copy on the destination filesystem, then link each
+    # verified file into place without replacing anything already there.
+    with tempfile.TemporaryDirectory(prefix=".android-", dir=output) as temporary:
         snapshot = Path(temporary)
         for name in (*assets, RECEIPT):
             plain_file(directory / name)
@@ -236,8 +236,22 @@ def stage(directory: Path, output: Path, version: str, commit: str):
         if (snapshot / RECEIPT).read_bytes() != receipt(snapshot, commit).encode("ascii"):
             raise Refused("Android build receipt does not match the source commit and checksums")
         verify_assets(snapshot, version, expected_signer())
-        for name in assets:
-            (snapshot / name).rename(output / name)
+        linked = []
+        try:
+            for name in assets:
+                os.link(snapshot / name, output / name)
+                linked.append(name)
+        except OSError as error:
+            for created in reversed(linked):
+                destination = output / created
+                try:
+                    if os.path.samestat(destination.lstat(), (snapshot / created).stat()):
+                        destination.unlink()
+                except FileNotFoundError:
+                    pass
+            if isinstance(error, FileExistsError):
+                raise Refused(f"the release bundle already contains Android asset {name}") from error
+            raise
 
 
 def main() -> int:

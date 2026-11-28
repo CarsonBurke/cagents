@@ -46,6 +46,9 @@ if [[ $1 == sign ]]; then
     printf 'fixture-signed' > "${13}"
 else
     [[ $* == "verify -Werr --print-certs "* && "$(cat "$4")" == fixture-signed ]]
+    if [[ -v FIXTURE_LATE_ALIAS ]]; then
+        printf 'other producer' > "$FIXTURE_LATE_ALIAS"
+    fi
     printf 'Signer #1 certificate DN: %s\n' "${FIXTURE_DN:-CN=Fixture}"
     printf 'Signer #1 certificate SHA-256 digest: %s\n' "$FIXTURE_PIN"
 fi
@@ -227,6 +230,27 @@ class PackageAndroid(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({path.name for path in bundle.iterdir()}, {APK, ALIAS, CHECKSUMS})
         self.assert_refused(self.run_package(*arguments, self.commit), "already contains Android assets")
+
+    def test_staging_preserves_an_alias_created_during_verification(self):
+        result = self.build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bundle = self.root / "bundle"
+        bundle.mkdir()
+        alias = bundle / ALIAS
+        arguments = ("stage", "--dir", str(self.output), "--output", str(bundle),
+                     "--version", VERSION, "--source-commit", self.commit)
+        self.env["FIXTURE_LATE_ALIAS"] = str(alias)
+
+        self.assert_refused(self.run_package(*arguments), "already contains Android asset")
+        self.assertEqual(alias.read_text(), "other producer")
+        self.assertEqual(list(bundle.iterdir()), [alias])
+
+        del self.env["FIXTURE_LATE_ALIAS"]
+        alias.unlink()
+        result = self.run_package(*arguments)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({path.name for path in bundle.iterdir()}, {APK, ALIAS, CHECKSUMS})
+        self.assertEqual(alias.read_bytes(), (self.output / ALIAS).read_bytes())
 
 
 if __name__ == "__main__":
