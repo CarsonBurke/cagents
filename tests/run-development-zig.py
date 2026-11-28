@@ -5,6 +5,8 @@ up-to-date build, without building the app."""
 import fcntl
 import importlib.util
 import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 import shutil
 import signal
@@ -918,6 +920,30 @@ exit 83
         self.ancestor_config.parent.mkdir(exist_ok=True)
         self.ancestor_config.write_text("[build]\n")
 
+    @contextmanager
+    def overlapping_launches(self, *release_paths):
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            def launch(release=None):
+                environment = self.env.copy()
+                if release is not None:
+                    environment["FAKE_BUILD_RELEASE"] = str(release)
+                # A launch can span more than one of the test's waits.
+                return workers.submit(
+                    subprocess.run, [str(self.runner), "--browserless"], cwd=self.root,
+                    env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                    text=True, timeout=3 * HANG_GUARD,
+                )
+
+            try:
+                yield launch
+            finally:
+                # Let every launch finish before the executor joins its workers.
+                for release in release_paths:
+                    release.touch()
+
+    def started_launches(self):
+        return len(list((self.target / "dev-runtime").glob(".run-development-started.??????")))
+
     def test_overlapping_launches_record_their_own_start(self):
         """An edit made while one launch builds is not hidden by a second
         launch that started later."""
@@ -926,38 +952,44 @@ exit 83
         # Each build waits for its release, so the edit lands during the first
         # and the second has recorded nothing when the third decides.
         first_release, second_release = self.root / "release-first", self.root / "release-second"
-        self.addCleanup(second_release.touch)
-        self.addCleanup(first_release.touch)
-        first = subprocess.Popen(
-            [str(self.runner), "--browserless"], cwd=self.root,
-            env=self.env | {"FAKE_BUILD_RELEASE": str(first_release)},
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-        )
-        wait_until(self.cargo_calls.exists, "the first launch never built")
-        self.source.write_text("fn main() { edited }\n")
-        second = subprocess.Popen(
-            [str(self.runner), "--browserless"], cwd=self.root,
-            env=self.env | {"FAKE_BUILD_RELEASE": str(second_release)},
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-        )
-        first_release.touch()
-        self.assertEqual(first.wait(timeout=HANG_GUARD), 0, first.stderr.read())
-        third = subprocess.Popen(
-            [str(self.runner), "--browserless"], cwd=self.root, env=self.env,
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-        )
-        # The third queues behind the held second build once it has decided to
-        # build: its start stamp beside the second's. Skipping would end it.
-        started = lambda: len(list((self.target / "dev-runtime").glob(".run-development-started.??????")))
-        wait_until(lambda: started() == 2 or third.poll() is not None, "the third launch never decided")
-        second_release.touch()
-        _, third_stderr = third.communicate(timeout=HANG_GUARD)
-        self.assertEqual(third.returncode, 0, third_stderr)
-        self.assertNotIn("skipping the build", third_stderr,
-                         "a launch skipped the build after an edit made during one")
-        self.assertEqual(second.wait(timeout=HANG_GUARD), 0, second.stderr.read())
+        with self.overlapping_launches(first_release, second_release) as launch:
+            first = launch(first_release)
+            wait_until(self.cargo_calls.exists, "the first launch never built")
+            self.source.write_text("fn main() { edited }\n")
+            second = launch(second_release)
+            wait_until(lambda: self.started_launches() == 2, "the second launch never queued")
+            first_release.touch()
+            result = first.result(timeout=HANG_GUARD)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            third = launch()
+            # The third queues behind the held second build once it has decided
+            # to build. Skipping would end its launch instead.
+            wait_until(lambda: self.started_launches() == 2 or third.done(),
+                       "the third launch never decided")
+            second_release.touch()
+            result = third.result(timeout=HANG_GUARD)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("skipping the build", result.stderr,
+                             "a launch skipped the build after an edit made during one")
+            result = second.result(timeout=HANG_GUARD)
+            self.assertEqual(result.returncode, 0, result.stderr)
         self.cargo_calls.unlink()
         self.assert_skipped("--browserless")
+
+    def test_overlapping_launches_finish_when_the_test_exits_early(self):
+        first_release = self.root / "release-first"
+        second_release = self.root / "release-second"
+        with self.assertRaisesRegex(AssertionError, "simulated test failure"):
+            with self.overlapping_launches(first_release, second_release) as launch:
+                first = launch(first_release)
+                wait_until(self.cargo_calls.exists, "the first launch never built")
+                second = launch(second_release)
+                wait_until(lambda: self.started_launches() == 2, "the second launch never queued")
+                self.fail("simulated test failure")
+        for pending in (first, second):
+            self.assertTrue(pending.done(), "a launch outlived the fixture")
+            result = pending.result()
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_failed_build_leaves_no_record(self):
         self.assert_built("--browserless")
