@@ -20,7 +20,9 @@ use tokio::{
 use super::{PTY_READ_SIZE, PtyMessage, holder::PtyMaster};
 
 thread_local! {
-    static BUFFER: RefCell<[u8; PTY_READ_SIZE]> = const { RefCell::new([0; PTY_READ_SIZE]) };
+    // A static array would put the entire scratch buffer in every thread's
+    // TLS block, including threads that never read a PTY.
+    static BUFFER: RefCell<Vec<u8>> = RefCell::new(vec![0; PTY_READ_SIZE]);
 }
 
 pub(super) struct Reader {
