@@ -148,6 +148,7 @@ else
     if [[ -e $binaries/cagents-dictate || -L $binaries/cagents-dictate ]]; then
         executables+=(cagents-dictate)
     fi
+    payload=("${executables[@]}")
     if [[ $product == cagents && $CAGENTS_SMOKE_BUNDLED_EDITOR == 1 ]]; then
         executables+=(ceditor)
         editor_command=$binaries/ceditor
@@ -232,7 +233,7 @@ if [[ -n $daemon_cli ]]; then
 fi
 if [[ $product != ceditor ]]; then
     # Hash the actual shipped executables before removing the package.
-    (cd "$binaries" && sha256sum -- cagents cagents-ui cagentsd) > /tmp/payload.sha256
+    (cd "$binaries" && sha256sum -- "${payload[@]}") > /tmp/payload.sha256
 fi
 case $artifact in
     *.deb)

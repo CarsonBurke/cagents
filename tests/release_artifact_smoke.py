@@ -78,8 +78,11 @@ class SmokeBoundary(unittest.TestCase):
             f"if artifact in {ARTIFACTS[:4]!r} and artifact!=os.environ.get('SMOKE_CONTRACT_NO_PAYLOAD'):\n"
             "    letter='b' if artifact.startswith('cagents-browserless') else 'a'\n"
             "    daemon='c' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_DAEMON') else letter\n"
-            "    pathlib.Path(scratch, 'payload.sha256').write_text(\n"
-            "        f'{letter * 64}  cagents\\n{letter * 64}  cagents-ui\\n{daemon * 64}  cagentsd\\n')\n"
+            "    report=f'{letter * 64}  cagents\\n{letter * 64}  cagents-ui\\n{daemon * 64}  cagentsd\\n'\n"
+            "    if os.environ.get('SMOKE_CONTRACT_NO_DICTATE') not in ('all', artifact):\n"
+            "        helper='d' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_DICTATE') else letter\n"
+            "        report+=f'{helper * 64}  cagents-dictate\\n'\n"
+            "    pathlib.Path(scratch, 'payload.sha256').write_text(report)\n"
             "sys.exit(17 if artifact==os.environ.get('SMOKE_CONTRACT_FAIL_ARTIFACT') else 0)\n"
         )
         boundary.chmod(0o755)
@@ -278,9 +281,19 @@ class SmokeBoundary(unittest.TestCase):
                 self.assertNotIn(f"Artifact smoke passed: {portable}\n", result.stdout)
                 self.assert_clean()
 
+    def test_portable_and_debian_packages_must_agree_on_the_optional_dictation_helper(self):
+        debian, portable = ARTIFACTS[1], ARTIFACTS[3]
+        for fault in ("SMOKE_CONTRACT_OTHER_DICTATE", "SMOKE_CONTRACT_NO_DICTATE"):
+            with self.subTest(fault=fault):
+                result = self.invoke(**{fault: portable})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{portable} ships different executable bytes from {debian}", result.stderr)
+                self.assert_clean()
+
     def test_legacy_layout_smokes_all_artifacts_without_full_package_editor_digests(self):
         result = self.invoke(arguments=["--dist", str(self.dist), "--version", VERSION,
-                                        "--rootfs", str(self.base), "--legacy-editor-layout"])
+                                        "--rootfs", str(self.base), "--legacy-editor-layout"],
+                             SMOKE_CONTRACT_NO_DICTATE="all")
         self.assertEqual(result.returncode, 0, result.stderr)
         for artifact in ARTIFACTS:
             self.assertIn(f"Artifact smoke passed: {artifact}\n", result.stdout)
