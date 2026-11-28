@@ -1808,20 +1808,75 @@ fi
 if [ -e "$PREFIX" ] && [ ! -d "$PREFIX" ]; then
     fail "installation root is not a directory: $PREFIX"
 fi
-if [ -d "$PREFIX" ] && [ ! -e "$PREFIX/.cagents-install-root" ]; then
-    if [ -n "$(find "$PREFIX" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
-        fail "refusing to use non-empty unowned directory $PREFIX"
+INSTALL_ROOT_MARKER=$PREFIX/.cagents-install-root
+INSTALL_ROOT_TEXT='cagents install root'
+
+# An interrupted marker write leaves a private file containing at most
+# the expected bytes. Recover it only before publishing any install files.
+recoverable_install_root_marker() {
+    install_marker_bytes=$(find "$1" -maxdepth 0 -type f -uid "$(id -u)" -links 1 -perm 0600 -printf '%s') \
+        || return 1
+    [ -n "$install_marker_bytes" ] && [ "$install_marker_bytes" -le "$((${#INSTALL_ROOT_TEXT} + 1))" ] \
+        || return 1
+    # Keep any trailing newline and reject bytes the shell could not retain.
+    install_marker_partial=$(cat "$1" && printf .) || return 1
+    install_marker_partial=${install_marker_partial%.}
+    [ "${#install_marker_partial}" -eq "$install_marker_bytes" ] || return 1
+    case "$INSTALL_ROOT_TEXT
+" in "$install_marker_partial"*) return 0 ;; esac
+    return 1
+}
+
+root_owned=0
+if [ -e "$INSTALL_ROOT_MARKER" ] || [ -L "$INSTALL_ROOT_MARKER" ]; then
+    [ -f "$INSTALL_ROOT_MARKER" ] && [ ! -L "$INSTALL_ROOT_MARKER" ] \
+        || fail "unsafe installation marker at $PREFIX"
+    if [ "$(cat "$INSTALL_ROOT_MARKER")" = "$INSTALL_ROOT_TEXT" ]; then
+        root_owned=1
+    else
+        recoverable_install_root_marker "$INSTALL_ROOT_MARKER" \
+            || fail "unrecognized installation marker at $PREFIX"
     fi
 fi
-mkdir -p "$PREFIX"
-if [ -e "$PREFIX/.cagents-install-root" ]; then
-    [ -f "$PREFIX/.cagents-install-root" ] && [ ! -L "$PREFIX/.cagents-install-root" ] \
-        || fail "unsafe installation marker at $PREFIX"
-    [ "$(cat "$PREFIX/.cagents-install-root")" = 'cagents install root' ] \
-        || fail "unrecognized installation marker at $PREFIX"
-else
-    printf '%s\n' 'cagents install root' > "$PREFIX/.cagents-install-root"
+if [ "$root_owned" -eq 0 ]; then
+    if [ -d "$PREFIX" ]; then
+        entries=$(find "$PREFIX" -mindepth 1 -maxdepth 1 \
+            ! -name "${INSTALL_ROOT_MARKER##*/}" ! -name "${INSTALL_ROOT_MARKER##*/}.pending.??????" -print -quit) \
+            || fail "cannot inspect $PREFIX"
+        [ -z "$entries" ] || fail "refusing to use non-empty unowned directory $PREFIX"
+    fi
+    mkdir -p "$PREFIX"
+    [ "$(find "$PREFIX" -maxdepth 0 -type d -uid "$(id -u)" ! -perm /022 -print)" = "$PREFIX" ] \
+        || fail "refusing to initialize an installation marker in a directory you do not privately own"
+    for pending_marker in "$INSTALL_ROOT_MARKER".pending.??????; do
+        [ -e "$pending_marker" ] || [ -L "$pending_marker" ] || continue
+        if ! recoverable_install_root_marker "$pending_marker"; then
+            [ ! -e "$pending_marker" ] && [ ! -L "$pending_marker" ] \
+                || fail "unsafe pending installation marker at $PREFIX"
+        fi
+    done
+    # Separate installer runtimes can share a prefix. Write and rename a
+    # private path so one can never publish another installer's partial write.
+    install_marker_temp=$(mktemp "$INSTALL_ROOT_MARKER.pending.XXXXXX") \
+        || fail "cannot stage the installation marker at $PREFIX"
+    printf '%s\n' "$INSTALL_ROOT_TEXT" > "$install_marker_temp" \
+        || fail "cannot write the installation marker at $PREFIX"
+    if ! mv -Tf "$install_marker_temp" "$INSTALL_ROOT_MARKER"; then
+        [ ! -e "$install_marker_temp" ] && [ ! -L "$install_marker_temp" ] \
+            && [ -f "$INSTALL_ROOT_MARKER" ] && [ ! -L "$INSTALL_ROOT_MARKER" ] \
+            && [ "$(cat "$INSTALL_ROOT_MARKER")" = "$INSTALL_ROOT_TEXT" ] \
+            || fail "cannot publish the installation marker at $PREFIX"
+    fi
 fi
+# A retry can find the canonical marker already published. Collect only
+# the installer's own temporary marker bytes in a private prefix.
+for pending_marker in "$INSTALL_ROOT_MARKER".pending.??????; do
+    [ -e "$pending_marker" ] || continue
+    [ "$(find "$PREFIX" -maxdepth 0 -type d -uid "$(id -u)" ! -perm /022 -print)" = "$PREFIX" ] || break
+    if recoverable_install_root_marker "$pending_marker"; then
+        rm -f "$pending_marker" || :
+    fi
+done
 if [ -L "$PREFIX/versions" ] || { [ -e "$PREFIX/versions" ] && [ ! -d "$PREFIX/versions" ]; }; then
     fail "unsafe versions path at $PREFIX"
 fi

@@ -1364,6 +1364,91 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertTrue(Path(self.environment['FIXTURE_DAEMON_STATE']).exists())
         self.assertFalse(marker.exists(), 'a verified completed install clears failure bookkeeping')
 
+    def test_interrupted_first_marker_write_allows_an_ordinary_install_retry(self):
+        marker = self.prefix / ".cagents-install-root"
+        self.write(marker, "")
+        marker.chmod(0o600)
+
+        retry = self.install()
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertEqual(marker.read_text(), "cagents install root\n")
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+        self.assertTrue((self.home / ".local/bin/cagents").is_file())
+
+    def test_interrupted_marker_publication_leaves_a_recoverable_pending_file(self):
+        move = self.tools / "mv"
+        self.executable(move, '''#!/bin/sh
+for argument do destination=$argument; done
+case $destination in
+    */.cagents-install-root) exit 7 ;;
+esac
+exec /usr/bin/mv "$@"
+''')
+        marker = self.prefix / ".cagents-install-root"
+
+        interrupted = self.install()
+
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        self.assertIn("cannot publish the installation marker", interrupted.stderr)
+        self.assertFalse(marker.exists())
+        pending, = self.prefix.glob(".cagents-install-root.pending.??????")
+        self.assertEqual(pending.read_text(), "cagents install root\n")
+        self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.prefix / "current").exists())
+        move.unlink()
+
+        retry = self.install()
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertEqual(marker.read_text(), "cagents install root\n")
+        self.assertFalse(pending.exists())
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+
+    def test_incomplete_first_marker_does_not_claim_a_prefix_with_user_files(self):
+        marker = self.prefix / ".cagents-install-root"
+        unrelated = self.prefix / "unrelated"
+        self.write(marker, "")
+        marker.chmod(0o600)
+        self.write(unrelated, "fixture user file\n")
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(marker.read_text(), "")
+        self.assertEqual(unrelated.read_text(), "fixture user file\n")
+        self.assertFalse((self.prefix / "current").exists())
+
+    def test_incomplete_first_marker_does_not_claim_a_shared_prefix(self):
+        marker = self.prefix / ".cagents-install-root"
+        self.write(marker, "cagents install")
+        marker.chmod(0o600)
+        self.prefix.chmod(0o775)
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("directory you do not privately own", result.stderr)
+        self.assertEqual(marker.read_text(), "cagents install")
+        self.assertFalse((self.prefix / "current").exists())
+
+    def test_published_marker_retry_cleans_only_install_marker_residues(self):
+        marker = self.prefix / ".cagents-install-root"
+        residue = self.prefix / ".cagents-install-root.pending.AbCd12"
+        foreign = self.prefix / ".cagents-install-root.pending.ZyXw34"
+        self.write(marker, "cagents install root\n")
+        self.write(residue, "cagents install")
+        self.write(foreign, "unrelated fixture\n")
+        residue.chmod(0o600)
+        foreign.chmod(0o600)
+
+        retry = self.install()
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertFalse(residue.exists())
+        self.assertEqual(foreign.read_text(), "unrelated fixture\n")
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+
     def test_interrupted_candidate_move_allows_an_ordinary_install_retry(self):
         rmdir = self.tools / 'rmdir'
         self.executable(rmdir, '''#!/bin/sh
