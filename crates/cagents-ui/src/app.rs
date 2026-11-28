@@ -5209,6 +5209,7 @@ pub enum Message {
         generation: u64,
         result: Result<Box<LoadedRepository>, String>,
     },
+    PassiveWorktreeOwners(Option<Box<worktree_ui::PassiveWorktreeOwners>>),
     AttachedWorktreePrsResolved {
         project_id: ProjectId,
         generation: u64,
@@ -19108,6 +19109,9 @@ impl Cagents {
                 // A strip whose project's rows were still loading waits for them.
                 self.adopt_strip_cards();
                 handled!(task)
+            }
+            Message::PassiveWorktreeOwners(owners) => {
+                owners.map_or_else(Task::none, |owners| self.apply_passive_owners(*owners))
             }
             Message::AttachedWorktreePrsResolved {
                 project_id,

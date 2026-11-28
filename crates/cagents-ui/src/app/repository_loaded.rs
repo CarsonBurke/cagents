@@ -303,7 +303,7 @@ impl Cagents {
                     task = if let Some(channel) = self.durable.active_channel {
                         self.select_channel(channel)
                     } else {
-                        self.select_worktree(active, false)
+                        self.read_passive_owners(project_id, generation, active)
                     };
                 }
                 // Every window shares which projects exist, and a
