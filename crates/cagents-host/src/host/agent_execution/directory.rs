@@ -155,6 +155,16 @@ pub(super) fn channel(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static FULL_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn full_listing_count() -> usize {
+    FULL_LISTINGS.get()
+}
+
 /// The listing behind every directory read. A view of individual members, as
 /// of one channel or one session's history, also includes chats whose
 /// provider exited, and names each session only by its own title: the
@@ -168,6 +178,8 @@ pub(super) fn list(
     members: bool,
     standing: bool,
 ) -> Result<Listing, String> {
+    #[cfg(test)]
+    FULL_LISTINGS.set(FULL_LISTINGS.get() + 1);
     // Reading confers nothing, so a capability whose session has ended reads
     // as a caller outside cagents rather than failing the whole listing.
     let (caller_origin, caller) = caller(host, authority).unwrap_or((Origin::User, None));

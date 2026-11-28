@@ -589,6 +589,79 @@ fn stopped_ids(host: &SharedHost) -> Vec<crate::model::TerminalId> {
         .collect()
 }
 
+/// Timed as one ordinary boot pass over a saved inventory. Missing worktrees
+/// keep provider launch time out of the measurement.
+#[test]
+fn boot_pass_checks_a_large_saved_inventory() {
+    if in_child("boot_pass_checks_a_large_saved_inventory") {
+        return;
+    }
+    use crate::{agent_execution::Placement, model::CardId, workspace_model::views::Pane};
+
+    const SESSIONS: usize = 96;
+    opt_in(true);
+    let (host, _, path) = fixture();
+    let project = path.parent().unwrap().join("project");
+    let mut earlier = host.lock().unwrap().proof().clone();
+    earlier.boot_id = BootId::new("earlier-boot");
+    let account = crate::account::Account::system(Provider::Claude);
+    let panes = (0..SESSIONS)
+        .map(|index| {
+            let mut session = chat::fresh_session(
+                Provider::Claude,
+                TerminalId::new(),
+                project.join(format!("removed-{index}")),
+                &account,
+            )
+            .unwrap();
+            session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+            session.proof = Some(earlier.clone());
+            Pane {
+                id: CardId::new(),
+                title: format!("Stopped session {index}"),
+                user_title: None,
+                pending_terminal_start: false,
+                width_fraction: 1.0,
+                kind: CardKind::Chat(session),
+                scope: Some(project.clone()),
+            }
+        })
+        .collect();
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::SeedView {
+            scope: Placement::Worktree {
+                repository: project.clone(),
+                path: project,
+            },
+            closed: Vec::new(),
+            panes,
+        })
+        .unwrap();
+
+    let listings = super::super::directory::full_listing_count();
+    let started = Instant::now();
+    let pass = ran(after_boot(&host));
+    eprintln!(
+        "Boot pass over {SESSIONS} saved sessions took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !pass.interrupted && pass.left.is_empty() && pass.resumed.is_empty(),
+        "{pass:?}"
+    );
+    assert_eq!(super::super::directory::full_listing_count() - listings, 1);
+    assert_eq!(pass.failed.len(), SESSIONS);
+    assert!(
+        pass.failed
+            .iter()
+            .all(|(_, reason)| reason.contains("working directory"))
+    );
+    assert!(host.lock().unwrap().chats.is_empty());
+}
+
 /// The first daemon after a reboot reopens, by itself, what the earlier boot
 /// ran, as `cagents resume --all` would; the agent follows, and the boot is
 /// recorded as resumed.
