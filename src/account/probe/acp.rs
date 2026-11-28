@@ -87,7 +87,7 @@ fn keep_sign_in_private(home: &Path) {
 /// credentials. Anything else in its place, such as a file `agy` saved over
 /// the link when it renewed the sign-in, is replaced by the link again; a
 /// directory there is left alone.
-fn share_sign_in(data: &Path) {
+fn share_sign_in(data: &Path) -> std::io::Result<()> {
     let link = data.join(super::inputs::ANTIGRAVITY_SIGN_IN);
     let target = Path::new("..").join(super::inputs::ANTIGRAVITY_SIGN_IN);
     match std::fs::symlink_metadata(&link) {
@@ -96,16 +96,12 @@ fn share_sign_in(data: &Path) {
             if metadata.is_symlink()
                 && std::fs::read_link(&link).is_ok_and(|found| found == target) =>
         {
-            return;
+            return Ok(());
         }
-        Ok(metadata) if !metadata.is_dir() => {
-            if std::fs::remove_file(&link).is_err() {
-                return;
-            }
-        }
-        _ => return,
+        Ok(_) => std::fs::remove_file(&link)?,
+        Err(error) => return Err(error),
     }
-    let _ = std::os::unix::fs::symlink(&target, &link);
+    std::os::unix::fs::symlink(&target, &link)
 }
 
 /// Probes with `command`, an `agy acp` keeping its data in `data`.
@@ -116,7 +112,15 @@ fn share_sign_in(data: &Path) {
 /// its timeout, and again before the next probe, for anything a probe cut
 /// short at a moment no cleanup could follow: nothing in `data` is anyone's
 /// conversation.
-async fn probe_antigravity_in(data: PathBuf, mut command: Command) -> Result<Probed, String> {
+async fn probe_antigravity_in(data: PathBuf, command: Command) -> Result<Probed, String> {
+    let opened = open_antigravity_in(data, command).await?;
+    Ok(probed("Antigravity", opened.value, opened.observed_at))
+}
+
+async fn open_antigravity_in(
+    data: PathBuf,
+    mut command: Command,
+) -> Result<Observed<Opened>, String> {
     let workspace = data.join("workspace");
     // Waited for without blocking a thread, so a probe abandoned by its
     // timeout stops waiting as well, whatever holds the lock.
@@ -127,7 +131,7 @@ async fn probe_antigravity_in(data: PathBuf, mut command: Command) -> Result<Pro
             let lock =
                 crate::instance::owned_lock(&data.join(PROBE_LOCK), libc::LOCK_EX | libc::LOCK_NB)?;
             forget(&data);
-            share_sign_in(&data);
+            share_sign_in(&data)?;
             std::fs::create_dir_all(&workspace)?;
             Ok::<_, std::io::Error>(lock)
         })
@@ -151,11 +155,55 @@ async fn probe_antigravity_in(data: PathBuf, mut command: Command) -> Result<Pro
     if let Some(claimed) = claim.0.take() {
         let _ = tokio::task::spawn_blocking(move || release(claimed)).await;
     }
-    let Observed {
-        value: opened,
-        observed_at,
-    } = result?;
-    Ok(probed("Antigravity", opened, observed_at))
+    result
+}
+
+/// Asks the same executable and file sign-in as the running actor to open a
+/// scratch session. Its caller provides an already resolved executable and
+/// the actor's effective environment, with no daemon or reader authority.
+#[cfg(feature = "host")]
+pub(crate) async fn verify_antigravity_sign_in(
+    program: &Path,
+    environment: &std::collections::BTreeMap<String, String>,
+    running_version: &str,
+) -> Result<(), String> {
+    use crate::agent::antigravity::{FILE_TOKEN_STORAGE, FILE_TOKEN_STORAGE_ON};
+    if environment.get(FILE_TOKEN_STORAGE).map(String::as_str) != Some(FILE_TOKEN_STORAGE_ON) {
+        return Err("The running Antigravity file sign-in could not be verified".into());
+    }
+    let home = environment
+        .get("HOME")
+        .map(Path::new)
+        .filter(|home| home.is_absolute())
+        .ok_or("Antigravity's sign-in directory could not be verified")?;
+    let mut command = Command::new(program);
+    command
+        .env_clear()
+        .envs(environment)
+        .args([
+            "acp",
+            "--disable-telemetry",
+            "--app-data-dir",
+            ANTIGRAVITY_PROBE_DATA,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .process_group(0);
+    let data = home.join(".gemini").join(ANTIGRAVITY_PROBE_DATA);
+    let opened = tokio::time::timeout(super::TIMEOUT, open_antigravity_in(data, command))
+        .await
+        .map_err(|_| "Antigravity did not answer the sign-in check")??
+        .value;
+    if !opened.signed_in {
+        return Err(
+            "Antigravity sign-in is still unavailable; finish signing in before resuming".into(),
+        );
+    }
+    if opened.version.as_deref() != Some(running_version) {
+        return Err("The sign-in check reached a different Antigravity version".into());
+    }
+    Ok(())
 }
 
 /// The lock a probe of a data directory holds there from before it starts
@@ -297,7 +345,7 @@ async fn open(session: &mut Session, cwd: &Path) -> Result<Observed<Opened>, Str
         .await?;
     let created = response(session, 2).await?;
     let opened = match created.value {
-        Ok(result) => opened(&result, created.observed_at),
+        Ok(result) => opened(&result, created.observed_at)?,
         Err(error) if error["code"].as_i64() == Some(AUTH_REQUIRED) => Opened::default(),
         Err(_) => return Err("The agent could not open a session".into()),
     };
@@ -352,7 +400,11 @@ async fn response(
 
 /// What a `session/new` reply offers: its config options' models, each with
 /// its own reasoning levels, and the defaults it opened with.
-fn opened(result: &Value, observed_at: u64) -> Opened {
+fn opened(result: &Value, observed_at: u64) -> Result<Opened, String> {
+    let session = result["sessionId"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty() && id.len() <= 4096)
+        .ok_or("The agent did not confirm a session for the sign-in check")?;
     let options = result["configOptions"].as_array();
     let select = |category: &str| {
         options
@@ -438,9 +490,9 @@ fn opened(result: &Value, observed_at: u64) -> Opened {
         }
         Some(catalog)
     });
-    Opened {
+    Ok(Opened {
         signed_in: true,
-        session: result["sessionId"].as_str().map(str::to_owned),
+        session: Some(session.to_owned()),
         catalog,
         tier: result["_meta"]["antigravity"]["tier"]["name"]
             .as_str()
@@ -448,7 +500,7 @@ fn opened(result: &Value, observed_at: u64) -> Opened {
             .filter(|name| !name.is_empty())
             .map(str::to_owned),
         version: None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -474,7 +526,8 @@ mod tests {
                 "_meta": {"antigravity": {"tier": {"name": "Google AI Pro", "id": "g1-pro-tier"}}},
             }),
             42,
-        );
+        )
+        .unwrap();
         assert!(opened.signed_in);
         assert_eq!(
             opened.session.as_deref(),
@@ -545,30 +598,37 @@ mod tests {
             assert_eq!(std::fs::read(&shared).unwrap(), expected);
         };
         // Before any sign-in, it is linked to where one will be.
-        share_sign_in(&data);
+        share_sign_in(&data).unwrap();
         assert!(!shared.exists());
         std::fs::write(&sign_in, b"first").unwrap();
         reads(b"first");
         // A sign-in renewed later is the one it reads.
         std::fs::write(&sign_in, b"renewed").unwrap();
-        share_sign_in(&data);
+        share_sign_in(&data).unwrap();
         reads(b"renewed");
         // One the agent saved over the link is replaced by the link again,
         // and the agents' own sign-in is left as it was.
         std::fs::remove_file(&shared).unwrap();
         std::fs::write(&shared, b"saved by the probe").unwrap();
-        share_sign_in(&data);
+        share_sign_in(&data).unwrap();
         reads(b"renewed");
         // So is a link that leads elsewhere.
         std::fs::remove_file(&shared).unwrap();
         std::os::unix::fs::symlink(home.path().join("elsewhere"), &shared).unwrap();
-        share_sign_in(&data);
+        share_sign_in(&data).unwrap();
         reads(b"renewed");
         // A directory in its place is not anyone's sign-in to remove.
         std::fs::remove_file(&shared).unwrap();
         std::fs::create_dir(&shared).unwrap();
-        share_sign_in(&data);
+        assert!(share_sign_in(&data).is_err());
         assert!(shared.is_dir());
+    }
+
+    #[test]
+    fn a_session_reply_without_an_id_cannot_prove_sign_in() {
+        for result in [Value::Null, json!({}), json!({"sessionId": " "})] {
+            assert!(opened(&result, 0).is_err());
+        }
     }
 
     #[test]

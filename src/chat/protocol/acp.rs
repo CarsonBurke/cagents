@@ -1824,6 +1824,14 @@ fn tool_item(id: String, content: ItemContent) -> Item {
 }
 
 impl Adapter for Acp {
+    fn external_sign_in_check(&self) -> Option<super::SignInCheck<'_>> {
+        self.profile
+            .rereads_sign_in
+            .then_some(super::SignInCheck::Antigravity {
+                running_version: self.agent_version.as_deref(),
+            })
+    }
+
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
         Some(
             self.queued
@@ -2186,10 +2194,6 @@ impl Adapter for Acp {
             Command::LoadFileChanges { .. } | Command::LoadFileChangePatches { .. } => {
                 Err("File changes are served by the transcript cache".into())
             }
-            // An agent that reads its sign-in again for every request uses
-            // one made since in another process for its next turn, so the
-            // failure only has to be lifted for that turn to be sent. A
-            // sign-in that still doesn't work fails that turn the same way.
             Command::ResumeAfterLogin { .. } if !self.profile.rereads_sign_in => Err(format!(
                 "Signing in again is not yet available for {label} chats."
             )),
@@ -2200,10 +2204,12 @@ impl Adapter for Acp {
                 if !failure.starts_with(SIGN_IN_PREFIX) {
                     return Err("This conversation has no recognized sign-in failure".into());
                 }
-                Ok(Step {
-                    events: vec![Event::LoginRecovered { failure }],
-                    ..Step::default()
-                })
+                if chat::sign_in_needs_update(crate::agent::Provider::Antigravity, &failure) {
+                    return Err("Update Antigravity before resuming this conversation".into());
+                }
+                // The actor checks the file sign-in in a separate session.
+                // A successful command admission does not clear the failure.
+                Ok(Step::default())
             }
             Command::StopSubagent { .. } => Err(format!("{label} cannot stop a single subagent.")),
             Command::SetFastMode { .. } => Err(format!("{label} has no fast mode.")),

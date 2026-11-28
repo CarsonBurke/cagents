@@ -4300,6 +4300,7 @@ pub enum Event {
         failure: String,
     },
     /// A failed verification is fenced to the same captured auth failure too.
+    /// An empty detail preserves the original sign-in advice.
     LoginVerificationFailed {
         failure: String,
         detail: String,

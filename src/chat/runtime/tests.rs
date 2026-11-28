@@ -5414,45 +5414,47 @@ fn json_line_noise_and_unknown_claude_frames_finish_through_the_real_pipe() {
     assert!(handle.failure().is_none());
 }
 
-#[test]
-fn an_antigravity_resumed_from_an_old_recipe_signs_in_without_the_locked_keyring() {
+fn antigravity_fixture(root: &std::path::Path) -> (super::super::Launch, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
-    let directory = tempfile::tempdir().unwrap();
-    prepare_python_provider_fixture(directory.path());
-    let agent = directory.path().join("agy");
+    prepare_python_provider_fixture(root);
+    let agent = root.join("agy");
     std::fs::write(
         &agent,
         include_str!("../../../tests/fixtures/fake-acp-agent.py"),
     )
     .unwrap();
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let state = directory.path().join("state");
+    let state = root.join("state");
     std::fs::create_dir_all(&state).unwrap();
-    // A boot with no graphical login left the desktop keyring locked.
-    std::fs::write(state.join("keyring-locked"), b"").unwrap();
     let launch = super::super::Launch {
         provider: crate::agent::Provider::Antigravity,
         recipe: crate::model::LaunchRecipe {
             program: agent.to_string_lossy().into_owned(),
             arguments: Vec::new(),
-            working_directory: directory.path().into(),
+            working_directory: root.into(),
             environment: BTreeMap::from([
-                (
-                    "HOME".into(),
-                    directory.path().to_string_lossy().into_owned(),
-                ),
+                ("HOME".into(), root.to_string_lossy().into_owned()),
                 (
                     "FAKE_ACP_STATE".into(),
                     state.to_string_lossy().into_owned(),
                 ),
             ]),
-            // As a recipe may have it, saved by an older daemon or a reader
-            // who set the variable aside.
-            unset_environment: [crate::agent::antigravity::FILE_TOKEN_STORAGE.to_owned()].into(),
+            unset_environment: Default::default(),
         },
         session_id: None,
         draft_model: None,
     };
+    (launch, state)
+}
+
+#[test]
+fn an_antigravity_resumed_from_an_old_recipe_signs_in_without_the_locked_keyring() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut launch, state) = antigravity_fixture(directory.path());
+    // An old launch removed the setting and a headless boot locked the keyring.
+    launch.recipe.unset_environment =
+        [crate::agent::antigravity::FILE_TOKEN_STORAGE.to_owned()].into();
+    std::fs::write(state.join("keyring-locked"), b"").unwrap();
     let start = |(spec, mut adapter): (
         super::super::protocol::ProcessSpec,
         Box<dyn super::super::protocol::Adapter>,
@@ -5502,6 +5504,101 @@ fn an_antigravity_resumed_from_an_old_recipe_signs_in_without_the_locked_keyring
     let snapshot = until(&handle, |snapshot| advised(snapshot));
     assert!(!snapshot.ready);
     let _ = handle.close();
+}
+
+#[test]
+fn antigravity_resume_checks_the_running_sign_in_without_replaying_a_prompt() {
+    let directory = tempfile::tempdir().unwrap();
+    let (launch, state) = antigravity_fixture(directory.path());
+    let (spec, mut adapter) = super::super::protocol::create(&launch).unwrap();
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    let original = until(&handle, |snapshot| snapshot.ready)
+        .session_id
+        .unwrap();
+    let signed_out = state.join("signed-out");
+    std::fs::write(&signed_out, b"").unwrap();
+    let send = |text: &str| {
+        handle
+            .command(Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: super::super::PromptMode::Send,
+            })
+            .unwrap();
+    };
+    send("Keep this work");
+    let signed_in_failure = until(&handle, |snapshot| {
+        !snapshot.busy && snapshot.error.is_some()
+    });
+    let resume = |failure: Option<String>| {
+        handle
+            .command(Command::ResumeAfterLogin {
+                failure: failure.unwrap(),
+                expected: None,
+            })
+            .unwrap();
+    };
+    let check_without_clearing = |before: &Snapshot| {
+        resume(before.error.clone());
+        let checked = until(&handle, |snapshot| snapshot.generation > before.generation);
+        assert_eq!(checked.error, before.error);
+        assert_eq!(checked.session_id, before.session_id);
+        assert_eq!(checked.items, before.items);
+        checked
+    };
+    // A signed-out click preserves the failure and work in the same actor.
+    let refused = check_without_clearing(&signed_in_failure);
+    std::fs::remove_file(signed_out).unwrap();
+    let version = state.join("version");
+    std::fs::write(&version, "2.0.0").unwrap();
+    let changed = check_without_clearing(&refused);
+    std::fs::remove_file(version).unwrap();
+    resume(changed.error);
+    let recovered = until(&handle, |snapshot| snapshot.error.is_none());
+    assert_eq!(recovered.session_id.as_deref(), Some(original.as_str()));
+    assert_eq!(recovered.items, signed_in_failure.items);
+
+    // Hold the secondary check while the original actor reports the same
+    // error from a new turn. This late success must not clear that error.
+    send("auth");
+    let first = until(&handle, |snapshot| {
+        !snapshot.busy && snapshot.error.is_some()
+    });
+    let failure = first.error.unwrap();
+    let lock = crate::instance::owned_lock(
+        &directory
+            .path()
+            .join(".gemini/antigravity-cli/cagents-probe/.cagents-probe.lock"),
+        libc::LOCK_EX | libc::LOCK_NB,
+    )
+    .unwrap();
+    resume(Some(failure.clone()));
+    send("auth again");
+    let second = until(&handle, |snapshot| {
+        !snapshot.busy && snapshot.items.len() > first.items.len()
+    });
+    assert_eq!(second.error.as_deref(), Some(failure.as_str()));
+    drop(lock);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match handle.command(Command::ResumeAfterLogin {
+            failure: failure.clone(),
+            expected: None,
+        }) {
+            Ok(()) => break,
+            Err(error) => {
+                assert!(error.contains("already checking its sign-in"), "{error}");
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    let recovered = until(&handle, |snapshot| snapshot.error.is_none());
+    assert_eq!(recovered.session_id.as_deref(), Some(original.as_str()));
+    assert_eq!(recovered.items, second.items);
+    handle.close().unwrap();
 }
 
 #[test]

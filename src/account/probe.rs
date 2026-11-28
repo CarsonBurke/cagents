@@ -38,6 +38,8 @@ use super::{
 use crate::{agent::Provider, chat::Model};
 
 mod acp;
+#[cfg(feature = "host")]
+pub(crate) use acp::verify_antigravity_sign_in;
 pub mod conversations;
 mod inputs;
 pub mod login_path;

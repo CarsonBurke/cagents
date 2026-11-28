@@ -458,6 +458,11 @@ pub enum MetadataWake<'a> {
     RetryAt(std::time::Instant),
 }
 
+/// Sign-in proof an adapter needs from outside its provider connection.
+pub enum SignInCheck<'a> {
+    Antigravity { running_version: Option<&'a str> },
+}
+
 /// An adapter is confined to one daemon worker. No UI state, subprocesses,
 /// unbounded transcript storage, credentials, or global mutable state live here.
 pub trait Adapter: Send {
@@ -499,6 +504,9 @@ pub trait Adapter: Send {
         None
     }
     fn command(&mut self, command: Command) -> Result<Step, String>;
+    fn external_sign_in_check(&self) -> Option<SignInCheck<'_>> {
+        None
+    }
     fn tracked_compaction(&mut self) -> Result<Step, String> {
         let mut step = self.command(Command::Compact)?;
         step.compaction = Some(crate::agent_execution::CompactionOutcome::Unconfirmed(

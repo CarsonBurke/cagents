@@ -4,7 +4,7 @@ use super::native_holder::NativeExit;
 use super::{
     AgentAddress, Command, Event, Item, ItemContent, Phase, Snapshot, Subagent, ToolStatus,
     protocol::{
-        Adapter, EmbeddedFrame, HeldStop, MetadataWake, ProcessSpec, SetupError, Step,
+        Adapter, EmbeddedFrame, HeldStop, MetadataWake, ProcessSpec, SetupError, SignInCheck, Step,
         TransportSpec,
     },
 };
@@ -42,6 +42,7 @@ pub use handle::Handle;
 pub use handle::ReadFailure;
 #[cfg(any(test, feature = "test-support"))]
 pub use handle::RetainedInputOutcome;
+mod login_probe;
 /// Process evidence only, without the reader lease: no retirement authority.
 pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
@@ -845,6 +846,9 @@ impl LocalHandle {
         nonblocking(&reader)?;
         // Optional: without it a stopped command is reported at the next wake.
         let scope_wake = wake.try_clone().ok();
+        let login_probe = adapter
+            .external_sign_in_check()
+            .and_then(|_| login_probe::Probe::new(&spec, &wake).ok());
         let (commands, incoming) = crossbeam_channel::bounded(64);
         let state = Arc::new(Mutex::new(Snapshot {
             session_id,
@@ -968,6 +972,7 @@ impl LocalHandle {
                     retained: 0,
                     history_error: None,
                     login_recovery: None,
+                    login_probe,
                     dirty: false,
                     activity: ActivityState::Idle,
                     ready: false,
@@ -3055,6 +3060,7 @@ struct Actor {
     /// Recovery must not erase an unrelated provider/cache error.
     history_error: Option<String>,
     login_recovery: Option<String>,
+    login_probe: Option<login_probe::Probe>,
     dirty: bool,
     activity: ActivityState,
     /// Whether the provider was taking prompts when activity was last published.
@@ -3579,6 +3585,15 @@ impl Actor {
             // relative to this suffix, including when it holds a partial line.
             if consumed != 0 {
                 self.output.drain(..consumed);
+            }
+            if !frames_ready
+                && closing.is_none()
+                && let Some(event) = self
+                    .login_probe
+                    .as_mut()
+                    .and_then(login_probe::Probe::completed)
+            {
+                self.apply(event);
             }
             if self.output.len() > FRAME_LIMIT {
                 return Err("Provider stdout frame exceeds 32 MiB".into());
@@ -4238,6 +4253,12 @@ impl Actor {
             };
             match prepared {
                 Ok(step) => {
+                    if let Some(failure) = &login_recovery
+                        && let Err(error) = self.start_login_probe(failure)
+                    {
+                        let _ = refuse(error);
+                        continue;
+                    }
                     if let Some(evidence) = mailbox {
                         self.store
                             .lock()
@@ -4297,6 +4318,20 @@ impl Actor {
             return Ok(());
         }
         self.fill_history()
+    }
+
+    fn start_login_probe(&mut self, failure: &str) -> Result<(), String> {
+        let Some(SignInCheck::Antigravity { running_version }) =
+            self.adapter.external_sign_in_check()
+        else {
+            return Ok(());
+        };
+        let version =
+            running_version.ok_or("The running Antigravity version could not be verified")?;
+        self.login_probe
+            .as_mut()
+            .ok_or("Antigravity's sign-in check could not start")?
+            .start(failure.to_owned(), version)
     }
     /// Asks the provider for the earlier page the transcript window has room
     /// for, which no reader asked for; see [`Store::fill`].
@@ -5103,7 +5138,9 @@ fn recover_login_error(error: &mut Option<String>, pending: &mut Option<String>,
     match event {
         Event::LoginVerificationFailed { failure, detail } => {
             if pending.as_ref() == Some(failure) && error.as_ref() == Some(failure) {
-                *error = Some(super::sign_in_verification_failure(failure, detail));
+                if !detail.is_empty() {
+                    *error = Some(super::sign_in_verification_failure(failure, detail));
+                }
                 *pending = None;
             }
         }

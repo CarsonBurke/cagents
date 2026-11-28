@@ -4023,11 +4023,10 @@ fn subagents_beyond_the_bounds_forget_the_oldest() {
 }
 
 /// A turn refused for want of a sign-in leaves the conversation running.
-/// Once signed in elsewhere, resuming lifts the failure without a provider
-/// request, since the agent reads its sign-in again for the next turn; only
-/// a recognized sign-in failure, between turns, is lifted.
+/// A recognized sign-in failure can be checked between turns. The adapter
+/// must leave the error in place until the actor verifies the sign-in.
 #[test]
-fn a_turn_refused_for_its_sign_in_resumes_once_signed_in() {
+fn a_turn_refused_for_its_sign_in_needs_external_proof_to_resume() {
     let mut acp = adapter(&[], None);
     ready(&mut acp);
     let request = prompt(&mut acp, "Summarize");
@@ -4053,12 +4052,8 @@ fn a_turn_refused_for_its_sign_in_resumes_once_signed_in() {
     assert!(resume(&mut acp, "fixture: adapter crashed").is_err());
     let resumed = resume(&mut acp, &failure).unwrap();
     assert!(resumed.writes.is_empty());
-    assert_eq!(
-        resumed.events,
-        vec![Event::LoginRecovered {
-            failure: failure.clone()
-        }]
-    );
+    assert!(resumed.events.is_empty());
+    assert!(acp.external_sign_in_check().is_some());
     // Not while a turn runs.
     prompt(&mut acp, "Again");
     assert!(resume(&mut acp, &failure).is_err());
