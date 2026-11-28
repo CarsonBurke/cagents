@@ -109,7 +109,7 @@ pub(crate) struct TerminalRecord {
 }
 
 impl TerminalRecord {
-    fn set_resume_hint(&mut self, hint: Option<&str>) -> bool {
+    pub(super) fn set_resume_hint(&mut self, hint: Option<&str>) -> bool {
         if self.session.resume_hint.as_deref() == hint {
             return false;
         }
