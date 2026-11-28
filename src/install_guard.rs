@@ -1207,7 +1207,7 @@ fn read_staged_owner(version_root: &Path) -> io::Result<Option<StagedOwner>> {
     Ok(Some(owner))
 }
 
-fn window_owner_bin(
+pub(crate) fn window_owner_bin(
     prefix: &Path,
     windows: &[crate::instance::VerifiedWindow],
 ) -> io::Result<Option<std::path::PathBuf>> {

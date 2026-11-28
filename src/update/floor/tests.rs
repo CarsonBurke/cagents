@@ -641,6 +641,7 @@ fn job(directory: &Path) -> UpdateJob {
         file,
         &UpdateRequest::InstalledFromTerminal {
             root: "/fake".into(),
+            window_owner_bin: None,
         },
     )
     .unwrap();

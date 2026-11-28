@@ -1277,7 +1277,7 @@ impl Plan<'_> {
         )?;
         let candidate = match serde_json::from_slice(&bytes)? {
             UpdateRequest::Installed { ref root }
-            | UpdateRequest::InstalledFromTerminal { ref root }
+            | UpdateRequest::InstalledFromTerminal { ref root, .. }
                 if *root == self.target =>
             {
                 installed::Candidate::Local(&self.target).digest()?

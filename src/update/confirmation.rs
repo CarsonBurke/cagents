@@ -849,6 +849,7 @@ mod tests {
             request,
             &UpdateRequest::InstalledFromTerminal {
                 root: "/fake".into(),
+                window_owner_bin: None,
             },
         )
         .unwrap();

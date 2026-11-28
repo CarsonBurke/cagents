@@ -1696,9 +1696,10 @@ fn retained_job(
     let request: UpdateRequest =
         serde_json::from_slice(&request_bytes).map_err(|_| missing_retained_job())?;
     let target_matches = match request {
-        UpdateRequest::Installed { root } | UpdateRequest::InstalledFromTerminal { root } => root
-            .canonicalize()
-            .is_ok_and(|root| root == target.version_root),
+        UpdateRequest::Installed { root } | UpdateRequest::InstalledFromTerminal { root, .. } => {
+            root.canonicalize()
+                .is_ok_and(|root| root == target.version_root)
+        }
         UpdateRequest::Release(release) | UpdateRequest::ReleaseFromTerminal(release) => {
             release.version == job.version
         }
