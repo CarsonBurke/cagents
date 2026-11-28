@@ -3096,21 +3096,21 @@ impl StartupBudget {
         now.duration_since(last_progress) > self.renewal || now.duration_since(started) > self.limit
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     fn current() -> Self {
         Self::PRODUCTION
     }
 
     /// The budget a test scoped to its own thread, so real-pipe deadline
     /// tests need not wait out the production deadlines.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn current() -> Self {
         TEST_STARTUP_BUDGET.get()
     }
 
     /// Apply this budget to protocol actors started on this thread until
     /// the guard drops.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use = "the budget applies only while the guard lives"]
     pub(super) fn scope(self) -> impl Drop {
         struct Restore(StartupBudget);
@@ -3121,6 +3121,18 @@ impl StartupBudget {
         }
         Restore(TEST_STARTUP_BUDGET.replace(self))
     }
+}
+
+/// Shorten the quiet startup interval for providers launched on the fixture's
+/// thread while using the production actor and transport.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use = "the budget applies only while the guard lives"]
+pub fn scope_provider_startup_budget_for_test(renewal: Duration) -> impl Drop {
+    StartupBudget {
+        renewal,
+        ..StartupBudget::PRODUCTION
+    }
+    .scope()
 }
 
 #[cfg(any(test, feature = "test-support"))]

@@ -897,6 +897,332 @@ fn a_session_that_cannot_resume_is_reported_and_the_boot_still_counts_as_resumed
     assert_eq!(stopped_ids(&host), [before.id]);
 }
 
+#[test]
+fn delayed_boot_provider_failure_keeps_the_recovery_action() {
+    if in_child("delayed_boot_provider_failure_keeps_the_recovery_action") {
+        return;
+    }
+    use crate::{
+        notifications::{Application, Kind},
+        terminal_ipc::ClientRequest,
+    };
+    use std::{sync::mpsc, thread};
+
+    opt_in(true);
+    let (host, accepted, _) = stopped_agent(BootId::new("a-later-boot"));
+    let before = session_of(&host, accepted.agent.id);
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let program = root.join("bin/claude");
+    std::fs::write(
+        &program,
+        r#"#!/bin/sh
+set -eu
+IFS= read -r initialize
+attempts=0
+while [ ! -f "$HOME/../fail-startup" ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 250 ] || exit 4
+    sleep 0.1
+done
+exit 3
+"#,
+    )
+    .unwrap();
+    // Adoption runs after publication. Break the reporting lookup for the
+    // accepted worker while leaving the actual launch and proof intact.
+    let fault = rusqlite::Connection::open(root.join("registry.sqlite3")).unwrap();
+    fault
+        .execute_batch(
+            "CREATE TABLE boot_binding_fixture (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+             CREATE TRIGGER corrupt_boot_binding AFTER UPDATE OF session_id ON agents
+             BEGIN
+                 INSERT INTO boot_binding_fixture VALUES (NEW.id, NEW.record);
+                 UPDATE agents SET record = '{}' WHERE id = NEW.id;
+             END;",
+        )
+        .unwrap();
+    let notifications =
+        crate::host::notifications::Broker::start(&host, Application::Cagents).unwrap();
+    let notices = notifications.handle();
+    notices.reload(Some(crate::notifications::Preferences {
+        message_previews: true,
+        ..Default::default()
+    }));
+    host.lock().unwrap().notifications = Some(notices.clone());
+
+    let (send, settled) = mpsc::channel();
+    let boot_host = host.clone();
+    let boot = thread::spawn(move || {
+        send.send(ran(after_boot(&boot_host))).unwrap();
+    });
+    let (gate, session) =
+        crate::test_timing::wait_for("the starting provider to be published", || {
+            let state = host.lock().unwrap();
+            state
+                .chats
+                .get(&before.id)
+                .map(|record| (state.control_gate.clone(), record.current_session()))
+        });
+    crate::test_timing::eventually("the boot binding lookup to fail", || {
+        fault
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM boot_binding_fixture)",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+    });
+    let attach =
+        crate::host::chat::process(&host, 7, ClientRequest::ChatAttach { session }).unwrap_err();
+    assert!(
+        attach.message.contains("ownership is changing"),
+        "{attach:?}"
+    );
+    // Hold the fake provider past the old synchronous settling budget. The
+    // daemon should admit an exclusive checkpoint and still be awaiting it.
+    let premature = settled.recv_timeout(Duration::from_millis(5_500));
+    let recorded_while_pending = handled_boot();
+    let control = gate.try_exclusive();
+    let admitted = control.is_some();
+    fault
+        .execute_batch(
+            "DROP TRIGGER corrupt_boot_binding;
+             UPDATE agents SET record = (SELECT record FROM boot_binding_fixture WHERE id = agents.id)
+             WHERE id IN (SELECT id FROM boot_binding_fixture);
+             DROP TABLE boot_binding_fixture;",
+        )
+        .unwrap();
+    drop(control);
+    std::fs::write(root.join("fail-startup"), "").unwrap();
+    assert!(
+        matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)),
+        "{premature:?}"
+    );
+    assert_eq!(recorded_while_pending, None);
+    assert!(admitted, "waiting for readiness held shared control");
+
+    let pass = settled.recv_timeout(Duration::from_secs(10)).unwrap();
+    boot.join().unwrap();
+    assert!(pass.resumed.is_empty() && !pass.interrupted, "{pass:?}");
+    let [(stopped, reason)] = &pass.failed[..] else {
+        panic!("expected the delayed startup failure: {pass:?}");
+    };
+    assert_eq!(stopped.id, before.id);
+    assert_eq!(reason, "Claude Code quit unexpectedly with code 3");
+    assert_eq!(handled_boot().as_deref(), Some("a-later-boot"));
+    let notice = crate::test_timing::wait_for("the boot recovery notice", || {
+        notices.snapshot().notices.into_iter().find(|notice| {
+            notice.event.evidence.kind == Kind::NotResumed
+                && notice.event.source_session() == Some(before.id)
+        })
+    });
+    let content = notice.event.content.unwrap();
+    let short = crate::agent_execution::mailbox::short(before.id);
+    assert!(
+        content
+            .preview
+            .ends_with(&format!("Then run `cagents resume {short}`."))
+    );
+    crate::test_timing::eventually("the failed provider to be listed as stopped", || {
+        stopped_ids(&host) == [before.id]
+    });
+    install_claude(&program);
+    let recovered = resume(&host, short).unwrap();
+    assert_eq!(recovered.session, before.id);
+    assert!(
+        !recovered.starting && !recovered.already_running,
+        "{recovered:?}"
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn boot_retained_resume_waits_for_live_provider_confirmation() {
+    retained_boot_start(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn boot_retained_resume_reports_delayed_failure_and_retires_the_owner() {
+    retained_boot_start(true);
+}
+
+#[cfg(target_os = "linux")]
+fn retained_boot_start(fail: bool) {
+    use crate::{
+        notifications::{Application, Kind},
+        terminal_ipc::ClientRequest,
+    };
+    use std::{sync::mpsc, thread};
+
+    if super::retained_automation::isolated_retained() {
+        return;
+    }
+    opt_in(true);
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap();
+    let cwd = root.join("project");
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let notifications =
+        crate::host::notifications::Broker::start(&host, Application::Cagents).unwrap();
+    let notices = notifications.handle();
+    notices.reload(Some(crate::notifications::Preferences {
+        message_previews: true,
+        ..Default::default()
+    }));
+    host.lock().unwrap().notifications = Some(notices.clone());
+
+    let mut saved = chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        cwd.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let conversation = uuid::Uuid::new_v4().to_string();
+    saved.launch.session_id = Some(conversation.clone());
+    saved.proof = Some(crate::model::HostSessionProof {
+        boot_id: BootId::new("earlier-boot"),
+        ..proof.clone()
+    });
+    let project_key: String = cwd
+        .to_str()
+        .unwrap()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let history = root.join("home/.claude/projects").join(project_key);
+    std::fs::create_dir_all(&history).unwrap();
+    let row = serde_json::json!({
+        "type": "user", "uuid": "u1", "sessionId": conversation,
+        "message": { "role": "user", "content": "Saved question" }
+    });
+    std::fs::write(
+        history.join(format!("{conversation}.jsonl")),
+        format!("{row}\n"),
+    )
+    .unwrap();
+    pane_in_a_new_channel(&host, &cwd, crate::model::CardId::new(), saved.clone());
+
+    std::fs::write(root.join("bin/claude"), r#"#!/bin/sh
+set -eu
+session=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --resume) shift; session=$1 ;;
+        --resume=*) session=${1#*=} ;;
+    esac
+    shift
+done
+[ -n "$session" ]
+IFS= read -r initialize
+result="$HOME/../finish-initialization"
+attempts=0
+while [ ! -f "$result" ]; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 250 ] || exit 4
+    sleep 0.1
+done
+[ "$(cat "$result")" = ready ] || exit 3
+id=${initialize#*'"request_id":"'}
+id=${id%%'"'*}
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+exec /bin/cat >/dev/null
+"#).unwrap();
+
+    let (send, result) = mpsc::channel();
+    let boot_host = host.clone();
+    let boot = thread::spawn(move || {
+        send.send(ran(after_boot(&boot_host))).unwrap();
+    });
+    let (gate, session) =
+        crate::test_timing::wait_for("the retained worker to be published", || {
+            let state = host.lock().unwrap();
+            state
+                .chats
+                .values()
+                .find(|record| record.handle.actor_identity().is_some())
+                .map(|record| (state.control_gate.clone(), record.current_session()))
+        });
+    // The launch fence defers new starts. A worker already published must
+    // still settle, even if the update is later canceled.
+    let update = if fail {
+        Some(crate::instance::UiUpdateGuard::acquire().unwrap())
+    } else {
+        let attach = crate::host::chat::process(&host, 7, ClientRequest::ChatAttach { session })
+            .unwrap_err();
+        assert!(
+            attach.message.contains("ownership is changing"),
+            "{attach:?}"
+        );
+        None
+    };
+    let premature = result.recv_timeout(Duration::from_millis(5_500));
+    let admitted = gate.try_exclusive().is_some();
+    let recorded_while_pending = handled_boot();
+    let outcome = root.join("finish-initialization.partial");
+    std::fs::write(&outcome, if fail { "fail" } else { "ready" }).unwrap();
+    std::fs::rename(outcome, root.join("finish-initialization")).unwrap();
+    assert!(
+        matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)),
+        "{premature:?}"
+    );
+    assert!(admitted, "retained readiness held shared control");
+    assert_eq!(recorded_while_pending, None);
+    let pass = result.recv_timeout(crate::test_timing::EVENTUALLY).unwrap();
+    boot.join().unwrap();
+    assert_eq!(handled_boot().as_deref(), Some(proof.boot_id.as_str()));
+    drop(update);
+    assert!(!pass.interrupted, "{pass:?}");
+    {
+        let state = host.lock().unwrap();
+        assert!(state.native_actor_startups.is_empty());
+        assert!(state.chat_spawning.is_empty());
+    }
+    if fail {
+        assert!(pass.resumed.is_empty(), "{pass:?}");
+        let [(stopped, reason)] = &pass.failed[..] else {
+            panic!("expected a retained startup failure: {pass:?}");
+        };
+        assert_eq!(stopped.id, saved.id);
+        assert!(reason.contains("code 3"), "{reason}");
+        assert_eq!(stopped_ids(&host), [saved.id]);
+        let notice = crate::test_timing::wait_for("the retained boot recovery notice", || {
+            notices.snapshot().notices.into_iter().find(|notice| {
+                notice.event.evidence.kind == Kind::NotResumed
+                    && notice.event.source_session() == Some(saved.id)
+            })
+        });
+        let short = crate::agent_execution::mailbox::short(saved.id);
+        assert!(
+            notice
+                .event
+                .content
+                .unwrap()
+                .preview
+                .ends_with(&format!("Then run `cagents resume {short}`."))
+        );
+    } else {
+        assert!(pass.failed.is_empty(), "{pass:?}");
+        let [resumed] = &pass.resumed[..] else {
+            panic!("expected the retained conversation to resume: {pass:?}");
+        };
+        assert_eq!(resumed.stopped, saved.id);
+        assert!(!resumed.starting);
+        let handle = host.lock().unwrap().chats[&resumed.session].handle.clone();
+        assert!(handle.is_ready());
+        assert_eq!(
+            handle.confirmed_session_id().as_deref(),
+            Some(conversation.as_str())
+        );
+    }
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
 /// A window that opens while the daemon resumes restores its panes from what
 /// they saved before the reboot. Whether it reopens one in place or prepares
 /// a successor, the daemon starts no second writer of a conversation it

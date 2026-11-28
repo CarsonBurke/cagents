@@ -454,6 +454,8 @@ impl Actor {
             }
         };
         self.step(initial)?;
+        let startup_started = Instant::now();
+        let mut startup_progress = startup_started;
         let mut flushing = false;
         let mut closing = None;
         let mut close_sent = false;
@@ -561,6 +563,7 @@ impl Actor {
                             step.writes.clear();
                         }
                         self.provider_step(step)?;
+                        startup_progress = Instant::now();
                         read_again = true;
                     }
                     Ok(Message::Ping(_)) => {
@@ -601,10 +604,19 @@ impl Actor {
             if partial_started.is_some_and(|at| at.elapsed() > IO_TIMEOUT) {
                 return Err("Codex WebSocket message remained incomplete for 30 seconds".into());
             }
-            if !self.first_frame && self.started.elapsed() > IO_TIMEOUT {
-                return Err(
-                    "Provider initialization timed out without a JSON protocol frame".into(),
-                );
+            let initializing = !self.first_frame || self.adapter.initialization_pending();
+            if closing.is_none()
+                && initializing
+                && self
+                    .startup
+                    .expired(startup_started, startup_progress, Instant::now())
+            {
+                return Err(if self.first_frame {
+                    "Provider initialization timed out before the provider reported it was ready"
+                        .into()
+                } else {
+                    "Provider initialization timed out without a JSON protocol frame".into()
+                });
             }
             if self
                 .write_started
@@ -626,7 +638,7 @@ impl Actor {
                 0
             } else if self.dirty && self.visible.load(Ordering::Acquire) {
                 50
-            } else if !self.first_frame
+            } else if initializing
                 || partial_started.is_some()
                 || self.write_started.is_some()
                 || closing.is_some()
@@ -640,7 +652,11 @@ impl Actor {
     }
 
     fn websocket_closed(&self, busy: bool) -> Result<(), String> {
-        if !self.first_frame || busy || !self.pending.is_empty() {
+        if busy
+            || !self.pending.is_empty()
+            || (!self.stop.load(Ordering::Acquire)
+                && (!self.first_frame || self.adapter.initialization_pending()))
+        {
             Err("Codex shared connection closed before pending work was confirmed; inspect the exact thread before recovery".into())
         } else {
             Ok(())
