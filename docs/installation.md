@@ -228,6 +228,14 @@ tar -xzf "cagents-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 "./cagents-${VERSION}/bin/cagents" ui
 ```
 
+## Install standalone Ceditor on Linux
+
+On x86_64 Linux with Wayland, download the `ceditor-<version>-x86_64-unknown-linux-gnu.tar.gz`
+archive and `SHA256SUMS-ceditor` from the [latest release](https://github.com/CarsonBurke/cagents/releases/latest).
+Run `sha256sum --check --strict SHA256SUMS-ceditor` in the download directory.
+Extract the verified archive to a directory of your choice and run `./bin/ceditor`
+inside the extracted directory. Keep its `bin` and `lib` directories together.
+
 ## Install on Apple Silicon macOS
 
 The macOS build is a preview. It runs the same workspace, agents, terminals

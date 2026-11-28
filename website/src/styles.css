@@ -752,6 +752,26 @@ main > .section:has(+ .closing) {
   margin-bottom: 0.4rem;
 }
 
+.feature-page {
+  width: min(var(--page), 58rem);
+  padding-bottom: var(--section-space);
+}
+
+.feature-details {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 2.5rem;
+  max-width: 44rem;
+}
+
+.feature-details ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+  list-style: none;
+  padding: 0;
+}
+
 .feature {
   display: grid;
   gap: 1.75rem;

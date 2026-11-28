@@ -80,7 +80,35 @@ test("the built home page has a canonical preview and structured data matching i
   const robots = await readFile(join(outDir, "robots.txt"), "utf8");
   const sitemap = await readFile(join(outDir, "sitemap.xml"), "utf8");
   assert.ok(robots.includes(`Sitemap: ${SITE}sitemap.xml`));
-  assert.deepEqual([...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(([, url]) => url), [SITE]);
+  const paths = ["accounts/", "ceditor/", "chat/"];
+  assert.deepEqual([...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(([, url]) => url),
+    [SITE, ...paths.map((path) => new URL(path, SITE).href)]);
+  const titles = new Set([html.match(/<title>([^<]+)<\/title>/)[1]]);
+  const descriptions = new Set([html.match(/<meta name="description" content="([^"]+)"/)[1]]);
+  for (const path of paths) {
+    const feature = await readFile(join(outDir, path, "index.html"), "utf8");
+    titles.add(feature.match(/<title>([^<]+)<\/title>/)[1]);
+    descriptions.add(feature.match(/<meta name="description" content="([^"]+)"/)[1]);
+    const canonical = new URL(path, SITE).href;
+    assert.ok(feature.includes(`<link rel="canonical" href="${canonical}"`));
+    assert.ok(feature.includes(`<meta property="og:url" content="${canonical}"`));
+    assert.ok(feature.includes(`<meta name="twitter:image" content="${SITE}og-image.png"`));
+    const headings = [...feature.matchAll(/<h([1-6])\b/g)].map(([, level]) => Number(level));
+    assert.deepEqual(headings, [1, 2]);
+    assert.match(feature, /<img src="\.\.\/assets\/[^\"]+\.webp" width="\d+" height="\d+" alt="[^\"]+"/);
+    assert.equal([...feature.matchAll(/class="button primary[^\"]*"/g)].length, 1);
+    assert.ok(feature.includes('href="../#downloads"'));
+    assert.ok(feature.includes('href="../"'));
+    if (path === "ceditor/") {
+      assert.match(feature, /href="https:\/\/github\.com\/CarsonBurke\/cagents\/blob\/main\/docs\/installation\.md#install-standalone-ceditor-on-linux">Install standalone Ceditor<\/a>/);
+    }
+    assert.ok(html.includes(`href="./${path}"`));
+    for (const other of paths.filter((value) => value !== path)) {
+      assert.ok(feature.includes(`href="../${other}"`));
+    }
+  }
+  assert.equal(titles.size, paths.length + 1);
+  assert.equal(descriptions.size, paths.length + 1);
 });
 
 test("structured data advertises only verified downloads and reflects Android availability", () => {
