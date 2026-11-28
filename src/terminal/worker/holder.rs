@@ -4168,9 +4168,11 @@ mod tests {
 
     #[test]
     fn a_holder_can_be_detached_again_by_its_successor() {
-        // Keep the original socket namespace if a step fails before both
-        // pinned processes have exited.
-        let directory = tempfile::tempdir().unwrap().keep();
+        // Keep the socket namespace across build-slot resets if a step fails
+        // before both pinned processes have exited.
+        let directory = crate::test_fixture::try_tempdir_in(Path::new("/var/tmp"), "carry-")
+            .unwrap()
+            .keep();
         eprintln!("Terminal carry fixture: {}", directory.display());
         let (socket, root) = detached("stty -echo; echo ready; read line; exit 2", &directory);
         let (exits, _exited) = crossbeam_channel::bounded(1);
