@@ -187,7 +187,7 @@ mod tests {
         container.extend(kind);
         container.extend((data.len() as u32).to_le_bytes());
         container.extend(data);
-        if data.len() % 2 != 0 {
+        if !data.len().is_multiple_of(2) {
             container.push(0);
         }
         let length = (container.len() - 8) as u32;
