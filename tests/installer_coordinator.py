@@ -514,6 +514,21 @@ class InstallerCoordinator(unittest.TestCase):
         self.assertEqual(self.managed_link('bin/cagents').resolve(), previous / 'cagents')
         self.assertTrue(os.access(self.managed_link('bin/cagents'), os.X_OK))
         self.assertTrue((self.prefix / 'versions' / VERSION / 'bin/ceditor').is_file())
+        self.assertFalse((self.prefix / '.ceditor-launcher').exists())
+        for member in EDITOR_MEMBERS:
+            self.assertFalse(os.path.lexists(self.managed_link(member)), member)
+
+    def test_private_stage_leaves_the_standalone_editor_callable(self):
+        self.installed_cli(guarded=True, version='9.9.8')
+        self.install_source_editor()
+        self.add_editor_to_archive()
+        staged = self.install('--stage-for-upgrade')
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+        self.assertEqual(self.managed_link('bin/ceditor').readlink(), Path(SOURCE_EDITOR_LINK))
+        self.assert_editor_launches('source')
+        self.assertFalse((self.prefix / '.ceditor-launcher').exists())
+        for member in EDITOR_MEMBERS[1:]:
+            self.assertFalse(os.path.lexists(self.managed_link(member)), member)
 
     def test_install_defers_pruning_when_a_live_cagents_executable_cannot_be_read(self):
         self.installed_cli(guarded=True)
@@ -814,6 +829,34 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertFalse(self.prefix.exists())
         for member in EDITOR_MEMBERS:
             self.assertFalse(self.managed_link(member).is_symlink())
+
+    def test_uninstall_recognizes_editor_links_published_from_the_physical_prefix(self):
+        physical = self.prefix
+        alias = self.directory / 'alias'
+        alias.symlink_to(self.directory, target_is_directory=True)
+        self.prefix = alias / physical.name
+        self.install_source_editor()
+        self.add_editor_to_archive()
+        installed = self.install()
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+
+        # The native updater uses the canonical prefix even when the caller
+        # of install.sh used an alias in one of its ancestors.
+        public = self.managed_link('bin/ceditor')
+        public.unlink()
+        public.symlink_to(physical / '.ceditor-launcher')
+        for member in EDITOR_MEMBERS[1:]:
+            asset = self.managed_link(member)
+            asset.unlink()
+            asset.symlink_to(physical / 'current' / member)
+        self.assert_editor_launches('bundled')
+
+        removed = self.uninstall('packaged helper')
+        self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+        self.assert_editor_launches('source')
+        self.assertFalse(physical.exists())
+        for member in EDITOR_MEMBERS[1:]:
+            self.assertFalse(os.path.lexists(self.managed_link(member)))
 
     def test_staging_and_selecting_older_release_routes_editor_through_current(self):
         self.environment["XDG_DATA_HOME"] = str(self.home / ".local/share")

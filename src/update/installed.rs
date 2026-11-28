@@ -128,8 +128,30 @@ pub(super) fn complete_selection(
     switch: Option<crate::install_guard::CurrentExchange>,
     candidate: &InstallLayout,
 ) -> Result<(), UpdateError> {
+    let switched = switch.is_some();
     if let Some(switch) = switch {
         switch.commit()?;
+    }
+    #[cfg(target_os = "linux")]
+    let switched = {
+        // After an interrupted commit the selector may already be in place.
+        // A local marker allows the verified retry to settle its launchers.
+        let staged = !switched
+            && read_private(&candidate.version_root.join(LOCAL_STAGE_MARKER), 256).is_ok();
+        let activated = !switched
+            && !staged
+            && read_private(&candidate.version_root.join(LOCAL_SOURCE_MARKER), 256).is_ok();
+        let selected = switched
+            || ((staged || activated)
+                && selected_candidate(&candidate.prefix, &candidate.version_root).is_ok());
+        if selected && let Err(error) = publish_local_editor_launchers(candidate) {
+            // Selection already committed. An optional launcher I/O failure
+            // must not report the verified serving daemon as a failed startup.
+            tracing::warn!(%error, "Could not publish the selected Ceditor launchers");
+        }
+        switched || (selected && staged)
+    };
+    if switched {
         match fs::rename(
             candidate.version_root.join(LOCAL_STAGE_MARKER),
             candidate.version_root.join(LOCAL_SOURCE_MARKER),
@@ -910,16 +932,155 @@ pub(super) fn restore_current(
     Ok(())
 }
 
-/// The installer commits its launcher changes before the worker can test the
-/// reopened windows. Returning to a release without Ceditor must also retire
-/// the editor links that would otherwise point into that release.
-fn restore_editor_launchers(prefix: &Path, home: &Path, data: &Path) {
-    fn owned_link_to(link: &Path, target: &Path) -> bool {
-        fs::symlink_metadata(link)
-            .is_ok_and(|meta| meta.is_symlink() && meta.uid() == unsafe { libc::geteuid() })
-            && fs::read_link(link).ok().as_deref() == Some(target)
+const EDITOR_ASSETS: &[&str] = &[
+    "applications/io.github.cagents.ceditor.desktop",
+    "icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg",
+];
+const STANDALONE_EDITOR_LINK: &str = "../lib/ceditor/current/bin/ceditor";
+const EDITOR_LAUNCHER_MARKER: &str = "# cagents managed ceditor launcher v1";
+
+fn owned_link_to(link: &Path, target: &Path) -> bool {
+    fs::symlink_metadata(link)
+        .is_ok_and(|meta| meta.is_symlink() && meta.uid() == unsafe { libc::geteuid() })
+        && fs::read_link(link).ok().as_deref() == Some(target)
+}
+
+fn replace_owned_editor_link(link: &Path, previous: &Path, target: &Path) -> io::Result<()> {
+    let temporary = link.with_file_name(format!(".ceditor-link-{}", uuid::Uuid::new_v4()));
+    std::os::unix::fs::symlink(target, &temporary)?;
+    let replaced = if owned_link_to(link, previous) {
+        fs::rename(&temporary, link)
+    } else {
+        Ok(())
+    };
+    let _ = fs::remove_file(&temporary);
+    replaced
+}
+
+#[cfg(target_os = "linux")]
+fn publish_local_editor_launchers(candidate: &InstallLayout) -> Result<(), UpdateError> {
+    let binary = candidate.version_root.join("bin/ceditor");
+    if !entry_exists(&binary)? {
+        return Ok(());
+    }
+    if program_metadata(&candidate.version_root.join("bin"), "ceditor")?.mode() & 0o100 == 0 {
+        return Err(invalid("Installed bin/ceditor must be executable"));
+    }
+    for member in EDITOR_ASSETS {
+        let path = candidate.version_root.join("share").join(member);
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file()
+            || metadata.uid() != crate::daemon::current_uid()
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(invalid(format!(
+                "Unsafe staged Ceditor asset {}",
+                path.display()
+            )));
+        }
+    }
+    let dirs = directories::BaseDirs::new()
+        .ok_or_else(|| invalid("Cannot locate the Ceditor launcher directories"))?;
+    let launcher = candidate.prefix.join(".ceditor-launcher");
+    prepare_editor_router(&launcher)?;
+    let home = dirs.home_dir();
+    let public = home.join(".local/bin/ceditor");
+    let standalone = Path::new(STANDALONE_EDITOR_LINK);
+    if owned_link_to(&public, standalone)
+        && !home
+            .join(".local/lib/ceditor/current/.prefer-source")
+            .is_file()
+    {
+        replace_owned_editor_link(&public, standalone, &launcher)?;
+    } else {
+        publish_editor_link(&public, &launcher)?;
+    }
+    for member in EDITOR_ASSETS {
+        let path = dirs.data_dir().join(member);
+        let target = candidate.prefix.join("current/share").join(member);
+        if member.starts_with("applications/") && owned_link_to(&path, &target) {
+            replace_owned_editor_link(&path, &target, &target)?;
+        } else {
+            publish_editor_link(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn publish_editor_link(link: &Path, target: &Path) -> io::Result<()> {
+    fs::create_dir_all(link.parent().unwrap())?;
+    match std::os::unix::fs::symlink(target, link) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_editor_router(launcher: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn revision(content: &str) -> Option<u32> {
+        let mut lines = content.lines();
+        (lines.nth(1)? == EDITOR_LAUNCHER_MARKER).then(|| {
+            lines
+                .next()
+                .and_then(|line| line.strip_prefix("# cagents ceditor launcher revision "))
+                .and_then(|version| version.parse().ok())
+                .unwrap_or(1)
+        })
     }
 
+    // The standalone installer and the local updater use the same router.
+    // The surrounding installer is embedded as data and is never executed here.
+    let script = include_str!("../../install.sh")
+        .split_once("<<'CAGENTS_CEDITOR_LAUNCHER'\n")
+        .and_then(|(_, rest)| rest.split_once("\nCAGENTS_CEDITOR_LAUNCHER\n"))
+        .map(|(script, _)| script)
+        .ok_or_else(|| io::Error::other("the Ceditor launcher template is missing"))?;
+    let version = revision(script)
+        .ok_or_else(|| io::Error::other("the Ceditor launcher template has no revision"))?;
+    let existing = match fs::symlink_metadata(launcher) {
+        Ok(metadata) => {
+            let current = editor_marker(launcher)
+                .and_then(|content| revision(&content))
+                .filter(|_| metadata.mode() & 0o100 != 0)
+                .ok_or_else(|| {
+                    io::Error::other("an unrelated file occupies the Ceditor launcher")
+                })?;
+            if current >= version {
+                return Ok(());
+            }
+            Some(binary_stamp(&metadata))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let mut pending = tempfile::NamedTempFile::new_in(launcher.parent().unwrap())?;
+    pending.write_all(script.as_bytes())?;
+    pending.write_all(b"\n")?;
+    pending
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o755))?;
+    pending.as_file().sync_all()?;
+    if let Some(existing) = existing {
+        if binary_stamp(&fs::symlink_metadata(launcher)?) != existing {
+            return Err(io::Error::other(
+                "the Ceditor launcher changed during publication",
+            ));
+        }
+        pending.persist(launcher).map_err(|error| error.error)?;
+    } else {
+        pending
+            .persist_noclobber(launcher)
+            .map_err(|error| error.error)?;
+    }
+    Ok(())
+}
+
+/// Returning to a release without Ceditor retires its managed links and
+/// restores a valid standalone command.
+fn restore_editor_launchers(prefix: &Path, home: &Path, data: &Path) {
     fn remove_link(link: &Path, target: &Path) {
         if owned_link_to(link, target)
             && let Err(error) = fs::remove_file(link)
@@ -932,7 +1093,7 @@ fn restore_editor_launchers(prefix: &Path, home: &Path, data: &Path) {
     }
 
     fn restore_source_link(link: &Path, launcher: &Path, source: &Path) -> io::Result<()> {
-        let relative = Path::new("../lib/ceditor/current/bin/ceditor");
+        let relative = Path::new(STANDALONE_EDITOR_LINK);
         let parent = link
             .parent()
             .ok_or_else(|| io::Error::other("the editor command has no parent directory"))?;
@@ -941,21 +1102,10 @@ fn restore_editor_launchers(prefix: &Path, home: &Path, data: &Path) {
                 "the source link points to a different installation",
             ));
         }
-        let temporary = parent.join(format!(".ceditor-rollback-{}", uuid::Uuid::new_v4()));
-        std::os::unix::fs::symlink(relative, &temporary)?;
-        let replaced = if owned_link_to(link, launcher) {
-            fs::rename(&temporary, link)
-        } else {
-            Ok(())
-        };
-        let _ = fs::remove_file(&temporary);
-        replaced
+        replace_owned_editor_link(link, launcher, relative)
     }
 
-    for member in [
-        "applications/io.github.cagents.ceditor.desktop",
-        "icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg",
-    ] {
+    for member in EDITOR_ASSETS {
         remove_link(
             &data.join(member),
             &prefix.join("current/share").join(member),
@@ -965,9 +1115,9 @@ fn restore_editor_launchers(prefix: &Path, home: &Path, data: &Path) {
     let launcher = prefix.join(".ceditor-launcher");
     let public = home.join(".local/bin/ceditor");
     let source = home.join(".local/lib/ceditor/current/bin/ceditor");
-    if !editor_marker(&launcher).is_some_and(|content| {
-        content.lines().nth(1) == Some("# cagents managed ceditor launcher v1")
-    }) {
+    if !editor_marker(&launcher)
+        .is_some_and(|content| content.lines().nth(1) == Some(EDITOR_LAUNCHER_MARKER))
+    {
         return;
     }
     if owned_link_to(&public, &launcher)
@@ -1567,6 +1717,154 @@ mod tests {
                 .previous_link
                 .is_none()
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn verified_local_selection_publishes_and_rolls_back_ceditor() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        const FIXTURE: &str = "CAGENTS_LOCAL_EDITOR_SELECTION_FIXTURE";
+        let Some(scenario) = std::env::var_os(FIXTURE) else {
+            for scenario in ["absent", "standalone", "preferred", "interrupted"] {
+                let root = tempfile::tempdir().unwrap();
+                let selector = thread::current().name().unwrap().to_owned();
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &selector, "--nocapture"])
+                    .env(FIXTURE, scenario)
+                    .env("HOME", root.path().join("home"))
+                    .env("XDG_DATA_HOME", root.path().join("data"))
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{scenario}: {output:?}");
+            }
+            return;
+        };
+        let dirs = directories::BaseDirs::new().unwrap();
+        let home = dirs.home_dir();
+        let data = dirs.data_dir();
+        let prefix = home.parent().unwrap().join("install");
+        let previous = prefix.join("versions/source");
+        let target = prefix.join("versions/candidate");
+        for version in [&previous, &target] {
+            let bin = version.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            for binary in CORE_PROGRAMS {
+                fs::write(bin.join(binary), "").unwrap();
+            }
+        }
+        fs::write(
+            prefix.join(".cagents-install-root"),
+            "cagents install root\n",
+        )
+        .unwrap();
+        symlink("versions/source", prefix.join("current")).unwrap();
+        let candidate = InstallLayout {
+            prefix: prefix.clone(),
+            version_root: target.clone(),
+            version: "candidate".into(),
+        };
+        let editor = target.join("bin/ceditor");
+        fs::write(&editor, "#!/bin/sh\nprintf '%s\\n' bundled \"$1\"\n").unwrap();
+        fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+        for member in EDITOR_ASSETS {
+            let asset = target.join("share").join(member);
+            fs::create_dir_all(asset.parent().unwrap()).unwrap();
+            fs::write(asset, "bundled asset").unwrap();
+        }
+        private_create(&target.join(LOCAL_STAGE_MARKER))
+            .unwrap()
+            .write_all(b"source\n")
+            .unwrap();
+        let public = home.join(".local/bin/ceditor");
+        let standalone = scenario == "standalone" || scenario == "preferred";
+        let mut independent_assets = Vec::new();
+        if standalone {
+            let source = home.join(".local/lib/ceditor/current/bin/ceditor");
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(&source, "#!/bin/sh\nprintf '%s\\n' standalone \"$1\"\n").unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(
+                source.with_file_name(".ceditor-companions"),
+                "ceditor companions v1\n",
+            )
+            .unwrap();
+            if scenario == "preferred" {
+                fs::write(
+                    source
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .join(".prefer-source"),
+                    "",
+                )
+                .unwrap();
+            }
+            fs::create_dir_all(public.parent().unwrap()).unwrap();
+            symlink(STANDALONE_EDITOR_LINK, &public).unwrap();
+            let desktop = data.join(EDITOR_ASSETS[0]);
+            fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+            fs::write(&desktop, "standalone desktop").unwrap();
+            independent_assets.push(desktop);
+        }
+        let launch = |edition| {
+            let output = Command::new(&public).arg("one file.rs").output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("{edition}\none file.rs\n")
+            );
+        };
+        let switch = Selection::capture(&candidate)
+            .unwrap()
+            .prepare(&candidate)
+            .unwrap();
+        if standalone {
+            launch("standalone");
+        } else {
+            assert!(!entry_exists(&public).unwrap());
+        }
+        assert!(!prefix.join(".ceditor-launcher").exists());
+        if scenario == "interrupted" {
+            switch.unwrap().commit().unwrap();
+            complete_selection(None, &candidate).unwrap();
+        } else {
+            complete_selection(switch, &candidate).unwrap();
+        }
+        launch(if scenario == "preferred" {
+            "standalone"
+        } else {
+            "bundled"
+        });
+        assert!(target.join(LOCAL_SOURCE_MARKER).is_file());
+        for member in EDITOR_ASSETS {
+            let asset = data.join(member);
+            if independent_assets.contains(&asset) {
+                assert_eq!(fs::read_to_string(asset).unwrap(), "standalone desktop");
+            } else {
+                assert_eq!(
+                    fs::read_link(asset).unwrap(),
+                    prefix.join("current/share").join(member)
+                );
+            }
+        }
+        restore_current(&prefix, &target, &previous).unwrap();
+        if standalone {
+            assert_eq!(
+                fs::read_link(&public).unwrap(),
+                Path::new(STANDALONE_EDITOR_LINK)
+            );
+            launch("standalone");
+        } else {
+            assert!(!entry_exists(&public).unwrap());
+        }
+        for member in EDITOR_ASSETS {
+            let asset = data.join(member);
+            assert_eq!(
+                entry_exists(&asset).unwrap(),
+                independent_assets.contains(&asset)
+            );
+        }
     }
 
     #[test]
