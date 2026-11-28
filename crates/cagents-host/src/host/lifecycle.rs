@@ -1,6 +1,7 @@
 //! Deadline-driven retirement. Cleanup and receipt reads run outside HostState.
 use super::model::Registry;
 use super::state::{Retirement, SharedHost};
+use crate::upgrade::handoff::UnattachedDisposition;
 use crate::{daemon::child_reaper, model::TerminalId, terminal::TerminalRetirement};
 use std::{
     collections::BTreeSet,
@@ -104,7 +105,12 @@ impl Lifecycle {
                             && saved.carried.is_empty()
                             && saved.chats.is_empty()
                     })
-                }) && store.unattached().is_ok_and(|rows| rows.is_empty())
+                }) && store.unattached().is_ok_and(|rows| {
+                    // A stopped entry records a restart whose teardown was
+                    // proved. The separate holder census still has to pass.
+                    rows.iter()
+                        .all(|row| row.disposition == UnattachedDisposition::Stopped)
+                })
             });
             let no_holders = quiescent && recovered && holders_empty();
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -890,6 +896,58 @@ mod tests {
             host.lock().unwrap().is_shutting_down(),
             "clean explicit development idle fixture should still stop"
         );
+    }
+
+    #[test]
+    fn only_stopped_upgrade_evidence_allows_development_idle_stop() {
+        if isolated_lifecycle_case() {
+            return;
+        }
+        use crate::upgrade::handoff::{Chat, Store, UnattachedChat};
+
+        let (host, _lease, paths, _) = fixture_host();
+        let source = crate::chat::Session {
+            id: TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: paths.directory.clone(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some(uuid::Uuid::new_v4().to_string()),
+                draft_model: None,
+            },
+            proof: Some(host.lock().unwrap().proof().clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        let evidence = Chat {
+            launch: source.launch.clone(),
+            source,
+            previous_sources: Vec::new(),
+        };
+        let store = Arc::new(Store::open(&paths.directory).unwrap());
+        let retained = UnattachedChat::new(evidence.clone(), "retained fixture".into());
+        store.record_unattached(&[retained], &[]).unwrap();
+        host.lock().unwrap().upgrade_evidence = Some(store.clone());
+
+        let mut lifecycle = Lifecycle::testing(Duration::ZERO);
+        lifecycle.idle = IdleTimer::new(true, Duration::ZERO);
+        assert!(lifecycle.maintain(&host, false).is_none());
+        assert!(!host.lock().unwrap().is_shutting_down());
+
+        let stopped = UnattachedChat::stopped(evidence, "restart stopped".into());
+        store
+            .record_unattached(std::slice::from_ref(&stopped), &[])
+            .unwrap();
+        assert!(lifecycle.maintain(&host, false).is_some());
+        lifecycle.maintain(&host, false);
+        assert!(host.lock().unwrap().is_shutting_down());
+        assert_eq!(store.unattached().unwrap(), [stopped.summary]);
     }
 
     #[test]
