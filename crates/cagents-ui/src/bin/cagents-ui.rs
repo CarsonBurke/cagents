@@ -53,8 +53,7 @@ pub(crate) fn main_with_before_start(
     // stdout is a binary page frame, so a tracing subscriber, a panic hook
     // writing a crash record, the window lease or the launcher handshake
     // putting a single line there would corrupt the page the reader is
-    // waiting for. It is also the one mode that must stay cheap: it runs
-    // once per page turn.
+    // waiting for. The scrolling viewer keeps this process for later pages.
     if let Some(code) = cagents_ui::document_render::hook() {
         return code;
     }

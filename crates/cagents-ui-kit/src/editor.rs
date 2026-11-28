@@ -16,9 +16,7 @@ pub mod retained_save;
 /// Rasterizing a page happens in a child process, so the reader's document
 /// lives behind the same module boundary either way: `load_file` opens one on
 /// its first page, and the view asks for the pages after that.
-pub use crate::document_render::{
-    DocumentPage, PageSize, render_document_page, render_document_page_at,
-};
+pub use crate::document_render::{DocumentPage, PageSize, render_document_page};
 
 /// Files above this size are never loaded into an editable buffer.
 pub const MAX_EDITABLE_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -176,7 +174,7 @@ pub struct PdfPage {
     /// viewer sizing the sheet from the pixels would then draw every step
     /// past that limit at the same size while telling the reader otherwise.
     pub points_wide: f32,
-    pub rgba: std::sync::Arc<[u8]>,
+    pub rgba: cosmic::iced::advanced::graphics::core::Bytes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

@@ -1,4 +1,4 @@
-//! Rasterizes paged documents in a short-lived child process.
+//! Rasterizes paged documents in an isolated child process.
 //!
 //! A PDF is the one file kind the editor opens whose parser is handed a
 //! deeply structured, attacker-shaped input. `hayro-syntax` resolves a page
@@ -19,18 +19,25 @@
 //! design can offer, because the failures here are not panics.
 
 use std::{
+    ffi::OsStr,
     io::{Read, Write},
     os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, Command, ExitCode, ExitStatus, Stdio},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
+
+use cosmic::iced::advanced::graphics::core::Bytes;
+use hayro::{hayro_interpret::hayro_syntax::Pdf, vello_cpu::Pixmap};
 
 use crate::editor::{
     MAX_DOCUMENT_BYTES, MAX_IMAGE_DIMENSION, MAX_PDF_PAGES, PDF_PAGE_SCALE, PdfPage, PdfTone,
     PdfZoom, check_image_dimensions,
 };
+
+mod session;
+pub(crate) use session::DocumentRenderer;
 
 /// The argument that turns this executable into the render helper.
 ///
@@ -64,7 +71,7 @@ const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
 /// cover of a 24 megabyte, 786 page textbook, costs a third of a second, so
 /// twelve seconds is more than thirty times the legitimate worst case and
 /// still ends a spinning parser promptly.
-const MAX_HELPER_CPU_SECONDS: u64 = 12;
+const MAX_HELPER_CPU_SECONDS: libc::rlim_t = 12;
 
 /// The helper's address-space bound.
 ///
@@ -88,11 +95,11 @@ const FRAME_MAGIC: [u8; 8] = *b"CGDOCPAG";
 /// Bumped if the header's shape ever changes. Parent and helper are the same
 /// build in every supported case, so a mismatch means something other than
 /// this protocol is writing to the pipe.
-const FRAME_VERSION: u32 = 3;
+const FRAME_VERSION: u32 = 4;
 
 /// Magic, version, page count, page index, width, height, printed width, and
-/// RGBA length. Every page's printed size follows the header, ahead of the
-/// pixels.
+/// RGBA length. The first reply includes every page's printed size between
+/// the header and the pixels.
 const FRAME_HEADER_BYTES: usize = 8 + 4 + 8 + 8 + 4 + 4 + 4 + 8;
 
 /// One page's printed width and height, as two `f32`s.
@@ -110,10 +117,6 @@ const MAX_PAGE_POINTS: f32 = 14_400.0;
 /// field, because a rogue helper's word is exactly what must not decide how
 /// much the parent allocates.
 const MAX_RGBA_BYTES: u64 = MAX_IMAGE_DIMENSION as u64 * MAX_IMAGE_DIMENSION as u64 * 4;
-
-/// Everything the parent will read from the helper's stdout.
-const MAX_FRAME_BYTES: u64 =
-    FRAME_HEADER_BYTES as u64 + (MAX_PDF_PAGES * PAGE_SIZE_BYTES) as u64 + MAX_RGBA_BYTES;
 
 /// Enough of the helper's stderr for a sentence or a runtime's dying words,
 /// and not enough for a wedged helper to fill the parent's memory.
@@ -135,17 +138,12 @@ pub struct PageSize {
     pub height: f32,
 }
 
-/// One page raster plus how many pages the document has and how large each
-/// of them prints.
-///
-/// The sizes come with every page because a reader scrolling a whole document
-/// needs the length of the column before the pages in it are drawn, and the
-/// helper has already materialised the page tree they are read from.
+/// One page raster and the document geometry shared by its pages.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DocumentPage {
     pub pages: usize,
     pub page: PdfPage,
-    pub sizes: std::sync::Arc<[PageSize]>,
+    pub sizes: Arc<[PageSize]>,
 }
 
 /// Performs the render and exits, when this process was spawned as the
@@ -162,6 +160,15 @@ pub fn hook() -> Option<ExitCode> {
     }
     let path = arguments.next().map(PathBuf::from);
     let index = arguments.next();
+    if index.as_deref() == Some(OsStr::new(session::SESSION_ARG)) {
+        let Some(path) = path.filter(|_| arguments.next().is_none()) else {
+            return Some(refuse("The document render request was malformed."));
+        };
+        return Some(match session::serve(&path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => refuse(&message),
+        });
+    }
     let tone = arguments.next();
     let zoom = arguments.next();
     if arguments.next().is_some() {
@@ -180,13 +187,18 @@ pub fn hook() -> Option<ExitCode> {
     };
     // Fail closed. These limits are the reason the work is out here at all,
     // so a helper that cannot install them must not open the document.
-    if let Err(error) = restrict_helper_resources() {
+    if let Err(error) = restrict_helper_resources()
+        .and_then(|()| lower_limit(libc::RLIMIT_CPU, MAX_HELPER_CPU_SECONDS))
+    {
         return Some(refuse(&format!(
             "This document could not be rendered safely: {error}."
         )));
     }
     Some(
-        match render_page(&path, index, tone, zoom).and_then(|page| write_frame(&page)) {
+        match ParsedDocument::open(&path)
+            .and_then(|document| document.render(index, tone, zoom))
+            .and_then(|page| write_frame(&mut std::io::stdout().lock(), &page, true))
+        {
             Ok(()) => ExitCode::SUCCESS,
             Err(message) => refuse(&message),
         },
@@ -213,38 +225,9 @@ pub fn render_document_page(
     tone: PdfTone,
     zoom: PdfZoom,
 ) -> Result<DocumentPage, String> {
-    render_document_page_scaled(path, index, tone, zoom.factor())
-}
-
-/// Renders one page at `pixels_per_point` device pixels per PostScript point,
-/// for a viewer that sizes its own pages rather than stepping through
-/// [`PdfZoom`]'s steps.
-///
-/// The helper bounds the raster to the preview's limits either way, so a
-/// request for more than a page can hold comes back as sharp as it may be.
-pub fn render_document_page_at(
-    path: &Path,
-    index: usize,
-    tone: PdfTone,
-    pixels_per_point: f32,
-) -> Result<DocumentPage, String> {
-    let factor = if pixels_per_point.is_finite() {
-        (pixels_per_point / PDF_PAGE_SCALE).clamp(MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR)
-    } else {
-        1.0
-    };
-    render_document_page_scaled(path, index, tone, factor)
-}
-
-fn render_document_page_scaled(
-    path: &Path,
-    index: usize,
-    tone: PdfTone,
-    factor: f32,
-) -> Result<DocumentPage, String> {
     let helper = crate::process::current_executable()
         .map_err(|error| format!("This document could not be rendered: {error}."))?;
-    render_with_helper(&helper, path, index, tone, factor, RENDER_TIMEOUT)
+    render_with_helper(&helper, path, index, tone, zoom.factor(), RENDER_TIMEOUT)
 }
 
 /// The multipliers of `PDF_PAGE_SCALE` the helper accepts.
@@ -259,29 +242,18 @@ fn render_with_helper(
     factor: f32,
     timeout: Duration,
 ) -> Result<DocumentPage, String> {
-    let mut command = Command::new(helper);
+    let mut command = helper_command(helper, path);
     command
-        .arg(RENDER_PAGE_FLAG)
-        .arg(path)
         .arg(index.to_string())
         .arg(tone_argument(tone))
         .arg(format!("{factor:.4}"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // This process may itself have been started with the UI launch
-        // handshake set. Inheriting it would let the helper put a readiness
-        // line on the stdout the frame is read from.
-        .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
-        .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV);
-    // SAFETY: the hook performs only the close_range syscall before exec.
-    unsafe {
-        command.pre_exec(crate::daemon::seal_inherited_descriptors);
-    }
+        .stderr(Stdio::piped());
     let mut child = command
         .spawn()
         .map_err(|error| format!("This document could not be rendered: {error}."))?;
-    let Some(output) = collect_output(&mut child, timeout) else {
+    let Some(output) = collect_output(&mut child, index, timeout) else {
         // The helper is still holding a pipe open with nothing to say, or is
         // busy in a loop the reader will never see the end of.
         kill_and_reap(&mut child);
@@ -290,16 +262,27 @@ fn render_with_helper(
     // A whole frame is proof the render finished, so how the helper exited
     // afterwards cannot unmake the page. The status decides only what the
     // reader is told when no page arrived.
-    let decoded = output
-        .frame
-        .map(|frame| decode_frame(&frame, index))
-        .transpose();
     let status = reap(&mut child);
-    match decoded {
-        Ok(Some(page)) => Ok(page),
-        Ok(None) => Err(helper_failure(status, &output.stderr, None)),
-        Err(problem) => Err(helper_failure(status, &output.stderr, Some(problem))),
+    match output.page {
+        Some(Ok(page)) => Ok(page),
+        Some(Err(problem)) => Err(helper_failure(status, &output.stderr, Some(problem))),
+        None => Err(helper_failure(status, &output.stderr, None)),
     }
+}
+
+fn helper_command(helper: &Path, path: &Path) -> Command {
+    let mut command = Command::new(helper);
+    command
+        .arg(RENDER_PAGE_FLAG)
+        .arg(path)
+        // The helper's stdout is a binary stream, including during UI recovery.
+        .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
+        .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV);
+    // SAFETY: the hook performs only the close_range syscall before exec.
+    unsafe {
+        command.pre_exec(crate::daemon::seal_inherited_descriptors);
+    }
+    command
 }
 
 fn tone_argument(tone: PdfTone) -> String {
@@ -339,14 +322,12 @@ fn parse_zoom(argument: &str) -> Option<f32> {
 }
 
 struct HelperOutput {
-    /// `None` when stdout could not be read to its end, which is a different
-    /// failure from a helper that wrote nothing.
-    frame: Option<Vec<u8>>,
+    page: Option<Result<DocumentPage, String>>,
     stderr: Vec<u8>,
 }
 
 enum Pipe {
-    Stdout(Option<Vec<u8>>),
+    Stdout(Result<DocumentPage, String>),
     Stderr(Vec<u8>),
 }
 
@@ -356,52 +337,33 @@ enum Pipe {
 /// block on the other, and because a blocking read is the only kind std
 /// offers. `None` is the timeout: the caller kills the helper, which closes
 /// the pipes and lets both threads finish.
-fn collect_output(child: &mut Child, timeout: Duration) -> Option<HelperOutput> {
+fn collect_output(child: &mut Child, index: usize, timeout: Duration) -> Option<HelperOutput> {
     let deadline = Instant::now() + timeout;
     let (sender, receiver) = mpsc::channel();
     let stderr_sender = sender.clone();
-    if let Some(mut stdout) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let mut frame = Vec::new();
-            let read = (&mut stdout)
-                .take(MAX_FRAME_BYTES + 1)
-                .read_to_end(&mut frame);
-            let _ = sender.send(Pipe::Stdout(read.ok().map(|_| frame)));
-        });
-    } else {
-        let _ = sender.send(Pipe::Stdout(None));
-    }
-    if let Some(mut stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = (&mut stderr).take(MAX_STDERR_BYTES).read_to_end(&mut text);
-            let _ = stderr_sender.send(Pipe::Stderr(text));
-        });
-    } else {
-        let _ = stderr_sender.send(Pipe::Stderr(Vec::new()));
-    }
+    let mut stdout = child.stdout.take().expect("helper stdout is piped");
+    std::thread::spawn(move || {
+        let _ = sender.send(Pipe::Stdout(read_frame(&mut stdout, index)));
+    });
+    let mut stderr = child.stderr.take().expect("helper stderr is piped");
+    std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = (&mut stderr).take(MAX_STDERR_BYTES).read_to_end(&mut text);
+        let _ = stderr_sender.send(Pipe::Stderr(text));
+    });
     let mut output = HelperOutput {
-        frame: None,
+        page: None,
         stderr: Vec::new(),
     };
     for _ in 0..2 {
         match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Pipe::Stdout(frame)) => output.frame = frame,
+            Ok(Pipe::Stdout(page)) => output.page = Some(page),
             Ok(Pipe::Stderr(text)) => output.stderr = text,
             // Disconnection means a reader thread died without answering,
             // which is as unusable as a timeout but needs no kill.
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => return None,
         }
-    }
-    // A helper that wrote more than the ceiling is not trusted for the part
-    // that did fit: the length it declared cannot describe what it sent.
-    if output
-        .frame
-        .as_ref()
-        .is_some_and(|frame| frame.len() as u64 > MAX_FRAME_BYTES)
-    {
-        output.frame = None;
     }
     Some(output)
 }
@@ -479,7 +441,6 @@ fn reported_line(stderr: &[u8]) -> Option<String> {
 
 fn restrict_helper_resources() -> Result<(), String> {
     bound_address_space()?;
-    lower_limit(libc::RLIMIT_CPU, MAX_HELPER_CPU_SECONDS)?;
     // A helper that aborts on a document built to overflow the parser's stack
     // should not also hand the system a multi-gigabyte core file to write.
     lower_limit(libc::RLIMIT_CORE, 0)
@@ -531,87 +492,93 @@ fn lower_limit(resource: Resource, value: libc::rlim_t) -> Result<(), String> {
     Ok(())
 }
 
-/// Rasterizes one page, in the helper process.
-///
-/// Everything here runs behind the limits `restrict_helper_resources`
-/// installed, which is what makes reading a hostile page tree survivable.
-fn render_page(
-    path: &Path,
-    index: usize,
-    tone: PdfTone,
-    zoom: f32,
-) -> Result<DocumentPage, String> {
-    let bytes = read_document(path)?;
-    let pdf = hayro::hayro_interpret::hayro_syntax::Pdf::new(std::sync::Arc::new(bytes))
-        .map_err(|error| format!("This PDF could not be read: {error:?}."))?;
-    let pages = pdf.pages();
-    let count = pages.len();
-    if count == 0 {
-        return Err("This PDF declares no pages.".into());
+/// Only opened behind the helper's resource limits.
+struct ParsedDocument {
+    pdf: Pdf,
+    sizes: Arc<[PageSize]>,
+}
+
+impl ParsedDocument {
+    fn open(path: &Path) -> Result<Self, String> {
+        let bytes = read_document(path)?;
+        let pdf = Pdf::new(Arc::new(bytes))
+            .map_err(|error| format!("This PDF could not be read: {error:?}."))?;
+        let count = pdf.pages().len();
+        if count == 0 {
+            return Err("This PDF declares no pages.".into());
+        }
+        if count > MAX_PDF_PAGES {
+            return Err(format!(
+                "This PDF declares {count} pages, past the {MAX_PDF_PAGES} page preview limit."
+            ));
+        }
+        let sizes = pdf
+            .pages()
+            .iter()
+            .map(|page| {
+                let (width, height) = page.render_dimensions();
+                PageSize { width, height }
+            })
+            .collect();
+        Ok(Self { pdf, sizes })
     }
-    // Materialising the page tree is what bounds this, and it has just
-    // happened, here, where a tree that refuses to be bounded costs one
-    // helper process.
-    if count > MAX_PDF_PAGES {
-        return Err(format!(
-            "This PDF declares {count} pages, past the {MAX_PDF_PAGES} page preview limit."
-        ));
-    }
-    let page = pages
-        .get(index)
-        .ok_or_else(|| format!("This PDF has no page {}.", index + 1))?;
-    // The reader's zoom raises the raster's resolution along with the size
-    // the page is drawn at, so text stays as sharp magnified as it was at the
-    // pane's width. What the buffer actually measures is asked of the pixmap
-    // afterwards, because a declared size that disagrees with the buffer by
-    // even one column makes the upload silently draw nothing.
-    let (points_wide, points_high) = page.render_dimensions();
-    let scale = render_scale(points_wide, points_high, PDF_PAGE_SCALE * zoom)
-        .ok_or_else(|| format!("Page {} has no size to render.", index + 1))?;
-    let pixmap = hayro::render(
-        page,
-        &hayro::RenderCache::new(),
-        &hayro::hayro_interpret::InterpreterSettings::default(),
-        &hayro::RenderSettings {
-            x_scale: scale,
-            y_scale: scale,
-            width: None,
-            height: None,
-            // A page describes ink on paper and says nothing about what is
-            // behind it, so the paper has to be supplied. White is what the
-            // document was authored against; `PdfTone::Inverted` then turns
-            // the rendered page over, paper included.
-            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-        },
-    );
-    // The background is opaque, so every pixel's alpha is 255 and the
-    // premultiplied buffer is already straight alpha. That is why this is one
-    // copy rather than the per-pixel unpremultiply `take_unpremultiplied`
-    // would do.
-    let mut rgba = pixmap.data_as_u8_slice().to_vec();
-    let width = u32::from(pixmap.width());
-    let height = u32::from(pixmap.height());
-    if let PdfTone::Inverted { paper } = tone {
-        invert_lightness(&mut rgba, paper);
-    }
-    let sizes = pages
-        .iter()
-        .map(|page| {
-            let (width, height) = page.render_dimensions();
-            PageSize { width, height }
+
+    fn render(&self, index: usize, tone: PdfTone, zoom: f32) -> Result<DocumentPage, String> {
+        let pages = self.pdf.pages();
+        let page = pages
+            .get(index)
+            .ok_or_else(|| format!("This PDF has no page {}.", index.saturating_add(1)))?;
+        // The reader's zoom raises the raster's resolution along with the size
+        // the page is drawn at, so text stays as sharp magnified as it was at the
+        // pane's width. What the buffer actually measures is asked of the pixmap
+        // afterwards, because a declared size that disagrees with the buffer by
+        // even one column makes the upload silently draw nothing.
+        let (points_wide, points_high) = page.render_dimensions();
+        let scale = render_scale(points_wide, points_high, PDF_PAGE_SCALE * zoom)
+            .ok_or_else(|| format!("Page {} has no size to render.", index.saturating_add(1)))?;
+        let mut pixmap = hayro::render(
+            page,
+            &hayro::RenderCache::new(),
+            &hayro::hayro_interpret::InterpreterSettings::default(),
+            &hayro::RenderSettings {
+                x_scale: scale,
+                y_scale: scale,
+                width: None,
+                height: None,
+                // A page describes ink on paper and says nothing about what is
+                // behind it, so the paper has to be supplied. White is what the
+                // document was authored against; `PdfTone::Inverted` then turns
+                // the rendered page over, paper included.
+                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+            },
+        );
+        let width = u32::from(pixmap.width());
+        let height = u32::from(pixmap.height());
+        if let PdfTone::Inverted { paper } = tone {
+            invert_lightness(pixmap.data_as_u8_slice_mut(), paper);
+        }
+        Ok(DocumentPage {
+            pages: pages.len(),
+            page: PdfPage {
+                index,
+                width,
+                height,
+                points_wide,
+                rgba: Bytes::from_owner(OpaquePixels(pixmap)),
+            },
+            sizes: Arc::clone(&self.sizes),
         })
-        .collect();
-    Ok(DocumentPage {
-        pages: count,
-        page: PdfPage {
-            index,
-            width,
-            height,
-            points_wide,
-            rgba: rgba.into(),
-        },
-        sizes,
-    })
+    }
+}
+
+// The opaque paper background makes these premultiplied pixels straight RGBA
+// already. Keep the pixmap allocation through the write to the parent.
+struct OpaquePixels(Pixmap);
+
+impl AsRef<[u8]> for OpaquePixels {
+    fn as_ref(&self) -> &[u8] {
+        self.0.data_as_u8_slice()
+    }
 }
 
 /// The scale a page is actually rasterized at.
@@ -705,15 +672,20 @@ fn invert_lightness(rgba: &mut [u8], paper: [u8; 3]) {
 }
 
 /// Writes the page to stdout as one frame: the header, then the pixels.
-fn write_frame(page: &DocumentPage) -> Result<(), String> {
-    let stdout = std::io::stdout();
-    let mut stdout = stdout.lock();
-    stdout
-        .write_all(&frame_header(page))
-        .and_then(|()| stdout.write_all(&frame_sizes(page)))
-        .and_then(|()| stdout.write_all(&page.page.rgba))
-        .and_then(|()| stdout.flush())
-        .map_err(|error| format!("This document's page could not be returned: {error}."))
+fn write_frame(
+    out: &mut impl Write,
+    page: &DocumentPage,
+    include_sizes: bool,
+) -> Result<(), String> {
+    let mut write = || {
+        out.write_all(&frame_header(page))?;
+        if include_sizes {
+            out.write_all(&frame_sizes(page))?;
+        }
+        out.write_all(&page.page.rgba)?;
+        out.flush()
+    };
+    write().map_err(|error| format!("This document's page could not be returned: {error}."))
 }
 
 fn frame_header(page: &DocumentPage) -> Vec<u8> {
@@ -743,54 +715,89 @@ fn plausible_points(points: f32) -> bool {
     points.is_finite() && points > 0.0 && points <= MAX_PAGE_POINTS
 }
 
-/// Turns a frame back into a page, or says why it is not one.
-///
-/// Every field is checked against what the parent asked for and against the
-/// preview's own ceilings, because on this side of the pipe the helper is a
-/// process that parsed a hostile document and may be saying anything at all.
-fn decode_frame(frame: &[u8], requested: usize) -> Result<DocumentPage, String> {
-    if frame.len() < FRAME_HEADER_BYTES {
-        return Err(format!(
-            "the page header was {} bytes instead of {FRAME_HEADER_BYTES}",
-            frame.len()
-        ));
+/// A checked header. Pixel storage is allocated only after validation.
+struct PageHeader {
+    pages: usize,
+    index: usize,
+    width: u32,
+    height: u32,
+    points_wide: f32,
+    rgba_len: usize,
+}
+
+impl PageHeader {
+    fn decode(header: &[u8; FRAME_HEADER_BYTES], requested: usize) -> Result<Self, String> {
+        if header[..FRAME_MAGIC.len()] != FRAME_MAGIC {
+            return Err("the reply was not a page".to_owned());
+        }
+        let version = u32_at(header, 8);
+        if version != FRAME_VERSION {
+            return Err(format!("the page used protocol {version}"));
+        }
+        let pages = u64_at(header, 12);
+        let index = u64_at(header, 20);
+        let width = u32_at(header, 28);
+        let height = u32_at(header, 32);
+        let points_wide = f32::from_le_bytes([header[36], header[37], header[38], header[39]]);
+        let declared = u64_at(header, 40);
+        if !plausible_points(points_wide) {
+            return Err(format!(
+                "the page declared a printed width of {points_wide}"
+            ));
+        }
+        if declared > MAX_RGBA_BYTES {
+            return Err(format!(
+                "the page declared {declared} bytes, past the {MAX_RGBA_BYTES} byte limit"
+            ));
+        }
+        if pages == 0 || pages > MAX_PDF_PAGES as u64 {
+            return Err(format!("the document claimed {pages} pages"));
+        }
+        check_image_dimensions(width, height).map_err(|_| {
+            format!("the page measured {width} by {height} pixels, past the preview limit")
+        })?;
+        if declared != u64::from(width) * u64::from(height) * 4 {
+            return Err(format!(
+                "a {width} by {height} page cannot be {declared} bytes"
+            ));
+        }
+        if index >= pages {
+            return Err(format!(
+                "page {index} is outside the document's {pages} pages"
+            ));
+        }
+        if index != requested as u64 {
+            return Err(format!(
+                "page {index} arrived for a request for {requested}"
+            ));
+        }
+        Ok(Self {
+            pages: pages as usize,
+            index: requested,
+            width,
+            height,
+            points_wide,
+            rgba_len: declared as usize,
+        })
     }
-    let (header, rest) = frame.split_at(FRAME_HEADER_BYTES);
-    if header[..FRAME_MAGIC.len()] != FRAME_MAGIC {
-        return Err("the reply was not a page".to_owned());
+
+    fn page(self, sizes: Arc<[PageSize]>, rgba: Bytes) -> DocumentPage {
+        DocumentPage {
+            pages: self.pages,
+            page: PdfPage {
+                index: self.index,
+                width: self.width,
+                height: self.height,
+                points_wide: self.points_wide,
+                rgba,
+            },
+            sizes,
+        }
     }
-    let version = u32_at(header, 8);
-    if version != FRAME_VERSION {
-        return Err(format!("the page used protocol {version}"));
-    }
-    let pages = u64_at(header, 12);
-    let index = u64_at(header, 20);
-    let width = u32_at(header, 28);
-    let height = u32_at(header, 32);
-    let points_wide = f32::from_le_bytes([header[36], header[37], header[38], header[39]]);
-    let declared = u64_at(header, 40);
-    if !plausible_points(points_wide) {
-        return Err(format!(
-            "the page declared a printed width of {points_wide}"
-        ));
-    }
-    if declared > MAX_RGBA_BYTES {
-        return Err(format!(
-            "the page declared {declared} bytes, past the {MAX_RGBA_BYTES} byte limit"
-        ));
-    }
-    if pages == 0 || pages > MAX_PDF_PAGES as u64 {
-        return Err(format!("the document claimed {pages} pages"));
-    }
-    let sizes_length = pages as usize * PAGE_SIZE_BYTES;
-    if rest.len() < sizes_length {
-        return Err(format!(
-            "the page sizes needed {sizes_length} bytes and {} arrived",
-            rest.len()
-        ));
-    }
-    let (sizes, rgba) = rest.split_at(sizes_length);
-    let sizes = sizes
+}
+
+fn decode_sizes(sizes: &[u8]) -> Result<Arc<[PageSize]>, String> {
+    sizes
         .chunks_exact(PAGE_SIZE_BYTES)
         .map(|size| {
             let width = f32::from_le_bytes([size[0], size[1], size[2], size[3]]);
@@ -799,37 +806,32 @@ fn decode_frame(frame: &[u8], requested: usize) -> Result<DocumentPage, String> 
                 .then_some(PageSize { width, height })
                 .ok_or_else(|| format!("a page declared a printed size of {width} by {height}"))
         })
-        .collect::<Result<std::sync::Arc<[PageSize]>, String>>()?;
-    if declared != rgba.len() as u64 {
-        return Err(format!(
-            "the page declared {declared} bytes and sent {}",
-            rgba.len()
-        ));
+        .collect()
+}
+
+/// Reads one validated frame and requires EOF from the one-shot helper.
+fn read_frame(input: &mut impl Read, requested: usize) -> Result<DocumentPage, String> {
+    let mut header = [0; FRAME_HEADER_BYTES];
+    input
+        .read_exact(&mut header)
+        .map_err(|error| format!("the page header was incomplete: {error}"))?;
+    let header = PageHeader::decode(&header, requested)?;
+    let mut sizes = vec![0; header.pages * PAGE_SIZE_BYTES];
+    input
+        .read_exact(&mut sizes)
+        .map_err(|error| format!("the page sizes were incomplete: {error}"))?;
+    let sizes = decode_sizes(&sizes)?;
+    let mut rgba = vec![0; header.rgba_len];
+    input
+        .read_exact(&mut rgba)
+        .map_err(|error| format!("the page pixels were incomplete: {error}"))?;
+    match input.read_exact(&mut [0]) {
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Ok(header.page(sizes, rgba.into()))
+        }
+        Ok(()) => Err("the reply had data after the page".into()),
+        Err(error) => Err(format!("the page response did not end cleanly: {error}")),
     }
-    check_image_dimensions(width, height).map_err(|_| {
-        format!("the page measured {width} by {height} pixels, past the preview limit")
-    })?;
-    if declared != u64::from(width) * u64::from(height) * 4 {
-        return Err(format!(
-            "a {width} by {height} page cannot be {declared} bytes"
-        ));
-    }
-    if index != requested as u64 {
-        return Err(format!(
-            "page {index} arrived for a request for {requested}"
-        ));
-    }
-    Ok(DocumentPage {
-        pages: pages as usize,
-        page: PdfPage {
-            index: requested,
-            width,
-            height,
-            points_wide,
-            rgba: rgba.into(),
-        },
-        sizes,
-    })
 }
 
 fn u32_at(header: &[u8], at: usize) -> u32 {
@@ -858,7 +860,7 @@ mod tests {
     use super::*;
 
     /// A minimal one-page PDF whose page is a black rectangle on white paper.
-    fn one_page_pdf() -> Vec<u8> {
+    pub(super) fn one_page_pdf() -> Vec<u8> {
         let objects: [&str; 5] = [
             "<< /Type /Catalog /Pages 2 0 R >>",
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -894,11 +896,24 @@ mod tests {
         pdf.into_bytes()
     }
 
-    fn helper(directory: &Path, name: &str, body: &str) -> PathBuf {
+    pub(super) fn helper(directory: &Path, name: &str, body: &str) -> PathBuf {
         let path = directory.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    fn render_page(
+        path: &Path,
+        page: usize,
+        tone: PdfTone,
+        zoom: f32,
+    ) -> Result<DocumentPage, String> {
+        ParsedDocument::open(path)?.render(page, tone, zoom)
+    }
+
+    fn decode(mut frame: &[u8], requested: usize) -> Result<DocumentPage, String> {
+        read_frame(&mut frame, requested)
     }
 
     fn frame(page: &DocumentPage) -> Vec<u8> {
@@ -1060,27 +1075,27 @@ mod tests {
             .into(),
         };
         let whole = frame(&page);
-        assert_eq!(decode_frame(&whole, 1).unwrap(), page);
+        assert_eq!(decode(&whole, 1).unwrap(), page);
 
         let truncated = &whole[..whole.len() - 1];
         assert!(
-            decode_frame(truncated, 1)
+            decode(truncated, 1)
                 .unwrap_err()
-                .contains("declared 8 bytes and sent 7")
+                .contains("page pixels were incomplete")
         );
-        assert!(decode_frame(&whole[..FRAME_HEADER_BYTES - 1], 1).is_err());
+        assert!(decode(&whole[..FRAME_HEADER_BYTES - 1], 1).is_err());
         let mut padded = whole.clone();
         padded.push(0);
-        assert!(decode_frame(&padded, 1).is_err());
+        assert!(decode(&padded, 1).is_err());
 
         // A length past the preview ceiling is refused on the header alone,
         // before the parent could be talked into allocating for it.
         let mut enormous = whole.clone();
         enormous[40..48].copy_from_slice(&(MAX_RGBA_BYTES + 1).to_le_bytes());
-        assert!(decode_frame(&enormous, 1).unwrap_err().contains("past the"));
+        assert!(decode(&enormous, 1).unwrap_err().contains("past the"));
         let mut wide = whole.clone();
         wide[28..32].copy_from_slice(&(MAX_IMAGE_DIMENSION + 1).to_le_bytes());
-        assert!(decode_frame(&wide, 1).is_err());
+        assert!(decode(&wide, 1).is_err());
 
         // A printed width is what every zoom step is a fraction of, so a
         // helper that declares nonsense there is refused as well.
@@ -1088,9 +1103,7 @@ mod tests {
             let mut absurd = whole.clone();
             absurd[36..40].copy_from_slice(&nonsense.to_le_bytes());
             assert!(
-                decode_frame(&absurd, 1)
-                    .unwrap_err()
-                    .contains("printed width"),
+                decode(&absurd, 1).unwrap_err().contains("printed width"),
                 "a printed width of {nonsense} has to be refused"
             );
         }
@@ -1098,14 +1111,14 @@ mod tests {
         // Dimensions and length have to agree, or the upload draws nothing.
         let mut mismatched = whole.clone();
         mismatched[32..36].copy_from_slice(&2u32.to_le_bytes());
-        assert!(decode_frame(&mismatched, 1).is_err());
+        assert!(decode(&mismatched, 1).is_err());
 
         // The page that arrives has to be the page that was asked for, and a
         // page count outside the preview's own bound is not usable either.
-        assert!(decode_frame(&whole, 0).is_err());
+        assert!(decode(&whole, 0).is_err());
         let mut uncountable = whole.clone();
         uncountable[12..20].copy_from_slice(&0u64.to_le_bytes());
-        assert!(decode_frame(&uncountable, 1).is_err());
+        assert!(decode(&uncountable, 1).is_err());
 
         // Every page's printed size lays out the column the reader scrolls,
         // so a size nothing can be drawn at is refused like the page's own.
@@ -1114,24 +1127,22 @@ mod tests {
             let mut absurd = whole.clone();
             absurd[sizes_at + 12..sizes_at + 16].copy_from_slice(&nonsense.to_le_bytes());
             assert!(
-                decode_frame(&absurd, 1)
-                    .unwrap_err()
-                    .contains("printed size"),
+                decode(&absurd, 1).unwrap_err().contains("printed size"),
                 "a page height of {nonsense} has to be refused"
             );
         }
         assert!(
-            decode_frame(&whole[..FRAME_HEADER_BYTES + 4], 1)
+            decode(&whole[..FRAME_HEADER_BYTES + 4], 1)
                 .unwrap_err()
                 .contains("page sizes")
         );
 
         let mut foreign = whole.clone();
         foreign[8..12].copy_from_slice(&(FRAME_VERSION + 1).to_le_bytes());
-        assert!(decode_frame(&foreign, 1).is_err());
+        assert!(decode(&foreign, 1).is_err());
         let mut alien = whole.clone();
         alien[0] = b'X';
-        assert!(decode_frame(&alien, 1).is_err());
+        assert!(decode(&alien, 1).is_err());
     }
 
     #[test]

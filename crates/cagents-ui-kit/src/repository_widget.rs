@@ -7547,7 +7547,7 @@ impl RepositoryRuntime {
                         handle: iced::widget::image::Handle::from_rgba(
                             page.width,
                             page.height,
-                            iced::advanced::graphics::core::Bytes::from_owner(page.rgba),
+                            page.rgba,
                         ),
                         width: page.width,
                         height: page.height,
@@ -7782,7 +7782,7 @@ impl RepositoryRuntime {
                         *handle = iced::widget::image::Handle::from_rgba(
                             raster.width,
                             raster.height,
-                            iced::advanced::graphics::core::Bytes::from_owner(raster.rgba),
+                            raster.rgba,
                         );
                         PdfView {
                             // The index the child rendered, not the one it was
