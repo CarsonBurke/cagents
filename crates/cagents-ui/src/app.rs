@@ -21103,11 +21103,6 @@ impl Cagents {
                     projection = Projection::Unchanged;
                 }
                 self.device_ui.load = load;
-                // The status bar draws the reading directly. Keep any
-                // projection owed by the update's settings and close tail.
-                if !self.update_tail_may_close_or_commit() {
-                    projection = Projection::Unchanged;
-                }
                 Task::none()
             }
             Message::CursorBlink(blink) => {
