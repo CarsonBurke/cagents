@@ -1874,6 +1874,20 @@ impl Registry {
         read_agent(&self.db, id)
     }
 
+    pub(in crate::host) fn open_agent_session(
+        &self,
+        id: AgentId,
+    ) -> Result<Option<crate::model::TerminalId>, String> {
+        let record: Option<String> = self
+            .db
+            .prepare_cached("SELECT record FROM agents WHERE id = ?1 AND closed = 0")
+            .and_then(|mut query| query.query_row([id.to_string()], |row| row.get(0)))
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let agent = record.as_deref().map(decode::<Agent>).transpose()?;
+        Ok(agent.and_then(|agent| agent.session.map(|session| session.id())))
+    }
+
     #[cfg(test)]
     pub(crate) fn execution_sequence(&self) -> Result<u64, String> {
         self.db
@@ -1983,6 +1997,23 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let records = statement
             .query_map([origin], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        records.iter().map(|record| decode(record)).collect()
+    }
+
+    /// Mailbox name resolution needs every open match, including agents
+    /// outside the bounded workspace model.
+    pub(in crate::host) fn agents_named(&self, name: &str) -> Result<Vec<Agent>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT record FROM agents WHERE closed = 0 AND json_extract(record, '$.name') = ?1
+                 ORDER BY id",
+            )
+            .map_err(|error| error.to_string())?;
+        let records = statement
+            .query_map([name], |row| row.get::<_, String>(0))
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
         records.iter().map(|record| decode(record)).collect()

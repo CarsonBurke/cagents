@@ -47,8 +47,10 @@ impl MessageArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct SendArgs {
-    /// A session, lineage or agent ID, or at least four characters of one; or
-    /// `parent`, the session that started this one.
+    /// An open agent's name, a session, lineage or agent ID (or at least four
+    /// characters of one), or `parent` for the session that started this one.
+    /// For a shared name, your own agent wins. Use a full ID if a name and ID
+    /// prefix point to different recipients.
     #[arg(value_name = "SESSION")]
     pub(super) to: String,
     #[command(flatten)]
@@ -701,6 +703,11 @@ mod tests {
         };
         assert_eq!(recipient(send.to), To::Parent);
         assert_eq!(send.message.text.as_deref(), Some("-q is not a flag"));
+        let TopCommand::Send(send) = parse(&["send", "reviewer", "Check the result"]).unwrap()
+        else {
+            panic!("send by name")
+        };
+        assert_eq!(recipient(send.to), To::Session("reviewer".into()));
         let TopCommand::Ask(ask) = parse(&["ask", "1a2b", "Which branch?"]).unwrap() else {
             panic!("ask")
         };

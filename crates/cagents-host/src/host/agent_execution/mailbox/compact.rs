@@ -1,4 +1,6 @@
-use super::{Handle, SharedHost, caller, directory, registry, resolve, routing_lineages};
+use super::{
+    Handle, MIN_HANDLE, SharedHost, caller, directory, registry, resolve_id, routing_lineages,
+};
 use crate::{
     agent_execution::{
         Authority, Compaction, CompactionState, Lineage, TrackedCompaction, directory::UsageLimit,
@@ -46,16 +48,25 @@ pub(in crate::host::agent_execution) fn compact(
     }
     let live = directory::live_sessions(host);
     let registry = registry(host)?;
+    let prefix = name.to_ascii_lowercase();
+    if prefix.len() < MIN_HANDLE {
+        return Err(format!(
+            "Name the session by at least {MIN_HANDLE} characters of its ID"
+        ));
+    }
     let (lineage, lineages) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let agents = store.agents(None)?;
         let lineages = routing_lineages(&store, &agents, &live, None)?;
-        let lineage = resolve(
+        let lineage = resolve_id(
             &agents,
             &live,
             &|id| lineages.get(&id).copied().unwrap_or(Lineage(id)),
-            name,
-        )?;
+            &prefix,
+        )?
+        .ok_or_else(|| {
+            format!("No session or agent matches {prefix}; list them with `cagents sessions --all`")
+        })?;
         (lineage, lineages)
     };
     let mut matching = live.iter().filter(|entry| {
@@ -69,7 +80,6 @@ pub(in crate::host::agent_execution) fn compact(
         .next()
         .ok_or("The session's provider is no longer running")?;
     let target = if let Some(second) = matching.next() {
-        let prefix = name.to_ascii_lowercase();
         let mut exact = [first, second]
             .into_iter()
             .chain(matching)
