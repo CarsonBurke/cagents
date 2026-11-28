@@ -205,9 +205,12 @@ test("download links fall back to guides until the files are released", () => {
   assert.match(released, /Open Anyway/);
 });
 
-test("the QR code on the page opens the Android section", () => {
-  assert.match(page, /<section[^>]* id="android"/);
-  const svg = /<svg class="qr"[\s\S]*?<\/svg>/.exec(page)[0];
+test("the QR code opens the Android section, once there is an APK to get there", () => {
+  assert.doesNotMatch(page, /class="qr"|On your phone/, "a QR code to an app nobody can download");
+  assert.match(page, /isn't released yet/);
+  assert.doesNotMatch(released, /isn't released yet/);
+  assert.match(released, /<section[^>]* id="android"/);
+  const svg = /<svg class="qr"[\s\S]*?<\/svg>/.exec(released)[0];
   assert.match(svg, /role="img" aria-label="[^"]+"/);
   assert.equal(decodeQr(svg), `${SITE}#android`);
 });

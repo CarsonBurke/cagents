@@ -54,13 +54,14 @@ const WORDING = {
       detail: "Follow your computer's agents and answer them from your phone.",
       note: "Android asks you to allow installs from your browser the first time.",
     },
+    // No release carries the APK yet: say so, and offer the source build.
     guide: {
       button: "About the Android app",
       heroHref: "#android",
-      section: "Read about the app",
-      action: "About the app",
-      detail: "Follow your computer's agents and answer them from your phone.",
-      note: "",
+      section: "Build it from source",
+      action: "Build from source",
+      detail: "Not released yet. Build the APK from source to follow your computer's agents from your phone.",
+      note: "The Android app isn't released yet. You can build it from source.",
     },
   },
 };
@@ -94,6 +95,19 @@ export function platformScript() {
 })();</script>`;
 }
 
+// The download list's phone entry: a QR code that opens the Android section
+// on the phone. Shown only once there is an APK to download there.
+function androidQrItem() {
+  const qr = qrSvg(`${SITE}#android`, { label: "QR code for cagents.carsonburke.com/#android, the Android app's section" });
+  return `<li class="download download-qr">
+              ${qr}
+              <div>
+                <h3>On your phone</h3>
+                <p>Follow your agents from Android</p>
+              </div>
+            </li>`;
+}
+
 const FIELDS = /%%(linux|mac|android)\.(href|heroHref|button|section|action|detail|note)%%/g;
 
 // Replaces `%%PLATFORM.FIELD%%`, `<!--platform-script-->` and
@@ -106,10 +120,7 @@ export function renderDownloads(html, { release }) {
       return field === "note" ? value : escapeHtml(value);
     })
     .replace("<!--platform-script-->", platformScript())
-    .replace(
-      "<!--qr:android-->",
-      qrSvg(`${SITE}#android`, { label: "QR code for cagents.carsonburke.com/#android, the Android app's section" }),
-    )
+    .replace("<!--qr:android-->", offers.android.direct ? androidQrItem() : "")
     .replace(/%%[^%\s]*%%|<!--(?:platform-script|qr:[a-z]+)-->/, (left) => {
       throw new Error(`index.html has a download placeholder the build doesn't know: ${left}`);
     });

@@ -27,7 +27,7 @@ test("every platform falls back to its guide when the release can't be read", ()
   }
   assert.match(PLATFORMS.linux.fallback, /installation\.md#install-with-the-verified-installer$/);
   assert.match(PLATFORMS.mac.fallback, /installation\.md#install-on-apple-silicon-macos$/);
-  assert.match(PLATFORMS.android.fallback, /mobile\/README\.md$/);
+  assert.match(PLATFORMS.android.fallback, /mobile\/README\.md#build$/);
 });
 
 test("an asset still uploading is not linked", () => {

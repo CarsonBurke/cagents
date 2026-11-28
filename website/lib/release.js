@@ -17,7 +17,7 @@ export const PLATFORMS = {
   },
   android: {
     asset: "cagents-android.apk",
-    fallback: `${repository}/blob/main/mobile/README.md`,
+    fallback: `${repository}/blob/main/mobile/README.md#build`,
   },
 };
 
