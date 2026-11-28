@@ -28029,6 +28029,14 @@ And summarize"
     assert_eq!(runtime.restored_waiting.map(|notice| notice.count), Some(2));
 }
 
+fn exited_queue(messages: Vec<chat::QueuedMessage>) -> Arc<chat::ExitedQueue> {
+    Arc::new(chat::ExitedQueue {
+        messages,
+        account_scope: Some([0x3a; 32]),
+        confirmed_session: Some(KNOWN_THREAD.into()),
+    })
+}
+
 #[test]
 fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
     for residency in [Residency::Cold, Residency::Hot, Residency::Hibernated] {
@@ -28104,7 +28112,7 @@ fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
         drop(app.handle_chat_ui(Action::ReadyAfterExitedQueue(
             target,
             source.id,
-            Arc::new(messages.clone()),
+            exited_queue(messages.clone()),
             failed,
         )));
         if residency == Residency::Hot {
@@ -28248,7 +28256,7 @@ fn refused_direct_queue_recovery_is_committed_before_an_immediate_close() {
         drop(app.handle_chat_ui(Action::ReadyAfterExitedQueue(
             attempt,
             source.id,
-            messages.clone(),
+            exited_queue(messages.as_ref().clone()),
             failure,
         )));
         if !messages[0].editable {
@@ -28357,19 +28365,19 @@ fn early_completed_queues_recover_in_delivery_order() {
                 target,
                 Wake::CompletedQueue {
                     source: Box::new(source),
-                    messages: vec![message],
+                    queue: exited_queue(vec![message]),
                     current,
                 },
             )));
         }
-        assert_eq!(app.chat_ui.completed_queues[&card].receipts.len(), 2);
-        assert!(
-            app.chat_ui.completed_queues[&card].receipts[0]
-                .source
-                .launch
-                .session_id
-                .is_none()
+        let receipts = &app.chat_ui.completed_queues[&card].receipts;
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[0].queue.account_scope, Some([0x3a; 32]));
+        assert_eq!(
+            receipts[0].queue.confirmed_session.as_deref(),
+            Some(KNOWN_THREAD)
         );
+        assert!(receipts[0].source.launch.session_id.is_none());
         assert!(!app.returned_chat_queue(card, previous_key));
         assert!(!app.returned_chat_queue(card, current_key));
         if refused {
@@ -28430,7 +28438,7 @@ fn a_later_completion_stays_after_the_recovered_prefix_or_the_edited_draft() {
             target,
             Wake::CompletedQueue {
                 source: Box::new(source.clone()),
-                messages: vec![older],
+                queue: exited_queue(vec![older]),
                 current: false,
             },
         )));
@@ -28455,7 +28463,7 @@ fn a_later_completion_stays_after_the_recovered_prefix_or_the_edited_draft() {
             target,
             Wake::CompletedQueue {
                 source: Box::new(source),
-                messages: vec![current],
+                queue: exited_queue(vec![current]),
                 current: true,
             },
         )));
@@ -28554,7 +28562,7 @@ fn recovering_a_prior_archive_leaves_the_live_replacements_queue_waiting() {
         target,
         Wake::CompletedQueue {
             source: Box::new(foreign),
-            messages: vec![previous.clone()],
+            queue: exited_queue(vec![previous.clone()]),
             current: true,
         },
     )));
@@ -28564,7 +28572,7 @@ fn recovering_a_prior_archive_leaves_the_live_replacements_queue_waiting() {
         target,
         Wake::CompletedQueue {
             source: Box::new(source),
-            messages: vec![previous],
+            queue: exited_queue(vec![previous]),
             current: false,
         },
     )));
@@ -28600,13 +28608,13 @@ fn startup_releases_only_a_complete_direct_queue_after_its_checkpoint() {
         let target = chat_runtime_attempt(&app, card);
         let mut message = provider_message("held-input", "Keep the queued message");
         message.editable = editable;
-        let messages = Arc::new(vec![message]);
-        let key = completed_queue_key(source.id, &messages);
+        let queue = exited_queue(vec![message]);
+        let key = completed_queue_key(source.id, &queue.messages);
         let ready = Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
             "The replacement start was refused",
         ))))));
         let task = app.handle_chat_ui(Action::ReadyAfterExitedQueue(
-            target, source.id, messages, ready,
+            target, source.id, queue, ready,
         ));
 
         assert_eq!(task.units(), usize::from(!retained && editable));

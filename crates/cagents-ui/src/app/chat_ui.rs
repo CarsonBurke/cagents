@@ -447,7 +447,7 @@ pub enum Action {
     RetryRefusedView(Target),
     Switch(CardId),
     Ready(Target, Ready),
-    ReadyAfterExitedQueue(Target, TerminalId, Arc<Vec<chat::QueuedMessage>>, Ready),
+    ReadyAfterExitedQueue(Target, TerminalId, Arc<chat::ExitedQueue>, Ready),
     AccountCommitted(Target, Ready, Result<(), String>),
     UpgradeCommitted(Target, Ready, Result<(), String>),
     ResumeCommitted(Target, Ready, Result<(), String>),
@@ -1588,29 +1588,25 @@ impl Resend {
 
 struct CompletedChatQueue {
     source: chat::Session,
-    messages: Vec<chat::QueuedMessage>,
+    queue: Arc<chat::ExitedQueue>,
     key: Option<ExitedQueueKey>,
     current: bool,
 }
 
 impl CompletedChatQueue {
-    fn new(
-        source: chat::Session,
-        messages: Vec<chat::QueuedMessage>,
-        current: bool,
-    ) -> Option<Self> {
+    fn new(source: chat::Session, queue: Arc<chat::ExitedQueue>, current: bool) -> Option<Self> {
         if !source
             .proof
             .as_ref()
             .is_some_and(HostSessionProof::is_complete)
-            || messages.iter().any(|message| !message.editable)
+            || queue.messages.iter().any(|message| !message.editable)
         {
             return None;
         }
-        let key = completed_queue_key(source.id, &messages);
+        let key = completed_queue_key(source.id, &queue.messages);
         Some(Self {
             source,
-            messages,
+            queue,
             key,
             current,
         })
@@ -13357,9 +13353,9 @@ impl Cagents {
                 Self::started_chat(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || {
                         let wake = move |wake| match wake {
-                            Wake::ExitedQueue(source, messages) => {
+                            Wake::ExitedQueue(source, queue) => {
                                 *collected.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some((source, messages));
+                                    Some((source, queue));
                             }
                             wake => {
                                 let _ = sender.try_send((target, wake));
@@ -13399,8 +13395,8 @@ impl Cagents {
             let ready = Ready(Arc::new(Mutex::new(Some(result))));
             let retired = retired.lock().unwrap_or_else(|p| p.into_inner()).take();
             Message::ChatUi(match retired {
-                Some((source, messages)) => {
-                    Action::ReadyAfterExitedQueue(target, source, Arc::new(messages), ready)
+                Some((source, queue)) => {
+                    Action::ReadyAfterExitedQueue(target, source, queue, ready)
                 }
                 None => Action::Ready(target, ready),
             })
@@ -15154,12 +15150,13 @@ impl Cagents {
                 continue;
             };
             let ids = receipt
+                .queue
                 .messages
                 .iter()
                 .map(|message| message.id.clone())
                 .collect();
             if !self.returned_chat_queue(card, key) {
-                messages.extend(receipt.messages);
+                messages.extend(Arc::unwrap_or_clone(receipt.queue).messages);
                 self.checkpoint_returned_chat_queue(card, key, card);
             }
             releases.push((receipt.source, key, ids));
@@ -15951,7 +15948,8 @@ impl Cagents {
             Action::DraftStartCheckpointed(target, attempt, result) => {
                 return self.draft_start_checkpointed(target, attempt, result);
             }
-            Action::ReadyAfterExitedQueue(target, source, messages, ready) => {
+            Action::ReadyAfterExitedQueue(target, source, queue, ready) => {
+                let messages = &queue.messages;
                 if matches!(self.chat_ui.phases.get(&target.card),
                     Some(Phase::Starting(attempt)) if attempt.target == target)
                 {
@@ -15977,9 +15975,9 @@ impl Cagents {
                                     chat::NativeContinuity::RetainedClaudeActor { .. }
                                 ))
                             .then(|| attempt.session.clone());
-                        self.restore_authenticated_chat_exit_queue(target.card, source, &messages);
+                        self.restore_authenticated_chat_exit_queue(target.card, source, messages);
                         archive_source
-                            .zip(completed_queue_key(source, &messages))
+                            .zip(completed_queue_key(source, messages))
                             .map_or_else(Task::none, |(session, key)| {
                                 self.release_completed_queue_after_save(
                                     target.card,
@@ -16424,6 +16422,7 @@ impl Cagents {
                             waiting.retain(|message| {
                                 !completed.iter().any(|receipt| {
                                     receipt
+                                        .queue
                                         .messages
                                         .iter()
                                         .any(|returned| returned.id == message.id)
@@ -16979,11 +16978,10 @@ impl Cagents {
                 let wake = match wake {
                     Wake::CompletedQueue {
                         source,
-                        messages,
+                        queue,
                         current,
                     } => {
-                        let Some(receipt) = CompletedChatQueue::new(*source, messages, current)
-                        else {
+                        let Some(receipt) = CompletedChatQueue::new(*source, queue, current) else {
                             return Task::none();
                         };
                         if self.current_completed_queue_target(target, &receipt) {

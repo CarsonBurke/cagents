@@ -261,12 +261,12 @@ pub enum Wake {
     /// identifier; any other leaves it alone.
     SideAnswer(super::SideAnswer),
     Disconnected(String),
-    ExitedQueue(TerminalId, Vec<super::QueuedMessage>),
+    ExitedQueue(TerminalId, Arc<super::ExitedQueue>),
     /// The authenticated source and whole queue of an attached or archived
     /// ended provider, independent of the current presentation descriptor.
     CompletedQueue {
         source: Box<Session>,
-        messages: Vec<super::QueuedMessage>,
+        queue: Arc<super::ExitedQueue>,
         current: bool,
     },
 }
@@ -379,7 +379,7 @@ impl CompletedQueueRead {
             .map_err(|_| "Invalid completed chat queue payload")?;
         wake(Wake::CompletedQueue {
             source: Box::new(self.notice.source),
-            messages: queue.messages,
+            queue: Arc::new(queue),
             current: self.notice.current,
         });
         Ok(None)
@@ -2031,7 +2031,7 @@ fn read_queue_before_direct_restart(
         let queue = ipc::collect_exited_queue(expected, first, &mut request, || {
             StartFailure::retry("The daemon returned an invalid retired input queue")
         })?;
-        wake(Wake::ExitedQueue(expected, queue.messages));
+        wake(Wake::ExitedQueue(expected, Arc::new(queue)));
     }
     Ok(())
 }
@@ -2106,7 +2106,7 @@ fn resume_retained_claude(
                 let queued = ipc::collect_exited_queue(source, first, &mut request, || {
                     StartFailure::retry("The daemon returned an invalid retired input queue")
                 })?;
-                wake(Wake::ExitedQueue(source, queued.messages));
+                wake(Wake::ExitedQueue(source, Arc::new(queued)));
             }
             prepared.map_err(start_failure)
         }
