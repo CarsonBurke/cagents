@@ -151,8 +151,6 @@ jobs:
           compression-level: 0
           retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 7 || 1 }}
 
-  # The publisher uses this job at the tagged source to recognize drafts
-  # produced under the desktop asset contract.
   build-macos:
     name: Qualify the Apple Silicon bundle
     needs: admit

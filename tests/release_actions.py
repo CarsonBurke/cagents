@@ -223,6 +223,11 @@ class ReleaseActions(unittest.TestCase):
         self.git("push", "-q", "origin", "main")
         return sha
 
+    def install_release_workflow(self):
+        path = self.repo / ".github/workflows/release.yml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(workflow())
+
     def test_the_release_after_one_that_does_not_trust_the_actions_key_is_signed_locally(self):
         sha = self.tag("0.2.4", "security", "actions")
         result = self.run_actions("admit", "v0.2.4", env={"GITHUB_SHA": sha})
@@ -233,10 +238,28 @@ class ReleaseActions(unittest.TestCase):
     def test_a_release_whose_predecessor_trusts_the_actions_key_is_signed_in_actions(self):
         self.tag("0.2.4", "security", "actions")
         self.published("v0.2.3", "v0.2.4")
+        self.install_release_workflow()
         sha = self.tag("0.2.5", "security", "actions")
         result = self.run_actions("admit", "v0.2.5", env={"GITHUB_SHA": sha})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs(), {"version": "0.2.5", "commit": sha, "sign": "true"})
+
+    def test_a_direct_tag_dispatch_requires_the_desktop_assembly_command(self):
+        self.tag("0.2.4", "security", "actions")
+        self.published("v0.2.3", "v0.2.4")
+        path = self.repo / ".github/workflows/release.yml"
+        path.parent.mkdir(parents=True)
+        path.write_text("jobs:\n  build-macos:\n    runs-on: macos-15\n")
+        sha = self.tag("0.2.5", "security", "actions")
+        # Main advancing to a capable workflow cannot qualify the earlier tag.
+        self.install_release_workflow()
+        self.git("add", ".github/workflows/release.yml")
+        self.git("commit", "-qm", "assemble both desktop packages")
+        self.git("push", "-q", "origin", "main")
+        result = self.run_actions("admit", "v0.2.5", env={"GITHUB_SHA": sha})
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("predates the combined desktop Release workflow", result.stderr)
+        self.assertNotIn("sign", self.outputs())
 
     def test_every_published_release_of_the_generation_must_trust_the_actions_key(self):
         # 0.2.5 adds the Actions key partway through generation 2; builds of
@@ -254,6 +277,7 @@ class ReleaseActions(unittest.TestCase):
         self.tag("0.2.4", "security")
         self.tag("0.2.5", "security", "actions")
         self.published("v0.2.3", "v0.2.5")
+        self.install_release_workflow()
         self.tag("0.2.6", "security", "actions")
         result = self.run_actions("admit", "v0.2.6")
         self.assertEqual(result.returncode, 0, result.stderr)

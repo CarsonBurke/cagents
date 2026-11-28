@@ -12,6 +12,9 @@
 #                 the keys its source trusts are exactly
 #                 RELEASE_TRUSTED_KEYS. Writes version=
 #                 and sign=true|false to $GITHUB_OUTPUT when set.
+#   require-desktop-source COMMIT VERSION
+#                 For 0.2.5 and later, require the combined desktop workflow
+#                 at the commit that the tag will run.
 #   record-tests COMMIT
 #                 Read the passing fw16 sentinel verdict for COMMIT on
 #                 stdin and publish its commit status on GitHub.
@@ -103,6 +106,17 @@ version_after() {
     [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1) == "$1" ]]
 }
 
+require_desktop_source() {
+    local commit=$1 version=$2
+    [[ $commit =~ ^[0-9a-f]{40}$ && $version =~ $VERSION_PATTERN ]] \
+        || fail 'require-desktop-source needs COMMIT VERSION'
+    if version_after 0.2.5 "$version"; then return 0; fi
+    # The workflow at the tag must actually assemble the required assets.
+    repository_git grep -q -E -e '^[[:space:]]+scripts/release-metadata assemble[[:space:]]' \
+        "$commit" -- .github/workflows/release.yml \
+        || fail "$commit predates the combined desktop Release workflow; select a commit that includes it"
+}
+
 admit() {
     local tag=$1 version sha manifest declared published newest actions trusted at_commit generation earlier earlier_commit
     local -A readers=()
@@ -175,6 +189,7 @@ admit() {
     [[ -n $trusted ]] || fail 'RELEASE_TRUSTED_KEYS is not configured'
     [[ $at_commit == "$trusted" ]] \
         || fail "src/update/release-keys.pub at $tag lists other keys than RELEASE_TRUSTED_KEYS; a change of trusted keys is signed locally with the security key"
+    require_desktop_source "$sha" "$version"
     notice "Admitted $tag ($sha) for signing in Actions."
     output sign=true
 }
@@ -290,6 +305,7 @@ keygen() {
 case ${1:-} in
     keygen) (($# == 1)) || fail 'usage: keygen'; keygen ;;
     admit) (($# == 2)) || fail 'usage: admit TAG'; admit "$2" ;;
+    require-desktop-source) (($# == 3)) || fail 'usage: require-desktop-source COMMIT VERSION'; require_desktop_source "$2" "$3" ;;
     record-tests) (($# == 2)) || fail 'usage: record-tests COMMIT'; record_tests "$2" ;;
     require-tests) (($# == 2)) || fail 'usage: require-tests COMMIT'; require_tests "$2" ;;
     prepared-bundle) (($# == 2)) || fail 'usage: prepared-bundle COMMIT'; prepared_bundle "$2" ;;

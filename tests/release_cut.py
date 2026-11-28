@@ -1423,6 +1423,14 @@ printf '%s\n' '{pinned / "zig"}'
         self.assertIn("predates the combined desktop Release workflow", refused.stderr)
         self.assertEqual(self.git("tag", "--list", "v0.2.5", cwd=self.origin), "")
 
+        self.git("push", "-q", "origin", "v0.2.5")
+        (self.root / "release-draft").write_text("true\n")
+        refused = self.release("publish", "0.2.5", "--actions", "--yes")
+        self.assertIn("predates the combined desktop Release workflow", refused.stderr)
+        self.assertFalse(any(line.startswith("publish-release") for line in self.log("calls.log")))
+        self.assertFalse(any(line.startswith("run list") for line in self.log("gh.log")))
+        self.git("push", "-q", "origin", ":refs/tags/v0.2.5")
+
         workflow = self.repo / ".github/workflows/release.yml"
         workflow.parent.mkdir(parents=True)
         shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
@@ -1432,6 +1440,9 @@ printf '%s\n' '{pinned / "zig"}'
         result = self.release("cut", "--actions", "--commit", complete)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git("rev-parse", "v0.2.5^{commit}"), complete)
+        result = self.release("publish", "0.2.5", "--actions", "--yes")
+        self.assertIn("no rehearsal of v0.2.5's draft has passed", result.stderr)
+        self.assertTrue(any(line.startswith("run list") for line in self.log("gh.log")))
 
     def drafted(self, *, bundled_editor=False):
         """Tags a commit of trust generation 2 for Actions, pushes the tag as

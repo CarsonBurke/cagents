@@ -740,9 +740,8 @@ The workflow's jobs:
 - **publish** downloads that signed artifact by ID and pins its metadata digest
   to the signing job's output. It checks the files, trust history and bridges,
   then creates a draft and compares what GitHub serves against the verified
-  bytes. Promotion requires that same desktop inventory for drafts whose
-  tagged source uses the combined workflow. Older drafts retain their original
-  asset contract.
+  bytes. Draft verification and promotion require that same desktop inventory
+  from 0.2.5 onward. Earlier drafts retain their original asset contract.
 
 Manual Release runs build and smoke-test without signing. Only a run on
 `refs/heads/main` can supply a bundle for a later release tag.
