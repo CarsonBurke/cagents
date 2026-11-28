@@ -2795,21 +2795,23 @@ fn automatic_handoff_keeps_the_original_history_after_a_late_publication_failure
     automatic_handoff(true);
 }
 
-fn automatic_handoff(grow_on_close: bool) {
+fn automatic_handoff(fail_publication: bool) {
     use std::os::unix::fs::PermissionsExt;
-    struct Idle(Option<std::path::PathBuf>);
+    struct Idle(Option<(std::path::PathBuf, std::path::PathBuf)>);
 
     impl Drop for Idle {
         fn drop(&mut self) {
-            if let Some(path) = &self.0 {
-                // Simulate a provider's last write during shutdown. Use a
-                // sparse file so the test needs no transcript-sized allocation.
-                std::fs::File::options()
-                    .write(true)
-                    .open(path)
-                    .unwrap()
-                    .set_len(256 * 1024 * 1024 + 1)
-                    .unwrap();
+            if let Some((transcript, destination)) = &self.0 {
+                use std::io::Write;
+                writeln!(
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(transcript)
+                        .unwrap(),
+                    "{{\"shutdown\":true}}"
+                )
+                .unwrap();
+                std::fs::write(destination, "{\"conflict\":true}\n").unwrap();
             }
         }
     }
@@ -2871,6 +2873,10 @@ done
         .join(format!("{conversation}.jsonl"));
     std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     std::fs::write(&transcript, "{}\n").unwrap();
+    let divergent = alternate_home
+        .join("projects")
+        .join(&project)
+        .join(format!("{conversation}.jsonl"));
     let proof = HostSessionProof {
         host_session_id: "account-handoff".into(),
         boot_id: "boot".into(),
@@ -2922,12 +2928,16 @@ done
         ],
     };
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-    let handle = Handle::start(
+    let handle = Handle::start_owned(
         spec,
-        Box::new(Idle(grow_on_close.then(|| transcript.clone()))),
+        Box::new(Idle(
+            fail_publication.then(|| (transcript.clone(), divergent.clone())),
+        )),
         initial,
         store,
-        Some(conversation.into()),
+        source.clone(),
+        Default::default(),
+        None,
         |_| {},
     )
     .unwrap();
@@ -3013,10 +3023,6 @@ done
     host.lock().unwrap().chat_spawning.remove(&source.id);
     // The other account already holds a different copy of this
     // conversation, so its history can't be prepared there.
-    let divergent = alternate_home
-        .join("projects")
-        .join(&project)
-        .join(format!("{conversation}.jsonl"));
     std::fs::create_dir_all(divergent.parent().unwrap()).unwrap();
     std::fs::write(&divergent, "{\"other\":true}\n").unwrap();
     let diverged = recover_account(
@@ -3091,31 +3097,82 @@ done
         Some(generation),
         Default::default(),
     );
-    if grow_on_close {
+    if fail_publication {
         let failure = response.unwrap_err();
-        assert_eq!(failure.code, ProtocolErrorCode::TerminalUnavailable);
+        assert_eq!(failure.code, ProtocolErrorCode::AccountSwitchSourceClosed);
         assert!(failure.retryable);
-        assert!(
-            failure
-                .message
-                .contains("Resume the conversation on its original account")
-        );
         assert!(handle.is_completed());
-        let state = host.lock().unwrap();
-        assert!(state.chat_spawning.is_empty());
-        assert!(state.chats[&source.id].handle.same_actor(&handle));
-        assert!(!state.chats.contains_key(&replacement.id));
-        assert!(!divergent.exists());
+        {
+            let state = host.lock().unwrap();
+            assert!(state.chat_spawning.is_empty());
+            assert!(state.chats[&source.id].handle.same_actor(&handle));
+            assert!(!state.chats.contains_key(&replacement.id));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&divergent).unwrap(),
+            "{\"conflict\":true}\n"
+        );
         assert_eq!(
             std::fs::read_dir(divergent.parent().unwrap())
                 .unwrap()
                 .count(),
-            0
+            1
         );
-        let mut history = std::fs::File::open(transcript).unwrap();
-        let mut prefix = [0; 3];
-        std::io::Read::read_exact(&mut history, &mut prefix).unwrap();
-        assert_eq!(&prefix, b"{}\n");
+        assert_eq!(
+            std::fs::read_to_string(&transcript).unwrap(),
+            "{}\n{\"shutdown\":true}\n"
+        );
+        let request = ClientRequest::ChatResumeDirect {
+            source: source.clone(),
+            execution_environment: Default::default(),
+        };
+        let parked = original_home.with_extension("parked");
+        std::fs::rename(&original_home, &parked).unwrap();
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::copy(
+            parked.join(transcript.strip_prefix(&original_home).unwrap()),
+            &transcript,
+        )
+        .unwrap();
+        let refused = process(&host, 1, request.clone()).unwrap_err();
+        assert!(
+            refused.message.contains("original account home changed"),
+            "{refused:?}"
+        );
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .same_actor(&handle)
+        );
+        std::fs::remove_dir_all(&original_home).unwrap();
+        std::fs::rename(parked, &original_home).unwrap();
+        let response = process(&host, 1, request.clone()).unwrap();
+        let ServerResponse::ChatAttached { session, snapshot } = response else {
+            panic!("Expected the original conversation to reopen");
+        };
+        assert_eq!(session.id, source.id);
+        assert_eq!(session.launch, source.launch);
+        assert!(snapshot.ready);
+        let state = host.lock().unwrap();
+        let reopened = &state.chats[&source.id].handle;
+        assert!(!reopened.same_actor(&handle));
+        assert_eq!(
+            reopened.confirmed_session_id().as_deref(),
+            Some(conversation)
+        );
+        assert!(!state.chats.contains_key(&replacement.id));
+        let reopened = reopened.clone();
+        drop(state);
+        assert!(matches!(
+            process(&host, 1, request).unwrap(),
+            ServerResponse::ChatAttached { session: retry, .. } if retry == session
+        ));
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .same_actor(&reopened)
+        );
+        process(&host, 1, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
         return;
     }
     let response = response.unwrap();

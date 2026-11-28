@@ -18,7 +18,8 @@
 # VARIANT=diverged leaves the daemon free, but gives the other account a
 # different copy of the conversation's history, so the daemon refuses the
 # switch for that reason before changing anything; the scene then removes the
-# copy and sends again.
+# copy and sends again. VARIANT=late introduces a conflict during shutdown,
+# after the copy was staged, and verifies the draft and source account.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -173,6 +174,41 @@ refresh
 
 composer
 "$ne" drive type 'Now list the open questions.' >/dev/null
+if [ "${VARIANT:-}" = late ]; then
+    "$ne" env sh -c 'touch "$HOME/.codex/fixture-fail-handoff-on-close"
+        for account in .codex "$1"; do
+            touch "$HOME/$account/fixture-resume-audit"
+            printf "[]\n" >"$HOME/$account/fixture-turn-audit.json"
+        done' sh "$alternate"
+    "$ne" drive key Return >/dev/null
+    if [ "${SIDE:-after}" = before ]; then
+        sleep 8
+    else
+        for attempt in $(seq 1 30); do
+            if "$ne" env test -s "$CAGENTS_EVIDENCE_TASK/fixture/home/.codex/fixture-resume-audit"; then
+                break
+            fi
+            sleep 1
+        done
+    fi
+    shot late-publication
+    "$ne" env sh -c 'set -e
+        test ! -e "$HOME/.codex/fixture-fail-handoff-on-close"
+        grep -R -F fixture_shutdown "$HOME/.codex/sessions" >/dev/null
+        grep -R -F fixture_conflict "$HOME/$1/sessions" >/dev/null
+        test ! -s "$HOME/$1/fixture-resume-audit"
+        for account in .codex "$1"; do
+            test "$(cat "$HOME/$account/fixture-turn-audit.json")" = "[]"
+        done' sh "$alternate"
+    if [ "${SIDE:-after}" != before ]; then
+        "$ne" env sh -c 'set -e
+            test "$(wc -l <"$HOME/.codex/fixture-resume-audit")" -eq 1
+            thread="$(cat "$HOME/.codex/fixture-resume-audit")"
+            find "$HOME/.codex/sessions" -name "*-$thread.jsonl" | grep . >/dev/null'
+    fi
+    "$ne" drive wait 'open questions' --timeout 5 >/dev/null
+    exit 0
+fi
 if [ "${VARIANT:-}" = diverged ]; then
     # Nothing holds the daemon, so its refusal arrives at once.
     diverge

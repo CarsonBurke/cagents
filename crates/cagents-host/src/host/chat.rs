@@ -2393,6 +2393,7 @@ fn start_with_execution(
         upgrade_restart,
         pane,
         None,
+        None,
     )?;
     // An update that stopped this conversation's failed restart reported it
     // as needing a reopen. Starting it again is that reopen.
@@ -2414,6 +2415,7 @@ fn start_publishing(
     upgrade_restart: Option<UpgradeRestart<'_>>,
     pane: Option<crate::terminal_ipc::PaneChatStart>,
     reconnect: Option<&codex_reconnect::Managed>,
+    direct_resume: Option<&CloseTarget>,
 ) -> Result<ServerResponse, ProtocolError> {
     let restart_launch = upgrade_restart.map(|restart| restart.launch);
     // Reading the floor can fail transiently. The client routes an ordinary
@@ -2553,6 +2555,11 @@ fn start_publishing(
         ));
     }
     if session.native_continuity.retains_provider() || has_native_owner(&session)? {
+        if direct_resume.is_some() {
+            return Err(retryable_unavailable(
+                "The old provider still has a holder. Reopen the saved conversation from Resume.",
+            ));
+        }
         return native_recovery::restore_with_admission_for_start(
             host, client, &session, admission,
         );
@@ -3098,6 +3105,10 @@ fn start_publishing(
     };
     let mut managed_startup = None;
     let result = (|| {
+        if let Some(original) = direct_resume {
+            original.require_current(host)?;
+            require_same_account_for_direct_resume(original, &spec, session.launch.provider)?;
+        }
         if let Some((previous, current)) = &replacing {
             previous.require_current(host)?;
             archive_completed_queue(
@@ -3408,6 +3419,24 @@ fn start_publishing(
             }
         }
         if !remote {
+            if direct_resume.is_some()
+                && let Some(expected) = session.launch.session_id.as_deref()
+                && let Err(failure) = confirm_saved_conversation(
+                    &handle,
+                    expected,
+                    true,
+                    Instant::now() + Duration::from_secs(15),
+                    || {
+                        crate::daemon::termination_requested()
+                            || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+                    },
+                )
+            {
+                handle.close().map_err(|cleanup| {
+                    retryable_unavailable(format!("{failure}. Provider cleanup failed: {cleanup}"))
+                })?;
+                return Err(retryable_unavailable(failure));
+            }
             handle
                 .commit_native_installation()
                 .map_err(retryable_unavailable)?;
@@ -4358,9 +4387,11 @@ fn recover_account(
         // A failed publication leaves the source's exact close and its
         // original history available for ordinary recovery.
         history.commit_after_close().map_err(|failure| {
-            retryable_unavailable(format!(
-                "{failure}. Resume the conversation on its original account."
-            ))
+            ProtocolError::new(
+                ProtocolErrorCode::AccountSwitchSourceClosed,
+                format!("{failure}. Resume the conversation on its original account."),
+                true,
+            )
         })?;
     }
     {
@@ -4472,6 +4503,104 @@ fn recover_account(
         return Err(failure);
     }
     response
+}
+
+/// Reopen the exact hosted direct actor, or attach if its recovery reply
+/// was lost. A missing or changed resident record proves no restart authority.
+fn resume_direct(
+    host: &SharedHost,
+    client: ClientId,
+    source: Session,
+    execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
+) -> Result<ServerResponse, ProtocolError> {
+    let (current, ended) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        validate_proof(source.proof.as_ref(), state.proof())?;
+        let record = state.chats.get(&source.id).ok_or_else(|| {
+            retryable_unavailable(
+                "The original actor is gone. Reopen the saved conversation from Resume.",
+            )
+        })?;
+        let current = record.current_session();
+        let mut expected = source.clone();
+        // A resumed actor can learn its own continuity after it starts.
+        expected.native_continuity = current.native_continuity.clone();
+        if expected != current
+            || source.launch.session_id.is_none()
+            || !source.has_valid_native_continuity()
+            || record.handle.confirmed_session_id() != source.launch.session_id
+            || source.terminal.is_some()
+            || record.paired_terminal.is_some()
+            || record.returning_terminal
+            || record.handle.actor_identity().is_some()
+            || record.handle.is_read_only_history()
+            || source
+                .launch
+                .recipe
+                .environment
+                .get(crate::account::routing::AUTOMATIC_MARKER)
+                .map(String::as_str)
+                != Some("1")
+        {
+            return Err(retryable_unavailable(
+                "The original conversation changed. Reopen it from Resume.",
+            ));
+        }
+        let ended = record
+            .handle
+            .is_completed()
+            .then(|| CloseTarget::from_record(record));
+        (current, ended)
+    };
+    let Some(ended) = ended else {
+        return process_inner(host, client, ClientRequest::ChatAttach { session: current });
+    };
+    let session = normalize_start_session(
+        host,
+        Session {
+            native_continuity: chat::NativeContinuity::ReconnectOnly,
+            ..current
+        },
+    )?;
+    let response = start_publishing(
+        host,
+        client,
+        session,
+        None,
+        false,
+        None,
+        execution_environment,
+        None,
+        None,
+        None,
+        None,
+        Some(&ended),
+    )?;
+    if let ServerResponse::ChatAttached { session, .. } = &response {
+        super::agent_execution::follow_restart(host, session);
+    }
+    Ok(response)
+}
+
+fn require_same_account_for_direct_resume(
+    original: &CloseTarget,
+    spec: &chat::protocol::ProcessSpec,
+    provider: Provider,
+) -> Result<(), ProtocolError> {
+    use crate::account::scope::LaunchAccountScope;
+    let captured = original.handle.launch_account_scope().map_err(|_| {
+        unavailable("The original account home could not be verified. Reopen the saved conversation from Resume.")
+    })?;
+    let selected = LaunchAccountScope::resolve(provider, &spec.working_directory, |name| {
+        spec.environment.get(name).map(std::ffi::OsString::from)
+    })
+    .map_err(retryable_unavailable)?;
+    if captured.queue_fingerprint() != selected.queue_fingerprint() {
+        return Err(retryable_unavailable(
+            "The original account home changed. Restore it before resuming the conversation.",
+        ));
+    }
+    Ok(())
 }
 
 /// With `require_ready`, confirmation also waits for the provider to answer
@@ -5110,6 +5239,10 @@ fn process_inner(
             idle_generation,
             execution_environment,
         ),
+        ClientRequest::ChatResumeDirect {
+            source,
+            execution_environment,
+        } => resume_direct(host, client, source, execution_environment),
         ClientRequest::ChatPreview { session, source } => preview(host, session, source),
         ClientRequest::ChatCandidates { session, source } => candidates(host, session, source),
         ClientRequest::ChatStartSelected {

@@ -130,6 +130,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::SendTestMobileNotification
         | R::ChatStart { .. }
         | R::ChatStartInPane { .. }
+        | R::ChatResumeDirect { .. }
         | R::ChatRecoverAccount { .. }
         | R::ChatAttach { .. }
         | R::ChatDetach { .. }

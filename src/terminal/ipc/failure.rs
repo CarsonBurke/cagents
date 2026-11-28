@@ -4,6 +4,7 @@ use super::{ProtocolError, ProtocolErrorCode};
 use crate::account::remote::ListHeld;
 
 pub(super) const TYPED_REFUSALS: u16 = 231;
+pub(super) const ACCOUNT_SWITCH_SOURCE_CLOSED: u16 = 240;
 const INPUT_WORKER_CLOSED: &str = "the terminal worker has closed";
 const OUTPUT_COMPLETED: &str = "terminal output has completed";
 const SHUTDOWN_COMMITTED: &str =
@@ -122,7 +123,8 @@ impl ProtocolErrorCode {
             | UpdateRestartStopped
             | TerminalInputWorkerClosed
             | TerminalOutputCompleted
-            | DaemonShutdownCommitted => TerminalUnavailable,
+            | DaemonShutdownCommitted
+            | AccountSwitchSourceClosed => TerminalUnavailable,
             TerminalCloseSourceAbsent => TerminalNotFound,
             code => code,
         }

@@ -444,6 +444,11 @@ const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
         "daemon_shutdown_committed",
         super::failure::TYPED_REFUSALS,
     ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "account_switch_source_closed",
+        super::failure::ACCOUNT_SWITCH_SOURCE_CLOSED,
+    ),
 ];
 
 /// Variants a later protocol appended that a client from before it is never
@@ -903,6 +908,24 @@ mod tests {
                     (NOT_ADMITTED_ERROR - 1, ProtocolErrorCode::InvalidRequest),
                     (NOT_ADMITTED_ERROR, ProtocolErrorCode::NotAdmitted),
                     (PROTOCOL_VERSION, ProtocolErrorCode::NotAdmitted),
+                ],
+            ),
+            (
+                ProtocolError::new(
+                    ProtocolErrorCode::AccountSwitchSourceClosed,
+                    "Resume the conversation on its original account.",
+                    true,
+                ),
+                "account_switch_source_closed",
+                vec![
+                    (
+                        super::super::failure::ACCOUNT_SWITCH_SOURCE_CLOSED - 1,
+                        ProtocolErrorCode::TerminalUnavailable,
+                    ),
+                    (
+                        PROTOCOL_VERSION,
+                        ProtocolErrorCode::AccountSwitchSourceClosed,
+                    ),
                 ],
             ),
         ];

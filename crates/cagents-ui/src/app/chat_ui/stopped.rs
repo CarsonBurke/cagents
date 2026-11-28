@@ -82,7 +82,7 @@ impl Runtime {
                 Readiness::Cannot
             };
         }
-        let stopped = self.disconnected || self.snapshot.exited;
+        let stopped = self.disconnected || self.resume_failed || self.snapshot.exited;
         if self.start_blocked.is_some() || (stopped && self.auth_error().is_none()) {
             return match self
                 .stopped_with_offer(transitioning, false, fresh_available)

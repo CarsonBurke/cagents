@@ -5085,6 +5085,70 @@ fn the_footer_names_the_conversations_account_through_a_pending_switch() {
     }
 }
 
+#[test]
+fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Still my draft");
+    let attachment = Attachment {
+        path: "draft.png".into(),
+        reference: None,
+    };
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .attachments
+        .push(attachment.clone());
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let switch = app.chat_ui.attempt(card).unwrap();
+    let source = switch.recovery.as_ref().unwrap().source.clone();
+    let target = switch.target;
+    answer_start(
+        &mut app,
+        target,
+        Err(chat::StartFailure {
+            message: "Resume the conversation on its original account.".into(),
+            recovery: chat::Recovery::AccountSwitchSourceClosed,
+        }),
+    );
+    let resume = app.chat_ui.attempt(card).unwrap();
+    assert_eq!(resume.intent, chat::Intent::Resume);
+    assert_eq!(resume.session, source);
+    assert!(resume.recovery.is_none());
+    assert!(!app.chat_ui.removed_accounts.contains(&card));
+
+    answer_start(
+        &mut app,
+        resume.target,
+        Err(chat::StartFailure::retry(
+            "The provider could not open the saved thread.",
+        )),
+    );
+    let runtime = chat_runtime(&app, card);
+    assert!(
+        !runtime.snapshot.exited,
+        "the old snapshot has not caught up"
+    );
+    assert_eq!(runtime.composer.text().trim(), "Still my draft");
+    assert!(
+        visible_text(&app, card)
+            .iter()
+            .any(|text| text == "Try again")
+    );
+    drop(app.update(Message::ChatUi(Action::Reconnect(runtime.target))));
+    let resume = app.chat_ui.attempt(card).unwrap();
+    assert_eq!(resume.intent, chat::Intent::Resume);
+    assert_eq!(resume.session, source);
+    let target = resume.target;
+    let handle = fixture_handle(&app, card, source.launch.session_id.as_deref());
+    answer_start(&mut app, target, Ok(handle.clone()));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.session, source);
+    assert!(Arc::ptr_eq(runtime.handle().unwrap(), &handle));
+    assert_eq!(runtime.composer.text().trim(), "Still my draft");
+    assert_eq!(runtime.attachments, vec![attachment]);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.queued.is_none());
+}
+
 /// A switch the daemon refused before changing anything moved nothing,
 /// whether it was finishing another operation or refused it for a reason
 /// of its own. The conversation stays on its own account and attached,

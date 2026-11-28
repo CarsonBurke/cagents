@@ -785,6 +785,33 @@ impl LocalHandle {
                 owned_socket = Some(OwnedSocket(socket.clone()));
             }
         }
+        let captured_scope = if let Some(scope) = &launch_account_scope {
+            Ok(scope.clone())
+        } else {
+            let provider = match &ownership {
+                Some(NativeOwnership::New(source, ..))
+                    if source
+                        .launch
+                        .recipe
+                        .environment
+                        .get(crate::account::routing::AUTOMATIC_MARKER)
+                        .map(String::as_str)
+                        == Some("1") =>
+                {
+                    Some(source.launch.provider)
+                }
+                _ => None,
+            };
+            provider
+                .ok_or_else(|| "This local actor has no retained account scope".to_owned())
+                .and_then(|provider| {
+                    crate::account::scope::LaunchAccountScope::resolve(
+                        provider,
+                        &spec.working_directory,
+                        |name| spec.environment.get(name).map(std::ffi::OsString::from),
+                    )
+                })
+        };
         let expected_native_peer = match &ownership {
             Some(NativeOwnership::Adopted(_, server)) => Some(server.clone()),
             _ => None,
@@ -882,9 +909,7 @@ impl LocalHandle {
             history_only: matches!(spec.transport, TransportSpec::History),
             provider_process: provider_process.clone(),
             startup_lock_wait: startup_lock_wait.clone(),
-            launch_account_scope: launch_account_scope
-                .clone()
-                .ok_or_else(|| "This local actor has no retained account scope".to_owned()),
+            launch_account_scope: captured_scope,
             #[cfg(any(test, feature = "test-support"))]
             idle_frame_buffer_capacity: idle_frame_buffer_capacity.clone(),
         });
