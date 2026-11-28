@@ -4289,10 +4289,10 @@ impl Runtime {
         // of pane laid over it. The gap the pane keeps between its blocks
         // moves inside the viewport instead: it is the room the first and
         // last rows rest at, and scrolled content passes through it.
+        let transcript_index = content.len();
         #[cfg(test)]
         TRANSCRIPT_ROWS.with(|rows| rows.set(rows.get() + transcript.children.len()));
         let transcript_layer = if show_transcript {
-            let transcript_index = content.len();
             let transcript = widget::container(
                 widget::container(virtualized::column(transcript.children, Default::default()))
                     .padding(
