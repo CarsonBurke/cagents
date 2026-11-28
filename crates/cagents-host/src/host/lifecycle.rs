@@ -933,7 +933,7 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
         for index in 0..8193 {
-            File::create(directory.join(format!("old-{index}.closed"))).unwrap();
+            fs::File::create(directory.join(format!("old-{index}.closed"))).unwrap();
         }
         let unknown = directory.join("unknown.json");
         fs::write(&unknown, b"not a record; do not delete").unwrap();
