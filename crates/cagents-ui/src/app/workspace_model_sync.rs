@@ -3613,12 +3613,17 @@ impl Cagents {
             return false;
         }
         let order = &self.workspace_model.project_order;
-        let moved = self.sidebar_model.apply_shared_project_order(order);
+        let mut ranks = HashMap::with_capacity(order.len());
+        for (rank, repository) in order.iter().enumerate() {
+            // A repeated path in an older snapshot keeps its first rank.
+            ranks.entry(repository.as_path()).or_insert(rank);
+        }
+        let moved = self.sidebar_model.apply_shared_project_order(&ranks);
         let arranged = self
             .sidebar_model
             .projects
             .iter()
-            .filter(|project| order.contains(&project.repository))
+            .take_while(|project| ranks.contains_key(project.repository.as_path()))
             .map(|project| project.id);
         if !self
             .durable

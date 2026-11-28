@@ -273,24 +273,30 @@ impl SidebarModel {
     /// with a project it does not hold after every one it does, by path (see
     /// [`crate::workspace_model::project_rank`]). Whether anything moved; an
     /// order already in place leaves the list, and its revision, untouched.
-    pub fn apply_shared_project_order(&mut self, order: &[PathBuf]) -> bool {
+    pub fn apply_shared_project_order(&mut self, ranks: &HashMap<&Path, usize>) -> bool {
         fn key<'a>(
-            order: &[PathBuf],
+            ranks: &HashMap<&Path, usize>,
             project: &'a SidebarProject,
-        ) -> ((usize, &'a Path), ProjectId) {
+        ) -> (usize, &'a Path, ProjectId) {
             (
-                crate::workspace_model::project_rank(order, &project.repository),
+                ranks
+                    .get(project.repository.as_path())
+                    .copied()
+                    .unwrap_or(usize::MAX),
+                &project.repository,
                 project.id,
             )
         }
         if self
             .projects
-            .is_sorted_by(|left, right| key(order, left) <= key(order, right))
+            .iter()
+            .map(|project| key(ranks, project))
+            .is_sorted()
         {
             return false;
         }
         self.projects
-            .sort_by(|left, right| key(order, left).cmp(&key(order, right)));
+            .sort_by(|left, right| key(ranks, left).cmp(&key(ranks, right)));
         true
     }
 

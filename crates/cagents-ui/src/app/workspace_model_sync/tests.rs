@@ -8479,6 +8479,41 @@ fn every_window_lists_projects_in_the_order_the_registry_shares() {
 }
 
 #[test]
+fn a_partial_project_order_keeps_first_ranks_and_the_settled_sidebar_revision() {
+    let (mut app, _, mut model) = app_with_projects(&[
+        "work", "storage", "shell", "render", "perf", "packages", "mobile", "infra", "host",
+        "github", "git", "fixtures", "editor", "docs", "cli", "chat", "browser", "agents",
+    ]);
+    model.project_order = order_of(&["infra", "absent", "chat", "infra", "browser"]);
+    let shown: Vec<_> = model
+        .projects_in_order()
+        .iter()
+        .map(|project| project.name.clone())
+        .collect();
+    assert!(app.install_workspace_model_snapshot(model));
+    assert!(app.order_sidebar_projects());
+    assert_eq!(sidebar_names(&app), shown);
+    assert_eq!(
+        app.durable.project_order,
+        app.sidebar_model
+            .projects
+            .iter()
+            .take(3)
+            .map(|project| project.id)
+            .collect::<Vec<_>>()
+    );
+
+    let revision = sidebar::Revisioned::revision(&app.sidebar_model.projects);
+    let durable = Arc::clone(&app.durable);
+    assert!(!app.order_sidebar_projects());
+    assert_eq!(
+        sidebar::Revisioned::revision(&app.sidebar_model.projects),
+        revision
+    );
+    assert!(Arc::ptr_eq(&app.durable, &durable));
+}
+
+#[test]
 fn moving_a_project_shows_at_once_and_publishes_against_the_shared_order() {
     let (mut app, ids, model) = app_with_projects(&["alpha", "beta", "gamma"]);
     assert!(app.install_workspace_model_snapshot(model));
