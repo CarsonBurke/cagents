@@ -169,6 +169,8 @@ for line in sys.stdin:
     frame=json.loads(line)
     if frame.get('type') == 'control_request':
         send({'type':'control_response', 'response':{'subtype':'success','request_id':frame['request_id'],'response':{'claude_code_version':'2.1.286'}}})
+        if frame.get('request',{}).get('subtype') == 'interrupt':
+            send({'type':'result','uuid':'interrupted-turn','subtype':'success','is_error':False,'session_id':session,'terminal_reason':'aborted_streaming'})
     elif frame.get('type') == 'user':
         if frame.get('priority') == 'later':
             if pathlib.Path('acknowledge').exists():
