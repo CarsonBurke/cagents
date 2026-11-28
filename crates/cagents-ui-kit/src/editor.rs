@@ -48,13 +48,9 @@ pub(crate) const MAX_PDF_PAGES: usize = 4096;
 ///
 /// Separate from `MAX_EDITABLE_FILE_BYTES` because that limit is about the
 /// cost of an editable text buffer and its undo history, which a document
-/// never becomes. Real documents are far larger than any text file worth
-/// editing - a scanned or figure-heavy textbook is routinely tens of
-/// megabytes - so holding them to the text limit would reject the ordinary
-/// case. None of those bytes stay in this process: the helper re-reads the
-/// file for each page it rasterizes, so this bounds how much work a page
-/// render may be handed rather than how much memory the window holds.
-pub(crate) const MAX_DOCUMENT_BYTES: u64 = 192 * 1024 * 1024;
+/// never becomes. The rendering helper holds the document bytes, and the
+/// browser uses the same limit when fetching a PDF for preview.
+pub const MAX_DOCUMENT_BYTES: u64 = 192 * 1024 * 1024;
 
 /// The most symbolic links a load follows before giving up on the chain.
 ///
