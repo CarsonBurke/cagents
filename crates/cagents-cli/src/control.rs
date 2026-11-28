@@ -422,11 +422,17 @@ where
         }
         _ => None,
     };
-    let legacy_mobile_caller = matches!(&cli.command, TopCommand::Mobile { .. })
+    let legacy_caller = matches!(
+        &cli.command,
+        TopCommand::Mobile { .. }
+            | TopCommand::Provider {
+                command: ProviderCommand::Storage { clean: true, .. },
+            }
+    )
         && ["CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN"]
             .iter()
             .any(|name| std::env::var_os(name).is_some());
-    if (hosted || legacy_mobile_caller)
+    if (hosted || legacy_caller)
         && let Some(message) = user_only_message
     {
         emit_error(

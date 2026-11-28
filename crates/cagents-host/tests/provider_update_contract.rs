@@ -18,6 +18,7 @@ use cagents::{
         },
     },
     agent::Provider,
+    agent_execution::AUTHORITY_ENV,
     control::ControlClient,
     instance::{RUNTIME_SUBDIRECTORY, STORAGE_NAME},
     model::{
@@ -254,8 +255,12 @@ impl Fixture {
     }
 
     fn cli(&self, args: &[&str]) -> ProcessOutput {
+        self.cli_as("local", None, args)
+    }
+
+    fn cli_as(&self, device: &str, authority_marker: Option<&str>, args: &[&str]) -> ProcessOutput {
         let mut command = CommandSpec::new(cli::cagents())
-            .args(["--device", "local", "--no-start", "--json", "provider"])
+            .args(["--device", device, "--no-start", "--json", "provider"])
             .args(args.iter().copied())
             .cwd(self.0.path())
             .timeout(Duration::from_secs(35))
@@ -265,6 +270,9 @@ impl Fixture {
         }
         for (name, value) in self.environment() {
             command = command.env(name, value);
+        }
+        if let Some(marker) = authority_marker {
+            command = command.env(marker, "fixture-hosted");
         }
         SystemProcessExecutor
             .execute(&command, &CancellationToken::new())
@@ -596,6 +604,24 @@ fn cleanup_keeps_saved_recipes_launches_and_external_pins_at_capacity() {
         .unwrap();
     fs::write(abandoned.join("claude"), "partial download").unwrap();
     symlink(&first, abandoned.join("previous-selection")).unwrap();
+    let cleanup = ["storage", "claude", "--clean"];
+    for marker in [
+        AUTHORITY_ENV,
+        "CAGENTS_AGENT_TOKEN",
+        "CAGENTS_SESSION_TOKEN",
+    ] {
+        let output = fixture.cli_as("local", Some(marker), &cleanup);
+        let refusal: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(output.exit_code, Some(1));
+        assert_eq!(refusal["error"]["kind"], "permission_denied");
+        assert!(abandoned.join("claude").is_file());
+    }
+    let output = fixture.cli_as("fixture-remote-device", None, &cleanup);
+    let refusal: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(output.exit_code, Some(1));
+    assert_eq!(refusal["error"]["kind"], "daemon_local_only");
+    assert!(abandoned.join("claude").is_file());
+
     let other = fixture.install().join(".stage-not-a-candidate");
     fs::create_dir(&other).unwrap();
     drop(daemon);
