@@ -456,7 +456,10 @@ printf 'first-frame-v1\n'
             Duration::from_millis(100),
         );
         assert!(
-            matches!(result, Err(UpdateError::Timeout("native window startup check"))),
+            matches!(
+                result,
+                Err(UpdateError::Timeout("native window startup check"))
+            ),
             "{result:?}"
         );
     }
