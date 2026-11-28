@@ -1971,7 +1971,7 @@ pub mod handoff {
                 .previous_sources
                 .iter()
                 .map(|previous| (&previous.source, &previous.launch))
-                .chain(self.aliases.iter().map(|source| (source, launch)))
+                .chain(self.aliases.iter().map(move |source| (source, launch)))
                 .chain([(&self.evidence.source, launch), (&self.replacement, launch)])
         }
 
