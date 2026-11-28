@@ -2035,6 +2035,125 @@ fn source_checked_close_cannot_retarget_a_completed_replacement_after_basis_read
 }
 
 #[test]
+fn ended_source_close_retries_natural_cleanup() {
+    use crate::{
+        model::{TerminalContinuity, TerminalExit, TerminalSession},
+        terminal::TerminalHandle,
+        terminal_ipc::TerminalCloseResult,
+    };
+
+    let (_, host) = panic_test_host("ended-source-close-retry");
+    let directory = crate::fixture_tempdir().unwrap();
+    let mut launch = crate::model::LaunchRecipe::shell(directory.path().into()).unwrap();
+    launch.program = "/usr/bin/python3".into();
+    launch.arguments = vec![
+        "-c".into(),
+        r#"
+import os, pathlib, signal, sys, time
+sys.stdin.readline()
+directory = pathlib.Path.cwd()
+ready, started = os.pipe()
+if os.fork() == 0:
+    os.close(ready)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    with open(os.devnull, "rb+") as devnull:
+        for fd in range(3):
+            os.dup2(devnull.fileno(), fd)
+    pathlib.Path("job.pid").write_text(str(os.getpid()))
+    os.close(started)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and directory.exists() and not (directory / "finish").exists():
+        time.sleep(0.02)
+    os._exit(0)
+os.close(started)
+os.read(ready, 1)
+sys.exit(3)
+"#
+        .into(),
+    ];
+    let mut session = TerminalSession {
+        id: TerminalId::new(),
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe: launch.clone(),
+            last_exit: None,
+        },
+        launch,
+        transcript_path: None,
+        resume_hint: None,
+        owned_codex_listener: None,
+        predecessor: None,
+        recovery_origin: None,
+    };
+    let handle = TerminalHandle::spawn(session.clone(), Default::default(), |_| {}).unwrap();
+    handle.use_product_shutdown_budget_for_test();
+    {
+        let mut state = host.lock().unwrap();
+        state.install_model(
+            super::super::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
+        );
+        state.register_client(1);
+        state.reserve_spawn(session.id).unwrap();
+        state
+            .finish_spawn(1, session.clone(), handle.clone(), false)
+            .unwrap();
+    }
+    handle.input(b"start\n").unwrap();
+    crate::test_timing::eventually("the natural cleanup budget to expire", || {
+        handle.awaiting_natural_cleanup()
+    });
+    let pid = std::fs::read_to_string(directory.path().join("job.pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let job = crate::daemon::PinnedProcess::open(pid).unwrap();
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(3),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    let basis = host
+        .lock()
+        .unwrap()
+        .terminal_removal_basis(&session)
+        .unwrap();
+    let request = || ClientRequest::CloseTerminalSource {
+        session: session.clone(),
+        basis: basis.clone(),
+        completed_only: true,
+        allow_active: true,
+        capture: None,
+    };
+    let outcome = process_request(&host, 1, request()).unwrap().0;
+    assert!(matches!(
+        outcome,
+        ServerResponse::TerminalCloseChecked {
+            outcome: TerminalCloseResult::Unknown(_),
+            ..
+        }
+    ));
+    assert!(
+        host.lock().unwrap().terminals[&session.id]
+            .handle
+            .same_worker(&handle)
+    );
+    assert!(!job.exited().unwrap());
+
+    std::fs::write(directory.path().join("finish"), "").unwrap();
+    crate::test_timing::eventually("the exact redirected job to exit", || job.exited().unwrap());
+    let outcome = retry_retirement_close(&host, request).0;
+    assert!(matches!(
+        outcome,
+        ServerResponse::TerminalCloseChecked {
+            outcome: TerminalCloseResult::Closed,
+            ..
+        }
+    ));
+    assert!(!host.lock().unwrap().terminals.contains_key(&session.id));
+}
+
+#[test]
 fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
     use std::os::unix::{
         ffi::{OsStrExt, OsStringExt},

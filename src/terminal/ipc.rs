@@ -661,7 +661,7 @@ pub enum ClientRequest {
         terminal_id: TerminalId,
         allow_active: bool,
     },
-    /// Retires only an already completed result with the exact saved recipe.
+    /// Retires an ended result once its cleanup is confirmed, with the exact saved recipe.
     /// This grants no authority to stop a live replacement.
     ReleaseCompletedTerminal {
         session: TerminalSession,

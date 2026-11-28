@@ -644,7 +644,15 @@ ctypes.CDLL(None).pthread_exit(None)
     });
 }
 
-fn assert_cleanup_obligation_retained(redirect_job_io: bool) {
+struct RegisteredShell {
+    shell: CloseSafetyShell,
+    reaper: crate::daemon::child_reaper::TestService,
+    holders: PathBuf,
+    _lease: crate::daemon::HostLease,
+    _runtime: tempfile::TempDir,
+}
+
+fn registered_shell() -> RegisteredShell {
     let proof = crate::model::HostSessionProof {
         host_session_id: crate::model::HostSessionId::new(uuid::Uuid::new_v4().to_string()),
         boot_id: crate::daemon::read_boot_id().unwrap(),
@@ -657,7 +665,7 @@ fn assert_cleanup_obligation_retained(redirect_job_io: bool) {
         lock: directory.join("cagentsd.lock"),
         directory,
     };
-    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
     let reaper = crate::daemon::child_reaper::TestService::new(2);
     let shell = CloseSafetyShell::spawn_with_reservation(
         Path::new("/bin/bash"),
@@ -667,17 +675,139 @@ fn assert_cleanup_obligation_retained(redirect_job_io: bool) {
         Some(runtime.path()),
     );
     shell.wait_for_text("CLOSE_READY>");
+    RegisteredShell {
+        shell,
+        reaper,
+        holders: paths.directory.join("holders"),
+        _lease: lease,
+        _runtime: runtime,
+    }
+}
+
+#[test]
+fn checked_close_retries_natural_cleanup_on_the_original_handle() {
+    let fixture = registered_shell();
+    let shell = &fixture.shell;
+    let owner = shell.terminal.holder_identity().unwrap().clone();
+    let holder = pin_shutdown_process(owner.holder.pid);
+    let socket = crate::terminal::holder::socket(&fixture.holders, owner.terminal);
+    let receipt = fixture.holders.join(format!(
+        "{}-{}-{}.closed",
+        owner.terminal, owner.holder.pid, owner.holder.start
+    ));
+    let neighbor = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    let unrelated = shutdown_background_job(&neighbor);
+    fs::write(
+        shell.home.path().join("job.py"),
+        r#"import os, pathlib, signal, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+pathlib.Path("child.pid").write_text(str(os.getpid()))
+deadline = time.monotonic() + 60
+while time.monotonic() < deadline and not pathlib.Path("finish").exists():
+    time.sleep(0.02)
+"#,
+    )
+    .unwrap();
+    let child = shutdown_job(
+        shell,
+        b"/usr/bin/python3 job.py </dev/null >/dev/null 2>&1 &\n",
+        Path::new("/usr/bin/python3")
+            .canonicalize()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+    shell
+        .terminal
+        .set_shutdown_budget_for_test(ShutdownBudget::PRODUCT);
+    shell
+        .terminal
+        .input(b"printf 'FINAL_%s\\n' SCREEN; exit 3\n")
+        .unwrap();
+    let events = shell.terminal.events();
+    let mut observed = Vec::new();
+    shell.wait_for("natural cleanup to time out and the worker to join", || {
+        observed.extend(events.try_iter());
+        observed.iter().any(unconfirmed_child_cleanup) && shell.terminal.worker_joined_for_test()
+    });
+    shell.wait_for_text("FINAL_SCREEN");
+    assert!(shell.terminal.viewport_snapshot(None, None, true).is_ok());
+    for allow_active in [false, true] {
+        assert!(matches!(
+            shell.terminal.close_checked(allow_active),
+            TerminalCloseResult::Unknown(_)
+        ));
+    }
+    assert!(!shell.terminal.is_completed());
+    assert!(!child.0.exited().unwrap());
+    assert!(!unrelated.0.exited().unwrap());
+    assert_eq!(
+        crate::terminal::holder::evidence(&socket).unwrap(),
+        Some(owner.clone())
+    );
+    assert!(!receipt.exists());
+
+    fs::write(shell.home.path().join("finish"), "").unwrap();
+    assert!(child.0.wait_for_exit(Duration::from_secs(5)).unwrap());
+    #[cfg(target_os = "linux")]
+    {
+        close_processes::fail_next_census_for_test();
+        assert!(matches!(
+            shell.terminal.close_checked(false),
+            TerminalCloseResult::Unknown(_)
+        ));
+        assert!(!shell.terminal.is_completed());
+        assert!(!receipt.exists());
+    }
+
+    assert_eq!(
+        shell.terminal.close_checked(false),
+        TerminalCloseResult::Closed
+    );
+    assert_eq!(
+        shell.terminal.close_checked(true),
+        TerminalCloseResult::Closed
+    );
+    assert!(shell.terminal.is_completed());
+    observed.extend(events.try_iter());
+    assert_eq!(
+        observed
+            .iter()
+            .filter(|event| matches!(event, TerminalEvent::Completed { .. }))
+            .collect::<Vec<_>>(),
+        vec![&TerminalEvent::Completed {
+            exit_code: 3,
+            signal: None,
+            intentional: false
+        }]
+    );
+    assert!(holder.0.exited().unwrap());
+    assert!(receipt.is_file());
+    assert!(!socket.exists());
+    assert!(!unrelated.0.exited().unwrap());
+    neighbor
+        .terminal
+        .input(b"printf 'STILL_%s\\n' RUNNING\n")
+        .unwrap();
+    neighbor.wait_for_text("STILL_RUNNING");
+}
+
+fn assert_cleanup_obligation_retained(redirect_job_io: bool) {
+    let fixture = registered_shell();
+    let shell = &fixture.shell;
     let owner = shell.terminal.holder_identity().unwrap().clone();
     assert!(owner.holder.is_current());
     let registered_holder = pin_shutdown_process(owner.holder.pid);
     let child = if redirect_job_io {
         shutdown_job(
-            &shell,
+            shell,
             b"sh -c 'trap \"\" HUP; echo $$ > child.pid; exec sleep 60' </dev/null >/dev/null 2>&1 &\n",
             "sleep",
         )
     } else {
-        shutdown_background_job(&shell)
+        shutdown_background_job(shell)
     };
     let budget = ShutdownBudget {
         join: ShutdownBudget::PATIENT.join,
@@ -712,8 +842,8 @@ fn assert_cleanup_obligation_retained(redirect_job_io: bool) {
             "PTY EOF must leave cleanup unconfirmed while the job lives: {events:?}"
         );
     }
-    let unpublished = reaper.reserve().unwrap();
-    let drain = reaper.begin_exit_drain();
+    let unpublished = fixture.reaper.reserve().unwrap();
+    let drain = fixture.reaper.begin_exit_drain();
     let started = Instant::now();
     assert!(shell.terminal.shutdown().is_err());
     assert!(started.elapsed() < budget.join);
@@ -830,7 +960,7 @@ fn shutdown_background_job(shell: &CloseSafetyShell) -> ShutdownJob {
 /// a host with many processes, or a loaded one, can run out of them.
 fn census_cost() -> String {
     let started = Instant::now();
-    let result = close_processes::session_is_empty(0, started + Duration::from_secs(30));
+    let result = close_processes::session_status(0, started + Duration::from_secs(30));
     format!("{result:?} in {:?}", started.elapsed())
 }
 

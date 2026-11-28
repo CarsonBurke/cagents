@@ -208,9 +208,7 @@ pub(super) fn request(owner: &Arc<JoinOwner>, release: bool, final_drop: bool) {
 fn release_can_run(owner: &JoinOwner, p: &Progress) -> bool {
     p.release_required
         && !p.released
-        && (p.final_drop
-            || owner.published.completed.load(Ordering::Acquire)
-            || !owner.published.has_retained_holder())
+        && (p.final_drop || owner.published.can_release_retained_holder())
 }
 fn dispatch(owner: &Arc<JoinOwner>) {
     let Some(service) = owner.service else {
@@ -270,7 +268,7 @@ fn finish(owner: &Arc<JoinOwner>) {
         // The existing release may wait on a native holder. Run it here, never
         // after a deadline returns or on the final public handle's drop thread.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            owner.published.release_completed_holder();
+            owner.published.release_retained_holder();
         }));
         let mut p = owner.progress.lock().unwrap_or_else(|p| p.into_inner());
         p.released = result.is_ok();

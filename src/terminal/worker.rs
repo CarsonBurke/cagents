@@ -15,7 +15,7 @@ mod pty_reader;
 mod pty_reader_tests;
 mod scrollback_compression;
 
-use close_processes::{FrozenFamily, RootIdentity};
+use close_processes::{FrozenFamily, RootIdentity, SessionStatus};
 use pty_reader::Reader;
 
 use std::{
@@ -446,6 +446,27 @@ enum ArchivePhase {
     Released,
 }
 
+struct RetainedHolder {
+    holder: holder::Holder,
+    natural_cleanup: Option<NaturalCleanup>,
+}
+
+impl Drop for RetainedHolder {
+    fn drop(&mut self) {
+        if self.natural_cleanup.is_some() && self.holder.registered() {
+            // Daemon shutdown leaves the original holder and its cached
+            // screen available to a successor without waiting for the jobs.
+            self.holder.leave_after_unconfirmed_shutdown();
+        }
+    }
+}
+
+struct NaturalCleanup {
+    child: Arc<holder::HeldChild>,
+    completion: TerminalEvent,
+    events: Arc<Sender<TerminalEvent>>,
+}
+
 type ArchiveObserver = dyn Fn(TerminalEvent) + Send + Sync;
 
 /// Dispatches live and completed terminals' subscriber callbacks off-thread.
@@ -611,7 +632,7 @@ struct PublishedState {
     #[cfg(any(test, feature = "test-support"))]
     test_input_root_pidfd: OnceLock<PinnedProcess>,
     /// Final result ownership survives emulator teardown and daemon crashes.
-    retained_holder: Mutex<Option<holder::Holder>>,
+    retained_holder: Mutex<Option<RetainedHolder>>,
     holder_identity: OnceLock<super::holder::Record>,
     launch_directory: OnceLock<(holder::LaunchDirectoryPin, PinnedProcess)>,
     original_holder_process: OnceLock<Arc<PinnedProcess>>,
@@ -652,6 +673,16 @@ impl PublishedState {
             .is_some()
     }
 
+    fn can_release_retained_holder(&self) -> bool {
+        let retained = self
+            .retained_holder
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        retained.as_ref().is_none_or(|retained| {
+            retained.natural_cleanup.is_some() || self.completed.load(Ordering::Acquire)
+        })
+    }
+
     fn publish_released_archive_if_available(&self) {
         let archive = match self.archive.try_lock() {
             Ok(guard) => Some(guard),
@@ -665,20 +696,21 @@ impl PublishedState {
     }
 
     fn mark_completed(&self) {
-        let observer = {
-            let mut observer = self
-                .completion_observer
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            self.completed.store(true, Ordering::Release);
-            observer.take()
-        };
-        if let Some(observer) = observer {
+        if let Some(observer) = self.record_completed() {
             observer();
         }
     }
 
-    fn release_completed_holder(&self) {
+    fn record_completed(&self) -> Option<Box<dyn FnOnce() + Send>> {
+        let mut observer = self
+            .completion_observer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        self.completed.store(true, Ordering::Release);
+        observer.take()
+    }
+
+    fn release_retained_holder(&self) {
         *self.archive.lock().unwrap_or_else(|p| p.into_inner()) = ArchivePhase::Released;
         self.archive_ready.notify_all();
         let holder = self
@@ -1108,9 +1140,8 @@ impl PublishedState {
         );
     }
 
-    /// Admits commands to what the completed terminal left. Nothing is
-    /// published after this, so the published screen is its screen even when
-    /// it completed hidden and no history could be kept to replace it.
+    /// Admits presentation commands after the parser stops, even if process
+    /// cleanup is still pending or no history could replace the final frame.
     fn freeze(
         &self,
         history: Result<archive::History, String>,
@@ -1399,6 +1430,10 @@ impl TerminalHandle {
             .shutdown_budget
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = budget;
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn use_product_shutdown_budget_for_test(&self) {
+        self.inner.published.use_product_shutdown_for_test();
     }
     #[cfg(any(test, feature = "test-support"))]
     /// A descriptor that polls readable once the original root exits: its
@@ -2057,6 +2092,18 @@ impl TerminalHandle {
         self.inner.published.completed.load(Ordering::Acquire)
     }
 
+    /// The root exited and the worker drained its PTY, but the original
+    /// process family still needs a read-only cleanup check.
+    pub fn awaiting_natural_cleanup(&self) -> bool {
+        self.inner
+            .published
+            .retained_holder
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|retained| retained.natural_cleanup.is_some())
+    }
+
     /// Notify the daemon when this exact worker releases its process ownership.
     /// The observer runs once, including when completion beat registration.
     /// It can run on the worker thread or immediately on this caller.
@@ -2560,10 +2607,7 @@ impl TerminalHandle {
     pub fn close_checked(&self, allow_active: bool) -> super::ipc::TerminalCloseResult {
         use super::ipc::TerminalCloseResult;
         if self.is_completed() {
-            return match self.shutdown() {
-                Ok(()) => TerminalCloseResult::Closed,
-                Err(error) => TerminalCloseResult::Unknown(error.to_string()),
-            };
+            return self.close_retained(Instant::now());
         }
         let (reply, result) = crossbeam_channel::bounded(1);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -2572,21 +2616,8 @@ impl TerminalHandle {
             deadline,
             reply,
         }) {
-            if error == TerminalSendError::Closed
-                && matches!(
-                    *self
-                        .inner
-                        .published
-                        .archive
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner()),
-                    ArchivePhase::Frozen { .. }
-                )
-            {
-                return match self.shutdown() {
-                    Ok(()) => TerminalCloseResult::Closed,
-                    Err(error) => TerminalCloseResult::Unknown(error.to_string()),
-                };
+            if error == TerminalSendError::Closed && self.inner.published.frozen() {
+                return self.close_retained(deadline);
             }
             return TerminalCloseResult::Unknown(error.to_string());
         }
@@ -2615,10 +2646,7 @@ impl TerminalHandle {
             let frozen = matches!(*archive, ArchivePhase::Frozen { .. });
             drop(archive);
             if frozen {
-                return match self.shutdown() {
-                    Ok(()) => TerminalCloseResult::Closed,
-                    Err(error) => TerminalCloseResult::Unknown(error.to_string()),
-                };
+                return self.close_retained(deadline);
             }
         }
         if outcome == TerminalCloseResult::Closed {
@@ -2641,6 +2669,70 @@ impl TerminalHandle {
             }
         }
         outcome
+    }
+
+    fn close_retained(&self, deadline: Instant) -> super::ipc::TerminalCloseResult {
+        use super::ipc::TerminalCloseResult;
+        if let Err(error) = self.confirm_retained_cleanup(deadline) {
+            return TerminalCloseResult::Unknown(error);
+        }
+        match self.shutdown() {
+            Ok(()) => TerminalCloseResult::Closed,
+            Err(error) => TerminalCloseResult::Unknown(error.to_string()),
+        }
+    }
+
+    /// Confirm cleanup before releasing an ended result. Only the exact
+    /// archived natural exit can be rechecked, and the check sends no signals.
+    pub fn confirm_retained_cleanup(&self, deadline: Instant) -> Result<(), String> {
+        if self.is_completed() {
+            return Ok(());
+        }
+        if !joins::wait_until(&self.inner.worker, Some(deadline), false) {
+            return Err("Terminal worker teardown remains unconfirmed".into());
+        }
+        let published = &self.inner.published;
+        let unconfirmed = || "Terminal process cleanup remains unconfirmed".to_owned();
+        let child = published
+            .retained_holder
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|retained| retained.natural_cleanup.as_ref())
+            .map(|cleanup| Arc::clone(&cleanup.child));
+        let Some(child) = child else {
+            return self.is_completed().then_some(()).ok_or_else(unconfirmed);
+        };
+        if published.shutdown_requested.load(Ordering::Acquire) {
+            return Err(unconfirmed());
+        }
+        wait_for_exited_family(&child, deadline, CleanupWait::StableCensus)?;
+        let (cleanup, observer) = {
+            let mut retained = published
+                .retained_holder
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if published.shutdown_requested.load(Ordering::Acquire) {
+                return self.is_completed().then_some(()).ok_or_else(unconfirmed);
+            }
+            let Some(retained) = retained.as_mut() else {
+                return Err(unconfirmed());
+            };
+            let Some(cleanup) = retained.natural_cleanup.take() else {
+                return self.is_completed().then_some(()).ok_or_else(unconfirmed);
+            };
+            retained.holder.prove_cleanup();
+            // Stop sees either the pending owner it can detach or the
+            // completed owner it can release. Notify outside both locks.
+            (cleanup, published.record_completed())
+        };
+        if let Some(observer) = observer {
+            observer();
+        }
+        published.emit_event(&cleanup.events, cleanup.completion);
+        #[cfg(target_os = "macos")]
+        crate::daemon::wake();
+        Ok(())
     }
 
     /// Starts shutdown before joining any workers, so a daemon with many
@@ -2719,8 +2811,8 @@ impl TerminalHandle {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        if let Some(mut holder) = holder {
-            holder.leave_for_successor();
+        if let Some(mut retained) = holder {
+            retained.holder.leave_for_successor();
         }
         joins::settled(&self.inner.worker);
     }
@@ -3190,6 +3282,7 @@ struct WorkerCompletion {
     /// Natural exit/drain, checked teardown or committed carry released ownership.
     ownership_released: bool,
     natural_close: Option<(NaturalClose, bool)>,
+    retained_holder: Option<RetainedHolder>,
 }
 
 struct NaturalClose {
@@ -3908,6 +4001,12 @@ impl Worker {
         // A panic during teardown skips both publications and retains live
         // inventory rather than certifying unobserved cleanup.
         let completion = self.run_to_completion();
+        if let Some(retained) = completion.retained_holder {
+            *published
+                .retained_holder
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(retained);
+        }
         if completion.ownership_released {
             published.mark_completed();
         }
@@ -4210,21 +4309,26 @@ impl Worker {
                 && matches!(self.root_exit, Some(TerminalEvent::Exited { .. }));
             (close, drained)
         });
-        let completion = self.root_exit.take().and_then(|event| match event {
+        let exit_completion = self.root_exit.take().and_then(|event| match event {
             TerminalEvent::Exited {
                 exit_code,
                 signal,
                 intentional,
-            } if family_cleanup_confirmed && (shutting_down || self.pty_eof) => {
-                Some(TerminalEvent::Completed {
-                    exit_code,
-                    signal,
-                    intentional,
-                })
-            }
+            } if shutting_down || self.pty_eof => Some(TerminalEvent::Completed {
+                exit_code,
+                signal,
+                intentional,
+            }),
             _ => None,
         });
-        if !shutting_down && completion.is_some() {
+        let (completion, pending_completion) = if family_cleanup_confirmed {
+            (exit_completion, None)
+        } else if natural_census && !self.checked_close_started {
+            (None, exit_completion)
+        } else {
+            (None, None)
+        };
+        if !shutting_down && (completion.is_some() || pending_completion.is_some()) {
             {
                 let mut phase = self
                     .published
@@ -4269,7 +4373,34 @@ impl Worker {
             }
         }
         let ownership_released = completion.is_some() || self.carried;
-        if !ownership_released && self.holder.registered() {
+        let retained_holder = if pending_completion.is_some()
+            || (!shutting_down && completion.is_some() && self.holder.registered())
+        {
+            if completion.is_some() {
+                self.holder.prove_cleanup();
+            }
+            if self.holder.registered() {
+                match carry::screen(&mut self.terminal, holder::MAX_SCREEN)
+                    .and_then(|screen| self.holder.cache_screen(&screen))
+                {
+                    Ok(()) => {
+                        #[cfg(target_os = "macos")]
+                        self.published
+                            .completed_screen_cached
+                            .store(true, Ordering::Release);
+                    }
+                    Err(error) => self.error("retain completed terminal screen", error),
+                }
+            }
+            Some(RetainedHolder {
+                holder: self.holder,
+                natural_cleanup: pending_completion.map(|completion| NaturalCleanup {
+                    child: Arc::new(self.child),
+                    completion,
+                    events: self.events.clone(),
+                }),
+            })
+        } else if !ownership_released && self.holder.registered() {
             // A missing exit report or failed PTY drain cannot authorize a
             // replacement or erase the holder's recovery record. Retain it for
             // a successor without claiming a successful completed handoff.
@@ -4284,27 +4415,11 @@ impl Worker {
                 self.holder.leave_for_successor();
             }
             drop(self.holder);
-        } else if !shutting_down && completion.is_some() && self.holder.registered() {
-            self.holder.prove_cleanup();
-            match carry::screen(&mut self.terminal, holder::MAX_SCREEN)
-                .and_then(|screen| self.holder.cache_screen(&screen))
-            {
-                Ok(()) => {
-                    #[cfg(target_os = "macos")]
-                    self.published
-                        .completed_screen_cached
-                        .store(true, Ordering::Release);
-                }
-                Err(error) => self.error("retain completed terminal screen", error),
-            }
-            *self
-                .published
-                .retained_holder
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(self.holder);
+            None
         } else {
             drop(self.holder);
-        }
+            None
+        };
         drop(self.writer);
         drop(self.master);
         // Terminal, render state, and every Ghostty encoder drop here, on the
@@ -4313,6 +4428,7 @@ impl Worker {
             event: completion,
             ownership_released,
             natural_close,
+            retained_holder,
         }
     }
 
@@ -6768,6 +6884,20 @@ fn shutdown_child_exit(
 }
 
 fn confirm_exited_family(child: &holder::HeldChild, deadline: Instant) -> Result<(), String> {
+    wait_for_exited_family(child, deadline, CleanupWait::LiveJobs)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupWait {
+    LiveJobs,
+    StableCensus,
+}
+
+fn wait_for_exited_family(
+    child: &holder::HeldChild,
+    deadline: Instant,
+    wait: CleanupWait,
+) -> Result<(), String> {
     // PTY hangup is independent of session exit. A redirected job can outlive
     // EOF, while a process outside the session can keep the descriptor open.
     // Keep checking the session until it is empty or the deadline expires.
@@ -6776,17 +6906,25 @@ fn confirm_exited_family(child: &holder::HeldChild, deadline: Instant) -> Result
     } else {
         deadline
     };
-    let ended = || -> Result<bool, String> {
-        Ok(child
-            .exited_within(Duration::ZERO)
-            .map_err(|error| format!("observe child exit: {error}"))?
-            && close_processes::session_is_empty(child.pid(), deadline)?)
-    };
     let mut delay = Duration::from_millis(20);
     loop {
-        let result = ended();
-        if matches!(result, Ok(true)) {
-            return Ok(());
+        let result = child
+            .exited_within(Duration::ZERO)
+            .map_err(|error| format!("observe child exit: {error}"))
+            .and_then(|exited| {
+                if exited {
+                    close_processes::session_status(child.pid(), deadline)
+                } else {
+                    Ok(SessionStatus::Live)
+                }
+            });
+        match result {
+            Ok(SessionStatus::Empty) => return Ok(()),
+            Ok(SessionStatus::Live) if wait == CleanupWait::StableCensus => {
+                return Err("Terminal process cleanup remains unconfirmed".into());
+            }
+            Err(error) if wait == CleanupWait::StableCensus => return Err(error),
+            _ => {}
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
