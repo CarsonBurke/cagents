@@ -3299,7 +3299,7 @@ fn prepare_upgrade_with_carry_policy(
     };
     #[cfg(target_os = "macos")]
     let mut native_releases = Vec::new();
-    let (proof, terminals, carried, chats, paired_codex) = {
+    let (proof, terminals, carried, mut chats, paired_codex) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         state
             .validate_upgrade_capability(&capability, Instant::now())
@@ -3530,7 +3530,9 @@ fn prepare_upgrade_with_carry_policy(
             store.path.display()
         )));
     }
-    store.preflight_recovered(&chats).map_err(upgrade_error)?;
+    store
+        .preflight_recovered(&mut chats)
+        .map_err(upgrade_error)?;
     let mut frozen = Vec::with_capacity(terminals.len());
     let mut saved = Vec::with_capacity(terminals.len());
     // Every terminal that would refuse the upgrade is reported at once, so the
@@ -4128,8 +4130,12 @@ fn restore_terminal_execution_authority(
 /// refused rather than delivered to an unproved process. It does not fail the
 /// restore: the conversation itself was relaunched and confirmed, and windows
 /// still resolve it through the upgrade aliases.
-fn restore_relaunched_execution_authority(host: &SharedHost, id: TerminalId) {
-    let (registry, successor, sources) = {
+fn restore_relaunched_execution_authority(
+    host: &SharedHost,
+    recovered: Option<&crate::upgrade::handoff::RecoveredChats>,
+    id: TerminalId,
+) {
+    let (registry, successor, mut sources) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let (Some(registry), Some(record), Some(sources)) = (
             state.execution_registry.clone(),
@@ -4141,7 +4147,24 @@ fn restore_relaunched_execution_authority(host: &SharedHost, id: TerminalId) {
         (registry, record.session.clone(), sources.clone())
     };
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    if let Err(reason) = adopt_relaunched_agent(&mut registry, &sources, successor) {
+    let adopted = (|| {
+        if let Some(recovered) = recovered.filter(|_| successor.terminal.is_none()) {
+            use crate::agent_execution::HostedSession;
+            let mut saved = registry.retained_agent_sources(id)?;
+            if !saved.is_empty()
+                && let Some(pane) = registry.chat_pane_descriptor(id)?
+            {
+                saved.push(HostedSession::Chat(pane));
+            }
+            for saved in saved {
+                if let HostedSession::Chat(source) = saved {
+                    sources.extend(recovered.sources_for_agent(&source, &successor)?);
+                }
+            }
+        }
+        adopt_relaunched_agent(&mut registry, &sources, successor)
+    })();
+    if let Err(reason) = adopted {
         tracing::warn!(session = %id, %reason,
             "relaunched conversation was restored, but its agent could not be moved to the new provider; the agent keeps its previous descriptor and refuses new prompts");
     }
@@ -5147,9 +5170,16 @@ fn restore_upgrade_checkpoint(
     // Only now is every relaunched provider kept. Moving an agent earlier
     // would leave it on a descriptor that a failed restore then closes, which
     // a replay of this checkpoint could no longer recognize.
+    let recovered = match store.recovered_chats() {
+        Ok(recovered) => Some(recovered),
+        Err(reason) => {
+            tracing::warn!(%reason, "cannot read published lineage for agent adoption");
+            None
+        }
+    };
     for chat in &checkpoint.chats {
         if ChatRestore::of(chat) != ChatRestore::Retained {
-            restore_relaunched_execution_authority(host, chat.source.id);
+            restore_relaunched_execution_authority(host, recovered.as_ref(), chat.source.id);
         }
     }
     publish();
