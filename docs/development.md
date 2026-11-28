@@ -2423,6 +2423,10 @@ Once CI is green and the reviewer is satisfied, land the PR with:
 scripts/land-pr 1234 -R CarsonBurke/cagents
 ```
 
+When approval applies to a specific commit, pass `--expect-head FULL_SHA`.
+The helper refuses a different head and skips automatic branch updates so a
+conflict must be resolved and the resulting head reviewed before landing.
+
 It squash-merges the PR pinned to the head CI passed on (a REST merge with
 `sha=`), so nothing lands that was not tested. The squash message is the PR
 title with `(#1234)` and a `*` bullet per commit message, with AI attribution
