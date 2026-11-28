@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "vite";
+import { SITE } from "../lib/downloads.js";
+import { escapeHtml } from "../lib/html.js";
+import { PLATFORMS, RELEASE_API } from "../lib/release.js";
+import { renderHomeSeo } from "../lib/seo.js";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const release = {
+  tag_name: "v1.2.3",
+  assets: [{ name: "cagents-1.2.3-x86_64-unknown-linux-gnu.tar.gz", state: "uploaded" }],
+};
+
+function structuredData(html) {
+  const json = html.match(/<script type="application\/ld\+json">([^<]+)<\/script>/)?.[1];
+  return JSON.parse(json);
+}
+
+test("the built home page has a canonical preview and structured data matching its visible FAQ", async (t) => {
+  const outDir = await mkdtemp(join(tmpdir(), "cagents-site-seo-"));
+  t.after(() => rm(outDir, { recursive: true, force: true }));
+  const offline = process.env.CAGENTS_SITE_OFFLINE;
+  delete process.env.CAGENTS_SITE_OFFLINE;
+  if (offline !== undefined) t.after(() => { process.env.CAGENTS_SITE_OFFLINE = offline; });
+  const request = t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(url, RELEASE_API);
+    return new Response(JSON.stringify(release));
+  });
+
+  await build({ root, logLevel: "silent", build: { outDir, emptyOutDir: true } });
+  assert.equal(request.mock.callCount(), 1);
+
+  const html = await readFile(join(outDir, "index.html"), "utf8");
+  assert.equal([...html.matchAll(/<title>[^<]+<\/title>/g)].length, 1);
+  assert.match(html, /<meta name="description" content="[^"]+"/);
+  assert.ok(html.includes(`<link rel="canonical" href="${SITE}"`));
+  assert.ok(html.includes(`<meta property="og:url" content="${SITE}"`));
+  for (const attribute of ['property="og:image"', 'name="twitter:image"']) {
+    assert.ok(html.includes(`<meta ${attribute} content="${SITE}og-image.png"`));
+  }
+  const image = await readFile(join(outDir, "og-image.png"));
+  assert.equal(image.subarray(12, 16).toString(), "IHDR");
+  for (const [dimension, offset, size] of [["width", 16, 1200], ["height", 20, 630]]) {
+    assert.equal(image.readUInt32BE(offset), size);
+    assert.ok(html.includes(`<meta property="og:image:${dimension}" content="${size}"`));
+  }
+  const alt = html.match(/<meta property="og:image:alt" content="([^"]+)"/)?.[1];
+  assert.ok(alt);
+  assert.ok(html.includes(`<meta name="twitter:image:alt" content="${alt}"`));
+  assert.doesNotMatch(html, /<!--(?:page-metadata|faq-answers)-->/);
+
+  const schema = structuredData(html);
+  assert.equal(schema["@context"], "https://schema.org");
+  const [app, faq] = schema["@graph"];
+  assert.equal(app["@type"], "SoftwareApplication");
+  assert.equal(app.name, "cagents");
+  assert.deepEqual(app.operatingSystem, ["Linux", "macOS"]);
+  assert.equal(app.applicationCategory, "DeveloperApplication");
+  assert.equal(app.offers.price, 0);
+  assert.equal(app.softwareVersion, "1.2.3");
+  assert.equal(app.downloadUrl, "https://github.com/CarsonBurke/cagents/releases/download/v1.2.3/cagents-1.2.3-x86_64-unknown-linux-gnu.tar.gz");
+
+  assert.equal(faq["@type"], "FAQPage");
+  assert.equal(faq.mainEntity.length, 8);
+  const section = html.match(/<section[^>]+id="faq"[\s\S]*?<\/section>/)?.[0];
+  assert.ok(section);
+  const visible = [...section.matchAll(/<h3>([^<]+)<\/h3><p>([^<]+)<\/p>/g)].map(([, ...entry]) => entry);
+  assert.deepEqual(visible, faq.mainEntity.map((entry) => {
+    assert.equal(entry["@type"], "Question");
+    assert.equal(entry.acceptedAnswer["@type"], "Answer");
+    return [escapeHtml(entry.name), escapeHtml(entry.acceptedAnswer.text)];
+  }));
+  assert.match(visible.at(-1)[1], /build it from source/);
+
+  const robots = await readFile(join(outDir, "robots.txt"), "utf8");
+  const sitemap = await readFile(join(outDir, "sitemap.xml"), "utf8");
+  assert.ok(robots.includes(`Sitemap: ${SITE}sitemap.xml`));
+  assert.deepEqual([...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(([, url]) => url), [SITE]);
+});
+
+test("structured data advertises only verified downloads and reflects Android availability", () => {
+  const template = "<!--page-metadata--><!--faq-answers-->";
+  const offline = structuredData(renderHomeSeo(template, null))["@graph"][0];
+  assert.equal(offline.softwareVersion, undefined);
+  assert.equal(offline.downloadUrl, undefined);
+
+  const [app, faq] = structuredData(renderHomeSeo(template, {
+    ...release,
+    assets: Object.values(PLATFORMS).map(({ asset }) => ({ name: asset, state: "uploaded" })),
+  }))["@graph"];
+  assert.ok(app.downloadUrl.endsWith(`/releases/latest/download/${PLATFORMS.linux.asset}`));
+  assert.match(faq.mainEntity.at(-1).acceptedAnswer.text, /Download the APK/);
+});
