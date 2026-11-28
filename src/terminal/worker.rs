@@ -13,6 +13,7 @@ mod manager_environment;
 mod pty_reader;
 #[cfg(test)]
 mod pty_reader_tests;
+mod scrollback_compression;
 
 use close_processes::{FrozenFamily, RootIdentity};
 use pty_reader::Reader;
@@ -3225,6 +3226,7 @@ struct Worker {
     pty_eof: bool,
     natural_close: Option<NaturalClose>,
     terminal: Terminal<'static, 'static>,
+    scrollback_compression: Option<scrollback_compression::IdleCompression>,
     theme: Rc<Cell<TerminalTheme>>,
     key_encoder: KeyEncoder<'static>,
     mouse_encoder: MouseEncoder<'static>,
@@ -3363,6 +3365,7 @@ impl Worker {
         .map_err(|error| format!("create Ghostty terminal: {error}"))?;
         apply_theme(&mut terminal, config.theme)
             .map_err(|error| format!("configure terminal theme: {error}"))?;
+        let scrollback_compression = scrollback_compression::IdleCompression::new(&terminal);
         let theme = Rc::new(Cell::new(config.theme));
         terminal
             .on_color_scheme({
@@ -3695,6 +3698,7 @@ impl Worker {
             natural_close: None,
             launch: execution,
             terminal,
+            scrollback_compression,
             theme,
             key_encoder,
             mouse_encoder,
@@ -4019,6 +4023,11 @@ impl Worker {
                 .flatten()
                 .map(|command| WorkerEvent::Command(Some(command)))
                 .unwrap_or_else(|| {
+                    let compression_after = self
+                        .scrollback_compression
+                        .as_mut()
+                        .filter(|_| !deferred)
+                        .and_then(|compression| compression.delay(&self.terminal, Instant::now()));
                     wait_for_worker_event(
                         if deferred {
                             &deferred_commands
@@ -4043,6 +4052,7 @@ impl Worker {
                             .chain(self.natural_close.as_ref().map(|close| {
                                 close.deadline.saturating_duration_since(Instant::now())
                             }))
+                            .chain(compression_after)
                             .min(),
                     )
                 });
@@ -4067,7 +4077,12 @@ impl Worker {
                 WorkerEvent::Capture => self.capture_if_ready(),
                 // Foreground observation and pending bells run at the top of
                 // the loop. An expired synchronized update is released here.
-                WorkerEvent::Timer => self.capture_if_ready(),
+                WorkerEvent::Timer => {
+                    self.capture_if_ready();
+                    if !deferred {
+                        self.compress_idle_scrollback();
+                    }
+                }
                 WorkerEvent::Pty(message) => {
                     if let Some(reader) = &self.reader {
                         reader.consumed();
@@ -5078,16 +5093,38 @@ impl Worker {
         // contents - and its one synchronous scan is affordable exactly here,
         // where nothing is waiting on a frame.
         match self.terminal.compress(CompressionMode::Full) {
-            Ok(CompressionResult::Unsupported) => tracing::debug!(
-                terminal_id = %self.terminal_id,
-                "scrollback reclamation is unavailable on this target"
-            ),
-            Ok(_) => {}
+            Ok(CompressionResult::Unsupported) => {
+                self.scrollback_compression = None;
+                tracing::debug!(
+                    terminal_id = %self.terminal_id,
+                    "scrollback reclamation is unavailable on this target"
+                );
+            }
+            Ok(_) => {
+                self.scrollback_compression =
+                    scrollback_compression::IdleCompression::new(&self.terminal);
+            }
             Err(error) => tracing::debug!(
                 terminal_id = %self.terminal_id,
                 %error,
                 "hibernated terminal could not compress its scrollback"
             ),
+        }
+    }
+
+    fn compress_idle_scrollback(&mut self) {
+        let result = self
+            .scrollback_compression
+            .as_mut()
+            .and_then(|compression| compression.run_if_due(&mut self.terminal, Instant::now));
+        match result {
+            Some(Ok(CompressionResult::Unsupported)) => self.scrollback_compression = None,
+            Some(Err(error)) => tracing::debug!(
+                terminal_id = %self.terminal_id,
+                %error,
+                "idle terminal could not compress its scrollback"
+            ),
+            _ => {}
         }
     }
 

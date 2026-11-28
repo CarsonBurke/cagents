@@ -448,6 +448,34 @@ continue without credit, dirty state is retained, and EOF publishes final
 contents. Idle terminals do not request a continuous redraw loop. Long-lived
 hosted and daemon IPC connections reuse frame buffers.
 
+### Idle scrollback memory
+
+The worker starts incremental Ghostty compression after two seconds of quiet
+scrollback activity. It spaces pending steps by 25 ms and clears the deadline
+when the pass is complete. Hibernation still runs a full compression pass.
+
+On fw16, a browserless `dev-runtime` session loaded the same 15,996-line colorized
+Git diff into each of 20 interactive shells, then waited 12 seconds after all
+shells finished writing. The `714eb64d3` baseline and `77fc43cd7` candidate used
+the same UI and CLI executables with the same viewport and fixture. The daemon
+measurements came from `/proc/PID/smaps_rollup`.
+
+| Daemon measurement | Before | With idle compression |
+| --- | ---: | ---: |
+| Empty RSS | 70.4 MiB | 70.4 MiB |
+| Empty anonymous PSS | 11.9 MiB | 12.0 MiB |
+| Loaded RSS | 320.0 MiB | 128.3 MiB |
+| Loaded anonymous PSS | 254.6 MiB | 63.7 MiB |
+| Loaded threads | 90 | 90 |
+
+In a visible pane, Shift+Home reached the retained history and Shift+End
+restored the final marker after narrowing the terminal from 103 to 47 columns.
+On the candidate, daemon RSS one second after resize was 136.5 MiB, up from
+129.6 MiB immediately before it. The candidate daemon's peak RSS over the whole
+run was 189.3 MiB, including scrollback loading and resize.
+
+### Pipeline tracing
+
 Opt-in `cagents::terminal_pipeline=trace` records parse/capture, encode/decode,
 UI apply, and draw stages where exercised; tracing overhead is excluded from
 release throughput claims. The daemon also records `redraw_host_lock`: how long
