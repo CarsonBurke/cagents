@@ -645,6 +645,24 @@ fn observed_directory(directory: &Path) -> io::Result<Option<fs::ReadDir>> {
     fs::read_dir(directory).map(Some)
 }
 
+const MAX_DISCOVERY_RECORDS: usize = 8192;
+
+/// A filename for discovery or absence observation. Even an unreadable
+/// record counts as a candidate until its contents can be checked.
+pub fn is_discovery_record(name: &std::ffi::OsStr) -> bool {
+    Path::new(name).extension().is_some_and(|ext| ext == "json")
+}
+
+/// Only discovery records count toward the inventory scan limit. Sockets,
+/// retained close receipts and temporary files may share this directory.
+fn discovery_paths(entries: fs::ReadDir) -> impl Iterator<Item = io::Result<PathBuf>> {
+    entries.filter_map(|entry| match entry {
+        Ok(entry) if is_discovery_record(&entry.file_name()) => Some(Ok(entry.path())),
+        Ok(_) => None,
+        Err(error) => Some(Err(error)),
+    })
+}
+
 fn observe_records(
     directory: &Path,
     entries: fs::ReadDir,
@@ -653,14 +671,11 @@ fn observe_records(
     admits: impl Fn(&Record) -> bool,
 ) -> io::Result<Vec<Record>> {
     let mut records = Vec::new();
-    for (index, entry) in entries.enumerate() {
-        if index >= 8192 {
+    for (index, path) in discovery_paths(entries).enumerate() {
+        if index >= MAX_DISCOVERY_RECORDS {
             return Err(io::Error::other("holder discovery limit exceeded"));
         }
-        let path = entry?.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
+        let path = path?;
         let record = read(&path)?;
         if record.kind == kind
             && &record.boot == boot
@@ -738,18 +753,13 @@ fn discover_inner(
     recovery: bool,
 ) -> Result<Vec<Record>, String> {
     crate::secure_file::prepare_private_directory(directory).map_err(|error| error.to_string())?;
+    let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
     let mut records = Vec::new();
-    for (index, entry) in fs::read_dir(directory)
-        .map_err(|error| error.to_string())?
-        .enumerate()
-    {
-        if index >= 8192 {
+    for (index, path) in discovery_paths(entries).enumerate() {
+        if index >= MAX_DISCOVERY_RECORDS {
             return Err("holder directory exceeds discovery limit".into());
         }
-        let path = entry.map_err(|error| error.to_string())?.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
+        let path = path.map_err(|error| error.to_string())?;
         let record = match read(&path) {
             Ok(record) => record,
             Err(error) => {
@@ -787,6 +797,41 @@ fn discover_inner(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn retained_close_receipts_do_not_spend_the_discovery_budget() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let directory = root.path().join("holders");
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        let live = Record {
+            build: Some(BuildIdentity::current(Kind::Native)),
+            kind: Kind::Native,
+            ..record()
+        };
+        live.create(&directory).unwrap();
+        for index in 0..MAX_DISCOVERY_RECORDS {
+            fs::File::create(directory.join(format!("old-{index}.closed"))).unwrap();
+        }
+
+        let observed = observe_records(
+            &directory,
+            observed_directory(&directory).unwrap().unwrap(),
+            Kind::Native,
+            &live.boot,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(observed.as_slice(), std::slice::from_ref(&live));
+        #[cfg(feature = "host")]
+        assert_eq!(
+            discover(&directory, &live.boot, Kind::Native).unwrap(),
+            [live]
+        );
+        assert_eq!(
+            fs::read_dir(directory).unwrap().count(),
+            MAX_DISCOVERY_RECORDS + 1
+        );
+    }
 
     #[cfg(feature = "host")]
     #[test]
