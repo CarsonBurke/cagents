@@ -694,6 +694,21 @@ impl ScopedId {
             id: id.into(),
         }
     }
+
+    fn settlement(
+        self,
+        status: ToolStatus,
+        exit_code: Option<i32>,
+        output: Option<String>,
+    ) -> Event {
+        Event::ToolSettlement {
+            parent: self.parent,
+            id: self.id,
+            status,
+            exit_code,
+            output,
+        }
+    }
 }
 
 /// The tools whose call can start a conversation of its own, which Claude
@@ -2866,13 +2881,18 @@ impl Claude {
                                 let call = ScopedId::new(child, &tool_id);
                                 if self.loaded_skills.contains(&call) {
                                     // A repeated call keeps what it loaded.
-                                    if let (
-                                        Some(ItemContent::Tool { output: loaded, .. }),
-                                        ItemContent::Tool { output, .. },
-                                    ) = (
-                                        self.tool_item(&call).map(|known| known.content),
-                                        &mut item.content,
-                                    ) {
+                                    let Some(ItemContent::Tool { output: loaded, .. }) =
+                                        self.tool_item(&call).map(|known| known.content)
+                                    else {
+                                        // The instructions are already in the transcript.
+                                        if let Some(status) =
+                                            self.tools.get(&call).and_then(|tool| tool.status)
+                                        {
+                                            step.events.push(call.settlement(status, None, None));
+                                        }
+                                        continue;
+                                    };
+                                    if let ItemContent::Tool { output, .. } = &mut item.content {
                                         *output = loaded;
                                     }
                                 } else {
@@ -2900,17 +2920,15 @@ impl Claude {
                         let key = ScopedId::new(child, &tool_id);
                         let previous = self.tool_item(&key);
                         let failed = block["is_error"].as_bool() == Some(true);
-                        if !failed && previous.is_none() && self.loaded_skills.contains(&key) {
-                            if let Some(tool) = self.tools.get_mut(&key) {
-                                tool.status = Some(ToolStatus::Succeeded);
-                            }
-                            continue;
-                        }
-                        let needs_call = previous.is_none()
-                            || self
-                                .tools
-                                .get(&key)
-                                .is_some_and(|old| old.kind == ToolKind::Placeholder);
+                        // The structured result is the frame's, so it is
+                        // this block's only when the frame has no other.
+                        let structured = if content.len() == 1 {
+                            structured_result(frame)
+                        } else {
+                            &Value::Null
+                        };
+                        let kind = self.tools.get(&key).map(|tool| tool.kind);
+                        let needs_call = previous.is_none() || kind == Some(ToolKind::Placeholder);
                         let recovered = if needs_call {
                             if let Some(call) = correlated_call {
                                 self.remember_tool_input(child, &tool_id, &call["input"])?;
@@ -2927,34 +2945,57 @@ impl Claude {
                         } else {
                             None
                         };
-                        let mut item = recovered
-                            .map(|content| Item {
+                        let keep_instructions =
+                            previous.is_none() && !failed && self.loaded_skills.contains(&key);
+                        let patch_only = keep_instructions
+                            || (previous.is_none() && recovered.is_none() && kind.is_some());
+                        let recovered = recovered.map(|content| Item {
+                            id: tool_id.clone(),
+                            role: Role::Assistant,
+                            content,
+                            started_at: None,
+                            at: None,
+                        });
+                        let mut item = recovered.or(previous).unwrap_or_else(|| {
+                            let content = match kind {
+                                Some(ToolKind::Command(action)) => {
+                                    let command = if action == CommandAction::Read {
+                                        self.tool_inputs
+                                            .get(&key)
+                                            .and_then(|input| {
+                                                serde_json::from_str::<Value>(input).ok()
+                                            })
+                                            .map(|input| string(&input, "file_path").to_owned())
+                                            .unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    };
+                                    command_content(String::new(), command, String::new(), action)
+                                }
+                                Some(ToolKind::Changes) => ItemContent::Changes {
+                                    changes: Vec::new(),
+                                    status: ToolStatus::Running,
+                                },
+                                kind => ItemContent::Tool {
+                                    name: match kind {
+                                        Some(ToolKind::Agent) => "Agent",
+                                        Some(ToolKind::SendMessage) => "SendMessage",
+                                        _ => "Tool",
+                                    }
+                                    .into(),
+                                    input: String::new(),
+                                    output: String::new(),
+                                    status: ToolStatus::Running,
+                                },
+                            };
+                            Item {
                                 id: tool_id.clone(),
                                 role: Role::Assistant,
                                 content,
                                 started_at: None,
                                 at: None,
-                            })
-                            .or(previous)
-                            .unwrap_or(Item {
-                                id: tool_id.clone(),
-                                role: Role::Assistant,
-                                content: ItemContent::Tool {
-                                    name: "Tool".into(),
-                                    input: String::new(),
-                                    output: String::new(),
-                                    status: ToolStatus::Running,
-                                },
-                                started_at: None,
-                                at: None,
-                            });
-                        // The structured result is the frame's, so it is
-                        // this block's only when the frame has no other.
-                        let structured = if content.len() == 1 {
-                            structured_result(frame)
-                        } else {
-                            &Value::Null
-                        };
+                            }
+                        });
                         // A skill's instructions can arrive before the
                         // result that only says it is launching.
                         let instructions = self
@@ -3108,8 +3149,29 @@ impl Claude {
                         if item.content.status() == Some(ToolStatus::Denied) {
                             self.refused_calls.push(ScopedId::new(child, &item.id));
                         }
-                        self.tool(child, &item);
-                        step.events.push(Event::Item(item));
+                        if patch_only {
+                            let status = item.content.status().unwrap_or(ToolStatus::Succeeded);
+                            if let Some(tool) = self.tools.get_mut(&key) {
+                                tool.status = Some(status);
+                            }
+                            let exit_code = match &item.content {
+                                ItemContent::Command { exit_code, .. } => *exit_code,
+                                _ => None,
+                            };
+                            let output = if keep_instructions || (!history && !fresh_live_carrier) {
+                                None
+                            } else {
+                                match item.content {
+                                    ItemContent::Command { output, .. }
+                                    | ItemContent::Tool { output, .. } => Some(output),
+                                    _ => None,
+                                }
+                            };
+                            step.events.push(key.settlement(status, exit_code, output));
+                        } else {
+                            self.tool(child, &item);
+                            step.events.push(Event::Item(item));
+                        }
                     }
                     "image" => step.events.push(Event::Item(Item {
                         id: format!("{id}:{index}"),
@@ -3200,6 +3262,9 @@ impl Claude {
             .iter()
             .filter_map(|event| match event {
                 Event::Item(item) => Some(item.id.clone()),
+                Event::ToolSettlement { parent, id, .. } if parent.as_deref() == child => {
+                    Some(id.clone())
+                }
                 _ => None,
             })
             .collect();
@@ -3254,7 +3319,7 @@ impl Claude {
             .tools
             .get(&key)
             .or_else(|| self.evicted_launches.get(&key))
-            .filter(|tool| tool.kind == ToolKind::Command)
+            .filter(|tool| tool.kind == ToolKind::Command(CommandAction::Run))
         else {
             return;
         };
@@ -3379,6 +3444,8 @@ impl Claude {
             if let Some(tool) = self.tools.get_mut(&key) {
                 tool.status = Some(outcome.status);
             }
+            step.events
+                .push(key.settlement(outcome.status, outcome.exit_code, None));
             return;
         };
         let before = item.content.clone();
@@ -3806,15 +3873,20 @@ impl Claude {
     fn settle_task_row(&mut self, task: &str, status: ToolStatus, step: &mut Step) {
         let id = format!("claude-task:{task}");
         let visible = self.visible_task_rows.contains(&id);
+        let key = ScopedId::new(None, &id);
         // A Bash task's row is a command; an agent's or workflow's is a tool.
-        if let Some(tool) = self.tools.get_mut(&ScopedId::new(None, &id))
+        if let Some(tool) = self.tools.get_mut(&key)
             && let Some(current) = &mut tool.status
         {
             if *current != ToolStatus::Stopped {
                 *current = status;
             }
-            if visible && let Some(item) = tool.load(&self.tool_bodies) {
-                step.events.push(Event::Item(item));
+            let status = *current;
+            if visible {
+                step.events.push(
+                    tool.load(&self.tool_bodies)
+                        .map_or_else(|| key.settlement(status, None, None), Event::Item),
+                );
             }
         }
     }
@@ -3904,10 +3976,11 @@ impl Claude {
                     if self.visible_task_rows.remove(&id) {
                         step.events.push(Event::ItemsRemoved { ids: vec![id] });
                     }
-                } else if self.visible_task_rows.contains(&id)
-                    && let Some(item) = tool.load(&self.tool_bodies)
-                {
-                    step.events.push(Event::Item(item));
+                } else if self.visible_task_rows.contains(&id) {
+                    step.events.push(
+                        tool.load(&self.tool_bodies)
+                            .map_or_else(|| key.settlement(status, None, None), Event::Item),
+                    );
                 }
             }
         }
@@ -4080,6 +4153,9 @@ impl Claude {
                     Some(parent) => Event::SubagentItem { id: parent, item },
                     None => Event::Item(item),
                 });
+            } else {
+                step.events
+                    .push(key.settlement(ToolStatus::Stopped, None, None));
             }
         }
     }
@@ -4522,20 +4598,28 @@ impl Adapter for Claude {
                     background: Some(false),
                 });
             }
-            let mut items = Vec::new();
-            let mut children = Vec::new();
-            for event in history_step.events {
-                match event {
-                    Event::Item(item) => items.push(item),
+            let (rows, mut children): (Vec<_>, Vec<_>) =
+                history_step.events.into_iter().partition(|event| {
+                    matches!(
+                        event,
+                        Event::Item(_) | Event::ToolSettlement { parent: None, .. }
+                    )
+                });
+            children.retain(|event| {
+                matches!(
+                    event,
                     Event::Subagent { .. }
-                    | Event::AgentAddress(_)
-                    | Event::SubagentItem { .. }
-                    | Event::SubagentTextDelta { .. }
-                    | Event::SubagentItemsRemoved { .. } => children.push(event),
-                    _ => {}
-                }
-            }
-            let mut items = settled(items);
+                        | Event::AgentAddress(_)
+                        | Event::SubagentItem { .. }
+                        | Event::SubagentTextDelta { .. }
+                        | Event::SubagentItemsRemoved { .. }
+                        | Event::ToolSettlement {
+                            parent: Some(_),
+                            ..
+                        }
+                )
+            });
+            let mut items = settled(rows);
             self.stop_earlier_steps(&mut items);
             step.events.push(Event::History {
                 unfetched: Some(history.unfetched(from - history.offset, items.len())),
@@ -4787,18 +4871,7 @@ impl Adapter for Claude {
                         return Err(error);
                     }
                 };
-                let items = step
-                    .events
-                    .into_iter()
-                    .filter_map(|e| {
-                        if let Event::Item(i) = e {
-                            Some(i)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let mut items = settled(items);
+                let mut items = settled(step.events);
                 self.stop_earlier_steps(&mut items);
                 let has_earlier = history.offset > 0;
                 let unfetched = Some(history.unfetched(from - history.offset, items.len()));
@@ -5414,7 +5487,7 @@ impl Claude {
                         self.background_agents.remove(parent);
                     }
                     if let Some(tool) = self.tools.get_mut(&ScopedId::new(None, parent))
-                        && !matches!(tool.kind, ToolKind::Command | ToolKind::Changes)
+                        && !matches!(tool.kind, ToolKind::Command(_) | ToolKind::Changes)
                     {
                         tool.status = Some(status);
                     }
@@ -7613,19 +7686,50 @@ fn command_content(
 /// A history page's items, each once: where it first appeared, as it last
 /// stood. Replaying a tool reports its call and then its result as the same
 /// item, and a page keeps an item's first copy.
-fn settled(items: Vec<Item>) -> Vec<Item> {
-    let mut positions = HashMap::new();
-    let mut page: Vec<Item> = Vec::with_capacity(items.len());
-    for item in items {
-        if let Some(&position) = positions.get(&item.id) {
-            page[position] = item;
-        } else {
-            positions.insert(item.id.clone(), page.len());
-            page.push(item);
+fn settled(events: Vec<Event>) -> Vec<Item> {
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    let mut page: Vec<Item> = Vec::new();
+    for event in events {
+        match event {
+            Event::Item(item) => {
+                if let Some(&position) = positions.get(&item.id) {
+                    page[position] = item;
+                } else {
+                    positions.insert(item.id.clone(), page.len());
+                    page.push(item);
+                }
+            }
+            Event::ToolSettlement {
+                parent: None,
+                id,
+                status,
+                exit_code,
+                output,
+            } => {
+                if let Some(&position) = positions.get(&id) {
+                    let item = &mut page[position];
+                    item.settle_tool(status, exit_code, output, item.at);
+                }
+            }
+            _ => {}
         }
     }
     page
 }
+fn command_exit_code(text: &str) -> Option<i32> {
+    text.strip_prefix("Exit code ")
+        .and_then(|rest| rest.split(['\n', ' ']).next())
+        .and_then(|code| code.parse().ok())
+}
+
+fn tool_result_status(failed: bool, text: &str, structured: &Value) -> ToolStatus {
+    if failed {
+        refusal(text, structured).unwrap_or(ToolStatus::Failed)
+    } else {
+        ToolStatus::Succeeded
+    }
+}
+
 /// Attach a tool result to whichever variant the call was mapped to, so that a
 /// richer mapping never costs the result the provider reported.
 ///
@@ -7640,11 +7744,7 @@ fn apply_result(
     input: Option<&str>,
     structured: &Value,
 ) {
-    let result = match (failed, refusal(&text, structured)) {
-        (false, _) => ToolStatus::Succeeded,
-        (true, Some(status)) => status,
-        (true, None) => ToolStatus::Failed,
-    };
+    let result = tool_result_status(failed, &text, structured);
     let text = harness_framing(text);
     let text = if failed { harness_error(text) } else { text };
     match content {
@@ -7678,10 +7778,7 @@ fn apply_result(
             // Claude Code puts a failed command's exit status at the head of
             // its output, which is the only place it reports one.
             if failed {
-                *exit_code = text
-                    .strip_prefix("Exit code ")
-                    .and_then(|rest| rest.split(['\n', ' ']).next())
-                    .and_then(|code| code.parse().ok());
+                *exit_code = command_exit_code(&text);
             }
             *output = super::terminal_output::display(match result {
                 // The tags around an abort are Claude Code's framing for the
@@ -8674,11 +8771,12 @@ impl Claude {
                     .flatten()
                     .filter(|tool| self.task_call(tool).is_some());
                 let id = format!("claude-task:{task}");
-                let previous = self
-                    .tools
-                    .get(&ScopedId::new(None, &id))
-                    .filter(|tool| !started || (tool.kind == ToolKind::Command) == command)
-                    .and_then(|tool| tool.load(&self.tool_bodies));
+                let key = ScopedId::new(None, &id);
+                let known = self.tools.get(&key).filter(|tool| {
+                    !started || matches!(tool.kind, ToolKind::Command(_)) == command
+                });
+                let previous = known.and_then(|tool| tool.load(&self.tool_bodies));
+                let missing_body = known.is_some() && previous.is_none();
                 let mut item = previous.unwrap_or_else(|| Item {
                     id,
                     role: Role::Assistant,
@@ -8703,6 +8801,9 @@ impl Claude {
                     started_at: None,
                     at: None,
                 });
+                if missing_body && let Some(status) = item.content.status_mut() {
+                    *status = known.and_then(|tool| tool.status).unwrap_or(*status);
+                }
                 let patch = if frame["patch"].is_object() {
                     &frame["patch"]
                 } else {
@@ -8867,7 +8968,21 @@ impl Claude {
                 {
                     *current = status;
                 }
-                self.tool(None, &item);
+                if missing_body {
+                    if let Some(tool) = self.tools.get_mut(&key) {
+                        tool.status = Some(status);
+                    }
+                    if !represented && self.visible_task_rows.contains(&item.id) {
+                        let exit_code = patch["summary"].as_str().and_then(summary_exit_code);
+                        let output = patch["summary"]
+                            .as_str()
+                            .filter(|_| !foreground)
+                            .map(str::to_owned);
+                        step.events.push(key.settlement(status, exit_code, output));
+                    }
+                } else {
+                    self.tool(None, &item);
+                }
                 if let (Some(tool), Some(ended)) = (frame["tool_use_id"].as_str(), ended)
                     && known_tool.is_none()
                     && (notification || patch["status"].is_string())
@@ -8888,7 +9003,7 @@ impl Claude {
                             ids: vec![item.id.clone()],
                         });
                     }
-                } else {
+                } else if !missing_body {
                     self.visible_task_rows.insert(item.id.clone());
                     step.events.push(Event::Item(item.clone()));
                 }

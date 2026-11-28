@@ -13929,18 +13929,7 @@ fn claude_history_recovers_more_parallel_results_than_the_tool_cache_can_hold() 
     for record in history.page().unwrap() {
         adapter.history_message(&record, &mut step).unwrap();
     }
-    let items = settled(
-        step.events
-            .into_iter()
-            .filter_map(|event| {
-                if let Event::Item(item) = event {
-                    Some(item)
-                } else {
-                    None
-                }
-            })
-            .collect(),
-    );
+    let items = settled(step.events);
     assert_eq!(items.len(), count);
     for (index, item) in items.iter().enumerate() {
         if index % 17 == 0 {
@@ -16858,5 +16847,211 @@ fn a_full_spill_still_publishes_current_tool_results() {
         adapter.tools[&ScopedId::new(None, "read-3")].body,
         Body::Unavailable
     ));
+    let replay = adapter
+        .receive(json!({
+            "type":"user", "uuid":"result-3",
+            "message":{"content":[{"type":"tool_result","tool_use_id":"read-3","content":output}]}
+        }))
+        .unwrap();
+    assert!(
+        !replay
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Item(item) if item.id == "read-3"))
+    );
+    assert!(replay.events.iter().any(|event| matches!(
+        event,
+        Event::ToolSettlement { parent: None, id, status: ToolStatus::Succeeded, .. }
+            if id == "read-3"
+    )));
+    let retracted = adapter
+        .receive(json!({
+            "type":"assistant","uuid":"replacement","supersedes":["result-3"],
+            "message":{"content":[{"type":"text","text":"Replaced the old result."}]}
+        }))
+        .unwrap();
+    assert!(retracted.events.iter().any(|event| matches!(event,
+        Event::ItemsRemoved { ids } if ids.iter().any(|id| id == "read-3")
+    )));
     assert!(adapter.tool_bodies.resident_bytes <= tool_bodies::RESIDENT_BYTES);
+}
+
+#[test]
+fn a_full_spill_settles_a_task_without_replacing_its_command() {
+    let mut adapter = Claude::default();
+    adapter.tool_bodies.exhaust_spill();
+    let command = format!("cargo test\n# {}", "x".repeat(tool_bodies::RESIDENT_BYTES));
+    let started = adapter
+        .receive(json!({
+            "type":"system", "subtype":"task_started", "task_id":"task", "task_type":"local_bash",
+            "description":command,
+        }))
+        .unwrap();
+    assert!(matches!(shown_command(&started, "claude-task:task"),
+        Some((None, ItemContent::Command { command: shown, status: ToolStatus::Running, .. }))
+            if shown == command));
+    assert!(matches!(
+        adapter.tools[&ScopedId::new(None, "claude-task:task")].body,
+        Body::Unavailable
+    ));
+
+    let ended = adapter
+        .receive(json!({
+            "type":"system", "subtype":"task_notification", "task_id":"task",
+            "status":"failed", "summary":"Background command failed with exit code 7", "uuid":"end"
+        }))
+        .unwrap();
+    assert!(shown_command(&ended, "claude-task:task").is_none());
+    assert!(ended.events.iter().any(|event| matches!(
+        event,
+        Event::ToolSettlement { parent: None, id, status: ToolStatus::Failed, exit_code: Some(7), .. }
+            if id == "claude-task:task"
+    )));
+}
+
+#[test]
+fn a_full_spill_keeps_skill_instructions_through_replayed_call_and_ack() {
+    let mut adapter = Claude::default();
+    adapter.tool_bodies.exhaust_spill();
+    adapter.tool(
+        None,
+        &Item {
+            id: "filler".into(),
+            role: Role::Assistant,
+            started_at: None,
+            at: None,
+            content: ItemContent::Tool {
+                name: "Read".into(),
+                input: String::new(),
+                output: "x".repeat(tool_bodies::RESIDENT_BYTES - 1024),
+                status: ToolStatus::Succeeded,
+            },
+        },
+    );
+    let instructions = format!("{SKILL_BODY}\n{}", "More instructions.\n".repeat(100));
+    let call = json!({"type":"assistant","uuid":"call","message":{"id":"msg","content":[{"type":"tool_use","id":"skill","name":"Skill","input":{"skill":"release-notes"}}]}});
+    adapter.receive(call.clone()).unwrap();
+    adapter.receive(json!({"type":"user","uuid":"instructions","isSynthetic":true,"message":{"content":[{"type":"text","text":instructions}]}})).unwrap();
+    assert!(matches!(
+        adapter.tools[&ScopedId::new(None, "skill")].body,
+        Body::Unavailable
+    ));
+
+    let replay = adapter.receive(call).unwrap();
+    assert!(
+        !replay
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Item(item) if item.id == "skill"))
+    );
+    let ack = adapter.receive(json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"skill","content":"Launching skill: release-notes"}]}})).unwrap();
+    assert!(ack.events.iter().any(|event| matches!(
+        event,
+        Event::ToolSettlement { parent: None, id, status: ToolStatus::Succeeded, .. } if id == "skill"
+    )));
+    assert!(
+        !ack.events
+            .iter()
+            .any(|event| matches!(event, Event::Item(item) if item.id == "skill"))
+    );
+}
+
+#[test]
+fn a_full_spill_preserves_fresh_output_and_agent_launch_receipts() {
+    let mut adapter = Claude::default();
+    adapter.tool_bodies.exhaust_spill();
+    let large = "x".repeat(tool_bodies::RESIDENT_BYTES);
+    adapter
+        .receive(json!({
+            "type":"assistant", "uuid":"call",
+            "message":{"content":[
+                {"type":"tool_use","id":"bash","name":"Bash","input":{"command":large}},
+                {"type":"tool_use","id":"worker","name":"Agent","input":{"prompt":large}},
+            ]}
+        }))
+        .unwrap();
+    for id in ["bash", "worker"] {
+        assert!(matches!(
+            adapter.tools[&ScopedId::new(None, id)].body,
+            Body::Unavailable
+        ));
+    }
+
+    let result = adapter.receive(json!({
+        "type":"user","uuid":"bash-result",
+        "message":{"content":[{"type":"tool_result","tool_use_id":"bash","content":[
+            {"type":"text","text":"Done"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1hZ2U="}}
+        ]}]}
+    })).unwrap();
+    assert!(result.events.iter().any(|event| matches!(
+        event,
+        Event::ToolSettlement { id, output: Some(output), status: ToolStatus::Succeeded, .. }
+            if id == "bash" && output == "Done\n[image attachment]"
+    )));
+    assert!(result.events.iter().any(|event| matches!(
+        event,
+        Event::Item(Item { id, content: ItemContent::Image { .. }, .. }) if id == "bash:image:1"
+    )));
+
+    let launched = adapter.receive(json!({
+        "type":"user","uuid":"launch","tool_use_result":{"status":"async_launched","agentId":"native-worker"},
+        "message":{"content":[{"type":"tool_result","tool_use_id":"worker","content":"Launched"}]}
+    })).unwrap();
+    assert!(adapter.background_agents.contains("worker"));
+    assert!(launched.events.iter().any(|event| matches!(
+        event,
+        Event::AgentAddress(AgentAddress { address, subagent })
+            if address == "native-worker" && subagent == "worker"
+    )));
+}
+
+#[test]
+fn a_full_spill_replays_skill_output_and_status_in_saved_pages() {
+    for initialize in [false, true] {
+        let instructions = format!("{SKILL_BODY}\n{}", "More instructions.\n".repeat(100));
+        let mut adapter = Claude {
+            history: Some(correlation_history(vec![
+                json!({"type":"assistant","uuid":"call","message":{"content":[{"type":"tool_use","id":"skill","name":"Skill","input":{"skill":"release-notes"}}]}}),
+                json!({"type":"user","uuid":"instructions","isMeta":true,"turnCompanion":true,"sourceToolUseID":"skill","message":{"content":[{"type":"text","text":instructions}]}}),
+                json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"skill","content":"Launching skill: release-notes"}]}}),
+            ])),
+            ..Claude::default()
+        };
+        adapter.tool_bodies.exhaust_spill();
+        adapter.tool(
+            None,
+            &Item {
+                id: "filler".into(),
+                role: Role::Assistant,
+                started_at: None,
+                at: None,
+                content: ItemContent::Tool {
+                    name: "Read".into(),
+                    input: String::new(),
+                    output: "x".repeat(tool_bodies::RESIDENT_BYTES - 1024),
+                    status: ToolStatus::Succeeded,
+                },
+            },
+        );
+        let step = if initialize {
+            adapter.initialize()
+        } else {
+            adapter.command(Command::LoadEarlier)
+        }
+        .unwrap();
+        let items = step
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::History { items, .. } => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        assert!(items.iter().any(|item| matches!(
+            &item.content,
+            ItemContent::Tool { name, output, status: ToolStatus::Succeeded, .. }
+                if name == "Skill" && output == &instructions
+        )));
+    }
 }

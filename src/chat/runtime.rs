@@ -4754,7 +4754,8 @@ impl Actor {
                 | Event::OutputDelta { .. }
                 | Event::SubagentItem { .. }
                 | Event::SubagentTextDelta { .. }
-                | Event::SubagentOutputDelta { .. } => false,
+                | Event::SubagentOutputDelta { .. }
+                | Event::ToolSettlement { .. } => false,
                 Event::Session { id, title } => {
                     let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     let changed = state.session_id.as_deref() != Some(id.as_str())
@@ -4782,6 +4783,10 @@ impl Actor {
                 | Event::SubagentOutputDelta { .. }
                 | Event::SubagentItemsRemoved { .. }
                 | Event::SubagentMerged { .. }
+                | Event::ToolSettlement {
+                    parent: Some(_),
+                    ..
+                }
                 | Event::Reset { .. }
         );
         if matches!(
@@ -5139,6 +5144,10 @@ fn apply_projected_event(
             | Event::SubagentOutputDelta { .. }
             | Event::SubagentItemsRemoved { .. }
             | Event::SubagentMerged { .. }
+            | Event::ToolSettlement {
+                parent: Some(_),
+                ..
+            }
     );
     match event {
         Event::OutputDelta { id, offset, delta } => {
@@ -5416,6 +5425,30 @@ fn apply_projected_event(
                 agent.items.push(Arc::new(item));
             }
             trim_subagent(agent);
+        }
+        Event::ToolSettlement {
+            parent,
+            id,
+            status,
+            exit_code,
+            output,
+        } => {
+            let settle = |item: &mut Arc<Item>| {
+                Arc::make_mut(item).settle_tool(status, exit_code, output, observed_at());
+            };
+            if let Some(parent) = parent {
+                if let Some(agent) = state.subagents.iter_mut().find(|agent| agent.id == parent)
+                    && let Some(item) = agent.items.iter_mut().find(|item| item.id == id)
+                {
+                    settle(item);
+                    trim_subagent(agent);
+                }
+            } else if let Some(item) = indices
+                .get(&id)
+                .and_then(|&index| state.items.get_mut(index))
+            {
+                settle(item);
+            }
         }
         Event::SubagentTextDelta {
             id,

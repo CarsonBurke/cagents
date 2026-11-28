@@ -3614,6 +3614,48 @@ impl Item {
         TranscriptPart::parse(&self.id).is_some()
     }
 
+    /// Settle an existing tool row without replacing its input or output.
+    #[cfg(feature = "host")]
+    pub(crate) fn settle_tool(
+        &mut self,
+        status: ToolStatus,
+        exit_code: Option<i32>,
+        output: Option<String>,
+        at: Option<u64>,
+    ) -> bool {
+        let Some(current) = self.content.status_mut() else {
+            return false;
+        };
+        let mut changed = *current != status;
+        *current = status;
+        if let ItemContent::Command {
+            exit_code: current, ..
+        } = &mut self.content
+            && exit_code.is_some()
+            && *current != exit_code
+        {
+            *current = exit_code;
+            changed = true;
+        }
+        if let Some(output) = output
+            && let ItemContent::Command {
+                output: current, ..
+            }
+            | ItemContent::Tool {
+                output: current, ..
+            } = &mut self.content
+            && *current != output
+        {
+            *current = output;
+            changed = true;
+        }
+        if changed {
+            self.started_at = self.started_at.or(self.at).or(at);
+            self.at = at;
+        }
+        changed
+    }
+
     /// Bodies whose complete canonical bytes can be copied through the owned
     /// transcript source. Provider context uses the same field as ordinary
     /// prose; other deliveries retain their existing presentation copy rules.
@@ -4329,6 +4371,17 @@ pub enum Event {
     SubagentMerged {
         from: String,
         into: String,
+    },
+    /// Settle a scoped tool whose optional adapter body is unavailable.
+    /// The actor applies this to its transcript before publishing a snapshot.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    ToolSettlement {
+        parent: Option<String>,
+        id: String,
+        status: ToolStatus,
+        exit_code: Option<i32>,
+        output: Option<String>,
     },
 }
 

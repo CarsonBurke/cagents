@@ -1378,6 +1378,57 @@ impl Store {
                     out.push(nonfatal(warning));
                 }
             }
+            Event::ToolSettlement {
+                parent,
+                id,
+                status,
+                exit_code,
+                output,
+            } => {
+                if let Some(parent) = parent {
+                    let source = format!("c:{parent}");
+                    self.with_file_index(|store| store.settle_file_item(&source, &id, status))?;
+                    out.push(Event::ToolSettlement {
+                        parent: Some(parent),
+                        id,
+                        status,
+                        exit_code,
+                        output,
+                    });
+                } else if let Some(metadata) = self
+                    .db
+                    .query_row("SELECT metadata FROM items WHERE id=?1", [&id], |row| {
+                        row.get::<_, Vec<u8>>(0)
+                    })
+                    .optional()?
+                {
+                    let mut item: Item = postcard::from_bytes(&metadata)?;
+                    let replace_output = output.is_some()
+                        && matches!(
+                            item.content,
+                            ItemContent::Command { .. } | ItemContent::Tool { .. }
+                        );
+                    let changed = item.settle_tool(status, exit_code, output, observed_at());
+                    if replace_output {
+                        // The ordinary upsert keeps the tool's existing input
+                        // chunks and updates output copy authority atomically.
+                        if let Some(warning) = self.put_inner(item, false)? {
+                            out.push(nonfatal(warning));
+                        }
+                    } else if changed {
+                        self.with_file_index(|store| {
+                            store.settle_file_item("", &id, status)?;
+                            store.db.execute(
+                                "UPDATE items SET metadata=?2 WHERE id=?1",
+                                params![id, postcard::to_stdvec(&item)?],
+                            )?;
+                            Ok(())
+                        })?;
+                        self.changed(&id);
+                        self.dirty = true;
+                    }
+                }
+            }
             Event::OpeningHistoryComplete => {}
             Event::History {
                 mut items,
@@ -5276,6 +5327,98 @@ mod tests {
         let completed = store.window().unwrap().items[0].clone();
         assert_eq!(completed.started_at, Some(started));
         assert!(completed.at.unwrap() >= streaming.at.unwrap());
+    }
+
+    #[test]
+    fn a_scoped_tool_settlement_preserves_the_existing_body() {
+        use crate::chat::{CommandAction, Snapshot, ToolStatus};
+
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        let mut snapshot = Snapshot::default();
+        let command = Item {
+            id: "step".into(),
+            role: Role::Assistant,
+            started_at: None,
+            at: None,
+            content: ItemContent::Command {
+                command: "cargo test".into(),
+                label: "Run tests".into(),
+                working_directory: "/project".into(),
+                action: CommandAction::Run,
+                status: ToolStatus::Running,
+                exit_code: None,
+                duration_ms: None,
+                output: "compiling".into(),
+            },
+        };
+        for event in [
+            Event::Item(command.clone()),
+            Event::SubagentItem {
+                id: "worker".into(),
+                item: command,
+            },
+            Event::ToolSettlement {
+                parent: Some("worker".into()),
+                id: "step".into(),
+                status: ToolStatus::Failed,
+                exit_code: Some(7),
+                output: Some("tests failed".into()),
+            },
+            Event::ToolSettlement {
+                parent: None,
+                id: "step".into(),
+                status: ToolStatus::Running,
+                exit_code: None,
+                output: Some("still compiling".into()),
+            },
+            Event::ToolSettlement {
+                parent: None,
+                id: "step".into(),
+                status: ToolStatus::Stopped,
+                exit_code: None,
+                output: None,
+            },
+        ] {
+            let projected = store.apply(event).unwrap();
+            crate::chat::runtime::project_events_for_test(&mut snapshot, projected);
+        }
+        let parent = store.window().unwrap();
+        for (item, status, exit_code, text) in [
+            (
+                &parent.items[0],
+                ToolStatus::Stopped,
+                None,
+                "still compiling",
+            ),
+            (
+                &snapshot.subagents[0].items[0],
+                ToolStatus::Failed,
+                Some(7),
+                "tests failed",
+            ),
+        ] {
+            assert!(matches!(
+                &item.content,
+                ItemContent::Command { command, output, status: found, exit_code: code, .. }
+                    if command == "cargo test" && output == text
+                        && *found == status && *code == exit_code
+            ));
+        }
+
+        let projected = store
+            .apply(Event::ToolSettlement {
+                parent: Some("worker".into()),
+                id: "step".into(),
+                status: ToolStatus::Succeeded,
+                exit_code: Some(0),
+                output: Some("x".repeat(64 * 1024 + 1)),
+            })
+            .unwrap();
+        crate::chat::runtime::project_events_for_test(&mut snapshot, projected);
+        assert!(matches!(
+            snapshot.subagents[0].items[0].content,
+            ItemContent::Text { .. }
+        ));
     }
 
     #[test]

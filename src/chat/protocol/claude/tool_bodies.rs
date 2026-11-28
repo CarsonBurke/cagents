@@ -1,6 +1,6 @@
 //! Exact tool bodies within the lifetime of one Claude adapter. The tool
 //! index separately owns correlation and decides when these bodies expire.
-use crate::chat::{ChangeKind, FileChange, Item, ItemContent, ToolStatus};
+use crate::chat::{ChangeKind, CommandAction, FileChange, Item, ItemContent, ToolStatus};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{cell::Cell, fs::File, io, ops::Range, os::unix::fs::FileExt};
 
@@ -192,7 +192,7 @@ impl Spill {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
-    Command,
+    Command(CommandAction),
     Agent,
     SendMessage,
     Placeholder,
@@ -209,7 +209,7 @@ pub(super) struct Tool {
 impl Tool {
     pub(super) fn save(bodies: &mut Bodies, item: &Item, replacing: Option<&Self>) -> Self {
         let kind = match &item.content {
-            ItemContent::Command { .. } => Kind::Command,
+            ItemContent::Command { action, .. } => Kind::Command(*action),
             ItemContent::Tool { name, .. } if name == "Agent" => Kind::Agent,
             ItemContent::Tool { name, .. } if name == "SendMessage" => Kind::SendMessage,
             ItemContent::Tool { name, input, .. } if name == "Tool" && input.is_empty() => {
