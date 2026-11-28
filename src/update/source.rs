@@ -728,6 +728,8 @@ pub const UNSOLICITED_SINCE: &[(&str, &str, u16)] = &[
 pub const LIFECYCLE_SINCE: &[(&str, &str, u16)] = &[
     ("ClientRequest", "ListPage", 190),
     ("ServerResponse", "listed_page", 190),
+    ("ClientRequest", "ChatListPage", 236),
+    ("ServerResponse", "chat_listed_page", 236),
 ];
 
 /// An installed build a live update may start from.
@@ -982,6 +984,10 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
     (
         230,
         "the intermediate protocol from #4955 has no release qualified for live update",
+    ),
+    (
+        231,
+        "the intermediate protocol from #4925 has no release qualified for live update",
     ),
 ];
 

@@ -149,6 +149,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatReleaseInspect { .. }
         | R::ChatRelease { .. }
         | R::ChatList
+        | R::ChatListPage { .. }
         | R::ChatAcknowledge { .. }
         | R::ChatPreview { .. }
         | R::ChatCandidates { .. }

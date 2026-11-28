@@ -274,6 +274,7 @@ fn bulk_page(message: &ServerMessage) -> bool {
                 | ServerResponse::ChatSnapshot { .. }
                 | ServerResponse::ChatUpdate { .. }
                 | ServerResponse::ChatListed { .. }
+                | ServerResponse::ChatListedPage(_)
                 | ServerResponse::ChatClosed { .. }
                 | ServerResponse::ChatTerminal { .. }
                 | ServerResponse::ChatFileChanges { .. }
