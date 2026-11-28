@@ -1561,14 +1561,20 @@ def send(value):
     print(json.dumps(value),flush=True)
     if history is not None and value.get('type') in ('user','assistant','result'):
         record_history(value)
-def on_shutdown(_signal, _frame):
+def finish_history_on_close():
     marker=root/'fail-handoff-on-shutdown'
-    if marker.is_file():
-        marker.unlink()
-        original=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
-        destination=root/'home'/'alternate-claude'/history.relative_to(original)
-        record_history({'type':'system','subtype':'fixture_shutdown'})
-        destination.write_text('{"fixture_conflict":true}\n')
+    if not marker.is_file():
+        return False
+    # The actor closes stdin and signals the process group. Either can arrive first.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    marker.unlink()
+    original=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
+    destination=root/'home'/'alternate-claude'/history.relative_to(original)
+    record_history({'type':'system','subtype':'fixture_shutdown'})
+    destination.write_text('{"fixture_conflict":true}\n')
+    return True
+def on_shutdown(_signal, _frame):
+    if finish_history_on_close():
         sys.exit(0)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTERM)
@@ -1614,6 +1620,7 @@ for line in sys.stdin:
             level.unlink()
         send({'type':'result','uuid':'final','subtype':'success','is_error':False,'session_id':session,'usage':{'input_tokens':7,'output_tokens':40}})
         (root/'provider-done').write_text('done')
+finish_history_on_close()
 "#).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
@@ -5378,7 +5385,7 @@ fn resume_exited_claude(late_switch: bool) {
         );
         let generation = handle.attachment_snapshot().generation;
         fs::write(root.join("fail-handoff-on-shutdown"), "").unwrap();
-        let refusal = process(
+        let Err(refusal) = process(
             &host,
             1,
             ClientRequest::ChatRecoverAccount {
@@ -5387,8 +5394,9 @@ fn resume_exited_claude(late_switch: bool) {
                 idle_generation: Some(generation),
                 execution_environment: Default::default(),
             },
-        )
-        .unwrap_err();
+        ) else {
+            panic!("the fixture must make publication fail after the source closes");
+        };
         assert_eq!(
             refusal.code,
             crate::terminal_ipc::ProtocolErrorCode::AccountSwitchSourceClosed,
