@@ -3,8 +3,10 @@ use super::automation_ui::transport;
 use super::request_failure::{Activity, Failure};
 use super::*;
 use crate::{
+    automation_ui::RunRead,
     control::ControlClient,
-    notifications::{Preferences, Presence, Snapshot, Target, TestOutcome, Update},
+    model::RunId,
+    notifications::{Kind, Preferences, Presence, Snapshot, Target, TestOutcome, Update},
 };
 use std::{
     collections::BTreeSet,
@@ -90,6 +92,46 @@ fn lifecycle_backend() -> Option<(String, String, String)> {
             device.executable.clone(),
         )
     })
+}
+
+// Publication can trail a receipt even after the reader leaves it. Keep a
+// bounded working set of explicit reads for the notification watcher.
+const MAX_VIEWED_RUN_RECEIPTS: usize = 128;
+
+struct ViewedRun {
+    run: RunRead,
+    host: HostSessionProof,
+}
+
+impl ViewedRun {
+    fn covers(&self, notice: &crate::notifications::Notice) -> bool {
+        use crate::agent_execution::State as RunState;
+
+        let evidence = &notice.event.evidence;
+        if evidence.kind == Kind::Waiting {
+            // The broker journals Waiting edges by revision. A later receipt
+            // also covers a wait that the run has already moved past.
+            return evidence
+                .key
+                .strip_prefix(&format!("{}:waiting:", self.run.id))
+                .and_then(|revision| revision.parse::<u64>().ok())
+                .is_some_and(|revision| {
+                    revision > 0
+                        && (revision < self.run.revision
+                            || (revision == self.run.revision
+                                && self.run.state == RunState::Waiting))
+                });
+        }
+        // Terminal states are immutable. Their journal key is the run ID,
+        // so only the exact outcome shown by the receipt can clear one.
+        matches!(
+            (self.run.state, evidence.kind),
+            (RunState::Succeeded, Kind::Succeeded)
+                | (RunState::Failed, Kind::Failed)
+                | (RunState::Interrupted, Kind::Interrupted)
+                | (RunState::Cancelled, Kind::Cancelled)
+        ) && evidence.key == self.run.id.to_string()
+    }
 }
 
 fn read_lifecycle(
@@ -191,6 +233,7 @@ pub(super) struct State {
     pub testing: bool,
     lifecycle_activation: Option<LifecycleActivation>,
     lifecycle_read: Option<u64>,
+    viewed_runs: indexmap::IndexMap<RunId, ViewedRun>,
     host: Option<HostSessionProof>,
     // HostBound precedes its Snapshot on the one observer FIFO. Retained old
     // snapshots may still inform existing chrome, but cannot authorize a click.
@@ -223,6 +266,7 @@ impl Default for State {
             testing: false,
             lifecycle_activation: None,
             lifecycle_read: None,
+            viewed_runs: Default::default(),
             host: None,
             snapshot_host: None,
             snapshot_backend: None,
@@ -601,6 +645,48 @@ impl Cagents {
             .notices
             .iter()
             .filter(|notice| session.is_some() && notice.event.source_session() == session)
+            .map(|notice| notice.id)
+            .collect();
+        for id in ids {
+            self.notification_ui.acknowledge(id);
+        }
+    }
+
+    pub(super) fn read_run_attention(&mut self, run: RunRead, host: HostSessionProof) {
+        if !host.is_complete() {
+            return;
+        }
+        let viewed = &mut self.notification_ui.viewed_runs;
+        viewed.shift_remove(&run.id);
+        if viewed.len() == MAX_VIEWED_RUN_RECEIPTS {
+            viewed.shift_remove_index(0);
+        }
+        viewed.insert(run.id, ViewedRun { run, host });
+        self.sync_read_run_attention();
+    }
+
+    fn sync_read_run_attention(&mut self) {
+        let state = &self.notification_ui;
+        if state.viewed_runs.is_empty()
+            || state.snapshot_host.is_none()
+            || self.notification_ui.snapshot_backend != lifecycle_backend()
+        {
+            return;
+        }
+        let ids: Vec<_> = state
+            .snapshot
+            .notices
+            .iter()
+            .filter(|notice| {
+                let Target::AgentRun(run) = notice.event.target else {
+                    return false;
+                };
+                !notice.acknowledged
+                    && !state.acknowledged.contains(&notice.id)
+                    && state.viewed_runs.get(&run).is_some_and(|read| {
+                        Some(&read.host) == state.snapshot_host.as_ref() && read.covers(notice)
+                    })
+            })
             .map(|notice| notice.id)
             .collect();
         for id in ids {
@@ -1043,7 +1129,10 @@ impl Cagents {
                         .iter()
                         .any(|notice| notice.id == *id && !notice.acknowledged)
                 });
-                let (unread, failed) = self.notification_attention_updates(&snapshot);
+                self.notification_ui.snapshot = snapshot;
+                self.sync_read_run_attention();
+                let (unread, failed) =
+                    self.notification_attention_updates(&self.notification_ui.snapshot);
                 self.sidebar_state.set_failed_updates(failed);
                 for card in unread {
                     self.observe_agent_update_for_card(card);
@@ -1051,7 +1140,7 @@ impl Cagents {
                 self.notification_ui.preview_generation =
                     self.notification_ui.preview_generation.wrapping_add(1);
                 let generation = self.notification_ui.preview_generation;
-                for (rank, notice) in snapshot.notices.iter().enumerate() {
+                for (rank, notice) in self.notification_ui.snapshot.notices.iter().enumerate() {
                     if !notice.acknowledged
                         && notice.event.content.is_some()
                         && !self.notification_ui.acknowledged.contains(&notice.id)
@@ -1083,7 +1172,6 @@ impl Cagents {
                 self.notification_ui
                     .previews
                     .retain(|_, cached| cached.seen == generation);
-                self.notification_ui.snapshot = snapshot;
                 self.refresh_sidebar_channels();
                 self.notification_ui.last_focus = None;
                 self.sync_notification_presence();
