@@ -15,6 +15,88 @@ type ParagraphBuffer = <cosmic::Renderer as TextRenderer>::Paragraph;
 static NEXT_SELECTION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 application_atomic!(fn active_selection() -> AtomicU64);
 
+/// Shaped geometry a styled Markdown source can hand to its next widget.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ParagraphCache(Arc<Mutex<Option<ParkedParagraph>>>);
+
+#[derive(Debug)]
+struct ParkedParagraph {
+    paragraph: ParagraphBuffer,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl ParagraphCache {
+    pub(super) fn budget() -> Arc<tokio::sync::Semaphore> {
+        // One permit accounts for a KiB of retained geometry.
+        application_capacity!(2048)
+    }
+
+    fn take(&self, shape: Shape) -> Option<ParagraphBuffer> {
+        let previous = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()?;
+        (previous.paragraph.compare(shape.text(())) == iced::advanced::text::Difference::None)
+            .then_some(previous.paragraph)
+    }
+
+    fn park(&self, paragraph: ParagraphBuffer) {
+        if Arc::strong_count(&self.0) == 1 {
+            return;
+        }
+        // Retain at most 2 MiB of estimated shaping allocations across
+        // unmounted paragraphs. Each source releases its own reservation.
+        let budget = Self::budget();
+        if budget.available_permits() == 0 {
+            return;
+        }
+        let kib = estimated_geometry_bytes(&paragraph).div_ceil(1024);
+        if let Ok(permit) = budget.try_acquire_many_owned(kib as u32) {
+            *self.0.lock().unwrap_or_else(|error| error.into_inner()) = Some(ParkedParagraph {
+                paragraph,
+                _permit: permit,
+            });
+        }
+    }
+}
+
+fn estimated_geometry_bytes(paragraph: &ParagraphBuffer) -> usize {
+    use iced::advanced::graphics::text::cosmic_text::AttrsOwned;
+    use std::mem::{size_of, size_of_val};
+
+    fn storage<T>(values: &Vec<T>) -> usize {
+        values.capacity() * size_of::<T>()
+    }
+
+    let buffer = paragraph.buffer();
+    let mut bytes = size_of_val(buffer) + storage(&buffer.lines);
+    for line in &buffer.lines {
+        bytes += line.text().len()
+            + line.attrs_list().spans_iter().count()
+                * (size_of::<AttrsOwned>() + 3 * size_of::<usize>());
+        if let Some(shaped) = line.shape_opt() {
+            bytes += storage(&shaped.spans);
+            for span in &shaped.spans {
+                bytes += storage(&span.words) + storage(&span.decoration_spans);
+                bytes += span
+                    .words
+                    .iter()
+                    .map(|word| storage(&word.glyphs))
+                    .sum::<usize>();
+            }
+        }
+        if let Some(layout) = line.layout_opt() {
+            bytes += storage(layout);
+            bytes += layout
+                .iter()
+                .map(|line| storage(&line.glyphs) + storage(&line.decorations))
+                .sum::<usize>();
+        }
+    }
+    bytes
+}
+
 pub(super) struct State {
     pub(super) identity: u64,
     pub(super) logical: Option<Logical>,
@@ -33,7 +115,7 @@ pub(super) struct State {
     /// One shaped paragraph shared by painting, links and selection hits.
     /// Selection/find backgrounds are painted from glyph positions and never
     /// change the paragraph's spans or trigger reshaping.
-    paragraph: std::cell::OnceCell<ParagraphBuffer>,
+    paragraph: ParagraphState,
     flow: Option<flow_layout::Handle>,
     flow_ready: Option<Arc<flow_layout::Prepared>>,
     flow_projection: std::cell::RefCell<
@@ -71,7 +153,7 @@ impl Default for State {
             dirty: false,
             spans: None,
             shape: None,
-            paragraph: std::cell::OnceCell::new(),
+            paragraph: ParagraphState::default(),
             flow: None,
             flow_ready: None,
             flow_projection: std::cell::RefCell::new(None),
@@ -83,6 +165,22 @@ impl Default for State {
             focused: false,
             tip: None,
             pressed: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ParagraphState {
+    value: std::cell::OnceCell<ParagraphBuffer>,
+    cache: Option<ParagraphCache>,
+}
+
+impl Drop for ParagraphState {
+    fn drop(&mut self) {
+        if let Some(cache) = &self.cache
+            && let Some(paragraph) = self.value.take()
+        {
+            cache.park(paragraph);
         }
     }
 }
@@ -140,8 +238,17 @@ impl State {
             "flow text must never shape synchronously"
         );
         self.paragraph
+            .value
             .get_or_init(|| match (&self.spans, self.shape) {
                 (Some(spans), Some(shape)) => {
+                    if let Some(paragraph) = self
+                        .paragraph
+                        .cache
+                        .as_ref()
+                        .and_then(|cache| cache.take(shape))
+                    {
+                        return paragraph;
+                    }
                     let _stage = chat_stage::scope(Stage::Shape);
                     #[cfg(test)]
                     self.paragraph_builds.set(self.paragraph_builds.get() + 1);
@@ -346,8 +453,9 @@ pub(super) fn labelled_text(
     target: Target,
     find: Option<&str>,
     logical: Option<Logical>,
+    cache: Option<ParagraphCache>,
 ) -> Element<'static, Message> {
-    build_text(spans, inlines, size, font, target, find, logical, None)
+    build_text(spans, inlines, size, font, target, find, logical, cache)
 }
 
 pub(super) fn text(
@@ -391,6 +499,7 @@ pub(super) fn flow_source_optional(
     };
     let body = Element::new(Selectable {
         find_enabled: find.is_some(),
+        paragraph_cache: None,
         inlines: None,
         logical,
         flow: Some(flow),
@@ -689,7 +798,7 @@ fn build_text(
     target: Target,
     find: Option<&str>,
     logical: Option<Logical>,
-    flow: Option<flow_layout::Handle>,
+    paragraph_cache: Option<ParagraphCache>,
 ) -> Element<'static, Message> {
     let plain: Arc<str> = spans
         .iter()
@@ -702,10 +811,9 @@ fn build_text(
         super::find_navigation::Marks::default()
     };
     let truncated = highlights.truncated();
-    let flow_ready = flow.as_ref().and_then(|flow| flow.borrow().prepared());
     let body = Element::new(Selectable {
         find_enabled: find.is_some(),
-        _flow_ready: flow_ready,
+        _flow_ready: None,
         inlines,
         spans,
         plain,
@@ -713,7 +821,8 @@ fn build_text(
         font,
         target,
         logical,
-        flow,
+        flow: None,
+        paragraph_cache,
         matches: highlights,
     });
     if truncated {
@@ -746,6 +855,7 @@ pub(super) fn plain(
 
 struct Selectable {
     find_enabled: bool,
+    paragraph_cache: Option<ParagraphCache>,
     /// The paragraph's pull request link glyphs; a flow layout carries its
     /// own with the spans it shaped.
     inlines: Option<Arc<markdown::Inlines>>,
@@ -1024,7 +1134,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             font: self.font,
         };
         if let Some(flow) = state.flow.clone() {
-            state.paragraph.take();
+            state.paragraph.value.take();
+            state.paragraph.cache = None;
             state.spans = Some(self.spans.clone());
             state.shape = Some(shape);
             let mut flow = flow.borrow_mut();
@@ -1059,20 +1170,21 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 .as_deref()
                 .is_none_or(|previous| previous != &*self.spans)
             {
-                state.paragraph.take();
+                state.paragraph.value.take();
             }
             state.spans = Some(self.spans.clone());
         }
-        if let Some(paragraph) = state.paragraph.get_mut() {
+        if let Some(paragraph) = state.paragraph.value.get_mut() {
             match paragraph.compare(shape.text(())) {
                 iced::advanced::text::Difference::None => {}
                 iced::advanced::text::Difference::Bounds => paragraph.resize(shape.bounds),
                 iced::advanced::text::Difference::Shape => {
-                    state.paragraph.take();
+                    state.paragraph.value.take();
                 }
             }
         }
         state.shape = Some(shape);
+        state.paragraph.cache = self.paragraph_cache.clone();
         let mut natural = state.paragraph().min_bounds();
         if state.empty_line_caret() {
             natural.height = natural.height.max(
@@ -1551,6 +1663,7 @@ mod tests {
                 let mut selectable = Selectable {
                     inlines: None,
                     find_enabled: true,
+                    paragraph_cache: None,
                     plain: plain.clone(),
                     spans,
                     matches: vec![].into(),
@@ -1632,6 +1745,7 @@ mod tests {
                 let mut selectable = Selectable {
                     inlines: None,
                     find_enabled: true,
+                    paragraph_cache: None,
                     plain: source.into(),
                     spans: vec![Span::new(source)].into(),
                     matches: vec![].into(),
@@ -1725,6 +1839,7 @@ mod tests {
         let mut selectable = Selectable {
             inlines: None,
             find_enabled: true,
+            paragraph_cache: None,
             plain: source.into(),
             spans: vec![Span::new(source)].into(),
             matches: vec![].into(),
@@ -1853,6 +1968,7 @@ mod tests {
         let selectable = Selectable {
             inlines: None,
             find_enabled: true,
+            paragraph_cache: None,
             logical: None,
             flow: None,
             _flow_ready: None,
@@ -2130,6 +2246,7 @@ mod tests {
         let mut selectable = Selectable {
             inlines: None,
             find_enabled: true,
+            paragraph_cache: None,
             plain: source.clone().into(),
             spans,
             matches: vec![].into(),
@@ -2251,6 +2368,7 @@ mod tests {
         let selectable = Selectable {
             inlines: None,
             find_enabled: true,
+            paragraph_cache: None,
             logical: None,
             flow: None,
             _flow_ready: None,
@@ -2298,6 +2416,7 @@ mod tests {
         let selectable = Selectable {
             inlines: None,
             find_enabled: true,
+            paragraph_cache: None,
             logical: None,
             flow: None,
             _flow_ready: None,
@@ -2327,6 +2446,7 @@ mod tests {
         let selectable = Selectable {
             inlines: None,
             find_enabled: true,
+            paragraph_cache: None,
             logical: None,
             flow: None,
             _flow_ready: None,
@@ -2471,6 +2591,7 @@ mod tests {
             let mut selectable = Selectable {
                 inlines: None,
                 find_enabled: false,
+                paragraph_cache: None,
                 plain: spans
                     .iter()
                     .map(|span| span.text.as_ref())

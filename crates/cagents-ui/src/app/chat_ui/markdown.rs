@@ -664,6 +664,7 @@ pub struct Text {
 struct StyledCache {
     style: Style,
     spans: Arc<[text::Span<'static, Uri>]>,
+    geometry: Option<super::selectable_prose::ParagraphCache>,
 }
 
 #[derive(Debug, Default)]
@@ -884,7 +885,7 @@ pub(super) struct FlowText {
 }
 struct FlowCaches {
     _plain_source: Option<super::reader_source::Source>,
-    styled: Option<StyledCache>,
+    styled: Option<(Style, Arc<[text::Span<'static, Uri>]>)>,
 }
 
 impl FlowText {
@@ -912,13 +913,13 @@ impl FlowText {
             .clone()
     }
     pub(super) fn spans(&self, style: Style) -> Arc<[text::Span<'static, Uri>]> {
-        if let Some(cached) = self
+        if let Some((cached_style, spans)) = self
             .captured
             .as_ref()
             .and_then(|capture| capture.styled.as_ref())
-            && cached.style == style
+            && *cached_style == style
         {
-            cached.spans.clone()
+            spans.clone()
         } else {
             #[cfg(test)]
             MATERIALIZED_BYTES.with(|bytes| bytes.set(bytes.get() + self.len()));
@@ -1064,7 +1065,11 @@ impl Text {
             .plain_source
             .get()
             .map(|source| source.as_ref().clone());
-        let styled = self.styled_cache.borrow().as_deref().cloned();
+        let styled = self
+            .styled_cache
+            .borrow()
+            .as_deref()
+            .map(|cached| (cached.style, cached.spans.clone()));
         let captured = (source.is_some() || styled.is_some()).then(|| {
             Box::new(FlowCaches {
                 _plain_source: source,
@@ -1150,6 +1155,22 @@ impl Text {
     /// This method performs caching for you. It will only reallocate if the [`Style`]
     /// provided changes.
     pub fn spans(&self, style: Style) -> Arc<[text::Span<'static, Uri>]> {
+        self.styled(style).spans.clone()
+    }
+
+    pub(super) fn spans_with_geometry(
+        &self,
+        style: Style,
+    ) -> (
+        Arc<[text::Span<'static, Uri>]>,
+        super::selectable_prose::ParagraphCache,
+    ) {
+        let mut cached = self.styled(style);
+        let spans = cached.spans.clone();
+        (spans, cached.geometry.get_or_insert_default().clone())
+    }
+
+    fn styled(&self, style: Style) -> std::cell::RefMut<'_, StyledCache> {
         let mut cached = self.styled_cache.borrow_mut();
         if cached.as_ref().is_none_or(|cached| cached.style != style) {
             #[cfg(test)]
@@ -1157,14 +1178,12 @@ impl Text {
             *cached = Some(Box::new(StyledCache {
                 style,
                 spans: self.spans.iter().map(|span| span.view(&style)).collect(),
+                geometry: None,
             }));
         }
-
-        cached
-            .as_ref()
-            .expect("styled spans installed")
-            .spans
-            .clone()
+        std::cell::RefMut::map(cached, |entry| {
+            entry.as_deref_mut().expect("styled spans installed")
+        })
     }
 }
 

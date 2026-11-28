@@ -1391,14 +1391,21 @@ pub(super) fn paragraph(
             flow,
         );
     }
+    let (spans, geometry) = if flow_cache.is_some() && text.len() <= 2048 {
+        let (spans, geometry) = text.spans_with_geometry(settings.style);
+        (spans, Some(geometry))
+    } else {
+        (text.spans(settings.style), None)
+    };
     selectable_prose::labelled_text(
-        text.spans(settings.style),
+        spans,
         text.inlines(),
         settings.text_size,
         settings.style.font,
         target,
         find,
         logical,
+        geometry,
     )
 }
 
@@ -1780,6 +1787,60 @@ mod tests {
         preparation::retirement_barrier();
         assert!(weak.upgrade().is_none());
     }
+    #[test]
+    fn a_remounted_paragraph_reuses_only_matching_geometry() {
+        use iced::Size;
+        use iced::advanced::{layout, widget::Tree};
+
+        let content = markdown::Content::parse(
+            "A **settled** paragraph with [a link](https://example.com) and enough words to wrap.",
+        );
+        let markdown::Item::Paragraph(text) = &content.items()[0] else {
+            panic!("paragraph fixture")
+        };
+        let cache = flow_layout::Cache::default();
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let renderer = crate::app::tests::headless_renderer();
+        let mount = |width, settings| {
+            let mut element = paragraph(settings, text, target, None, None, Some(&cache));
+            let mut tree = Tree::new(&element);
+            element
+                .as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(width, f32::INFINITY)),
+                )
+                .size()
+        };
+        let shapes = || selectable_prose::SHAPES.with(std::cell::Cell::get);
+        let before = shapes();
+        let budget = selectable_prose::ParagraphCache::budget();
+        let initial_permits = budget.available_permits();
+        let dark = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+        let light = design::markdown_settings(&cosmic::Theme::light(), design::TEXT_TRANSCRIPT);
+        let wide = mount(720.0, dark);
+        assert_eq!(shapes() - before, 1);
+        assert!(budget.available_permits() < initial_permits);
+        assert_eq!(mount(720.0, dark), wide);
+        assert_eq!(shapes() - before, 1);
+
+        let narrow = mount(220.0, dark);
+        assert!(narrow.height > wide.height);
+        assert_eq!(shapes() - before, 2);
+        assert_eq!(mount(220.0, dark), narrow);
+        assert_eq!(shapes() - before, 2);
+        mount(220.0, light);
+        assert_eq!(shapes() - before, 3);
+        let flow_source = text.flow_source();
+        drop(content);
+        assert_eq!(budget.available_permits(), initial_permits);
+        drop(flow_source);
+    }
+
     #[test]
     fn huge_inline_paragraph_does_not_materialize_presentation_on_ui_layout() {
         use iced::advanced::{layout, widget::Tree};
