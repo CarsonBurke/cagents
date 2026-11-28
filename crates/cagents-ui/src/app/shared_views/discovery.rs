@@ -444,7 +444,9 @@ impl Cagents {
             .durable
             .channels
             .iter()
-            .filter(|channel| channels.insert(channel.id))
+            .filter(|channel| {
+                !self.project_ui.channel_is_parked(channel) && channels.insert(channel.id)
+            })
             .map(|channel| Cow::Owned(Scope::Channel(channel.id)))
             .chain(offered)
             .collect();

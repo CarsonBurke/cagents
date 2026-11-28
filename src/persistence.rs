@@ -3053,6 +3053,7 @@ pub fn read_saved_chat_ids_with_budget(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SavedSessionOwner {
     Project(PathBuf),
+    UnpublishedChannel { id: ChannelId, repository: PathBuf },
     Directory(PathBuf),
 }
 
@@ -3586,18 +3587,21 @@ pub fn read_project_session_owners(path: &Path) -> Result<Vec<(TerminalId, Saved
                 .iter()
                 .filter(|channel| channel.cards.contains(&card.id))
             {
-                card_owners.push(SavedSessionOwner::Project(
-                    projects
-                        .get(&channel.project_id)
-                        .ok_or_else(|| {
-                            invalid_state!(
-                                "channel {} refers to missing project {}",
-                                channel.id,
-                                channel.project_id
-                            )
-                        })?
-                        .clone(),
-                ));
+                let repository = projects.get(&channel.project_id).ok_or_else(|| {
+                    invalid_state!(
+                        "channel {} refers to missing project {}",
+                        channel.id,
+                        channel.project_id
+                    )
+                })?;
+                card_owners.push(if channel.shared {
+                    SavedSessionOwner::Project(repository.clone())
+                } else {
+                    SavedSessionOwner::UnpublishedChannel {
+                        id: channel.id,
+                        repository: repository.clone(),
+                    }
+                });
             }
             if card_owners.is_empty()
                 && let Some(directory) = manifest.card_scopes.get(&card.id)
@@ -10805,7 +10809,7 @@ mod tests {
             project_id: project.id,
             title: "Owned outside cwd".into(),
             ordinal: 0,
-            shared: false,
+            shared: true,
             cards: vec![card],
             focused: Some(card),
             checkout: None,
@@ -10831,6 +10835,38 @@ mod tests {
                 .generation,
             before.generation
         );
+        let channel = workspace.channels[0].id;
+        workspace.channels[0].shared = false;
+        lane.save(&store, &workspace).unwrap();
+        assert_eq!(
+            read_project_session_owners(&path).unwrap(),
+            vec![(
+                terminal_id,
+                SavedSessionOwner::UnpublishedChannel {
+                    id: channel,
+                    repository: project.repository.clone(),
+                }
+            )]
+        );
+        for registered in [false, true] {
+            let mut ownership = crate::project_sessions::ProjectSessionOwnership::default();
+            crate::project_sessions::add_saved_owners(
+                &mut ownership,
+                &project.repository,
+                Ok(vec![path.clone()]),
+                |id| Ok(registered && id == channel),
+            )
+            .unwrap();
+            let scope = crate::project_sessions::ProjectSessionScope::new(
+                vec![project.repository.clone()],
+                Vec::new(),
+            );
+            assert_eq!(
+                ownership.contains(terminal_id, &project.repository, &scope),
+                registered
+            );
+        }
+        workspace.channels[0].shared = true;
         let mut channels = workspace.channels.clone();
         workspace.channels.clear();
         workspace

@@ -7004,7 +7004,11 @@ impl Cagents {
                     );
                 }
                 CardKind::Repository(view) => {
-                    repository_tasks.push(self.attach_repository_pane(card.id, view));
+                    // A parked file pane needs its reopened owner before
+                    // it can bind to the correct project and editor kind.
+                    if !self.project_ui.parked_channels.contains_key(&view.project) {
+                        repository_tasks.push(self.attach_repository_pane(card.id, view));
+                    }
                 }
                 CardKind::PullRequests(view) => {
                     repository_tasks.push(self.attach_pull_request_pane(card.id, view));
@@ -17288,6 +17292,7 @@ impl Application for Cagents {
         let window_scale_factor = core.scale_factor().max(0.01);
         let settings_draft = SettingsDraft::from_settings(&settings);
         let shared_views = shared_views::State::for_workspace(&durable);
+        let project_ui = project_ui::State::for_workspace(&durable, &projects);
         let workspace_history = crate::tab_history::TabHistory::from_recent(
             durable
                 .workspace_history
@@ -17398,7 +17403,7 @@ impl Application for Cagents {
                 ..SidebarModel::ready(SidebarMode::Expanded, sidebar_projects)
             },
             sidebar_state: SidebarState::default(),
-            project_ui: project_ui::State::default(),
+            project_ui,
             worktree_protections: Default::default(),
             channel_ui: channel_ui::State::with_saved_worktrees(&worktrees),
             sidebar_selection_ui: sidebar_selection_ui::State::default(),

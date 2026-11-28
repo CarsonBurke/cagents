@@ -296,6 +296,13 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
+    pub(super) fn channel_was_deleted(&self, channel: ChannelId) -> Result<bool, String> {
+        self.db
+            .prepare_cached("SELECT 1 FROM deleted_channels WHERE id = ?1")
+            .and_then(|mut statement| statement.exists(params![channel.to_string()]))
+            .map_err(|error| error.to_string())
+    }
+
     /// The whole model, ordered by the ranks the registry assigned.
     pub(crate) fn model(&self) -> Result<WorkspaceModel, String> {
         // Independent execution and workspace writers can commit between SQL
@@ -887,6 +894,14 @@ fn close_project(
         return Err(EditError::ProjectChannelsConflict);
     }
     views::record_project_removal(transaction, repository, recorder)?;
+    // A publisher can retry a creation whose receipt it missed after a
+    // project close and reopen. Fence those IDs as for an explicit deletion.
+    transaction
+        .execute(
+            "INSERT OR IGNORE INTO deleted_channels(id) SELECT id FROM channels WHERE repository = ?1",
+            [key],
+        )
+        .map_err(|error| error.to_string())?;
     removed_channels.extend(channels);
     let removed = transaction
         .execute("DELETE FROM projects WHERE repository = ?1", params![key])
