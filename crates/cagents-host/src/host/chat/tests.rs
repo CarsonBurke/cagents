@@ -2528,16 +2528,28 @@ fn upgrade_resolution_checks_durable_older_aliases_when_ram_has_only_newer_sourc
     restore_upgrade(&host, &saved).unwrap();
     let restored = resolve_upgrade(&host, &saved.source).unwrap();
     let evidence = Arc::new(crate::upgrade::handoff::Store::open(directory.path()).unwrap());
+    let mut intermediate = restored.clone();
+    intermediate.proof.as_mut().unwrap().host_incarnation =
+        HostIncarnation::new("intermediate-daemon");
     evidence
         .record_recovered(&[crate::upgrade::handoff::RecoveredChat {
             evidence: saved.clone(),
+            replacement: intermediate.clone(),
+            aliases: Vec::new(),
+        }])
+        .unwrap();
+    let newer = crate::upgrade::handoff::Chat {
+        source: intermediate,
+        launch: saved.launch.clone(),
+        previous_sources: Vec::new(),
+    };
+    evidence
+        .record_recovered(&[crate::upgrade::handoff::RecoveredChat {
+            evidence: newer.clone(),
             replacement: restored.clone(),
             aliases: Vec::new(),
         }])
         .unwrap();
-    let mut newer = saved.clone();
-    newer.source.proof.as_mut().unwrap().host_incarnation =
-        HostIncarnation::new("intermediate-daemon");
     {
         let mut state = host.lock().unwrap();
         state.upgrade_evidence = Some(evidence);

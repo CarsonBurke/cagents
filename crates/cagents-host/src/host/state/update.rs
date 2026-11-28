@@ -31,7 +31,7 @@ pub(in crate::host) fn inspect(
             handle.settle_lost_native_owner();
         }
     }
-    let (registry, handles, migrations) = {
+    let (registry, handles, mut migrations) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         (
             state.execution_registry.clone(),
@@ -98,7 +98,7 @@ pub(in crate::host) fn inspect(
         );
     }
     if let Some(store) = crate::upgrade::handoff::Store::existing().map_err(upgrade_error)?
-        && let Err(reason) = store.preflight_recovered(&migrations)
+        && let Err(reason) = store.preflight_recovered(&mut migrations)
     {
         blockers.push(format!(
             "Upgrade recovery evidence cannot be retained: {reason}"
