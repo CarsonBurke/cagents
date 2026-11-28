@@ -2974,9 +2974,9 @@ mod tests {
         async fn result(task: Task<Message>) -> Message {
             let mut stream = iced::runtime::task::into_stream(task).unwrap();
             match stream.next().await {
-                Some(iced::runtime::Action::Output(
+                Some(iced::runtime::Action::Output(cosmic::Action::App(
                     message @ Message::PassiveWorktreeOwners(_),
-                )) => message,
+                ))) => message,
                 _ => panic!("the passive worktree owner read did not complete"),
             }
         }
