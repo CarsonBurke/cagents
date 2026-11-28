@@ -3649,14 +3649,38 @@ fn queue_message_in_history(snapshot: &Snapshot, message: &chat::QueuedMessage) 
 
 /// The reader's messages `snapshot` shows, oldest first, with their item ids.
 fn user_messages(snapshot: &Snapshot) -> impl DoubleEndedIterator<Item = (&str, &str)> {
+    snapshot.items.iter().filter_map(|item| user_message(item))
+}
+
+fn user_message(item: &chat::Item) -> Option<(&str, &str)> {
+    match &item.content {
+        ItemContent::Text { text, .. } if item.role == chat::Role::User => Some((&item.id, text)),
+        _ => None,
+    }
+}
+
+fn complete_user_block(snapshot: &Snapshot, index: usize, text: &str) -> bool {
     snapshot
-        .items
-        .iter()
-        .filter_map(|item| match &item.content {
-            chat::ItemContent::Text { text, .. } if item.role == chat::Role::User => {
-                Some((item.id.as_str(), text.as_str()))
-            }
-            _ => None,
+        .text_copy_sources
+        .conversation
+        .get(index)
+        .and_then(Option::as_ref)
+        .is_none_or(|source| source.bytes <= text.len() as u64)
+}
+
+/// The provider may split a user prompt into consecutive text and image
+/// blocks. A matching block of a larger prompt is not an echo of this text.
+fn standalone_user_block(provider: Provider, items: &[Arc<chat::Item>], index: usize) -> bool {
+    let Some(key) = attachment_draft::message_key(provider, &items[index].id) else {
+        return true;
+    };
+    let previous = index.checked_sub(1).and_then(|index| items.get(index));
+    [previous, items.get(index + 1)]
+        .into_iter()
+        .flatten()
+        .all(|item| {
+            item.role != chat::Role::User
+                || attachment_draft::message_key(provider, &item.id) != Some(key)
         })
 }
 
@@ -4005,6 +4029,8 @@ pub(super) struct Runtime {
     /// repeat a message the conversation received, and which one. Cleared
     /// once the transcript settles it, or the reader edits the text.
     draft_echo: Option<(u64, DraftEcho)>,
+    /// A refresh removed delivered text that may still be in the last save.
+    draft_echo_settled: bool,
     expanded: Revised<HashSet<String>>,
     /// The rare duplicate IDs in the active window need independent widget
     /// keys and disclosure choices. The ordinary persisted keys remain opaque.
@@ -5512,40 +5538,62 @@ impl Runtime {
         let Some((revision, echo)) = self.draft_echo.take() else {
             return;
         };
-        if revision != self.revision || !self.attachments.is_empty() {
+        if revision != self.revision
+            || !self.attachments.is_empty()
+            || !self.attachment_jobs.is_empty()
+        {
             // Edited since, or more than the text: no longer a copy.
             return;
         }
-        if self.snapshot.history_loading || !self.visible.load(Ordering::Relaxed) {
+        if self.snapshot.history_loading
+            || !self.visible.load(Ordering::Relaxed)
+            || (self.snapshot.has_later && matches!(echo, DraftEcho::Latest(SentAfter::Same(_))))
+        {
             self.draft_echo = Some((revision, echo));
             return;
         }
-        let composer = self.composer.text();
         let repeated = {
             let mut sent = user_messages(&self.snapshot);
             let message = match &echo {
                 // The first message counts only where the transcript starts.
-                DraftEcho::First => sent.next().filter(|_| !self.snapshot.has_earlier),
-                DraftEcho::Latest(SentAfter::Different) => sent.last(),
+                DraftEcho::First => sent
+                    .next()
+                    .filter(|_| !self.snapshot.has_earlier)
+                    .map(|(_, text)| text),
+                DraftEcho::Latest(SentAfter::Different) => sent.next_back().map(|(_, text)| text),
                 DraftEcho::Latest(SentAfter::Same(before)) => {
-                    // The message sent before it read the same, so only a
-                    // message shown after that one can be this one. Where that
-                    // one is not in view, or the provider shows it under another
-                    // id, nothing here tells them apart, and the text stays.
-                    let sent = sent.collect::<Vec<_>>();
-                    match sent.iter().position(|(id, _)| id == before) {
-                        Some(index) => match sent[index + 1..].last() {
-                            Some(message) => Some(*message),
-                            None => return,
-                        },
-                        None if sent.is_empty() => None,
-                        None => return,
+                    let items = &self.snapshot.items;
+                    let anchor = items.iter().enumerate().rev().find_map(|(index, item)| {
+                        let (id, text) = user_message(item)?;
+                        (id == before).then_some((index, text))
+                    });
+                    if anchor.is_none() && sent.next_back().is_some() {
+                        // An unrecognizable or paged-out anchor proves no
+                        // ordering among the messages that are in view.
+                        return;
                     }
+                    let provider = self.session.launch.provider;
+                    let Some((_, original)) = anchor.filter(|(index, original)| {
+                        complete_user_block(&self.snapshot, *index, original)
+                            && (*index + 1..items.len()).any(|later| {
+                                user_message(&items[later]).is_some_and(|(_, text)| {
+                                    text.trim() == original.trim()
+                                        && complete_user_block(&self.snapshot, later, text)
+                                        && standalone_user_block(provider, items, later)
+                                })
+                            })
+                    }) else {
+                        // The repeat may still be on its way, even if other
+                        // user messages arrived first.
+                        self.draft_echo = Some((revision, echo));
+                        return;
+                    };
+                    Some(original)
                 }
                 // Nothing told the message apart as it was sent.
                 DraftEcho::Latest(SentAfter::Unseen) => return,
             };
-            let Some((_, message)) = message else {
+            let Some(message) = message else {
                 if !self.snapshot.has_earlier {
                     // The transcript may yet show it.
                     self.draft_echo = Some((revision, echo));
@@ -5556,6 +5604,7 @@ impl Runtime {
             };
             // A message still being sent leads what was written after it,
             // which is the reader's own however it went.
+            let composer = self.composer.text();
             match &echo {
                 DraftEcho::First => (composer.trim() == message.trim()).then(String::new),
                 DraftEcho::Latest(_) => {
@@ -5565,6 +5614,7 @@ impl Runtime {
         };
         if let Some(rest) = repeated {
             self.replace_draft(text_editor::Content::with_text(&rest));
+            self.draft_echo_settled = true;
         }
     }
 
@@ -5802,6 +5852,7 @@ impl Runtime {
             submit_after_paste: None,
             attachment_chooser_pending: None,
             draft_echo: None,
+            draft_echo_settled: false,
             expanded: Revised::default(),
             colliding_row_ids: HashSet::new(),
             parent_cache_keys: HashMap::new(),
@@ -14826,19 +14877,6 @@ impl Cagents {
         let id = runtime.next_command;
         let mut pending = commands::PendingCommand::new(id, &command);
         pending.queued = step;
-        if let Some(sent) = &pending.sent {
-            // A message still on its way reading the same may arrive first,
-            // and nothing would tell the two apart.
-            pending.sent_after = if runtime
-                .commands
-                .outgoing()
-                .any(|outgoing| outgoing.prompt.text().trim() == sent.trim())
-            {
-                SentAfter::Unseen
-            } else {
-                sent_after(&runtime.snapshot, sent)
-            };
-        }
         if let Some(page) = pending.page {
             if page == view::Page::Latest {
                 match latest_reader {
@@ -14908,6 +14946,9 @@ impl Cagents {
             return Task::none();
         };
         let handle = runtime.handle().cloned().filter(|_| !runtime.disconnected);
+        if runtime.presentation_evicted || handle.is_none() {
+            runtime.commands.forget_draft_position();
+        }
         run_chat_command(target, dispatch, handle)
     }
     /// [`Self::handle_chat_ui`] for the update loop, which also answers how
@@ -16186,11 +16227,13 @@ impl Cagents {
                             // or may not have arrived. It comes back to the
                             // composer, which lets go of it if the
                             // conversation shows it did.
-                            let after = runtime.commands.first_unsent_after();
+                            let after = runtime.commands.reconnecting_draft_position();
                             let unsent = runtime.commands.abandon();
                             if !unsent.is_empty() {
                                 runtime.restore_outgoing(unsent);
-                                runtime.await_draft_echo(DraftEcho::Latest(after));
+                                if let Some(after) = after {
+                                    runtime.await_draft_echo(DraftEcho::Latest(after));
+                                }
                             }
                             // Request generations belong to the old handle. A
                             // restarted daemon can begin again at generation 1.
@@ -16898,6 +16941,7 @@ impl Cagents {
                             "wake refresh",
                         );
                         runtime.refresh();
+                        let draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
                         drop(refresh_part);
                         let rest_part = crate::performance::ui_trace::part(
                             crate::performance::ui_trace::Phase::Update,
@@ -16975,6 +17019,7 @@ impl Cagents {
                         if title.is_some_and(|title| self.apply_reported_title(target.card, title))
                             || queue_changed
                             || restored_waiting
+                            || draft_echo_settled
                         {
                             self.persist();
                         }

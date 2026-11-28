@@ -889,6 +889,15 @@ next_frame() {
     read_frame
 }
 
+# A resume can finish hydrating history before an already sent prompt
+# appears. A native capture can release that one replay frame through a
+# private FIFO once the restored composer is on screen.
+if [ "$probe" = false ] && [ -n "$resumed" ] && [ -p "$config/fixture-late-user" ]; then
+    timeout 90 cat "$config/fixture-late-user" 3<&- &
+    late_user_pid=$!
+    trap 'kill "$late_user_pid" 2>/dev/null || :; wait "$late_user_pid" 2>/dev/null || :' EXIT
+fi
+
 while next_frame; do
     kind=$(printf '%s' "$frame" | jq -r '.type')
     case $kind in
