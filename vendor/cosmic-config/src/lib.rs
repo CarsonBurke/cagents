@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::{env, fmt, fs};
 
+// Keep this local patch fresh when a Cargo target is shared across checkouts.
+const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
+
 /// Get the config directory, with Flatpak sandbox support.
 /// In Flatpak, HOST_XDG_CONFIG_HOME points to the real user config directory,
 /// allowing sandboxed apps to read host config files.
