@@ -27,18 +27,16 @@ fn isolated_with_environment(environment: &[(&str, &str)]) -> bool {
         return false;
     }
     let root = tempfile::Builder::new()
-        .prefix("cagents-paired-upgrade-")
-        .tempdir_in("/var/tmp")
+        .prefix("pair-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
         .unwrap()
         .keep();
-    for name in ["home", "run", "data", "config", "cache", "state"] {
+    eprintln!("paired upgrade fixture evidence at {}", root.display());
+    for name in ["home", "run", "data", "config", "cache", "state", "tmp"] {
         fs::create_dir(root.join(name)).unwrap();
         fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
     }
-    eprintln!(
-        "paired upgrade owning evidence retained at {}",
-        root.display()
-    );
     let mut command = CommandSpec::new(std::env::current_exe().unwrap())
         .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
         .env(CHILD, &exact)
@@ -48,6 +46,7 @@ fn isolated_with_environment(environment: &[(&str, &str)]) -> bool {
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_CACHE_HOME", root.join("cache"))
         .env("XDG_STATE_HOME", root.join("state"))
+        .env("TMPDIR", root.join("tmp"))
         .env("PATH", "/usr/bin:/bin")
         .env_remove("CODEX_HOME")
         .env_remove("CLAUDE_CONFIG_DIR")
@@ -63,12 +62,16 @@ fn isolated_with_environment(environment: &[(&str, &str)]) -> bool {
     for (name, value) in environment {
         command = command.env(*name, *value);
     }
-    let output = SystemProcessExecutor
-        .execute(&command, &CancellationToken::new())
+    let result = SystemProcessExecutor.execute(&command, &CancellationToken::new());
+    let (stdout, stderr) = match &result {
+        Ok(output) => (&output.stdout, &output.stderr),
+        Err(failure) => (&failure.stdout, &failure.stderr),
+    };
+    fs::write(root.join("stdout.log"), stdout).unwrap();
+    fs::write(root.join("stderr.log"), stderr).unwrap();
+    let output = result
+        .and_then(|output| output.require_success(&command.program))
         .unwrap();
-    fs::write(root.join("stdout.log"), &output.stdout).unwrap();
-    fs::write(root.join("stderr.log"), &output.stderr).unwrap();
-    let output = output.require_success(&command.program).unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         stdout.lines().any(|line| line == "running 1 test")
@@ -81,7 +84,65 @@ fn isolated_with_environment(environment: &[(&str, &str)]) -> bool {
         "owning child did not execute its exact contract; evidence {}",
         root.display()
     );
+    // The passing child has stopped its paired workers and terminal owners.
+    fs::remove_dir_all(&root).unwrap_or_else(|error| {
+        panic!(
+            "could not remove paired fixture {}: {error}",
+            root.display()
+        )
+    });
     true
+}
+
+#[test]
+fn paired_upgrade_fixture_removes_passing_roots_and_preserves_failures() {
+    const OUTCOME: &str = "CAGENTS_PAIRED_UPGRADE_CLEANUP_CASE";
+    if let Ok(outcome) = std::env::var(OUTCOME) {
+        if isolated() {
+            return;
+        }
+        fs::write(std::env::temp_dir().join("receipt"), "fixture ran").unwrap();
+        assert_eq!(outcome, "pass", "deliberate fixture failure");
+        return;
+    }
+    let thread = thread::current();
+    let exact = thread.name().unwrap();
+    for outcome in ["pass", "fail"] {
+        let parent = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", exact, "--nocapture"])
+            .env(OUTCOME, outcome)
+            .env("TMPDIR", parent.path())
+            .output()
+            .unwrap();
+        let roots: Vec<_> = fs::read_dir(parent.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        if outcome == "pass" {
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("test result: ok. 1 passed; 0 failed;"),
+                "{output:?}"
+            );
+            assert!(roots.is_empty(), "leaked passing fixture: {roots:?}");
+        } else {
+            assert!(!output.status.success(), "{output:?}");
+            let [root] = roots.as_slice() else {
+                panic!("expected a single failed fixture: {roots:?}");
+            };
+            assert_eq!(
+                fs::read_to_string(root.join("tmp/receipt")).unwrap(),
+                "fixture ran"
+            );
+            assert!(
+                fs::read_to_string(root.join("stderr.log"))
+                    .unwrap()
+                    .contains("deliberate fixture failure")
+            );
+        }
+    }
 }
 
 fn host(incarnation: &str) -> SharedHost {
@@ -206,6 +267,7 @@ fn executable(root: &Path) -> PathBuf {
 }
 
 fn run_pair(mode: &str) {
+    // The owning test process removes the shared root after this case passes.
     let root = tempfile::Builder::new()
         .prefix("paired-source-")
         .tempdir()
