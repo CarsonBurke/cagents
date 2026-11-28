@@ -31,9 +31,9 @@
 #                 Refuses when the secret exists. However it ends, deletes
 #                 the release-keygen environment secret RELEASE_KEYGEN_TOKEN.
 #   sign DIR VERSION COMMIT
-#                 Check the bundle DIR against its metadata, then sign the
-#                 metadata with the key in RELEASE_SIGNING_KEY and check the
-#                 signature against RELEASE_SIGNING_PUBLIC_KEY.
+#                 Verify the combined desktop bundle DIR, then sign its
+#                 metadata with RELEASE_SIGNING_KEY and check the signature
+#                 against RELEASE_SIGNING_PUBLIC_KEY. Write metadata_sha256=.
 set -euo pipefail
 
 PROGRAM=release-actions
@@ -236,10 +236,11 @@ prepared_bundle() {
 }
 
 sign() {
-    local dist=$1 version=$2 commit=$3 private public
+    local dist=$1 version=$2 commit=$3 private public metadata_sha256
     [[ $version =~ $VERSION_PATTERN && $commit =~ ^[0-9a-f]{40}$ ]] || fail 'sign needs DIR VERSION COMMIT'
-    [[ ! -e $dist/release-metadata.json.sig ]] || fail "$dist is signed already"
-    "$ROOT_DIR/scripts/release-metadata" check --dir "$dist" --version "$version" --source-commit "$commit" >/dev/null \
+    [[ ! -e $dist/release-metadata.json.sig && ! -L $dist/release-metadata.json.sig ]] || fail "$dist is signed already"
+    metadata_sha256=$("$ROOT_DIR/scripts/release-metadata" check --dir "$dist" --version "$version" \
+        --source-commit "$commit" --require-assets desktop) \
         || fail 'the bundle does not match its metadata, version or commit'
     public=$(keys_of "${RELEASE_SIGNING_PUBLIC_KEY:-}")
     [[ -n $public && $(wc -l <<< "$public") == 1 ]] || fail 'RELEASE_SIGNING_PUBLIC_KEY must be one key'
@@ -255,7 +256,8 @@ sign() {
     ssh-keygen -q -Y verify -f "$SCRATCH/allowed" -I cagents-release -n cagents-release \
         -s "$dist/release-metadata.json.sig" < "$dist/release-metadata.json" >/dev/null \
         || { rm -f -- "$dist/release-metadata.json.sig"; fail 'the signature does not verify with RELEASE_SIGNING_PUBLIC_KEY'; }
-    notice "Signed the metadata of $version ($(sha256sum < "$dist/release-metadata.json" | cut -d' ' -f1))."
+    output "metadata_sha256=$metadata_sha256"
+    notice "Signed the metadata of $version ($metadata_sha256)."
 }
 
 keygen() {

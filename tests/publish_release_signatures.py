@@ -392,6 +392,74 @@ class PublisherSignatures(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(reason, result.stderr)
 
+    def desktop_workflow_source(self):
+        workflow = self.checkout / ".github/workflows/release.yml"
+        workflow.parent.mkdir(parents=True)
+        shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
+        self.release("0.2.6", ["old", "new"])
+        self.published("0.2.3", self.bundle("0.2.3", ["old"]), {})
+        names = ("release-metadata.json", "release-metadata.json.sig")
+        self.published("0.2.4", self.bundle("0.2.4", ["old"]), {name: name for name in names})
+
+    def desktop_bundle(self, *, appimage=True, macos=True, dmg=True, variant=""):
+        version = "0.2.6"
+        dist = self.bundle(version, ["new"], variant=variant, macos=macos, appimage=appimage)
+        if dmg:
+            self.add_disk_images(dist, version, ["new"])
+        return dist
+
+    def test_actions_draft_creation_and_promotion_require_complete_desktop_assets(self):
+        self.desktop_workflow_source()
+        candidate = self.desktop_bundle()
+        digest = hashlib.sha256((candidate / "release-metadata.json").read_bytes()).hexdigest()
+        created = self.publish("0.2.6", candidate, "--draft", "--expect-metadata", digest)
+        self.assertEqual(created.returncode, 0, created.stderr)
+        draft = self.directory / "github/releases/v0.2.6"
+        served = draft / "assets"
+        original_assets = {path.name: path.read_bytes() for path in served.iterdir()}
+        for name in ("Cagents-0.2.6-arm64.dmg", "Cagents-arm64.dmg", "cagents-0.2.6-x86_64.AppImage",
+                     "cagents-x86_64.AppImage", "SHA256SUMS-macos", "SHA256SUMS"):
+            self.assertEqual((served / name).read_bytes(), (candidate / name).read_bytes())
+        self.assertEqual((served / "release-metadata-2.json.sig").read_bytes(),
+                         (candidate / "release-metadata.json.sig").read_bytes())
+
+        for omit, expected in (({"appimage": False}, "cagents-x86_64.AppImage"),
+                               ({"dmg": False}, "Cagents-arm64.dmg"),
+                               ({"macos": False, "dmg": False}, "SHA256SUMS-macos")):
+            with self.subTest(omission=expected):
+                incomplete = self.desktop_bundle(**omit)
+                incomplete_digest = hashlib.sha256((incomplete / "release-metadata.json").read_bytes()).hexdigest()
+                refused = self.publish("0.2.6", incomplete, "--draft", "--expect-metadata", incomplete_digest)
+                self.assertRefused(refused, expected)
+                for path in served.iterdir():
+                    if not path.name.startswith("release-metadata"):
+                        path.unlink()
+                for path in incomplete.iterdir():
+                    name = path.name.replace("release-metadata.json", "release-metadata-2.json")
+                    shutil.copyfile(path, served / name)
+                self.assertRefused(self.promote("0.2.6", incomplete_digest), expected)
+                self.assertTrue(json.loads((draft / "release.json").read_text())["draft"])
+
+        for name, content in original_assets.items():
+            (served / name).write_bytes(content)
+        promoted = self.promote("0.2.6", digest)
+        self.assertEqual(promoted.returncode, 0, promoted.stderr)
+        self.assertEqual({path.name: path.read_bytes() for path in served.iterdir()}, original_assets)
+
+    def test_actions_draft_rejects_a_different_signed_bundle_or_swapped_signature(self):
+        self.desktop_workflow_source()
+        original = self.desktop_bundle()
+        alternative = self.desktop_bundle(variant="another build of the same source")
+        digest = hashlib.sha256((original / "release-metadata.json").read_bytes()).hexdigest()
+        alternative_digest = hashlib.sha256((alternative / "release-metadata.json").read_bytes()).hexdigest()
+        self.assertRefused(self.publish("0.2.6", alternative, "--draft", "--expect-metadata", digest),
+                           "release metadata digest differs from the signed Actions bundle")
+
+        shutil.copyfile(original / "release-metadata.json.sig", alternative / "release-metadata.json.sig")
+        self.assertRefused(self.publish("0.2.6", alternative, "--draft", "--expect-metadata", alternative_digest),
+                           "not a signature by a key the tagged source trusts")
+        self.assertFalse((self.directory / "github/releases/v0.2.6").exists())
+
     def test_the_bridge_release_is_signed_once_by_a_key_the_previous_release_trusts(self):
         result = self.verify("0.2.4", self.bundle("0.2.4", ["old"]))
         self.assertEqual(result.returncode, 0, result.stderr)

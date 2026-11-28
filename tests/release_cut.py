@@ -1103,9 +1103,9 @@ exec /usr/bin/git "$@"
         result = self.release("cut", "--commit", macos, "--macos-host", "mac", stdin="y\n")
         self.assertIn("does not match its checksums", result.stderr)
         self.assertEqual(json.loads((bundle / "release-metadata.json").read_text()), metadata)
-        # Actions builds no macOS release, so it is not silently left out.
+        # Actions uses its own macOS runner.
         refused = self.release("cut", "--actions", "--macos-host", "mac")
-        self.assertIn("builds no macOS release", refused.stderr)
+        self.assertIn("GitHub Actions builds macOS on its runner", refused.stderr)
 
     def test_dry_run_checks_both_platforms_without_touching_tags_or_an_existing_cut(self):
         self.tool(self.repo / "scripts/package-macos", PACKAGE_MACOS)
