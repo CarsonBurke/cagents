@@ -4565,10 +4565,11 @@ impl Server {
         // its last semantic ACK. Refresh receipt authority without changing
         // the exact immutable final publication.
         let previous_sources = self.retained_sources_for_publication()?;
-        if let Some(recovery) = self.actor.exited_recovery_queue()
+        let recovery = self.actor.exited_recovery_queue();
+        if let Some(recovery) = &recovery
             && recovery.as_ref() != snapshot.queued_messages.as_slice()
         {
-            self.publish_exit_queue(&recovery)?;
+            self.publish_exit_queue(recovery)?;
         }
         final_snapshot::save(
             self.installed,
@@ -4581,6 +4582,7 @@ impl Server {
             self.actor.confirmed_session_id().as_deref(),
             &snapshot,
             self.published_exit_queue,
+            recovery.as_deref() == Some(snapshot.queued_messages.as_slice()),
             #[cfg(target_os = "macos")]
             self.actor.detached_cleanup_proved(),
         )?;

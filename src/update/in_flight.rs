@@ -56,6 +56,39 @@ pub struct InFlight {
 pub struct ResumeData {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_text: Vec<QueuedText>,
+    /// The retired actor's account and provider conversation, when its
+    /// exact final held input confirmed the captured text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exited_source: Option<[u8; 32]>,
+}
+
+impl ResumeData {
+    pub(super) fn exited_source_for(
+        provider: Provider,
+        conversation: &str,
+        account: [u8; 32],
+    ) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+
+        let mut hash = Sha256::new();
+        hash.update(account);
+        hash.update(provider.executable());
+        hash.update([0]);
+        hash.update(conversation);
+        hash.finalize().into()
+    }
+
+    /// The recipient must independently prove this launch account.
+    pub fn matches_exited_source(&self, launch: &crate::chat::Launch, account: [u8; 32]) -> bool {
+        launch.session_id.as_ref().is_some_and(|conversation| {
+            self.exited_source
+                == Some(Self::exited_source_for(
+                    launch.provider,
+                    conversation,
+                    account,
+                ))
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -277,6 +277,14 @@ trait FloorSource {
         daemon: &impact::DaemonImpact,
         chat: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, UpdateError>;
+    fn retain_closed_queue(
+        &mut self,
+        _state: &Path,
+        _job: &UpdateJob,
+        _daemon: &impact::DaemonImpact,
+        _chat: &crate::chat::Session,
+    ) {
+    }
     fn capture_record(
         &mut self,
         daemon: &impact::DaemonImpact,
@@ -344,6 +352,7 @@ struct NativeSource<'a, O> {
     preparing_client: Option<source::Client>,
     preparation: Option<crate::upgrade::recovery::Preparation>,
     original_census: Option<crate::upgrade::recovery::Census>,
+    resume_census: super::resume_census::Capture,
 }
 
 impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSource
@@ -420,14 +429,13 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
         }
         let mut snapshots = crate::upgrade::recovery::SnapshotCapture::default();
         let mut in_flight = Vec::new();
-        let mut resume_census = super::resume_census::Capture::new();
         let mut resume_points = BTreeMap::new();
         for chat in &chats {
             let snapshot = client.capture_chat_snapshot(chat.clone())?;
             // Read before the page keeps only what a reader shows.
             let work = self.survivors.observe_in_flight(chat, &snapshot);
             if !work.is_empty() {
-                resume_census.observe(&work, &snapshot);
+                self.resume_census.observe(&work, &snapshot);
                 if let Some(point) =
                     super::in_flight::ResumePoint::capture(chat.launch.provider, &snapshot)
                 {
@@ -468,7 +476,7 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
             &job.id,
         )
         .map_err(invalid)?;
-        if let Err(error) = resume_census.save(state, &job.id) {
+        if let Err(error) = self.resume_census.save(state, &job.id) {
             tracing::warn!(%error, "could not retain optional update resume data");
         }
         Ok(())
@@ -596,6 +604,23 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
             self.survivors.resume_points.insert(chat.id, point);
         }
         Ok(snapshot)
+    }
+    fn retain_closed_queue(
+        &mut self,
+        state: &Path,
+        job: &UpdateJob,
+        daemon: &impact::DaemonImpact,
+        chat: &crate::chat::Session,
+    ) {
+        if chat.launch.session_id.is_some()
+            && self.resume_census.contains(chat.id)
+            && let Ok(mut client) = source_client_for(daemon)
+            && let Ok(Some(queue)) = client.read_exited_chat_queue(chat.clone())
+            && self.resume_census.confirm_exit(chat, &queue)
+            && let Err(error) = self.resume_census.save(state, &job.id)
+        {
+            tracing::warn!(%error, "could not retain optional final update resume data");
+        }
     }
     fn capture_record(
         &mut self,
@@ -756,6 +781,7 @@ pub(super) fn quiesce(
         preparing_client: None,
         preparation: None,
         original_census: None,
+        resume_census: super::resume_census::Capture::new(),
     };
     quiesce_source(state, job, confirmed, terminal, &mut source)
 }
@@ -1129,6 +1155,7 @@ fn quiesce_inner(
                 source.ended(completed, false, *background_tasks);
                 return Err(error);
             }
+            source.retain_closed_queue(state, job, daemon, &chat);
         }
         let current = source.observe()?;
         let daemon = current

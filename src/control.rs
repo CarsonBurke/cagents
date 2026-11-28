@@ -2443,12 +2443,21 @@ impl ControlClient {
         &mut self,
         source: crate::chat::Session,
     ) -> Result<Option<crate::chat::ExitedQueue>, ControlError> {
+        self.read_exited_chat_queue_bounded(source, None)
+    }
+
+    pub(crate) fn read_exited_chat_queue_bounded(
+        &mut self,
+        source: crate::chat::Session,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<crate::chat::ExitedQueue>, ControlError> {
         let expected = source.id;
         match self.request_strict(ClientRequest::ChatReadExitedQueue {
             source,
             execution: None,
         })? {
             ServerResponse::ChatExitedQueue { source, queued } if source == expected => queued
+                .filter(|first| max_bytes.is_none_or(|limit| first.total as usize <= limit))
                 .map(|first| {
                     crate::terminal_ipc::collect_exited_queue(
                         source,

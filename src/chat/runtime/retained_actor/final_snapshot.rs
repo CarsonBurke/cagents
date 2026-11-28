@@ -28,6 +28,7 @@ pub struct VerifiedRetirement {
     receipt: Box<RetirementReceipt>,
     queued_messages: Option<Vec<chat::QueuedMessage>>,
     queue_digest: Option<[u8; 32]>,
+    queue_confirmed: bool,
 }
 impl VerifiedRetirement {
     pub fn receipt(&self) -> &RetirementReceipt {
@@ -54,6 +55,15 @@ impl VerifiedRetirement {
                 .ok()
                 .map(crate::account::scope::LaunchAccountScope::queue_fingerprint),
         })
+    }
+
+    /// An update must distinguish exact held input from an optimistic
+    /// display queue from a helper that could not attest delivery.
+    pub fn confirmed_queue_for(&self, source: &chat::Session) -> Option<chat::ExitedQueue> {
+        if self.queue_confirmed || self.queue_digest.is_some() {
+            return self.queue_for(source);
+        }
+        None
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -93,6 +103,10 @@ struct Receipt {
     /// still read and validate the final receipt without recovering the queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     queue_digest: Option<[u8; 32]>,
+    /// When the confirmed queue fits exactly in the final snapshot, no
+    /// separate queue file is needed. Missing means it was never attested.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    queue_confirmed: bool,
 }
 
 impl Receipt {
@@ -117,6 +131,7 @@ pub(super) fn save(
     confirmed_session: Option<&str>,
     snapshot: &Snapshot,
     queue_digest: Option<[u8; 32]>,
+    queue_confirmed: bool,
     #[cfg(target_os = "macos")] detached_cleanup_proved: bool,
 ) -> Result<(), String> {
     let bytes = serde_json::to_vec(&Receipt {
@@ -134,6 +149,7 @@ pub(super) fn save(
         compacted: false,
         queue_retained: false,
         queue_digest,
+        queue_confirmed,
     })
     .map_err(|error| error.to_string())?;
     if bytes.len() > MAX_FRAME - 64 * 1024 {
@@ -498,6 +514,7 @@ fn inspect_retirement_with_proof(
     Ok(RetirementInspection::Verified(VerifiedRetirement {
         receipt: Box::new(saved.receipt),
         queue_digest: final_receipt.queue_digest,
+        queue_confirmed: final_receipt.queue_confirmed,
         queued_messages: final_receipt.final_queue(),
     }))
 }
@@ -778,6 +795,7 @@ pub mod fixture {
             Some(&session),
             &snapshot,
             None,
+            false,
             #[cfg(target_os = "macos")]
             true,
         )
@@ -877,6 +895,7 @@ mod tests {
             compacted: false,
             queue_retained: false,
             queue_digest: None,
+            queue_confirmed: false,
         };
         assert!(validate_publication(&live, &identity, &proof, &source).is_err());
         identity.record.root = reaped_process();
@@ -969,6 +988,7 @@ mod tests {
             compacted: false,
             queue_retained: false,
             queue_digest: None,
+            queue_confirmed: false,
         };
         let make = || RetirementReceipt {
             #[cfg(target_os = "macos")]
@@ -1065,6 +1085,7 @@ mod tests {
             compacted: false,
             queue_retained: false,
             queue_digest: None,
+            queue_confirmed: false,
         };
         let retired = RetirementReceipt {
             #[cfg(target_os = "macos")]
@@ -1332,6 +1353,7 @@ os.waitpid(pid,0)
                 &snapshot,
                 None,
                 false,
+                false,
             )
             .unwrap();
             let legacy_path = path(&identity.record).unwrap();
@@ -1351,6 +1373,7 @@ os.waitpid(pid,0)
             source.launch.session_id.as_deref(),
             &snapshot,
             Some(recovery_digest),
+            false,
             #[cfg(target_os = "macos")]
             true,
         )
@@ -1574,6 +1597,7 @@ os.waitpid(pid,0)
             compacted: false,
             queue_retained: false,
             queue_digest: None,
+            queue_confirmed: false,
         };
         save_at(&path, &serde_json::to_vec(&receipt).unwrap()).unwrap();
         assert_eq!(

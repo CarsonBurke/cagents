@@ -7,7 +7,7 @@
 use super::in_flight::MAX_QUEUED;
 use super::in_flight::{InFlight, QueuedText, ResumeData};
 use super::{UpdateError, retention, write_state_file_through};
-use crate::chat::{QueuedMessage, Snapshot};
+use crate::chat::{ExitedQueue, QueuedMessage, Session, Snapshot};
 use crate::model::TerminalId;
 use serde::{Deserialize, Serialize};
 use std::{fs, io, path::Path};
@@ -17,6 +17,7 @@ const FILE: &str = "resume-census.json";
 // any private text a killed writer left before the atomic rename.
 const TEMPORARY: &str = "resume-census.tmp";
 const LIMIT: usize = 512 * 1024;
+const EXITED_SCOPE_BYTES: usize = r#""exited_source":[],"#.len() + 32 * "255,".len();
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -26,9 +27,9 @@ struct Entry {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Saved {
+struct Saved<Entries> {
     job: String,
-    entries: Vec<Entry>,
+    entries: Entries,
 }
 
 pub(super) struct Capture {
@@ -57,7 +58,7 @@ impl Capture {
         let Ok(base) = serde_json::to_vec(&entry) else {
             return;
         };
-        let overhead = base.len() + r#""queued_text":[],"#.len() + 1;
+        let overhead = base.len() + r#""queued_text":[],"#.len() + EXITED_SCOPE_BYTES + 1;
         let Some(mut remaining) = self.remaining.checked_sub(overhead) else {
             return;
         };
@@ -94,21 +95,68 @@ impl Capture {
         }
     }
 
-    pub(super) fn save(self, state: &Path, job: &str) -> Result<(), UpdateError> {
+    pub(super) fn contains(&self, id: TerminalId) -> bool {
+        self.entries.iter().any(|entry| entry.id == id)
+    }
+
+    /// Match the initial text to the exact actor's confirmed, held input.
+    /// A queue listing taken while the actor runs may include optimistic input.
+    pub(super) fn confirm_exit(&mut self, source: &Session, exit: &ExitedQueue) -> bool {
+        let (Some(conversation), Some(account)) = (&exit.confirmed_session, exit.account_scope)
+        else {
+            return false;
+        };
+        if source.launch.session_id.as_ref() != Some(conversation) {
+            return false;
+        }
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == source.id) else {
+            return false;
+        };
+        let mut final_messages = std::collections::HashMap::new();
+        for message in &exit.messages {
+            final_messages
+                .entry(message.id.as_str())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(message));
+        }
+        entry.details.queued_text.retain(|captured| {
+            final_messages
+                .get(captured.id.as_str())
+                .and_then(|message| *message)
+                .is_some_and(|message| {
+                    message.editable
+                        && message.attachments.is_empty()
+                        && message.text == captured.text
+                })
+        });
+        entry.details.exited_source = Some(ResumeData::exited_source_for(
+            source.launch.provider,
+            conversation,
+            account,
+        ));
+        true
+    }
+
+    pub(super) fn save(&self, state: &Path, job: &str) -> Result<(), UpdateError> {
         if !retention::canonical_id(job) {
             return Err(super::invalid("invalid update job identifier"));
         }
-        clear(state)?;
         if self.entries.is_empty() {
-            return Ok(());
+            return clear(state);
+        }
+        let temporary = state.join(TEMPORARY);
+        match fs::remove_file(&temporary) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
         }
         write_state_file_through(
             state,
             FILE,
-            &state.join(TEMPORARY),
+            &temporary,
             &Saved {
                 job: job.to_owned(),
-                entries: self.entries,
+                entries: &self.entries,
             },
         )
     }
@@ -146,7 +194,7 @@ pub(super) fn enrich(state: &Path, job: &mut super::UpdateJob) {
     let Ok(bytes) = super::read_private(&state.join(FILE), LIMIT as u64) else {
         return;
     };
-    let Ok(saved) = serde_json::from_slice::<Saved>(&bytes) else {
+    let Ok(saved) = serde_json::from_slice::<Saved<Vec<Entry>>>(&bytes) else {
         return;
     };
     if saved.job != job.id {
@@ -163,6 +211,9 @@ pub(super) fn enrich(state: &Path, job: &mut super::UpdateJob) {
             && outcome.work.queued == entry.queued
         {
             outcome.resume.queued_text = attested_text(&outcome.work, entry.details.queued_text);
+            if outcome.fate == super::in_flight::Fate::Ended {
+                outcome.resume.exited_source = entry.details.exited_source;
+            }
         }
     }
 }
@@ -319,6 +370,7 @@ mod tests {
                         message("oversize", &"x".repeat(QueuedMessage::PREVIEW_BYTES + 1)),
                         message("empty", ""),
                     ],
+                    ..ResumeData::default()
                 },
             }],
         };
@@ -333,6 +385,95 @@ mod tests {
         enrich(directory.path(), &mut job);
 
         assert_eq!(job.in_flight[0].resume.queued_text, [first, last]);
+    }
+
+    #[test]
+    fn exact_exit_confirms_only_unchanged_unambiguous_held_text() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let state = directory.path();
+        let message = |id: &str, text: &str| QueuedMessage::new(id.into(), text.into());
+        let keep = message("first", "begin the work");
+        let later = message("last", "finish the work");
+        let exit_messages = vec![
+            later.clone(),
+            message("edited", "the new text"),
+            message("duplicate", "ambiguous"),
+            message("duplicate", "another message"),
+            message("new", "queued after census"),
+            keep.clone(),
+        ];
+        let snapshot = Snapshot {
+            queued_messages: vec![
+                keep.clone(),
+                message("delivered", "left the queue"),
+                message("edited", "the old text"),
+                message("duplicate", "ambiguous"),
+                later.clone(),
+            ],
+            ..Snapshot::default()
+        };
+        let work = InFlight::observe(TerminalId::new(), Provider::Claude, &snapshot);
+        let source = Session {
+            id: work.id,
+            launch: crate::chat::Launch {
+                provider: Provider::Claude,
+                recipe: crate::model::LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: state.into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some("original-conversation".into()),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        let mut job = job(work.clone());
+        job.in_flight[0].fate = Fate::Ended;
+        let legacy = serde_json::to_vec(&job).unwrap();
+        let mut capture = Capture::new();
+        capture.observe(&work, &snapshot);
+        capture.save(state, &job.id).unwrap();
+
+        let mut exit = ExitedQueue {
+            account_scope: None,
+            confirmed_session: Some("another-conversation".into()),
+            messages: exit_messages,
+        };
+        assert!(!capture.confirm_exit(&source, &exit));
+        exit.confirmed_session.clone_from(&source.launch.session_id);
+        assert!(!capture.confirm_exit(&source, &exit));
+        enrich(state, &mut job);
+        assert!(job.in_flight[0].resume.exited_source.is_none());
+        assert_eq!(job.in_flight[0].resume.queued_text.len(), 5);
+
+        exit.account_scope = Some([255; 32]);
+        assert!(capture.confirm_exit(&source, &exit));
+        capture.save(state, &job.id).unwrap();
+        enrich(state, &mut job);
+        let resume = &job.in_flight[0].resume;
+        assert!(resume.matches_exited_source(&source.launch, [255; 32]));
+        assert!(!resume.matches_exited_source(&source.launch, [0; 32]));
+        let mut wrong_launch = source.launch.clone();
+        wrong_launch.session_id = Some("different-conversation".into());
+        assert!(!resume.matches_exited_source(&wrong_launch, [255; 32]));
+        assert_eq!(
+            job.in_flight[0].resume.queued_text,
+            [keep, later].map(|message| QueuedText {
+                id: message.id,
+                text: message.text
+            })
+        );
+        assert_eq!(serde_json::to_vec(&job).unwrap(), legacy);
+
+        job.in_flight[0].fate = Fate::Restarted;
+        job.in_flight[0].resume = ResumeData::default();
+        enrich(state, &mut job);
+        assert!(job.in_flight[0].resume.exited_source.is_none());
     }
 
     #[test]

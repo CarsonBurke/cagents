@@ -450,6 +450,8 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// helper and direct providers each bound their receipts. Reserve headroom
 /// above the largest admitted direct provider queue (64 MiB).
 pub const MAX_EXITED_QUEUE_BYTES: usize = 72 * 1024 * 1024;
+/// First daemon protocol exposing a completed chat's exact pending input.
+pub const EXITED_QUEUE_PROTOCOL: u16 = 210;
 pub const EXITED_QUEUE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Client requests carry at most a one-MiB byte vector plus small scalars.
 pub const MAX_CLIENT_FRAME_BYTES: usize = 2 * 1024 * 1024;
