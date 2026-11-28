@@ -5271,6 +5271,7 @@ pub enum Message {
     CloseCard(CardId),
     CloseCardUnasked(CardId),
     WindowCloseRequested(window::Id),
+    TerminationRequested,
     CancelTransientWorkClose,
     ReturnToDeviceBeforeClose,
     ReturnToAutomationBeforeClose,
@@ -15810,6 +15811,16 @@ impl Cagents {
         Task::batch(ready)
     }
 
+    fn exit_after_language_servers(&mut self) -> Task<Message> {
+        if self.operation_recovery_pending() {
+            self.status = Some(TransientNotice::error(
+                "Finish or resolve retained file operations before closing this window.",
+            ));
+            return Task::none();
+        }
+        self.commit_application_exit()
+    }
+
     /// Leaves the application: the window first, the process once the window
     /// is gone and the language servers have actually been reaped.
     ///
@@ -15826,14 +15837,7 @@ impl Cagents {
     /// `rust-analyzer` - and the proc-macro server it owns - from outliving the
     /// application that spawned it. The wait is bounded by the module's own
     /// reap timeout, so a server that refuses to die cannot hold the exit.
-    fn exit_after_language_servers(&mut self) -> Task<Message> {
-        if self.operation_recovery_pending() {
-            self.status = Some(TransientNotice::error(
-                "Finish or resolve retained file operations before closing this window.",
-            ));
-            return Task::none();
-        }
-
+    fn commit_application_exit(&mut self) -> Task<Message> {
         if self.exit.is_some() {
             return Task::none();
         }
@@ -19871,6 +19875,9 @@ impl Cagents {
                     .collect::<VecDeque<_>>();
                 self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
             }
+            // A session manager can end the process regardless of any close
+            // question. Persist through the usual exit while it can finish.
+            Message::TerminationRequested => self.commit_application_exit(),
             Message::CancelTransientWorkClose => {
                 self.transient_work_close = None;
                 let target = if self.automation_ui.draft_dialog_open() {

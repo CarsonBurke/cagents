@@ -1240,6 +1240,61 @@ fn committed_exit_closes_the_window_before_the_process_exits() {
     assert_eq!(app.exit, closing);
 }
 
+#[tokio::test]
+async fn termination_persists_window_state_without_waiting_for_a_close_confirmation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("window.sqlite3");
+    let boot = crate::model::BootId::new("termination-test");
+    let (session, _) = SessionRuntime::open(&path, boot.clone()).unwrap();
+    let window = window::Id::unique();
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.core.set_main_window_id(Some(window));
+    app.session = Some(session);
+    app.settings_path = Some(directory.path().join("settings.toml"));
+    app.settings_write_blocked = false;
+    app.chrome_ui.projects_collapsed = true;
+    app.cards.insert(
+        card,
+        CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
+    );
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert!(app.dirty_repository_close.is_some());
+    assert!(app.exit.is_none());
+
+    drop(app.update(Message::TerminationRequested));
+    assert_eq!(app.exit.unwrap().closing, Some(window));
+    drop(app);
+
+    let store = crate::persistence::StateStore::open(&path, boot).unwrap();
+    let view: WindowView =
+        serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap();
+    assert!(view.projects_sidebar_collapsed);
+    assert!(!store.recovery_report().dirty_shutdown);
+}
+
+#[test]
+fn termination_can_commit_exit_with_a_retained_file_operation() {
+    let mut app = context_inspector_test_app(true);
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    let directory = tempfile::tempdir().unwrap();
+    let root = Arc::new(crate::fs_safety::Root::open(directory.path()).unwrap());
+    let _operation = crate::operation_recovery::begin_operation(
+        &app.operation_recovery,
+        directory.path().to_path_buf(),
+        root,
+    )
+    .unwrap();
+    assert!(app.operation_recovery_pending());
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert!(app.exit.is_none());
+    drop(app.update(Message::TerminationRequested));
+    assert_eq!(app.exit.unwrap().closing, Some(window));
+}
+
 #[test]
 fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
     for changed in ["none", "branch", "source", "update"] {
