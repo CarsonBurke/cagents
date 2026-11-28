@@ -15,8 +15,9 @@ use crate::{
         WorkspaceId, WorkspaceState, WorktreeId, WorktreeState,
     },
     persistence::{
-        RestoreWarning, SnapshotBase, StateStore, StoreError, StoredGenerations, TranscriptListing,
-        TranscriptOwners, TranscriptPruneReport, TranscriptRetention,
+        PriorTerminalTranscript, RestoreWarning, SnapshotBase, StateStore, StoreError,
+        StoredGenerations, TranscriptListing, TranscriptOwners, TranscriptPruneReport,
+        TranscriptRetention,
     },
 };
 // Exported at the shared library's root so its expansion names that crate.
@@ -412,7 +413,10 @@ struct IdentityReplacement {
 #[derive(Debug, Clone)]
 enum Replacement {
     /// A terminal relaunched under a fresh identity.
-    Terminal(TerminalSession),
+    Terminal {
+        session: TerminalSession,
+        previous_output: Vec<PriorTerminalTranscript>,
+    },
     /// A new conversation started in a chat card in place of its own.
     Chat(crate::chat::Session),
     /// The conversation the card's shared view now holds, which another
@@ -423,7 +427,7 @@ enum Replacement {
 impl Replacement {
     fn id(&self) -> TerminalId {
         match self {
-            Self::Terminal(session) => session.id,
+            Self::Terminal { session, .. } => session.id,
             Self::Chat(session) | Self::SharedChat(session) => session.id,
         }
     }
@@ -437,18 +441,40 @@ impl Replacement {
 
     fn kind(&self) -> ReplacedIdentity {
         match self {
-            Self::Terminal(_) => ReplacedIdentity::Terminal,
+            Self::Terminal { .. } => ReplacedIdentity::Terminal,
             Self::Chat(_) | Self::SharedChat(_) => ReplacedIdentity::Chat,
         }
     }
 }
 
 impl IdentityReplacement {
+    /// Continues an earlier transition from the identity the store still holds.
+    /// The terminal may have produced output at any intermediate identity.
+    fn continue_after(&mut self, prior: &Self) {
+        if prior.replacement.id() == self.expected_terminal_id
+            && prior.replacement.same_kind(&self.replacement)
+        {
+            self.expected_terminal_id = prior.expected_terminal_id;
+            if let (
+                Replacement::Terminal {
+                    previous_output, ..
+                },
+                Replacement::Terminal {
+                    previous_output: prior_output,
+                    ..
+                },
+            ) = (&mut self.replacement, &prior.replacement)
+            {
+                previous_output.extend(prior_output.iter().cloned());
+            }
+        }
+    }
+
     /// Whether a card of `kind` still holds the payload this replacement
     /// would rebind, so it still has something to replace.
     fn replaces(&self, kind: &CardKind) -> bool {
         let held = match (&self.replacement, kind) {
-            (Replacement::Terminal(_), CardKind::Terminal(session)) => session.id,
+            (Replacement::Terminal { .. }, CardKind::Terminal(session)) => session.id,
             (Replacement::Chat(_) | Replacement::SharedChat(_), CardKind::Chat(session)) => {
                 session.id
             }
@@ -459,9 +485,15 @@ impl IdentityReplacement {
 
     fn apply(&self, store: &impl SessionStore) -> Result<(), StoreError> {
         match &self.replacement {
-            Replacement::Terminal(session) => {
-                store.replace_terminal_identity(self.card_id, self.expected_terminal_id, session)
-            }
+            Replacement::Terminal {
+                session,
+                previous_output,
+            } => store.replace_terminal_identity(
+                self.card_id,
+                self.expected_terminal_id,
+                session,
+                previous_output,
+            ),
             Replacement::Chat(session) => {
                 store.replace_chat_identity(self.card_id, self.expected_terminal_id, session)
             }
@@ -514,16 +546,11 @@ struct ChatRecoveryWrite {
 
 fn merge_identity_replacement(
     replacements: &mut HashMap<CardId, IdentityReplacement>,
-    incoming: IdentityReplacement,
+    mut incoming: IdentityReplacement,
 ) {
     match replacements.entry(incoming.card_id) {
-        std::collections::hash_map::Entry::Occupied(mut entry)
-            if entry.get().replacement.id() == incoming.expected_terminal_id
-                && entry.get().replacement.same_kind(&incoming.replacement) =>
-        {
-            entry.get_mut().replacement = incoming.replacement;
-        }
         std::collections::hash_map::Entry::Occupied(mut entry) => {
+            incoming.continue_after(entry.get());
             entry.insert(incoming);
         }
         std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1082,11 +1109,32 @@ impl SessionRuntime {
         expected_terminal_id: TerminalId,
         replacement: TerminalSession,
     ) {
+        self.replace_terminal_identity_with_prior_output(
+            card_id,
+            expected_terminal_id,
+            replacement,
+            None,
+        );
+    }
+
+    pub fn replace_terminal_identity_with_prior_output(
+        &self,
+        card_id: CardId,
+        expected_terminal_id: TerminalId,
+        replacement: TerminalSession,
+        transcript: Option<PathBuf>,
+    ) {
         self.replace_identity(
             IdentityReplacement {
                 card_id,
                 expected_terminal_id,
-                replacement: Replacement::Terminal(replacement),
+                replacement: Replacement::Terminal {
+                    session: replacement,
+                    previous_output: vec![PriorTerminalTranscript {
+                        terminal_id: expected_terminal_id,
+                        path: transcript,
+                    }],
+                },
             },
             None,
         );
@@ -1729,11 +1777,8 @@ impl Quarantine {
     /// half storage already refused, and without it `B -> C` could only be
     /// refused for expecting an identity storage never held.
     fn continue_refused(&self, replacement: &mut IdentityReplacement) {
-        if let Some((refused, _)) = self.identity_replacements.get(&replacement.card_id)
-            && refused.replacement.id() == replacement.expected_terminal_id
-            && refused.replacement.same_kind(&replacement.replacement)
-        {
-            replacement.expected_terminal_id = refused.expected_terminal_id;
+        if let Some((refused, _)) = self.identity_replacements.get(&replacement.card_id) {
+            replacement.continue_after(refused);
         }
     }
 
@@ -1991,6 +2036,7 @@ trait SessionStore {
         card_id: CardId,
         expected_terminal_id: TerminalId,
         replacement: &TerminalSession,
+        previous_output: &[PriorTerminalTranscript],
     ) -> Result<(), StoreError>;
     fn replace_chat_identity(
         &self,
@@ -2108,8 +2154,15 @@ impl SessionStore for StateStore {
         card_id: CardId,
         expected_terminal_id: TerminalId,
         replacement: &TerminalSession,
+        previous_output: &[PriorTerminalTranscript],
     ) -> Result<(), StoreError> {
-        Self::replace_terminal_identity(self, card_id, expected_terminal_id, replacement)
+        Self::replace_terminal_identity_with_prior_output(
+            self,
+            card_id,
+            expected_terminal_id,
+            replacement,
+            previous_output,
+        )
     }
 
     fn replace_chat_identity(
@@ -2236,8 +2289,14 @@ impl SessionStore for Arc<StateStore> {
         card_id: CardId,
         expected_terminal_id: TerminalId,
         replacement: &TerminalSession,
+        previous_output: &[PriorTerminalTranscript],
     ) -> Result<(), StoreError> {
-        StateStore::replace_terminal_identity(self, card_id, expected_terminal_id, replacement)
+        self.as_ref().replace_terminal_identity_with_prior_output(
+            card_id,
+            expected_terminal_id,
+            replacement,
+            previous_output,
+        )
     }
     fn replace_chat_identity(
         &self,
