@@ -3969,6 +3969,71 @@ fn archive_mismatch_retains_typed_custody_when_new_canonical_already_exists() {
 }
 
 #[test]
+fn checkpoint_retirement_replays_the_exact_custody_after_interruption() {
+    for case in ["changed bytes", "next prepare", "same update"] {
+        let files = settled_files();
+        let recovered = pending_retirement(&files.checkpoint, &files.target)
+            .unwrap()
+            .unwrap();
+        ARCHIVE_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|stage| {
+                if stage == "after-claim" {
+                    panic!("interrupted after the durable custody rename");
+                }
+            }));
+        });
+        let interrupted = std::panic::catch_unwind(|| complete_files(&files));
+        ARCHIVE_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+        assert!(interrupted.is_err());
+        let custody = checkpoint_custody(&files.checkpoint)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(!files.checkpoint.exists());
+        assert!(archived_proof(&files.checkpoint, &files.target).is_err());
+        assert_eq!(fs::read(&custody).unwrap(), files.checkpoint_bytes);
+
+        if case == "changed bytes" {
+            save(&custody, b"different custody bytes");
+            assert!(require_absent_checkpoint(&files.checkpoint).is_err());
+            assert_eq!(fs::read(&custody).unwrap(), b"different custody bytes");
+            assert!(archived_proof(&files.checkpoint, &files.target).is_err());
+        } else {
+            if case == "next prepare" {
+                require_absent_checkpoint(&files.checkpoint).unwrap();
+            } else {
+                assert!(
+                    verified::completed_archive(&files.checkpoint, &files.target, &recovered)
+                        .is_err()
+                );
+                let mut other = files.record.source.clone();
+                other.host_incarnation = HostIncarnation::new("unrelated-source");
+                assert!(!replay_retirement_for_source(&files.checkpoint, &other).unwrap());
+                assert!(custody.exists());
+                assert!(
+                    replay_retirement_for_source(&files.checkpoint, &files.record.source).unwrap()
+                );
+                assert!(
+                    verified::completed_archive(&files.checkpoint, &files.target, &recovered)
+                        .unwrap()
+                );
+            }
+            assert!(!custody.exists());
+            let proof = archived_proof(&files.checkpoint, &files.target)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                fs::read(proof.archive_path).unwrap(),
+                files.checkpoint_bytes
+            );
+            require_absent_checkpoint(&files.checkpoint).unwrap();
+        }
+        assert_eq!(fs::read(&files.outcome).unwrap(), files.outcome_bytes);
+    }
+}
+
+#[test]
 fn concurrent_retirement_helpers_all_complete_idempotently() {
     let files = settled_files();
     let recovered = pending_retirement(&files.checkpoint, &files.target)

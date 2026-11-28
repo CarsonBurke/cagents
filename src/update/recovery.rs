@@ -109,6 +109,22 @@ impl std::fmt::Display for TargetRecoveryRequired {
 impl std::error::Error for TargetRecoveryRequired {}
 
 impl Census {
+    pub(super) fn replay_interrupted_retirement(&self) -> bool {
+        let Some(source) = &self.source else {
+            return false;
+        };
+        let replay = || {
+            let Some(store) = crate::upgrade::handoff::Store::existing()? else {
+                return Ok(false);
+            };
+            crate::upgrade::recovery::replay_retirement_for_source(&store.path, source)
+        };
+        replay().unwrap_or_else(|error| {
+            tracing::warn!(%error, "interrupted checkpoint archival could not be completed");
+            false
+        })
+    }
+
     pub(super) fn has_recorded_chat(&self, id: crate::model::TerminalId) -> bool {
         self.chats.iter().any(|chat| {
             chat.id == id
@@ -446,7 +462,10 @@ impl Census {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let busy = BusyPatience::shared_for(VERIFIER_BUSY_PATIENCE);
-                let receipt = self.verify(busy)?;
+                let mut receipt = self.verify(busy)?;
+                if retire && !receipt.usable() && self.replay_interrupted_retirement() {
+                    receipt = self.verify(busy)?;
+                }
                 if retire && receipt.usable() {
                     retire_current_service(busy)?;
                     return self.verify(busy);
@@ -1382,7 +1401,9 @@ fn retire_service(
             // old census reconstruction, pause inspection or live-owner claim
             // is needed once the exact archive transaction has completed.
             let target = crate::process::current_executable()?;
-            if let Some(status) = completed_cold_retirement(&store.path, &target)? {
+            if let Some(status) =
+                completed_cold_retirement(&store.path, &target, &retirement_guard)?
+            {
                 return Ok(status);
             }
         }
@@ -1538,6 +1559,7 @@ fn retire_service(
 fn completed_cold_retirement(
     checkpoint: &Path,
     target: &Path,
+    guard: &crate::upgrade::recovery::RetirementGuard,
 ) -> Result<Option<RetirementStatus>, UpdateError> {
     match std::fs::symlink_metadata(checkpoint) {
         Ok(_) => return Ok(None),
@@ -1547,11 +1569,25 @@ fn completed_cold_retirement(
     // Structural proof uses immutable record/archive bytes, never the current
     // or original live census. Later explicit owner/pane closes are irrelevant
     // to whether this historical filesystem transaction completed.
-    let status = match crate::upgrade::recovery::archived_proof(checkpoint, target) {
+    let archived = || crate::upgrade::recovery::archived_proof(checkpoint, target);
+    let proof = archived();
+    let proof = if proof.is_err()
+        && guard
+            .replay_checkpoint_claims(
+                checkpoint,
+                crate::upgrade::recovery::RetirementClaimScope::Target(target),
+            )
+            .map_err(invalid)?
+    {
+        archived()
+    } else {
+        proof
+    };
+    let status = match proof {
         Ok(Some(_)) => RetirementStatus::AlreadyCompleted,
         Ok(None) => RetirementStatus::NotRequired,
         Err(error) => {
-            tracing::debug!(%error,"historical recovery has no verified actual archive; evidence was kept");
+            tracing::warn!(%error,"historical recovery has no verified actual archive; evidence was kept");
             RetirementStatus::NotRequired
         }
     };
@@ -1839,15 +1875,25 @@ pub(crate) fn verify_file_retiring(
     require_absent: bool,
 ) -> Result<Receipt, UpdateError> {
     let busy = BusyPatience::shared_for(VERIFIER_BUSY_PATIENCE);
-    let receipt = verify_file_within(
-        census,
-        outcome,
-        false,
-        allow_absent,
-        require_original,
-        require_absent,
-        busy,
-    )?;
+    let verify = || {
+        verify_file_within(
+            census,
+            outcome,
+            false,
+            allow_absent,
+            require_original,
+            require_absent,
+            busy,
+        )
+    };
+    let receipt = match verify() {
+        Err(_)
+            if Census::load(census).is_ok_and(|census| census.replay_interrupted_retirement()) =>
+        {
+            verify()?
+        }
+        result => result?,
+    };
     if !receipt.usable() {
         // A file-only installation has no recovery to retire.
         return Ok(receipt);

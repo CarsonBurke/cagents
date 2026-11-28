@@ -471,7 +471,10 @@ fn finish_windows(
         }
         Ok(receipt)
     };
-    verify_inventory()?;
+    match verify_inventory() {
+        Err(_) if census.replay_interrupted_retirement() => verify_inventory()?,
+        result => result?,
+    };
 
     guard.set_restore_policy(handoff.restore_policy);
     let ui = layout.version_root.join("bin/cagents-ui");
