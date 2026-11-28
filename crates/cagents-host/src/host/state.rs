@@ -483,6 +483,8 @@ pub(crate) struct HostState {
     pub(super) held_followups: BTreeMap<TerminalId, BTreeSet<ClientId>>,
     pub(super) background_chat_closes: Option<Arc<super::chat::background_close::Journal>>,
     pub(super) chat_handoffs: BTreeMap<TerminalId, super::chat::TerminalHandoff>,
+    /// The exact stopped account-switch source and the execution that may resume it.
+    pub(super) account_switch_resumes: BTreeMap<TerminalId, (crate::chat::Session, uuid::Uuid)>,
     pub(super) chat_spawning: BTreeMap<TerminalId, crate::chat::Session>,
     /// Resident releases fence an allocation without advertising a new owner.
     pub(super) chat_releases: BTreeSet<TerminalId>,
@@ -699,6 +701,7 @@ impl HostState {
             held_followups: BTreeMap::new(),
             background_chat_closes: None,
             chat_handoffs: BTreeMap::new(),
+            account_switch_resumes: BTreeMap::new(),
             chat_spawning: BTreeMap::new(),
             chat_releases: BTreeSet::new(),
             chat_close_reservations: BTreeMap::new(),
@@ -1083,6 +1086,7 @@ impl HostState {
 
     pub(super) fn remove_chat(&mut self, id: TerminalId) -> Option<super::chat::Record> {
         let record = self.chats.remove(&id)?;
+        self.account_switch_resumes.remove(&id);
         self.exited_queue_archive
             .forget_resident(record.execution_instance);
         self.mobile_chat_ended(id);

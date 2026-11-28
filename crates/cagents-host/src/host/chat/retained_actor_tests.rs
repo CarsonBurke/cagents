@@ -5199,12 +5199,17 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
     resume_exited_claude(false);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_late_switch_failure_can_resume_the_exact_retained_claude_conversation() {
     resume_exited_claude(true);
 }
 
+#[cfg(target_os = "linux")]
 fn resume_exited_claude(late_switch: bool) {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
     let _helper_executable = retained_helper_executable();
     const MODE: &str = "CAGENTS_EXITED_CLAUDE_RESUME_TEST";
     if std::env::var_os(MODE).is_none() {
@@ -5227,6 +5232,7 @@ fn resume_exited_claude(late_switch: bool) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test, "--nocapture"])
             .env_clear()
+            .envs(crate::retained_fixture::owner_env())
             .env(
                 "CAGENTS_TEST_RETAINED_ACTOR_HELPER",
                 retained_helper_executable(),

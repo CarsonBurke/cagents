@@ -790,7 +790,10 @@ impl LocalHandle {
         } else {
             let provider = match &ownership {
                 Some(NativeOwnership::New(source, ..))
-                    if source
+                    if matches!(
+                        spec.transport,
+                        TransportSpec::JsonLines | TransportSpec::OwnedUnixWebSocket { .. }
+                    ) && source
                         .launch
                         .recipe
                         .environment

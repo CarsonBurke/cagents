@@ -2973,6 +2973,11 @@ done
         thread::sleep(Duration::from_millis(10));
     }
     let generation = handle.snapshot(None).unwrap().generation;
+    let resume = ClientRequest::ChatResumeDirect {
+        source: source.clone(),
+        execution_environment: Default::default(),
+    };
+    assert!(process(&host, 1, resume.clone()).is_err());
     let mut pinned = source.clone();
     pinned
         .launch
@@ -3122,10 +3127,6 @@ done
             std::fs::read_to_string(&transcript).unwrap(),
             "{}\n{\"shutdown\":true}\n"
         );
-        let request = ClientRequest::ChatResumeDirect {
-            source: source.clone(),
-            execution_environment: Default::default(),
-        };
         let parked = original_home.with_extension("parked");
         std::fs::rename(&original_home, &parked).unwrap();
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
@@ -3134,7 +3135,7 @@ done
             &transcript,
         )
         .unwrap();
-        let refused = process(&host, 1, request.clone()).unwrap_err();
+        let refused = process(&host, 1, resume.clone()).unwrap_err();
         assert!(
             refused.message.contains("original account home changed"),
             "{refused:?}"
@@ -3145,8 +3146,8 @@ done
                 .same_actor(&handle)
         );
         std::fs::remove_dir_all(&original_home).unwrap();
-        std::fs::rename(parked, &original_home).unwrap();
-        let response = process(&host, 1, request.clone()).unwrap();
+        std::fs::rename(&parked, &original_home).unwrap();
+        let response = process(&host, 1, resume.clone()).unwrap();
         let ServerResponse::ChatAttached { session, snapshot } = response else {
             panic!("Expected the original conversation to reopen");
         };
@@ -3164,7 +3165,7 @@ done
         let reopened = reopened.clone();
         drop(state);
         assert!(matches!(
-            process(&host, 1, request).unwrap(),
+            process(&host, 1, resume.clone()).unwrap(),
             ServerResponse::ChatAttached { session: retry, .. } if retry == session
         ));
         assert!(
@@ -3172,7 +3173,46 @@ done
                 .handle
                 .same_actor(&reopened)
         );
-        process(&host, 1, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
+        // A normal start can replace the ended actor with the same saved
+        // descriptor. That new execution is not a reply to this recovery.
+        reopened.close_for_resume().unwrap();
+        std::fs::rename(&original_home, &parked).unwrap();
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::copy(
+            parked.join(transcript.strip_prefix(&original_home).unwrap()),
+            &transcript,
+        )
+        .unwrap();
+        start(
+            &host,
+            2,
+            source.clone(),
+            None,
+            false,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let different = host.lock().unwrap().chats[&source.id].handle.clone();
+        confirm_saved_conversation(
+            &different,
+            conversation,
+            true,
+            Instant::now() + Duration::from_secs(5),
+            || false,
+        )
+        .unwrap();
+        let refused = process(&host, 1, resume).unwrap_err();
+        assert!(
+            refused.message.contains("original conversation changed"),
+            "{refused:?}"
+        );
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .same_actor(&different)
+        );
+        process(&host, 2, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
         return;
     }
     let response = response.unwrap();

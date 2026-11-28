@@ -110,6 +110,24 @@ impl Record {
         self.handle.is_read_only_history() && self.subscribers.is_empty()
     }
 
+    fn subscribe(&mut self, client: ClientId) -> (Session, Handle, uuid::Uuid) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.subscribers.entry(client) {
+            entry.insert(false);
+            self.observations.insert(
+                client,
+                Observation {
+                    after_generation: self.handle.observe_next_update(),
+                    ..Observation::default()
+                },
+            );
+        }
+        (
+            self.session.clone(),
+            self.handle.clone(),
+            self.execution_instance,
+        )
+    }
+
     /// Only the last visible subscriber leaving changes the actor's visibility.
     pub(super) fn detach(&mut self, client: ClientId) -> bool {
         self.observations.remove(&client);
@@ -2418,6 +2436,10 @@ fn start_publishing(
     direct_resume: Option<&CloseTarget>,
 ) -> Result<ServerResponse, ProtocolError> {
     let restart_launch = upgrade_restart.map(|restart| restart.launch);
+    if let Some(original) = direct_resume {
+        original.require_current(host)?;
+        direct_resume_account(&original.handle)?;
+    }
     // Reading the floor can fail transiently. The client routes an ordinary
     // start of a fenced conversation through its update resume, so a start
     // that still reaches the fence cannot pass it by repeating itself. Name no
@@ -2447,7 +2469,8 @@ fn start_publishing(
             })
             .cloned()
     };
-    if let Some(pending) = pending
+    if direct_resume.is_none()
+        && let Some(pending) = pending
         && has_native_owner(&pending.source)?
     {
         let response = native_recovery::restore_for_start(host, client, &pending.source)?;
@@ -2813,6 +2836,7 @@ fn start_publishing(
         None if !owned
             && source.is_none()
             && restart_launch.is_none()
+            && direct_resume.is_none()
             && !saved_history_only
             && process_launch.provider == Provider::Codex
             && matches!(
@@ -2896,6 +2920,18 @@ fn start_publishing(
             .unwrap_or_else(|| setup_error(message))
     })?;
     let remote = retained_actor::enabled(session.launch.provider, &spec.transport);
+    if direct_resume.is_some()
+        && (remote
+            || !matches!(
+                spec.transport,
+                chat::protocol::TransportSpec::JsonLines
+                    | chat::protocol::TransportSpec::OwnedUnixWebSocket { .. }
+            ))
+    {
+        return Err(retryable_unavailable(
+            "The original provider cannot be restarted directly. Reopen the saved conversation from Resume.",
+        ));
+    }
     // An agent's conversation keeps its checked directory when switching
     // from a terminal. A socket attachment also needs its pin for dispatch.
     let agent_directory = if execution.is_none()
@@ -3419,23 +3455,37 @@ fn start_publishing(
             }
         }
         if !remote {
-            if direct_resume.is_some()
-                && let Some(expected) = session.launch.session_id.as_deref()
-                && let Err(failure) = confirm_saved_conversation(
-                    &handle,
-                    expected,
-                    true,
-                    Instant::now() + Duration::from_secs(15),
-                    || {
-                        crate::daemon::termination_requested()
-                            || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
-                    },
-                )
-            {
-                handle.close().map_err(|cleanup| {
-                    retryable_unavailable(format!("{failure}. Provider cleanup failed: {cleanup}"))
-                })?;
-                return Err(retryable_unavailable(failure));
+            if let Some(original) = direct_resume {
+                let confirmation = direct_resume_account(&original.handle)
+                    .and_then(|captured| {
+                        require_same_resume_account(captured, direct_resume_account(&handle)?)
+                    })
+                    .and_then(|()| {
+                        confirm_saved_conversation(
+                            &handle,
+                            session
+                                .launch
+                                .session_id
+                                .as_deref()
+                                .expect("exact direct resume"),
+                            true,
+                            Instant::now() + Duration::from_secs(15),
+                            || {
+                                crate::daemon::termination_requested()
+                                    || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+                            },
+                        )
+                        .map_err(retryable_unavailable)
+                    });
+                if let Err(failure) = confirmation {
+                    handle.close().map_err(|cleanup| {
+                        retryable_unavailable(format!(
+                            "{}. Provider cleanup failed: {cleanup}",
+                            failure.message
+                        ))
+                    })?;
+                    return Err(failure);
+                }
             }
             handle
                 .commit_native_installation()
@@ -3573,6 +3623,22 @@ fn start_publishing(
             }
         }
         let installed_handle = record.handle.clone();
+        if let Some(original) = direct_resume {
+            let Some((_, instance)) = state
+                .account_switch_resumes
+                .get_mut(&id)
+                .filter(|(_, instance)| *instance == original.instance)
+            else {
+                drop(state);
+                let _ = record.handle.close();
+                return Err(retryable_unavailable(
+                    "The account-switch recovery changed before the replacement was installed",
+                ));
+            };
+            *instance = execution_instance;
+        } else {
+            state.account_switch_resumes.remove(&id);
+        }
         let retired = state.chats.insert(id, record);
         if let Some(previous) = &retired {
             state
@@ -4251,7 +4317,7 @@ impl Drop for AccountSwitchReservation {
 /// against every other start of it until its successor starts, and the copy
 /// of its history the alternate account will resume.
 struct AdmittedSwitch {
-    handle: Handle,
+    original: CloseTarget,
     reservation: AccountSwitchReservation,
     history: crate::account::handoff::Staged,
 }
@@ -4301,7 +4367,7 @@ fn admit_account_recovery(
     {
         return Err(error("This conversation has an explicitly pinned account"));
     }
-    let (handle, reservation) = {
+    let (original, reservation) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(source.proof.as_ref(), state.proof())?;
         let record = state.chats.get(&source.id).ok_or_else(|| {
@@ -4318,10 +4384,10 @@ fn admit_account_recovery(
                 "The original conversation changed or has another live owner; account switching was paused",
             ));
         }
-        let handle = record.handle.clone();
+        let original = CloseTarget::from_record(record);
         state.chat_spawning.insert(source.id, source.clone());
         (
-            handle,
+            original,
             AccountSwitchReservation {
                 host: host.clone(),
                 source: source.clone(),
@@ -4339,7 +4405,7 @@ fn admit_account_recovery(
     // copy removes itself.
     let history = crate::account::handoff::stage(source, replacement).map_err(unavailable)?;
     Ok(Some(AdmittedSwitch {
-        handle,
+        original,
         reservation,
         history,
     }))
@@ -4370,7 +4436,7 @@ fn recover_account(
     if let (
         Some(generation),
         Some(AdmittedSwitch {
-            handle,
+            original,
             reservation: held,
             history,
         }),
@@ -4379,13 +4445,25 @@ fn recover_account(
         reservation = Some(held);
         // The actor checks this generation after every previously admitted
         // command. A UI snapshot alone cannot prove a timed-out turn is idle.
-        handle
+        original
+            .handle
             .close_if_idle_for_resume(generation)
             .map_err(unavailable)?;
         // Publish what the conversation wrote between staging and its close.
         // A failed publication leaves the source's exact close and its
         // original history available for ordinary recovery.
         history.commit_after_close().map_err(|failure| {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if original.handle.actor_identity().is_none()
+                && state
+                    .chats
+                    .get(&source.id)
+                    .is_some_and(|record| original.matches(record))
+            {
+                state
+                    .account_switch_resumes
+                    .insert(source.id, (source.clone(), original.instance));
+            }
             ProtocolError::new(
                 ProtocolErrorCode::AccountSwitchSourceClosed,
                 format!("{failure}. Resume the conversation on its original account."),
@@ -4513,18 +4591,32 @@ fn resume_direct(
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
 ) -> Result<ServerResponse, ProtocolError> {
     let (current, ended) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(source.proof.as_ref(), state.proof())?;
-        let record = state.chats.get(&source.id).ok_or_else(|| {
-            retryable_unavailable(
-                "The original actor is gone. Reopen the saved conversation from Resume.",
-            )
-        })?;
+        let changed =
+            || retryable_unavailable("The original conversation changed. Reopen it from Resume.");
+        if state.shutting_down
+            || state.chat_handoffs.contains_key(&source.id)
+            || state.chat_spawning.contains_key(&source.id)
+            || state.native_closing.contains_key(&source.id)
+        {
+            return Err(retryable_unavailable(
+                "The original conversation is changing. Try again when it settles.",
+            ));
+        }
+        let instance = state
+            .account_switch_resumes
+            .get(&source.id)
+            .filter(|(original, _)| *original == source)
+            .map(|(_, instance)| *instance)
+            .ok_or_else(changed)?;
+        let record = state.chats.get_mut(&source.id).ok_or_else(changed)?;
         let current = record.current_session();
         let mut expected = source.clone();
         // A resumed actor can learn its own continuity after it starts.
         expected.native_continuity = current.native_continuity.clone();
-        if expected != current
+        if record.execution_instance != instance
+            || expected != current
             || source.launch.session_id.is_none()
             || !source.has_valid_native_continuity()
             || record.handle.confirmed_session_id() != source.launch.session_id
@@ -4533,26 +4625,15 @@ fn resume_direct(
             || record.returning_terminal
             || record.handle.actor_identity().is_some()
             || record.handle.is_read_only_history()
-            || source
-                .launch
-                .recipe
-                .environment
-                .get(crate::account::routing::AUTOMATIC_MARKER)
-                .map(String::as_str)
-                != Some("1")
         {
-            return Err(retryable_unavailable(
-                "The original conversation changed. Reopen it from Resume.",
-            ));
+            return Err(changed());
         }
-        let ended = record
-            .handle
-            .is_completed()
-            .then(|| CloseTarget::from_record(record));
-        (current, ended)
-    };
-    let Some(ended) = ended else {
-        return process_inner(host, client, ClientRequest::ChatAttach { session: current });
+        if !record.handle.is_completed() {
+            let (session, handle, instance) = record.subscribe(client);
+            drop(state);
+            return current_session_snapshot(host, session, handle, instance);
+        }
+        (current, CloseTarget::from_record(record))
     };
     let session = normalize_start_session(
         host,
@@ -4587,13 +4668,26 @@ fn require_same_account_for_direct_resume(
     provider: Provider,
 ) -> Result<(), ProtocolError> {
     use crate::account::scope::LaunchAccountScope;
-    let captured = original.handle.launch_account_scope().map_err(|_| {
-        unavailable("The original account home could not be verified. Reopen the saved conversation from Resume.")
-    })?;
+    let captured = direct_resume_account(&original.handle)?;
     let selected = LaunchAccountScope::resolve(provider, &spec.working_directory, |name| {
         spec.environment.get(name).map(std::ffi::OsString::from)
     })
     .map_err(retryable_unavailable)?;
+    require_same_resume_account(captured, &selected)
+}
+
+fn direct_resume_account(
+    handle: &Handle,
+) -> Result<&crate::account::scope::LaunchAccountScope, ProtocolError> {
+    handle.launch_account_scope().map_err(|_| {
+        unavailable("The original account home could not be verified. Reopen the saved conversation from Resume.")
+    })
+}
+
+fn require_same_resume_account(
+    captured: &crate::account::scope::LaunchAccountScope,
+    selected: &crate::account::scope::LaunchAccountScope,
+) -> Result<(), ProtocolError> {
     if captured.queue_fingerprint() != selected.queue_fingerprint() {
         return Err(retryable_unavailable(
             "The original account home changed. Restore it before resuming the conversation.",
@@ -5407,23 +5501,7 @@ fn process_inner(
                     "Native chat recovery identity does not match the hosted conversation",
                 ));
             }
-            if let std::collections::btree_map::Entry::Vacant(entry) =
-                record.subscribers.entry(client)
-            {
-                entry.insert(false);
-                record.observations.insert(
-                    client,
-                    Observation {
-                        after_generation: record.handle.observe_next_update(),
-                        ..Observation::default()
-                    },
-                );
-            }
-            let attachment = (
-                record.session.clone(),
-                record.handle.clone(),
-                record.execution_instance,
-            );
+            let attachment = record.subscribe(client);
             drop(state);
             let response =
                 current_session_snapshot(host, attachment.0, attachment.1, attachment.2)?;
