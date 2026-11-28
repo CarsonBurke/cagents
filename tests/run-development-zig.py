@@ -83,7 +83,8 @@ class ZigDiscovery(unittest.TestCase):
         self.runner = checkout / "scripts/run-development"
         shutil.copy2(SOURCE, self.runner)
         shutil.copy2(GATE, checkout / "scripts/cargo-gate")
-        for helper in ("cargo-gate-command.py", "build-host", "cargo-lane", "cargo_warnings.py"):
+        for helper in ("cargo-gate-command.py", "build-host", "cargo-lane", "cargo_warnings.py",
+                       "cargo_build_layout.py"):
             shutil.copy2(GATE.with_name(helper), checkout / "scripts" / helper)
         (checkout / "mise.toml").write_text('[tools]\nzig = "0.15.2"\n')
 
@@ -315,9 +316,13 @@ case $1 in
         if [ "${FAKE_CARGO_LAYOUT:-}" = units ]; then
             compiled=$profile/build/probe/0123456789abcdef/out
             script_output=$profile/build/probe/fedcba9876543210/run/stdout
+            mkdir -p "$profile/build/probe/0123456789abcdef/fingerprint" \
+                "$profile/build/probe/fedcba9876543210/fingerprint"
         else
             compiled=$profile/deps
             script_output=$profile/build/probe-fedcba9876543210/output
+            mkdir -p "$profile/.fingerprint/probe-0123456789abcdef" \
+                "$profile/.fingerprint/probe-fedcba9876543210"
         fi
         mkdir -p "$FAKE_TARGET/dev-runtime" "$compiled" "${script_output%/*}"
         printf '# env-dep:FAKE_COMPILED=\\n' > "$compiled/probe-0123456789abcdef.d"
@@ -885,6 +890,13 @@ exit 83
                 self.assert_skipped("--browserless", **changes)
                 self.assert_built("--browserless")
         self.assert_what_the_build_watches_sends_the_launch_through_the_build()
+
+    def test_unknown_layout_disables_the_freshness_shortcut(self):
+        self.assert_built("--browserless")
+        self.assert_skipped("--browserless")
+        (self.root / "build/dev-runtime/unknown-units").mkdir()
+        self.assert_built("--browserless")
+        self.assert_built("--browserless")
 
     def test_cargo_1_100s_layout_is_read_for_what_the_build_watches(self):
         """From Cargo 1.100 each unit keeps rustc's dependency list in

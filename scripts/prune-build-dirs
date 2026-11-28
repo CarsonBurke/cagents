@@ -69,6 +69,10 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.dont_write_bytecode = True
+from cargo_build_layout import PROFILE_LOCKS, cargo_output_root, incremental_directories
+
 
 def account_home() -> Path:
     """The account's home from the password database, or $HOME for a user
@@ -85,13 +89,10 @@ def account_home() -> Path:
 HOMES = list(dict.fromkeys((account_home(), Path.home())))
 MIRROR = Path("/var/tmp/cargo-build")
 MANAGED_LOG_BYTES = 1 << 20
-LOCK_NAMES = (".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock")
 PRUNED = re.compile(r"^\.(?P<name>.+)\.cagents-pruned-(?P<pid>\d+)$")
 # What scripts/native-evidence names a task's builds, beside this marker.
 EVIDENCE_TARGET = re.compile(r"^target-(before|after)$")
 EVIDENCE_TASK = ".native-evidence"
-# The hash naming a unit's directory in Cargo's build layout from 1.100.
-UNIT_HASH = re.compile(r"[0-9a-f]{16}")
 
 
 def default_roots() -> list[Path]:
@@ -114,31 +115,7 @@ def is_build_output(path: Path, names: set[str]) -> bool:
     directory configured as one would take its sources with it."""
     if {".git", "Cargo.toml"} & names:
         return False
-    if ".rustc_info.json" in names:
-        return True
-    return "CACHEDIR.TAG" in names and any(
-        fingerprinted(path / name) for name in names if not name.startswith("."))
-
-
-def fingerprinted(profile: Path) -> bool:
-    """Whether Cargo has fingerprinted units in `profile`: up to Cargo 1.99 in
-    its `.fingerprint`, and from 1.100 in `build/<package>/<hash>/fingerprint`."""
-    if directory(profile / ".fingerprint"):
-        return True
-    if not directory(profile / "build"):
-        return False
-    try:
-        packages = list(os.scandir(profile / "build"))
-    except OSError:
-        return False
-    for package in packages:
-        if not package.is_dir(follow_symlinks=False):
-            continue
-        with contextlib.suppress(OSError), os.scandir(package.path) as units:
-            if any(UNIT_HASH.fullmatch(unit.name) and directory(Path(unit.path) / "fingerprint")
-                   for unit in units):
-                return True
-    return False
+    return cargo_output_root(path, names)
 
 
 def evidence_target(path: Path, names: set[str] | None = None) -> bool:
@@ -149,14 +126,6 @@ def evidence_target(path: Path, names: set[str] | None = None) -> bool:
         return False
     try:
         return stat.S_ISREG((path.parent / EVIDENCE_TASK).lstat().st_mode)
-    except OSError:
-        return False
-
-
-def directory(path: Path) -> bool:
-    """Whether path is a directory, not through a symlink; unreadable is not."""
-    try:
-        return stat.S_ISDIR(path.lstat().st_mode)
     except OSError:
         return False
 
@@ -252,7 +221,7 @@ def survey(root: Path, cutoff: float) -> tuple[int, list[Path]] | None:
                         pending.append(Path(entry.path))
                         continue
                     total += info.st_blocks * 512
-                    if entry.name in LOCK_NAMES and len(Path(entry.path).relative_to(root).parts) <= 3:
+                    if entry.name in PROFILE_LOCKS and len(Path(entry.path).relative_to(root).parts) <= 3:
                         locks.append(Path(entry.path))
     except OSError:
         return None
@@ -380,25 +349,26 @@ def incremental_crates(build: Path):
     another run's renamed copies, which it did not finish removing, with
     whether each is one. Rustc keeps a directory per crate, profile, feature
     set and dependency graph and removes none when those change."""
-    for depth in ("*", "*/*"):
-        for incremental in sorted(build.glob(f"{depth}/incremental")):
-            # Nothing a symlink leads to, and only a profile's: in Cargo
-            # 1.100's layout a package may be named `incremental`.
-            if os.path.realpath(incremental) != str(incremental) or not directory(incremental) \
-                    or not fingerprinted(incremental.parent):
-                continue
-            with contextlib.suppress(OSError), os.scandir(incremental) as entries:
+    try:
+        directories = incremental_directories(build, require_fingerprints=True)
+    except (OSError, ValueError):
+        return
+    for incremental in directories:
+        try:
+            with os.scandir(incremental) as entries:
                 crates = [Path(entry.path) for entry in entries
                           if entry.is_dir(follow_symlinks=False)]
-            for crate in crates:
-                if deadline_passed():
-                    return
-                leftover = PRUNED.match(crate.name)
-                if leftover and alive(int(leftover["pid"])):
-                    continue
-                measured = measure(crate)
-                if measured is not None and (leftover or measured[2]):
-                    yield incremental.parent, crate, measured[0], measured[1], bool(leftover)
+        except OSError:
+            continue
+        for crate in crates:
+            if deadline_passed():
+                return
+            leftover = PRUNED.match(crate.name)
+            if leftover and alive(int(leftover["pid"])):
+                continue
+            measured = measure(crate)
+            if measured is not None and (leftover or measured[2]):
+                yield incremental.parent, crate, measured[0], measured[1], bool(leftover)
 
 
 def measure(root: Path) -> tuple[float, int, bool] | None:
@@ -716,7 +686,7 @@ def main() -> int:
             # for a rustc and rename, so a build waiting for them waits no
             # longer than that. A profile without them, which no build has
             # used yet, is not trimmed.
-            locks = [lock for lock in (profile / name for name in LOCK_NAMES) if lock.exists()]
+            locks = [lock for lock in (profile / name for name in PROFILE_LOCKS) if lock.exists()]
             if not locks and not leftover:
                 note(f"keep {crate}: its profile has no build lock")
                 kept_bytes += bytes_

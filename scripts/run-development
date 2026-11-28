@@ -1079,13 +1079,10 @@ fi
 # `cargo run` would check the build again outside any build slot.
 locate_products() {
     [ -z "${products:-}" ] || return 0
-    metadata=$(cargo metadata --locked --format-version 1 --no-deps 2>/dev/null) || return 1
-    target=$(printf '%s\n' "$metadata" | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-    [ -n "$target" ] || return 1
+    build_metadata=$(cargo metadata --locked --format-version 1 --no-deps 2>/dev/null) || return 1
+    target=$(printf '%s\n' "$build_metadata" |
+        /usr/bin/python3 -I -B "$root/scripts/cargo_build_layout.py" metadata target) || return 1
     products=$target/dev-runtime
-    # Build scripts run in the build directory, which defaults to the target.
-    build_dir=$(printf '%s\n' "$metadata" | sed -n 's/.*"build_directory":"\([^"]*\)".*/\1/p')
-    build_dir=${build_dir:-$target}
 }
 find_products() {
     locate_products || {
@@ -1094,7 +1091,6 @@ find_products() {
     }
 }
 products=
-build_dir=
 under_lock=false
 
 # Builds the matched set in one slot the gate holds for the three: on the
@@ -1143,15 +1139,7 @@ build_identity_inputs() {
         grep -v -e '^CARGO_BUILD_JOBS=' -e '^CARGO_HOME=' | LC_ALL=C sort
     # Variables a build script asked Cargo to watch, and those read at
     # compile time through env! or option_env!.
-    watched=$({
-        build_script_watches env-changed
-        # Cargo up to 1.99 keeps rustc's dependency lists in deps/, and from
-        # 1.100 in each unit's build/<package>/<hash>/out/. There this also
-        # reads the lists of compiled build scripts and any .d file a build
-        # script writes to its OUT_DIR, which only makes the check stricter.
-        sed -n 's/^# env-dep:\([^=]*\).*/\1/p' "$build_dir"/dev-runtime/deps/*.d \
-            "$build_dir"/dev-runtime/build/*/*/out/*.d 2>/dev/null
-    } | LC_ALL=C sort -u)
+    watched=$(printf '%s\n' "$watch_inputs" | sed -n 's/^env //p')
     env | awk -v watched="$watched" '
         BEGIN { count = split(watched, names, "\n"); for (i = 1; i <= count; i++) seen[names[i]] }
         { name = $0; sub(/=.*/, "", name) }
@@ -1167,15 +1155,10 @@ build_identity() {
     fingerprint=$(printf '%s\n' "$identity" | sha256sum) || return 1
     printf 'identity-sha256 %s\n' "${fingerprint%% *}"
 }
-# What the dev-runtime build scripts asked Cargo to watch: env-changed for
-# variable names, or changed for paths. Outputs of earlier builds count too,
-# which only makes the check stricter. Cargo up to 1.99 keeps what a build
-# script printed in build/<package>-<hash>/output, and from 1.100 in
-# build/<package>/<hash>/run/stdout.
-build_script_watches() {
-    sed -n "s/^cargo::\{0,1\}rerun-if-$1=//p" "$build_dir"/dev-runtime/build/*/output \
-        "$build_dir"/dev-runtime/build/*/*/run/stdout 2>/dev/null |
-        LC_ALL=C sort -u
+# An unreadable or unfamiliar layout leaves freshness to Cargo.
+discover_watch_inputs() {
+    watch_inputs=$(printf '%s\n' "$build_metadata" |
+        /usr/bin/python3 -I -B "$root/scripts/cargo_build_layout.py" watch-inputs dev-runtime 2>/dev/null)
 }
 # Files the build read outside the checkout scan: the executables' dependency
 # lists from Cargo, absolute paths the build scripts watch (such as Git
@@ -1189,7 +1172,7 @@ outside_inputs() {
         ! grep -q '\\' "$dependencies" || return 1
         sed 's/^[^:]*://' "$dependencies" | tr ' ' '\n' | sed '/^$/d'
     done
-    build_script_watches changed | grep '^/' | sed 's/^/optional /'
+    printf '%s\n' "$watch_inputs" | sed -n 's/^path /optional /p'
     directory=$root
     while :; do
         printf 'optional %s/.cargo/config.toml\noptional %s/.cargo/config\n' \
@@ -1227,6 +1210,7 @@ products_current() {
     locate_products || return 1
     record=$(build_record)
     [ -f "$record" ] || return 1
+    discover_watch_inputs || return 1
     current=$(build_identity && built_executables 2>/dev/null) || return 1
     [ "$(cat "$record")" = "$current" ] || return 1
     changed=$(find "$root" \( -path "$root/target" -o -path "$root/.git" \
@@ -1276,7 +1260,7 @@ build_and_record() {
         rm -f -- "$started" "$replacement" "$built"
         return "$status"
     }
-    if build_identity >"$replacement" && cat -- "$built" >>"$replacement"; then
+    if builds_here && discover_watch_inputs && build_identity >"$replacement" && cat -- "$built" >>"$replacement"; then
         touch -r "$started" "$replacement"
         mv -f -- "$replacement" "$record"
     fi
