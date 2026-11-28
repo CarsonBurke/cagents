@@ -445,6 +445,8 @@ impl<'a> VirtualRows<'a> {
 thread_local! {
     /// How many text messages this thread has built a view of.
     pub(super) static TEXT_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many virtual row descriptors this thread has submitted to chat pane views.
+    static TRANSCRIPT_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Sets a gap's key apart from the key of the row it precedes.
@@ -3697,7 +3699,8 @@ impl Runtime {
             .selected_subagent
             .as_ref()
             .and_then(|id| snapshot.subagents.iter().find(|agent| &agent.id == id));
-        let anchors = Vec::new();
+        // Overscan can still build a pane after its transcript was hidden.
+        let show_transcript = self.is_visible();
         let transcript_part = crate::performance::ui_trace::part(
             crate::performance::ui_trace::Phase::View,
             "transcript",
@@ -3708,8 +3711,9 @@ impl Runtime {
             Unloaded::default()
         };
         let mut transcript = VirtualRows::new();
-        let mut selected_identity: Option<Element<'_, Message>> = None;
-        if let Some(agent) = selected {
+        let child_has_activity = selected
+            .is_some_and(|agent| self.closing_activity(transitioning, Some(agent)).is_some());
+        let selected_identity: Option<Element<'_, Message>> = selected.map(|agent| {
             // The selected tab already names the agent and marks how it
             // stands, and while it works the line closing its transcript
             // says what it is doing, so that is not said again here. Without
@@ -3717,9 +3721,8 @@ impl Runtime {
             // heading says how it stands in words. Beyond that is only what
             // the tab cannot hold: the task it was given, unless the tab
             // already shows it whole, and where it runs on which model.
-            let closing = self.closing_activity(transitioning, Some(agent)).is_some();
             let mut summary = Vec::with_capacity(3);
-            if !closing {
+            if !child_has_activity {
                 summary.push(
                     design::caption(self.native_child_status(agent).to_owned())
                         .class(cosmic::theme::Text::Default)
@@ -3781,14 +3784,14 @@ impl Runtime {
                     .into(),
                 );
             }
-            selected_identity = Some(
-                widget::row::with_children(identity)
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill)
-                    .into(),
-            );
-            if let Some(placeholder) = child_placeholder(agent, closing) {
+            widget::row::with_children(identity)
+                .spacing(space::XS)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into()
+        });
+        if let Some(agent) = selected.filter(|_| show_transcript) {
+            if let Some(placeholder) = child_placeholder(agent, child_has_activity) {
                 transcript.push(transcript_body(placeholder, target));
             }
             let mut gallery_rest = 0;
@@ -3985,7 +3988,7 @@ impl Runtime {
                     self.push_notice(&mut transcript, incident, reset_controls.as_ref());
                 }
             }
-        } else {
+        } else if show_transcript {
             // History the transcript cache holds is space the scrollbar
             // spans; only history the provider still has to send is asked
             // for with a control.
@@ -4144,7 +4147,9 @@ impl Runtime {
         // away with the turns it follows rather than holding a row above the
         // composer, and each change redraws this one row rather than adding
         // another.
-        if let Some((glyph, label)) = self.closing_activity(transitioning, selected) {
+        if show_transcript
+            && let Some((glyph, label)) = self.closing_activity(transitioning, selected)
+        {
             let failure = selected
                 .is_none()
                 .then(|| self.agent_failure_control())
@@ -4285,19 +4290,21 @@ impl Runtime {
         // moves inside the viewport instead: it is the room the first and
         // last rows rest at, and scrolled content passes through it.
         let transcript_index = content.len();
-        let transcript = widget::container(
-            widget::container(virtualized::column(transcript.children, Default::default()))
-                .padding(
-                    iced::Padding::new(step::GAP_M)
-                        .top(step::GAP_M + if transcript_index > 0 { space::S } else { 0.0 })
-                        .bottom(step::GAP_M + step::GAP_S)
-                        .right(step::GAP_M.max(transcript_clearance)),
-                )
-                .width(Length::Fill)
-                .max_width(super::layout::READING_COLUMN),
-        )
-        .center_x(Length::Fill);
-        let transcript_layer = if self.visible.load(Ordering::Relaxed) {
+        #[cfg(test)]
+        TRANSCRIPT_ROWS.with(|rows| rows.set(rows.get() + transcript.children.len()));
+        let transcript_layer = if show_transcript {
+            let transcript = widget::container(
+                widget::container(virtualized::column(transcript.children, Default::default()))
+                    .padding(
+                        iced::Padding::new(step::GAP_M)
+                            .top(step::GAP_M + if transcript_index > 0 { space::S } else { 0.0 })
+                            .bottom(step::GAP_M + step::GAP_S)
+                            .right(step::GAP_M.max(transcript_clearance)),
+                    )
+                    .width(Length::Fill)
+                    .max_width(super::layout::READING_COLUMN),
+            )
+            .center_x(Length::Fill);
             self.observe_selection_document();
             let bookmark = self.selection_bookmark();
             crate::ui_memory::gate(selection::transcript_virtualized(
@@ -4305,7 +4312,7 @@ impl Runtime {
                     transcript,
                     target,
                     self.selected_subagent.as_deref(),
-                    anchors,
+                    Vec::new(),
                     selected.is_some() || (!snapshot.has_later && self.paging().is_none()),
                     self.scroll_aliases(selected),
                     self.observed_scroll.clone(),

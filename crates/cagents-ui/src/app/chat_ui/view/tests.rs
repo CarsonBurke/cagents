@@ -14467,6 +14467,70 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
     }
 }
 
+#[test]
+fn overscan_skips_warm_parent_and_child_transcript_descriptors_until_reveal() {
+    let items = frame_cost::transcript(64);
+    let (runtime, handle) = frame_cost::live_runtime(&items);
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    let child = native_child_fixture();
+    let child_id = child.id.clone();
+    snapshot.subagents = vec![chat::Subagent {
+        items: items
+            .into_iter()
+            .map(|mut item| {
+                item.id = format!("child-{}", item.id);
+                Arc::new(item)
+            })
+            .collect(),
+        ..child
+    }];
+    handle.publish_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let describe = |runtime: &Runtime| {
+        let before = TRANSCRIPT_ROWS.with(std::cell::Cell::get);
+        drop(runtime.view(
+            None,
+            false,
+            true,
+            &shortcuts,
+            720.0,
+            0.0,
+            Place { branch: None },
+            true,
+            None,
+            Vec::new(),
+            true,
+        ));
+        TRANSCRIPT_ROWS.with(std::cell::Cell::get) - before
+    };
+    for selected in [None, Some(child_id)] {
+        drop(app.handle_chat_ui(Action::SelectSubagent(target, selected.clone())));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(runtime.selected_subagent, selected);
+        preparation::drain_fixture(runtime);
+        let visible = describe(runtime);
+        assert!(visible >= 64, "the shown transcript has prepared rows");
+
+        runtime.set_visible(false).unwrap();
+        assert!(
+            runtime.warm.is_some(),
+            "the pane still owns the prepared rows"
+        );
+        assert_eq!(describe(runtime), 0, "overscan skips the hidden body");
+
+        runtime.set_visible(true).unwrap();
+        preparation::drain_fixture(runtime);
+        assert_eq!(describe(runtime), visible, "reveal restores all rows");
+    }
+}
+
 /// A transcript row is kept for as long as its fingerprint holds, and it is
 /// built with the accent its links are drawn in. An accent change keeps the
 /// theme's darkness, so it has to change the fingerprint itself (#3583).
