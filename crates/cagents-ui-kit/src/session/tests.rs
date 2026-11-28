@@ -977,7 +977,10 @@ fn chained_terminal_retries_preserve_the_persisted_expected_identity() {
         IdentityReplacement {
             card_id,
             expected_terminal_id: original_id,
-            replacement: Replacement::Terminal(terminal(middle_id)),
+            replacement: Replacement::Terminal {
+                session: terminal(middle_id),
+                previous_output: Vec::new(),
+            },
         },
     );
     merge_identity_replacement(
@@ -985,7 +988,10 @@ fn chained_terminal_retries_preserve_the_persisted_expected_identity() {
         IdentityReplacement {
             card_id,
             expected_terminal_id: middle_id,
-            replacement: Replacement::Terminal(terminal(final_id)),
+            replacement: Replacement::Terminal {
+                session: terminal(final_id),
+                previous_output: Vec::new(),
+            },
         },
     );
 
