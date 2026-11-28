@@ -264,13 +264,22 @@ fn distinguish(profiles: &mut [Profile]) {
             profile.name = format!("{} ({})", profile.name, folder(&profile.database));
         }
     }
-    let mut seen = BTreeMap::<String, usize>::new();
+    // Reserve every base title before assigning numbers so a suffix cannot
+    // steal a title from a profile that appears later in discovery order.
+    let mut reserved: BTreeSet<_> = profiles.iter().map(Profile::title).collect();
+    let mut suffixes = BTreeMap::new();
     for profile in profiles.iter_mut() {
-        let count = seen.entry(profile.title()).or_default();
-        *count += 1;
-        if *count > 1 {
-            profile.name = format!("{} {count}", profile.name);
+        let title = profile.title();
+        let next = suffixes.entry(title.clone()).or_insert(1);
+        if *next == 1 {
+            *next = 2;
+            continue;
         }
+        while !reserved.insert(format!("{title} {next}")) {
+            *next += 1;
+        }
+        profile.name = format!("{} {next}", profile.name);
+        *next += 1;
     }
 }
 
@@ -556,6 +565,36 @@ mod tests {
                 "Chromium / Default",
                 "Firefox / default-release (new.default-release)",
                 "Firefox / default-release (old.default-release)",
+            ]
+        );
+    }
+
+    #[test]
+    fn profile_suffixes_skip_titles_already_in_use() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let legacy = home.join(".mozilla/firefox");
+        let xdg = home.join(".config/mozilla/firefox");
+        touch(&legacy, "work/cookies.sqlite");
+        touch(&xdg, "work/cookies.sqlite");
+        touch(&xdg, "named/cookies.sqlite");
+        fs::write(
+            legacy.join("profiles.ini"),
+            "[Profile0]\nName=Work\nIsRelative=1\nPath=work\n",
+        )
+        .unwrap();
+        fs::write(
+            xdg.join("profiles.ini"),
+            "[Profile0]\nName=Work\nIsRelative=1\nPath=work\n[Profile1]\nName=Work (work) 2\nIsRelative=1\nPath=named\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            titles(home),
+            [
+                "Firefox / Work (work)",
+                "Firefox / Work (work) 3",
+                "Firefox / Work (work) 2"
             ]
         );
     }
