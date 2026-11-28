@@ -54,7 +54,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::terminal_ipc::{DAEMON_BUSY, ProtocolError, ProtocolErrorCode};
+use crate::terminal_ipc::ProtocolError;
 
 #[derive(Debug, Default)]
 struct Counts {
@@ -309,7 +309,7 @@ impl Drop for Exclusive<'_> {
 
 /// The retryable refusal for an exclusive request the gate did not admit.
 pub(super) fn busy() -> ProtocolError {
-    ProtocolError::new(ProtocolErrorCode::Internal, DAEMON_BUSY, true)
+    ProtocolError::daemon_busy()
 }
 
 #[cfg(test)]
