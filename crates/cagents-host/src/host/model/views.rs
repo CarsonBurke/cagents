@@ -1482,7 +1482,7 @@ mod tests {
                 .apply(&ModelEdit::CreateChannel {
                     id,
                     repository: "/repo".into(),
-                    title: "view".into(),
+                    title: String::new(),
                     title_source: Default::default(),
                     checkout: None,
                 })
