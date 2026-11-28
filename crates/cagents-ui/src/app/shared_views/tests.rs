@@ -824,7 +824,7 @@ fn transferred_updates_cannot_acquire_missing_or_foreign_source_authority() {
             app.shared_views.source_bases.get_mut(&operation).unwrap().0 = uuid::Uuid::new_v4();
         }
         model.sequence += 1;
-        app.workspace_model = model.clone();
+        app.workspace_model = model.clone().into();
         drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
             scope: Scope::Channel(source),
             operation: Some(transfer),
@@ -986,7 +986,7 @@ fn a_source_conflict_refuses_session_intent_and_reissues_only_safe_presentation(
         if control == "foreign-watch-first" {
             // A preceding watcher must not redefine this operation's
             // captured logical source before its conflict reply arrives.
-            app.workspace_model = model.clone();
+            app.workspace_model = model.clone().into();
         }
         drop(
             app.apply_workspace_model_update(ModelUpdate::ViewConflicted {
@@ -2026,6 +2026,134 @@ fn list_historical_worktrees(app: &mut Cagents, model: &crate::workspace_model::
                 ));
         }
     }
+}
+
+#[test]
+fn unchanged_complete_saves_reuse_settlement_across_channel_navigation() {
+    let (mut app, model) = desktop_inventory_fixture();
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    for view in &model.views {
+        app.shared_views
+            .initialize(view.scope.clone(), view.panes.clone());
+    }
+    app.workspace_model = model.into();
+
+    app.persist();
+    assert!(app.shared_views.settled_publication.is_some());
+    let projected = app.shared_views.local_projection_count.get();
+    let channels: Vec<_> = app
+        .durable
+        .channels
+        .iter()
+        .take(3)
+        .map(|channel| channel.id)
+        .collect();
+    for channel in channels {
+        Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+        app.persist();
+    }
+    assert_eq!(app.shared_views.local_projection_count.get(), projected);
+    assert!(rx.try_recv().is_err());
+
+    // A held title leaves the pane settled until the next full save releases
+    // it. The card itself doesn't change during that release.
+    let card = app.durable.channels[3].cards[0];
+    app.card_state_mut(card).unwrap().title = "Fresh report".into();
+    app.reported_title_save.cards.insert(card);
+    app.save_workspace();
+    assert!(app.shared_views.settled_publication.is_some());
+    assert!(rx.try_recv().is_err());
+    app.persist();
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ModelEdit::ChangeView { change: Change::Update { pane, .. }, .. }
+            if pane.id == card && pane.title == "Fresh report"
+    ));
+
+    // Editing an overlay without modifying the card or canonical view must
+    // invalidate the proof too.
+    app.persist();
+    assert!(app.shared_views.settled_publication.is_some());
+    app.chrome_ui
+        .user_titles
+        .insert(card, "Pinned label".into());
+    app.persist();
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ModelEdit::ChangeView { change: Change::Update { pane, .. }, .. }
+            if pane.id == card && pane.user_title.as_deref() == Some("Pinned label")
+    ));
+}
+
+#[test]
+fn a_same_sequence_view_update_invalidates_settled_publication() {
+    let (mut app, channel, other, pane) = fixture();
+    let card = CardState {
+        id: pane.id,
+        generation: 0,
+        title: "Shell".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Terminal(attention_terminal_source()),
+    };
+    let pane = Pane::from_card(&card, None).unwrap();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(card);
+    durable.channels[0].cards.push(pane.id);
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+
+    let scope = Scope::Channel(channel);
+    let mut canonical = View::empty(scope.clone());
+    canonical.panes.push(pane.clone());
+    app.workspace_model.views = vec![canonical, View::empty(other)];
+    app.shared_views
+        .initialize(scope.clone(), vec![pane.clone()]);
+    app.shared_views
+        .initialize(Scope::Channel(other), Vec::new());
+    app.publish_view_changes();
+    assert!(app.shared_views.settled_publication.is_some());
+
+    let sequence = app.workspace_model.sequence;
+    let canonical = &mut app.workspace_model.views[0];
+    canonical.revision += 1;
+    canonical.panes[0].pending_terminal_start = true;
+    assert_eq!(app.workspace_model.sequence, sequence);
+    app.publish_view_changes();
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ModelEdit::ChangeView { change: Change::Update { pane: updated, .. }, .. }
+            if updated.id == pane.id && updated.pending_terminal_start
+    ));
+}
+
+#[test]
+fn new_active_scope_is_seeded_despite_settlement_of_every_discovered_scope() {
+    let (mut app, model) = desktop_inventory_fixture();
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    for view in &model.views {
+        app.shared_views
+            .initialize(view.scope.clone(), view.panes.clone());
+    }
+    app.workspace_model = model.into();
+    app.publish_view_changes();
+    assert!(app.shared_views.settled_publication.is_some());
+
+    // The repository is in the topology, but its main checkout isn't yet
+    // known as a root, listed in a view, or home to any unchanneled card.
+    let path = PathBuf::from("/repo");
+    let scope = Scope::Worktree {
+        repository: "/repo/.git".into(),
+        path: path.clone(),
+    };
+    app.active_workspace = Some(path);
+    app.publish_view_changes();
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        ModelEdit::SeedView { scope: seeded, panes, .. } if seeded == scope && panes.is_empty()
+    ));
 }
 
 /// #2872: a complete save projects the scopes it can publish to, not every
@@ -3402,10 +3530,10 @@ fn presentation_edge_uses_the_selected_projector_and_chrome_update_tail() {
             app.register_presence(id, Exposure::Offscreen, Residency::Cold);
         }
     }
-    while app.workspace_model.views.len() < 1_856 {
+    for index in app.workspace_model.views.len()..1_856 {
         app.workspace_model.views.push(View::empty(Scope::Worktree {
             repository: PathBuf::from("/repo/.git"),
-            path: PathBuf::from(format!("/repo/closed-{}", app.workspace_model.views.len())),
+            path: PathBuf::from(format!("/repo/closed-{index}")),
         }));
     }
     let managed = app
@@ -4451,7 +4579,7 @@ fn presentation_projection_matches_full_projection_and_preserves_unrelated_runti
     let (mut selected, source, _, pane) = presentation_fixture();
     let mut full = super::super::tests::context_inspector_test_app(false);
     full.durable = selected.durable.clone();
-    full.workspace_model = selected.workspace_model.clone();
+    full.workspace_model = selected.workspace_model.clone().into();
     full.sidebar_model.projects = selected.sidebar_model.projects.clone();
     full.workspace = Cagents::rebuild_workspace(&full.durable);
     full.shared_views.initialized = selected.shared_views.initialized.clone();
@@ -6064,7 +6192,7 @@ fn restored_model_only_shared_draft() -> (
     assert!(!saved.chat_drafts.contains_key(&card));
     assert!(!saved.chat_draft_attachments.contains_key(&card));
     let mut restored = chat_ui::tests::reload_draft_model_workspace(&saved);
-    restored.workspace_model = app.workspace_model.clone();
+    restored.workspace_model = app.workspace_model.clone().into();
     restored.active_workspace = Some(PathBuf::from("/repo"));
     assert!(restored.chat_awaiting_admission(card));
     let pane = Pane::from_card(restored.card_state(card).unwrap(), None).unwrap();
@@ -7001,7 +7129,7 @@ fn restored_unopened_terminal() -> (Cagents, CardId, uuid::Uuid) {
     let identity = app.workspace_model.identity;
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.terminal_starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_exposure(id, Exposure::Offscreen);
@@ -7033,7 +7161,7 @@ fn restored_window_local_terminal_held_for_registry_restores_as_saved_once_it_an
     let identity = app.workspace_model.identity;
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.terminal_starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hibernated);
@@ -7097,7 +7225,7 @@ fn restored_terminal_held_for_registry_restores_as_saved_once_it_is_unavailable(
     let identity = app.workspace_model.identity;
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.terminal_starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hibernated);
@@ -7218,7 +7346,7 @@ fn saved_terminal_listed_in_a_view_later_hydrates_as_shared() {
     let identity = app.workspace_model.identity;
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.terminal_starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hibernated);
@@ -7269,7 +7397,7 @@ fn restored_shared_terminal_held_for_registry_attaches_once_it_answers() {
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(identity);
     app.shared_views = State::for_workspace(&app.durable);
     app.shared_views.initialized.insert(Scope::Channel(a));
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.terminal_starts.lock().unwrap().clear();
     app.cards.insert(id, CardRuntime::Loading);
     app.set_residency(id, Residency::Hibernated);
@@ -8870,7 +8998,7 @@ fn a_kept_closed_pane_admitted_with_its_first_identity_obeys_the_stop() {
             let mut next = crate::app::tests::context_inspector_test_app(false);
             next.durable = saved.clone();
             next.workspace = Cagents::rebuild_workspace(&next.durable);
-            next.workspace_model = model.clone();
+            next.workspace_model = model.clone().into();
             next.shared_views.initialized = app.shared_views.initialized.clone();
             if with_draft {
                 next.chat_ui = super::super::chat_ui::State::with_drafts(HashMap::from([(

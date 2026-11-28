@@ -123,10 +123,11 @@ fn fixture_with(unsent: bool) -> Fixture {
         ordinal: home.creation_ordinal,
         checkout: None,
     });
+    let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
     app.workspace_model.views.push(View {
         scope: Scope::Channel(channel),
         revision: 7,
-        panes: vec![Pane::from_card(app.card_state(card).unwrap(), None).unwrap()],
+        panes: vec![pane],
         retired: vec![],
     });
     let panes = app.workspace_model.views[0].panes.clone();

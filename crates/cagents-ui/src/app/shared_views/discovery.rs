@@ -466,6 +466,19 @@ impl Cagents {
         projected
     }
 
+    /// A different active workspace only adds work if discovery did not
+    /// already offer its scope from a listed view, root or card.
+    pub(super) fn discovery_covers_active_workspace(&self) -> bool {
+        let discovery = &self.shared_views.discovery;
+        let (Some(topology), Some(worktrees)) = (&discovery.topology, &discovery.worktrees) else {
+            return false;
+        };
+        self.active_workspace
+            .as_deref()
+            .and_then(|path| topology.worktree_scope(path))
+            .is_none_or(|scope| worktrees.sources.contains_key(&scope))
+    }
+
     /// The topology revision, rebuilding the topology if the projects or the
     /// known roots differ from those it was built from.
     fn refresh_view_topology(&self, discovery: &mut ViewDiscovery) -> u64 {

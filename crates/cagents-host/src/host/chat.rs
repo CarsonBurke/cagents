@@ -26,6 +26,7 @@ mod owned_listener;
 pub(super) use owned_listener::{
     Roots as CodexListenerRoots, keep_legacy_listeners_fresh as keep_legacy_codex_listeners_fresh,
 };
+pub(super) mod inventory;
 mod paired_close;
 pub(in crate::host) mod pane_start;
 pub(super) mod queue_transfer;
@@ -2637,7 +2638,9 @@ fn start_publishing(
             .terminals
             .get_mut(&session.id)
             .ok_or_else(|| error("The proven source terminal no longer exists"))?;
-        record.session.resume_hint = hint;
+        if record.set_resume_hint(hint.as_deref()) {
+            state.inventory_generation += 1;
+        }
     }
     // A Codex TUI remains live while its native view is detached. Switching
     // that proven source back is an attachment, never a second daemon writer.
@@ -5142,6 +5145,9 @@ fn process_inner(
             Ok(ServerResponse::ChatListed {
                 sessions: chat_list_inventory(&state),
             })
+        }
+        ClientRequest::ChatListPage { receipt, offset } => {
+            inventory::read(host, client, receipt, offset)
         }
         ClientRequest::ChatStartInPane {
             pane,

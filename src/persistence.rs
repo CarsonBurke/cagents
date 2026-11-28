@@ -1816,7 +1816,7 @@ impl StateStore {
         let mut state = WorkspaceState {
             id: copy.workspace,
             channels: manifest.channels,
-            card_scopes: manifest.card_scopes,
+            card_scopes: manifest.card_scopes.into(),
             ..WorkspaceState::default()
         };
         copy.project(&mut state)?;
@@ -2357,7 +2357,7 @@ impl StateStore {
             project_order: manifest.project_order,
             channels: manifest.channels,
             active_channel: manifest.active_channel,
-            card_scopes: manifest.card_scopes,
+            card_scopes: manifest.card_scopes.into(),
             chat_drafts: manifest.chat_drafts,
             chat_draft_attachments: manifest.chat_draft_attachments,
             chat_draft_models: manifest.chat_draft_models,
@@ -4896,17 +4896,24 @@ fn save_workspace_transaction(
         let expected = base.cards.get(&card.id).copied().unwrap_or(0);
         let unreadable;
         let mut stored = existing.get(&card.id);
-        if let Some(row) = stored
-            && offered_cards
+        if let Some(row) = stored {
+            let failed_restore = offered_cards
                 .unrestored
                 .get(&card.id)
-                .is_some_and(|unrestored| unrestored.holds(state.id, row))
-        {
-            unreadable = ExistingCard {
-                unreadable: true,
-                ..*row
-            };
-            stored = Some(&unreadable);
+                .is_some_and(|unrestored| unrestored.holds(state.id, row));
+            // Retry the legacy row only for an open projection or an explicit
+            // close of that projection before its first save.
+            let repairs_absence = row.snapshot_absence
+                && (card.existence.is_open() || is_explicit_close(&card.existence))
+                && snapshot_payload_is_unreadable(transaction, card.id, row)
+                    .map_err(|error| error.in_card(card.id))?;
+            if failed_restore || repairs_absence {
+                unreadable = ExistingCard {
+                    unreadable: true,
+                    ..*row
+                };
+                stored = Some(&unreadable);
+            }
         }
         let generation = if card.existence.is_open() {
             save_open_card(
@@ -4970,7 +4977,7 @@ fn save_workspace_transaction(
             tombstone: Tombstone {
                 operation_id: None,
                 closed_at_unix_ms: timestamp,
-                reason: Some("absent from a newer workspace snapshot".into()),
+                reason: Some(SNAPSHOT_ABSENCE_REASON.into()),
             },
         };
         let generation = tombstone_card(transaction, *card_id, stored, &tombstone, timestamp)?;
@@ -5201,6 +5208,7 @@ fn save_card(
     if let Some(stored) = stored {
         if stored.existence == StoredExistence::Closed
             && !matches!(card.existence, Existence::Closed { .. })
+            && !(card.existence.is_open() && stored.snapshot_absence && stored.unreadable)
         {
             return Err(StoreError::InvalidState(Violation::new(
                 CARD_RESURRECTION,
@@ -5354,6 +5362,15 @@ fn save_closed_card(
                 "storage refused a closed card's final content; storing its tombstone alone"
             );
             let generation = match stored {
+                Some(stored)
+                    if stored.snapshot_absence
+                        && stored.unreadable
+                        && is_explicit_close(&card.existence) =>
+                {
+                    // The user closed the projection before it could repair
+                    // this row. A later offer must respect that close.
+                    write_card_tombstone(transaction, card.id, stored, &card.existence, timestamp)?
+                }
                 Some(stored) => {
                     tombstone_card(transaction, card.id, stored, &card.existence, timestamp)?
                 }
@@ -5394,6 +5411,50 @@ fn save_closed_card(
     }
 }
 
+const SNAPSHOT_ABSENCE_REASON: &str = "absent from a newer workspace snapshot";
+
+fn is_snapshot_absence(existence: &Existence) -> bool {
+    matches!(
+        existence,
+        Existence::Closed { tombstone }
+            if tombstone.operation_id.is_none()
+                && tombstone.reason.as_deref() == Some(SNAPSHOT_ABSENCE_REASON)
+    )
+}
+
+fn is_explicit_close(existence: &Existence) -> bool {
+    matches!(existence, Existence::Closed { .. }) && !is_snapshot_absence(existence)
+}
+
+/// Before restore failures were tracked per card, a save mistook an omitted
+/// unreadable row for a close. Confirm the payload failure in the transaction
+/// accepting an offer over that exact legacy row.
+fn snapshot_payload_is_unreadable(
+    transaction: &Transaction<'_>,
+    card: CardId,
+    stored: &ExistingCard,
+) -> Result<bool> {
+    // An archived terminal has already transferred its resource ownership.
+    if stored.kind == PersistedCardKind::Terminal && stored.has_content {
+        return Ok(false);
+    }
+    let content = transaction
+        .prepare_cached("SELECT content_json FROM cards WHERE card_id = ?1")?
+        .query_row(
+            [card.to_string()],
+            |row| Ok(row.get::<_, Option<String>>(0)),
+        )?;
+    let decoded = content.map_err(StoreError::from).and_then(|content| {
+        load_card_kind(transaction, card, stored.kind, false, content.as_deref())
+    });
+    match decoded {
+        Err(StoreError::CorruptRow { .. } | StoreError::InvalidUuid { .. })
+        | Err(StoreError::Sqlite(rusqlite::Error::FromSqlConversionFailure(..))) => Ok(true),
+        Ok(_) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Stores `tombstone` over the card row storage holds, leaving its content,
 /// and returns the card's generation afterwards. A card storage already holds
 /// closed stays as it is.
@@ -5407,6 +5468,16 @@ fn tombstone_card(
     if !stored.existence.is_open() {
         return Ok(stored.generation);
     }
+    write_card_tombstone(transaction, card, stored, tombstone, timestamp)
+}
+
+fn write_card_tombstone(
+    transaction: &Transaction<'_>,
+    card: CardId,
+    stored: &ExistingCard,
+    tombstone: &Existence,
+    timestamp: i64,
+) -> Result<u64> {
     let generation = next_generation(stored.generation, "card", card)?;
     transaction
         .prepare_cached(TOMBSTONE_CARD)?
@@ -5467,8 +5538,11 @@ fn validate_card_conversion(
             }
         }
         (PersistedCardKind::Chat, CardKind::Terminal(terminal)) => {
-            let Some(session) = stored_chat_session(transaction, card.id, previous)? else {
-                return Ok(());
+            let content = stored_chat_content(transaction, card.id)?;
+            let Some(session) =
+                checked_content::<crate::chat::Session>(card.id, "chat card", &content, previous)?
+            else {
+                return recover_unreadable_chat_handoff(transaction, card.id, &content, terminal);
             };
             let proof = terminal.continuity.live_proof();
             let reattach = session.launch.provider == crate::agent::Provider::Codex
@@ -5495,30 +5569,114 @@ fn validate_card_conversion(
                 return Err(invalid());
             }
             if terminal.id != session.id {
-                let owned: Option<String> = transaction
-                    .query_row(
-                        "SELECT card_id FROM terminal_recipes WHERE terminal_id = ?1",
-                        [terminal.id.to_string()],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if owned.is_some() {
-                    return Err(invalid());
-                }
-                // Move the terminal key and its transcript metadata together.
-                // Deferral preserves offsets instead of deleting transcript evidence.
-                transaction.pragma_update(None, "defer_foreign_keys", true)?;
-                transaction.execute(
-                    "UPDATE terminal_recipes SET terminal_id = ?1 WHERE card_id = ?2 AND terminal_id = ?3",
-                    params![terminal.id.to_string(), card.id.to_string(), session.id.to_string()],
-                )?;
-                transaction.execute(
-                    "UPDATE transcript_metadata SET terminal_id = ?1 WHERE terminal_id = ?2",
-                    params![terminal.id.to_string(), session.id.to_string()],
-                )?;
+                rekey_terminal_handoff(transaction, card.id, session.id, terminal.id)?;
             }
         }
         _ => return Err(invalid()),
+    }
+    Ok(())
+}
+
+/// The source and exact resume can still be readable when an unrelated field,
+/// such as a newer continuity variant, prevents decoding the full chat.
+fn recover_unreadable_chat_handoff(
+    transaction: &Transaction<'_>,
+    card: CardId,
+    content: &[u8],
+    terminal: &TerminalSession,
+) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct ChatSource {
+        id: TerminalId,
+        launch: crate::chat::Launch,
+        terminal: Option<SourceTerminal>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SourceTerminal {
+        id: TerminalId,
+        transcript_path: Option<PathBuf>,
+    }
+
+    let Ok(ChatSource {
+        id,
+        launch,
+        terminal: Some(source),
+    }) = serde_json::from_slice(content)
+    else {
+        return Ok(());
+    };
+    if id == terminal.id
+        || id != source.id
+        || source.transcript_path != terminal.transcript_path
+        || !launch.resumes_in_terminal(&terminal.launch)
+    {
+        return Ok(());
+    }
+    // The readable part of the chat must name exactly the source the
+    // normalized rows still hold, including the transcript the rekey moves.
+    let path = transaction
+        .query_row(
+            "SELECT m.path_json FROM terminal_recipes r
+             LEFT JOIN transcript_metadata m ON m.terminal_id = r.terminal_id
+             WHERE r.card_id = ?1 AND r.terminal_id = ?2",
+            params![card.to_string(), id.to_string()],
+            |row| match row.get_ref(0)? {
+                rusqlite::types::ValueRef::Null => Ok(None),
+                _ => column_bytes(row, 0).map(Some),
+            },
+        )
+        .optional()?;
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let path = path
+        .as_deref()
+        .map(serde_json::from_slice::<PathBuf>)
+        .transpose();
+    if path
+        .as_ref()
+        .is_ok_and(|path| *path == source.transcript_path)
+    {
+        rekey_terminal_handoff(transaction, card, id, terminal.id)?;
+    }
+    // If any evidence is absent, the regular payload identity check still
+    // refuses a different terminal ID.
+    Ok(())
+}
+
+fn rekey_terminal_handoff(
+    transaction: &Transaction<'_>,
+    card: CardId,
+    source: TerminalId,
+    destination: TerminalId,
+) -> Result<()> {
+    let owned: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM terminal_recipes WHERE terminal_id = ?1)",
+        [destination.to_string()],
+        |row| row.get(0),
+    )?;
+    if owned {
+        return Err(invalid_state!(
+            "card {card} has an invalid chat/terminal conversion"
+        ));
+    }
+    // Move the terminal key and its transcript metadata together.
+    // Deferral preserves offsets instead of deleting transcript evidence.
+    transaction.pragma_update(None, "defer_foreign_keys", true)?;
+    let moved = transaction.execute(
+        "UPDATE terminal_recipes SET terminal_id = ?1 WHERE card_id = ?2 AND terminal_id = ?3",
+        params![
+            destination.to_string(),
+            card.to_string(),
+            source.to_string()
+        ],
+    )?;
+    if moved == 1 {
+        transaction.execute(
+            "UPDATE transcript_metadata SET terminal_id = ?1 WHERE terminal_id = ?2",
+            params![destination.to_string(), source.to_string()],
+        )?;
     }
     Ok(())
 }
@@ -5602,7 +5760,12 @@ fn stored_chat_session(
     card: CardId,
     previous: &ExistingCard,
 ) -> Result<Option<crate::chat::Session>> {
-    let content = transaction.query_row(
+    let content = stored_chat_content(transaction, card)?;
+    checked_content(card, "chat card", &content, previous)
+}
+
+fn stored_chat_content(transaction: &Transaction<'_>, card: CardId) -> Result<Vec<u8>> {
+    Ok(transaction.query_row(
         "SELECT content_json FROM cards WHERE card_id = ?1",
         [card.to_string()],
         // A missing payload is as undecodable as a malformed one.
@@ -5610,8 +5773,7 @@ fn stored_chat_session(
             rusqlite::types::ValueRef::Null => Ok(Vec::new()),
             _ => column_bytes(row, 0),
         },
-    )?;
-    checked_content(card, "chat card", &content, previous)
+    )?)
 }
 
 /// Decodes stored content that a write of `card` is checked against.
@@ -6421,6 +6583,8 @@ const OPEN_EXISTENCE_JSON: &str = "\"open\"";
 struct ExistingCard {
     kind: PersistedCardKind,
     existence: StoredExistence,
+    /// Closed by the snapshot's omission rule, without a close operation.
+    snapshot_absence: bool,
     generation: u64,
     /// Whether the row holds `content_json`. A terminal row that does holds the
     /// archived descriptor of a terminal another card has taken over.
@@ -6457,12 +6621,18 @@ fn existing_cards(
     })?;
     let mut cards = BTreeMap::new();
     for row in rows {
-        let (id, kind, existence, generation, content_hash, has_content) = row?;
+        let (id, kind, existence_json, generation, content_hash, has_content) = row?;
+        let existence = StoredExistence::parse(&existence_json)?;
+        let snapshot_absence = existence == StoredExistence::Closed
+            && existence_json.contains(SNAPSHOT_ABSENCE_REASON)
+            && from_json("card existence", &existence_json)
+                .is_ok_and(|state| is_snapshot_absence(&state));
         cards.insert(
             parse_id("card", &id)?,
             ExistingCard {
                 kind: PersistedCardKind::parse(&kind)?,
-                existence: StoredExistence::parse(&existence)?,
+                existence,
+                snapshot_absence,
                 generation: i64_to_u64(generation, "card generation")?,
                 has_content,
                 content_hash,
@@ -6746,23 +6916,49 @@ fn load_card_connection(
     let Some((generation, title, width, existence, kind, content)) = row else {
         return Ok(None);
     };
-    let kind = match PersistedCardKind::parse(&kind)? {
-        PersistedCardKind::Terminal
-            if content.is_some()
-                && matches!(
-                    from_json::<Existence>("card existence", &existence)?,
-                    Existence::Closed { .. }
-                ) =>
-        {
-            CardKind::Terminal(from_json("archived terminal", content.as_deref().unwrap())?)
+    let existence = from_json("card existence", &existence)?;
+    let archived = matches!(existence, Existence::Closed { .. }) && content.is_some();
+    let kind = load_card_kind(
+        connection,
+        id,
+        PersistedCardKind::parse(&kind)?,
+        archived,
+        content.as_deref(),
+    )?;
+    let kind = match kind {
+        CardKind::Terminal(mut terminal) if !archived => {
+            terminal.continuity =
+                continuity_for_restore(terminal.continuity, &terminal.launch, current_boot, proof);
+            CardKind::Terminal(terminal)
         }
-        PersistedCardKind::Terminal => {
-            CardKind::Terminal(load_terminal(connection, id, current_boot, proof)?)
-        }
+        kind => kind,
+    };
+    Ok(Some(CardState {
+        id,
+        generation: i64_to_u64(generation, "card generation")?,
+        title,
+        width_fraction: width as f32,
+        existence,
+        kind,
+    }))
+}
+
+fn load_card_kind(
+    connection: &Connection,
+    id: CardId,
+    kind: PersistedCardKind,
+    archived: bool,
+    content: Option<&str>,
+) -> Result<CardKind> {
+    Ok(match kind {
+        PersistedCardKind::Terminal => CardKind::Terminal(match content.filter(|_| archived) {
+            Some(content) => from_json("archived terminal", content)?,
+            None => load_terminal_record(connection, id)?,
+        }),
         PersistedCardKind::Chat => {
             let session: crate::chat::Session = from_json(
                 "chat card",
-                content.as_deref().ok_or_else(|| {
+                content.ok_or_else(|| {
                     StoreError::corrupt_row(format!("chat card {id}"), "missing payload")
                 })?,
             )?;
@@ -6777,13 +6973,13 @@ fn load_card_connection(
         PersistedCardKind::Browser => CardKind::Browser(load_browser(connection, id)?),
         PersistedCardKind::PullRequests => CardKind::PullRequests(from_json(
             "pull request card",
-            content.as_deref().ok_or_else(|| {
+            content.ok_or_else(|| {
                 StoreError::corrupt_row(format!("pull request card {id}"), "missing payload")
             })?,
         )?),
         PersistedCardKind::Repository => CardKind::Repository(from_json(
             "repository card",
-            content.as_deref().ok_or_else(|| {
+            content.ok_or_else(|| {
                 StoreError::corrupt_row(format!("repository card {id}"), "missing payload")
             })?,
         )?),
@@ -6791,28 +6987,7 @@ fn load_card_connection(
         PersistedCardKind::Accounts => CardKind::Accounts,
         PersistedCardKind::Automations => CardKind::Automations,
         PersistedCardKind::Work => CardKind::Work,
-    };
-
-    Ok(Some(CardState {
-        id,
-        generation: i64_to_u64(generation, "card generation")?,
-        title,
-        width_fraction: width as f32,
-        existence: from_json("card existence", &existence)?,
-        kind,
-    }))
-}
-
-fn load_terminal(
-    connection: &Connection,
-    card_id: CardId,
-    current_boot: &BootId,
-    proof: Option<&HostSessionProof>,
-) -> Result<TerminalSession> {
-    let mut terminal = load_terminal_record(connection, card_id)?;
-    terminal.continuity =
-        continuity_for_restore(terminal.continuity, &terminal.launch, current_boot, proof);
-    Ok(terminal)
+    })
 }
 
 fn load_terminal_record(connection: &Connection, card_id: CardId) -> Result<TerminalSession> {
@@ -7389,7 +7564,7 @@ mod tests {
             project_order: Vec::new(),
             channels: Vec::new(),
             active_channel: None,
-            card_scopes: HashMap::new(),
+            card_scopes: Default::default(),
             chat_drafts: HashMap::new(),
             chat_draft_attachments: HashMap::new(),
             chat_draft_models: HashMap::new(),
@@ -14937,6 +15112,168 @@ mod tests {
         assert_eq!(card.kind, broken.kind);
     }
 
+    #[test]
+    fn a_projected_copy_repairs_only_an_unreadable_snapshot_tombstone() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("state.sqlite3");
+        let boot_id = boot("boot-a");
+        let store = StateStore::open(&path, boot_id.clone()).unwrap();
+        let mut workspace = workspace_with_terminal(&boot_id);
+        let card = workspace.cards[0].id;
+        let CardKind::Terminal(terminal) = &mut workspace.cards[0].kind else {
+            unreachable!()
+        };
+        terminal.continuity = TerminalContinuity::RelaunchAvailable {
+            recipe: terminal.launch.clone(),
+            last_exit: None,
+        };
+        let mut lane = SaveLane::default();
+        lane.save(&store, &workspace).unwrap();
+
+        // Recreate the older save: an omitted card gets a tombstone, with
+        // its unreadable payload left in place.
+        let mut omitted = workspace.clone();
+        omitted.cards.clear();
+        omitted.focused = None;
+        let connection = Connection::open(&path).unwrap();
+        let set_continuity = |json: &str| {
+            connection
+                .execute("UPDATE terminal_recipes SET continuity_json = ?1", [json])
+                .unwrap();
+        };
+        let continuity: String = connection
+            .query_row("SELECT continuity_json FROM terminal_recipes", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        set_continuity(r#"{"state":"newer"}"#);
+        lane.save(&store, &omitted).unwrap();
+        let tombstoned = stored_card_row(&store, card);
+        let snapshot_closed: String = connection
+            .query_row("SELECT existence_json FROM cards", [], |row| row.get(0))
+            .unwrap();
+
+        // A readable payload, an explicit close, and a close with operation
+        // evidence must all remain closed even if the view still offers them.
+        let set_tombstone = |operation_id, reason: &str| {
+            let existence = Existence::Closed {
+                tombstone: Tombstone {
+                    operation_id,
+                    closed_at_unix_ms: 1,
+                    reason: Some(reason.into()),
+                },
+            };
+            connection
+                .execute(
+                    "UPDATE cards SET existence_json = ?1",
+                    [to_json(&existence).unwrap()],
+                )
+                .unwrap();
+        };
+        set_continuity(&continuity);
+        let refusal = card_refusal(lane.save(&store, &workspace), card);
+        assert!(refusal.resurrects_closed_card());
+        set_continuity(r#"{"state":"newer"}"#);
+        for (operation, reason) in [
+            (None, "closed by user"),
+            (Some(OperationId::new()), SNAPSHOT_ABSENCE_REASON),
+        ] {
+            set_tombstone(operation, reason);
+            let refusal = card_refusal(lane.save(&store, &workspace), card);
+            assert!(refusal.resurrects_closed_card());
+        }
+        assert_eq!(stored_card_row(&store, card), tombstoned);
+        connection
+            .execute("UPDATE cards SET existence_json = ?1", [snapshot_closed])
+            .unwrap();
+
+        // Simulate the first projected copy after a restart. Even eligible
+        // repairs must respect a stale base, which the writer can rebase.
+        drop(store);
+        let store = StateStore::open(&path, boot_id).unwrap();
+        let restored = store
+            .load_workspace_restored(workspace.id, None)
+            .unwrap()
+            .unwrap();
+        assert!(restored.state.cards.is_empty());
+        assert!(restored.warnings.is_empty());
+        let mut stale = SaveLane {
+            workspace: restored.state.generation,
+            cards: BTreeMap::new(),
+        };
+        assert!(matches!(
+            stale.save(&store, &workspace),
+            Err(StoreError::StaleGeneration { expected: 0, actual, .. })
+                if actual == lane.cards[&card]
+        ));
+        assert_eq!(stored_card_row(&store, card), tombstoned);
+
+        let repaired = lane.save(&store, &workspace).unwrap();
+        assert!(repaired.refused.is_empty(), "{:?}", repaired.refused);
+        assert_eq!(
+            repaired.card_generations[&card],
+            u64::try_from(tombstoned.0).unwrap() + 1
+        );
+        let settled = lane.save(&store, &workspace).unwrap();
+        assert!(settled.refused.is_empty(), "{:?}", settled.refused);
+        assert_eq!(settled.card_generations, repaired.card_generations);
+        let restored = store
+            .load_workspace_restored(workspace.id, None)
+            .unwrap()
+            .unwrap();
+        assert!(restored.state.cards[0].existence.is_open());
+        assert_eq!(restored.state.cards[0].kind, workspace.cards[0].kind);
+    }
+
+    #[test]
+    fn a_close_before_repair_settles_an_unreadable_snapshot_tombstone() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("state.sqlite3");
+        let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+        let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Claude);
+        let card = workspace.cards[0].id;
+        let source = *chat.terminal.clone().unwrap();
+        let mut lane = SaveLane::default();
+        lane.save(&store, &workspace).unwrap();
+        workspace.cards[0].kind = CardKind::Chat(chat);
+        lane.save(&store, &workspace).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE cards SET content_json = 'unreadable'", [])
+            .unwrap();
+        let mut omitted = workspace.clone();
+        omitted.cards.clear();
+        omitted.focused = None;
+        lane.save(&store, &omitted).unwrap();
+
+        // This terminal cannot prove the original chat's handoff, but closing
+        // the projected card still has to settle the user's close.
+        let projected = CardKind::Terminal(TerminalSession {
+            id: TerminalId::new(),
+            ..source
+        });
+        workspace.cards[0].kind = projected;
+        let mut closed = workspace.clone();
+        let existence = Existence::Closed {
+            tombstone: Tombstone {
+                operation_id: Some(OperationId::new()),
+                closed_at_unix_ms: 42,
+                reason: Some("closed by user".into()),
+            },
+        };
+        closed.cards[0].existence = existence.clone();
+        closed.focused = None;
+        let before = lane.cards[&card];
+        let commit = lane.save(&store, &closed).unwrap();
+        assert_eq!(commit.card_generations[&card], before + 1);
+        let manifest = store
+            .load_workspace_manifest(workspace.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.cards[0].existence, existence);
+        assert!(card_refusal(lane.save(&store, &workspace), card).resurrects_closed_card());
+    }
+
     /// A chat card whose stored conversation does not decode holds no identity
     /// to compare a copy of the card with. The copy a shared view projects
     /// replaces it, rather than failing the whole window's save.
@@ -15009,6 +15346,151 @@ mod tests {
             .find(|card| card.id == lost.id)
             .expect("the replaced conversation restores");
         assert_eq!(card.kind, lost.kind);
+    }
+
+    #[test]
+    fn an_unreadable_chat_handoff_requires_the_exact_source_and_preserves_transcript_offsets() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("state.sqlite3");
+        let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Claude);
+        let store = StateStore::open(&path, boot("chat-boot")).unwrap();
+        let card = workspace.cards[0].id;
+        let source = *chat.terminal.clone().unwrap();
+        let mut alias = workspace_with_terminal(&boot("chat-boot")).cards[0].clone();
+        let CardKind::Terminal(alias_terminal) = &alias.kind else {
+            unreachable!()
+        };
+        let terminal_to_adopt = alias_terminal.id;
+        workspace.cards.push(alias.clone());
+        let mut lane = SaveLane::default();
+        lane.save(&store, &workspace).unwrap();
+        workspace.cards[0].kind = CardKind::Chat(chat.clone());
+        lane.save(&store, &workspace).unwrap();
+        store
+            .save_transcript_metadata(
+                source.id,
+                &TranscriptMetadata {
+                    path: source.transcript_path.clone().unwrap(),
+                    byte_len: 400,
+                    durable_offset: 300,
+                    updated_at_unix_ms: 1,
+                    location: None,
+                },
+                0,
+            )
+            .unwrap();
+
+        let mut unreadable = serde_json::to_value(&chat).unwrap();
+        unreadable["native_continuity"] = serde_json::json!("NewerContinuity");
+        let connection = Connection::open(&path).unwrap();
+        let set_chat = |content: &Value| {
+            connection
+                .execute(
+                    "UPDATE cards SET content_json = ?1 WHERE card_id = ?2",
+                    params![content.to_string(), card.to_string()],
+                )
+                .unwrap();
+        };
+        set_chat(&unreadable);
+        let restored = store
+            .load_workspace_restored(workspace.id, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.unrestored[&card], lane.cards[&card]);
+
+        let launch = chat.launch.terminal_recipe().unwrap();
+        let terminal = TerminalSession {
+            id: TerminalId::new(),
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe: launch.clone(),
+                last_exit: None,
+            },
+            launch,
+            ..source.clone()
+        };
+        workspace.cards[0].kind = CardKind::Terminal(terminal.clone());
+        let original = stored_card_row(&store, card);
+        let mut wrong_source = unreadable.clone();
+        wrong_source["terminal"]["id"] = serde_json::json!(TerminalId::new());
+        set_chat(&wrong_source);
+        assert!(
+            card_refusal(lane.save(&store, &workspace), card)
+                .to_string()
+                .contains("cannot replace stable terminal_id")
+        );
+        set_chat(&unreadable);
+        let mut unrelated = terminal.clone();
+        unrelated.launch.arguments.push("unrelated".into());
+        workspace.cards[0].kind = CardKind::Terminal(unrelated);
+        assert!(
+            card_refusal(lane.save(&store, &workspace), card)
+                .to_string()
+                .contains("cannot replace stable terminal_id")
+        );
+        assert_eq!(stored_card_row(&store, card), original);
+        assert!(
+            store
+                .load_transcript_metadata(terminal.id)
+                .unwrap()
+                .is_none()
+        );
+
+        let mut canonical = alias.clone();
+        canonical.id = CardId::new();
+        alias.existence = Existence::Closed {
+            tombstone: Tombstone {
+                operation_id: None,
+                closed_at_unix_ms: 42,
+                reason: Some("adopted by canonical pane".into()),
+            },
+        };
+        let adoption = TerminalPaneAdoption {
+            alias: alias.id,
+            canonical: canonical.id,
+            terminal: terminal_to_adopt,
+        };
+        workspace.cards[1] = alias;
+        workspace.cards.push(canonical);
+        let base = SnapshotBase {
+            workspace: lane.workspace,
+            cards: &lane.cards,
+        };
+        let refused = store
+            .save_workspace_with_terminal_adoptions(&workspace, base, &[adoption])
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("cannot replace stable terminal_id")
+        );
+        assert!(
+            store
+                .load_card(adoption.alias, None)
+                .unwrap()
+                .unwrap()
+                .existence
+                .is_open()
+        );
+        assert!(store.load_card(adoption.canonical, None).unwrap().is_none());
+
+        workspace.cards[0].kind = CardKind::Terminal(terminal.clone());
+        let commit = store
+            .save_workspace_with_terminal_adoptions(&workspace, base, &[adoption])
+            .unwrap();
+        assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+        assert!(store.load_transcript_metadata(source.id).unwrap().is_none());
+        let (generation, metadata) = store
+            .load_transcript_metadata(terminal.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(generation, 1);
+        assert_eq!(metadata.byte_len, 400);
+        assert_eq!(metadata.durable_offset, 300);
+        assert_eq!(Some(metadata.path), terminal.transcript_path);
+        assert_eq!(
+            store.load_card(card, None).unwrap().unwrap().kind,
+            CardKind::Terminal(terminal)
+        );
     }
 
     /// What a conversation offered over an unreadable terminal row is checked

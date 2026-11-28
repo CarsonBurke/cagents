@@ -145,8 +145,10 @@ admit() {
     while IFS= read -r earlier; do
         [[ $earlier =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
         version_after "$version" "${earlier#v}" || continue
-        repository_git merge-base --is-ancestor "refs/tags/$earlier" "$sha" 2>/dev/null \
-            || fail "the published $earlier is not in $tag's history here; fetch the release tags"
+        # A release from a maintenance branch is outside this one's history,
+        # but its builds read this release all the same.
+        repository_git rev-parse --quiet --verify "refs/tags/$earlier^{commit}" >/dev/null \
+            || fail "the published $earlier is not in this checkout; fetch the release tags"
         repository_git cat-file -e "$earlier:src/update/release-keys.pub" 2>/dev/null || continue
         [[ $(generation_at "$earlier") == "$generation" ]] && readers+=("$earlier")
     done <<< "$published"

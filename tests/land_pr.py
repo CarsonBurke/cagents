@@ -227,6 +227,32 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.remote_head(), head)
         self.assertIn("landed #7", self.output)
 
+    def test_expected_head_refuses_a_push_since_review_before_checking_ci(self):
+        reviewed = self.remote_head()
+        current = self.commit("follow-up after review")
+        self.git(self.repo, "push", "-q", "origin", "feature")
+        self.assertEqual(self.run_land("--expect-head", reviewed), land.HEAD_MOVED, self.output)
+        self.assertIn(reviewed[:12], self.output)
+        self.assertIn(current[:12], self.output)
+        self.assertFalse((self.root / "status-calls").exists())
+        self.assertIsNone(self.merged())
+
+    def test_expected_head_stays_fixed_when_github_reports_a_conflict(self):
+        head = self.remote_head()
+        self.advance_main("unrelated.txt", "x\n")
+        self.status({"mergeable": "CONFLICTING", "dirty": True}, {})
+        self.assertEqual(self.run_land("--expect-head", head), 0, self.output)
+        self.assertEqual(self.remote_head(), head)
+        self.assertEqual(self.merge_attempts(), [head])
+
+    def test_expected_head_stays_fixed_when_main_moves_during_the_merge(self):
+        head = self.remote_head()
+        self.advance_main("unrelated.txt", "x\n")
+        (self.root / "merge-errors.json").write_text(json.dumps([{"error": self.BASE_MOVED, "dirty": True}]))
+        self.assertEqual(self.run_land("--expect-head", head), 0, self.output)
+        self.assertEqual(self.remote_head(), head)
+        self.assertEqual(self.merge_attempts(), [head, head])
+
     def squash_onto_moved_main(self):
         """Squash with `reset --soft` onto a main that moved since the branch began.
 

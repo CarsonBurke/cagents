@@ -793,10 +793,67 @@ fn an_edit_rebases_only_a_typed_precondition_refusal() {
         ),
     ] {
         let result = apply_delta_guarded::<()>(&mut registry, &edit, None, |_, _| Err(failure));
-        let refusal = result.err().expect("the edit was refused");
+        let refusal = result.expect_err("the edit was refused");
         assert_eq!(refusal.code, code);
         assert_eq!(refusal.message, Registry::VIEW_SOURCE_CONFLICT);
         assert_eq!(refusal.retryable, retryable);
         assert!(registry.model().unwrap().projects.is_empty());
     }
+}
+
+#[test]
+fn a_confirmed_project_close_uses_the_key_even_if_it_now_resolves_elsewhere() {
+    let (directory, host, _) = fixture();
+    let stored = directory.path().join("missing-project");
+    let other = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("other-project");
+    std::fs::create_dir(&other).unwrap();
+    let mut channels = Vec::new();
+    for repository in [&stored, &other] {
+        process_request(
+            &host,
+            1,
+            ClientRequest::EditWorkspaceModel {
+                edit: open_project(repository),
+            },
+        )
+        .unwrap();
+        let id = crate::model::ChannelId::new();
+        process_request(
+            &host,
+            1,
+            ClientRequest::EditWorkspaceModel {
+                edit: ModelEdit::CreateChannel {
+                    id,
+                    repository: repository.clone(),
+                    title: "Kept until confirmed".into(),
+                    title_source: Default::default(),
+                    checkout: None,
+                },
+            },
+        )
+        .unwrap();
+        channels.push(id);
+    }
+    std::os::unix::fs::symlink(&other, &stored).unwrap();
+    let request = |channel| ClientRequest::ApplyWorkspaceEdit {
+        edit: ModelEdit::CloseConfirmedProject {
+            repository: stored.clone(),
+            channels: [channel].into_iter().collect(),
+        },
+    };
+    let before = snapshot(&host, None).unwrap();
+    let error = process_request(&host, 1, request(channels[1])).unwrap_err();
+    assert_eq!(error.code, ProtocolErrorCode::ViewConflict);
+    assert_eq!(snapshot(&host, None).unwrap(), before);
+
+    process_request(&host, 1, request(channels[0])).unwrap();
+    let after = snapshot(&host, None).unwrap();
+    assert!(after.project(&stored).is_none());
+    assert!(after.channel(channels[0]).is_none());
+    assert!(after.project(&other).is_some());
+    assert!(after.channel(channels[1]).is_some());
 }

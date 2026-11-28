@@ -202,7 +202,21 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(self.outputs()["sign"], "true")
         # A published release missing here cannot be checked.
         self.git("tag", "-d", "v0.2.5")
-        self.assertIn("the published v0.2.5 is not in v0.2.6's history here", self.run_actions("admit", "v0.2.6").stderr)
+        self.assertIn("the published v0.2.5 is not in this checkout", self.run_actions("admit", "v0.2.6").stderr)
+
+    def test_a_published_release_from_a_maintenance_branch_still_reads_the_next(self):
+        self.tag("0.2.4", "security")
+        self.tag("0.2.5", "security", "actions")
+        # v0.2.4 moves to a maintenance commit off main, outside 0.2.6's history.
+        tagged = self.git("rev-parse", "v0.2.4^{commit}").strip()
+        branch = self.git("commit-tree", f"{tagged}^{{tree}}", "-p", tagged, "-m", "set version 0.2.4").strip()
+        self.git("tag", "-f", "-a", "v0.2.4", "-m", "v0.2.4", branch)
+        self.published("v0.2.3", "v0.2.4", "v0.2.5")
+        self.tag("0.2.6", "security", "actions")
+        result = self.run_actions("admit", "v0.2.6")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs()["sign"], "false")
+        self.assertIn("v0.2.4 does not trust the Actions key", result.stdout)
 
     def test_without_an_actions_key_every_release_is_signed_locally(self):
         self.tag("0.2.4", "security")

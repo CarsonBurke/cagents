@@ -401,12 +401,19 @@ use crate::{
 /// Version 231 appends codes for daemon and account-lock contention, chat
 /// recovery holds, terminal input and source-checked close refusals, and
 /// shutdown admission.
-pub const PROTOCOL_VERSION: u16 = 231;
+///
+/// Version 236 appends continuation pages for a chat inventory that exceeds
+/// one frame. Inventories that fit still answer ChatList with ChatListed.
+pub const PROTOCOL_VERSION: u16 = 236;
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
 /// The message for daemon contention before request admission.
 pub const DAEMON_BUSY: &str = "The daemon is finishing another operation. Wait for it and retry.";
+/// An inventory reader must drop every collected page and start again.
+pub const TERMINAL_INVENTORY_CHANGED: &str =
+    "The terminal inventory changed while it was being read; start the listing again";
+
 /// A correlated refusal issued before source-checked cleanup has any effect.
 pub const TERMINAL_CLOSE_SOURCE_CONFLICT: &str =
     "The terminal changed or still owns work; nothing was closed";
@@ -458,6 +465,10 @@ pub const LIST_PAGE_BYTES: usize = 1024 * 1024;
 /// The first protocol that lists terminals in pages. A client speaking an
 /// earlier source's protocol during an update lists with `List`.
 pub const LIST_PAGES_PROTOCOL: u16 = 190;
+/// The first protocol that can continue a chat inventory beyond one frame.
+pub const CHAT_INVENTORY_PAGES_PROTOCOL: u16 = 236;
+/// Bound the complete inventory independently of the page and connection limits.
+pub const MAX_CHAT_INVENTORY_BYTES: usize = 72 * 1024 * 1024;
 /// Maximum scalar values retained in a descriptor's observed terminal title.
 pub const MAX_TERMINAL_TITLE_CHARACTERS: usize = 256;
 /// Production full and browserless builds retain the runtime namespace; a
@@ -882,9 +893,9 @@ pub enum ClientRequest {
         session: crate::chat::Session,
         execution_environment: ChatExecutionEnvironment,
     },
-    /// The terminal inventory in identity order, starting after `after`. A
-    /// terminal present for the whole listing appears exactly once; one
-    /// spawned or closed meanwhile may or may not.
+    /// Start the terminal inventory with no cursor, then continue in identity
+    /// order from the last row. The daemon refuses a continuation if terminal
+    /// ownership changed after the first page.
     ListPage {
         after: Option<TerminalId>,
     },
@@ -1012,6 +1023,11 @@ pub enum ClientRequest {
     },
     AcknowledgeChatClose {
         receipt: uuid::Uuid,
+    },
+    /// Continue the oversized inventory begun by ChatList.
+    ChatListPage {
+        receipt: uuid::Uuid,
+        offset: u32,
     },
 }
 
@@ -1584,6 +1600,64 @@ pub enum ServerResponse {
         endpoints: Vec<MobileBridgeEndpoints>,
     },
     ChatCloseOutcome(ChatCloseOutcome),
+    ChatListedPage(ChatInventoryPage),
+}
+
+/// Part of the immutable inventory captured by the first ChatList request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInventoryPage {
+    pub receipt: uuid::Uuid,
+    pub offset: u32,
+    pub sessions: Vec<crate::chat::Session>,
+    pub complete: bool,
+}
+
+impl ChatInventoryPage {
+    /// Collect the snapshot over the same authenticated connection. Offsets
+    /// preserve the original list's order, including any ambiguous identities
+    /// its consumers need to detect.
+    pub fn collect<E>(
+        mut request: impl FnMut(ClientRequest) -> Result<ServerResponse, E>,
+        invalid: impl Fn(&'static str) -> E,
+    ) -> Result<Vec<crate::chat::Session>, E> {
+        let mut page = match request(ClientRequest::ChatList)? {
+            ServerResponse::ChatListed { sessions } => return Ok(sessions),
+            ServerResponse::ChatListedPage(page) => page,
+            _ => return Err(invalid("The daemon did not return a chat inventory")),
+        };
+        let receipt = page.receipt;
+        let mut sessions = Vec::new();
+        let mut encoded_bytes = 0;
+        loop {
+            if receipt.is_nil()
+                || page.receipt != receipt
+                || page.offset as usize != sessions.len()
+                || (page.sessions.is_empty() && !page.complete)
+            {
+                return Err(invalid(
+                    "The daemon returned an invalid chat inventory page",
+                ));
+            }
+            for session in &page.sessions {
+                encoded_bytes += postcard::experimental::serialized_size(session)
+                    .map_err(|_| invalid("Could not measure the chat inventory page"))?;
+            }
+            if encoded_bytes > MAX_CHAT_INVENTORY_BYTES {
+                return Err(invalid("The chat inventory exceeds the listing size limit"));
+            }
+            sessions.extend(page.sessions);
+            if page.complete {
+                return Ok(sessions);
+            }
+            page = match request(ClientRequest::ChatListPage {
+                receipt,
+                offset: sessions.len() as u32,
+            })? {
+                ServerResponse::ChatListedPage(page) => page,
+                _ => return Err(invalid("The daemon did not continue the chat inventory")),
+            };
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

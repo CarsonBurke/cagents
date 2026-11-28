@@ -10,6 +10,8 @@ bundle is what `scripts/build-release-linux` makes of the commit with its own
 scripts, smoke checks included, kept by commit under the store with the
 metadata that lists every file's size and digest. Bundles are built in a
 .partial directory and renamed only once complete; the oldest are evicted.
+Readiness checks the stored file inventory and sizes. The release checks
+the digests before using the bundle.
 
 A background prebuild never delays main's checks or tests, or anyone else's
 build: its build scope runs only on CPU time nothing else wants, with Cargo
@@ -121,6 +123,42 @@ def write_json(path, value):
     temporary = path.with_name(f".{path.name}.new")
     temporary.write_text(json.dumps(value, indent=2) + "\n")
     temporary.replace(path)
+
+
+def bundle_metadata(dist, sha):
+    """Validate a prebuild's inventory without rereading the package bytes."""
+    if not stat.S_ISDIR(dist.lstat().st_mode):
+        raise Failed("its dist is not a directory")
+    path = dist / "release-metadata.json"
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise Failed("its release metadata is not a regular file")
+    metadata = read_json(path)
+    if (not isinstance(metadata, dict) or metadata.get("source_commit") != sha
+            or not isinstance(metadata.get("version"), str) or not metadata["version"]
+            or type(metadata.get("protocol")) is not int or not 0 < metadata["protocol"] < 65536):
+        raise Failed("its release metadata does not name this commit, a version and a protocol")
+    assets = metadata.get("assets")
+    if not isinstance(assets, dict) or not assets:
+        raise Failed("its release metadata lists no assets")
+    remaining = set(assets)
+    size = info.st_size
+    for asset in dist.iterdir():
+        if asset == path:
+            continue
+        if asset.name not in remaining:
+            raise Failed(f"unexpected release asset: {asset.name}")
+        info = asset.lstat()
+        entry = assets[asset.name]
+        expected = entry.get("size") if isinstance(entry, dict) else None
+        if (not stat.S_ISREG(info.st_mode) or type(expected) is not int
+                or expected <= 0 or info.st_size != expected):
+            raise Failed(f"release asset is not a regular file of the expected size: {asset.name}")
+        remaining.remove(asset.name)
+        size += info.st_size
+    if remaining:
+        raise Failed(f"missing release assets: {', '.join(sorted(remaining))}")
+    return metadata, size
 
 
 def proc():
@@ -235,8 +273,37 @@ class Store:
     def bundle(self, sha):
         return self.bundles / sha
 
+    def receipt(self, path):
+        try:
+            if not stat.S_ISDIR(path.lstat().st_mode):
+                return None
+            marker = path / "bundle.json"
+            if not stat.S_ISREG(marker.lstat().st_mode):
+                return None
+            receipt = read_json(marker)
+            if not isinstance(receipt, dict) or receipt.get("sha") != path.name:
+                return None
+            built_at = receipt.get("built_at")
+            if type(built_at) not in (float, int) or not 0 < built_at < float("inf"):
+                return None
+            metadata, size = bundle_metadata(path / "dist", path.name)
+            if (receipt.get("version") == metadata["version"] and receipt.get("protocol") == metadata["protocol"]
+                    and receipt.get("bytes") == size):
+                return receipt
+        except (Failed, OSError):
+            return None
+
     def built(self, sha):
-        return (self.bundle(sha) / "bundle.json").is_file()
+        return self.receipt(self.bundle(sha)) is not None
+
+    def pinned(self, sha):
+        path = self.bundle(sha)
+        if path.is_symlink():
+            return False
+        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
+            info = (path / "pinned").lstat()
+            return stat.S_ISREG(info.st_mode) and time.time() - info.st_mtime < PIN_SECONDS
+        return False
 
     def failure(self, sha):
         return read_json(self.failures / f"{sha}.json")
@@ -315,25 +382,25 @@ class Store:
 
     def kept(self):
         """Complete bundles, newest first."""
-        found = [path for path in self.bundles.iterdir() if not path.name.startswith(".")
-                 and (path / "bundle.json").is_file()] if self.bundles.is_dir() else []
-        return sorted(found, key=lambda path: (read_json(path / "bundle.json") or {}).get("built_at", 0),
-                      reverse=True)
+        if not self.bundles.is_dir():
+            return []
+        found = [(path, receipt) for path in self.bundles.iterdir()
+                 if not path.name.startswith(".") and (receipt := self.receipt(path)) is not None]
+        return sorted(found, key=lambda bundle: bundle[1]["built_at"], reverse=True)
 
     def evict(self, keep, repository, sentinel):
         """Keeps the newest bundles up to `keep` and any pinned ones. With
         room for both, reserves a slot for a tested bundle of the current
         version. The store lock is held."""
-        now = time.time()
         with self.pins():
-            kept = self.kept()
-            tested = tested_bundle(repository, sentinel, kept) if keep > 1 else None
+            bundles = self.kept()
+            tested = tested_bundle(repository, sentinel, bundles) if keep > 1 else None
+            kept = [path for path, _ in bundles]
             if tested is not None:
                 kept.remove(tested)
                 kept.insert(0, tested)
             for index, path in enumerate(kept):
-                pinned = path / "pinned"
-                if index < keep or pinned.exists() and now - pinned.stat().st_mtime < PIN_SECONDS:
+                if index < keep or self.pinned(path.name):
                     continue
                 say(f"evicting {path.name}")
                 evicted = self.bundles / f".evict-{path.name}"
@@ -343,7 +410,7 @@ class Store:
             for path in self.bundles.iterdir():
                 name = path.name
                 left = (name.startswith(".evict-") or name.startswith(".") and name.endswith(".partial")
-                        or not name.startswith(".") and path not in kept)
+                        or not name.startswith(".") and path not in kept and not self.pinned(name))
                 if left and path.is_dir():
                     shutil.rmtree(path, ignore_errors=True)
 
@@ -371,8 +438,7 @@ def tested_bundle(repository, sentinel, bundles):
     version = declared_version(repository, sha)
     if version is None:
         return None
-    candidates = {bundle.name: bundle for bundle in bundles
-                  if (read_json(bundle / "bundle.json") or {}).get("version") == version}
+    candidates = {path.name: path for path, receipt in bundles if receipt["version"] == version}
     tested = next(passing_main_commits(repository, sentinel, sha, candidates), None)
     return candidates.get(tested)
 
@@ -468,10 +534,10 @@ def choose(repository, store, sentinel):
     for sha in store.requested():
         if store.built(sha) or store.final_failure(sha) is not None:
             store.done(sha)
-            continue
-        return sha, "normal"
+        elif not store.pinned(sha):
+            return sha, "normal"
     sha = sentinel_target(repository, store, sentinel)
-    if sha and not store.built(sha) and store.final_failure(sha) is None \
+    if sha and not store.built(sha) and not store.pinned(sha) and store.final_failure(sha) is None \
             and released(repository, store, sha) is None:
         return sha, "background"
     return None, None
@@ -495,9 +561,8 @@ def starved(repository, store, sha, state):
         return "waited", f"it has made way for {(time.time() - since) / 60:.0f} min without finishing a bundle"
     # Only bundles of main's history up to the target say how far behind it
     # they are.
-    bundled = [(commit_time(repository, bundle["sha"]), bundle["sha"])
-               for bundle in (read_json(path / "bundle.json") for path in store.kept())
-               if bundle and is_ancestor(repository, bundle["sha"], sha)]
+    bundled = [(commit_time(repository, receipt["sha"]), receipt["sha"])
+               for _, receipt in store.kept() if is_ancestor(repository, receipt["sha"], sha)]
     bundled = [entry for entry in bundled if entry[0] is not None]
     if bundled:
         # How long main has had commits newer than every bundle: after a quiet
@@ -545,6 +610,10 @@ def build(repository, store, sentinel, cache, sha, priority, first_tried_at=None
     if verdict_failed(sentinel, sha):
         store.fail(sha, "tests failed")
         return False
+    destination = store.bundle(sha)
+    with store.pins():
+        if store.pinned(sha):
+            raise Stopped("its incomplete bundle is still pinned")
     try:
         checkout = prepare_checkout(repository, sha)
     except subprocess.CalledProcessError as error:
@@ -613,10 +682,7 @@ def build(repository, store, sentinel, cache, sha, priority, first_tried_at=None
     try:
         if status:
             raise Failed(f"build-release-linux exited with status {status}")
-        metadata = read_json(partial / "dist/release-metadata.json") or {}
-        if metadata.get("source_commit") != sha or "version" not in metadata or "protocol" not in metadata:
-            raise Failed("its release metadata does not name this commit, a version and a protocol")
-        size = sum(path.stat().st_size for path in (partial / "dist").iterdir())
+        metadata, size = bundle_metadata(partial / "dist", sha)
         finished = time.time()
         admitted = admitted or admitted_at(partial / "build.log") or started
         waited = admitted - (first_tried_at or started)
@@ -628,9 +694,15 @@ def build(repository, store, sentinel, cache, sha, priority, first_tried_at=None
             "waited_seconds": round(waited, 1),
             "bytes": size, "builder": f"scripts/build-release-linux at {sha}",
         })
-        # An incomplete directory a crash left would refuse the rename.
-        shutil.rmtree(store.bundle(sha), ignore_errors=True)
-        partial.replace(store.bundle(sha))
+        with store.pins():
+            if store.pinned(sha):
+                raise Stopped("its incomplete bundle is still pinned")
+            # A partial directory from an interrupted earlier build would refuse the rename.
+            shutil.rmtree(destination, ignore_errors=True)
+            partial.replace(destination)
+    except Stopped:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
     except (Failed, OSError) as error:
         store.fail(sha, str(error), partial / "build.log")
         shutil.rmtree(partial, ignore_errors=True)
@@ -664,7 +736,7 @@ def why_stop(store, sentinel, sha, priority, queued=False):
     if priority == "normal":
         return None
     requested = next((other for other in store.requested()
-                      if not store.built(other) and not verdict_failed(sentinel, other)), None)
+                      if not store.pinned(other) and not store.built(other) and not verdict_failed(sentinel, other)), None)
     if requested is not None:
         if requested != sha:
             return f"{requested} was requested"
@@ -772,7 +844,7 @@ def status(repository, store, sentinel, as_json):
         building = None
     target = sentinel_target(repository, store, sentinel)
     report = {
-        "bundles": [read_json(path / "bundle.json") for path in store.kept()],
+        "bundles": [receipt for _, receipt in store.kept()],
         "building": building,
         "requested": store.requested(),
         "target": target,
@@ -853,13 +925,13 @@ def main():
         return 0
     if args.command in ("pin", "unpin"):
         with store.pins():
-            if not store.built(sha):
-                say(f"{sha} is not bundled")
-                return 1
             pin = store.bundle(sha) / "pinned"
             if args.command == "pin":
+                if not store.built(sha):
+                    say(f"{sha} is not bundled")
+                    return 1
                 pin.touch()
-            else:
+            elif pin.parent.is_dir() and not pin.parent.is_symlink():
                 pin.unlink(missing_ok=True)
         return 0
     return wait(repository, store, args.sentinel_state, sha, args.timeout)
@@ -905,6 +977,8 @@ def wait(repository, store, sentinel, sha, timeout):
                 return 1
         if building and building.get("sha") == sha:
             line = f"building, {(time.time() - building['started_at']) / 60:.0f} min so far"
+        elif store.pinned(sha):
+            line = "waiting for the incomplete bundle to be unpinned"
         else:
             line = (f"waiting for the build of {building['sha']} to make way" if building
                     else "waiting for the build to start")

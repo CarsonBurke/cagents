@@ -1479,10 +1479,13 @@ exit 1
         limit = self.runner.with_name("memory-capped")
         limit.write_text('#!/bin/sh\nshift 2\nexec "$@"\n')
         limit.chmod(0o755)
-        result = self.run_runner("--browserless", "--instance", "again")
+        # Keep the replacement watcher-free so fixture teardown can remove
+        # its directory without racing a write to the owner record.
+        result = self.run_runner("--browserless", "--instance", "again", "--keep")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("start --backend headless --name cagents-again", self.harness_calls.read_text())
         self.assertIn("instance again: its session had ended without being stopped", result.stderr)
+        self.assertIn("it runs until you stop it.", result.stdout)
         self.assert_stopped(runtime, process)
 
     def test_a_launch_records_its_lifetime_and_leaves_a_watcher(self):

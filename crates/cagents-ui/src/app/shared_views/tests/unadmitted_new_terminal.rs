@@ -507,7 +507,7 @@ fn a_failed_new_terminal_a_peer_started_is_not_removed_by_identity() {
         .find(|pane| pane.id == card)
         .unwrap()
         .pending_terminal_start = false;
-    window.app.workspace_model = model;
+    window.app.workspace_model = model.into();
     drop(window.app.update(Message::CommitClose(card)));
     drop(window.app.reconcile_shared_views());
     assert!(

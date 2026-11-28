@@ -3164,7 +3164,7 @@ pub(in crate::app) mod tests {
             let mut app = super::super::tests::context_inspector_test_app(false);
             let (send, received) = test_model_channel();
             app.workspace_model_tx = send;
-            app.workspace_model = model_with_empty_channel(current);
+            app.workspace_model = model_with_empty_channel(current).into();
             app.channel_ui
                 .retire_candidates
                 .insert(original, Retirement::Closed);
@@ -3200,7 +3200,8 @@ pub(in crate::app) mod tests {
                 model_with_empty_channel(crate::workspace_model::ChannelIncarnation {
                     creation_ordinal: ordinal,
                     ..original
-                });
+                })
+                .into();
             Arc::make_mut(&mut app.durable)
                 .channels
                 .push(crate::model::ProjectChannel {

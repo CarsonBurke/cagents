@@ -5271,6 +5271,7 @@ pub enum Message {
     CloseCard(CardId),
     CloseCardUnasked(CardId),
     WindowCloseRequested(window::Id),
+    TerminationRequested,
     CancelTransientWorkClose,
     ReturnToDeviceBeforeClose,
     ReturnToAutomationBeforeClose,
@@ -6237,7 +6238,7 @@ pub struct Cagents {
     terminal_crash_notices: HashMap<CardId, crate::model::HostSessionProof>,
     /// The shared sidebar model as this window last saw it.
     shared_views: shared_views::State,
-    workspace_model: crate::workspace_model::WorkspaceModel,
+    workspace_model: workspace_model_sync::WindowModel,
     /// Repositories this window has already been asked to open on the shared
     /// model's behalf. Asking twice would mint a second project on one checkout.
     workspace_model_opens: HashSet<PathBuf>,
@@ -6343,7 +6344,7 @@ pub struct Cagents {
     worktree_focus: HashMap<PathBuf, CardId>,
     worktree_offsets: HashMap<PathBuf, f32>,
     channel_offsets: HashMap<crate::model::ChannelId, f32>,
-    worktree_owners: HashMap<CardId, PathBuf>,
+    worktree_owners: crate::revision::Revisioned<HashMap<CardId, PathBuf>>,
     /// The worktrees the last protection sync asked to protect, which the
     /// projection check compares.
     #[cfg(any(test, feature = "development"))]
@@ -15810,6 +15811,16 @@ impl Cagents {
         Task::batch(ready)
     }
 
+    fn exit_after_language_servers(&mut self) -> Task<Message> {
+        if self.operation_recovery_pending() {
+            self.status = Some(TransientNotice::error(
+                "Finish or resolve retained file operations before closing this window.",
+            ));
+            return Task::none();
+        }
+        self.commit_application_exit()
+    }
+
     /// Leaves the application: the window first, the process once the window
     /// is gone and the language servers have actually been reaped.
     ///
@@ -15826,14 +15837,7 @@ impl Cagents {
     /// `rust-analyzer` - and the proc-macro server it owns - from outliving the
     /// application that spawned it. The wait is bounded by the module's own
     /// reap timeout, so a server that refuses to die cannot hold the exit.
-    fn exit_after_language_servers(&mut self) -> Task<Message> {
-        if self.operation_recovery_pending() {
-            self.status = Some(TransientNotice::error(
-                "Finish or resolve retained file operations before closing this window.",
-            ));
-            return Task::none();
-        }
-
+    fn commit_application_exit(&mut self) -> Task<Message> {
         if self.exit.is_some() {
             return Task::none();
         }
@@ -16458,7 +16462,7 @@ impl Cagents {
         };
         self.prune_pane_title_overrides();
         let mut view = WindowView {
-            user_titles: self.chrome_ui.user_titles.clone(),
+            user_titles: (*self.chrome_ui.user_titles).clone(),
             projects_sidebar_collapsed: self.chrome_ui.projects_collapsed,
             sidebar_width: self.settings.sidebar_width,
             inspector_width: self.settings.inspector_width,
@@ -17323,7 +17327,7 @@ impl Application for Cagents {
             relaunched_terminals: HashSet::new(),
             terminal_crash_notices: HashMap::new(),
             shared_views,
-            workspace_model: crate::workspace_model::WorkspaceModel::default(),
+            workspace_model: Default::default(),
             workspace_model_opens: HashSet::new(),
             workspace_model_rx,
             workspace_model_tx,
@@ -17414,7 +17418,7 @@ impl Application for Cagents {
             worktree_focus: HashMap::new(),
             worktree_offsets: HashMap::new(),
             channel_offsets: HashMap::new(),
-            worktree_owners: HashMap::new(),
+            worktree_owners: Default::default(),
             #[cfg(any(test, feature = "development"))]
             projected_protections: Default::default(),
             known_worktree_roots: worktrees
@@ -19871,6 +19875,9 @@ impl Cagents {
                     .collect::<VecDeque<_>>();
                 self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
             }
+            // A session manager can end the process regardless of any close
+            // question. Persist through the usual exit while it can finish.
+            Message::TerminationRequested => self.commit_application_exit(),
             Message::CancelTransientWorkClose => {
                 self.transient_work_close = None;
                 let target = if self.automation_ui.draft_dialog_open() {

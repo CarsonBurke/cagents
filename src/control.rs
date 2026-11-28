@@ -115,6 +115,8 @@ use crate::{
 /// The ordinary budget for one control exchange: a connect, a handshake, a
 /// write, or the wait for a reply. Read it through [`io_timeout`].
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// A complete paged inventory shares this budget, even while every page advances.
+const TERMINAL_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maintenance can download and verify a full provider binary before replying.
@@ -936,6 +938,8 @@ pub enum ControlError {
     },
     #[error("the daemon did not publish a current terminal snapshot before the deadline")]
     SnapshotTimeout,
+    #[error("timed out listing the terminal inventory")]
+    TerminalListTimeout,
     #[error("the daemon returned a terminal list page that does not follow the previous one")]
     StalledListPage,
     #[error("the daemon returned an invalid page for the retired input queue")]
@@ -1000,6 +1004,12 @@ impl ControlError {
             other => other.to_string(),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum RequestDeadline {
+    Request(Instant),
+    TerminalList(Instant),
 }
 
 /// Why a request a person is waiting on did not complete, separating the
@@ -1147,11 +1157,24 @@ pub struct ControlClient {
 }
 
 /// Sends a `SignDeviceChallenge` to this computer's daemon.
-type Signer = fn(ClientRequest) -> Result<ServerResponse, ControlError>;
+type Signer = fn(ClientRequest, Option<Instant>) -> Result<ServerResponse, ControlError>;
 
-fn sign_here(request: ClientRequest) -> Result<ServerResponse, ControlError> {
+fn sign_here(
+    request: ClientRequest,
+    deadline: Option<Instant>,
+) -> Result<ServerResponse, ControlError> {
     let local = crate::terminal::ipc::local_daemon_socket_path().map_err(ControlError::Connect)?;
-    ControlClient::connect(&local)?.request_strict(request)
+    let mut client = match deadline {
+        Some(deadline) => {
+            let now = Instant::now();
+            let handshake = deadline.min(now + io_timeout());
+            let stream = connect_control_socket(&local, handshake.saturating_duration_since(now))
+                .map_err(ControlError::Connect)?;
+            ControlClient::from_stream_with_deadline(stream, handshake)?
+        }
+        None => ControlClient::connect(&local)?,
+    };
+    client.device_proof_request(request, deadline)
 }
 
 /// The capability a connection proved on another device, and what it needs
@@ -1467,19 +1490,42 @@ impl ControlClient {
     }
 
     /// The terminal inventory, read a page at a time so that no reply has to
-    /// hold all of it. A terminal present throughout appears exactly once. An
-    /// update source from before pages answers it in one reply.
+    /// hold all of it. A current daemon refuses pages that cross a terminal
+    /// ownership change; discard the partial result and retry. Older update
+    /// sources may only offer the original unguarded listing.
     pub fn list(&mut self) -> Result<Vec<TerminalDescriptor>, ControlError> {
+        self.list_until(Instant::now() + TERMINAL_LIST_TIMEOUT)
+    }
+
+    fn list_until(&mut self, deadline: Instant) -> Result<Vec<TerminalDescriptor>, ControlError> {
+        let deadline = RequestDeadline::TerminalList(deadline);
         if self.protocol() < crate::terminal_ipc::LIST_PAGES_PROTOCOL {
-            return match self.request_strict(ClientRequest::List)? {
+            return match self.request_until(ClientRequest::List, None, deadline)? {
                 ServerResponse::Listed { terminals } => Ok(terminals),
                 response => Err(unexpected_response("a terminal list", &response)),
             };
         }
+        const MAX_RESTARTS: usize = 2;
+        let mut restarts = 0;
         let mut inventory: Vec<TerminalDescriptor> = Vec::new();
         loop {
             let after = inventory.last().map(|terminal| terminal.session.id);
-            match self.request_strict(ClientRequest::ListPage { after })? {
+            let reply = match self.request_until(ClientRequest::ListPage { after }, None, deadline)
+            {
+                Err(ControlError::Remote {
+                    code: ProtocolErrorCode::NotAdmitted,
+                    ref message,
+                    retryable: true,
+                }) if message == crate::terminal_ipc::TERMINAL_INVENTORY_CHANGED
+                    && restarts < MAX_RESTARTS =>
+                {
+                    restarts += 1;
+                    inventory.clear();
+                    continue;
+                }
+                result => result?,
+            };
+            match reply {
                 ServerResponse::ListedPage {
                     terminals,
                     complete,
@@ -2033,10 +2079,13 @@ impl ControlClient {
     }
 
     pub fn list_chats(&mut self) -> Result<Vec<crate::chat::Session>, ControlError> {
-        match self.request_strict(ClientRequest::ChatList)? {
-            ServerResponse::ChatListed { sessions } => Ok(sessions),
-            response => Err(unexpected_response("a native chat list", &response)),
-        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        crate::terminal_ipc::ChatInventoryPage::collect(
+            |request| {
+                self.request_with_deadline(request, deadline.min(Instant::now() + io_timeout()))
+            },
+            |message| ControlError::Configure(io::Error::other(message)),
+        )
     }
 
     /// Keep one attachment while an updater observes an already listed owner.
@@ -2135,6 +2184,7 @@ impl ControlClient {
         if !matches!(
             &request,
             ClientRequest::ChatList
+                | ClientRequest::ChatListPage { .. }
                 | ClientRequest::UpgradeImpact { .. }
                 | ClientRequest::ChatCommand {
                     command: crate::chat::Command::Interrupt
@@ -3149,16 +3199,11 @@ impl ControlClient {
     /// its next request, whatever it is. This computer's daemon then vouches
     /// for the session as it is now: refusing once agents are denied, the
     /// device unlinked or the session ended, and with its current mode.
-    fn for_device(&mut self, request: ClientRequest) -> Result<ClientRequest, ControlError> {
-        self.for_device_with(request, sign_here)
-    }
-
-    /// [`Self::for_device`], with `sign` asking this computer's daemon to
-    /// vouch for the session.
     fn for_device_with(
         &mut self,
         request: ClientRequest,
         sign: Signer,
+        deadline: Option<Instant>,
     ) -> Result<ClientRequest, ControlError> {
         if let Some(peer) = &self.device_peer
             && peer.proved.elapsed() >= crate::device_trust::CAPABILITY_RENEWAL
@@ -3176,7 +3221,7 @@ impl ControlClient {
             // rather than late.
             let proved = Instant::now();
             self.device_peer = Some(DevicePeer {
-                capability: self.prove_session(session.clone(), &device, sign)?,
+                capability: self.prove_session(session.clone(), &device, sign, deadline)?,
                 proved,
                 session,
                 device,
@@ -3198,7 +3243,7 @@ impl ControlClient {
             Some(peer) => peer.capability.clone(),
             None => {
                 let proved = Instant::now();
-                let peer = self.prove_session(session.clone(), &device.name, sign)?;
+                let peer = self.prove_session(session.clone(), &device.name, sign, deadline)?;
                 self.device_peer = Some(DevicePeer {
                     capability: peer.clone(),
                     proved,
@@ -3222,11 +3267,25 @@ impl ControlClient {
         })
     }
 
+    fn device_proof_request(
+        &mut self,
+        request: ClientRequest,
+        deadline: Option<Instant>,
+    ) -> Result<ServerResponse, ControlError> {
+        match deadline {
+            Some(deadline) => {
+                self.request_until(request, None, RequestDeadline::TerminalList(deadline))
+            }
+            None => self.request_strict(request),
+        }
+    }
+
     fn prove_session(
         &mut self,
         session: Authority,
         device: &str,
         sign: Signer,
+        deadline: Option<Instant>,
     ) -> Result<Authority, ControlError> {
         // A daemon that answered, refusing or unable to use its device
         // links, is not a connection failure: say which computer and why,
@@ -3246,15 +3305,18 @@ impl ControlClient {
                 error => error,
             }
         };
-        let nonce = match self.request_strict(ClientRequest::PeerChallenge)? {
+        let nonce = match self.device_proof_request(ClientRequest::PeerChallenge, deadline)? {
             ServerResponse::PeerChallenge { nonce } => nonce,
             response => return Err(unexpected_response("a device challenge", &response)),
         };
-        let (peer, claim, proof) = match sign(ClientRequest::SignDeviceChallenge {
-            authority: session,
-            device: device.to_owned(),
-            nonce,
-        })
+        let (peer, claim, proof) = match sign(
+            ClientRequest::SignDeviceChallenge {
+                authority: session,
+                device: device.to_owned(),
+                nonce,
+            },
+            deadline,
+        )
         .map_err(answered(
             "This computer could not vouch for the session".to_owned(),
         ))? {
@@ -3262,7 +3324,10 @@ impl ControlClient {
             response => return Err(unexpected_response("a device proof", &response)),
         };
         match self
-            .request_strict(ClientRequest::PeerAuthenticate { peer, claim, proof })
+            .device_proof_request(
+                ClientRequest::PeerAuthenticate { peer, claim, proof },
+                deadline,
+            )
             .map_err(answered(format!(
                 "{device} could not check this computer's proof"
             )))? {
@@ -3329,7 +3394,7 @@ impl ControlClient {
         request: ClientRequest,
         deadline: Instant,
     ) -> Result<ServerResponse, ControlError> {
-        self.request_until(request, None, deadline)
+        self.request_until(request, None, RequestDeadline::Request(deadline))
     }
 
     fn request_attached_with_deadline(
@@ -3338,14 +3403,18 @@ impl ControlClient {
         terminal_id: TerminalId,
         deadline: Instant,
     ) -> Result<ServerResponse, ControlError> {
-        self.request_until(request, Some(terminal_id), deadline)
+        self.request_until(
+            request,
+            Some(terminal_id),
+            RequestDeadline::Request(deadline),
+        )
     }
 
     fn request_until(
         &mut self,
         request: ClientRequest,
         streaming_terminal: Option<TerminalId>,
-        deadline: Instant,
+        deadline: RequestDeadline,
     ) -> Result<ServerResponse, ControlError> {
         let result = self.request_inner(request, streaming_terminal, Some(deadline));
         let read_restored = self.restore_read_timeout();
@@ -3361,12 +3430,47 @@ impl ControlClient {
         &mut self,
         request: ClientRequest,
         streaming_terminal: Option<TerminalId>,
-        deadline: Option<Instant>,
+        deadline: Option<RequestDeadline>,
     ) -> Result<ServerResponse, ControlError> {
-        let request = self.for_device(request)?;
+        let inventory_deadline = match deadline {
+            Some(RequestDeadline::TerminalList(deadline)) => Some(deadline),
+            _ => None,
+        };
+        let inventory_timed_out =
+            || inventory_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        if inventory_timed_out() {
+            return Err(ControlError::TerminalListTimeout);
+        }
+        let request = self
+            .for_device_with(request, sign_here, inventory_deadline)
+            .map_err(|error| {
+                if inventory_timed_out() {
+                    ControlError::TerminalListTimeout
+                } else {
+                    error
+                }
+            })?;
+        let (deadline, list_limited) = match deadline {
+            None => (None, false),
+            Some(RequestDeadline::Request(deadline)) => (Some(deadline), false),
+            Some(RequestDeadline::TerminalList(deadline)) => {
+                let per_request = Instant::now() + io_timeout();
+                (Some(deadline.min(per_request)), deadline <= per_request)
+            }
+        };
         #[cfg(feature = "ui")]
         let health_request = crate::daemon_health::begin();
-        let result = self.request_inner_unobserved(request, streaming_terminal, deadline);
+        let result = self
+            .request_inner_unobserved(request, streaming_terminal, deadline)
+            .map_err(|error| {
+                // An exhausted inventory budget can give a responsive daemon
+                // only a few milliseconds for its last page.
+                if list_limited && is_timeout_error(&error) {
+                    ControlError::TerminalListTimeout
+                } else {
+                    error
+                }
+            });
         #[cfg(feature = "ui")]
         crate::daemon_health::request(&self.stream, &result, health_request);
         result
@@ -3742,12 +3846,14 @@ fn reply_error(error: FrameError, timeout: Option<Duration>) -> ControlError {
 /// Whether `error` is a read or write that ran out of time, rather than a
 /// connection the daemon ended or a reply it gave.
 pub fn is_timeout_error(error: &ControlError) -> bool {
-    matches!(error, ControlError::ReplyTimeout { .. })
-        || matches!(
-            error,
-            ControlError::Frame(FrameError::Io(error))
-                if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
-        )
+    matches!(
+        error,
+        ControlError::ReplyTimeout { .. } | ControlError::TerminalListTimeout
+    ) || matches!(
+        error,
+        ControlError::Frame(FrameError::Io(error))
+            if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+    )
 }
 
 fn response_from_message(message: ServerMessage) -> Result<ServerResponse, ControlError> {
@@ -3852,6 +3958,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::ChatAttached { .. } => "chat_attached",
         ServerResponse::ChatSnapshot { .. } => "chat_snapshot",
         ServerResponse::ChatListed { .. } => "chat_listed",
+        ServerResponse::ChatListedPage(_) => "chat_listed_page",
         ServerResponse::ChatCapacity { .. } => "chat_capacity",
         ServerResponse::ChatReleaseInspected { .. } => "chat_release_inspected",
         ServerResponse::ChatLostProcesses { .. } => "chat_lost_processes",
@@ -4060,12 +4167,16 @@ fn existing_daemon_client(
 /// Connect to the daemon, starting it when allowed and needed.
 fn control_daemon_client() -> Result<ControlClient, AppError> {
     if daemon_autostart_disabled() {
-        let socket = daemon_socket_path().map_err(|e| AppError::new("socket_path", e))?;
-        return existing_daemon_client(&socket, ControlClient::connect(&socket), |error| {
-            AppError::new("daemon_connection", error)
-        });
+        return connect_existing_daemon_client();
     }
     connect_ready_daemon_client()
+}
+
+fn connect_existing_daemon_client() -> Result<ControlClient, AppError> {
+    let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
+    existing_daemon_client(&socket, ControlClient::connect(&socket), |error| {
+        AppError::new("daemon_connection", error)
+    })
 }
 
 /// [`terminal::connect_ready_daemon`], failing as a CLI command reports a
@@ -4509,6 +4620,33 @@ where
         );
         return ExitCode::FAILURE;
     }
+    // Validate local list filters before staged routing can recover a daemon.
+    let existing_only = match &cli.command {
+        TopCommand::Channel { command } => match channel_list_path_error(command) {
+            Ok(Some(error)) => {
+                let absent = match crate::terminal_ipc::local_daemon_socket_path() {
+                    Ok(socket) => {
+                        socket
+                            .symlink_metadata()
+                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                            && confirm_daemon_absent(&socket).is_ok()
+                    }
+                    Err(error) => error.kind() == io::ErrorKind::NotFound,
+                };
+                if absent {
+                    emit_error(cli.global.json, &error);
+                    return ExitCode::FAILURE;
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                emit_error(cli.global.json, &error);
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => false,
+    };
     // Retain legacy write scope before installer recovery or an older CLI can
     // handle the command. Legacy reads keep their original routing; a scoped
     // legacy write uses this client's selected host.
@@ -4532,7 +4670,8 @@ where
             .is_some_and(ServiceRequestContext::scoped);
         let executable = crate::process::current_executable().unwrap_or_default();
         let staged_cli = if !scoped {
-            let recover = !no_start && staged_command_requires_daemon(&cli.command);
+            let recover =
+                !no_start && !existing_only && staged_command_requires_daemon(&cli.command);
             staged_lookup(&executable, recover)
                 .map(|bin| bin.map(|bin| bin.join(crate::companion::Product::Cli.file_name())))
         } else if matches!(
@@ -4559,7 +4698,7 @@ where
                 let mut command = Command::new(executable);
                 // Carry implicit stop policy into the matched CLI. Scoped
                 // delegation never starts or recovers a missing service.
-                if (inherited_no_start || scoped) && !cli.global.no_start {
+                if (inherited_no_start || scoped || existing_only) && !cli.global.no_start {
                     command.arg("--no-start");
                 }
                 command.args(&arguments[1..]);
@@ -6529,7 +6668,9 @@ fn protocol_error(error: ControlError) -> AppError {
         return limit_reached(*code, message.clone(), &refusal);
     }
     let kind = match &error {
-        ControlError::WaitTimeout { .. } | ControlError::SnapshotTimeout => "timeout",
+        ControlError::WaitTimeout { .. }
+        | ControlError::SnapshotTimeout
+        | ControlError::TerminalListTimeout => "timeout",
         ControlError::DeviceAccess(_) => "permission_denied",
         ControlError::Connect(_)
         | ControlError::Configure(_)
@@ -6876,9 +7017,7 @@ fn close_project(
         let model = client.read_workspace_model().map_err(protocol_error)?;
         let project = model.project(&repository).cloned();
         let mut channels = model
-            .channels
-            .iter()
-            .filter(|channel| channel.repository == repository)
+            .project_channels(&repository)
             .cloned()
             .collect::<Vec<_>>();
         channels.sort_by(|left, right| right.ordinal.cmp(&left.ordinal));
@@ -6955,18 +7094,23 @@ fn execute_channel_as(
     command: ChannelCommand,
     context: &ProjectChannelContext,
 ) -> Result<CommandOutput, AppError> {
-    execute_channel_with(command, |mutation| context.connect(mutation))
+    execute_channel_with(command, |mutation, existing_only| {
+        if existing_only {
+            connect_existing_daemon_client()
+        } else {
+            context.connect(mutation)
+        }
+    })
 }
 
 fn execute_channel_with(
     command: ChannelCommand,
-    connect: impl FnOnce(bool) -> Result<ControlClient, AppError>,
+    connect: impl FnOnce(bool, bool) -> Result<ControlClient, AppError>,
 ) -> Result<CommandOutput, AppError> {
     let mutation = channel_command_mutates(&command);
-    // Reject invalid filesystem paths before starting a daemon. The shared
-    // registry then takes precedence over fresh Git discovery for open folders.
-    // A listing may name a project whose checkout is gone, which only the
-    // registry can recognize, so it is only checked for shape here.
+    // A missing local filter can name a removed checkout, but only a running
+    // registry can distinguish it from a typo. Never start a daemon for one.
+    let missing = channel_list_path_error(&command)?;
     let selected = match &command {
         ChannelCommand::Spawn {
             repository,
@@ -6977,10 +7121,16 @@ fn execute_channel_with(
         )?),
         ChannelCommand::List {
             repository: Some(path),
-        } => Some(registered_project_path(Some(path.clone()))?),
+        } => Some(path.clone()),
         _ => None,
     };
-    let mut client = connect(mutation)?;
+    let mut client = connect(mutation, missing.is_some()).map_err(|error| {
+        if error.kind == "daemon_not_running" {
+            missing.unwrap_or(error)
+        } else {
+            error
+        }
+    })?;
     let model = selected
         .map(|_| client.read_workspace_model())
         .transpose()
@@ -7129,9 +7279,9 @@ fn channel_output(
                 .channels
                 .iter()
                 .filter(|channel| {
-                    filter
-                        .as_ref()
-                        .is_none_or(|repository| channel.repository == *repository)
+                    filter.as_ref().is_none_or(|repository| {
+                        channel.repository.as_os_str() == repository.as_os_str()
+                    })
                 })
                 .collect::<Vec<_>>();
             channels.sort_by(|left, right| right.ordinal.cmp(&left.ordinal));
@@ -7230,60 +7380,110 @@ fn registered_project_path(path: Option<PathBuf>) -> Result<PathBuf, AppError> {
     absolute_working_directory(path).map_err(|error| AppError::new("repository", error))
 }
 
+/// Checks a local list filter before connecting. Only an absent directory can
+/// still name a removed checkout in the registry.
+fn channel_list_path_error(command: &ChannelCommand) -> Result<Option<AppError>, AppError> {
+    let ChannelCommand::List {
+        repository: Some(path),
+    } = command
+    else {
+        return Ok(None);
+    };
+    let path = registered_project_path(Some(path.clone()))?;
+    if crate::device::is_remote() {
+        return Ok(None);
+    }
+    match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => Ok(None),
+        Ok(_) => Err(AppError::new(
+            "repository",
+            format!("`{}` is not a directory", path.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(Some(AppError::new("repository", error)))
+        }
+        Err(error) => Err(AppError::new("repository", error)),
+    }
+}
+
 /// Resolves a path naming a project the registry may already hold.
 ///
-/// The key `project list` prints names its project as it is, without asking the
-/// filesystem: a project whose checkout was removed can be named no other way,
-/// and closing it is how its row is cleaned up. A removed Git checkout also
-/// names its project, whose key is the `.git` directory that was inside it.
-/// Any other path is discovered as [`resolve_repository`] discovers it.
+/// The key `project list` prints names its project as stored, even if that
+/// spelling now resolves elsewhere. A missing checkout can also be named by
+/// its directory when its main key or Git's worktree registration identifies it.
 fn resolve_registered_repository(
     path: Option<PathBuf>,
     model: Option<&WorkspaceModel>,
 ) -> Result<PathBuf, AppError> {
     let given = registered_project_path(path.clone())?;
-    let registered = model.and_then(|model| {
-        // As given: a remote device's paths cannot be checked here, and its
-        // discovery answers for the paths that exist.
-        if crate::device::is_remote() {
-            return model.project(&given);
+    if let Some(model) = model {
+        if model
+            .projects
+            .iter()
+            .any(|project| project.repository.as_os_str() == given.as_os_str())
+            || model
+                .closed_projects
+                .iter()
+                .any(|closed| closed.as_os_str() == given.as_os_str())
+        {
+            // A repeated close must still name the same key if a symlink now
+            // points from the already-closed key at another open project.
+            return Ok(given);
         }
-        match given.canonicalize() {
-            // A path that exists is named by what it resolves to: folding a
-            // `..` that follows a symbolic link would name another directory.
-            Ok(existing) => model.project(&existing),
-            // Lexically, since a removed checkout has nothing left to resolve:
-            // a `..` in `cagents project close ../old` would otherwise match no
-            // key.
-            Err(_) => {
-                let named = lexically_normal(&given);
-                model
-                    .project(&named)
-                    .or_else(|| model.project(&named.join(".git")))
+        let registered = if crate::device::is_remote() {
+            // The selected device owns discovery for paths that exist.
+            model.project(&given)
+        } else {
+            match given.canonicalize() {
+                // Do not fold a `..` after a symlink in an existing path.
+                Ok(existing) => model.project(&existing),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let named = crate::project_location::canonicalize_with_missing_tail(&given)
+                        .map_err(|error| AppError::new("repository", error))?;
+                    match model
+                        .project(&named)
+                        .or_else(|| model.project(&named.join(".git")))
+                    {
+                        Some(project) => Some(project),
+                        None => removed_linked_worktree_project(model, &named)?,
+                    }
+                }
+                Err(_) => None,
             }
+        };
+        if let Some(project) = registered {
+            return Ok(project.repository.clone());
         }
-    });
-    match registered {
-        // The registry's spelling, not the caller's: a trailing slash compares
-        // equal here but is another key to the store.
-        Some(project) => Ok(project.repository.clone()),
-        None => resolve_repository(path, model),
+        // Discovery also selects a stored key when the caller names the
+        // checkout and Git reports its (canonical) common directory.
+        let resolved = resolve_repository(path, Some(model))?;
+        return Ok(model
+            .project(&resolved)
+            .map_or(resolved, |project| project.repository.clone()));
     }
+    resolve_repository(path, None)
 }
 
-/// `path` with each `..` removing the component before it, without asking the
-/// filesystem.
-fn lexically_normal(path: &Path) -> PathBuf {
-    path.components()
-        .fold(PathBuf::new(), |mut normal, component| {
-            match component {
-                std::path::Component::ParentDir => {
-                    normal.pop();
-                }
-                component => normal.push(component),
-            }
-            normal
-        })
+fn removed_linked_worktree_project<'a>(
+    model: &'a WorkspaceModel,
+    checkout: &Path,
+) -> Result<Option<&'a ModelProject>, AppError> {
+    let mut matches = model.projects.iter().filter(|project| {
+        project.kind == crate::model::ProjectKind::Git
+            && crate::workspace_model::registered_linked_worktree(&project.repository, checkout)
+                .is_some()
+    });
+    let project = matches.next();
+    if matches.next().is_some() {
+        return Err(AppError::new(
+            "repository",
+            format!(
+                "`{}` is registered in multiple projects; use the key from `project list`",
+                checkout.display()
+            ),
+        ));
+    }
+    Ok(project)
 }
 
 fn resolve_repository(
@@ -10111,6 +10311,114 @@ mod tests {
         assert_eq!(error.kind, "repository");
     }
 
+    #[test]
+    fn project_close_resolves_a_stored_alias_before_its_symlink_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let stored = root.join("old");
+        let target = root.join("other");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &stored).unwrap();
+        let mut model = model_with_channels(&stored, &[]);
+        model
+            .projects
+            .extend(model_with_channels(&target, &[]).projects);
+
+        for (path, was_closed) in [(&stored, false), (&target, false), (&stored, true)] {
+            if was_closed {
+                model
+                    .projects
+                    .retain(|project| project.repository != stored);
+                model.closed_projects.push(stored.clone());
+            }
+            let ResolvedProject::Close { repository, .. } = (ProjectCommand::Close {
+                path: Some(path.clone()),
+                yes: true,
+            })
+            .resolved_with_model(Some(&model))
+            .unwrap() else {
+                panic!("expected a resolved close");
+            };
+            assert_eq!(repository.as_os_str(), path.as_os_str());
+        }
+    }
+
+    #[test]
+    fn project_close_and_channel_list_can_name_a_missing_linked_checkout() {
+        let (Some(left_checkout), Some(right_checkout)) = (git_checkout(), git_checkout()) else {
+            return;
+        };
+        let left = left_checkout.path().canonicalize().unwrap();
+        let right = right_checkout.path().canonicalize().unwrap();
+        let mut model = WorkspaceModel::default();
+        for repository in [&left, &right] {
+            git(repository, &["commit", "--allow-empty", "-m", "initial"]);
+            let linked = repository.join("removed");
+            git(
+                repository,
+                &["worktree", "add", "--detach", linked.to_str().unwrap()],
+            );
+            std::fs::remove_dir_all(&linked).unwrap();
+            model.projects.push(ModelProject {
+                repository: repository.join(".git"),
+                kind: crate::model::ProjectKind::Git,
+                name: "Repository".into(),
+                ordinal: 1,
+            });
+        }
+        let child = right.join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::os::unix::fs::symlink(child, left.join("link")).unwrap();
+        let named = left.join("link/../removed");
+        let key = right.join(".git");
+
+        let ResolvedProject::Close { repository, .. } = (ProjectCommand::Close {
+            path: Some(named.clone()),
+            yes: true,
+        })
+        .resolved_with_model(Some(&model))
+        .unwrap() else {
+            panic!("expected a resolved close");
+        };
+        assert_eq!(repository, key);
+        let ResolvedChannel::List { repository } = (ChannelCommand::List {
+            repository: Some(named.clone()),
+        })
+        .resolved_with_model(Some(&model))
+        .unwrap() else {
+            panic!("expected a filtered channel list");
+        };
+        assert_eq!(repository, Some(key));
+        git(&right, &["worktree", "prune", "--expire", "now"]);
+        assert!(resolve_registered_repository(Some(named), Some(&model)).is_err());
+    }
+
+    #[test]
+    fn channel_list_validates_its_filter_without_starting_a_daemon_for_a_missing_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let list = |path| ChannelCommand::List {
+            repository: Some(path),
+        };
+        let error = execute_channel_with(list(file), |_, _| panic!("file reaches the connector"))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, "repository");
+
+        let error = execute_channel_with(
+            list(directory.path().join("missing")),
+            |mutation, existing_only| {
+                assert!(!mutation);
+                assert!(existing_only);
+                Err(AppError::new("daemon_not_running", "daemon absent"))
+            },
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind, "repository");
+    }
+
     /// A `..` after a symbolic link in a path that exists climbs out of the
     /// link's target, as the filesystem resolves it, so the registered project
     /// the folded spelling would name is not the one closed.
@@ -10512,6 +10820,166 @@ mod tests {
             }
             assert_eq!(server.join().unwrap(), expected_after);
         }
+    }
+
+    #[test]
+    fn listing_restarts_after_an_inventory_change_and_discards_partial_rows() {
+        let id = TerminalId::new();
+        let terminal =
+            TerminalDescriptor::relaunchable(id, LaunchRecipe::shell("/".into()).unwrap(), None);
+        for recovers in [true, false] {
+            let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+            let pinned = proof("session", "boot", "incarnation");
+            let terminal = terminal.clone();
+            thread::scope(|scope| {
+                scope.spawn(move || {
+                    let handshake: ClientEnvelope =
+                        read_frame(&mut server_stream).unwrap().unwrap();
+                    write_frame(
+                        &mut server_stream,
+                        &connected_envelope(handshake.request_id, pinned.clone(), pinned.clone()),
+                    )
+                    .unwrap();
+                    let answer = |stream: &mut UnixStream, after, message| {
+                        let request: ClientEnvelope = read_frame(stream).unwrap().unwrap();
+                        assert_eq!(request.request, ClientRequest::ListPage { after });
+                        write_frame(
+                            stream,
+                            &ServerEnvelope {
+                                version: PROTOCOL_VERSION,
+                                request_id: Some(request.request_id),
+                                proof: pinned.clone(),
+                                message,
+                            },
+                        )
+                        .unwrap();
+                    };
+                    for _ in 0..if recovers { 1 } else { 3 } {
+                        answer(
+                            &mut server_stream,
+                            None,
+                            ServerMessage::Response {
+                                response: ServerResponse::ListedPage {
+                                    terminals: vec![terminal.clone()],
+                                    complete: false,
+                                },
+                            },
+                        );
+                        answer(
+                            &mut server_stream,
+                            Some(id),
+                            ServerMessage::Error(ProtocolError::new(
+                                ProtocolErrorCode::NotAdmitted,
+                                crate::terminal_ipc::TERMINAL_INVENTORY_CHANGED,
+                                true,
+                            )),
+                        );
+                    }
+                    if recovers {
+                        answer(
+                            &mut server_stream,
+                            None,
+                            ServerMessage::Response {
+                                response: ServerResponse::ListedPage {
+                                    terminals: Vec::new(),
+                                    complete: true,
+                                },
+                            },
+                        );
+                    }
+                });
+                let mut client = ControlClient::from_stream(client_stream).unwrap();
+                if recovers {
+                    assert!(client.list().unwrap().is_empty());
+                } else {
+                    assert!(matches!(
+                        client.list(),
+                        Err(ControlError::Remote {
+                            code: ProtocolErrorCode::NotAdmitted,
+                            ..
+                        }),
+                    ));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn listing_spends_the_same_deadline_across_a_restart() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let pinned = proof("session", "boot", "incarnation");
+        let root = tempfile::tempdir().unwrap();
+        let terminal_id = TerminalId::new();
+        let terminal = TerminalDescriptor::relaunchable(
+            terminal_id,
+            LaunchRecipe::shell(root.path().canonicalize().unwrap()).unwrap(),
+            None,
+        );
+        thread::scope(|scope| {
+            let (result_sent, result_observed) = std::sync::mpsc::channel();
+            let peer = scope.spawn(move || {
+                let request: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
+                write_frame(
+                    &mut server,
+                    &connected_envelope(request.request_id, pinned.clone(), pinned.clone()),
+                )
+                .unwrap();
+                let page: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
+                assert_eq!(page.request, ClientRequest::ListPage { after: None });
+                write_frame(
+                    &mut server,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(page.request_id),
+                        proof: pinned.clone(),
+                        message: ServerMessage::Response {
+                            response: ServerResponse::ListedPage {
+                                terminals: vec![terminal],
+                                complete: false,
+                            },
+                        },
+                    },
+                )
+                .unwrap();
+                let page: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
+                assert_eq!(
+                    page.request,
+                    ClientRequest::ListPage {
+                        after: Some(terminal_id)
+                    }
+                );
+                write_frame(
+                    &mut server,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(page.request_id),
+                        proof: pinned,
+                        message: ServerMessage::Error(ProtocolError::new(
+                            ProtocolErrorCode::NotAdmitted,
+                            crate::terminal_ipc::TERMINAL_INVENTORY_CHANGED,
+                            true,
+                        )),
+                    },
+                )
+                .unwrap();
+                let restarted: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
+                assert_eq!(restarted.request, ClientRequest::ListPage { after: None });
+                // The retry spends what remains of the original budget.
+                result_observed
+                    .recv_timeout(Duration::from_secs(4))
+                    .unwrap();
+            });
+            let mut client = ControlClient::from_stream(client).unwrap();
+            let budget = Duration::from_secs(2);
+            let result = client.list_until(Instant::now() + budget);
+            result_sent.send(()).unwrap();
+            drop(client);
+            peer.join().unwrap();
+            assert!(
+                matches!(result, Err(ControlError::TerminalListTimeout)),
+                "{result:?}"
+            );
+        });
     }
 
     #[test]

@@ -1496,15 +1496,23 @@ fn receive_start(
     request_id: u64,
     proof: Option<&HostSessionProof>,
 ) -> Result<ServerResponse, StartFailure> {
-    receive_handshake(stream, codec, request_id, proof, CHAT_ATTACH_TIMEOUT).map_err(|error| {
-        match error {
-            HandshakeError::Protocol(error) => start_failure(error),
-            HandshakeError::ProofChanged(error) => StartFailure::retry(
-                error.map_or_else(|| "Daemon proof changed".into(), |error| error.message),
-            ),
-            HandshakeError::Unanswered(message) | HandshakeError::Transport(message) => {
-                StartFailure::retry(message)
-            }
+    receive_start_with_timeout(stream, codec, request_id, proof, CHAT_ATTACH_TIMEOUT)
+}
+
+fn receive_start_with_timeout(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    request_id: u64,
+    proof: Option<&HostSessionProof>,
+    timeout: Duration,
+) -> Result<ServerResponse, StartFailure> {
+    receive_handshake(stream, codec, request_id, proof, timeout).map_err(|error| match error {
+        HandshakeError::Protocol(error) => start_failure(error),
+        HandshakeError::ProofChanged(error) => StartFailure::retry(
+            error.map_or_else(|| "Daemon proof changed".into(), |error| error.message),
+        ),
+        HandshakeError::Unanswered(message) | HandshakeError::Transport(message) => {
+            StartFailure::retry(message)
         }
     })
 }
@@ -1748,23 +1756,34 @@ fn restore(
         // Shared panes can be published before their first attachment records
         // ownership. Recover the daemon's exact descriptor before considering
         // a restart; a missing presentation proof does not mean no writer exists.
-        let request_id = *attach_request;
-        *attach_request += 1;
-        codec
-            .write(
-                stream,
-                &ClientEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id,
-                    proof: Some(proof.clone()),
-                    request: ClientRequest::ChatList,
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        let sessions = match receive_start(stream, codec, request_id, Some(proof))? {
-            ServerResponse::ChatListed { sessions } => sessions,
-            _ => return Err("Daemon did not return its native chat inventory".into()),
-        };
+        let inventory_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
+        let sessions = crate::terminal_ipc::ChatInventoryPage::collect(
+            |request| {
+                let request_id = *attach_request;
+                *attach_request += 1;
+                codec
+                    .write(
+                        &mut DeadlineWriter::new(
+                            stream,
+                            inventory_deadline.min(Instant::now() + CHAT_IO_TIMEOUT),
+                        ),
+                        &ClientEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id,
+                            proof: Some(proof.clone()),
+                            request,
+                        },
+                    )
+                    .map_err(|error| error.to_string())?;
+                let remaining = inventory_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(StartFailure::retry("Timed out reading the chat inventory"));
+                }
+                receive_start_with_timeout(stream, codec, request_id, Some(proof), remaining)
+            },
+            StartFailure::from,
+        )?;
+        set_chat_timeouts(stream)?;
         if let Some(hosted) = sessions.into_iter().find(|hosted| hosted.id == session.id) {
             if hosted.proof.as_ref() != Some(proof)
                 || hosted.launch.provider != session.launch.provider

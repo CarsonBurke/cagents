@@ -51,7 +51,7 @@ struct Entry {
 
 #[derive(Debug, Default)]
 pub(super) struct State {
-    entries: HashMap<CardId, Entry>,
+    entries: crate::revision::Revisioned<HashMap<CardId, Entry>>,
     focus_after_save: Option<(CardId, TerminalId)>,
 }
 
@@ -66,6 +66,12 @@ pub enum Action {
         result: Result<Box<crate::workspace_model::WorkspaceModel>, SaveError>,
     },
     CopyDetails(CardId, TerminalId),
+}
+
+impl State {
+    pub(super) fn revision(&self) -> u64 {
+        crate::revision::Revisioned::revision(&self.entries)
+    }
 }
 
 /// A storage or revision failure is a partial success only after the same

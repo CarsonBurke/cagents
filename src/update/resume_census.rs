@@ -3,6 +3,8 @@
 //! Earlier builds reserialize the recovery census to verify the same
 //! rollback proof. Keep these details in a separate job artifact so those
 //! builds can still return to the exact original checkpoint.
+#[cfg(any(feature = "ui", test))]
+use super::in_flight::MAX_QUEUED;
 use super::in_flight::{InFlight, QueuedText, ResumeData};
 use super::{UpdateError, retention, write_state_file_through};
 use crate::chat::{QueuedMessage, Snapshot};
@@ -160,9 +162,36 @@ pub(super) fn enrich(state: &Path, job: &mut super::UpdateJob) {
             && let Some(entry) = entries.remove(&outcome.work.id)
             && outcome.work.queued == entry.queued
         {
-            outcome.resume = entry.details;
+            outcome.resume.queued_text = attested_text(&outcome.work, entry.details.queued_text);
         }
     }
+}
+
+#[cfg(any(feature = "ui", test))]
+fn attested_text(work: &InFlight, captured: Vec<QueuedText>) -> Vec<QueuedText> {
+    if work.queued.len() > MAX_QUEUED || captured.len() > MAX_QUEUED {
+        return Vec::new();
+    }
+    // A payload must name exactly one entry in the public census and exactly
+    // one entry in the private file. Keep the source daemon's queue order.
+    let mut by_id = std::collections::HashMap::new();
+    for message in captured {
+        by_id
+            .entry(message.id.clone())
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(message));
+    }
+    work.queued
+        .iter()
+        .filter_map(|id| {
+            if id.is_empty() || work.queued.iter().filter(|other| *other == id).count() != 1 {
+                return None;
+            }
+            by_id.remove(id).flatten().filter(|message| {
+                !message.text.is_empty() && message.text.len() <= QueuedMessage::PREVIEW_BYTES
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -170,7 +199,7 @@ mod tests {
     use super::*;
     use crate::agent::Provider;
     use crate::update::in_flight::{Fate, Outcome};
-    use crate::update::{UpdateJob, UpdatePhase};
+    use crate::update::{UpdateJob, UpdatePhase, UpdateRequest};
     use crate::upgrade::recovery::Census;
     use sha2::{Digest, Sha256};
     use std::ffi::OsString;
@@ -250,6 +279,63 @@ mod tests {
     }
 
     #[test]
+    fn the_resume_offer_only_reads_unambiguous_text_for_census_ids() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let work = InFlight {
+            id: TerminalId::new(),
+            queued: [
+                "first",
+                "ambiguous",
+                "ambiguous",
+                "last",
+                "repeated",
+                "oversize",
+                "empty",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..InFlight::default()
+        };
+        let mut job = job(work.clone());
+        let message = |id: &str, text: &str| QueuedText {
+            id: id.into(),
+            text: text.into(),
+        };
+        let last = message("last", "finish the job");
+        let first = message("first", "start the job");
+        let saved = Saved {
+            job: job.id.clone(),
+            entries: vec![Entry {
+                id: work.id,
+                queued: work.queued,
+                details: ResumeData {
+                    queued_text: vec![
+                        last.clone(),
+                        message("unknown", "does not belong to this queue"),
+                        message("ambiguous", "which entry is it?"),
+                        message("repeated", "one copy"),
+                        first.clone(),
+                        message("repeated", "another copy"),
+                        message("oversize", &"x".repeat(QueuedMessage::PREVIEW_BYTES + 1)),
+                        message("empty", ""),
+                    ],
+                },
+            }],
+        };
+        write_state_file_through(
+            directory.path(),
+            FILE,
+            &directory.path().join(TEMPORARY),
+            &saved,
+        )
+        .unwrap();
+
+        enrich(directory.path(), &mut job);
+
+        assert_eq!(job.in_flight[0].resume.queued_text, [first, last]);
+    }
+
+    #[test]
     fn a_failed_current_job_keeps_its_text_until_an_empty_recapture_or_new_job() {
         let directory = crate::test_fixture::tempdir().unwrap();
         let state = directory.path();
@@ -312,6 +398,87 @@ mod tests {
                 superseding.id
             );
         }
+    }
+
+    #[test]
+    fn a_failed_worker_request_preserves_the_previous_job_until_a_retry_is_published() {
+        use super::super::{acquire_lock, private_create, publish_worker_job, read_job, write_job};
+        use std::io::Write;
+
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let state = directory.path();
+        let snapshot = Snapshot {
+            queued_messages: vec![QueuedMessage::new("q".into(), "keep my request".into())],
+            ..Snapshot::default()
+        };
+        let work = InFlight::observe(TerminalId::new(), Provider::Claude, &snapshot);
+        let mut failed = job(work.clone());
+        failed.phase = UpdatePhase::Failed;
+        failed.log_path = state.join(format!("{}.log", failed.id));
+        private_create(&failed.log_path)
+            .unwrap()
+            .write_all(b"previous worker failed")
+            .unwrap();
+        write_job(state, &failed).unwrap();
+        let previous = fs::read(state.join("status.json")).unwrap();
+        let mut capture = Capture::new();
+        capture.observe(&work, &snapshot);
+        capture.save(state, &failed.id).unwrap();
+
+        let mut next = job(work);
+        next.phase = UpdatePhase::Starting;
+        next.in_flight.clear();
+        next.log_path = state.join(format!("{}.log", next.id));
+        let request = UpdateRequest::Installed {
+            root: state.join("candidate"),
+        };
+        let request_path = state.join(format!("{}.request", next.id));
+        let nonce = state.join(format!("{}.cancel-nonce", next.id));
+        {
+            let _lease = acquire_lock(state).unwrap();
+            let unserializable = UpdateRequest::Installed {
+                root: OsString::from_vec(vec![0xff]).into(),
+            };
+            let error = publish_worker_job(state, &next, &unserializable).unwrap_err();
+            assert!(matches!(error, UpdateError::Json(_)));
+            assert!(!request_path.exists());
+
+            fs::write(&request_path, b"existing file").unwrap();
+            let error = publish_worker_job(state, &next, &request).unwrap_err();
+            assert!(
+                matches!(error, UpdateError::Io(error) if error.kind() == io::ErrorKind::AlreadyExists)
+            );
+        }
+        assert_eq!(fs::read(state.join("status.json")).unwrap(), previous);
+        assert_eq!(
+            fs::read(&failed.log_path).unwrap(),
+            b"previous worker failed"
+        );
+        assert_eq!(fs::read(&request_path).unwrap(), b"existing file");
+        assert!(!next.log_path.exists());
+        assert!(!nonce.exists());
+        let mut current = read_job(state).unwrap().unwrap();
+        enrich(state, &mut current);
+        assert_eq!(
+            current.in_flight[0].resume.queued_text[0].text,
+            "keep my request"
+        );
+
+        let _lease = acquire_lock(state).unwrap();
+        fs::remove_file(&request_path).unwrap();
+        let log = publish_worker_job(state, &next, &request).unwrap();
+        assert_eq!(log.metadata().unwrap().len(), 0);
+        assert_eq!(read_job(state).unwrap().unwrap().id, next.id);
+        assert_eq!(
+            fs::read(request_path).unwrap(),
+            serde_json::to_vec(&request).unwrap()
+        );
+        assert!(nonce.is_file());
+        assert!(!state.join(FILE).exists());
+        assert_eq!(
+            fs::read(&failed.log_path).unwrap(),
+            b"previous worker failed"
+        );
     }
 
     #[test]

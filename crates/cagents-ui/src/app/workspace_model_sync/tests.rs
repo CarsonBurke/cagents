@@ -218,7 +218,8 @@ fn seed_delta_receipts_fence_stale_attempts_and_only_current_receipts_admit() {
     saved_channel.focused = Some(card);
     Arc::make_mut(&mut app.durable).channels.push(saved_channel);
     Arc::make_mut(&mut app.durable).active_channel = Some(channel);
-    app.workspace_model = registry(vec![shared(channel, &repository, "Release planning", 1)]);
+    app.workspace_model =
+        registry(vec![shared(channel, &repository, "Release planning", 1)]).into();
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
     let (queued, requests) = async_channel::unbounded();
     app.workspace_model_tx = queued;
@@ -1888,7 +1889,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
     app.chrome_ui
         .agent_labels
         .insert(agent.id, "Mailbox lead".into());
-    app.workspace_model = model;
+    app.workspace_model = model.into();
     let settings = tempfile::tempdir().unwrap();
     app.settings_path = Some(settings.path().join("settings.toml"));
     app.settings_write_blocked = false;
@@ -2145,7 +2146,7 @@ fn model_read_publishes_new_managed_chat_before_initialized_view_projection() {
             model.agents.push(primary);
             id
         });
-        app.workspace_model = model.clone();
+        app.workspace_model = model.clone().into();
         let (tx, rx) = test_model_channel();
         app.workspace_model_tx = tx;
         // This view already exists and its real seed acknowledgement has
@@ -3748,7 +3749,8 @@ fn headless_execution_adopts_exact_target_without_stealing_focus_or_resurrecting
     app.workspace_model = registry(vec![
         shared(active, &agent.spec.target.repository, "Active", 0),
         shared(target, &agent.spec.target.repository, "Execution", 1),
-    ]);
+    ])
+    .into();
     app.workspace_model.agents.push(scheduled);
     drop(app.reconcile_workspace_model());
     assert!(
@@ -3883,7 +3885,8 @@ fn managed_display_fixture() -> (
     app.workspace_model = registry(vec![
         shared(original, &repository, "Original", 0),
         shared(destination, &repository, "Current", 1),
-    ]);
+    ])
+    .into();
     let mut source = crate::workspace_model::views::View::empty(original);
     source.retired.push(pane.id);
     app.workspace_model.views = vec![
@@ -4684,7 +4687,7 @@ fn attention_first_model_sync_adopts_current_managed_membership_before_stale_pla
                 path: "/repo".into(),
             };
         }
-        let incoming = std::mem::take(&mut app.workspace_model);
+        let incoming = std::mem::take(&mut app.workspace_model).into_model();
         drop(app.apply_workspace_model_update(ModelUpdate::Connected(incoming)));
         let target = app
             .card_state(pane.id)
@@ -4912,7 +4915,7 @@ fn observed_managed_terminal_exit_projects_without_live_adoption_or_relaunch() {
             crate::workspace_model::views::managed_display(&app.workspace_model, &agent).is_none(),
             "an ended terminal grants no live adoption authority"
         );
-        let incoming = std::mem::take(&mut app.workspace_model);
+        let incoming = std::mem::take(&mut app.workspace_model).into_model();
         drop(app.apply_workspace_model_update(ModelUpdate::Connected(incoming.clone())));
         // An ended pane cannot use the eager live-agent adoption path.
         // Its passive shared projection waits for the publisher's seed
@@ -4968,7 +4971,7 @@ fn ended_managed_terminal_cannot_substitute_another_launch_recipe() {
                 occurred_at_unix_ms: 1,
             }),
         };
-        let incoming = std::mem::take(&mut app.workspace_model);
+        let incoming = std::mem::take(&mut app.workspace_model).into_model();
         drop(app.apply_workspace_model_update(ModelUpdate::Connected(incoming)));
         assert!(!app.shared_views.quarantined.is_empty());
         assert!(
@@ -5000,7 +5003,7 @@ fn attention_model_sync_never_recreates_removed_replaced_or_ambiguous_managed_pa
                 app.workspace_model.views.push(duplicate);
             }
         }
-        let incoming = std::mem::take(&mut app.workspace_model);
+        let incoming = std::mem::take(&mut app.workspace_model).into_model();
         drop(app.apply_workspace_model_update(ModelUpdate::Connected(incoming)));
         assert!(
             app.card_state(pane.id).is_none(),
@@ -5128,7 +5131,7 @@ fn delta_channel_titles_save_once_per_burst_and_keep_canonical_names() {
         Arc::make_mut(&mut app.durable)
             .channels
             .push(local(channel, project, "Original", 0));
-        app.workspace_model = registry(vec![shared(channel, &repository, "Original", 0)]);
+        app.workspace_model = registry(vec![shared(channel, &repository, "Original", 0)]).into();
         app.workspace_model.views.push(View::empty(channel));
         let identity = app.workspace_model.identity;
         let before = app.durable.clone();
@@ -5219,7 +5222,7 @@ fn a_closed_identity_baseline_runs_the_restore_ready_empty_channel_sweep() {
     Arc::make_mut(&mut app.durable)
         .channels
         .push(local(channel, project, "", 0));
-    app.workspace_model = WorkspaceModel::default();
+    app.workspace_model = WorkspaceModel::default().into();
     let requests = intercept_publishes(&mut app);
     app.allow_empty_channel_sweep();
     assert_eq!(app.channel_ui.sweep, super::super::channel_ui::Sweep::Ready);
@@ -5736,7 +5739,8 @@ fn a_fresh_window_adopts_the_shared_folder_kind_without_git_rediscovery() {
             ordinal: 1,
         }],
         ..registry(Vec::new())
-    };
+    }
+    .into();
     let message = first_message(app.reconcile_workspace_model()).unwrap();
     drop(app.update(message));
     let project = app.sidebar_model.projects.first().unwrap();
@@ -5765,7 +5769,8 @@ fn an_adopted_project_is_a_sidebar_row_and_takes_neither_a_card_nor_the_place() 
             ordinal: 1,
         }],
         ..registry(Vec::new())
-    };
+    }
+    .into();
 
     let loaded = first_message(app.reconcile_workspace_model())
         .expect("adopting a project reads the repository it names");
@@ -5803,7 +5808,7 @@ fn an_adopted_channel_arrives_empty_and_starts_no_conversation() {
     let (mut app, project, repository) = app_with_project();
     let cards = app.durable.cards.len();
     let id = ChannelId::new();
-    app.workspace_model = registry(vec![shared(id, &repository, "created elsewhere", 7)]);
+    app.workspace_model = registry(vec![shared(id, &repository, "created elsewhere", 7)]).into();
 
     let _ = app.reconcile_workspace_model();
 
@@ -5861,7 +5866,7 @@ fn a_channels_checkout_is_published_and_adopted() {
     let theirs = ChannelId::new();
     let mut elsewhere = shared(theirs, &repository, "created elsewhere", 7);
     elsewhere.checkout = Some(feature.clone());
-    app.workspace_model = registry(vec![elsewhere]);
+    app.workspace_model = registry(vec![elsewhere]).into();
     let _ = app.reconcile_workspace_model();
     let adopted = |app: &Cagents| {
         app.durable
@@ -5894,7 +5899,8 @@ fn a_newer_adopted_channel_renders_above_an_older_local_one() {
     app.workspace_model = registry(vec![
         shared(mine, &repository, "mine", 3),
         shared(adopted, &repository, "theirs", 9),
-    ]);
+    ])
+    .into();
 
     let _ = app.reconcile_workspace_model();
     app.refresh_sidebar_channels();
@@ -5917,7 +5923,7 @@ fn a_deleted_channel_detaches_its_cards_without_a_second_host_close() {
     channel.cards = vec![conversation];
     channel.focused = Some(conversation);
     Arc::make_mut(&mut app.durable).channels.push(channel);
-    app.workspace_model = registry(vec![shared(id, &repository, "doomed", 4)]);
+    app.workspace_model = registry(vec![shared(id, &repository, "doomed", 4)]).into();
     let published = intercept_publishes(&mut app);
 
     let _ = app.apply_workspace_model_update(ModelUpdate::Edited {
@@ -5962,7 +5968,7 @@ fn a_channel_this_window_deleted_is_never_adopted_back() {
     channel.shared = true;
     Arc::make_mut(&mut app.durable).channels.push(channel);
     let model = registry(vec![shared(id, &repository, "doomed", 4)]);
-    app.workspace_model = model.clone();
+    app.workspace_model = model.clone().into();
     let published = intercept_publishes(&mut app);
 
     let _ = app.delete_channel(id);
@@ -6001,7 +6007,7 @@ fn opening_a_project_the_registry_holds_identically_publishes_nothing() {
     app.sidebar_model.projects[0] = app.sidebar_model.projects[0]
         .clone()
         .with_kind(ProjectKind::Git);
-    app.workspace_model = registry(Vec::new());
+    app.workspace_model = registry(Vec::new()).into();
     app.workspace_model.projects.push(held_project(&repository));
     let published = intercept_publishes(&mut app);
 
@@ -6015,7 +6021,7 @@ fn opening_a_project_the_registry_holds_identically_publishes_nothing() {
     app.workspace_model.projects.clear();
     app.workspace_model.closed_projects.push(repository.clone());
     app.publish_project_opened(project);
-    app.workspace_model = WorkspaceModel::default();
+    app.workspace_model = WorkspaceModel::default().into();
     app.publish_project_opened(project);
     let open = ModelEdit::OpenProject {
         repository: repository.clone(),
@@ -6025,7 +6031,7 @@ fn opening_a_project_the_registry_holds_identically_publishes_nothing() {
     assert_eq!(drain(&published), vec![open.clone(), open.clone(), open]);
 
     // An explicit reopen is always the user's intent, never redundant.
-    app.workspace_model = registry(Vec::new());
+    app.workspace_model = registry(Vec::new()).into();
     app.workspace_model.projects.push(held_project(&repository));
     app.project_ui.reopening.insert(project, repository.clone());
     app.publish_project_opened(project);
@@ -6041,7 +6047,7 @@ fn opening_a_project_the_registry_holds_identically_publishes_nothing() {
 #[test]
 fn a_receipt_confirming_a_held_project_neither_reconciles_nor_projects() {
     let (mut app, _project, repository) = app_with_project();
-    app.workspace_model = registry(Vec::new());
+    app.workspace_model = registry(Vec::new()).into();
     app.workspace_model.sequence = 7;
     app.workspace_model.projects.push(held_project(&repository));
     let identity = app.workspace_model.identity;
@@ -6102,7 +6108,7 @@ fn a_receipt_confirming_a_held_project_neither_reconciles_nor_projects() {
 #[test]
 fn a_deferred_repository_reconciliation_runs_before_any_other_message() {
     let (mut app, _project, repository) = app_with_project();
-    app.workspace_model = registry(Vec::new());
+    app.workspace_model = registry(Vec::new()).into();
     app.workspace_model.projects.push(held_project(&repository));
     drop(app.defer_repository_reconciliation(repository.clone()));
     drop(app.defer_repository_reconciliation(repository.clone()));
@@ -6124,7 +6130,7 @@ fn a_deferred_repository_reconciliation_runs_before_any_other_message() {
 #[test]
 fn a_connection_while_loads_wait_reconciles_them_first() {
     let (mut app, _project, repository) = app_with_project();
-    app.workspace_model = registry(Vec::new());
+    app.workspace_model = registry(Vec::new()).into();
     app.workspace_model.projects.push(held_project(&repository));
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
     drop(app.defer_repository_reconciliation(repository.clone()));
@@ -6166,7 +6172,7 @@ fn a_load_before_the_registry_answers_defers_nothing() {
 #[test]
 fn a_confirming_receipt_ahead_of_the_model_advances_only_its_clocks() {
     let (mut app, _project, repository) = app_with_project();
-    app.workspace_model = registry(Vec::new());
+    app.workspace_model = registry(Vec::new()).into();
     app.workspace_model.sequence = 7;
     app.workspace_model.projects.push(held_project(&repository));
     let held = app.workspace_model.clone();
@@ -6222,7 +6228,7 @@ fn introducing_a_channel_opens_its_project_only_when_the_registry_lacks_it() {
     Arc::make_mut(&mut app.durable)
         .channels
         .push(local(id, project, "mine", 4));
-    app.workspace_model = registry(Vec::new());
+    app.workspace_model = registry(Vec::new()).into();
     app.workspace_model.projects.push(held_project(&repository));
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
     let published = intercept_publishes(&mut app);
@@ -6262,7 +6268,7 @@ fn joining_a_replacement_registry_reopens_projects_it_lacks() {
     app.sidebar_model.projects[0] = app.sidebar_model.projects[0]
         .clone()
         .with_kind(ProjectKind::Git);
-    app.workspace_model = registry(Vec::new());
+    app.workspace_model = registry(Vec::new()).into();
     app.workspace_model.projects.push(held_project(&repository));
     let first = app.workspace_model.clone();
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(first.identity);
@@ -6638,7 +6644,7 @@ fn startup_republication_keeps_ranked_channels_stable_when_create_echoes_arrive_
 fn delayed_rank_receipts_preserve_newer_metadata_and_do_not_revive_deleted_channels() {
     let (mut app, project, repository) = app_with_project();
     let id = ChannelId::new();
-    app.workspace_model = registry(Vec::new());
+    app.workspace_model = registry(Vec::new()).into();
     Arc::make_mut(&mut app.durable)
         .channels
         .push(local(id, project, "Original", 1));
@@ -6759,7 +6765,7 @@ fn rank_receipts_repair_duplicate_proof_and_reject_unknown_foreign_or_stale_sour
     ] {
         let (mut app, project, _) = app_with_project();
         let id = ChannelId::new();
-        app.workspace_model = registry(Vec::new());
+        app.workspace_model = registry(Vec::new()).into();
         app.workspace_model.sequence = 10;
         app.shared_views.snapshot_sequence = 5;
         let mut local = local(id, project, "Retained", 7);
@@ -6795,7 +6801,7 @@ fn rank_receipts_repair_duplicate_proof_and_reject_unknown_foreign_or_stale_sour
     // may advance this sequence and fence older observer snapshots.
     let (mut app, project, _) = app_with_project();
     let id = ChannelId::new();
-    app.workspace_model = registry(Vec::new());
+    app.workspace_model = registry(Vec::new()).into();
     app.workspace_model.sequence = 10;
     let mut local = local(id, project, "Retained", 7);
     local.shared = true;
@@ -6867,7 +6873,8 @@ fn six_creations_stay_above_saved_mixed_rows_through_pending_echoes_rank_leap_an
             .iter()
             .map(|channel| shared(channel.id, &repository, &channel.title, channel.ordinal))
             .collect(),
-    );
+    )
+    .into();
     app.workspace_model.navigation_orders.push(NavigationOrder {
         repository: repository.clone(),
         items: manual.clone(),
@@ -7077,7 +7084,7 @@ fn six_creations_stay_above_saved_mixed_rows_through_pending_echoes_rank_leap_an
     }
     reopened.chat_ui = super::super::chat_ui::State::with_drafts(restored.chat_drafts.clone());
     reopened.durable = Arc::new(restored);
-    reopened.workspace_model = settled.clone();
+    reopened.workspace_model = settled.clone().into();
     reopened.refresh_sidebar_channels();
     assert_eq!(channel_rows(&reopened), channel_rows(&app));
     assert_eq!(reopened.durable.active_channel, created.last().copied());
@@ -7095,7 +7102,7 @@ fn six_creations_stay_above_saved_mixed_rows_through_pending_echoes_rank_leap_an
     // Another window derives exactly the same order from authoritative IDs.
     let (mut peer, _, _) = app_with_project();
     peer.sidebar_model = app.sidebar_model.clone();
-    peer.workspace_model = settled;
+    peer.workspace_model = settled.into();
     drop(peer.reconcile_workspace_model());
     assert_eq!(channel_rows(&peer), channel_rows(&app));
     // Activity and ordinary reopening are not a creation or reorder intent.
@@ -7111,7 +7118,7 @@ fn six_creations_stay_above_saved_mixed_rows_through_pending_echoes_rank_leap_an
 #[test]
 fn folded_remote_creations_and_pending_rank_ceiling_keep_newest_first_without_wrap() {
     let (mut app, project, repository) = app_with_project();
-    app.workspace_model = registry(Vec::new());
+    app.workspace_model = registry(Vec::new()).into();
     let ids: Vec<_> = (0..6).map(|_| ChannelId::new()).collect();
     for (index, id) in ids.iter().enumerate() {
         drop(app.apply_workspace_model_update(ModelUpdate::Edited {
@@ -7169,7 +7176,7 @@ fn folded_remote_creations_and_pending_rank_ceiling_keep_newest_first_without_wr
 fn the_registry_rank_replaces_the_provisional_one_and_records_the_sharing() {
     let (mut app, project, _repository) = app_with_project();
     let id = ChannelId::new();
-    app.workspace_model = registry(Vec::new());
+    app.workspace_model = registry(Vec::new()).into();
     let provisional = app.next_provisional_ordinal();
     Arc::make_mut(&mut app.durable)
         .channels
@@ -7235,7 +7242,7 @@ fn reconciling_unchanged_navigation_orders_keeps_the_sidebar_revision() {
         repository: repository.clone(),
         items: vec![NavigationItem::Worktree("/repo/worktree".into())],
     });
-    app.workspace_model = model;
+    app.workspace_model = model.into();
     drop(app.reconcile_workspace_model());
     assert_eq!(
         app.sidebar_model.projects[0].navigation_order,
@@ -7594,7 +7601,7 @@ fn an_edge_that_changes_nothing_skips_the_complete_reconciliation() {
     let mut row = local(channel, project, "Work", 1);
     row.shared = true;
     Arc::make_mut(&mut app.durable).channels.push(row);
-    app.workspace_model = registry(vec![shared(channel, &repository, "Work", 1)]);
+    app.workspace_model = registry(vec![shared(channel, &repository, "Work", 1)]).into();
     app.workspace_model.views.push(View::empty(channel));
     let identity = app.workspace_model.identity;
     let scope = Scope::Channel(channel);
@@ -7874,7 +7881,7 @@ fn window_holding_a_channel_name() -> (Cagents, ChannelId, ModelUpdate) {
     row.focused = row.cards.first().copied();
     Arc::make_mut(&mut app.durable).channels.push(row);
     Arc::make_mut(&mut app.durable).active_channel = Some(channel);
-    app.workspace_model = registry(vec![shared(channel, &repository, "", 1)]);
+    app.workspace_model = registry(vec![shared(channel, &repository, "", 1)]).into();
     app.workspace_model.views.push(View::empty(channel));
     let identity = app.workspace_model.identity;
     let scope = Scope::Channel(channel);
@@ -8014,7 +8021,7 @@ fn a_name_cleared_in_another_window_lets_the_emptied_channel_retire() {
     // Hands each edit a window published to the registry, then the
     // registry's model to `window`, with the channel's last pane moved out.
     let deliver = |model: &WorkspaceModel, window: &mut Cagents| {
-        window.workspace_model = model.clone();
+        window.workspace_model = model.clone().into();
         window.workspace_model.views.push(View::empty(channel));
         drop(window.absorb_channel_title(channel).unwrap());
     };
@@ -8110,7 +8117,7 @@ fn a_rename_cleared_in_another_window_first_ends_its_wait_at_the_receipt() {
     let cleared = model.sequence;
     model.fold(cleared, &clear);
 
-    a.workspace_model = model.clone();
+    a.workspace_model = model.clone().into();
     a.workspace_model.views.push(View::empty(channel));
     a.shared_views.snapshot_sequence = cleared;
     drop(a.absorb_channel_title(channel).unwrap());
@@ -8158,7 +8165,7 @@ fn window_with_unnamed_channel() -> (Cagents, ChannelId, WorkspaceModel, TestMod
     Arc::make_mut(&mut app.durable).channels.push(source);
     app.channel_ui.sweep = super::super::channel_ui::Sweep::Done;
     let model = registry(vec![shared(channel, &repository, "", 1)]);
-    app.workspace_model = model.clone();
+    app.workspace_model = model.clone().into();
     let requests = intercept_publishes(&mut app);
     (app, channel, model, requests)
 }

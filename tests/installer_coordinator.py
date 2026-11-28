@@ -1302,6 +1302,30 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertTrue(Path(self.environment['FIXTURE_DAEMON_STATE']).exists())
         self.assertFalse(marker.exists(), 'a verified completed install clears failure bookkeeping')
 
+    def test_interrupted_candidate_move_allows_an_ordinary_install_retry(self):
+        rmdir = self.tools / 'rmdir'
+        self.executable(rmdir, '''#!/bin/sh
+/usr/bin/rmdir "$@" || exit
+case ${1##*/} in
+    .staging.*) kill -KILL "$PPID" ;;
+esac
+''')
+        interrupted = self.install()
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        rmdir.unlink()
+        candidate = self.prefix / 'versions' / VERSION
+        executable = candidate / 'bin/cagents'
+        original = executable.stat()
+        self.assertFalse((self.prefix / 'current').is_symlink())
+        self.assertFalse(Path(self.environment['FIXTURE_DAEMON_STATE']).exists())
+
+        retry = self.install()
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertTrue(os.path.samestat(original, executable.stat()))
+        self.assertEqual((self.prefix / 'current').readlink(), Path(f'versions/{VERSION}'))
+        self.assertTrue((self.home / '.local/bin/cagents').is_file())
+        self.assertFalse((candidate / '.cagents-retained-candidate-v1.json').exists())
+
     def test_standalone_retry_can_resume_a_verified_prepared_candidate(self):
         candidate = self.prepare_candidate()
         inode = (candidate / 'bin/cagents').stat().st_ino

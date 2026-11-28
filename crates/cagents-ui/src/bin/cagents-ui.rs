@@ -662,10 +662,21 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 cagents::terminal::ensure_daemon_ready()?;
             }
         }
+        // Install the signal watcher before opening the window's stores.
+        // A signal during restore can then queue shutdown for the event loop.
+        let termination = if first_frame_probe {
+            None
+        } else {
+            cagents_ui::termination::TerminationRequests::install()
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "could not start the UI shutdown signal watcher");
+                })
+                .ok()
+        };
         let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe)?;
-        Ok((lease, (listener, activation_rx), restored))
+        Ok((lease, (listener, activation_rx), restored, termination))
     })();
-    let (_application_lease, activation, restored) = startup?;
+    let (_application_lease, activation, restored, termination) = startup?;
     let restored = std::cell::RefCell::new(Some(restored));
     let activation = Some(activation);
 
@@ -741,7 +752,17 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         if first_frame_probe {
             iced::Subscription::none()
         } else {
-            Shell::subscription(shell)
+            let shell = Shell::subscription(shell);
+            if let Some(termination) = &termination {
+                iced::Subscription::batch([
+                    shell,
+                    termination.subscription().map(|()| {
+                        cosmic::Action::App(cagents_ui::app::Message::TerminationRequested)
+                    }),
+                ])
+            } else {
+                shell
+            }
         }
     })
     .title(Shell::title)

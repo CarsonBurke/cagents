@@ -286,6 +286,44 @@ fn handshake(stream: &mut UnixStream) {
     );
 }
 
+#[test]
+fn session_cleanup_refuses_a_reopen_before_the_window_observes_it() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let repository = PathBuf::from("/fixture/project");
+    let open = ModelProject {
+        repository: repository.clone(),
+        name: "Reopened project".into(),
+        kind: ProjectKind::Folder,
+        ordinal: 1,
+    };
+    let registry = uuid::Uuid::new_v4();
+    let server = std::thread::spawn(move || {
+        handshake(&mut peer);
+        let read: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        assert!(matches!(
+            &read.request,
+            ClientRequest::ReadWorkspaceMetadata {
+                query: crate::workspace_model::metadata::Query::Projects,
+            }
+        ));
+        respond(
+            &mut peer,
+            read,
+            ServerResponse::WorkspaceMetadata(crate::workspace_model::metadata::Reply::Projects {
+                identity: registry,
+                projects: vec![open],
+            }),
+        );
+    });
+    let mut client = crate::control::ControlClient::from_stream(socket).unwrap();
+    let error = projects_for_session_close(&mut client, &repository, registry).unwrap_err();
+    assert_eq!(
+        error,
+        "The project was reopened before session cleanup finished."
+    );
+    server.join().unwrap();
+}
+
 // Focus and type through the actual RepositoryRuntime view. The action passed
 // to App::update below is emitted by its native TextEditor, not manufactured.
 fn type_in_mounted_editor(
@@ -451,6 +489,15 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
         for index in 0..if case.resumes() { 2 } else { 1 } {
             let (mut cleanup, _) = listener.accept().unwrap();
             handshake(&mut cleanup);
+            let chats: ClientEnvelope = read_frame(&mut cleanup).unwrap().unwrap();
+            assert!(matches!(&chats.request, ClientRequest::ChatList));
+            respond(
+                &mut cleanup,
+                chats,
+                ServerResponse::ChatListed {
+                    sessions: Vec::new(),
+                },
+            );
             // Cleanup verifies ownership against the registry's projects as
             // the close left them.
             let read: ClientEnvelope = read_frame(&mut cleanup).unwrap().unwrap();
@@ -469,15 +516,6 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                         projects: closed_model.projects.clone(),
                     },
                 ),
-            );
-            let chats: ClientEnvelope = read_frame(&mut cleanup).unwrap().unwrap();
-            assert!(matches!(&chats.request, ClientRequest::ChatList));
-            respond(
-                &mut cleanup,
-                chats,
-                ServerResponse::ChatListed {
-                    sessions: Vec::new(),
-                },
             );
             let terminals: ClientEnvelope = read_frame(&mut cleanup).unwrap().unwrap();
             assert!(matches!(
@@ -543,7 +581,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
         .insert(card, CardRuntime::Repository(Box::new(runtime)));
     app.lifecycle
         .register(card, Exposure::Visible, Residency::Hot, Instant::now());
-    app.workspace_model = model;
+    app.workspace_model = model.into();
     assert!(!app.workspace_inputs_blocked());
     assert!(!app.project_has_unsaved_editors(project));
 

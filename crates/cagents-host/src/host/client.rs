@@ -196,6 +196,7 @@ fn may_release_retention(request: &ClientRequest) -> bool {
             | ClientRequest::ChatAcknowledge { .. }
             | ClientRequest::ChatList
             | ClientRequest::ReadChatClose { .. }
+            | ClientRequest::ChatListPage { .. }
             | ClientRequest::ChatReadExitedQueuePage { .. }
             | ClientRequest::ChatReadExitedQueue { .. }
             | ClientRequest::ReadWorkspaceModel
@@ -532,6 +533,27 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                     break;
                 }
                 let proof = current_proof(&host);
+                let response = match response.into() {
+                    crate::terminal_ipc::PreparedResponse::Decoded(
+                        ServerResponse::ChatListed { sessions },
+                    ) => match super::chat::inventory::reply(
+                        &host,
+                        client_id,
+                        envelope.version,
+                        &proof,
+                        request_id,
+                        sessions,
+                    ) {
+                        Ok(response) => response.into(),
+                        Err(error) => {
+                            if push_error(&delivery, &host, request_id, error).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    },
+                    response => response,
+                };
                 let response_failed =
                     push_response(&delivery, &proof, request_id, response).is_err();
                 if shutdown {
@@ -610,6 +632,7 @@ fn chat_startup_request(request: &ClientRequest) -> bool {
             | ClientRequest::ChatStartSelected { .. }
             | ClientRequest::ChatAttach { .. }
             | ClientRequest::ChatList
+            | ClientRequest::ChatListPage { .. }
             | ClientRequest::ResolveUpgradeChat { .. }
             | ClientRequest::ChatPrepareResume { .. }
             | ClientRequest::ChatPrepareResumeWithQueue { .. }
@@ -723,7 +746,7 @@ fn ensure_startup_recovery_request(
 }
 
 /// The encoded `Listed` reply a frame still holds with room for its envelope.
-const LIST_REPLY_LIMIT: usize = MAX_FRAME_BYTES - 64 * 1024;
+pub(super) const LIST_REPLY_LIMIT: usize = MAX_FRAME_BYTES - 64 * 1024;
 
 /// The whole inventory as one `Listed` reply, which only an older CLI still
 /// asks for, or a refusal once it passes `limit`: past a frame, the writer
@@ -2379,6 +2402,7 @@ fn process_admitted_request(
         | ClientRequest::ChatReturnTerminal { .. }
         | ClientRequest::ChatCommitTerminal { .. }
         | ClientRequest::ChatList
+        | ClientRequest::ChatListPage { .. }
         | ClientRequest::ChatCapacityInspect
         | ClientRequest::ChatCapacitySet { .. }
         | ClientRequest::ChatReleaseInspect { .. }
@@ -2416,7 +2440,7 @@ fn process_admitted_request(
             let (terminals, complete) = host
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .list_page(client_id, after, LIST_PAGE_BYTES);
+                .next_terminal_page(client_id, after, LIST_PAGE_BYTES)?;
             Ok((
                 ServerResponse::ListedPage {
                     terminals,

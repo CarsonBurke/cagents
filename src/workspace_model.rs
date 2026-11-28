@@ -406,6 +406,16 @@ impl WorkspaceModel {
             .find(|project| project.repository == repository)
     }
 
+    /// Channel membership for a stored key, using the same spelling as the registry.
+    pub fn project_channels<'a>(
+        &'a self,
+        repository: &'a Path,
+    ) -> impl Iterator<Item = &'a ModelChannel> {
+        self.channels
+            .iter()
+            .filter(move |channel| channel.repository.as_os_str() == repository.as_os_str())
+    }
+
     /// The projects in the order every window lists them.
     pub fn projects_in_order(&self) -> Vec<&ModelProject> {
         let mut projects = self.projects.iter().collect::<Vec<_>>();
@@ -678,7 +688,8 @@ pub enum ModelEdit {
         expected_view_revision: u64,
     },
     /// [`ModelEdit::CloseProject`], applied only while the project's channels
-    /// are exactly `channels`: the ones the caller showed the user and had
+    /// are exactly `channels` under the given stored repository key: the ones
+    /// the caller showed the user and had
     /// confirmed. A channel created in, moved into or removed from the project
     /// since then refuses the whole close, so nothing is deleted that the user
     /// was not told about. Once it commits it is that close, and every other
@@ -745,13 +756,12 @@ impl ModelEdit {
             Self::CloseProject { repository } => Self::CloseProject {
                 repository: canonical_repository(&repository)?,
             },
-            Self::CloseConfirmedProject {
-                repository,
-                channels,
-            } => Self::CloseConfirmedProject {
-                repository: canonical_repository(&repository)?,
-                channels,
-            },
+            Self::CloseConfirmedProject { ref repository, .. } => {
+                // The confirmation is for this exact registry key. An old
+                // missing path can now resolve to another registered project.
+                require_absolute_repository(repository)?;
+                self
+            }
             Self::ReorderProjects {
                 source,
                 before,
@@ -859,12 +869,7 @@ fn canonical_repositories(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
 /// directory has nothing to do with the client's, so resolving one against the
 /// other would invent a project somewhere nobody asked for.
 pub fn canonical_repository(path: &Path) -> Result<PathBuf, String> {
-    if !path.is_absolute() {
-        return Err(format!(
-            "a repository key must be absolute, but `{}` is relative",
-            path.display()
-        ));
-    }
+    require_absolute_repository(path)?;
     // A checkout that has been removed from disk cannot be resolved at all, and
     // still has to be closable and listable, so its own absolute path stands in
     // for itself rather than failing the edit that retires it.
@@ -872,6 +877,17 @@ pub fn canonical_repository(path: &Path) -> Result<PathBuf, String> {
         return Ok(path.to_path_buf());
     }
     Ok(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn require_absolute_repository(path: &Path) -> Result<(), String> {
+    if path.is_absolute() {
+        Ok(())
+    } else {
+        Err(format!(
+            "a repository key must be absolute, but `{}` is relative",
+            path.display()
+        ))
+    }
 }
 
 /// Resolves a channel's checkout against its canonical repository key: `None`
@@ -991,22 +1007,29 @@ pub fn checkout_branch(repository: &Path, checkout: &Path) -> Option<String> {
     } else {
         gitdir_line(&dot_git)
     }
-    .or_else(|| {
-        // The checkout is gone: find the administrative directory whose
-        // `gitdir` still names it.
-        std::fs::read_dir(repository.join("worktrees"))
-            .ok()?
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|administrative| {
-                gitdir_line(&administrative.join("gitdir")).is_some_and(|named| named == dot_git)
-            })
-    })?;
+    .or_else(|| registered_linked_worktree(repository, checkout))?;
     let head = std::fs::read_to_string(administrative.join("HEAD")).ok()?;
     head.trim_end()
         .strip_prefix("ref: refs/heads/")
         .filter(|branch| !branch.is_empty())
         .map(str::to_owned)
+}
+
+/// A linked checkout can be absent while Git still holds its administrative
+/// directory. The back pointer identifies its exact location until Git prunes it.
+pub(crate) fn registered_linked_worktree(repository: &Path, checkout: &Path) -> Option<PathBuf> {
+    let marker = checkout.join(".git");
+    std::fs::read_dir(repository.join("worktrees"))
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|administrative| {
+            gitdir_line(&administrative.join("gitdir")).is_some_and(|named| {
+                named == marker
+                    || crate::project_location::canonicalize_with_missing_tail(&named)
+                        .is_ok_and(|path| path == marker)
+            })
+        })
 }
 
 /// The path a small Git pointer file names: a checkout's `.git` file

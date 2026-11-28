@@ -1809,7 +1809,7 @@ fn accepted_first_prompt_keeps_default_channel_pane_across_empty_reads() {
             reopened.durable = Arc::new(loaded);
             reopened.sidebar_model.projects = app.sidebar_model.projects.clone();
             reopened.active_workspace = app.active_workspace.clone();
-            reopened.workspace_model = app.workspace_model.clone();
+            reopened.workspace_model = app.workspace_model.clone().into();
             reopened.shared_views =
                 crate::app::shared_views::State::for_workspace(&reopened.durable);
             reopened.acknowledge_view_edit(scope.clone(), None);
