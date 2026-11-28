@@ -1816,7 +1816,7 @@ impl StateStore {
         let mut state = WorkspaceState {
             id: copy.workspace,
             channels: manifest.channels,
-            card_scopes: manifest.card_scopes,
+            card_scopes: manifest.card_scopes.into(),
             ..WorkspaceState::default()
         };
         copy.project(&mut state)?;
@@ -2357,7 +2357,7 @@ impl StateStore {
             project_order: manifest.project_order,
             channels: manifest.channels,
             active_channel: manifest.active_channel,
-            card_scopes: manifest.card_scopes,
+            card_scopes: manifest.card_scopes.into(),
             chat_drafts: manifest.chat_drafts,
             chat_draft_attachments: manifest.chat_draft_attachments,
             chat_draft_models: manifest.chat_draft_models,
@@ -7389,7 +7389,7 @@ mod tests {
             project_order: Vec::new(),
             channels: Vec::new(),
             active_channel: None,
-            card_scopes: HashMap::new(),
+            card_scopes: Default::default(),
             chat_drafts: HashMap::new(),
             chat_draft_attachments: HashMap::new(),
             chat_draft_models: HashMap::new(),

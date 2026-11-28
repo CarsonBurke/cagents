@@ -55,8 +55,7 @@ pub use members::{
 
 mod rail;
 
-mod revisioned;
-pub use revisioned::Revisioned;
+pub use crate::revision::Revisioned;
 
 mod selection;
 pub use selection::{Intent as SelectionIntent, Row as SelectionRow};

@@ -10990,6 +10990,14 @@ impl Cagents {
         self.add_default_pane(directory, pane)
     }
 
+    pub(super) fn unused_default_chats(&self) -> impl Iterator<Item = CardId> + '_ {
+        self.chat_ui
+            .default_chats
+            .iter()
+            .copied()
+            .filter(|&card| self.chat_is_unused(card))
+    }
+
     pub(super) fn chat_is_unused_default(&self, card: CardId) -> bool {
         self.chat_ui.default_chats.contains(&card) && self.chat_is_unused(card)
     }

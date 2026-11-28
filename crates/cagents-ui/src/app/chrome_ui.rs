@@ -29,7 +29,7 @@ pub(super) struct State {
     /// place under the pointer when it closes can be hovered in its stead.
     hovered_slot: Option<usize>,
     pub(super) closing_group: Vec<CardId>,
-    pub(super) user_titles: HashMap<CardId, String>,
+    pub(super) user_titles: crate::revision::Revisioned<HashMap<CardId, String>>,
     /// Accepted spawn labels, read without loading a provider conversation.
     pub(super) agent_labels: HashMap<crate::model::AgentId, String>,
     /// Only the exact managed process keeps its spawn label over provider titles.
@@ -2227,7 +2227,7 @@ mod tests {
 
 impl State {
     pub(super) fn with_user_titles(mut self, titles: HashMap<CardId, String>) -> Self {
-        self.user_titles = titles;
+        self.user_titles = titles.into();
         self
     }
     pub(super) fn with_projects_collapsed(mut self, collapsed: bool) -> Self {

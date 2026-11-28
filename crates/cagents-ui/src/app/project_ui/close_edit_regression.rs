@@ -543,7 +543,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
         .insert(card, CardRuntime::Repository(Box::new(runtime)));
     app.lifecycle
         .register(card, Exposure::Visible, Residency::Hot, Instant::now());
-    app.workspace_model = model;
+    app.workspace_model = model.into();
     assert!(!app.workspace_inputs_blocked());
     assert!(!app.project_has_unsaved_editors(project));
 

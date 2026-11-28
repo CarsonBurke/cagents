@@ -1509,7 +1509,7 @@ impl<T: PartialEq<T>> PartialEq<T> for Shared<T> {
 /// only while a snapshot still shares it. Moving a card moves it as it is.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct Cards(Vec<Shared<CardState>>);
+pub struct Cards(crate::revision::Revisioned<Vec<Shared<CardState>>>);
 
 impl std::fmt::Debug for Cards {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1520,6 +1520,10 @@ impl std::fmt::Debug for Cards {
 impl Cards {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn revision(&self) -> u64 {
+        crate::revision::Revisioned::revision(&self.0)
     }
 
     pub fn len(&self) -> usize {
@@ -1784,7 +1788,7 @@ pub struct WorkspaceState {
     /// descriptor points into a nested directory, so startup projection keeps
     /// them in the workspace where they were opened.
     #[serde(default)]
-    pub card_scopes: HashMap<CardId, PathBuf>,
+    pub card_scopes: crate::revision::Revisioned<HashMap<CardId, PathBuf>>,
     /// Unsent native-chat composer text, keyed by the card that owns it.
     #[serde(default)]
     pub chat_drafts: HashMap<CardId, String>,
@@ -1858,7 +1862,7 @@ impl Default for WorkspaceState {
             project_order: Vec::new(),
             channels: Vec::new(),
             active_channel: None,
-            card_scopes: HashMap::new(),
+            card_scopes: Default::default(),
             chat_drafts: HashMap::new(),
             chat_draft_attachments: HashMap::new(),
             chat_draft_models: HashMap::new(),

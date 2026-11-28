@@ -27583,7 +27583,8 @@ fn window_with_a_named_runtime_attached_since_reconciliation() -> (
         }],
         views: vec![view.clone()],
         ..Default::default()
-    };
+    }
+    .into();
     app.shared_views.attached.insert(card);
     drop(app.reconcile_workspace_model());
     drop(app.project_workspace(false));

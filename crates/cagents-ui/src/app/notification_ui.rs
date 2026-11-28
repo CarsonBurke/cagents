@@ -3674,7 +3674,7 @@ mod tests {
                     let focus = app.workspace.focused();
                     Arc::make_mut(&mut app.durable).workspace_model_identity =
                         Some(app.workspace_model.identity);
-                    let mut model = std::mem::take(&mut app.workspace_model);
+                    let mut model = std::mem::take(&mut app.workspace_model).into_model();
                     let mut snapshot = attention_snapshot(session);
                     // A cold, already-completed source need not emit another runtime
                     // activity transition or another identical broker snapshot.

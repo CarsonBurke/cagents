@@ -102,13 +102,10 @@ fn presentation_replica_capture_updates_immediately_and_reopens_the_latest_sqlit
         }
         Arc::make_mut(&mut app.durable).cards.push(saved);
     }
-    while app.workspace_model.views.len() < 1_856 {
+    for index in app.workspace_model.views.len()..1_856 {
         app.workspace_model.views.push(View::empty(Scope::Worktree {
             repository: PathBuf::from("/repo/.git"),
-            path: PathBuf::from(format!(
-                "/repo/capture-history-{}",
-                app.workspace_model.views.len()
-            )),
+            path: PathBuf::from(format!("/repo/capture-history-{index}")),
         }));
     }
     let notices = managed

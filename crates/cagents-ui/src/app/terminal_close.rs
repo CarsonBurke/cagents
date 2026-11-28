@@ -2008,10 +2008,11 @@ pub(in crate::app) mod tests {
             ordinal: home.creation_ordinal,
             checkout: None,
         });
+        let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
         app.workspace_model.views.push(View {
             scope: Scope::Channel(home.channel),
             revision: 7,
-            panes: vec![Pane::from_card(app.card_state(card).unwrap(), None).unwrap()],
+            panes: vec![pane],
             retired: vec![],
         });
         let durable = Arc::make_mut(&mut app.durable);
