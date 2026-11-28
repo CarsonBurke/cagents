@@ -705,60 +705,36 @@ pub struct WindowProtections {
 #[cfg(feature = "ui")]
 #[derive(Debug)]
 pub struct InitialWindowProtection {
-    paths: BTreeSet<PathBuf>,
-    resolved: BTreeMap<PathBuf, io::Result<PathBuf>>,
-    leases: BTreeMap<PathBuf, io::Result<Protection>>,
+    leases: BTreeMap<PathBuf, Protection>,
 }
 
 #[cfg(feature = "ui")]
 impl InitialWindowProtection {
-    pub fn read(paths: BTreeSet<PathBuf>, retained: BTreeSet<PathBuf>) -> Self {
-        Self::read_with(paths, retained, |path| {
+    pub fn read(paths: BTreeSet<PathBuf>) -> Option<Self> {
+        Self::read_with(paths, |path| {
             protect(path)?.ok_or_else(|| io::Error::other("window protection unavailable"))
         })
     }
 
     fn read_with(
         paths: BTreeSet<PathBuf>,
-        retained: BTreeSet<PathBuf>,
         mut protect: impl FnMut(&Path) -> io::Result<Protection>,
-    ) -> Self {
-        let mut resolved = BTreeMap::new();
+    ) -> Option<Self> {
         let mut leases = BTreeMap::new();
-        for path in &paths {
-            let physical = path.canonicalize();
-            if let Ok(physical) = &physical
-                && !retained.contains(physical)
-            {
-                leases.entry(physical.clone()).or_insert_with(|| {
-                    let guard = protect(physical)?;
-                    if guard.directory() != physical {
-                        return Err(io::Error::other(
-                            "protected directory changed during preparation",
-                        ));
-                    }
-                    Ok(guard)
-                });
+        for path in paths {
+            let lease = protect(&path).ok()?;
+            // Aliases are resolved again during the ordinary synchronous
+            // pass, since their spelling is not covered by the pathname lock.
+            if lease.directory() != path {
+                return None;
             }
-            resolved.insert(path.clone(), physical);
+            leases.insert(path, lease);
         }
-        Self {
-            paths,
-            resolved,
-            leases,
-        }
+        Some(Self { leases })
     }
 
-    pub fn paths(&self) -> &BTreeSet<PathBuf> {
-        &self.paths
-    }
-
-    /// The worker can prepare existing physical pathnames. A missing path or
-    /// alias needs the ordinary synchronous pass before publishing readiness.
-    pub fn can_install(&self) -> bool {
-        self.resolved
-            .iter()
-            .all(|(path, physical)| physical.as_ref().is_ok_and(|physical| physical == path))
+    pub fn matches(&self, paths: &BTreeSet<PathBuf>) -> bool {
+        self.leases.keys().eq(paths)
     }
 }
 
@@ -805,53 +781,63 @@ impl WindowProtections {
     }
 
     #[cfg(feature = "ui")]
-    pub fn initial_sync_retained(&self) -> Option<BTreeSet<PathBuf>> {
-        (crate::instance::window_is_initialized()
+    pub fn can_prepare_initial_sync(&self) -> bool {
+        crate::instance::window_is_initialized()
             && crate::device::selected().is_none()
+            && self.directories.is_empty()
             && self.requested.is_empty()
             && self.ready.is_none()
-            && self.retry_after.is_none())
-        .then(|| self.directories.keys().cloned().collect())
+            && self.retry_after.is_none()
     }
 
     /// Apply a current startup read, publishing the readiness marker only
     /// after every required lease has been accounted for on this window.
     #[cfg(feature = "ui")]
-    pub fn install_initial_sync(&mut self, read: InitialWindowProtection) -> io::Result<()> {
+    pub fn install_initial_sync(&mut self, read: InitialWindowProtection) -> io::Result<bool> {
         self.install_initial_sync_with(read, crate::instance::window_protection_ready)
     }
 
     #[cfg(feature = "ui")]
     fn install_initial_sync_with(
         &mut self,
-        read: InitialWindowProtection,
+        InitialWindowProtection { mut leases }: InitialWindowProtection,
         ready: impl FnOnce() -> io::Result<crate::instance::OwnedLock>,
-    ) -> io::Result<()> {
-        if !read.can_install() {
-            return Err(io::Error::other(
-                "initial window paths need to be resolved again",
-            ));
+    ) -> io::Result<bool> {
+        // Explicit admission may have added its own guards while the worker
+        // ran. Let the ordinary sync reconcile that state.
+        if !self.directories.is_empty() {
+            return Ok(false);
         }
-        let InitialWindowProtection {
-            paths,
-            mut resolved,
-            mut leases,
-        } = read;
+        let root = crate::fs_safety::Root::open_local(Path::new("/"))?;
+        for (path, lease) in &leases {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(relative) = path.strip_prefix("/") else {
+                return Ok(false);
+            };
+            let Ok(named) = crate::fs_safety::open_directory_beneath(&root, relative) else {
+                return Ok(false);
+            };
+            // The first held directory is the checkout itself. The rest
+            // protect Git ancestors and cannot authenticate this pathname.
+            let pinned = lease._directories[0].metadata()?;
+            let named = named.metadata()?;
+            if (pinned.dev(), pinned.ino()) != (named.dev(), named.ino()) {
+                return Ok(false);
+            }
+        }
+        let paths = leases.keys().cloned().collect::<Vec<_>>();
         self.sync_with(
             paths,
             std::time::Instant::now(),
-            |path| {
-                resolved
-                    .remove(path)
-                    .ok_or_else(|| io::Error::other("directory was not prepared"))?
-            },
+            |path| Ok(path.to_owned()),
             |path| {
                 leases
                     .remove(path)
-                    .ok_or_else(|| io::Error::other("directory lease was not prepared"))?
+                    .ok_or_else(|| io::Error::other("directory lease was not prepared"))
             },
             ready,
-        )
+        )?;
+        Ok(true)
     }
 
     pub fn sync(&mut self, directories: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
@@ -991,11 +977,10 @@ mod tests {
         std::fs::create_dir(&worktree).unwrap();
         let worktree = worktree.canonicalize().unwrap();
         let marker = runtime.join("window-ready.lock");
-        let read = InitialWindowProtection::read_with(
-            BTreeSet::from([worktree.clone()]),
-            BTreeSet::new(),
-            |path| acquire(&runtime, path, false),
-        );
+        let read = InitialWindowProtection::read_with(BTreeSet::from([worktree.clone()]), |path| {
+            acquire(&runtime, path, false)
+        })
+        .unwrap();
         assert!(!marker.exists());
         assert!(
             acquire(&runtime, &worktree, true)
@@ -1004,7 +989,7 @@ mod tests {
 
         let ready = || crate::instance::owned_lock(&marker, libc::LOCK_EX | libc::LOCK_NB);
         let mut protection = WindowProtections::default();
-        protection.install_initial_sync_with(read, ready).unwrap();
+        assert!(protection.install_initial_sync_with(read, ready).unwrap());
         assert!(protection.protects_path(&worktree, &worktree));
         assert!(ready().is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock));
         assert!(
@@ -1023,18 +1008,46 @@ mod tests {
         let alias = fixture.path().join("alias");
         std::fs::create_dir(&worktree).unwrap();
         std::os::unix::fs::symlink(&worktree, &alias).unwrap();
-        let read =
-            InitialWindowProtection::read_with(BTreeSet::from([alias]), BTreeSet::new(), |path| {
-                acquire(fixture.path(), path, false)
-            });
+        let read = InitialWindowProtection::read_with(BTreeSet::from([alias]), |path| {
+            acquire(fixture.path(), path, false)
+        });
+        assert!(read.is_none());
+    }
 
-        let mut protection = WindowProtections::default();
-        assert!(
-            protection
-                .install_initial_sync_with(read, || panic!("the alias has not been rechecked"))
-                .is_err()
-        );
-        assert!(protection.ready.is_none());
+    #[cfg(feature = "ui")]
+    #[test]
+    fn initial_window_protection_rejects_paths_changed_after_preparation() {
+        for redirect in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            let runtime = fixture.path().canonicalize().unwrap();
+            let parent = runtime.join("parent");
+            let renamed = runtime.join("renamed");
+            let worktree = parent.join("worktree");
+            std::fs::create_dir_all(&worktree).unwrap();
+            let read =
+                InitialWindowProtection::read_with(BTreeSet::from([worktree.clone()]), |path| {
+                    acquire(&runtime, path, false)
+                })
+                .unwrap();
+            std::fs::rename(&parent, &renamed).unwrap();
+            if redirect {
+                // The endpoint still has the same inode. The physical
+                // pathname for it has changed behind an intermediate link.
+                std::os::unix::fs::symlink(&renamed, &parent).unwrap();
+            } else {
+                std::fs::create_dir_all(&worktree).unwrap();
+            }
+
+            let mut protection = WindowProtections::default();
+            assert!(
+                !protection
+                    .install_initial_sync_with(read, || panic!(
+                        "a stale lease cannot certify readiness"
+                    ))
+                    .unwrap()
+            );
+            assert!(protection.ready.is_none());
+        }
     }
 
     /// A plain `File` holding a lock releases it only when every copy closes, and

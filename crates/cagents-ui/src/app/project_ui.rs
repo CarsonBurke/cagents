@@ -467,17 +467,16 @@ impl Cagents {
         if self.project_ui.startup_protection.is_some() {
             return Task::none();
         }
-        if !paths.is_empty()
-            && let Some(retained) = self.worktree_protections.initial_sync_retained()
-        {
+        if !paths.is_empty() && self.worktree_protections.can_prepare_initial_sync() {
             let request = crate::revision::next_revision();
             self.project_ui.startup_protection = Some(request);
             return cosmic::task::future(async move {
                 let read = tokio::task::spawn_blocking(move || {
-                    crate::worktree_cleanup::InitialWindowProtection::read(paths, retained)
+                    crate::worktree_cleanup::InitialWindowProtection::read(paths)
                 })
                 .await
-                .ok();
+                .ok()
+                .flatten();
                 Message::InitialWorktreeProtection {
                     request,
                     read: Arc::new(std::sync::Mutex::new(read)),
@@ -507,13 +506,15 @@ impl Cagents {
             .unwrap_or_else(|error| error.into_inner())
             .take();
         match read {
-            Some(read) if read.paths() != &current || crate::device::selected().is_some() => {
+            Some(read) if !read.matches(&current) || crate::device::selected().is_some() => {
                 return self.sync_worktree_protections();
             }
-            Some(read) if read.can_install() => {
-                report_protection_error(self.worktree_protections.install_initial_sync(read));
-            }
-            Some(_) | None => self.apply_worktree_protection_paths(current),
+            Some(read) => match self.worktree_protections.install_initial_sync(read) {
+                Ok(true) => {}
+                Ok(false) => self.apply_worktree_protection_paths(current),
+                Err(error) => report_protection_error(Err(error)),
+            },
+            None => self.apply_worktree_protection_paths(current),
         }
         Task::none()
     }
