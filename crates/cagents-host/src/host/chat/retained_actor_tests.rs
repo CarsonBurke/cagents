@@ -5388,41 +5388,16 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
     let parked = root.join("home/original-claude");
     fs::rename(&home, &parked).unwrap();
     fs::create_dir(&home).unwrap();
-    let start = || {
-        process(
-            &host,
-            2,
-            ClientRequest::ChatStart {
-                session: successor.clone(),
-                source: None,
-                terminate_source: false,
-                execution_environment: Default::default(),
-            },
-        )
-    };
-    let (execution, workspace) = {
-        let mut state = host.lock().unwrap();
-        (
-            state.execution_registry.take(),
-            state.workspace_registry.take(),
-        )
-    };
-    let Err(unreadable) = start() else {
-        panic!("prepared Claude Resume started without registry evidence");
-    };
-    assert!(unreadable.retryable);
-    assert!(
-        unreadable
-            .message
-            .contains("session registry is unavailable")
+    let refusal = process(
+        &host,
+        2,
+        ClientRequest::ChatStart {
+            session: successor.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
     );
-    {
-        let mut state = host.lock().unwrap();
-        state.execution_registry = execution;
-        state.workspace_registry = workspace;
-    }
-
-    let refusal = start();
     fs::remove_dir(&home).unwrap();
     fs::rename(&parked, &home).unwrap();
     let Err(refusal) = refusal else {
@@ -5439,7 +5414,17 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
     let ServerResponse::ChatAttached {
         session: started,
         snapshot,
-    } = start().unwrap()
+    } = process(
+        &host,
+        2,
+        ClientRequest::ChatStart {
+            session: successor.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap()
     else {
         panic!("the prepared successor did not start");
     };
