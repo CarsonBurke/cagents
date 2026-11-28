@@ -1,5 +1,9 @@
 //! Probe the executable that will actually be installed, from verified bytes.
+mod archive;
 use super::*;
+
+const EXECUTABLE_LIMIT: u64 = 512 * 1024 * 1024;
+const EXTRACTION_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(super) struct Staged {
     pub identity: impact::Candidate,
@@ -34,8 +38,8 @@ pub(super) fn archive_binary(
     bounded_command(
         &mut extract,
         "candidate executable extraction",
-        512 * 1024 * 1024,
-        Duration::from_secs(120),
+        EXECUTABLE_LIMIT,
+        EXTRACTION_TIMEOUT,
         cancellation,
     )
 }
@@ -72,15 +76,21 @@ impl Staged {
     pub fn from_archive(
         release: &Release,
         archive: &File,
-        digest: &[u8; 32],
         cancellation: &CancellationToken,
-    ) -> Result<Self, UpdateError> {
-        Self::from_file(
-            archive_binary(release, archive, "cagents", cancellation)?,
+    ) -> Result<(Self, String), UpdateError> {
+        let (cli, daemon_digest) = archive::extract(archive, &release.version, cancellation)?;
+        let staged = Self::from_file(
+            cli,
             release.version.clone(),
-            digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+            release
+                .archive
+                .sha256
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
             cancellation,
-        )
+        )?;
+        Ok((staged, daemon_digest))
     }
 
     pub(super) fn from_file(
@@ -89,6 +99,9 @@ impl Staged {
         digest: String,
         cancellation: &CancellationToken,
     ) -> Result<Self, UpdateError> {
+        if cancellation.cancelled() {
+            return Err(UpdateError::Cancelled);
+        }
         // This is a private anonymous file populated only from checksum-verified
         // release bytes. Its content is already sealed against replacement.
         if unsafe { libc::fchmod(executable.as_raw_fd(), 0o700) } == -1 {
@@ -134,8 +147,8 @@ impl Staged {
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
                 .open(executable)?;
             let mut sealed = anonymous_file()?;
-            io::copy(&mut source.take(512 * 1024 * 1024 + 1), &mut sealed)?;
-            if sealed.metadata()?.len() > 512 * 1024 * 1024 {
+            io::copy(&mut source.take(EXECUTABLE_LIMIT + 1), &mut sealed)?;
+            if sealed.metadata()?.len() > EXECUTABLE_LIMIT {
                 return Err(invalid("installed CLI exceeds update size limit"));
             }
             Self::from_file(seal_file(sealed)?, version, digest, cancellation)
@@ -358,62 +371,141 @@ esac
         }
     }
 
-    #[test]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "self-update is Linux-only: it relies on memfd seals and /proc"
-    )]
-    fn protocol_comes_from_verified_candidate_execution() {
-        let directory = tempfile::tempdir().unwrap();
-        let bin = directory.path().join("cagents-9.8.7/bin");
-        fs::create_dir_all(&bin).unwrap();
-        fs::write(
-            bin.join("cagents"),
-            "#!/bin/sh\n[ \"$*\" = '--json daemon protocol-version' ] || exit 42\nprintf '%s\\n' '{\"data\":{\"protocol_version\":123}}'\n",
-        ).unwrap();
-        let archive_path = directory.path().join("release.tar.gz");
-        assert!(
-            Command::new("tar")
-                .arg("-czf")
-                .arg(&archive_path)
-                .arg("-C")
-                .arg(directory.path())
-                .arg("cagents-9.8.7")
-                .status()
-                .unwrap()
-                .success()
-        );
-        let bytes = fs::read(&archive_path).unwrap();
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        let mut archive = anonymous_file().unwrap();
-        archive.write_all(&bytes).unwrap();
-        let mut archive = seal_file(archive).unwrap();
-        verify_digest(&mut archive, &digest).unwrap();
-        let asset = Asset {
-            name: "fixture".into(),
-            size: 1,
-            sha256: digest,
-        };
-        let release = Release {
-            version: "9.8.7".into(),
-            url: String::new(),
-            notes: String::new(),
-            metadata: [1; 32],
-            required_protocol: None,
-            archive: asset.clone(),
-            installer: asset.clone(),
-            checksums: asset,
-        };
-        let candidate =
-            Staged::from_archive(&release, &archive, &digest, &CancellationToken::new()).unwrap();
-        assert_eq!(candidate.identity.protocol, 123);
-        assert_eq!(candidate.identity.version, "9.8.7");
-        assert_eq!(candidate.identity.digest.len(), 64);
-        let cancellation = CancellationToken::new();
-        cancellation.cancel();
-        assert!(matches!(
-            Staged::from_archive(&release, &archive, &digest, &cancellation),
-            Err(UpdateError::Cancelled)
-        ));
+    #[cfg(target_os = "linux")]
+    mod archive_probe {
+        use super::*;
+
+        const CLI: &str = "cagents-9.8.7/bin/cagents";
+        const DAEMON: &str = "cagents-9.8.7/bin/cagentsd";
+        const DAEMON_BYTES: &[u8] = b"verified candidate daemon";
+
+        fn member(tar: &mut tar::Builder<Vec<u8>>, path: &str, bytes: &[u8]) {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o755);
+            header.set_size(bytes.len() as u64);
+            tar.append_data(&mut header, path, bytes).unwrap();
+        }
+
+        fn verified_fixture(tar: &[u8], truncate_gzip: bool) -> (Release, File) {
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gzip.write_all(tar).unwrap();
+            let mut bytes = gzip.finish().unwrap();
+            if truncate_gzip {
+                bytes.pop();
+            }
+            let digest = Sha256::digest(&bytes).into();
+            let mut archive = anonymous_file().unwrap();
+            archive.write_all(&bytes).unwrap();
+            let mut archive = seal_file(archive).unwrap();
+            verify_digest(&mut archive, &digest).unwrap();
+            let asset = Asset {
+                name: "fixture".into(),
+                size: bytes.len() as u64,
+                sha256: digest,
+            };
+            let release = Release {
+                version: "9.8.7".into(),
+                url: String::new(),
+                notes: String::new(),
+                metadata: [1; 32],
+                required_protocol: None,
+                archive: asset.clone(),
+                installer: asset.clone(),
+                checksums: asset,
+            };
+            (release, archive)
+        }
+
+        #[test]
+        fn probes_the_verified_cli_and_hashes_the_exact_daemon() {
+            let mut tar = tar::Builder::new(Vec::new());
+            member(
+                &mut tar,
+                CLI,
+                b"#!/bin/sh\n[ \"$*\" = '--json daemon protocol-version' ] || exit 42\nprintf '%s\\n' '{\"data\":{\"protocol_version\":123}}'\n",
+            );
+            member(&mut tar, "cagents-9.8.70/bin/cagentsd", b"wrong version");
+            member(&mut tar, DAEMON, DAEMON_BYTES);
+            member(
+                &mut tar,
+                &format!("cagents-9.8.7/share/{}", "a".repeat(128)),
+                b"long name",
+            );
+            let (release, mut archive) = verified_fixture(&tar.into_inner().unwrap(), false);
+            archive.seek(SeekFrom::Start(4)).unwrap();
+            let cancellation = CancellationToken::new();
+            let (candidate, daemon_digest) =
+                Staged::from_archive(&release, &archive, &cancellation).unwrap();
+            assert_eq!(archive.stream_position().unwrap(), 4);
+            assert_eq!(candidate.identity.protocol, 123);
+            assert_eq!(candidate.identity.version, "9.8.7");
+            assert_eq!(
+                candidate.identity.digest,
+                format!(
+                    "{:x}",
+                    Sha256::digest(
+                        fs::read(format!("/proc/self/fd/{}", archive.as_raw_fd())).unwrap()
+                    )
+                )
+            );
+            assert_eq!(daemon_digest, format!("{:x}", Sha256::digest(DAEMON_BYTES)));
+        }
+
+        #[test]
+        fn invalid_archive_never_probes_or_exposes_a_reusable_candidate() {
+            let directory = tempfile::tempdir().unwrap();
+            let marker = directory.path().join("ran");
+            let script = format!(
+                "#!/bin/sh\n: > {:?}\nprintf '%s\\n' '{{\"data\":{{\"protocol_version\":123}}}}'\n",
+                marker
+            );
+            for case in [
+                "missing CLI",
+                "missing daemon",
+                "duplicate CLI",
+                "duplicate daemon",
+                "symlink",
+                "truncated member",
+                "missing tar end",
+                "nonzero after tar end",
+                "truncated gzip",
+            ] {
+                let mut tar = tar::Builder::new(Vec::new());
+                if case != "missing CLI" {
+                    member(&mut tar, CLI, script.as_bytes());
+                }
+                if case == "symlink" {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    header.set_size(0);
+                    tar.append_link(&mut header, DAEMON, CLI).unwrap();
+                } else if case != "missing daemon" {
+                    member(&mut tar, DAEMON, DAEMON_BYTES);
+                }
+                if case == "duplicate CLI" {
+                    member(&mut tar, CLI, script.as_bytes());
+                }
+                if case == "duplicate daemon" {
+                    member(&mut tar, DAEMON, DAEMON_BYTES);
+                }
+
+                let mut tar = tar.into_inner().unwrap();
+                match case {
+                    "truncated member" => tar.truncate(3 * 512 + 1),
+                    "missing tar end" => tar.truncate(tar.len() - 512),
+                    "nonzero after tar end" => tar.push(b'x'),
+                    _ => (),
+                }
+                let (release, archive) = verified_fixture(&tar, case == "truncated gzip");
+                for _ in 0..2 {
+                    assert!(
+                        Staged::from_archive(&release, &archive, &CancellationToken::new())
+                            .is_err(),
+                        "{case}"
+                    );
+                    assert!(!marker.exists(), "probe ran for {case}");
+                }
+            }
+        }
     }
 }
