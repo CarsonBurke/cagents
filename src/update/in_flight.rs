@@ -20,6 +20,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use super::resume_point::ResumePoint;
+
 /// Tasks kept for one conversation; the rest are only counted.
 pub(crate) const MAX_TASKS: usize = 32;
 /// Queued messages kept for one conversation; the rest are only counted.
@@ -214,6 +216,10 @@ pub struct Outcome {
     pub work: InFlight,
     #[serde(skip)]
     pub resume: ResumeData,
+    /// The newest provider turn seen before the update stopped work. Stored
+    /// only in the terminal job so the legacy rollback census keeps its bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_point: Option<ResumePoint>,
     /// What the update review called the conversation.
     #[serde(default)]
     pub label: String,
@@ -510,6 +516,7 @@ mod tests {
         );
         let round_trip = Outcome {
             resume: ResumeData::default(),
+            resume_point: None,
             work: InFlight {
                 id,
                 turn: true,
