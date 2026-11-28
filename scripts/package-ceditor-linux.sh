@@ -136,7 +136,7 @@ install -m 0644 "$ROOT_DIR/packaging/$DESKTOP_ID.desktop" "$PACKAGE_ROOT/share/a
 install -m 0644 "$ROOT_DIR/packaging/$DESKTOP_ID.svg" "$PACKAGE_ROOT/share/icons/hicolor/scalable/apps/$DESKTOP_ID.svg"
 install -m 0644 "$ROOT_DIR/LICENSE" "$PACKAGE_ROOT/share/doc/ceditor/LICENSE"
 "$SCRIPT_DIR/package-portable-linux" "$WORK_DIR" "$TOP_LEVEL" "$DIST_DIR/$ARCHIVE_NAME" \
-    "$SOURCE_DATE_EPOCH" -9
+    "$SOURCE_DATE_EPOCH" -8
 (
     cd "$DIST_DIR"
     sha256sum "$ARCHIVE_NAME" > SHA256SUMS-ceditor
