@@ -224,7 +224,7 @@ if [[ $selected_version =~ ^[0-9][-0-9A-Za-z.+~]*[+]local[.][0-9a-f]{9,64}$ ]] &
     if [[ -f $activated_source && ! -L $activated_source && -O $activated_source ]] &&
         owned_directory "$selected_output"; then
         rm -f -- "$selected_output/cagents-$selected_version-x86_64-unknown-linux-gnu.tar.gz" \
-            "$selected_output/SHA256SUMS"
+            "$selected_output/SHA256SUMS" || :
         rmdir -- "$selected_output" 2>/dev/null || :
     fi
 fi

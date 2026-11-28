@@ -1465,6 +1465,18 @@ esac
         git('commit', '-q', '--allow-empty', '-m', 'next fixture build')
         following = f'{VERSION}+local.{git("rev-parse", "--short=9", "HEAD")}'
         self.package(version=following)
+        remove = self.tools / 'rm'
+        self.executable(remove, '''#!/bin/sh
+for path do
+    [ "$path" != "$FIXTURE_REJECT_CLEANUP" ] || exit 1
+done
+exec /usr/bin/rm "$@"
+''')
+        self.environment['FIXTURE_REJECT_CLEANUP'] = str(saved)
+        next_stage = run('--stage-only')
+        self.assertEqual(next_stage.returncode, 0, next_stage.stdout + next_stage.stderr)
+        self.assertTrue(saved.exists())
+        remove.unlink()
         next_stage = run('--stage-only')
         self.assertEqual(next_stage.returncode, 0, next_stage.stdout + next_stage.stderr)
         self.assertFalse(output.exists())
