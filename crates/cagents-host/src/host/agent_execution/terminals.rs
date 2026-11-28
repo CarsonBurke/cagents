@@ -157,6 +157,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatStartSelected { .. }
         | R::ChatReturnTerminal { .. }
         | R::ChatCommitTerminal { .. }
+        | R::VerifyChatTerminalHandoff { .. }
         | R::ChatPrepareResume { .. }
         | R::ChatPrepareResumeWithQueue { .. }
         | R::ChatQueueRecipientScope { .. }

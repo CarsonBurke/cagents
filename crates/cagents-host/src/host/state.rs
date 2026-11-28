@@ -86,6 +86,10 @@ pub(crate) struct TerminalRecord {
     /// reconnects suppress replay instead of sending their retained revision.
     presentation_watermark: u64,
     pub(super) session: TerminalSession,
+    /// The exact pane and source that handed this worker its conversation.
+    /// Kept with the replacement so one window's durable ACK cannot hide the
+    /// handoff from another recovering its own saved copy.
+    pub(super) chat_handoff: Option<(crate::model::CardId, TerminalId)>,
     pub(super) handle: TerminalHandle,
     pub(super) execution_environment: Option<crate::terminal_ipc::ChatExecutionEnvironment>,
     /// The actual validated worker command, independent of its issued pane.
@@ -2355,6 +2359,7 @@ impl HostState {
                 screen_lost_after_crash: false,
                 presentation_watermark: 0,
                 session,
+                chat_handoff: None,
                 handle,
                 options: TerminalSpawnOptions::default(),
                 execution_environment,

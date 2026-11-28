@@ -32,6 +32,8 @@ use crate::{
     terminal::{DEFAULT_TRANSCRIPT_MAX_BYTES, TRANSCRIPT_TRUNCATED_MARKER},
 };
 
+#[cfg(any(feature = "ui", test))]
+mod chat_terminal_handoff;
 mod refusal;
 #[cfg(feature = "ui")]
 mod review_cache;
@@ -266,10 +268,9 @@ pub struct RestoredWorkspace {
     pub state: WorkspaceState,
     /// One per open card that was left out, in workspace order.
     pub warnings: Vec<RestoreWarning>,
-    /// The stored generation of each open card left out because it could not
-    /// be decoded. Storage still holds these rows open, so a writer that may
-    /// offer one of them again, as a shared view's copy of the pane, writes
-    /// against this generation.
+    /// The stored generations of omitted unreadable open cards and legacy
+    /// chat snapshot absences. A writer that receives one of these panes from
+    /// a shared view can offer it again against the generation it restored.
     pub unrestored: BTreeMap<CardId, u64>,
 }
 
@@ -696,13 +697,13 @@ struct OfferedCards {
     refused: HashMap<CardId, RefusedClosure>,
     /// Cards, open or closed, whose content storage holds.
     settled: HashMap<CardId, SettledCard>,
-    /// Open cards [`StateStore::load_workspace_restored`] could not decode.
-    /// The window never had them, so a snapshot that leaves one out has not
-    /// closed it; see [`save_workspace_transaction`].
+    /// Open cards and legacy chat snapshot absences that restore could not decode.
+    /// A snapshot that leaves an unreadable open card out has not closed it.
+    /// Legacy absences can be candidates for an exact handoff receipt.
     unrestored: HashMap<CardId, UnrestoredCard>,
 }
 
-/// An open card row storage could not decode when it restored the workspace.
+/// A card row storage could not decode when it restored the workspace.
 ///
 /// Every write to a card row advances its generation, so the row is the one
 /// that could not be decoded exactly while it still carries `generation`.
@@ -988,6 +989,15 @@ impl StateStore {
         state: &WorkspaceState,
         base: SnapshotBase<'_>,
     ) -> Result<WorkspaceCommit> {
+        self.save_workspace_with_verified_handoffs(state, base, &HashMap::new())
+    }
+
+    fn save_workspace_with_verified_handoffs(
+        &self,
+        state: &WorkspaceState,
+        base: SnapshotBase<'_>,
+        handoffs: &HashMap<CardId, TerminalId>,
+    ) -> Result<WorkspaceCommit> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
         let StoreInner {
@@ -996,8 +1006,15 @@ impl StateStore {
             ..
         } = &mut *inner;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let commit =
-            save_workspace_transaction(&transaction, state, base, offered_cards, true, false)?;
+        let commit = save_workspace_transaction(
+            &transaction,
+            state,
+            base,
+            offered_cards,
+            true,
+            false,
+            handoffs,
+        )?;
         // A conversion defers its foreign keys, so a violation it caused would
         // surface here, attributed to no card. It cannot arise in practice:
         // the terminal and its transcript metadata move together.
@@ -1264,6 +1281,7 @@ impl StateStore {
             adoptions,
             restorations,
             None,
+            &HashMap::new(),
         )
     }
 
@@ -1276,7 +1294,14 @@ impl StateStore {
         base: SnapshotBase<'_>,
         recovery: TerminalPaneAdoption,
     ) -> Result<WorkspaceCommit> {
-        self.save_workspace_with_terminal_panes_and_recovery(state, base, &[], &[], Some(recovery))
+        self.save_workspace_with_terminal_panes_and_recovery(
+            state,
+            base,
+            &[],
+            &[],
+            Some(recovery),
+            &HashMap::new(),
+        )
     }
 
     fn save_workspace_with_terminal_panes_and_recovery(
@@ -1286,9 +1311,10 @@ impl StateStore {
         adoptions: &[TerminalPaneAdoption],
         restorations: &[TerminalPaneRestoration],
         recovery: Option<TerminalPaneAdoption>,
+        handoffs: &HashMap<CardId, TerminalId>,
     ) -> Result<WorkspaceCommit> {
         if adoptions.is_empty() && restorations.is_empty() && recovery.is_none() {
-            return self.save_workspace(state, base);
+            return self.save_workspace_with_verified_handoffs(state, base, handoffs);
         }
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
@@ -1415,6 +1441,7 @@ impl StateStore {
             offered_cards,
             false,
             transaction.total_changes() != changes_before,
+            handoffs,
         )?;
         transaction.commit()?;
         Ok(commit)
@@ -2320,6 +2347,11 @@ impl StateStore {
                             title: summary.title.clone(),
                             problem: RestoreProblem::Unreadable(error.to_string()),
                         });
+                    }
+                    if summary.existence.is_open()
+                        || (summary.kind == PersistedCardKind::Chat
+                            && is_snapshot_absence(&summary.existence))
+                    {
                         unrestored.insert(summary.id, summary.generation);
                     }
                 }
@@ -4733,6 +4765,7 @@ fn save_workspace_transaction(
     offered_cards: &mut OfferedCards,
     isolate_refused_cards: bool,
     prior_changes: bool,
+    handoffs: &HashMap<CardId, TerminalId>,
 ) -> Result<WorkspaceCommit> {
     validate_workspace(state)?;
     let workspace_id = state.id.to_string();
@@ -4947,10 +4980,11 @@ fn save_workspace_transaction(
         let unreadable;
         let mut stored = existing.get(&card.id);
         if let Some(row) = stored {
-            let failed_restore = offered_cards
-                .unrestored
-                .get(&card.id)
-                .is_some_and(|unrestored| unrestored.holds(state.id, row));
+            let failed_restore = row.existence.is_open()
+                && offered_cards
+                    .unrestored
+                    .get(&card.id)
+                    .is_some_and(|unrestored| unrestored.holds(state.id, row));
             // Retry the legacy row only for an open projection or an explicit
             // close of that projection before its first save.
             let repairs_absence = row.snapshot_absence
@@ -4960,6 +4994,7 @@ fn save_workspace_transaction(
             if failed_restore || repairs_absence {
                 unreadable = ExistingCard {
                     unreadable: true,
+                    verified_handoff_source: handoffs.get(&card.id).copied(),
                     ..*row
                 };
                 stored = Some(&unreadable);
@@ -5589,10 +5624,21 @@ fn validate_card_conversion(
         }
         (PersistedCardKind::Chat, CardKind::Terminal(terminal)) => {
             let content = stored_chat_content(transaction, card.id)?;
+            // Restore can reject a decoded chat's native continuity too.
             let Some(session) =
                 checked_content::<crate::chat::Session>(card.id, "chat card", &content, previous)?
+                    .filter(|session| {
+                        previous.verified_handoff_source.is_none()
+                            || session.has_valid_native_continuity()
+                    })
             else {
-                return recover_unreadable_chat_handoff(transaction, card.id, &content, terminal);
+                return recover_unreadable_chat_handoff(
+                    transaction,
+                    card.id,
+                    &content,
+                    terminal,
+                    previous.verified_handoff_source,
+                );
             };
             let proof = terminal.continuity.live_proof();
             let reattach = session.launch.provider == crate::agent::Provider::Codex
@@ -5627,50 +5673,60 @@ fn validate_card_conversion(
     Ok(())
 }
 
-/// The source and exact resume can still be readable when an unrelated field,
-/// such as a newer continuity variant, prevents decoding the full chat.
+/// These fields can still be readable when another field in the saved chat
+/// uses an unknown variant.
+#[derive(serde::Deserialize)]
+struct ChatHandoffSource {
+    id: TerminalId,
+    launch: crate::chat::Launch,
+    terminal: ChatHandoffTerminal,
+}
+
+#[derive(serde::Deserialize)]
+struct ChatHandoffTerminal {
+    id: TerminalId,
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    transcript_path: Option<PathBuf>,
+}
+
+impl ChatHandoffSource {
+    fn decode(content: &[u8]) -> Option<Self> {
+        let source: Self = serde_json::from_slice(content).ok()?;
+        source.launch.session_id.as_ref()?;
+        Some(source)
+    }
+}
+
 fn recover_unreadable_chat_handoff(
     transaction: &Transaction<'_>,
     card: CardId,
     content: &[u8],
     terminal: &TerminalSession,
+    verified_source: Option<TerminalId>,
 ) -> Result<()> {
-    #[derive(serde::Deserialize)]
-    struct ChatSource {
-        id: TerminalId,
-        launch: crate::chat::Launch,
-        terminal: Option<SourceTerminal>,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct SourceTerminal {
-        id: TerminalId,
-        transcript_path: Option<PathBuf>,
-    }
-
-    let Ok(ChatSource {
-        id,
-        launch,
-        terminal: Some(source),
-    }) = serde_json::from_slice(content)
-    else {
+    let source = match ChatHandoffSource::decode(content) {
+        Some(source) => {
+            if source.id != source.terminal.id
+                || source.terminal.transcript_path != terminal.transcript_path
+                || !source.launch.resumes_in_terminal(&terminal.launch)
+            {
+                return Ok(());
+            }
+            Some(source.id)
+        }
+        None => verified_source,
+    };
+    let Some(source) = source.filter(|source| *source != terminal.id) else {
         return Ok(());
     };
-    if id == terminal.id
-        || id != source.id
-        || source.transcript_path != terminal.transcript_path
-        || !launch.resumes_in_terminal(&terminal.launch)
-    {
-        return Ok(());
-    }
-    // The readable part of the chat must name exactly the source the
-    // normalized rows still hold, including the transcript the rekey moves.
+    // Recheck the exact owner and transcript path under the same transaction
+    // as the card save, even when the host confirmed the handoff.
     let path = transaction
         .query_row(
             "SELECT m.path_json FROM terminal_recipes r
              LEFT JOIN transcript_metadata m ON m.terminal_id = r.terminal_id
              WHERE r.card_id = ?1 AND r.terminal_id = ?2",
-            params![card.to_string(), id.to_string()],
+            params![card.to_string(), source.to_string()],
             |row| match row.get_ref(0)? {
                 rusqlite::types::ValueRef::Null => Ok(None),
                 _ => column_bytes(row, 0).map(Some),
@@ -5686,9 +5742,9 @@ fn recover_unreadable_chat_handoff(
         .transpose();
     if path
         .as_ref()
-        .is_ok_and(|path| *path == source.transcript_path)
+        .is_ok_and(|path| *path == terminal.transcript_path)
     {
-        rekey_terminal_handoff(transaction, card, id, terminal.id)?;
+        rekey_terminal_handoff(transaction, card, source, terminal.id)?;
     }
     // If any evidence is absent, the regular payload identity check still
     // refuses a different terminal ID.
@@ -5819,11 +5875,15 @@ fn stored_chat_content(transaction: &Transaction<'_>, card: CardId) -> Result<Ve
         "SELECT content_json FROM cards WHERE card_id = ?1",
         [card.to_string()],
         // A missing payload is as undecodable as a malformed one.
-        |row| match row.get_ref(0)? {
-            rusqlite::types::ValueRef::Null => Ok(Vec::new()),
-            _ => column_bytes(row, 0),
-        },
+        |row| nullable_chat_content(row, 0),
     )?)
+}
+
+fn nullable_chat_content(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Vec<u8>> {
+    match row.get_ref(column)? {
+        rusqlite::types::ValueRef::Null => Ok(Vec::new()),
+        _ => column_bytes(row, column),
+    }
 }
 
 /// Decodes stored content that a write of `card` is checked against.
@@ -6689,6 +6749,9 @@ struct ExistingCard {
     /// cannot be read, so it does not show that an offer is already stored,
     /// and what it holds cannot be compared with an offer that replaces it.
     unreadable: bool,
+    /// The host confirmed this source maps to the immutable snapshot's offered terminal.
+    /// Only set for an unreadable row while saving that snapshot.
+    verified_handoff_source: Option<TerminalId>,
 }
 
 fn existing_cards(
@@ -6728,6 +6791,7 @@ fn existing_cards(
                 has_content,
                 content_hash,
                 unreadable: false,
+                verified_handoff_source: None,
             },
         );
     }
@@ -12892,6 +12956,7 @@ mod tests {
             &mut OfferedCards::default(),
             false,
             false,
+            &HashMap::new(),
         )
         .unwrap();
         transaction.pragma_update(None, "user_version", 3).unwrap();
@@ -12979,6 +13044,7 @@ mod tests {
             &mut OfferedCards::default(),
             false,
             false,
+            &HashMap::new(),
         )
         .unwrap();
         // The v5 table must refuse the new kinds, or this test proves nothing.
@@ -15638,6 +15704,237 @@ mod tests {
             store.load_card(card, None).unwrap().unwrap().kind,
             CardKind::Terminal(terminal)
         );
+    }
+
+    #[test]
+    fn a_retained_handoff_recovers_unreadable_chat_evidence_after_restart() {
+        for (legacy_absence, destroyed) in [(false, true), (true, true), (false, false)] {
+            let directory = tempdir().unwrap();
+            let path = directory.path().join("state.sqlite3");
+            let boot_id = boot("chat-boot");
+            let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Claude);
+            let card = workspace.cards[0].id;
+            let source = *chat.terminal.clone().unwrap();
+            let unrelated = workspace_with_terminal(&boot_id).cards[0].clone();
+            let CardKind::Terminal(other) = &unrelated.kind else {
+                unreachable!()
+            };
+            workspace.cards.push(unrelated.clone());
+
+            let metadata = TranscriptMetadata {
+                path: source.transcript_path.clone().unwrap(),
+                byte_len: 400,
+                durable_offset: 300,
+                updated_at_unix_ms: 1,
+                location: None,
+            };
+            {
+                let store = StateStore::open(&path, boot_id.clone()).unwrap();
+                let mut lane = SaveLane::default();
+                lane.save(&store, &workspace).unwrap();
+                workspace.cards[0].kind = CardKind::Chat(chat.clone());
+                lane.save(&store, &workspace).unwrap();
+                store
+                    .save_transcript_metadata(source.id, &metadata, 0)
+                    .unwrap();
+                store.shutdown().unwrap();
+            }
+            let content = if destroyed {
+                "destroyed".into()
+            } else {
+                // Restore also omits decodable rows whose native custody is invalid.
+                let mut damaged = chat.clone();
+                damaged.native_continuity =
+                    crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+                damaged.launch.session_id = None;
+                assert!(!damaged.has_valid_native_continuity());
+                to_json(&damaged).unwrap()
+            };
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute(
+                    "UPDATE cards SET content_json = ?1 WHERE card_id = ?2",
+                    params![content, card.to_string()],
+                )
+                .unwrap();
+            if legacy_absence {
+                let absence = Existence::Closed {
+                    tombstone: Tombstone {
+                        operation_id: None,
+                        closed_at_unix_ms: 2,
+                        reason: Some(SNAPSHOT_ABSENCE_REASON.into()),
+                    },
+                };
+                connection
+                    .execute(
+                        "UPDATE cards SET existence_json = ?1 WHERE card_id = ?2",
+                        params![to_json(&absence).unwrap(), card.to_string()],
+                    )
+                    .unwrap();
+            }
+
+            let store = StateStore::open(&path, boot_id.clone()).unwrap();
+            let restored = store
+                .load_workspace_restored(workspace.id, None)
+                .unwrap()
+                .unwrap();
+            assert!(restored.unrestored.contains_key(&card));
+            let base = store.stored_generations(workspace.id).unwrap();
+            let snapshot_base = SnapshotBase {
+                workspace: base.workspace,
+                cards: &base.cards,
+            };
+            let recipe = chat.launch.terminal_recipe().unwrap();
+            let terminal = TerminalSession {
+                id: TerminalId::new(),
+                launch: recipe.clone(),
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe,
+                    last_exit: None,
+                },
+                ..source.clone()
+            };
+            workspace.cards[0].kind = CardKind::Terminal(terminal.clone());
+            let original = stored_card_row(&store, card);
+            let verify = |pane: CardId, from: TerminalId, replacement: &TerminalSession| {
+                pane == card && from == source.id && replacement == &terminal
+            };
+
+            // A failed or unrelated receipt must not move the recipe or transcript.
+            assert!(matches!(
+                card_refusal(
+                    store.save_workspace_resolving_handoffs(
+                        &workspace,
+                        snapshot_base,
+                        &[],
+                        &[],
+                        |_, _, _| false,
+                    ),
+                    card
+                ),
+                StoreError::InvalidState(_)
+            ));
+            let base = store.stored_generations(workspace.id).unwrap();
+            let snapshot_base = SnapshotBase {
+                workspace: base.workspace,
+                cards: &base.cards,
+            };
+            workspace.cards[0].kind = CardKind::Terminal(TerminalSession {
+                id: other.id,
+                ..terminal.clone()
+            });
+            assert!(matches!(
+                card_refusal(
+                    store.save_workspace_resolving_handoffs(
+                        &workspace,
+                        snapshot_base,
+                        &[],
+                        &[],
+                        |_, _, _| true,
+                    ),
+                    card
+                ),
+                StoreError::InvalidState(_)
+            ));
+            assert_eq!(stored_card_row(&store, card), original);
+            assert_eq!(
+                store.load_transcript_metadata(source.id).unwrap(),
+                Some((1, metadata.clone()))
+            );
+            workspace.cards[0].kind = CardKind::Terminal(terminal.clone());
+
+            let mut canonical = unrelated.clone();
+            canonical.id = CardId::new();
+            workspace.cards[1].existence = Existence::Closed {
+                tombstone: Tombstone {
+                    operation_id: None,
+                    closed_at_unix_ms: 42,
+                    reason: Some("adopted by canonical pane".into()),
+                },
+            };
+            workspace.cards.push(canonical.clone());
+            let base = store.stored_generations(workspace.id).unwrap();
+            let snapshot_base = SnapshotBase {
+                workspace: base.workspace,
+                cards: &base.cards,
+            };
+            let adoption = TerminalPaneAdoption {
+                alias: unrelated.id,
+                canonical: canonical.id,
+                terminal: other.id,
+            };
+            assert!(
+                store
+                    .save_workspace_resolving_handoffs(
+                        &workspace,
+                        snapshot_base,
+                        &[adoption],
+                        &[],
+                        |_, _, _| false,
+                    )
+                    .is_err()
+            );
+            assert!(store.load_card(canonical.id, None).unwrap().is_none());
+
+            // A fresh, exact daemon receipt still cannot move a different transcript.
+            let set_path = |path: &Path| {
+                connection
+                    .execute(
+                        "UPDATE transcript_metadata SET path_json = ?1 WHERE terminal_id = ?2",
+                        params![to_json(&path).unwrap(), source.id.to_string()],
+                    )
+                    .unwrap();
+            };
+            set_path(Path::new("/unrelated/transcript"));
+            assert!(
+                store
+                    .save_workspace_resolving_handoffs(
+                        &workspace,
+                        snapshot_base,
+                        &[adoption],
+                        &[],
+                        verify,
+                    )
+                    .is_err()
+            );
+            assert!(store.load_card(canonical.id, None).unwrap().is_none());
+            set_path(&metadata.path);
+
+            let commit = store
+                .save_workspace_resolving_handoffs(
+                    &workspace,
+                    snapshot_base,
+                    &[adoption],
+                    &[],
+                    verify,
+                )
+                .unwrap();
+            assert!(commit.refused.is_empty());
+            store.shutdown().unwrap();
+
+            let store = StateStore::open(&path, boot_id).unwrap();
+            assert!(store.load_transcript_metadata(source.id).unwrap().is_none());
+            let (generation, moved) = store
+                .load_transcript_metadata(terminal.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(generation, 1);
+            assert_eq!(moved.path, metadata.path);
+            assert_eq!(moved.byte_len, metadata.byte_len);
+            assert_eq!(moved.durable_offset, metadata.durable_offset);
+            assert_eq!(
+                store.load_card(card, None).unwrap().unwrap().kind,
+                CardKind::Terminal(terminal)
+            );
+            assert!(
+                store
+                    .load_card(canonical.id, None)
+                    .unwrap()
+                    .unwrap()
+                    .existence
+                    .is_open()
+            );
+        }
     }
 
     /// What a conversation offered over an unreadable terminal row is checked

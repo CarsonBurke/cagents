@@ -197,6 +197,7 @@ fn may_release_retention(request: &ClientRequest) -> bool {
             | ClientRequest::ChatList
             | ClientRequest::ReadChatClose { .. }
             | ClientRequest::ChatListPage { .. }
+            | ClientRequest::VerifyChatTerminalHandoff { .. }
             | ClientRequest::ChatReadExitedQueuePage { .. }
             | ClientRequest::ChatReadExitedQueue { .. }
             | ClientRequest::ReadWorkspaceModel
@@ -2403,6 +2404,7 @@ fn process_admitted_request(
         | ClientRequest::ChatClose { .. }
         | ClientRequest::ChatReturnTerminal { .. }
         | ClientRequest::ChatCommitTerminal { .. }
+        | ClientRequest::VerifyChatTerminalHandoff { .. }
         | ClientRequest::ChatList
         | ClientRequest::ChatListPage { .. }
         | ClientRequest::ChatCapacityInspect

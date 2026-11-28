@@ -66,7 +66,7 @@ use crate::{
         self, Session,
         runtime::{Handle, Update, UpgradeRestoreQueueBudget},
     },
-    model::{HostSessionProof, TerminalId},
+    model::{CardId, HostSessionProof, TerminalId},
     terminal_ipc::{
         ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ServerEnvelope,
         ServerMessage, ServerResponse, validate_proof,
@@ -207,6 +207,7 @@ pub(super) fn matches_paired_terminal(
 // environment survives a successful replacement. Keep it until the GUI confirms
 // durable ownership of the terminal, never merely until a response or attach.
 pub(super) struct TerminalHandoff {
+    pane: Option<CardId>,
     source: Session,
     terminal: crate::model::TerminalSession,
     generation: u64,
@@ -252,6 +253,7 @@ impl TerminalHandoff {
         acknowledgement_deadline: Instant,
     ) -> Self {
         Self {
+            pane: None,
             source,
             terminal,
             generation,
@@ -277,6 +279,19 @@ impl TerminalHandoff {
 
     pub(super) fn replacement(&self) -> &crate::model::TerminalSession {
         &self.terminal
+    }
+
+    fn terminal_origin(&self) -> Option<(CardId, TerminalId)> {
+        let pane = self.pane?;
+        let source = self.source.terminal.as_ref()?;
+        (source.id == self.source.id
+            && source.id != self.terminal.id
+            && source.transcript_path == self.terminal.transcript_path
+            && self
+                .source
+                .launch
+                .resumes_in_terminal(&self.terminal.launch))
+        .then_some((pane, source.id))
     }
 
     fn snapshot(&self) -> chat::Snapshot {
@@ -5710,16 +5725,23 @@ fn process_inner(
             }
             // Keep the admitted directory through teardown and pass it to
             // the terminal holder that will start the replacement provider.
-            let directory = if let Ok(registry) = super::agent_execution::registry(host) {
-                super::agent_execution::working_directory::for_launch(
+            let (pane, directory) = if let Ok(registry) = super::agent_execution::registry(host) {
+                let pane = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .chat_handoff_pane(chat_id)
+                    .ok()
+                    .flatten();
+                let directory = super::agent_execution::working_directory::for_launch(
                     &registry,
                     session.id,
                     &recipe.working_directory,
                 )
                 .map_err(unavailable)?
-                .map(|opened| (registry, opened))
+                .map(|opened| (registry, opened));
+                (pane, directory)
             } else {
-                None
+                (None, None)
             };
             let terminal_id = crate::model::TerminalId::new();
             let mut terminal = crate::model::TerminalSession {
@@ -5879,16 +5901,22 @@ fn process_inner(
                 let mut record = state
                     .remove_chat(chat_id)
                     .expect("validated exact attachment");
-                state.chat_handoffs.insert(
-                    chat_id,
-                    TerminalHandoff::new(
+                let receipt = TerminalHandoff {
+                    pane,
+                    ..TerminalHandoff::new(
                         session,
                         descriptor.session.clone(),
                         snapshot.generation,
                         std::mem::take(&mut record.subscribers),
                         Instant::now() + ACKNOWLEDGEMENT_GRACE,
-                    ),
-                );
+                    )
+                };
+                state
+                    .terminals
+                    .get_mut(&terminal_id)
+                    .expect("validated replacement")
+                    .chat_handoff = receipt.terminal_origin();
+                state.chat_handoffs.insert(chat_id, receipt);
                 state.inventory_changed();
                 Ok((record, old_pair))
             })();
@@ -5943,6 +5971,42 @@ fn process_inner(
                 session: descriptor.session,
                 snapshot,
             })
+        }
+        ClientRequest::VerifyChatTerminalHandoff {
+            card,
+            source,
+            terminal,
+        } => {
+            let verified = {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                let origin = Some((card, source));
+                let matches = |actual: &crate::model::TerminalSession| {
+                    matches_paired_terminal(actual, &terminal, state.proof())
+                };
+                state
+                    .terminals
+                    .get(&terminal.id)
+                    .is_some_and(|replacement| {
+                        replacement.chat_handoff == origin && matches(&replacement.session)
+                    })
+                    || state.chat_handoffs.get(&source).is_some_and(|receipt| {
+                        receipt.terminal_origin() == origin && matches(&receipt.terminal)
+                    })
+            };
+            if verified
+                && super::agent_execution::registry(host)
+                    .map_err(unavailable)?
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .pane_still_matches_chat_handoff(card, source, terminal.id)
+                    .map_err(unavailable)?
+            {
+                Ok(ServerResponse::Accepted)
+            } else {
+                Err(unavailable(
+                    "No retained handoff matches this pane and terminal replacement",
+                ))
+            }
         }
         ClientRequest::ChatCommitTerminal { terminal_id } => {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());

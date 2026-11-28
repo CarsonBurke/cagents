@@ -68,6 +68,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ListPage { .. }
         | R::ChatList
         | R::ChatListPage { .. }
+        | R::VerifyChatTerminalHandoff { .. }
         | R::Attach { .. }
         | R::Detach { .. }
         | R::Snapshot { .. }

@@ -12,8 +12,8 @@ pub(crate) mod client_session;
 use crate::{
     instance,
     model::{
-        HostSessionProof, LaunchRecipe, TerminalContinuity, TerminalId, TerminalOutputActivity,
-        TerminalSession, TranscriptMetadata,
+        CardId, HostSessionProof, LaunchRecipe, TerminalContinuity, TerminalId,
+        TerminalOutputActivity, TerminalSession, TranscriptMetadata,
     },
     terminal::{
         CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, KeyInput, MouseInput,
@@ -413,7 +413,10 @@ use crate::{
 /// Version 240 reports a late account-switch publication failure after the
 /// original actor stopped, and adds a request to resume or reattach that
 /// exact direct actor's conversation. Older clients receive TerminalUnavailable.
-pub const PROTOCOL_VERSION: u16 = 240;
+///
+/// Version 241 lets a window writer verify a chat-to-terminal handoff while
+/// recovering an unreadable saved chat.
+pub const PROTOCOL_VERSION: u16 = 241;
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
@@ -1042,6 +1045,12 @@ pub enum ClientRequest {
     ChatResumeDirect {
         source: crate::chat::Session,
         execution_environment: ChatExecutionEnvironment,
+    },
+    /// Verify a retained handoff without attaching, acknowledging or starting work.
+    VerifyChatTerminalHandoff {
+        card: CardId,
+        source: TerminalId,
+        terminal: TerminalSession,
     },
 }
 

@@ -743,6 +743,32 @@ impl ControlClient {
         }
     }
 
+    /// Verify a replacement against an outstanding receipt. This leaves the
+    /// receipt available for replay and the separate durable acknowledgement.
+    #[cfg(feature = "ui")]
+    pub(crate) fn verify_chat_terminal_handoff(
+        &mut self,
+        card: crate::model::CardId,
+        source: TerminalId,
+        terminal: &crate::model::TerminalSession,
+        deadline: Instant,
+    ) -> Result<(), ControlError> {
+        match self.request_with_deadline(
+            ClientRequest::VerifyChatTerminalHandoff {
+                card,
+                source,
+                terminal: terminal.clone(),
+            },
+            deadline,
+        )? {
+            ServerResponse::Accepted => Ok(()),
+            response => Err(unexpected_response(
+                "terminal handoff verification",
+                &response,
+            )),
+        }
+    }
+
     /// Acts for the agent session `authority` was issued to, which may then
     /// change only the terminals it controls. Without a token the connection
     /// keeps acting for the user.

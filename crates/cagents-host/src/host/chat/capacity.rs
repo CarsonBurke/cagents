@@ -2454,7 +2454,7 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let server_host = host.clone();
         let server = thread::spawn(move || {
-            super::super::super::client::serve(server, client_id, server_host);
+            super::super::super::client::serve_fixture_user(server, client_id, server_host);
         });
         (
             chat::client::ClientHandle::fixture_restore(client, source),
@@ -2464,12 +2464,26 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
 
     #[test]
     fn pending_terminal_handoff_can_reattach_and_complete_without_starting_a_writer() {
+        use crate::{
+            control::ControlClient,
+            host::model::Registry,
+            model::{CardId, CardKind},
+            terminal::RenderStreamFixture,
+            workspace_model::{
+                ModelEdit,
+                views::{Change, Pane, Scope},
+            },
+        };
+
+        let directory = crate::fixture_tempdir().unwrap();
         let host = host();
         let mut source = session();
+        source.launch.recipe.working_directory = directory.path().into();
         source.launch.session_id = Some("12345678-1234-4234-8234-123456789abc".into());
         let proof = host.lock().unwrap().proof().clone();
         source.proof = Some(proof.clone());
-        let recipe = source.launch.recipe.clone();
+        source.launch.recipe.program = "claude".into();
+        let recipe = source.launch.terminal_recipe().unwrap();
         // A committed handoff retains the descriptor published by the daemon,
         // including its ownership proof, even after the replacement retires.
         let terminal = crate::model::TerminalSession {
@@ -2484,22 +2498,62 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
             recovery_origin: None,
             predecessor: None,
             resume_hint: None,
-            transcript_path: None,
+            transcript_path: Some("/private/transcript".into()),
         };
-        host.lock().unwrap().chat_handoffs.insert(
-            source.id,
-            TerminalHandoff::new(
+        source.terminal = Some(Box::new(crate::model::TerminalSession {
+            id: source.id,
+            launch: source.launch.recipe.clone(),
+            ..terminal.clone()
+        }));
+        let mut registry = Registry::at(&directory.path().join("workspace.sqlite3")).unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: directory.path().into(),
+                name: "Fixture".into(),
+                kind: Default::default(),
+            })
+            .unwrap();
+        let scope = Scope::Worktree {
+            repository: directory.path().into(),
+            path: directory.path().into(),
+        };
+        let pane = Pane {
+            id: CardId::new(),
+            title: "Original chat".into(),
+            user_title: None,
+            pending_terminal_start: false,
+            width_fraction: 1.0,
+            scope: None,
+            kind: CardKind::Chat(source.clone()),
+        };
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: scope.clone(),
+                panes: vec![pane.clone()],
+                closed: vec![],
+            })
+            .unwrap();
+        let receipt = TerminalHandoff {
+            pane: registry.chat_handoff_pane(source.id).unwrap(),
+            ..TerminalHandoff::new(
                 source.clone(),
                 terminal.clone(),
                 1,
                 BTreeMap::new(),
                 Instant::now() + Duration::from_secs(30),
-            ),
-        );
+            )
+        };
+        assert_eq!(receipt.pane, Some(pane.id));
+        let registry = Arc::new(std::sync::Mutex::new(registry));
+        {
+            let mut state = host.lock().unwrap();
+            state.execution_registry = Some(registry.clone());
+            state.chat_handoffs.insert(source.id, receipt);
+        }
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let server_host = host.clone();
         let server = thread::spawn(move || {
-            super::super::super::client::serve(server, 63, server_host);
+            super::super::super::client::serve_fixture_user(server, 63, server_host);
         });
         let refused =
             match chat::client::ClientHandle::fixture_start_on(client, source.clone(), |_| {}) {
@@ -2526,12 +2580,86 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         assert_eq!(restored.return_terminal().unwrap(), terminal);
         drop(restored);
         server.join().unwrap();
-        let state = host.lock().unwrap();
-        assert!(state.chats.is_empty());
-        assert!(state.chat_spawning.is_empty());
-        assert!(state.native_actor_startups.is_empty());
-        assert!(state.terminals.is_empty());
-        assert_eq!(state.chat_handoffs[&source.id].source, source);
+        // The persist worker uses a fresh, unattached connection after restart.
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server_host = host.clone();
+        let server = thread::spawn(move || {
+            super::super::super::client::serve_fixture_user(server, 65, server_host);
+        });
+        let mut client = ControlClient::from_stream(client).unwrap();
+        let verify = |client: &mut ControlClient, card, source, terminal| {
+            client.request_strict(ClientRequest::VerifyChatTerminalHandoff {
+                card,
+                source,
+                terminal,
+            })
+        };
+        let mut projected = terminal.clone();
+        projected.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
+            recipe: projected.launch.clone(),
+            last_exit: None,
+        };
+        assert!(matches!(
+            verify(&mut client, pane.id, source.id, projected.clone()).unwrap(),
+            ServerResponse::Accepted
+        ));
+        assert!(verify(&mut client, CardId::new(), source.id, projected.clone()).is_err());
+        assert!(verify(&mut client, pane.id, TerminalId::new(), projected.clone()).is_err());
+        let mut unrelated = projected.clone();
+        unrelated.id = TerminalId::new();
+        assert!(verify(&mut client, pane.id, source.id, unrelated).is_err());
+        let mut wrong_recipe = projected.clone();
+        wrong_recipe.launch.arguments.push("--other-recipe".into());
+        assert!(verify(&mut client, pane.id, source.id, wrong_recipe).is_err());
+        let mut wrong_path = projected.clone();
+        wrong_path.transcript_path = Some("/unrelated/transcript".into());
+        assert!(verify(&mut client, pane.id, source.id, wrong_path).is_err());
+
+        let stream = RenderStreamFixture::new(|_| {});
+        {
+            let mut state = host.lock().unwrap();
+            assert!(state.chats.is_empty());
+            assert!(state.chat_spawning.is_empty());
+            assert!(state.native_actor_startups.is_empty());
+            assert!(state.terminals.is_empty());
+            assert_eq!(state.chat_handoffs[&source.id].source, source);
+            let origin = state.chat_handoffs[&source.id].terminal_origin();
+            state.reserve_spawn(terminal.id).unwrap();
+            state
+                .finish_spawn(65, terminal.clone(), stream.handle.clone(), false)
+                .unwrap();
+            state.terminals.get_mut(&terminal.id).unwrap().chat_handoff = origin;
+        }
+        let published = Pane {
+            kind: CardKind::Terminal(terminal.clone()),
+            ..pane.clone()
+        };
+        let edit = |change| {
+            let mut registry = registry.lock().unwrap();
+            let expected_revision = registry.view_revision(&scope).unwrap();
+            registry
+                .apply(&ModelEdit::ChangeView {
+                    scope: scope.clone(),
+                    expected_revision,
+                    operation: uuid::Uuid::new_v4(),
+                    change,
+                })
+                .unwrap();
+        };
+        edit(Change::Update {
+            before: pane.clone(),
+            pane: published,
+        });
+        client.commit_terminal_handoff(terminal.id).unwrap();
+        assert!(!host.lock().unwrap().chat_handoffs.contains_key(&source.id));
+        assert!(matches!(
+            verify(&mut client, pane.id, source.id, projected.clone()).unwrap(),
+            ServerResponse::Accepted
+        ));
+        edit(Change::Remove { id: pane.id });
+        assert!(verify(&mut client, pane.id, source.id, projected).is_err());
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]
