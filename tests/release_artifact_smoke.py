@@ -19,6 +19,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "scripts/build-release-linux"
+BUILD_CACHE = ROOT / "scripts/release-build-cache"
 SMOKE = ROOT / "scripts/smoke-release-artifacts"
 PREPARE = ROOT / "scripts/prepare-release-smoke-rootfs"
 ENTRYPOINT = ROOT / "packaging/smoke-release-artifact"
@@ -519,6 +520,64 @@ class SmokeBoundary(unittest.TestCase):
         (cache / ".cagents-release-cache").write_text(BUILD_CACHE_ID)
         self.environment.update(CAGENTS_RELEASE_CACHE=str(cache), CARGO_BUILD_JOBS="1")
         return cache
+
+    def initialize_builder_cache(self, cache):
+        return subprocess.run(
+            ["bash", "-c", r"""
+                set -euo pipefail
+                fail() { printf '%s\n' "$*" >&2; exit 1; }
+                CACHE=$1
+                CALLER_UID=$(id -u)
+                source "$2"
+                open_release_cache
+                if flock -n "$CACHE/.lock" true; then
+                    fail 'builder cache lock was released during initialization'
+                fi
+            """, "builder-cache-fixture", str(cache), str(BUILD_CACHE)],
+            env=self.environment, capture_output=True, text=True, timeout=HANG_GUARD,
+        )
+
+    def test_builder_cache_recovers_interrupted_identity_publication(self):
+        for leftover, contents in (
+            (None, b""),
+            (".cagents-release-cache", b""),
+            (".cagents-release-cache.pending", BUILD_CACHE_ID[:18].encode()),
+        ):
+            with self.subTest(leftover=leftover):
+                cache = self.directory / (leftover or "builder-lock-only")
+                cache.mkdir(mode=0o700)
+                (cache / ".lock").touch(mode=0o600)
+                if leftover is not None:
+                    partial = cache / leftover
+                    partial.touch(mode=0o600)
+                    partial.write_bytes(contents)
+                result = self.initialize_builder_cache(cache)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((cache / ".cagents-release-cache").read_text(), BUILD_CACHE_ID)
+                self.assertFalse((cache / ".cagents-release-cache.pending").exists())
+
+    def test_builder_cache_leaves_a_foreign_identity_untouched(self):
+        cache = self.directory / "foreign-builder-cache"
+        cache.mkdir(mode=0o700)
+        marker = cache / ".cagents-release-cache"
+        marker.write_bytes(b"unrecognized builder identity\n")
+        result = self.initialize_builder_cache(cache)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cache marker does not match this builder", result.stderr)
+        self.assertEqual(list(cache.iterdir()), [marker])
+        self.assertEqual(marker.read_bytes(), b"unrecognized builder identity\n")
+
+    def test_historical_builder_cache_recovery_finishes_a_pending_identity(self):
+        cache = self.directory / "historical-builder-cache"
+        cache.mkdir(mode=0o700)
+        (cache / ".lock").touch(mode=0o600)
+        pending = cache / ".cagents-release-cache.pending"
+        pending.touch(mode=0o600)
+        pending.write_text(BUILD_CACHE_ID[:18])
+        result = self.invoke(BUILD_CACHE, [str(cache)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((cache / ".cagents-release-cache").read_text(), BUILD_CACHE_ID)
+        self.assertFalse(pending.exists())
 
     def test_release_source_cache_checks_out_only_the_requested_tree(self):
         cache = self.build_cache()

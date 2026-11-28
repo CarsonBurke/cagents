@@ -1,6 +1,7 @@
 #!/bin/bash
 # The Linux release builder sources this file. Prebuilds of older revisions
 # use its command form to recover the same cache before starting the old builder.
+source "$(dirname -- "${BASH_SOURCE[0]}")/release-cache-identity"
 
 BASE_SHA256=242cd8898b33ea806ef5f13b1076ed7c76f9f989d18384452f7166692438ff1a
 CACHE_ID="cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.15.2 $BASE_SHA256"
@@ -16,24 +17,9 @@ open_release_cache() {
     for entry in "$CACHE/.lock" "$marker"; do
         [[ ! -L $entry && ( ! -e $entry || -f $entry ) ]] || fail "unsafe cache entry: $entry"
     done
-    if [[ ! -e $marker ]]; then
-        # A builder may have died between creating the lock and marking an
-        # otherwise empty cache. Never add a lock to an unrelated directory.
-        (
-            shopt -s nullglob dotglob
-            for entry in "$CACHE"/*; do
-                [[ $entry == "$CACHE/.lock" ]] || fail 'refusing to adopt an unmarked nonempty cache'
-            done
-        ) || exit 1
-    fi
-    exec 9>>"$CACHE/.lock"
-    flock -n 9 || fail 'another release build is using this cache'
-    if [[ -e $marker ]]; then
-        [[ $(cat "$marker") == "$CACHE_ID" ]] \
-            || fail 'cache marker does not match this builder; use a different cache directory'
-    else
-        printf '%s\n' "$CACHE_ID" > "$marker"
-    fi
+    lock_release_cache_identity "$marker" "$CACHE_ID" \
+        'another release build is using this cache' \
+        'cache marker does not match this builder; use a different cache directory'
 }
 
 reclaim_release_runs() (
@@ -85,7 +71,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     fail() { printf 'release-build-cache: %s\n' "$*" >&2; exit 1; }
     (($# == 1)) || fail 'expected the path to an existing release builder cache'
     CACHE=$1
-    [[ -f $CACHE/.cagents-release-cache ]] || exit 0
+    [[ -f $CACHE/.cagents-release-cache || -f $CACHE/.cagents-release-cache.pending ]] || exit 0
     CALLER_UID=$(id -u)
     open_release_cache
     reclaim_release_runs
