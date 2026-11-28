@@ -660,33 +660,57 @@ impl Handle {
         });
     }
 
-    pub(super) fn terminal_waits(&self, boot: &BootId) -> Vec<(TerminalId, AgentProcessIdentity)> {
+    pub(super) fn terminal_waits(
+        &self,
+        boot: &BootId,
+        sessions: &[TerminalId],
+    ) -> Result<BTreeMap<TerminalId, AgentProcessIdentity>, String> {
         let boot_prefix = format!("{TERMINAL_WAIT_PREFIX}{boot}:");
-        self.0
-            .snapshot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notices
-            .iter()
-            .filter_map(|notice| {
-                if notice.acknowledged || notice.event.evidence.kind != Kind::Waiting {
-                    return None;
-                }
-                let Target::Session(session) = notice.event.target else {
-                    return None;
-                };
-                let key = notice.event.evidence.key.strip_prefix(&boot_prefix)?;
-                let (pid, key) = key.split_once(':')?;
-                let (start, _) = key.split_once(':')?;
-                Some((
-                    session,
-                    AgentProcessIdentity {
-                        pid: pid.parse().ok()?,
-                        start: start.parse().ok()?,
-                    },
-                ))
+        let process = |event: &Event| {
+            if event.evidence.kind != Kind::Waiting {
+                return None;
+            }
+            let key = event.evidence.key.strip_prefix(&boot_prefix)?;
+            let (pid, key) = key.split_once(':')?;
+            let (start, _) = key.split_once(':')?;
+            Some(AgentProcessIdentity {
+                pid: pid.parse().ok()?,
+                start: start.parse().ok()?,
             })
-            .collect()
+        };
+        let mut waits = BTreeMap::new();
+        let missing = {
+            let snapshot = self.0.snapshot.lock().unwrap_or_else(|p| p.into_inner());
+            let mut visible = BTreeSet::new();
+            for notice in &snapshot.notices {
+                if let Target::Session(session) = notice.event.target {
+                    visible.insert(session);
+                    if !notice.acknowledged
+                        && let Some(process) = process(&notice.event)
+                    {
+                        waits.insert(session, process);
+                    }
+                }
+            }
+            if snapshot.notices.len() < journal::MAX_SESSIONS as usize {
+                return Ok(waits);
+            }
+            sessions
+                .iter()
+                .copied()
+                .filter(|id| !visible.contains(id))
+                .collect::<Vec<_>>()
+        };
+        if !missing.is_empty()
+            && let Some(path) = journal_path()
+        {
+            Journal::open_reader(&path)?.visit_unread_sessions(&missing, |session, event| {
+                if let Some(process) = process(&event) {
+                    waits.insert(session, process);
+                }
+            })?;
+        }
+        Ok(waits)
     }
 
     pub fn retire(&self, session: TerminalId) {
@@ -817,20 +841,18 @@ fn apply_predecessor_reads(
     // must not allow a waiting desktop delivery to announce them again.
     delivery.retain(|_, notice| !reads.contains_key(&notice.id));
     let mut failure = None;
-    reads.retain(
-        |&id, &mut session| match journal.acknowledge_with_withdrawal(id) {
-            Ok(acknowledged) => {
-                if acknowledged.is_some() {
-                    cleared(id, session);
-                }
-                false
+    reads.retain(|&id, &mut session| match journal.acknowledge(id) {
+        Ok(acknowledged) => {
+            if acknowledged.is_some() {
+                cleared(id, session);
             }
-            Err(error) => {
-                failure = Some(error);
-                true
-            }
-        },
-    );
+            false
+        }
+        Err(error) => {
+            failure = Some(error);
+            true
+        }
+    });
     failure.map_or(Ok(()), Err)
 }
 
@@ -1117,15 +1139,10 @@ fn restore(
     snapshot: &mut Snapshot,
     withdrawals: &mut Withdrawals,
 ) -> Result<(), String> {
-    if !policy.message_previews {
-        match journal.clear_content() {
-            Ok(notices) => {
-                for (id, target) in notices {
-                    withdraw_target(withdrawals, id, &target);
-                }
-            }
-            Err(error) => snapshot.diagnostic = Some(error),
-        }
+    if !policy.message_previews
+        && let Err(error) = journal.clear_content()
+    {
+        snapshot.diagnostic = Some(error);
     }
     match journal.list() {
         Ok(notices) => snapshot.notices = notices,
@@ -2241,13 +2258,8 @@ async fn run(
             }
             if !policy.message_previews {
                 revoke_previews(&mut snapshot, &mut withdrawals);
-                match journal.clear_content() {
-                    Ok(notices) => {
-                        for (id, target) in notices {
-                            withdraw_target(&mut withdrawals, id, &target);
-                        }
-                    }
-                    Err(error) => snapshot.diagnostic = Some(error),
+                if let Err(error) = journal.clear_content() {
+                    snapshot.diagnostic = Some(error);
                 }
                 for notice in delivery.values_mut() {
                     notice.event.content = None;
@@ -2541,8 +2553,8 @@ async fn run(
                 *notice = current.clone();
             }
         }
-        // Journal eviction also bounds retries across multiple disconnected
-        // batches. Never announce an event whose durable identity was evicted.
+        // Bound desktop retries to the current projection across disconnected
+        // batches, including when durable unread session attention spills over.
         let retained = snapshot
             .notices
             .iter()
@@ -4517,8 +4529,16 @@ mod tests {
         );
 
         shared.snapshot.lock().unwrap().notices = vec![notice.clone()];
-        assert_eq!(handle.terminal_waits(&boot), [(session, original)]);
-        assert!(handle.terminal_waits(&other_boot).is_empty());
+        assert_eq!(
+            handle.terminal_waits(&boot, &[session]).unwrap(),
+            [(session, original)].into()
+        );
+        assert!(
+            handle
+                .terminal_waits(&other_boot, &[session])
+                .unwrap()
+                .is_empty()
+        );
         handle.clear_terminal_waiting(session, &boot, original);
         let pending = take_pending(&shared);
         let mut cleared = Vec::new();
