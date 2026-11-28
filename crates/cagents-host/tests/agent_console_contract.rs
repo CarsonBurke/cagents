@@ -7,6 +7,8 @@ mod hosted_agent_cleanup;
 
 #[path = "support/private_cli_capture.rs"]
 mod private_cli_capture;
+#[path = "support/private_daemon_readiness.rs"]
+mod private_daemon_readiness;
 #[path = "../../../tests/support/retained_fixture.rs"]
 mod retained_fixture;
 
@@ -124,7 +126,7 @@ impl Fixture {
         }
         install(root.path());
         let daemon = Self::spawn_daemon(root.path());
-        let fixture = Self {
+        let mut fixture = Self {
             root,
             daemon,
             agents: Default::default(),
@@ -173,19 +175,9 @@ impl Fixture {
             .unwrap()
     }
 
-    fn wait_for_daemon(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let output = self.output_until(&["daemon", "status"], deadline);
-            if output.status.success()
-                && serde_json::from_slice::<Value>(&output.stdout).unwrap()["data"]["running"]
-                    == true
-            {
-                return;
-            }
-            assert!(Instant::now() < deadline, "fixture daemon did not start");
-            thread::sleep(Duration::from_millis(20));
-        }
+    fn wait_for_daemon(&mut self) {
+        private_daemon_readiness::wait_for_daemon(self.root.path(), &mut self.daemon)
+            .unwrap_or_else(|failure| panic!("{failure}"));
     }
 
     fn restart_daemon(&mut self) {
