@@ -103,6 +103,8 @@ where
                 viewport_version: 0,
                 redraw_requested: false,
                 resize_enabled: false,
+                #[cfg(wayland_platform)]
+                disable_synthetic_resize_requests: false,
             },
         );
 
@@ -225,6 +227,8 @@ where
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     pub(crate) redraw_requested: bool,
     pub resize_enabled: bool,
+    #[cfg(wayland_platform)]
+    pub(crate) disable_synthetic_resize_requests: bool,
 }
 
 impl<P, C> Window<P, C>

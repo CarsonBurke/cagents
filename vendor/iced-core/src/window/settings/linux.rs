@@ -14,4 +14,9 @@ pub struct PlatformSpecific {
     /// This flag is particularly useful for creating UI elements that need precise
     /// positioning and immediate display without window manager interference.
     pub override_redirect: bool,
+
+    /// Omit the synthetic Wayland resize request sent after each event batch.
+    /// Only set this for windows with no widgets that size the window to their
+    /// content.
+    pub disable_synthetic_resize_requests: bool,
 }

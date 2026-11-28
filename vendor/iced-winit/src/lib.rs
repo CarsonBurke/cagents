@@ -422,6 +422,9 @@ where
                                 let target =
                                     settings.platform_specific.target.clone();
                                 let resize_border = settings.resize_border;
+                                #[cfg(all(wayland_platform, target_os = "linux"))]
+                                let disable_synthetic_resize_requests =
+                                    settings.platform_specific.disable_synthetic_resize_requests;
                                 let window_attributes =
                                     conversion::window_attributes(
                                         settings,
@@ -525,6 +528,8 @@ where
                                         make_visible: visible,
                                         on_open,
                                         resize_border,
+                                        #[cfg(all(wayland_platform, target_os = "linux"))]
+                                        disable_synthetic_resize_requests,
                                     }),
                                 );
                                 #[cfg(feature = "a11y")]
@@ -808,6 +813,8 @@ enum Event<Message: 'static> {
         make_visible: bool,
         on_open: oneshot::Sender<window::Id>,
         resize_border: u32,
+        #[cfg(all(wayland_platform, target_os = "linux"))]
+        disable_synthetic_resize_requests: bool,
     },
     Exit,
     Dnd(dnd::DndEvent<dnd::DndSurface>),
@@ -1004,6 +1011,8 @@ async fn run_instance<P>(
                 make_visible,
                 on_open,
                 resize_border,
+                #[cfg(all(wayland_platform, target_os = "linux"))]
+                disable_synthetic_resize_requests,
             } => {
                 #[cfg(wayland_platform)]
                 platform_specific_handler.send_wayland(
@@ -1061,6 +1070,11 @@ async fn run_instance<P>(
                     system_theme,
                     resize_border,
                 );
+                #[cfg(all(wayland_platform, target_os = "linux"))]
+                {
+                    window.disable_synthetic_resize_requests =
+                        disable_synthetic_resize_requests;
+                }
 
                 window.raw.set_theme(conversion::window_theme(
                     window.state.theme_mode(),
@@ -1566,12 +1580,15 @@ async fn run_instance<P>(
                             true
                         }
                     });
+                    let real_event_count = window_events.len();
                     #[cfg(wayland_platform)]
-                    window_events.push(core::Event::PlatformSpecific(
-                        core::event::PlatformSpecific::Wayland(
-                            core::event::wayland::Event::RequestResize,
-                        ),
-                    ));
+                    if !window.disable_synthetic_resize_requests {
+                        window_events.push(core::Event::PlatformSpecific(
+                            core::event::PlatformSpecific::Wayland(
+                                core::event::wayland::Event::RequestResize,
+                            ),
+                        ));
+                    }
 
                     let (ui_state, statuses) = user_interfaces
                         .get_mut(&id)
@@ -1662,11 +1679,10 @@ async fn run_instance<P>(
                     // window's widgets to report their size. No subscription
                     // reads it, and broadcasting it on every batch filled
                     // listeners' queues (#3644).
-                    #[cfg(wayland_platform)]
-                    let _ = window_events.pop();
-
-                    for (event, status) in
-                        window_events.into_iter().zip(statuses.into_iter())
+                    for (event, status) in window_events
+                        .into_iter()
+                        .take(real_event_count)
+                        .zip(statuses.into_iter())
                     {
                         runtime.broadcast(subscription::Event::Interaction {
                             window: id,

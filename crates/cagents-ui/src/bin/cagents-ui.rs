@@ -721,6 +721,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 #[cfg(target_os = "linux")]
                 platform_specific: iced::window::PlatformSpecific {
                     application_id: app_id.to_owned(),
+                    disable_synthetic_resize_requests: true,
                     ..Default::default()
                 },
                 #[cfg(target_os = "macos")]
