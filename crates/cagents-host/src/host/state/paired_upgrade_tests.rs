@@ -21,15 +21,20 @@ fn isolated() -> bool {
 }
 
 fn isolated_with_environment(environment: &[(&str, &str)]) -> bool {
+    // Failure evidence must outlive the build gate's next TMPDIR reset.
+    isolated_in(Path::new("/var/tmp"), environment)
+}
+
+fn isolated_in(parent: &Path, environment: &[(&str, &str)]) -> bool {
     const CHILD: &str = "CAGENTS_PAIRED_UPGRADE_CONTRACT";
     let exact = thread::current().name().unwrap().to_owned();
     if std::env::var(CHILD).as_deref() == Ok(exact.as_str()) {
         return false;
     }
     let root = tempfile::Builder::new()
-        .prefix("pair-")
+        .prefix("cagents-paired-upgrade-")
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
+        .tempdir_in(parent)
         .unwrap()
         .keep();
     eprintln!("paired upgrade fixture evidence at {}", root.display());
@@ -98,7 +103,7 @@ fn isolated_with_environment(environment: &[(&str, &str)]) -> bool {
 fn paired_upgrade_fixture_removes_passing_roots_and_preserves_failures() {
     const OUTCOME: &str = "CAGENTS_PAIRED_UPGRADE_CLEANUP_CASE";
     if let Ok(outcome) = std::env::var(OUTCOME) {
-        if isolated() {
+        if isolated_in(&std::env::temp_dir(), &[]) {
             return;
         }
         fs::write(std::env::temp_dir().join("receipt"), "fixture ran").unwrap();
