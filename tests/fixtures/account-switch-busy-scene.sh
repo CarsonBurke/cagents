@@ -20,6 +20,8 @@
 # switch for that reason before changing anything; the scene then removes the
 # copy and sends again. VARIANT=late introduces a conflict during shutdown,
 # after the copy was staged, and verifies the draft and source account.
+# VARIANT=late-stopped also refuses the original account's resume and asks a
+# side question while the pane is stopped.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -184,14 +186,20 @@ refresh
 
 composer
 "$ne" drive type 'Now list the open questions.' >/dev/null
-if [ "${VARIANT:-}" = late ]; then
+if [[ ${VARIANT:-} == late || ${VARIANT:-} == late-stopped ]]; then
     "$ne" env sh -c 'touch "$HOME/.codex/fixture-fail-handoff-on-close"
         for account in .codex "$1"; do
             touch "$HOME/$account/fixture-resume-audit"
             printf "[]\n" >"$HOME/$account/fixture-turn-audit.json"
         done' sh "$alternate"
+    if [ "$VARIANT" = late-stopped ]; then
+        "$ne" env sh -c ': > "$HOME/.codex/fixture-refuse-thread-resume"'
+    fi
     "$ne" drive key Return >/dev/null
-    if [ "${SIDE:-after}" = before ]; then
+    if [ "$VARIANT" = late-stopped ]; then
+        "$ne" drive wait 'Try again' --timeout 30 >/dev/null
+        "$ne" env sh -c 'test -s "$HOME/.codex/fixture-refuse-thread-resume"'
+    elif [ "${SIDE:-after}" = before ]; then
         sleep 8
     else
         for attempt in $(seq 1 30); do
@@ -201,7 +209,6 @@ if [ "${VARIANT:-}" = late ]; then
             sleep 1
         done
     fi
-    shot late-publication
     "$ne" env sh -c 'set -e
         test ! -e "$HOME/.codex/fixture-fail-handoff-on-close"
         grep -R -F fixture_shutdown "$HOME/.codex/sessions" >/dev/null
@@ -210,6 +217,15 @@ if [ "${VARIANT:-}" = late ]; then
         for account in .codex "$1"; do
             test "$(cat "$HOME/$account/fixture-turn-audit.json")" = "[]"
         done' sh "$alternate"
+    if [ "$VARIANT" = late-stopped ]; then
+        composer
+        "$ne" drive key ctrl+a >/dev/null
+        "$ne" drive type '/btw Keep the draft?' >/dev/null
+        "$ne" drive key Return >/dev/null
+        shot side-question-draft
+        exit 0
+    fi
+    shot late-publication
     if [ "${SIDE:-after}" = before ]; then
         "$ne" env sh -c 'test ! -s "$HOME/.codex/fixture-resume-audit"'
         "$ne" drive wait Reconnect --timeout 5 >/dev/null

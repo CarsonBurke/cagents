@@ -699,6 +699,11 @@ class Scenario:
             result = self._large_child_listing(params)
         elif method in ("thread/start", "thread/resume"):
             thread = params.get("threadId", self.thread)
+            refused_resume = Path(codex_home) / "fixture-refuse-thread-resume"
+            if method == "thread/resume" and refused_resume.is_file():
+                with refused_resume.open("a") as receipt:
+                    receipt.write(thread + "\n")
+                return [{"id": identifier, "error": {"code": -32602, "message": "Fixture refused resume"}}]
             if method == "thread/resume" and thread not in self._threads() \
                     and rollout(codex_home, thread) is not None:
                 # An account switch copied this thread's rollout into this
