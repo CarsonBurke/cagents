@@ -1,25 +1,32 @@
-use crate::{Error, Keyring, Keys};
+use crate::{Error, Keyring, Keys, cancelled};
 use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::AtomicBool;
 use zeroize::Zeroizing;
 
 type Key = Zeroizing<[u8; 16]>;
 
 /// Decrypts one profile's Linux `v10`/`v11` cookie values (AES-128-CBC with
-/// a PBKDF2-SHA1 key). The keyring is asked at most once per profile, and only
-/// when a selected cookie needs it.
-pub(super) struct Decryptor {
+/// a PBKDF2-SHA1 key). Keyring sources are visited on demand and their keys
+/// are reused for later cookies in the profile.
+pub(super) struct Decryptor<'a> {
     keyring: Keyring,
-    /// `None` until the first `v11` value; then the keyring's candidates,
-    /// with the one that last verified first.
-    stored: Option<Result<Vec<Key>, Error>>,
+    cancel: &'a AtomicBool,
+    /// `None` until the first `v11` value, then the candidates in order of
+    /// most recent success.
+    stored: Option<Vec<Key>>,
+    next_source: Option<usize>,
+    lookup_error: Option<Error>,
 }
 
-impl Decryptor {
-    pub(super) fn new(keyring: Keyring) -> Self {
+impl<'a> Decryptor<'a> {
+    pub(super) fn new(keyring: Keyring, cancel: &'a AtomicBool) -> Self {
         Self {
             keyring,
+            cancel,
             stored: None,
+            next_source: Some(0),
+            lookup_error: None,
         }
     }
 
@@ -42,33 +49,76 @@ impl Decryptor {
                 .iter()
                 .find_map(attempt)
                 .ok_or(Error::Decryption),
-            b"v11" => {
-                let stored = self.stored.get_or_insert_with(|| {
-                    keys.passwords(self.keyring)
-                        .map(|passwords| passwords.iter().map(|p| derive(p)).collect())
-                });
-                if let Ok(stored) = stored {
-                    for index in 0..stored.len() {
-                        if let Some(value) = attempt(&stored[index]) {
-                            // Keep the verified key first for the next value.
-                            stored[..=index].rotate_right(1);
-                            return Ok(value);
-                        }
-                    }
-                }
-                if let Some(value) = attempt(&derive(b"")) {
-                    return Ok(value);
-                }
-                match stored {
-                    Ok(stored) if !stored.is_empty() => Err(Error::Decryption),
-                    // Nothing to try: the keyring holds no key for this browser.
-                    Ok(_) => Err(Error::KeyMissing),
-                    Err(error) => Err(*error),
-                }
+            // CBC needs whole blocks and padding, plus two host-hash blocks
+            // since v24. These values cannot decrypt with any key.
+            b"v11"
+                if !ciphertext.len().is_multiple_of(16)
+                    || ciphertext.len() < if version >= 24 { 48 } else { 16 } =>
+            {
+                Err(Error::Decryption)
             }
+            b"v11" => self.decrypt_stored(keys, attempt),
             _ => Err(Error::UnsupportedEncryption),
         }
     }
+
+    fn decrypt_stored(
+        &mut self,
+        keys: &mut impl Keys,
+        attempt: impl Fn(&Key) -> Option<Zeroizing<String>>,
+    ) -> Result<Zeroizing<String>, Error> {
+        let stored = self
+            .stored
+            .get_or_insert_with(|| match keys.passwords(self.keyring) {
+                Ok(passwords) => passwords.iter().map(|p| derive(p)).collect(),
+                Err(error) => {
+                    self.lookup_error = Some(error);
+                    Vec::new()
+                }
+            });
+        if let Some(value) = try_keys(stored, 0, &attempt).or_else(|| attempt(&derive(b""))) {
+            return Ok(value);
+        }
+        while let Some(source) = self.next_source {
+            cancelled(self.cancel)?;
+            let Some(answer) = keys.deferred_passwords(self.keyring, source) else {
+                self.next_source = None;
+                break;
+            };
+            self.next_source = Some(source + 1);
+            cancelled(self.cancel)?;
+            match answer {
+                Ok(passwords) => {
+                    let first = stored.len();
+                    stored.extend(passwords.iter().map(|p| derive(p)));
+                    if let Some(value) = try_keys(stored, first, &attempt) {
+                        return Ok(value);
+                    }
+                }
+                Err(error) => {
+                    self.lookup_error.get_or_insert(error);
+                }
+            }
+        }
+        Err(self.lookup_error.unwrap_or(if stored.is_empty() {
+            Error::KeyMissing
+        } else {
+            Error::Decryption
+        }))
+    }
+}
+
+fn try_keys(
+    keys: &mut [Key],
+    first: usize,
+    attempt: impl Fn(&Key) -> Option<Zeroizing<String>>,
+) -> Option<Zeroizing<String>> {
+    let (index, value) = keys[first..]
+        .iter()
+        .enumerate()
+        .find_map(|(index, key)| attempt(key).map(|value| (first + index, value)))?;
+    keys[..=index].rotate_right(1);
+    Some(value)
 }
 
 fn open(key: &Key, ciphertext: &[u8], host: &str, version: i64) -> Option<Zeroizing<String>> {
@@ -126,7 +176,8 @@ pub(crate) mod tests {
     #[test]
     fn verifies_domain_binding_and_asks_the_keyring_once() {
         let mut keys = Fixture(vec![b"fixture-keyring-password"], 0);
-        let mut decryptor = Decryptor::new(Keyring::Chromium);
+        let cancel = AtomicBool::new(false);
+        let mut decryptor = Decryptor::new(Keyring::Chromium, &cancel);
         for (prefix, password) in [
             (b"v10", &b"peanuts"[..]),
             (b"v11", b"fixture-keyring-password"),
@@ -164,7 +215,8 @@ pub(crate) mod tests {
     #[test]
     fn tries_each_stored_key_and_the_empty_password() {
         let mut keys = Fixture(vec![b"stale", b"current"], 0);
-        let mut decryptor = Decryptor::new(Keyring::Chrome);
+        let cancel = AtomicBool::new(false);
+        let mut decryptor = Decryptor::new(Keyring::Chrome, &cancel);
         for password in [&b"current"[..], b"current", b"", b"stale"] {
             let bytes = encrypt(b"v11", password, "example.test", 24);
             assert_eq!(
@@ -208,18 +260,65 @@ pub(crate) mod tests {
                 Err(Error::KeyringDenied)
             }
         }
+        let cancel = AtomicBool::new(false);
         let bytes = encrypt(b"v11", b"secret", "example.test", 24);
         assert_eq!(
-            Decryptor::new(Keyring::Brave)
+            Decryptor::new(Keyring::Brave, &cancel)
                 .decrypt(&bytes, "example.test", 24, &mut Denied)
                 .err(),
             Some(Error::KeyringDenied)
         );
         assert_eq!(
-            Decryptor::new(Keyring::Brave)
+            Decryptor::new(Keyring::Brave, &cancel)
                 .decrypt(&bytes, "example.test", 24, &mut Fixture(Vec::new(), 0))
                 .err(),
             Some(Error::KeyMissing)
         );
+    }
+
+    #[test]
+    fn malformed_v11_values_do_not_request_keys() {
+        let mut keys = Fixture(Vec::new(), 0);
+        let cancel = AtomicBool::new(false);
+        let mut decryptor = Decryptor::new(Keyring::Chromium, &cancel);
+        for length in [0, 15, 16, 32, 49] {
+            let mut bytes = b"v11".to_vec();
+            bytes.resize(3 + length, 0);
+            assert_eq!(
+                decryptor
+                    .decrypt(&bytes, "example.test", 24, &mut keys)
+                    .err(),
+                Some(Error::Decryption)
+            );
+        }
+        assert_eq!(keys.1, 0);
+    }
+
+    #[test]
+    fn immediately_available_keys_and_empty_fallback_avoid_deferred_lookup() {
+        struct Available;
+        impl Keys for Available {
+            fn passwords(&mut self, _: Keyring) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
+                Ok(vec![Zeroizing::new(b"available".to_vec())])
+            }
+
+            fn deferred_passwords(
+                &mut self,
+                _: Keyring,
+                _: usize,
+            ) -> Option<Result<Vec<Zeroizing<Vec<u8>>>, Error>> {
+                panic!("deferred lookup after a password verified")
+            }
+        }
+        let cancel = AtomicBool::new(false);
+        let mut decryptor = Decryptor::new(Keyring::Chromium, &cancel);
+        for password in [&b""[..], b"available"] {
+            let bytes = encrypt(b"v11", password, "example.test", 24);
+            assert!(
+                decryptor
+                    .decrypt(&bytes, "example.test", 24, &mut Available)
+                    .is_ok()
+            );
+        }
     }
 }
