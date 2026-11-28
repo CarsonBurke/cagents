@@ -331,8 +331,10 @@ case $PROTOCOL_VERSION in
 esac
 
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/cagents-package.XXXXXX")
+OUTPUT_STAGE=
 cleanup() {
-    rm -rf "$WORK_DIR"
+    rm -rf -- "$WORK_DIR"
+    if [ -n "$OUTPUT_STAGE" ]; then rm -rf -- "$OUTPUT_STAGE"; fi
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -496,15 +498,24 @@ install -m 0644 "$ROOT_DIR/packaging/THIRD-PARTY-NOTICES" "$SHARE_DIR/doc/cagent
 
 
 install -d -m 0755 "$DIST_DIR"
+OUTPUT_STAGE=$(mktemp -d -- "$DIST_DIR/.package-output.XXXXXX")
+# Build the complete variant privately on the destination filesystem. Put
+# the manifest in place after the finished files it describes.
+publish_outputs() {
+    for asset do
+        mv -fT -- "$OUTPUT_STAGE/$asset" "$DIST_DIR/$asset"
+    done
+}
 PACKAGE_STARTED=$(date +%s)
-"$SCRIPT_DIR/package-portable-linux" "$WORK_DIR" "$TOP_LEVEL" "$DIST_DIR/$ARCHIVE_NAME" \
+"$SCRIPT_DIR/package-portable-linux" "$WORK_DIR" "$TOP_LEVEL" "$OUTPUT_STAGE/$ARCHIVE_NAME" \
     "$SOURCE_DATE_EPOCH" "$GZIP_LEVEL"
 
 if [ "$ARCHIVE_ONLY" = 1 ]; then
     (
-        cd "$DIST_DIR"
+        cd "$OUTPUT_STAGE"
         sha256sum "$ARCHIVE_NAME" > "$CHECKSUM_NAME"
     )
+    publish_outputs "$ARCHIVE_NAME" "$CHECKSUM_NAME"
     printf 'Created %s archive:\n  %s\n  %s\n' \
         "$VARIANT" "$DIST_DIR/$ARCHIVE_NAME" "$DIST_DIR/$CHECKSUM_NAME"
     exit 0
@@ -585,7 +596,7 @@ for phase in preinst prerm; do
 done
 find "$DEB_ROOT" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 
-SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH dpkg-deb --root-owner-group --build "$DEB_ROOT" "$DIST_DIR/$DEB_NAME"
+SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH dpkg-deb --root-owner-group --build "$DEB_ROOT" "$OUTPUT_STAGE/$DEB_NAME"
 printf '%s archive and Debian package took %ss\n' "$VARIANT" "$(($(date +%s) - PACKAGE_STARTED))"
 
 INSTALLED_BYTES=0
@@ -593,9 +604,9 @@ for binary in $BINARIES; do
     binary_bytes=$(wc -c < "$BIN_DIR/$binary")
     INSTALLED_BYTES=$((INSTALLED_BYTES + binary_bytes))
 done
-ARCHIVE_BYTES=$(wc -c < "$DIST_DIR/$ARCHIVE_NAME")
-DEB_BYTES=$(wc -c < "$DIST_DIR/$DEB_NAME")
-cat > "$DIST_DIR/$SIZE_NAME" <<EOF
+ARCHIVE_BYTES=$(wc -c < "$OUTPUT_STAGE/$ARCHIVE_NAME")
+DEB_BYTES=$(wc -c < "$OUTPUT_STAGE/$DEB_NAME")
+cat > "$OUTPUT_STAGE/$SIZE_NAME" <<EOF
 variant=$VARIANT
 target=$RELEASE_TARGET
 resolved_package_ids=$RESOLVED_PACKAGE_IDS
@@ -605,15 +616,16 @@ installed_binary_bytes=$INSTALLED_BYTES
 portable_archive_bytes=$ARCHIVE_BYTES
 debian_package_bytes=$DEB_BYTES
 EOF
-touch -d "@$SOURCE_DATE_EPOCH" "$DIST_DIR/$SIZE_NAME"
+touch -d "@$SOURCE_DATE_EPOCH" "$OUTPUT_STAGE/$SIZE_NAME"
 
 if [ "$VARIANT" = full ]; then
-    install -m 0755 "$ROOT_DIR/install.sh" "$DIST_DIR/install.sh"
-    touch -d "@$SOURCE_DATE_EPOCH" "$DIST_DIR/install.sh"
+    install -m 0755 "$ROOT_DIR/install.sh" "$OUTPUT_STAGE/install.sh"
+    touch -d "@$SOURCE_DATE_EPOCH" "$OUTPUT_STAGE/install.sh"
     (
-        cd "$DIST_DIR"
+        cd "$OUTPUT_STAGE"
         sha256sum "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" install.sh > "$CHECKSUM_NAME"
     )
+    publish_outputs "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" install.sh "$CHECKSUM_NAME"
     printf 'Created %s package:\n  %s\n  %s\n  %s\n  %s\n  %s\n' \
         "$VARIANT" \
         "$DIST_DIR/$ARCHIVE_NAME" \
@@ -623,9 +635,10 @@ if [ "$VARIANT" = full ]; then
         "$DIST_DIR/install.sh"
 else
     (
-        cd "$DIST_DIR"
+        cd "$OUTPUT_STAGE"
         sha256sum "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" > "$CHECKSUM_NAME"
     )
+    publish_outputs "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" "$CHECKSUM_NAME"
     printf 'Created %s package:\n  %s\n  %s\n  %s\n  %s\n' \
         "$VARIANT" \
         "$DIST_DIR/$ARCHIVE_NAME" \
