@@ -5115,9 +5115,10 @@ fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft
     assert!(resume.recovery.is_none());
     assert!(!app.chat_ui.removed_accounts.contains(&card));
 
+    let target = resume.target;
     answer_start(
         &mut app,
-        resume.target,
+        target,
         Err(chat::StartFailure::retry(
             "The provider could not open the saved thread.",
         )),
@@ -5133,7 +5134,8 @@ fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft
             .iter()
             .any(|text| text == "Try again")
     );
-    drop(app.update(Message::ChatUi(Action::Reconnect(runtime.target))));
+    let target = runtime.target;
+    drop(app.update(Message::ChatUi(Action::Reconnect(target))));
     let resume = app.chat_ui.attempt(card).unwrap();
     assert_eq!(resume.intent, chat::Intent::Resume);
     assert_eq!(resume.session, source);
