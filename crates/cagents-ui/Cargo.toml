@@ -103,7 +103,7 @@ libc = "0.2.189"
 # Finds records worth parsing in large provider transcripts for the resume
 # picker; already in the resolved graph through regex.
 memchr = "2.7"
-notify = "=9.0.0-rc.8"
+notify.workspace = true
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 pulldown-cmark = { version = "0.12.2", default-features = false }
 unicase = "2.9"

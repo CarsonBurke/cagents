@@ -369,10 +369,35 @@ pub(super) fn watch_lease(
     Ok(())
 }
 
-#[cfg(all(test, feature = "ui"))]
+#[cfg(all(test, any(target_os = "linux", feature = "ui")))]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn removing_the_watched_directory_reports_progress_unavailable() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().canonicalize().unwrap().join("update");
+        std::fs::create_dir(&directory).unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let _watcher = watch_paths(
+            vec![directory.join("status.json")],
+            std::slice::from_ref(&directory),
+            move |edge| {
+                let _ = send.send(edge);
+            },
+        )
+        .unwrap();
+
+        std::fs::remove_dir(&directory).unwrap();
+
+        assert!(matches!(
+            receive.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(Edge::Unavailable)
+        ));
+    }
+
+    #[cfg(feature = "ui")]
     #[tokio::test]
     async fn watching_before_the_first_read_catches_an_atomic_replacement() {
         let directory = tempfile::tempdir().unwrap();
@@ -388,6 +413,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "ui")]
     #[tokio::test]
     async fn the_worker_lease_ending_wakes_a_reader_without_a_final_snapshot() {
         let directory = tempfile::tempdir().unwrap();

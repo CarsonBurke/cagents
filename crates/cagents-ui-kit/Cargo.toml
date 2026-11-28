@@ -59,7 +59,7 @@ imara-diff = "0.2.0"
 libc = "0.2.189"
 # Pinned to the version `async-lsp` 0.2.4 depends on so protocol types unify.
 lsp-types = "0.95"
-notify = "=9.0.0-rc.8"
+notify.workspace = true
 pulldown-cmark = { version = "0.12.2", default-features = false }
 # Draws the code a phone scans to pair. Without default features it has no
 # dependencies; only the UI resolves it.
