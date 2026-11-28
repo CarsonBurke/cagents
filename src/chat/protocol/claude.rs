@@ -22,6 +22,7 @@ use std::{
 };
 use stop_markers::Receipt as StopReceipt;
 use streamed_input::StreamedInput;
+use tool_bodies::{Bodies, Body, Kind as ToolKind, Tool};
 
 /// The first Claude Code release whose async input contract (`next` and
 /// `later` priorities, with lifecycle acknowledgments and removal) was
@@ -796,6 +797,12 @@ struct TaskOutcome {
     summary: String,
 }
 
+struct RememberedOutcome {
+    status: ToolStatus,
+    exit_code: Option<i32>,
+    summary: Body<String>,
+}
+
 impl TaskOutcome {
     fn new(status: ToolStatus, summary: &str) -> Self {
         Self {
@@ -937,7 +944,8 @@ struct Claude {
     carrier_order: VecDeque<String>,
     retracted: std::collections::HashSet<String>,
     retracted_order: VecDeque<String>,
-    tools: HashMap<ScopedId, Item>,
+    tools: HashMap<ScopedId, Tool>,
+    tool_bodies: Bodies,
     /// Agent calls that published what their agent goes by. A child's own
     /// frames carry its type and task, which must not rename it. Bounded by
     /// `tools`.
@@ -968,7 +976,7 @@ struct Claude {
     /// native kind and the name the task started with through progress and
     /// terminal-notification replay: a progress frame's description is what
     /// the agent is doing now, such as "Running cat > …", not its name.
-    report_tasks: VecDeque<(String, ReportTask, String)>,
+    report_tasks: VecDeque<(String, ReportTask, Body<String>)>,
     /// Background tasks Claude Code reported a shell command started, and
     /// those a subagent started, oldest first. Only a task's start says
     /// either; its progress and notification frames do not repeat it.
@@ -984,7 +992,7 @@ struct Claude {
     /// How each background task a call started ended, by that call, oldest
     /// first: its status, the exit status its summary gave, and the summary.
     /// A replayed launch acknowledgement is settled from it.
-    task_outcomes: VecDeque<(String, TaskOutcome)>,
+    task_outcomes: VecDeque<(String, RememberedOutcome)>,
     /// How each background task ended, by the call that started it, as the
     /// restored transcript and its agents' sidecars recorded it. It is kept
     /// whole rather than bounded by count, since a replayed launch it does not
@@ -996,7 +1004,7 @@ struct Claude {
     /// The rows of those commands that the tool cache has since let go of.
     /// A long command can outlast hundreds of later calls; its row is still
     /// on screen as Running, and its notification must still settle it.
-    evicted_launches: HashMap<ScopedId, Item>,
+    evicted_launches: HashMap<ScopedId, Tool>,
     /// Exact successful child failure/result and task-notification receipts,
     /// not bodies or running work. Changed payloads remain observable.
     failure_receipts: VecDeque<[u8; 32]>,
@@ -1613,22 +1621,36 @@ impl Claude {
         publish_turn_outcome(ended.key, outcome, ended.execution, step);
     }
 
-    fn tool(&mut self, parent: Option<&str>, item: Item) {
+    fn tool(&mut self, parent: Option<&str>, item: &Item) {
         let key = ScopedId::new(parent, &item.id);
-        if !self.tools.contains_key(&key) {
+        let previous = self
+            .tools
+            .get(&key)
+            .or_else(|| self.evicted_launches.get(&key));
+        let saved = Tool::save(&mut self.tool_bodies, item, previous);
+        if let Some(old) = self.tools.insert(key.clone(), saved) {
+            self.tool_bodies.remove(old.body);
+        } else {
             self.tool_order.push_back(key.clone());
         }
-        self.tools.insert(key, item);
+        self.forget_evicted_launch(&key);
         while self.tool_order.len() > MAX_TOOLS {
-            if let Some(key) = self.tool_order.pop_front() {
-                if self.launches.contains(&key)
-                    && let Some(item) = self.tools.get(&key)
-                {
-                    self.evicted_launches.insert(key.clone(), item.clone());
+            let key = self.tool_order.pop_front().unwrap();
+            self.forget_tool_metadata(&key);
+            if let Some(tool) = self.tools.remove(&key) {
+                if self.launches.contains(&key) {
+                    self.evicted_launches.insert(key.clone(), tool);
+                } else {
+                    self.tool_bodies.remove(tool.body);
                 }
-                self.forget_tool(&key);
             }
         }
+    }
+
+    fn tool_item(&self, key: &ScopedId) -> Option<Item> {
+        self.tools
+            .get(key)
+            .and_then(|tool| tool.load(&self.tool_bodies))
     }
 
     /// Remember a background command that is running until its task's
@@ -1639,11 +1661,24 @@ impl Claude {
         if self.launches.len() > MAX_TOOLS
             && let Some(oldest) = self.launches.pop_front()
         {
-            self.evicted_launches.remove(&oldest);
+            self.forget_evicted_launch(&oldest);
+        }
+    }
+    fn forget_evicted_launch(&mut self, key: &ScopedId) {
+        if let Some(tool) = self.evicted_launches.remove(key) {
+            self.tool_bodies.remove(tool.body);
         }
     }
     fn forget_tool(&mut self, key: &ScopedId) {
-        self.tools.remove(key);
+        if let Some(tool) = self.tools.remove(key) {
+            self.tool_order.retain(|known| known != key);
+            self.tool_bodies.remove(tool.body);
+        }
+        self.launches.retain(|known| known != key);
+        self.forget_evicted_launch(key);
+        self.forget_tool_metadata(key);
+    }
+    fn forget_tool_metadata(&mut self, key: &ScopedId) {
         self.labelled_agents.remove(&key.id);
         self.edit_tools.remove(key);
         self.loaded_skills.remove(key);
@@ -1705,7 +1740,7 @@ impl Claude {
         // result are on an earlier page; the call launched, as its
         // instructions loaded.
         let saved = &frame[SKILL_CALL];
-        let Some(mut item) = self.tools.get(&call).cloned().or_else(|| {
+        let Some(mut item) = self.tool_item(&call).or_else(|| {
             (string(saved, "name") == "Skill").then(|| {
                 let mut content = tool_content("Skill", &saved["input"], &self.cwd);
                 if let ItemContent::Tool { status, .. } = &mut content {
@@ -1730,17 +1765,14 @@ impl Claude {
         }
         *output = body;
         self.loaded_skills.insert(call);
-        self.tool(child, item.clone());
+        self.tool(child, &item);
         step.events.push(Event::Item(item));
     }
     fn completed_tool(&self, parent: Option<&str>, id: &str) -> bool {
         self.tools
             .get(&ScopedId::new(parent, id))
-            .is_some_and(|old| {
-                old.content
-                    .status()
-                    .is_some_and(|status| status != ToolStatus::Running)
-            })
+            .and_then(|old| old.status)
+            .is_some_and(|status| status != ToolStatus::Running)
     }
     fn task_rows_for_agent(&mut self, parent: Option<&str>, tool: &str) -> Vec<String> {
         let incoming = ScopedId::new(parent, tool);
@@ -2838,10 +2870,10 @@ impl Claude {
                                         Some(ItemContent::Tool { output: loaded, .. }),
                                         ItemContent::Tool { output, .. },
                                     ) = (
-                                        self.tools.get(&call).map(|known| &known.content),
+                                        self.tool_item(&call).map(|known| known.content),
                                         &mut item.content,
                                     ) {
-                                        output.clone_from(loaded);
+                                        *output = loaded;
                                     }
                                 } else {
                                     self.skill_loads.retain(|(known, _)| known != &call);
@@ -2852,20 +2884,33 @@ impl Claude {
                                     }
                                 }
                             }
-                            self.tool(child, item.clone());
+                            self.tool(child, &item);
                             step.events.push(Event::Item(item));
                         } else if history {
                             // Keep the original call position as an overlap
                             // anchor without changing its confirmed outcome.
-                            if let Some(completed) = self.tools.get(&ScopedId::new(child, &tool_id))
+                            if let Some(completed) = self.tool_item(&ScopedId::new(child, &tool_id))
                             {
-                                step.events.push(Event::Item(completed.clone()));
+                                step.events.push(Event::Item(completed));
                             }
                         }
                     }
                     "tool_result" => {
                         let tool_id = required(block, "tool_use_id")?.to_owned();
-                        let needs_call=self.tools.get(&ScopedId::new(child, &tool_id)).is_none_or(|old|matches!(&old.content,ItemContent::Tool{name,input,..} if name=="Tool"&&input.is_empty()));
+                        let key = ScopedId::new(child, &tool_id);
+                        let previous = self.tool_item(&key);
+                        let failed = block["is_error"].as_bool() == Some(true);
+                        if !failed && previous.is_none() && self.loaded_skills.contains(&key) {
+                            if let Some(tool) = self.tools.get_mut(&key) {
+                                tool.status = Some(ToolStatus::Succeeded);
+                            }
+                            continue;
+                        }
+                        let needs_call = previous.is_none()
+                            || self
+                                .tools
+                                .get(&key)
+                                .is_some_and(|old| old.kind == ToolKind::Placeholder);
                         let recovered = if needs_call {
                             if let Some(call) = correlated_call {
                                 self.remember_tool_input(child, &tool_id, &call["input"])?;
@@ -2890,7 +2935,7 @@ impl Claude {
                                 started_at: None,
                                 at: None,
                             })
-                            .or_else(|| self.tools.get(&ScopedId::new(child, &tool_id)).cloned())
+                            .or(previous)
                             .unwrap_or(Item {
                                 id: tool_id.clone(),
                                 role: Role::Assistant,
@@ -2922,7 +2967,7 @@ impl Claude {
                         apply_result(
                             &mut item.content,
                             content_text(&block["content"]),
-                            block["is_error"].as_bool() == Some(true),
+                            failed,
                             self.edit_tools
                                 .get(&ScopedId::new(child, &tool_id))
                                 .map(String::as_str),
@@ -3063,7 +3108,7 @@ impl Claude {
                         if item.content.status() == Some(ToolStatus::Denied) {
                             self.refused_calls.push(ScopedId::new(child, &item.id));
                         }
-                        self.tool(child, item.clone());
+                        self.tool(child, &item);
                         step.events.push(Event::Item(item));
                     }
                     "image" => step.events.push(Event::Item(Item {
@@ -3205,6 +3250,14 @@ impl Claude {
         let Some(key) = self.task_call(tool) else {
             return;
         };
+        let Some(tool) = self
+            .tools
+            .get(&key)
+            .or_else(|| self.evicted_launches.get(&key))
+            .filter(|tool| tool.kind == ToolKind::Command)
+        else {
+            return;
+        };
         let Some(Item {
             content:
                 ItemContent::Command {
@@ -3214,14 +3267,11 @@ impl Claude {
                     ..
                 },
             ..
-        }) = self
-            .tools
-            .get(&key)
-            .or_else(|| self.evicted_launches.get(&key))
+        }) = tool.load(&self.tool_bodies)
         else {
             return;
         };
-        let Some((heading, detail)) = command_notification(summary, status, label, command, true)
+        let Some((heading, detail)) = command_notification(summary, status, &label, &command, true)
         else {
             return;
         };
@@ -3260,18 +3310,14 @@ impl Claude {
     /// A background command the tool cache let go of while it ran is still
     /// its call.
     fn task_call(&self, tool: &str) -> Option<ScopedId> {
-        let mut calls = self.tools.keys().filter(|key| key.id == tool);
-        let Some(call) = calls.next() else {
-            let mut evicted = self.evicted_launches.keys().filter(|key| key.id == tool);
-            let call = evicted.next()?;
-            return evicted.next().is_none().then(|| call.clone());
-        };
-        (calls.next().is_none()
-            && !matches!(
-                &self.tools[call].content,
-                ItemContent::Tool { name, .. } if name == "Agent" || name == "SendMessage"
-            ))
-        .then(|| call.clone())
+        let mut calls = self
+            .tools
+            .iter()
+            .chain(&self.evicted_launches)
+            .filter(|(key, _)| key.id == tool);
+        let (call, tool) = calls.next()?;
+        (calls.next().is_none() && !matches!(tool.kind, ToolKind::Agent | ToolKind::SendMessage))
+            .then(|| call.clone())
     }
 
     /// A shell command Claude Code moved to the background is acknowledged
@@ -3295,9 +3341,12 @@ impl Claude {
             .task_outcomes
             .iter()
             .find(|(call, _)| call == tool)
-            .map(|(_, outcome)| outcome)
-            .or_else(|| self.history_outcomes.get(tool));
-        match outcome {
+            .map(|(_, outcome)| TaskOutcome {
+                status: outcome.status,
+                exit_code: outcome.exit_code,
+                summary: self.tool_bodies.load(&outcome.summary).unwrap_or_default(),
+            });
+        match outcome.as_ref().or_else(|| self.history_outcomes.get(tool)) {
             Some(outcome) => outcome.settle(content),
             // A history that never recorded the outcome cannot be waited on:
             // the Claude Code process that ran the command ended, and its
@@ -3315,26 +3364,29 @@ impl Claude {
     /// is shown, and keep the outcome for a launch acknowledgement still to
     /// come.
     fn settle_task_call(&mut self, tool: &str, outcome: TaskOutcome, step: &mut Step) {
-        self.remember_outcome(tool, outcome.clone());
+        self.remember_outcome(tool, &outcome);
         let Some(key) = self.task_call(tool) else {
             return;
         };
-        let Some(mut item) = self
+        let item = self
             .tools
             .get(&key)
             .or_else(|| self.evicted_launches.get(&key))
-            .cloned()
-        else {
+            .and_then(|tool| tool.load(&self.tool_bodies));
+        self.launches.retain(|known| known != &key);
+        self.forget_evicted_launch(&key);
+        let Some(mut item) = item else {
+            if let Some(tool) = self.tools.get_mut(&key) {
+                tool.status = Some(outcome.status);
+            }
             return;
         };
-        self.launches.retain(|known| known != &key);
-        self.evicted_launches.remove(&key);
         let before = item.content.clone();
         outcome.settle(&mut item.content);
         if item.content == before {
             return;
         }
-        self.tool(key.parent.as_deref(), item.clone());
+        self.tool(key.parent.as_deref(), &item);
         step.events.push(match key.parent {
             Some(parent) => Event::SubagentItem { id: parent, item },
             None => Event::Item(item),
@@ -3433,7 +3485,7 @@ impl Claude {
                     self.task_ended(&task, ToolStatus::Ended);
                     self.foreground_tasks.retain(|known| known != &task);
                     let row = ScopedId::new(None, &format!("claude-task:{task}"));
-                    if self.tools.get(&row).and_then(|item| item.content.status())
+                    if self.tools.get(&row).and_then(|item| item.status)
                         == Some(ToolStatus::Running)
                     {
                         self.settle_task_row(&task, ToolStatus::Ended, step);
@@ -3445,11 +3497,28 @@ impl Claude {
     }
 
     /// Keep how a task ended for a launch acknowledgement still to come.
-    fn remember_outcome(&mut self, tool: &str, outcome: TaskOutcome) {
-        self.task_outcomes.retain(|(call, _)| call != tool);
-        self.task_outcomes.push_back((tool.to_owned(), outcome));
-        if self.task_outcomes.len() > MAX_TOOLS {
-            self.task_outcomes.pop_front();
+    fn remember_outcome(&mut self, tool: &str, outcome: &TaskOutcome) {
+        let previous = self.task_outcomes.iter().position(|(call, _)| call == tool);
+        let summary = self.tool_bodies.save(
+            &outcome.summary,
+            outcome.summary.len(),
+            previous.map(|index| &self.task_outcomes[index].1.summary),
+        );
+        let old = previous.and_then(|index| self.task_outcomes.remove(index));
+        self.task_outcomes.push_back((
+            tool.to_owned(),
+            RememberedOutcome {
+                status: outcome.status,
+                exit_code: outcome.exit_code,
+                summary,
+            },
+        ));
+        if let Some((_, old)) = old.or_else(|| {
+            (self.task_outcomes.len() > MAX_TOOLS)
+                .then(|| self.task_outcomes.pop_front())
+                .flatten()
+        }) {
+            self.tool_bodies.remove(old.summary);
         }
     }
 
@@ -3497,21 +3566,21 @@ impl Claude {
     fn nested_agent_tool(&self, tool: &str) -> bool {
         !self.tools.contains_key(&ScopedId::new(None, tool))
             && self.tools.iter().any(|(key, item)| {
-                key.id == tool
-                    && key.parent.is_some()
-                    && matches!(&item.content, ItemContent::Tool { name, .. } if name == "Agent")
+                key.id == tool && key.parent.is_some() && item.kind == ToolKind::Agent
             })
     }
 
     fn agent_tool(&self, tool: &str) -> bool {
-        self.tools.contains_key(&ScopedId::new(None, tool)) && self.unique_tool_named(tool, "Agent")
+        self.tools.contains_key(&ScopedId::new(None, tool))
+            && self.unique_tool_kind(tool, ToolKind::Agent)
     }
 
-    fn unique_tool_named(&self, tool: &str, expected: &str) -> bool {
+    fn unique_tool_kind(&self, tool: &str, expected: ToolKind) -> bool {
         let mut candidates = self.tools.iter().filter(|(key, _)| key.id == tool);
-        candidates.next().is_some_and(
-            |(_, item)| matches!(&item.content, ItemContent::Tool { name, .. } if name == expected),
-        ) && candidates.next().is_none()
+        candidates
+            .next()
+            .is_some_and(|(_, item)| item.kind == expected)
+            && candidates.next().is_none()
     }
 
     /// Notifications have no transcript scope. Resolve only one existing Agent,
@@ -3566,7 +3635,7 @@ impl Claude {
                 tool != owner
                     && (self.agent_tool(tool)
                         || (!started
-                            && !self.unique_tool_named(tool, "SendMessage")
+                            && !self.unique_tool_kind(tool, ToolKind::SendMessage)
                             && !bindings().any(|(known, _)| known == tool)))
             }) {
                 return Err(());
@@ -3647,7 +3716,7 @@ impl Claude {
             if self
                 .tools
                 .get(&ScopedId::new(None, tool))
-                .and_then(|item| item.content.status())
+                .and_then(|tool| tool.status)
                 .is_some_and(|status| status != ToolStatus::Running)
                 && !self.restarted_agents.iter().any(|known| known == tool)
             {
@@ -3688,7 +3757,7 @@ impl Claude {
             && self
                 .tools
                 .get(&ScopedId::new(None, tool))
-                .and_then(|item| item.content.status())
+                .and_then(|tool| tool.status)
                 == Some(status);
         if !settled
             && (self.agent_tool(tool) || background)
@@ -3738,14 +3807,14 @@ impl Claude {
         let id = format!("claude-task:{task}");
         let visible = self.visible_task_rows.contains(&id);
         // A Bash task's row is a command; an agent's or workflow's is a tool.
-        if let Some(item) = self.tools.get_mut(&ScopedId::new(None, &id))
-            && let Some(current) = item.content.status_mut()
+        if let Some(tool) = self.tools.get_mut(&ScopedId::new(None, &id))
+            && let Some(current) = &mut tool.status
         {
             if *current != ToolStatus::Stopped {
                 *current = status;
             }
-            if visible {
-                step.events.push(Event::Item(item.clone()));
+            if visible && let Some(item) = tool.load(&self.tool_bodies) {
+                step.events.push(Event::Item(item));
             }
         }
     }
@@ -3827,18 +3896,18 @@ impl Claude {
                 self.task_ended(&task, status);
             }
             let represented = self.agent_tool(&owner);
-            if let Some(item) = self.tools.get_mut(&key)
-                && let ItemContent::Tool {
-                    status: current, ..
-                } = &mut item.content
+            if let Some(tool) = self.tools.get_mut(&key)
+                && tool.kind == ToolKind::Tool
             {
-                *current = status;
+                tool.status = Some(status);
                 if represented {
                     if self.visible_task_rows.remove(&id) {
                         step.events.push(Event::ItemsRemoved { ids: vec![id] });
                     }
-                } else if self.visible_task_rows.contains(&id) {
-                    step.events.push(Event::Item(item.clone()));
+                } else if self.visible_task_rows.contains(&id)
+                    && let Some(item) = tool.load(&self.tool_bodies)
+                {
+                    step.events.push(Event::Item(item));
                 }
             }
         }
@@ -3959,9 +4028,9 @@ impl Claude {
         self.refused_calls = other;
         if scope.is_none() {
             let is_agent = |key: &ScopedId| {
-                self.tools.get(key).is_some_and(
-                    |item| matches!(&item.content, ItemContent::Tool { name, .. } if name == "Agent"),
-                )
+                self.tools
+                    .get(key)
+                    .is_some_and(|item| item.kind == ToolKind::Agent)
             };
             let mut conversations = vec![None::<String>];
             let mut searched = HashSet::new();
@@ -3977,7 +4046,7 @@ impl Claude {
                         && self
                             .tools
                             .get(key)
-                            .is_some_and(|item| item.content.status() == Some(ToolStatus::Running))
+                            .is_some_and(|item| item.status == Some(ToolStatus::Running))
                     {
                         settled.push(key.clone());
                     }
@@ -3991,32 +4060,27 @@ impl Claude {
             }
         }
         for key in settled {
-            let Some(mut item) = self.tools.get(&key).cloned() else {
+            let Some(tool) = self.tools.get_mut(&key) else {
                 continue;
             };
-            if !matches!(
-                item.content.status(),
-                Some(ToolStatus::Denied | ToolStatus::Running)
-            ) {
+            if !matches!(tool.status, Some(ToolStatus::Denied | ToolStatus::Running)) {
                 continue;
             }
-            let Some(status) = item.content.status_mut() else {
-                continue;
-            };
-            *status = ToolStatus::Stopped;
-            if matches!(&item.content, ItemContent::Tool { name, .. } if name == "Agent") {
+            tool.status = Some(ToolStatus::Stopped);
+            if tool.kind == ToolKind::Agent {
                 step.events.push(subagent_status(
-                    item.id.clone(),
+                    key.id.clone(),
                     ToolStatus::Stopped,
                     None,
                     false,
                 ));
             }
-            self.tool(key.parent.as_deref(), item.clone());
-            step.events.push(match key.parent {
-                Some(parent) => Event::SubagentItem { id: parent, item },
-                None => Event::Item(item),
-            });
+            if let Some(item) = tool.load(&self.tool_bodies) {
+                step.events.push(match key.parent {
+                    Some(parent) => Event::SubagentItem { id: parent, item },
+                    None => Event::Item(item),
+                });
+            }
         }
     }
     fn update_usage(&mut self, value: &Value, step: &mut Step) {
@@ -4109,7 +4173,6 @@ impl Claude {
             for id in removed {
                 let key = ScopedId::new(parent, id);
                 self.forget_tool(&key);
-                self.tool_order.retain(|known| known != &key);
                 self.blocks.retain(|(message, _), block| {
                     message.parent.as_deref() != parent || &block.item.id != id
                 });
@@ -4979,6 +5042,7 @@ impl Claude {
                 self.history_outcomes.clear();
                 self.launches.clear();
                 self.evicted_launches.clear();
+                self.tool_bodies = Bodies::default();
                 self.failure_receipts.clear();
                 self.agent_task_calls.clear();
                 self.ended_agents.clear();
@@ -5349,12 +5413,10 @@ impl Claude {
                     if status != ToolStatus::Waiting {
                         self.background_agents.remove(parent);
                     }
-                    if let Some(Item {
-                        content: ItemContent::Tool { status: known, .. },
-                        ..
-                    }) = self.tools.get_mut(&ScopedId::new(None, parent))
+                    if let Some(tool) = self.tools.get_mut(&ScopedId::new(None, parent))
+                        && !matches!(tool.kind, ToolKind::Command | ToolKind::Changes)
                     {
-                        *known = status;
+                        tool.status = Some(status);
                     }
                     let settled = |task: &String| {
                         self.agent_task_calls
@@ -8273,11 +8335,8 @@ impl Claude {
                     && self
                         .tools
                         .get(&ScopedId::new(Some(&parent), &item.id))
-                        .is_some_and(|old| {
-                            old.content
-                                .status()
-                                .is_some_and(|status| status != ToolStatus::Running)
-                        })
+                        .and_then(|old| old.status)
+                        .is_some_and(|status| status != ToolStatus::Running)
                 {
                     return Ok(());
                 }
@@ -8347,7 +8406,6 @@ impl Claude {
                             // discarded, never run, so it leaves the transcript.
                             let key = ScopedId::new(Some(&parent), &item.id);
                             self.forget_tool(&key);
-                            self.tool_order.retain(|known| known != &key);
                             step.events.push(Event::ItemsRemoved {
                                 ids: vec![item.id.clone()],
                             });
@@ -8373,7 +8431,7 @@ impl Claude {
                         if shown.as_ref() != Some(&item.content) {
                             step.events.push(Event::Item(item.clone()));
                         }
-                        self.tool(Some(&parent), item);
+                        self.tool(Some(&parent), &item);
                     }
                 }
             }
@@ -8619,10 +8677,8 @@ impl Claude {
                 let previous = self
                     .tools
                     .get(&ScopedId::new(None, &id))
-                    .filter(|item| {
-                        !started || matches!(item.content, ItemContent::Command { .. }) == command
-                    })
-                    .cloned();
+                    .filter(|tool| !started || (tool.kind == ToolKind::Command) == command)
+                    .and_then(|tool| tool.load(&self.tool_bodies));
                 let mut item = previous.unwrap_or_else(|| Item {
                     id,
                     role: Role::Assistant,
@@ -8783,7 +8839,7 @@ impl Claude {
                         || self
                             .tools
                             .get(&ScopedId::new(None, tool))
-                            .and_then(|call| call.content.status())
+                            .and_then(|call| call.status)
                             .is_some_and(|status| status != ToolStatus::Running))
                 {
                     self.background_agents.insert(tool.clone());
@@ -8811,7 +8867,7 @@ impl Claude {
                 {
                     *current = status;
                 }
-                self.tool(None, item.clone());
+                self.tool(None, &item);
                 if let (Some(tool), Some(ended)) = (frame["tool_use_id"].as_str(), ended)
                     && known_tool.is_none()
                     && (notification || patch["status"].is_string())
@@ -8821,7 +8877,7 @@ impl Claude {
                         // The call's own result settles it, unless that result
                         // says a timeout moved the command to the background
                         // after all: the acknowledgement then needs this.
-                        self.remember_outcome(tool, outcome.recorded());
+                        self.remember_outcome(tool, &outcome.recorded());
                     } else {
                         self.settle_task_call(tool, outcome, step);
                     }
@@ -8839,20 +8895,26 @@ impl Claude {
                 if string(frame, "subtype") == "task_started" {
                     // A new task identity binding retires any prior native
                     // origin, including reuse for a Bash or unknown task.
-                    self.report_tasks.retain(|(known, ..)| known != task);
+                    if let Some(index) = self
+                        .report_tasks
+                        .iter()
+                        .position(|(known, ..)| known == task)
+                    {
+                        let (_, _, old) = self.report_tasks.remove(index).unwrap();
+                        self.tool_bodies.remove(old);
+                    }
                     if matches!(string(frame, "task_type"), "local_agent" | "local_workflow") {
                         let kind = if string(frame, "task_type") == "local_workflow" {
                             ReportTask::Workflow
                         } else {
                             ReportTask::Agent
                         };
-                        self.report_tasks.push_back((
-                            task.into(),
-                            kind,
-                            string(frame, "description").trim().into(),
-                        ));
+                        let name = string(frame, "description").trim().to_owned();
+                        let body = self.tool_bodies.save(&name, name.len(), None);
+                        self.report_tasks.push_back((task.into(), kind, body));
                         if self.report_tasks.len() > MAX_TOOLS {
-                            self.report_tasks.pop_front();
+                            let (_, _, old) = self.report_tasks.pop_front().unwrap();
+                            self.tool_bodies.remove(old);
                         }
                     }
                 }
@@ -8867,7 +8929,9 @@ impl Claude {
                         .report_tasks
                         .iter()
                         .find(|(known, ..)| known == task)
-                        .map(|(_, kind, name)| (*kind, name.clone()));
+                        .map(|(_, kind, name)| {
+                            (*kind, self.tool_bodies.load(name).unwrap_or_default())
+                        });
                     let (kind, description) = match report {
                         Some((kind, name)) => (Some(kind), name),
                         None => (
@@ -10825,6 +10889,7 @@ mod history_tests;
 mod narration;
 mod stop_markers;
 mod streamed_input;
+mod tool_bodies;
 
 #[cfg(test)]
 mod tests;
