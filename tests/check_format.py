@@ -132,7 +132,7 @@ sys.exit({status})
                 self.assertEqual(
                     [json.loads(line) for line in log.read_text().splitlines()],
                     [
-                        [str(self.root), "cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-dictate", "-p", "cagents-browser-import"],
+                        [str(self.root), "cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-dictate", "-p", "cagents-browser-import"],
                         [str(self.root), "rustfmt", "--edition", "2024", "--check", *INCLUDED],
                     ],
                 )
@@ -153,7 +153,7 @@ sys.exit({status})
                 self.assertEqual(
                     [json.loads(line) for line in log.read_text().splitlines()],
                     [
-                        [str(self.root), "cargo", "fmt", "-p", "cagents", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-dictate", "-p", "cagents-browser-import"],
+                        [str(self.root), "cargo", "fmt", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-dictate", "-p", "cagents-browser-import"],
                         [str(self.root), "rustfmt", "--edition", "2024", *INCLUDED],
                     ],
                 )
@@ -634,7 +634,7 @@ sys.exit({status})
         self.exercise_included_sources(env)
 
         # Workspace members outside the default set are checked by name.
-        for member in ("crates/cagents-dictate/src/main.rs", "crates/browser-import/src/lib.rs"):
+        for member in ("crates/cagents-cli/src/lib.rs", "crates/cagents-dictate/src/main.rs", "crates/browser-import/src/lib.rs"):
             with self.subTest(member=member):
                 original = (self.root / member).read_text()
                 malformed = "fn   main( ) { }\n"
@@ -647,12 +647,18 @@ sys.exit({status})
 
     def exercise_included_sources(self, env):
         self.write("Cargo.toml", """[workspace]
-members = [".", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-kit", "crates/cagents-dictate", "crates/browser-import"]
+members = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-kit", "crates/cagents-dictate", "crates/browser-import"]
 [package]
 name = "cagents"
 version = "0.0.0"
 edition = "2024"
 """)
+        self.write("crates/cagents-cli/Cargo.toml", """[package]
+name = "cagents-cli"
+version = "0.0.0"
+edition = "2024"
+""")
+        self.write("crates/cagents-cli/src/lib.rs", "pub fn cli() {}\n")
         self.write("crates/cagents-ui/Cargo.toml", """[package]
 name = "cagents-ui"
 version = "0.0.0"
@@ -702,7 +708,7 @@ include!("../tests/support/iced_tree.rs");
                 path.write_text(original + "fn   malformed( ) { }\n")
                 before = {path: path.read_bytes() for path in self.root.rglob("*.rs")}
                 cargo = subprocess.run(
-                    ["cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-dictate", "-p", "cagents-browser-import"],
+                    ["cargo", "fmt", "--check", "-p", "cagents", "-p", "cagents-cli", "-p", "cagents-host", "-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-dictate", "-p", "cagents-browser-import"],
                     cwd=self.root, env=env,
                     capture_output=True, text=True, timeout=HANG_GUARD,
                 )

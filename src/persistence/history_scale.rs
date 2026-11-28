@@ -4,7 +4,7 @@
 //! writes, and time the store's hot paths at that size when run explicitly:
 //!
 //! ```sh
-//! scripts/cargo-gate test --locked --no-default-features --features ui --lib \
+//! scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --lib \
 //!     persistence::history_scale -- --ignored --nocapture
 //! ```
 use super::*;

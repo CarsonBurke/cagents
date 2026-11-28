@@ -3595,7 +3595,7 @@ pub mod handoff {
 
 /// Explicitly abandon automatic replay while retaining every source descriptor.
 /// Requires a stopped daemon and never replaces a previous abandoned archive.
-pub(crate) fn abandon() -> Result<Abandoned, String> {
+pub fn abandon() -> Result<Abandoned, String> {
     #[cfg(target_os = "macos")]
     let _publication =
         crate::install_guard::reserve_darwin_publication().map_err(|error| error.to_string())?;
@@ -3625,7 +3625,7 @@ pub(crate) fn abandon() -> Result<Abandoned, String> {
 /// An archived checkpoint and the conversation IDs only it recorded, which the
 /// next daemon saves to the agents and panes still showing those chats.
 #[derive(Debug)]
-pub(crate) struct Abandoned {
+pub struct Abandoned {
     pub archive: std::path::PathBuf,
     /// `None` when the checkpoint could not be read.
     pub checkpoint_only: Option<Vec<handoff::CheckpointIdentity>>,

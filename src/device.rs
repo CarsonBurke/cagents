@@ -106,9 +106,9 @@ const MULTIPLEX_RETRY: Duration = Duration::from_secs(300);
 /// answer would hold process exit for `ConnectTimeout` and then log in afresh.
 const MASTER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(crate) const BRIDGE_ABSENT_EXIT: u8 = 69;
+pub const BRIDGE_ABSENT_EXIT: u8 = 69;
 const BRIDGE_ABSENT_MARKER: &str = "cagents daemon bridge: daemon_not_running";
-pub(crate) const BRIDGE_TRANSITION_EXIT: u8 = 75;
+pub const BRIDGE_TRANSITION_EXIT: u8 = 75;
 const BRIDGE_TRANSITION_MARKER: &str = "cagents daemon bridge: daemon_transitioning";
 /// What a device bridge writes to stderr as it starts, before it looks for
 /// its daemon: SSH logged in and ran cagents there, so a device that then
@@ -123,7 +123,7 @@ impl std::fmt::Display for DaemonNotRunning {
     }
 }
 impl std::error::Error for DaemonNotRunning {}
-pub(crate) fn daemon_absent(error: &io::Error) -> bool {
+pub fn daemon_absent(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|error| error.is::<DaemonNotRunning>())
@@ -139,7 +139,7 @@ impl std::fmt::Display for DaemonTransitioning {
 
 impl std::error::Error for DaemonTransitioning {}
 
-pub(crate) fn daemon_transitioning(error: &io::Error) -> bool {
+pub fn daemon_transitioning(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|error| error.is::<DaemonTransitioning>())
@@ -314,12 +314,12 @@ pub(crate) fn existing_daemon_missing() -> bool {
 }
 /// A failed read-only bridge can distinguish a held daemon lease from a CLI
 /// that refused the read-only flag before it could look for a daemon.
-pub(crate) enum RemoteStatusRefusal {
+pub enum RemoteStatusRefusal {
     Transitioning,
     OldCli,
 }
 
-pub(crate) fn remote_status_refusal() -> Option<RemoteStatusRefusal> {
+pub fn remote_status_refusal() -> Option<RemoteStatusRefusal> {
     let failure = selected_transport(true)?.newest_stream()?.failure();
     if failure.daemon_transitioning {
         Some(RemoteStatusRefusal::Transitioning)
@@ -332,16 +332,16 @@ pub(crate) fn remote_status_refusal() -> Option<RemoteStatusRefusal> {
 
 // Best effort: `eprintln!` would panic, ending the bridge before it serves
 // anything, if SSH has already closed stderr.
-pub(crate) fn report_absent_bridge() {
+pub fn report_absent_bridge() {
     use io::Write as _;
     let _ = writeln!(io::stderr().lock(), "{BRIDGE_ABSENT_MARKER}");
 }
-pub(crate) fn report_transitioning_bridge() {
+pub fn report_transitioning_bridge() {
     use io::Write as _;
     let _ = writeln!(io::stderr().lock(), "{BRIDGE_TRANSITION_MARKER}");
 }
 
-pub(crate) fn report_bridge_started() {
+pub fn report_bridge_started() {
     use io::Write as _;
     let _ = writeln!(io::stderr().lock(), "{BRIDGE_STARTED_MARKER}");
 }

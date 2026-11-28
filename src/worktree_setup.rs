@@ -1532,7 +1532,7 @@ mod tests {
     }
 
     // Capability qualification, separate from the ordinary same-group control:
-    // cargo test --locked --no-default-features --features host --lib worktree_setup::tests::copy_preserves_source_group_in_setgid_destination -- --exact --ignored --test-threads=1
+    // cargo test --locked --no-default-features -p cagents --features host --lib worktree_setup::tests::copy_preserves_source_group_in_setgid_destination -- --exact --ignored --test-threads=1
     #[test]
     #[ignore = "requires an assignable distinct supplementary group and setgid/O_TMPFILE inheritance"]
     fn copy_preserves_source_group_in_setgid_destination() {

@@ -259,6 +259,32 @@ print(json.dumps(dict(reason='compiler-artifact',target=dict(name='cagents',kind
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         self.assertNotEqual(status.build_context(self.repo, "origin/main")[2], before_dispatch)
 
+    def test_the_split_cli_is_built_from_its_package_and_its_gh_code_changes_the_key(self):
+        self.invoke()
+        self.finish_builder()
+        old_args = json.loads(self.lines("builds")[0])["args"]
+        self.assertNotIn("cagents-cli", old_args)
+
+        cli = self.repo / "crates/cagents-cli"
+        gh = cli / "src/control/gh.rs"
+        gh.parent.mkdir(parents=True)
+        (cli / "Cargo.toml").write_text('[package]\nname = "cagents-cli"\n')
+        gh.write_text("status execution")
+        self.git("add", ".")
+        self.git("commit", "-qm", "split CLI")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        split_key = status.build_context(self.repo, "origin/main")[2]
+        self.invoke()
+        self.finish_builder()
+        arguments = json.loads(self.lines("builds")[-1])["args"]
+        self.assertEqual(arguments[arguments.index("-p"):arguments.index("--bin")],
+                         ["-p", "cagents-cli"])
+
+        gh.write_text("updated status execution")
+        self.git("commit", "-qam", "change split status execution")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.assertNotEqual(status.build_context(self.repo, "origin/main")[2], split_key)
+
     def test_a_new_main_reads_ci_through_the_earlier_cli_until_its_own_is_built(self):
         self.invoke()
         self.finish_builder()

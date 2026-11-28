@@ -1,7 +1,7 @@
 [workspace]
-members = [".", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-kit", "crates/cagents-dictate", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api"]
-# Existing root build lanes keep their isolated feature graphs.
-default-members = ["."]
+members = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-kit", "crates/cagents-dictate", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api"]
+# A plain Cargo invocation selects the shared library and the CLI.
+default-members = [".", "crates/cagents-cli"]
 resolver = "3"
 
 # Clippy's default lints apply to every workspace crate. The check tasks and
@@ -87,12 +87,6 @@ ui = [
 # The UI crate adds the embedded browser itself; this selects the product
 # identity and browser-only paths in the shared code.
 integrated-browser = ["full", "ui"]
-
-[[bin]]
-name = "cagents"
-path = "src/main.rs"
-test = false
-bench = false
 
 [[example]]
 name = "repair-closed-terminal-owner"
@@ -222,6 +216,9 @@ codegen-units = 1
 [profile.release.package.cagents]
 codegen-units = 16
 
+[profile.release.package.cagents-cli]
+codegen-units = 16
+
 [profile.release.package.cagents-host]
 codegen-units = 16
 
@@ -243,6 +240,9 @@ incremental = true
 # Package overrides are inherited from release and outrank the profile-wide
 # setting, so keep these crates incremental at the same partition size.
 [profile.local.package.cagents]
+codegen-units = 256
+
+[profile.local.package.cagents-cli]
 codegen-units = 256
 
 [profile.local.package.cagents-host]

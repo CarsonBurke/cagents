@@ -1,6 +1,5 @@
-//! Gives the UI executables the checkout's build metadata, as the root
-//! package's `build.rs` does for the CLI and the daemon, so the matched set
-//! states one version. That script explains where the metadata comes from.
+//! Stamps the checkout metadata so this companion reports the same product
+//! version as the CLI. See `crates/cagents-cli/build.rs` for metadata precedence.
 
 // A runtime env watch reruns the script, but its compiled body must also follow
 // the checkout when Cargo shares path-package artifacts across worktrees.

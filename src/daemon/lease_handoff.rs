@@ -21,7 +21,7 @@ static INHERITED_LEASE: OnceLock<io::Result<Mutex<Option<File>>>> = OnceLock::ne
 
 /// Unlike HostLease, this guard never unlinks a socket or explicitly unlocks:
 /// the successor shares its open-file description and must retain the lock.
-pub(crate) struct LeaseHandoff {
+pub struct LeaseHandoff {
     lock: File,
 }
 
@@ -135,8 +135,9 @@ impl LeaseHandoff {
     pub(crate) fn duplicate_for_recovery(&self) -> io::Result<File> {
         self.lock.try_clone()
     }
-    #[cfg(test)]
-    pub(crate) fn wait(paths: &RuntimePaths, expected_pid: u32) -> Result<Self, PlatformError> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn wait(paths: &RuntimePaths, expected_pid: u32) -> Result<Self, PlatformError> {
         Self::wait_cancellable(paths, expected_pid, &AtomicBool::new(false))?
             .ok_or_else(|| io::Error::other("daemon lease wait cancelled").into())
     }
@@ -197,7 +198,7 @@ impl LeaseHandoff {
         Ok(Some(Self { lock }))
     }
 
-    pub(crate) fn inherit(&self, command: &mut Command) -> io::Result<()> {
+    pub fn inherit(&self, command: &mut Command) -> io::Result<()> {
         forward(
             command,
             clone_for_forward(&self.lock)?,
@@ -208,7 +209,7 @@ impl LeaseHandoff {
 
     /// Shells preserve this low descriptor while running the verified
     /// installer; only its explicit daemon commands forward it to fd 199.
-    pub(crate) fn inherit_for_installer(&self, command: &mut Command) -> io::Result<()> {
+    pub fn inherit_for_installer(&self, command: &mut Command) -> io::Result<()> {
         forward(
             command,
             clone_for_forward(&self.lock)?,
@@ -314,7 +315,7 @@ fn inherited_cache() -> io::Result<&'static Mutex<Option<File>>> {
 }
 
 /// Called at CLI startup, before any child can inherit the reserved slot.
-pub(crate) fn initialize_inherited_lease() -> io::Result<()> {
+pub fn initialize_inherited_lease() -> io::Result<()> {
     crate::upgrade::recovery::initialize_inherited()?;
     inherited_cache().map(|_| ())
 }
@@ -338,7 +339,7 @@ pub fn clone_inherited_lease() -> io::Result<Option<File>> {
     inherited().map(|lease| lease.map(|(lock, _)| lock))
 }
 
-pub(crate) fn has_inherited_lease() -> io::Result<bool> {
+pub fn has_inherited_lease() -> io::Result<bool> {
     Ok(inherited_cache()?
         .lock()
         .map_err(|_| io::Error::other("daemon startup reservation is unavailable"))?
@@ -347,7 +348,7 @@ pub(crate) fn has_inherited_lease() -> io::Result<bool> {
 
 /// Forward only the ordinary daemon reservation. Maintenance and downgrade
 /// helpers use this path and must never receive update recovery authority.
-pub(crate) fn inherit_daemon_lease(command: &mut Command) -> io::Result<()> {
+pub fn inherit_daemon_lease(command: &mut Command) -> io::Result<()> {
     crate::upgrade::recovery::initialize_inherited()?;
     command.env_remove(crate::upgrade::recovery::RECOVERY_FD_ENV);
     if let Some((lock, inherited_slot)) = inherited()? {

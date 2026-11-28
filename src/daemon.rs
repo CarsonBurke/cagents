@@ -14,7 +14,7 @@ pub use crate::pinned_process::{PeerCredentials, peer_credentials};
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod codex_temp;
 pub mod holder_registry;
-pub(crate) mod hosting;
+pub mod hosting;
 pub mod lease_handoff;
 #[cfg(feature = "host")]
 pub mod lost_processes;
@@ -41,14 +41,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "test-support"))]
 use std::{
     fs::DirBuilder,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+};
+
+#[cfg(feature = "host")]
+use std::{
     io::{Read, Write},
-    os::unix::{
-        fs::{DirBuilderExt, PermissionsExt},
-        net::{UnixListener, UnixStream},
-    },
+    os::unix::net::{UnixListener, UnixStream},
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, AtomicI32, Ordering},
@@ -57,17 +59,23 @@ use std::{
 };
 
 use serde::Deserialize;
-#[cfg(any(feature = "host", target_os = "macos"))]
+#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::model::{BootId, HostSessionProof};
 use crate::{instance, terminal_ipc::SOCKET_FILE_NAME};
 
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "test-support"))]
 const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 // Development seeding opens the daemon lock too, outside the host build.
-#[cfg(any(feature = "host", test, debug_assertions, feature = "development"))]
+#[cfg(any(
+    feature = "host",
+    test,
+    debug_assertions,
+    feature = "development",
+    feature = "test-support"
+))]
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const O_NOFOLLOW: c_int = libc::O_NOFOLLOW;
 // Validate the opened descriptor without blocking on an invalid special file.
@@ -224,7 +232,7 @@ pub enum PlatformError {
     #[error("runtime path {path:?} is not owned by the current user")]
     WrongRuntimeOwner { path: PathBuf },
     #[error("runtime path {path:?} is not a real directory")]
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "test-support"))]
     UnsafeRuntimeDirectory { path: PathBuf },
     #[error("daemon lock path {path:?} is not a regular file")]
     UnsafeLockPath { path: PathBuf },
@@ -350,12 +358,12 @@ pub struct HostLease {
 }
 
 impl HostLease {
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "test-support"))]
     pub fn acquire(paths: &RuntimePaths, proof: &HostSessionProof) -> Result<Self, PlatformError> {
         Self::acquire_with_handoff(paths, proof, None)
     }
 
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "test-support"))]
     pub fn acquire_with_handoff(
         paths: &RuntimePaths,
         proof: &HostSessionProof,
@@ -364,7 +372,7 @@ impl HostLease {
         Self::acquire_before_owner_write(paths, proof, inherited, |_, _| Ok(()))
     }
 
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "test-support"))]
     pub(crate) fn acquire_before_owner_write(
         paths: &RuntimePaths,
         proof: &HostSessionProof,
@@ -423,7 +431,7 @@ impl HostLease {
         Self::is_lock_held(&paths.lock)
     }
 
-    pub(crate) fn is_held_at(socket: &Path) -> Result<bool, PlatformError> {
+    pub fn is_held_at(socket: &Path) -> Result<bool, PlatformError> {
         Self::is_lock_held(&socket.with_file_name("cagentsd.lock"))
     }
 
@@ -581,7 +589,7 @@ impl HostLease {
 /// Independent open descriptions serialize store work with inherited lease
 /// adoption. Startup holds this only until its live PID has been published;
 /// maintenance holds it until the store operation has finished.
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "test-support"))]
 fn store_maintenance_guard(
     paths: &RuntimePaths,
 ) -> Result<crate::instance::OwnedLock, PlatformError> {
@@ -637,14 +645,14 @@ impl Drop for HostLease {
     }
 }
 
-#[cfg(any(feature = "host", target_os = "macos"))]
+#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
 #[derive(Serialize)]
 struct LockMetadata<'a> {
     pid: u32,
     proof: &'a HostSessionProof,
 }
 
-#[cfg(any(feature = "host", target_os = "macos"))]
+#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
 pub(crate) fn lock_owner_bytes(pid: u32, proof: &HostSessionProof) -> io::Result<Vec<u8>> {
     let mut record = serde_json::to_vec(&LockMetadata { pid, proof })?;
     record.push(b'\n');
@@ -653,7 +661,7 @@ pub(crate) fn lock_owner_bytes(pid: u32, proof: &HostSessionProof) -> io::Result
 
 /// Keep the inode and the single JSON record legacy readers expect. If the
 /// writer dies after truncation, the file contains a prefix of these bytes.
-#[cfg(any(feature = "host", target_os = "macos"))]
+#[cfg(any(feature = "host", target_os = "macos", feature = "test-support"))]
 pub(crate) fn write_lock_owner_bytes(lock: &File, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
 
@@ -670,7 +678,7 @@ struct StoredLockMetadata {
 /// Distinguish a live daemon process from an updater's retained reservation.
 /// A successful handshake establishes serving readiness separately; a live
 /// process still holding the recorded descriptor can be starting or stopping.
-pub(crate) fn daemon_process_alive_at(paths: &RuntimePaths) -> Result<bool, PlatformError> {
+pub fn daemon_process_alive_at(paths: &RuntimePaths) -> Result<bool, PlatformError> {
     if !HostLease::is_held(paths)? {
         return Ok(false);
     }
@@ -770,12 +778,12 @@ pub fn lease_owner(lock_path: &Path, proof: &HostSessionProof) -> Result<u32, Pl
 
 /// Pin the authenticated serving owner before requesting shutdown. The pidfd
 /// survives lease release and cannot follow a replacement or a reused PID.
-pub(crate) struct ShutdownTarget {
+pub struct ShutdownTarget {
     process: PinnedProcess,
 }
 
 impl ShutdownTarget {
-    pub(crate) fn pin(socket: &Path, proof: &HostSessionProof) -> Result<Self, PlatformError> {
+    pub fn pin(socket: &Path, proof: &HostSessionProof) -> Result<Self, PlatformError> {
         let (_, process) = lease_owner_process(&socket.with_file_name("cagentsd.lock"), proof)?;
         Ok(Self { process })
     }
@@ -792,7 +800,7 @@ impl ShutdownTarget {
         Ok(daemon_pidfd_from_lock(lock, paths)?.map(|process| Self { process }))
     }
 
-    pub(crate) fn wait(&self, timeout: std::time::Duration) -> io::Result<bool> {
+    pub fn wait(&self, timeout: std::time::Duration) -> io::Result<bool> {
         self.process.wait_for_exit(timeout)
     }
 
@@ -848,9 +856,7 @@ pub(crate) fn lease_owner_process(
 /// opened before `/proc` validation, so PID reuse cannot redirect the signal
 /// after the lock owner has been authenticated, and the wait cannot be
 /// satisfied by a replacement that took over the lease in the meantime.
-pub(crate) fn terminate_daemon_from_lock(
-    timeout: std::time::Duration,
-) -> Result<bool, PlatformError> {
+pub fn terminate_daemon_from_lock(timeout: std::time::Duration) -> Result<bool, PlatformError> {
     terminate_daemon_at(&RuntimePaths::discover()?, timeout)
 }
 
@@ -1094,7 +1100,7 @@ fn open_validated_pidfd(lock: &File, pid: u32) -> io::Result<PinnedProcess> {
     Ok(process)
 }
 
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "test-support"))]
 fn prepare_runtime_directory(path: &Path) -> Result<(), PlatformError> {
     match fs::symlink_metadata(path) {
         Ok(_) => {}
@@ -1112,7 +1118,7 @@ fn prepare_runtime_directory(path: &Path) -> Result<(), PlatformError> {
     validate_runtime_directory(path, &fs::symlink_metadata(path)?, effective_uid)
 }
 
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "test-support"))]
 fn validate_runtime_directory(
     path: &Path,
     metadata: &fs::Metadata,

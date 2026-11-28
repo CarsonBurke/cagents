@@ -36,6 +36,11 @@ UNUSABLE_BINARY = {errno.ENOEXEC, errno.EACCES, errno.ELIBBAD}
 DEFAULT_SOURCE = "refs/remotes/origin/main"
 # Cache the status implementation, not every unrelated change to the app.
 BUILD_INPUTS = ["src/github*", "src/control/gh.rs", "src/control.rs", "src/modules.rs",
+                "src/control/grammar.rs", "src/control/grammar/gh.rs",
+                "crates/cagents-cli/Cargo.toml",
+                "crates/cagents-cli/build.rs", "crates/cagents-cli/src/lib.rs",
+                "crates/cagents-cli/src/main.rs", "crates/cagents-cli/src/control.rs",
+                "crates/cagents-cli/src/control/gh.rs", "build/*.rs",
                 "src/secure_file.rs", "src/process*", "src/instance*",
                 "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain*", "mise.toml"]
 
@@ -175,7 +180,8 @@ def build_context(root, source_ref):
                    source_ref + "^{commit}").decode().strip()
     # ls-files-style path globs also include nested GitHub/process modules.
     files = git(root, "ls-tree", "-r", "-z", revision, "--", "src", "Cargo.toml",
-                "Cargo.lock", "build.rs", "rust-toolchain.toml", "rust-toolchain", "mise.toml")
+                "Cargo.lock", "build.rs", "build", "crates/cagents-cli",
+                "rust-toolchain.toml", "rust-toolchain", "mise.toml")
     relevant = [entry for entry in files.split(b"\0") if entry and any(
         fnmatch.fnmatchcase(os.fsdecode(entry.split(b"\t", 1)[1]), pattern)
         for pattern in BUILD_INPUTS)]
@@ -211,8 +217,10 @@ def build(common, revision, key, main):
                           or git(source, "status", "--porcelain").strip()):
                         raise OSError("Build snapshot changed; it was preserved")
                     command = [str(source / "scripts/cargo-gate"), "build", "--locked",
-                               "--no-default-features", "--bin", "cagents",
-                               "--message-format=json-render-diagnostics"]
+                               "--no-default-features"]
+                    if (source / "crates/cagents-cli/Cargo.toml").is_file():
+                        command += ["-p", "cagents-cli"]
+                    command += ["--bin", "cagents", "--message-format=json-render-diagnostics"]
                     artifacts = CargoArtifacts()
                     with subprocess.Popen(command, cwd=source, stdout=subprocess.PIPE,
                                           stderr=log, text=True, pass_fds=(build_flight,)) as child:

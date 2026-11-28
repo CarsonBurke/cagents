@@ -58,7 +58,7 @@ struct Receipt {
 /// The inner installer publishes routing before switching `current`, while
 /// the coordinator still holds the exact old UI executable path. This is not
 /// a success receipt: shell status independently decides transaction success.
-pub(crate) fn record_deferred(stage: Option<(&Path, &Path)>) -> io::Result<()> {
+pub fn record_deferred(stage: Option<(&Path, &Path)>) -> io::Result<()> {
     if let Some((prefix, version_root)) = stage {
         crate::instance::validate_stage_guard()?;
         record_staged_owner(prefix, version_root)?;
@@ -135,7 +135,7 @@ impl ResultPipe {
 /// Installer assets and authority are scoped to the update transaction. A
 /// long-lived process must not pass stale paths or an unbacked FD marker to
 /// hosted terminals and their future installer invocations.
-pub(crate) fn sanitize_child_environment(command: &mut Command) {
+pub fn sanitize_child_environment(command: &mut Command) {
     for name in [
         crate::instance::INSTALL_GUARD_ENV,
         crate::instance::DAEMON_FENCE_ENV,
@@ -201,7 +201,7 @@ impl Drop for Signals {
     }
 }
 
-pub(crate) enum InstallMode {
+pub enum InstallMode {
     Replace,
     Stage,
     Publish,
@@ -325,7 +325,7 @@ pub(crate) fn inherited_darwin_publication() -> io::Result<Option<(File, i32)>> 
     Ok(Some((file, fd)))
 }
 
-pub(crate) fn verify_publication() -> io::Result<()> {
+pub fn verify_publication() -> io::Result<()> {
     crate::instance::validate_install_guard()?;
     #[cfg(target_os = "macos")]
     {
@@ -337,7 +337,7 @@ pub(crate) fn verify_publication() -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn run(
+pub fn run(
     prefix: &Path,
     installer: &Path,
     arguments: &[OsString],
@@ -661,7 +661,7 @@ fn record_staged_owner(prefix: &Path, version_root: &Path) -> io::Result<()> {
 /// and marker is kept. With no runtime owner nothing can be routed, and any
 /// complete tree of this installation other than an unverified candidate may
 /// be served.
-pub(crate) fn select_staged(
+pub fn select_staged(
     prefix: &Path,
     version_root: &Path,
     expected_current: &Path,
@@ -936,7 +936,7 @@ impl Drop for CurrentExchange {
 
 /// A launch can print snapshots or show a notice while an approved update runs.
 #[cfg(target_os = "macos")]
-pub(crate) enum ReadyLaunch<'a> {
+pub enum ReadyLaunch<'a> {
     Terminal(&'a mut dyn FnMut(&str)),
     Window(&'a mut dyn FnMut()),
 }
@@ -953,7 +953,7 @@ pub(crate) fn allows_darwin_update_resume() -> bool {
 /// identifies that exact daemon or matching live windows as the runtime owner.
 /// Recovery can restart only their matched daemon under the launch fence; the
 /// marker conveys no authority to stop a daemon, close windows or replace files.
-pub(crate) fn staged_owner_bin(
+pub fn staged_owner_bin(
     executable: &Path,
     recover: bool,
     #[cfg(target_os = "macos")] ready_launch: Option<ReadyLaunch<'_>>,
@@ -1111,7 +1111,7 @@ fn installed_version_root(executable: &Path) -> Option<&Path> {
 /// Resolve the live, matched CLI for a scoped Agent command on an installation
 /// that selected its legacy staged build early. This route only connects to
 /// an existing daemon. A staged marker alone authorizes no delegation.
-pub(crate) fn staged_agent_owner_cli(executable: &Path) -> io::Result<Option<std::path::PathBuf>> {
+pub fn staged_agent_owner_cli(executable: &Path) -> io::Result<Option<std::path::PathBuf>> {
     let Some(root) = installed_version_root(executable) else {
         return Ok(None);
     };

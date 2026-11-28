@@ -91,7 +91,7 @@ manifest_version() {
 
 if [[ -z $VERSION ]]; then
     VERSION=$(manifest_version < "$ROOT_DIR/Cargo.toml")
-    for manifest in crates/cagents-host/Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml \
+    for manifest in crates/cagents-cli/Cargo.toml crates/cagents-host/Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml \
         crates/cagents-dictate/Cargo.toml; do
         [[ -f $ROOT_DIR/$manifest ]] || continue
         [[ $(manifest_version < "$ROOT_DIR/$manifest") == "$VERSION" ]] \
@@ -112,10 +112,12 @@ if checkout_git cat-file -e "$SOURCE_COMMIT:crates/cagents-dictate/Cargo.toml" 2
     DICTATE=1
     manifests+=(crates/cagents-dictate/Cargo.toml)
 fi
-# The daemon carries the product version once it is its own package.
-if checkout_git cat-file -e "$SOURCE_COMMIT:crates/cagents-host/Cargo.toml" 2>/dev/null; then
-    manifests+=(crates/cagents-host/Cargo.toml)
-fi
+# The daemon and CLI carry the product version once split into packages.
+for manifest in crates/cagents-host/Cargo.toml crates/cagents-cli/Cargo.toml; do
+    if checkout_git cat-file -e "$SOURCE_COMMIT:$manifest" 2>/dev/null; then
+        manifests+=("$manifest")
+    fi
+done
 # Ceditor's version stamp was introduced with the bundled editor layout.
 BUNDLED_EDITOR=0
 if checkout_git cat-file -e "$SOURCE_COMMIT:crates/ceditor/build.rs" 2>/dev/null; then

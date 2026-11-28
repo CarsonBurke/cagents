@@ -980,7 +980,7 @@ def as_printed(stored: Any, printed: Any) -> Any:
 
 
 # What a compact listing row leaves out as saying nothing (is_blank in
-# src/control/fields.rs). False is left out too, but 0 == False in Python,
+# crates/cagents-cli/src/control/fields.rs). False is left out too, but 0 == False in Python,
 # and no projected session field is a flag.
 BLANK = (None, "", [], {})
 

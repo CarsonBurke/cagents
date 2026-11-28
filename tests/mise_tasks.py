@@ -24,9 +24,9 @@ SCRIPT = re.compile(r"\bscripts/[A-Za-z0-9_.-]+")
 LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "browser": {"browser-protocol-fixture"}, "editor": set(),
          "dictate": {"engine"}}
 # The application and its widget kit are packages of their own; the UI lanes
-# select both, and `ui` the shared library with them. No packages means the
-# root's default member.
-PACKAGES = {"cli": set(), "host": {"cagents", "cagents-host"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit"},
+# select both, and `ui` the shared library with them. The CLI and host also
+# select the shared library tests in their own lanes.
+PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-host"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit"},
             "browser": {"cagents-ui", "cagents-ui-kit"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
@@ -324,8 +324,10 @@ class Behavior(unittest.TestCase):
         self.log.unlink()
         self.assertEqual(self.mise_run("test:cli", "--", "--test", "cli", clippy=1).returncode, 1)
         self.assertEqual(self.calls(), [
-            ["cargo-lane", "test", "--locked", "--no-default-features", "--test", "cli"],
-            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--lib", "--bins", "--examples"],
+            ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-cli",
+             "--test", "cli"],
+            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package",
+             "cagents-cli", "--lib", "--bins", "--examples"],
         ])
 
     def test_lane_arguments_without_the_separator_are_refused_before_anything_runs(self):

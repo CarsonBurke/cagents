@@ -367,7 +367,7 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                     ui = [] if variant == "browserless" else ["--features", "integrated-browser"]
                     message = ["--message-format=json-render-diagnostics"]
                     expected = [
-                        common + defaults + ["--bin", "cagents"] + message,
+                        common + defaults + ["-p", "cagents-cli", "--bin", "cagents"] + message,
                         common + defaults + ["-p", "cagents-host", "--bin", "cagentsd"] + message,
                         common + ["-p", "cagents-ui"] + ui + ["--bin", "cagents-ui"] + message,
                         common + ["-p", "cagents-dictate", "--features", "engine",
@@ -376,6 +376,10 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                     if variant == "full":
                         expected.append(common + ["--package", "ceditor", "--bin", "ceditor"] + message)
                     self.assertEqual(self.builds(), expected)
+                    tree, = (args for args in self.events("cargo") if args[0] == "tree")
+                    packages = [tree[i + 1] for i, option in enumerate(tree) if option == "-p"]
+                    self.assertEqual(packages, ["cagents-cli", "cagents-host", "cagents-ui", "cagents-dictate"]
+                                     + (["ceditor"] if variant == "full" else []))
                     for path, original in self.decoys.items():
                         self.assertEqual(path.read_bytes(), original)
 

@@ -1017,7 +1017,7 @@ pub fn checkout_branch(repository: &Path, checkout: &Path) -> Option<String> {
 
 /// A linked checkout can be absent while Git still holds its administrative
 /// directory. The back pointer identifies its exact location until Git prunes it.
-pub(crate) fn registered_linked_worktree(repository: &Path, checkout: &Path) -> Option<PathBuf> {
+pub fn registered_linked_worktree(repository: &Path, checkout: &Path) -> Option<PathBuf> {
     let marker = checkout.join(".git");
     std::fs::read_dir(repository.join("worktrees"))
         .ok()?

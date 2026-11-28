@@ -75,7 +75,7 @@ done | head -n 1)
 # added: the build's log goes a level deeper, so as not to measure itself.
 build() {
     # Outside the fixture's environment: the build is the user's own.
-    (cd "$project" && scripts/cargo-gate check --locked --no-default-features --bin cagents) \
+    (cd "$project" && scripts/cargo-gate check --locked --no-default-features -p cagents-cli --bin cagents) \
         >"$root/logs/build.log" 2>&1 || {
         tail -n 20 "$root/logs/build.log" >&2
         printf '%s\n' 'The fixture build failed' >&2
@@ -92,7 +92,7 @@ printf 'building for %s s\n' "$seconds"
 measurer=$!
 checks=0
 while kill -0 "$measurer" 2>/dev/null; do
-    touch "$project/src/main.rs"
+    touch "$project/crates/cagents-cli/src/main.rs"
     build
     checks=$((checks + 1))
 done

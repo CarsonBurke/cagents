@@ -1059,10 +1059,10 @@ fn continuity_matches(
     }
 }
 
-pub(crate) fn validate_file(path: &Path) -> Result<(), UpdateError> {
+pub fn validate_file(path: &Path) -> Result<(), UpdateError> {
     Census::load(path).map(|_| ())
 }
-pub(crate) fn capture_file_with_candidate(
+pub fn capture_file_with_candidate(
     output: &Path,
     candidate_cli: Option<&Path>,
 ) -> Result<(), UpdateError> {
@@ -1718,7 +1718,7 @@ fn pending_required(
 /// Preserve the original installer census before reporting a target-only
 /// recovery. The command names the complete retained target, never a temporary
 /// coordinator or the old `current` executable.
-pub(crate) fn verify_file_with_candidate(
+pub fn verify_file_with_candidate(
     census: &Path,
     outcome: &Path,
     candidate_cli: Option<&Path>,
@@ -1755,7 +1755,7 @@ pub(crate) fn verify_file_with_candidate(
 /// One verifier run, as `verify-update-census` performs it. Every inventory
 /// fence shares one [`VERIFIER_BUSY_PATIENCE`] deadline, so a busy daemon
 /// cannot keep the run from writing its receipt within [`VERIFIER_LIMIT`].
-pub(crate) fn verify_file(
+pub fn verify_file(
     census: &Path,
     outcome: &Path,
     inspect: bool,
@@ -1831,7 +1831,7 @@ fn verify_file_within(
 /// CLI, including when the coordinator predates its wire protocol. Its census
 /// reads, retirement fences and refreshed census share one busy patience, as
 /// in [`verify_file`].
-pub(crate) fn verify_file_retiring(
+pub fn verify_file_retiring(
     census: &Path,
     outcome: &Path,
     allow_absent: bool,

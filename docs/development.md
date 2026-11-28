@@ -182,7 +182,11 @@ enabled. See [Daemon and upgrades](daemon.md#development-instance).
 ## Feature boundaries
 
 The CLI, UI client, and terminal host have separate Cargo feature boundaries.
-The root `cagents` package is the shared library with the `cagents` binary.
+The root `cagents` package is the shared library. The `cagents-cli` package in
+`crates/cagents-cli` owns command execution, output, and the `cagents` binary.
+It depends on the shared command grammar and control client. The UI uses the
+same grammar to interpret commands in transcripts. In a gated build, editing a CLI
+handler rebuilds the CLI package without invalidating the shared library or UI.
 The daemon (`crates/cagents-host/src/host`) and the `cagentsd` binary are the
 `cagents-host` package in `crates/cagents-host`, which depends on the shared
 library's `host` feature; inside it `crate::chat` and the like name the shared
@@ -259,7 +263,8 @@ library as the daemon ships it. The integrated-browser lane compiles the
 application's tests too, so a test that uses a browserless-only fixture must be
 gated like that fixture.
 Each task runs one `scripts/cargo-gate clippy --locked` command with its lane's
-features; `mise.toml` defines the lanes once. The `host` lane selects the
+features. `mise.toml` defines the lanes once. The CLI lane selects
+`--package cagents --package cagents-cli`. The `host` lane selects the
 shared library and the daemon,
 `--package cagents --package cagents-host --features cagents/host`. The `ui` lane selects both packages,
 `--package cagents --package cagents-ui --package cagents-ui-kit --features cagents/ui`,
@@ -305,7 +310,7 @@ no check. On fw16 this check took about 20 s to compile where the slot had
 checked before and 70 to 95 s where it had not, after a narrowed UI test build
 of about 3 minutes, and it waits for its own build slot. It does not check the
 test targets the narrowed run skipped, so before review still run the lane's
-check, or its tests with every target. `scripts/cargo-gate check --features ui`
+check, or its tests with every target. `scripts/cargo-gate check -p cagents --features ui`
 without `--package cagents-ui` checks only the shared library, not the
 application; `mise run check:ui` checks the shared library, the kit and the
 application.
@@ -314,9 +319,7 @@ Changes to ceditor, to the kit, or to shared UI, editor, or notification public
 contracts also require the standalone editor check above. It is the lane that
 lints the kit as it ships: the application's tests enable the kit's
 `test-support` feature, and Cargo unifies it into every build `check:ui`
-makes. The workspace's
-`default-members = ["."]` selects only cagents: a command without `-p` builds
-neither the application nor the downstream ceditor binary. Select the
+makes. The workspace defaults select the shared library and CLI. Select the
 application with `-p cagents-ui`, and run the ceditor check separately from the
 CLI, host, and UI checks.
 
@@ -327,7 +330,7 @@ that isolation. Build a matched browserless release as three feature-disjoint
 targets:
 
 ```sh
-scripts/cargo-gate build --locked --release --no-default-features --bin cagents
+scripts/cargo-gate build --locked --release --no-default-features -p cagents-cli --bin cagents
 scripts/cargo-gate build --locked --release --no-default-features -p cagents-host --bin cagentsd
 scripts/cargo-gate build --locked --release -p cagents-ui --bin cagents-ui
 ```
@@ -1486,8 +1489,9 @@ starts gets the caller's stamp back through a Cargo runner, unless Cargo
 already has a runner configured, so a bare Cargo it starts reads its own
 checkout. Gated and bare Cargo commands sharing one build directory, such as
 an editor's `cargo check` beside gated builds on the same host, rerun
-`build.rs` and recompile `cagents` each time they alternate. Without the gate, `build.rs` reads the checkout's
-Git state and reruns, recompiling `cagents`, only when the stamp could change.
+the executable package's build script each time they alternate. Without the
+gate, that script reads the checkout's Git state and reruns when its stamp
+could change.
 It watches this checkout's `HEAD` and `HEAD` reflog. While the checkout is
 clean it also watches the compiled sources (`src`, `crates`, `vendor`,
 `assets`, `packaging`, `fixtures`, `tests/fixtures`, the manifest, lockfile,
@@ -1824,7 +1828,7 @@ empty harnesses. The host-only terminal workload example is also skipped outside
 its lane. Cover the boundaries a change touches:
 
 ```sh
-mise run test:cli     # scripts/cargo-gate test --locked --no-default-features --all-targets
+mise run test:cli     # scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-cli --all-targets
 mise run test:host    # ... -p cagents -p cagents-host --features cagents/host --all-targets
 mise run test:ui      # ... --features cagents/ui, with both packages, --all-targets
 mise run test         # all three, in order
@@ -1947,7 +1951,9 @@ mise run test:ui -- --test session_restore_contract
 
 For focused library tests, `scripts/test-lib` builds one lane's library test
 harness and runs exactly the tests you name, through one `scripts/cargo-gate test`
-command. The `host` lane runs the daemon's tests (`-p cagents-host`), and
+command. The `cli` lane runs the execution tests (`-p cagents-cli`) and
+`shared-cli` runs the shared library's tests without host or UI features.
+The `host` lane runs the daemon's tests (`-p cagents-host`), and
 `shared-host` the shared library's tests under `--features host`. The `ui` lane
 runs the application's tests (`-p cagents-ui`), `ui-kit`
 the widgets' and views' tests (`-p cagents-ui-kit`);
@@ -1956,7 +1962,8 @@ runs the application's tests with the integrated browser, which is the only
 lane that compiles its `browser::` modules:
 
 ```sh
-scripts/test-lib cli search_match::tests::overlapping_occurrences_keep_the_best_boundary_rank
+scripts/test-lib cli --prefix control::completions::
+scripts/test-lib shared-cli search_match::tests::overlapping_occurrences_keep_the_best_boundary_rank
 scripts/test-lib host --prefix host::agent_execution:: --test-threads 1
 scripts/test-lib shared-host --prefix terminal::
 scripts/test-lib ui --profile dev-runtime --prefix app::chat_ui::
@@ -2122,7 +2129,7 @@ uninhabited renderer. Retain validation through the UI's concrete renderer when
 changing the tree contract or UI integration:
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features --features ui --test iced_tree_reconciliation
+scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --test iced_tree_reconciliation
 ```
 
 The vendored cosmic-text `wrapped_ellipsis` regressions run through the workspace
@@ -2139,7 +2146,7 @@ library-suite run does not also create and mutate that filesystem fixture.
 mutations or pathspec handling, include its explicit target:
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features --features host --test repository_scale_contract
+scripts/cargo-gate test --locked --no-default-features -p cagents --features host --test repository_scale_contract
 ```
 
 The fixture retains its disk-backed private namespace, subprocess deadline and
@@ -2928,7 +2935,7 @@ check does not prove an image is safe. Prefer fixture accounts to masking.
 Repeatable upgrade-policy checks:
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features --test installer_lifecycle_contract
+mise run test:cli -- --test installer_lifecycle_contract
 scripts/smoke-package-upgrades
 ```
 

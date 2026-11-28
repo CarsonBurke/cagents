@@ -1114,7 +1114,7 @@ build_products() {
     "$@" "$root/scripts/cargo-gate" exec --hold sh -ec '
         lane=$1
         shift
-        "$lane" --allow-warnings build --locked --profile dev-runtime --no-default-features --features development --bin cagents
+        "$lane" --allow-warnings build --locked --profile dev-runtime --no-default-features -p cagents-cli --features development --bin cagents
         "$lane" --allow-warnings build --locked --profile dev-runtime --no-default-features -p cagents-host --features development --bin cagentsd
         "$lane" --allow-warnings build --locked --profile dev-runtime $1 --bin cagents-ui
         if [ -n "$4" ]; then
@@ -1295,7 +1295,7 @@ instance_cli_path() {
     find_products
     if [ ! -x "$products/cagents" ]; then
         "$root/scripts/cargo-gate" build --locked --profile dev-runtime --no-default-features \
-            --features development --bin cagents >&2
+            -p cagents-cli --features development --bin cagents >&2
     fi
     printf '%s\n' "$products/cagents"
 }

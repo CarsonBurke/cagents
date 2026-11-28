@@ -700,10 +700,7 @@ pub fn stage_validated(
 
 /// Thread-local, private real storage. Provider regressions exercise the same
 /// public APIs without changing XDG variables or another test's device.
-#[cfg(all(
-    any(test, feature = "test-support"),
-    any(feature = "ui", feature = "host")
-))]
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn with_test_image<T>(test: impl FnOnce(Attachment) -> T) -> T {
     let directory = tempfile::tempdir().unwrap();
@@ -723,10 +720,7 @@ pub fn with_test_image<T>(test: impl FnOnce(Attachment) -> T) -> T {
     test(attachment)
 }
 
-#[cfg(all(
-    any(test, feature = "test-support"),
-    any(feature = "ui", feature = "host")
-))]
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn test_image(name: &str) -> Attachment {
     let bytes = fixture_bytes(name);
@@ -736,21 +730,17 @@ pub fn test_image(name: &str) -> Attachment {
         .unwrap()
 }
 
-#[cfg(all(
-    any(test, feature = "test-support"),
-    any(feature = "ui", feature = "host")
-))]
+#[cfg(any(test, feature = "test-support"))]
 fn fixture_bytes(name: &str) -> Vec<u8> {
-    use image::ImageEncoder;
     let hash = Sha256::digest(name.as_bytes());
     let mut bytes = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut bytes)
-        .write_image(
-            &[hash[0], hash[1], hash[2], 255],
-            1,
-            1,
-            image::ExtendedColorType::Rgba8,
-        )
+    let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(&[hash[0], hash[1], hash[2], 255])
         .unwrap();
     bytes
 }

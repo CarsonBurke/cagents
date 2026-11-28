@@ -220,11 +220,11 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
     # Override config build.target with the validated native release target and
     # use Cargo's exact executable paths, including configured output layouts.
     if [ "$VARIANT" = browserless ]; then
-        CLI_BINARY=$(build_target cagents --no-default-features --bin cagents)
+        CLI_BINARY=$(build_target cagents --no-default-features -p cagents-cli --bin cagents)
         HOST_BINARY=$(build_target cagentsd --no-default-features -p cagents-host --bin cagentsd)
         UI_BINARY=$(build_target cagents-ui -p cagents-ui --bin cagents-ui)
     else
-        CLI_BINARY=$(build_target cagents --bin cagents)
+        CLI_BINARY=$(build_target cagents -p cagents-cli --bin cagents)
         HOST_BINARY=$(build_target cagentsd -p cagents-host --bin cagentsd)
         UI_BINARY=$(build_target cagents-ui -p cagents-ui --features integrated-browser --bin cagents-ui)
     fi
@@ -261,8 +261,8 @@ if [ "$ARCHIVE_ONLY" = 0 ] && [ -z "$PACKAGE_STAGE" ]; then
     if [ "$VARIANT" = browserless ]; then
         RESOLVED_PACKAGE_IDS=$(
             cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --locked \
-                -p cagents -p cagents-ui -p cagents-dictate --no-default-features \
-                --features cagents/host,cagents-dictate/engine \
+                -p cagents-cli -p cagents-host -p cagents-ui -p cagents-dictate --no-default-features \
+                --features cagents-dictate/engine \
                 --edges normal --prefix none |
                 sed -e 's/ (\*)$//' -e '/^$/d' |
                 LC_ALL=C sort -u |
@@ -271,8 +271,8 @@ if [ "$ARCHIVE_ONLY" = 0 ] && [ -z "$PACKAGE_STAGE" ]; then
     else
         RESOLVED_PACKAGE_IDS=$(
             cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --locked \
-                -p cagents -p cagents-ui -p cagents-dictate -p ceditor \
-                --features cagents/host,cagents-ui/integrated-browser,cagents-dictate/engine \
+                -p cagents-cli -p cagents-host -p cagents-ui -p cagents-dictate -p ceditor \
+                --features cagents-ui/integrated-browser,cagents-dictate/engine \
                 --edges normal --prefix none |
                 sed -e 's/ (\*)$//' -e '/^$/d' |
                 LC_ALL=C sort -u |

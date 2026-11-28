@@ -39,11 +39,11 @@ pub(super) const MAX_ANCESTORS: usize = 1024;
 /// that started a development instance; see the module documentation.
 pub(crate) const HOSTED_BY_ENV: &str = "CAGENTS_DEVELOPMENT_HOSTED_BY";
 
-pub(crate) const LIFECYCLE_REFUSAL: &str = "Daemon lifecycle commands require your own terminal; hosted sessions cannot start, stop or upgrade the daemon";
+pub const LIFECYCLE_REFUSAL: &str = "Daemon lifecycle commands require your own terminal; hosted sessions cannot start, stop or upgrade the daemon";
 
 /// Why a hosted session may not stop the selected daemon.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
+pub enum Refusal {
     /// A production CLI addresses the person's production daemon.
     Production,
     /// The daemon hosts this session or one it descends from.
@@ -55,7 +55,7 @@ pub(crate) enum Refusal {
 }
 
 impl Refusal {
-    pub(crate) fn message(&self) -> String {
+    pub fn message(&self) -> String {
         match self {
             Self::Production => LIFECYCLE_REFUSAL.into(),
             Self::HostsCaller => "This development daemon hosts this session or a session it was started from, so stopping it would end them".into(),
@@ -69,7 +69,7 @@ impl Refusal {
 
 /// Decides whether this hosted process may stop the daemon its environment
 /// selects. `None` allows it.
-pub(crate) fn stop_refusal() -> Option<Refusal> {
+pub fn stop_refusal() -> Option<Refusal> {
     if !instance::IS_DEVELOPMENT {
         return Some(Refusal::Production);
     }
@@ -211,7 +211,7 @@ fn daemon_runtime_directories(environment: &[u8]) -> Option<Vec<PathBuf>> {
     Some(directories)
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 fn proc_root() -> PathBuf {
     PathBuf::from("/proc")
 }
@@ -219,22 +219,27 @@ fn proc_root() -> PathBuf {
 /// Process-tree fixtures for this process. A test that stops a daemon must
 /// never let the real tree decide, which differs between a hosted terminal
 /// and the build host.
-#[cfg(test)]
-pub(crate) static TEST_PROC_ROOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub static TEST_PROC_ROOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn proc_root() -> PathBuf {
-    TEST_PROC_ROOT
-        .lock()
-        .unwrap()
-        .clone()
-        .expect("a test reaching the hosted stop check must choose its process tree")
+    if crate::test_binary::is_test_binary() {
+        return TEST_PROC_ROOT
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("a test reaching the hosted stop check must choose its process tree");
+    }
+    PathBuf::from("/proc")
 }
 
 /// A fake `/proc` in which `self`, process 40, runs below a host whose
 /// environment selects `runtime` and, optionally, a development instance.
-#[cfg(test)]
-pub(crate) fn fake_process_tree(root: &Path, runtime: &Path, instance: Option<&str>) {
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn fake_process_tree(root: &Path, runtime: &Path, instance: Option<&str>) {
     let pid = 40;
     let write = |pid: u32, parent: u32, executable: &str, environment: &[u8]| {
         let directory = root.join(pid.to_string());
@@ -264,7 +269,7 @@ pub(crate) fn fake_process_tree(root: &Path, runtime: &Path, instance: Option<&s
     );
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

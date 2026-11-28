@@ -36,6 +36,9 @@ class HostTestHelper(unittest.TestCase):
         self.product.parent.mkdir()
         self.product.write_text("#!/bin/sh\nexit 97\n")
         self.product.chmod(0o700)
+        self.cli = self.product.with_name("cagents")
+        self.cli.write_text("#!/bin/sh\nexit 98\n")
+        self.cli.chmod(0o700)
         self.events = self.root / "events.jsonl"
         self.cargo = self.root / "cargo"
         self.cargo.write_text("#!/usr/bin/python3\n" + '''
@@ -60,7 +63,8 @@ if auth:
         output.write(json.dumps([arguments[0], all(map(pipe, auth.split(",")))]) + "\\n")
 if arguments[0] == "metadata":
     features = {"default": ["full"], "full": [], "host": [], "test-alias": ["host"], "test-support": []}
-    if os.environ.get("FIXTURE_LAYOUT") == "split":
+    layout = os.environ.get("FIXTURE_LAYOUT")
+    if layout in ("split", "cli-split"):
         # The daemon in its own package beside the shared library's CLI.
         packages = [{"name": "cagents", "version": "0.1.3", "id": "cagents-id",
             "manifest_path": str(root / "Cargo.toml"), "targets": [{"name": "cagents",
@@ -73,7 +77,15 @@ if arguments[0] == "metadata":
         packages = [{"name": "cagents", "version": "0.1.3", "id": "cagents-id",
             "manifest_path": str(root / "Cargo.toml"), "targets": [{"name": "cagentsd",
             "kind": ["bin"]}], "features": features}]
-    print(json.dumps({"workspace_root": str(root), "workspace_default_members": ["cagents-id"],
+    default_members = ["cagents-id"]
+    if layout == "cli-split":
+        packages[0]["targets"].pop(0)
+        packages.append({"name": "cagents-cli", "version": "0.1.3", "id": "cagents-cli-id",
+            "manifest_path": str(root / "crates/cagents-cli/Cargo.toml"), "targets": [
+            {"name": "cagents", "kind": ["bin"]}], "features": {
+                "default": ["full"], "full": ["cagents/full"], "development": ["cagents/development"]}})
+        default_members.append("cagents-cli-id")
+    print(json.dumps({"workspace_root": str(root), "workspace_default_members": default_members,
         "packages": packages}))
 elif arguments[0] == "build":
     mode = os.environ.get("FIXTURE_MODE")
@@ -93,12 +105,15 @@ elif arguments[0] == "build":
             print(json.dumps({"reason": "compiler-message", "package_id": "cagents-id",
                 "message": {"level": level, "message": level, "rendered": f"{level}: side build\\n"}}))
         print("plain wrapper line")
-    if mode != "missing-artifact":
+    if mode != "missing-artifact" and "cagentsd" in arguments:
         print(json.dumps({"reason": "compiler-artifact", "target": {"name": "cagentsd",
             "kind": ["bin"]}, "executable": os.environ["FIXTURE_PRODUCT"]}))
-    if "cagents" in arguments:
+    if "cagents" in arguments and mode != "missing-cli":
+        cli = Path(os.environ["FIXTURE_PRODUCT"]).with_name("cagents")
+        if mode == "misplaced-cli":
+            cli = Path(os.environ["FIXTURE_PRODUCT"])
         print(json.dumps({"reason": "compiler-artifact", "target": {"name": "cagents",
-            "kind": ["bin"]}, "executable": os.environ["FIXTURE_PRODUCT"] + "-cli"}))
+            "kind": ["bin"]}, "executable": str(cli)}))
 elif arguments[0] in ("test", "t"):
     if os.environ.get("CAGENTS_TEST_RETAINED_ACTOR_HELPER") != os.environ["FIXTURE_PRODUCT"]:
         print("test did not receive exact helper", file=sys.stderr)
@@ -211,6 +226,35 @@ elif arguments[0] in ("test", "t"):
             "--package", "cagents-host-id", "--package", "cagents-id", "--bin", "cagentsd",
             "--bin", "cagents", "--message-format=json-render-diagnostics"])
         self.assertEqual(events[2], {"args": arguments, "helper": str(self.product)})
+
+    def test_split_cli_is_built_beside_the_daemon_in_its_own_lane(self):
+        arguments = ["test", "--locked", "--no-default-features", "-p", "cagents", "-p", "cagents-host",
+                     "--features", "cagents/host,cagents-host/development", "--target-dir", str(self.product.parent),
+                     "--profile", "dev-runtime", "--test", "account_default_contract"]
+        result, events = self.invoke(arguments, gate=True, extra={"FIXTURE_LAYOUT": "cli-split"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        events = compiled(events)
+        self.assertEqual([event["args"][0] for event in events], ["build", "build", "test", "test"])
+        self.assertEqual(events[0]["args"], ["build", "--locked", "--no-default-features",
+            "--features", "cagents/host,cagents-host/development", "--target-dir", str(self.product.parent),
+            "--profile", "dev-runtime", "--features", "cagents/test-support",
+            "--package", "cagents-host-id", "--package", "cagents-id", "--bin", "cagentsd",
+            "--message-format=json-render-diagnostics"])
+        self.assertEqual(events[1]["args"], ["build", "--locked", "--no-default-features",
+            "--target-dir", str(self.product.parent), "--profile", "dev-runtime", "--features", "development",
+            "--package", "cagents-cli-id", "--bin", "cagents", "--message-format=json-render-diagnostics"])
+        self.assertEqual(events[3], {"args": arguments, "helper": str(self.product)})
+
+    def test_split_cli_must_be_the_reported_companion_before_host_tests_run(self):
+        for mode, diagnostic in (("missing-cli", "exactly one executable for cagents"),
+                                 ("misplaced-cli", "outside the matched cagentsd layout")):
+            with self.subTest(mode=mode):
+                self.events.unlink(missing_ok=True)
+                result, events = self.invoke(["test", "-p", "cagents-host", "--all-targets"], gate=True,
+                                             extra={"FIXTURE_LAYOUT": "cli-split", "FIXTURE_MODE": mode})
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertEqual([event["args"][0] for event in compiled(events)], ["build", "build"])
 
     def test_split_daemon_package_alone_or_by_manifest_still_gets_the_cli(self):
         manifest = self.root / "crates/cagents-host/Cargo.toml"

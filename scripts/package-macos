@@ -177,7 +177,7 @@ else
     # dev.cagents.Cagents and is the build self-update serves. Its UI has no
     # integrated browser and opens saved browser cards in the system browser.
     # Each executable builds alone, so the host and UI graphs never unify.
-    CLI_BINARY=$(build_executable cagents '')
+    CLI_BINARY=$(build_executable cagents '' -p cagents-cli)
     HOST_BINARY=$(build_executable cagentsd '' -p cagents-host)
     UI_BINARY=$(build_executable cagents-ui "$(embedded_plist dev.cagents.Cagents)" \
         -p cagents-ui --features cagents/full)

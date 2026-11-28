@@ -1261,7 +1261,7 @@ exit 1
         # Through scripts/cargo-lane, which reads Cargo's messages as JSON.
         common = "build --message-format=json --locked --profile dev-runtime"
         self.assertEqual(browserless[:2], [
-            f"{common} --no-default-features --features development --bin cagents",
+            f"{common} --no-default-features -p cagents-cli --features development --bin cagents",
             f"{common} --no-default-features -p cagents-host --features development --bin cagentsd",
         ])
         self.assertEqual(integrated[:2], browserless[:2])
