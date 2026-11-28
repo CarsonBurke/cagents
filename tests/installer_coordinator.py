@@ -6,6 +6,7 @@ publication without compiling Rust, opening windows or starting a real daemon.
 They do not replace the Rust source-inspection or install-guard contracts.
 """
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -200,6 +201,8 @@ elif args == ['daemon', 'start']:
     pathlib.Path(os.environ['FIXTURE_DAEMON_STATE']).write_text('ready\n')
     if os.environ.get('FIXTURE_START_NONZERO_AFTER_READY'):
         sys.exit(1)
+elif args[:2] == ['daemon', 'upgrade']:
+    record('upgrade', executable=str(pathlib.Path(sys.argv[0]).resolve()), arguments=args[2:])
 elif args[:2] in (['daemon', 'store-schema'], ['daemon', 'downgrade-store']) \
         and not os.environ.get('FIXTURE_CLI_PREDATES_STORE_COMMANDS'):
     if args[2:] == ['--help']:
@@ -1325,6 +1328,159 @@ esac
         self.assertEqual((self.prefix / 'current').readlink(), Path(f'versions/{VERSION}'))
         self.assertTrue((self.home / '.local/bin/cagents').is_file())
         self.assertFalse((candidate / '.cagents-retained-candidate-v1.json').exists())
+
+    def test_install_local_retries_an_interrupted_private_stage(self):
+        self.prefix = self.home / 'data/cagents-install'
+        previous = self.installed_cli(guarded=True, version='9.9.8')
+        daemon = Path(self.environment['FIXTURE_DAEMON_STATE'])
+        daemon.write_text('original owner\n')
+        original_daemon = daemon.stat()
+        public = self.home / '.local/bin/cagents'
+        public.parent.mkdir(parents=True)
+        public.symlink_to(self.prefix / 'current/bin/cagents')
+        checkout = self.directory / 'checkout'
+        scripts = checkout / 'scripts'
+        scripts.mkdir(parents=True)
+        shutil.copy2(ROOT / 'install.sh', checkout / 'install.sh')
+        shutil.copy2(ROOT / 'scripts/install-local', scripts / 'install-local')
+        self.write(checkout / 'Cargo.toml', '[package]\nname = "fixture"\nversion = "9.9.9"\n')
+        builds = self.directory / 'builds'
+        self.executable(scripts / 'package-linux.sh', '''#!/bin/sh
+set -eu
+printf '%s\n' "$VERSION" >> "$FIXTURE_BUILDS"
+cp "$CAGENTS_ARCHIVE" "$CAGENTS_CHECKSUMS" "$CAGENTS_DIST_DIR/"
+''')
+        self.executable(self.tools / 'readelf', '#!/bin/sh\necho GLIBC_2.35\n')
+        self.environment.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1',
+                                GIT_AUTHOR_NAME='Fixture', GIT_AUTHOR_EMAIL='fixture@example.invalid',
+                                GIT_COMMITTER_NAME='Fixture', GIT_COMMITTER_EMAIL='fixture@example.invalid',
+                                FIXTURE_BUILDS=str(builds))
+
+        def git(*arguments):
+            return subprocess.run(['git', *arguments], cwd=checkout, env=self.environment,
+                                  check=True, text=True, capture_output=True).stdout.strip()
+
+        git('init', '-q', '--initial-branch=main')
+        git('add', '.')
+        git('commit', '-qm', 'fixture')
+        version = f'{VERSION}+local.{git("rev-parse", "--short=9", "HEAD")}'
+        self.package(version=version)
+        output = self.downloads / 'cagents-install-local' / version
+        candidate = self.prefix / 'versions' / version
+        receipt = candidate / '.cagents-local-stage-archive-v1'
+        marker = candidate / '.cagents-local-candidate-v1'
+        pending = candidate / '.cagents-retained-candidate-v1.json'
+
+        def run(*arguments):
+            return subprocess.run(['bash', str(scripts / 'install-local'), '--this-commit', *arguments],
+                                  cwd=checkout, env=self.environment, text=True, capture_output=True,
+                                  timeout=INSTALL_TIMEOUT_SECONDS)
+
+        rmdir = self.tools / 'rmdir'
+        self.executable(rmdir, '''#!/bin/sh
+/usr/bin/rmdir "$@" || exit
+case ${1##*/} in
+    .staging.*) kill -KILL "$PPID" ;;
+esac
+''')
+        interrupted = run('--stage-only')
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        rmdir.unlink()
+        original = (candidate / 'bin/cagents').stat()
+        self.assertEqual(public.resolve(), previous / 'cagents')
+        self.assertFalse(marker.exists())
+        self.assertEqual(json.loads(pending.read_text())['archive_sha256'],
+                         hashlib.sha256(self.archive.read_bytes()).hexdigest())
+        self.assertTrue(os.path.samestat(original_daemon, daemon.stat()))
+
+        legacy = self.install('--stage-only', version=version)
+        self.assertNotEqual(legacy.returncode, 0, legacy.stdout + legacy.stderr)
+        self.assertIn('the private stage requires the local installer and its verified archive', legacy.stderr)
+        self.assertEqual(public.resolve(), previous / 'cagents')
+
+        # A self-consistent replacement manifest does not authenticate the old
+        # stage. Refuse before either installer coordinator can run.
+        saved = output / self.archive.name
+        saved_manifest = output / self.checksums.name
+        contents, manifest = saved.read_bytes(), saved_manifest.read_bytes()
+        saved.write_bytes(gzip.compress(gzip.decompress(contents), compresslevel=1, mtime=1))
+        self.assertNotEqual(saved.read_bytes(), contents)
+        saved_manifest.write_text(f'{hashlib.sha256(saved.read_bytes()).hexdigest()}  {saved.name}\n')
+        calls_before = self.calls.read_bytes()
+        rejected = run('--stage-only')
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+        self.assertIn('staged archive differs', rejected.stderr)
+        self.assertEqual(self.calls.read_bytes(), calls_before)
+        self.environment.update(CAGENTS_ARCHIVE=str(saved), CAGENTS_CHECKSUMS=str(saved_manifest))
+        direct = self.install('--stage-for-upgrade', version=version)
+        self.assertNotEqual(direct.returncode, 0, direct.stdout + direct.stderr)
+        self.assertIn('staged archive differs', direct.stderr)
+        self.assertEqual(self.calls.read_bytes(), calls_before)
+        self.environment.update(CAGENTS_ARCHIVE=str(self.archive), CAGENTS_CHECKSUMS=str(self.checksums))
+        saved.write_bytes(contents)
+        saved_manifest.write_bytes(manifest)
+
+        receipt.chmod(0o644)
+        rejected = run('--stage-only')
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+        self.assertIn('unsafe local stage archive receipt', rejected.stderr)
+        self.assertEqual(self.calls.read_bytes(), calls_before)
+        receipt.chmod(0o600)
+
+        # A later interruption can leave the private routing write behind.
+        routing = candidate / '.deferred-owner.json'
+        self.write(routing, '{"version":1,"owner_version":null}\n')
+        routing.chmod(0o600)
+        retried = run('--stage-only')
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertFalse(routing.exists())
+        self.assertFalse(pending.exists())
+        self.assertTrue(os.path.samestat(original, (candidate / 'bin/cagents').stat()))
+        self.assertEqual(marker.read_text(), '9.9.8\n')
+        self.assertEqual(receipt.read_text(), f'{hashlib.sha256(contents).hexdigest()}\n')
+        self.assertEqual(public.resolve(), previous / 'cagents')
+        self.assertEqual(builds.read_text().splitlines(), [version])
+        self.assertFalse(any(e['event'] in ('daemon-start-fixture', 'daemon-stop') for e in self.events()))
+        self.assertTrue(os.path.samestat(original_daemon, daemon.stat()))
+
+        upgraded = run('--yes')
+        self.assertEqual(upgraded.returncode, 0, upgraded.stdout + upgraded.stderr)
+        self.assertEqual(self.events()[-1], {'event': 'upgrade',
+                                             'executable': str(candidate / 'bin/cagents'),
+                                             'arguments': ['--yes']})
+        (candidate / 'bin/cagents').write_text('#!/bin/sh\nexit 97\n')
+        rejected = run('--yes')
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+        self.assertIn('the prepared candidate contents changed', rejected.stderr)
+        self.assertEqual(sum(e['event'] == 'upgrade' for e in self.events()), 1)
+        self.assertEqual(public.resolve(), previous / 'cagents')
+
+        # Model the upgrade committing selection before the next checkout
+        # revision is installed. That prior archive is no longer retry input.
+        shutil.copyfile(self.payload / 'bin/cagents', candidate / 'bin/cagents')
+        marker.rename(candidate / '.cagents-local-source-v1')
+        current = self.prefix / 'current'
+        current.unlink()
+        current.symlink_to(f'versions/{version}')
+        git('commit', '-q', '--allow-empty', '-m', 'next fixture build')
+        following = f'{VERSION}+local.{git("rev-parse", "--short=9", "HEAD")}'
+        self.package(version=following)
+        remove = self.tools / 'rm'
+        self.executable(remove, '''#!/bin/sh
+for path do
+    [ "$path" != "$FIXTURE_REJECT_CLEANUP" ] || exit 1
+done
+exec /usr/bin/rm "$@"
+''')
+        self.environment['FIXTURE_REJECT_CLEANUP'] = str(saved)
+        next_stage = run('--stage-only')
+        self.assertEqual(next_stage.returncode, 0, next_stage.stdout + next_stage.stderr)
+        self.assertTrue(saved.exists())
+        remove.unlink()
+        next_stage = run('--stage-only')
+        self.assertEqual(next_stage.returncode, 0, next_stage.stdout + next_stage.stderr)
+        self.assertFalse(output.exists())
+        self.assertEqual(current.readlink(), Path(f'versions/{version}'))
 
     def test_standalone_retry_can_resume_a_verified_prepared_candidate(self):
         candidate = self.prepare_candidate()

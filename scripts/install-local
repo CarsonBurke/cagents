@@ -207,64 +207,104 @@ build_commit() {
 
 CANDIDATE=$PREFIX/versions/$VERSION
 STAGED_MARKER=$CANDIDATE/.cagents-local-candidate-v1
-STAGED_SOURCE=
-if [[ -f $STAGED_MARKER && ! -L $STAGED_MARKER && -O $STAGED_MARKER ]]; then
-    STAGED_SOURCE=$(<"$STAGED_MARKER")
+ARCHIVE_RECEIPT=$CANDIDATE/.cagents-local-stage-archive-v1
+owned_directory() {
+    [[ $(find "$1" -maxdepth 0 -type d -uid "$EUID" ! -perm /022 -print 2>/dev/null) == "$1" ]]
+}
+
+# Keep retry inputs while a stage is pending. The updater renames its owner
+# marker only after committing selection, so a transient current can't reap it.
+selected=$(readlink -f -- "$PREFIX/current" || :)
+selected_version=${selected##*/}
+if [[ $selected_version =~ ^[0-9][-0-9A-Za-z.+~]*[+]local[.][0-9a-f]{9,64}$ ]] &&
+    [[ ${selected%/*} == "$(readlink -f -- "$PREFIX/versions" || :)" ]] &&
+    owned_directory "$selected"; then
+    activated_source=$selected/.cagents-local-source-v1
+    selected_output=${OUTPUT%/*}/$selected_version
+    if [[ -f $activated_source && ! -L $activated_source && -O $activated_source ]] &&
+        owned_directory "$selected_output"; then
+        rm -f -- "$selected_output/cagents-$selected_version-x86_64-unknown-linux-gnu.tar.gz" \
+            "$selected_output/SHA256SUMS" || :
+        rmdir -- "$selected_output" 2>/dev/null || :
+    fi
 fi
-SELECTED=$(readlink -f -- "$PREFIX/current" || :)
+
 FRESH_INSTALL=0
 if [[ $PREFIX/current -ef $CANDIDATE ]]; then
     printf '%s is already current; skipping the build.\n' "$VERSION"
-elif [[ -n $STAGED_SOURCE && $STAGED_SOURCE == "${SELECTED##*/}" ]]; then
-    printf '%s is already staged; skipping the build.\n' "$VERSION"
-elif [[ -e $CANDIDATE && -z $STAGED_SOURCE ]]; then
-    fail "$CANDIDATE exists but is not a staged build"
 else
-    if [[ -z $BUILD_HOST ]]; then
-        build_commit "$REPOSITORY" "$COMMIT" "$VERSION" "$OUTPUT" "${CARGO_BUILD_JOBS:-}" </dev/null
+    saved_digest=
+    if [[ -e $ARCHIVE_RECEIPT || -L $ARCHIVE_RECEIPT ]]; then
+        owned_directory "$PREFIX" && owned_directory "$PREFIX/versions" && owned_directory "$CANDIDATE" \
+            || fail 'unsafe local stage archive receipt'
+        [[ -f $ARCHIVE_RECEIPT && ! -L $ARCHIVE_RECEIPT && -O $ARCHIVE_RECEIPT ]] \
+            && [[ $(stat -c %a -- "$ARCHIVE_RECEIPT") == 600 ]] \
+            || fail 'unsafe local stage archive receipt'
+        saved_digest=$(<"$ARCHIVE_RECEIPT")
+        [[ $saved_digest =~ ^[0-9a-f]{64}$ ]] || fail 'unsafe local stage archive receipt'
+    elif [[ -e $CANDIDATE || -L $CANDIDATE ]]; then
+        [[ -f $STAGED_MARKER && ! -L $STAGED_MARKER && -O $STAGED_MARKER ]] \
+            || fail "$CANDIDATE exists but is not a staged build"
+    fi
+
+    if [[ -n $saved_digest && -f $OUTPUT/$ARCHIVE && -f $OUTPUT/SHA256SUMS ]]; then
+        owned_directory "$OUTPUT" &&
+            [[ ! -L $OUTPUT/$ARCHIVE && -O $OUTPUT/$ARCHIVE &&
+            ! -L $OUTPUT/SHA256SUMS && -O $OUTPUT/SHA256SUMS ]] || fail 'unsafe saved local stage archive'
+        # The installer checks the saved digest before unpacking any executable.
+        # The original run already checked glibc before recording the receipt.
+        printf 'Revalidating the saved archive for %s.\n' "$VERSION"
     else
-        REMOTE_REPOSITORY=${REPOSITORY#"$HOME"/}
-        [[ $REMOTE_REPOSITORY != "$REPOSITORY" ]] || fail 'the repository must be under $HOME to locate it on the build host'
-        REMOTE_OUTPUT=/var/tmp/cagents-install-local/$VERSION
-        git push --quiet --force "ssh://$BUILD_HOST/~/$REMOTE_REPOSITORY" "$COMMIT:$BUILD_REF"
-        # The host's login shell may not be POSIX and re-parses ssh arguments,
-        # dropping empty ones. Bash reads this script from stdin instead, with
-        # every value quoted for bash; the build must not consume the rest.
-        ssh "$BUILD_HOST" bash -s <<EOF
+        if [[ -z $BUILD_HOST ]]; then
+            build_commit "$REPOSITORY" "$COMMIT" "$VERSION" "$OUTPUT" "${CARGO_BUILD_JOBS:-}" </dev/null
+        else
+            REMOTE_REPOSITORY=${REPOSITORY#"$HOME"/}
+            [[ $REMOTE_REPOSITORY != "$REPOSITORY" ]] || fail 'the repository must be under $HOME to locate it on the build host'
+            REMOTE_OUTPUT=/var/tmp/cagents-install-local/$VERSION
+            git push --quiet --force "ssh://$BUILD_HOST/~/$REMOTE_REPOSITORY" "$COMMIT:$BUILD_REF"
+            # The host's login shell may not be POSIX and re-parses ssh arguments,
+            # dropping empty ones. Bash reads this script from stdin instead, with
+            # every value quoted for bash; the build must not consume the rest.
+            ssh "$BUILD_HOST" bash -s <<EOF
 set -euo pipefail
 $(declare -f build_commit)
 build_commit "\$HOME"/$(printf '%q ' "$REMOTE_REPOSITORY" "$COMMIT" "$VERSION" "$REMOTE_OUTPUT" "${CARGO_BUILD_JOBS:-}")</dev/null
 EOF
-        rm -rf -- "$OUTPUT"
-        mkdir -p -- "$OUTPUT"
-        scp -q "$BUILD_HOST:$REMOTE_OUTPUT/$ARCHIVE" "$BUILD_HOST:$REMOTE_OUTPUT/SHA256SUMS" "$OUTPUT/"
-        # shellcheck disable=SC2029
-        ssh "$BUILD_HOST" rm -rf -- "$REMOTE_OUTPUT"
-    fi
+            rm -rf -- "$OUTPUT"
+            mkdir -p -- "$OUTPUT"
+            scp -q "$BUILD_HOST:$REMOTE_OUTPUT/$ARCHIVE" "$BUILD_HOST:$REMOTE_OUTPUT/SHA256SUMS" "$OUTPUT/"
+            # shellcheck disable=SC2029
+            ssh "$BUILD_HOST" rm -rf -- "$REMOTE_OUTPUT"
+        fi
 
-    # A remote build may link against a newer glibc than this host provides.
-    have=$(getconf GNU_LIBC_VERSION | awk '{ print $2 }')
-    tar -xzf "$OUTPUT/$ARCHIVE" -C "$OUTPUT" "cagents-$VERSION/bin"
-    versions=
-    for binary in cagents cagentsd cagents-ui cagents-dictate ceditor; do
-        case $binary in
-            # Older commits do not bundle these executables.
-            cagents-dictate|ceditor)
-                [[ -e $OUTPUT/cagents-$VERSION/bin/$binary ]] || continue ;;
-        esac
-        versions+=$(LC_ALL=C readelf --wide --version-info "$OUTPUT/cagents-$VERSION/bin/$binary")$'\n' \
-            || fail "could not read the glibc versions $binary requires"
-    done
-    # No GLIBC symbol leaves need empty; pipefail must not turn grep's status
-    # into a silent exit before the message below.
-    need=$(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' <<<"$versions" | sed 's/GLIBC_//' | sort -Vu | tail -n1) || :
-    [[ -n $need ]] || fail 'could not determine the glibc the build requires'
-    [[ $(printf '%s\n%s\n' "$need" "$have" | sort -V | tail -n1) == "$have" ]] \
-        || fail "the build requires glibc $need; this host has $have"
+        # A remote build may link against a newer glibc than this host provides.
+        have=$(getconf GNU_LIBC_VERSION | awk '{ print $2 }')
+        tar -xzf "$OUTPUT/$ARCHIVE" -C "$OUTPUT" "cagents-$VERSION/bin"
+        versions=
+        for binary in cagents cagentsd cagents-ui cagents-dictate ceditor; do
+            case $binary in
+                # Older commits do not bundle these executables.
+                cagents-dictate|ceditor)
+                    [[ -e $OUTPUT/cagents-$VERSION/bin/$binary ]] || continue ;;
+            esac
+            versions+=$(LC_ALL=C readelf --wide --version-info "$OUTPUT/cagents-$VERSION/bin/$binary")$'\n' \
+                || fail "could not read the glibc versions $binary requires"
+        done
+        # No GLIBC symbol leaves need empty; pipefail must not turn grep's status
+        # into a silent exit before the message below.
+        need=$(grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' <<<"$versions" | sed 's/GLIBC_//' | sort -Vu | tail -n1) || :
+        [[ -n $need ]] || fail 'could not determine the glibc the build requires'
+        [[ $(printf '%s\n%s\n' "$need" "$have" | sort -V | tail -n1) == "$have" ]] \
+            || fail "the build requires glibc $need; this host has $have"
+        rm -rf -- "$OUTPUT/cagents-$VERSION"
+    fi
     [[ -L $PREFIX/current ]] || FRESH_INSTALL=1
     CAGENTS_ARCHIVE=$OUTPUT/$ARCHIVE CAGENTS_CHECKSUMS=$OUTPUT/SHA256SUMS \
+        CAGENTS_LOCAL_STAGE_SHA256=$saved_digest \
         sh "$ROOT_DIR/install.sh" --version "$VERSION" --stage-for-upgrade
-    rm -rf -- "$OUTPUT"
+    if [[ $PREFIX/current -ef $CANDIDATE ]]; then
+        rm -rf -- "$OUTPUT"
+    fi
 fi
 
 if ((STAGE_ONLY)); then

@@ -701,6 +701,7 @@ INSTALL_STAGE=
 NEW_VERSION_DIR=
 NEW_VERSION_PREPARED=0
 NEW_VERSION_LOCAL_STAGE=0
+NEW_VERSION_LOCAL_ARCHIVE=0
 NEW_VERSION_EXISTING=0
 NEW_VERSION_FRESH=0
 NEW_VERSION_RETAINED=0
@@ -899,6 +900,7 @@ inspect_update_recovery() {
 }
 mark_retained_candidate() {
     if [ "$NEW_VERSION_FRESH" -eq 1 ] && [ "$NEW_VERSION_PREPARED" -eq 0 ] \
+        && [ "$NEW_VERSION_LOCAL_ARCHIVE" -eq 0 ] \
         && [ "$NEW_VERSION_RETAINED" -eq 0 ]; then
         # This private marker permits only a later archive/tree revalidation.
         # It grants neither recovery custody nor authority over a daemon.
@@ -1216,6 +1218,33 @@ file_sha256() {
 ACTUAL_HASH=$(file_sha256 "$ARCHIVE_PATH")
 [ "$ACTUAL_HASH" = "$EXPECTED_HASH" ] || fail 'archive SHA-256 verification failed'
 
+LOCAL_STAGE_ARCHIVE_MARKER=.cagents-local-stage-archive-v1
+LOCAL_STAGE_ARCHIVE=$PREFIX/versions/$VERSION/$LOCAL_STAGE_ARCHIVE_MARKER
+check_local_stage_directories() {
+    local_stage_uid=$(id -u)
+    for directory do
+        [ "$(find "$directory" -maxdepth 0 -type d -uid "$local_stage_uid" ! -perm /022 -print)" = "$directory" ] \
+            || fail 'unsafe local stage archive receipt'
+    done
+}
+check_local_stage_archive() {
+    [ -e "$LOCAL_STAGE_ARCHIVE" ] || [ -L "$LOCAL_STAGE_ARCHIVE" ] || return 0
+    check_local_stage_directories "$PREFIX" "$PREFIX/versions" "$PREFIX/versions/$VERSION"
+    [ "$(find "$LOCAL_STAGE_ARCHIVE" -maxdepth 0 -type f -uid "$local_stage_uid" -perm 0600 -print)" = "$LOCAL_STAGE_ARCHIVE" ] \
+        || fail 'unsafe local stage archive receipt'
+    [ "$(cat "$LOCAL_STAGE_ARCHIVE")" = "$ACTUAL_HASH" ] \
+        || fail 'the staged archive differs from the original private stage'
+    NEW_VERSION_LOCAL_ARCHIVE=1
+}
+
+if [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
+    # The wrapper pins the saved input across the copy. Check the installer's
+    # own receipt as well, before extracting or executing any coordinator.
+    [ "${CAGENTS_LOCAL_STAGE_SHA256:-$ACTUAL_HASH}" = "$ACTUAL_HASH" ] \
+        || fail 'the staged archive differs from the original private stage'
+    check_local_stage_archive
+fi
+
 ARCHIVE_LIST=$DOWNLOAD_DIR/archive.list
 ARCHIVE_VERBOSE=$DOWNLOAD_DIR/archive.verbose
 write_archive_inventory() {
@@ -1260,7 +1289,8 @@ LOCAL_SOURCE_MARKER=.cagents-local-source-v1
 RETAINED_MARKER=.cagents-retained-candidate-v1.json
 validate_version_members() {
     awk -v top="$1" -v installed="$2" -v prepared="$PREPARED_MARKER" -v retained="$RETAINED_MARKER" \
-        -v staged="$LOCAL_CANDIDATE_MARKER" -v source="$LOCAL_SOURCE_MARKER" '
+        -v staged="$LOCAL_CANDIDATE_MARKER" -v source="$LOCAL_SOURCE_MARKER" \
+        -v local_archive="${LOCAL_STAGE_ARCHIVE_MARKER-}" '
     function allowed(path) {
         return path == top "/" ||
             path == top "/bin/" ||
@@ -1294,7 +1324,7 @@ validate_version_members() {
             path == top "/share/doc/cagents/THIRD-PARTY-NOTICES" ||
             (installed && (path == top "/.deferred-owner.json" ||
                 path == top "/" prepared || path == top "/" retained ||
-                path == top "/" staged || path == top "/" source))
+                path == top "/" staged || path == top "/" source || path == top "/" local_archive))
     }
     !allowed($0) || seen[$0]++ { exit 1 }
     $0 == top "/bin/cagents" { required[1] = 1 }
@@ -1791,14 +1821,21 @@ if [ -n "$PREPARED_CANDIDATE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$
         NEW_VERSION_RETAINED=1
     fi
     local_marker=$prepared_root/$LOCAL_CANDIDATE_MARKER
+    NEW_VERSION_LOCAL_ARCHIVE=0
+    if [ -e "$LOCAL_STAGE_ARCHIVE" ] || [ -L "$LOCAL_STAGE_ARCHIVE" ]; then
+        [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$NEW_VERSION_PREPARED" -eq 0 ] \
+            || fail 'the private stage requires the local installer and its verified archive'
+        check_local_stage_archive
+    fi
     if [ -e "$local_marker" ] || [ -L "$local_marker" ]; then
         [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$NEW_VERSION_PREPARED" -eq 0 ] \
-            && [ "$NEW_VERSION_RETAINED" -eq 0 ] \
+            && { [ "$NEW_VERSION_RETAINED" -eq 0 ] || [ "$NEW_VERSION_LOCAL_ARCHIVE" -eq 1 ]; } \
             && [ "$(find "$local_marker" -maxdepth 0 -type f -uid "$(id -u)" -perm 0600 -print)" = "$local_marker" ] \
             || fail 'the private stage requires the local installer and its verified archive'
         NEW_VERSION_LOCAL_STAGE=1
     fi
-    if [ "$NEW_VERSION_PREPARED" -eq 0 ] && [ "$NEW_VERSION_RETAINED" -eq 0 ] && [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ]; then
+    if [ "$NEW_VERSION_PREPARED" -eq 0 ] && [ "$NEW_VERSION_RETAINED" -eq 0 ] \
+        && [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] && [ "$NEW_VERSION_LOCAL_ARCHIVE" -eq 0 ]; then
         [ -z "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ] \
             || fail 'the prepared candidate does not match this private job and verified archive'
         EXISTING_INSTALLED=1
@@ -1820,6 +1857,14 @@ if [ -z "$PREPARE_CANDIDATE" ]; then
             *) PREVIOUS_VERSION_DIR=$PREFIX/$PREVIOUS_CURRENT_TARGET ;;
         esac
     fi
+fi
+if [ "$NEW_VERSION_LOCAL_ARCHIVE" -eq 1 ] && [ "$HAD_CURRENT" -eq 0 ]; then
+    fail 'the private stage no longer has a selected installation'
+fi
+if [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$HAD_CURRENT" -eq 1 ]; then
+    stage_source=$(readlink -f -- "$PREFIX/current") || fail 'cannot resolve the selected version'
+    [ "${stage_source%/*}" = "$(readlink -f -- "$PREFIX/versions")" ] \
+        || fail 'the selected version belongs to another installation'
 fi
 
 # Succeeds when COPY is a regular file with the same bytes as MEMBER in any of
@@ -1976,23 +2021,38 @@ if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
     # Pass untrusted existing names as argv, not lines: a newline in an extra
     # name must not split it into two apparently valid archive members.
     find "$NEW_VERSION_DIR" -mindepth 1 -exec sh -c '
-        prepared_root=$1 expected_root=$2 marker=$3 retained=$4 staged=$5
-        shift 5
+        prepared_root=$1 expected_root=$2 marker=$3 retained=$4 staged=$5 local_archive=$6
+        shift 6
         for actual do
             member=${actual#"$prepared_root/"}
             { [ "$member" = "$marker" ] || [ "$member" = "$retained" ] || [ "$member" = "$staged" ]; } && continue
+            if [ -n "$local_archive" ]; then
+                case "$member" in
+                    "$local_archive"|.deferred-owner.json) continue ;;
+                esac
+            fi
             [ -e "$expected_root/$member" ] || exit 1
         done
     ' cagents-prepared-tree "$NEW_VERSION_DIR" "$INSTALL_STAGE/$TOP_LEVEL" \
         "$( [ "$NEW_VERSION_PREPARED" -eq 0 ] || printf '%s' "$PREPARED_MARKER" )" \
         "$( [ "$NEW_VERSION_RETAINED" -eq 0 ] || printf '%s' "$RETAINED_MARKER" )" \
-        "$( [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] || printf '%s' "$LOCAL_CANDIDATE_MARKER" )" {} + \
+        "$( [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] || printf '%s' "$LOCAL_CANDIDATE_MARKER" )" \
+        "$( [ "$NEW_VERSION_LOCAL_ARCHIVE" -eq 0 ] || printf '%s' "$LOCAL_STAGE_ARCHIVE_MARKER" )" {} + \
         || fail 'the prepared candidate contains unexpected entries'
     rm -rf "$INSTALL_STAGE"
 else
     if [ -n "$PREPARE_CANDIDATE" ]; then
         prepared_marker_contents > "$INSTALL_STAGE/$TOP_LEVEL/$PREPARED_MARKER"
         chmod 0600 "$INSTALL_STAGE/$TOP_LEVEL/$PREPARED_MARKER"
+    elif [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$HAD_CURRENT" -eq 1 ]; then
+        check_local_stage_directories "$PREFIX" "$PREFIX/versions"
+        # Older selectors already recognize the retained marker as proof
+        # that this tree cannot serve. Keep it until the owner marker is ready.
+        printf '%s\n' "$ACTUAL_HASH" > "$INSTALL_STAGE/$TOP_LEVEL/$LOCAL_STAGE_ARCHIVE_MARKER"
+        retained_marker_contents > "$INSTALL_STAGE/$TOP_LEVEL/$RETAINED_MARKER"
+        sync -f "$INSTALL_STAGE" || fail 'could not durably prepare the private stage'
+        NEW_VERSION_LOCAL_ARCHIVE=1
+        NEW_VERSION_RETAINED=1
     elif [ "$STAGE_ONLY" -eq 0 ]; then
         # Publish retry metadata with the tree. An interruption after the
         # rename can then revalidate the archive and reuse the exact files.
@@ -2149,6 +2209,11 @@ OWNER_CLI=${CAGENTS_INSTALL_OWNER_CLI:-$PREFIX/current/bin/cagents}
 if [ "$STAGE_ONLY" -eq 1 ]; then
     # Private routing is recorded in the complete candidate tree BEFORE it can
     # become current. The coordinator authenticates the unchanged live owner.
+    if [ "$NEW_VERSION_LOCAL_ARCHIVE" -eq 1 ]; then
+        # An interrupted private stage may have left this transient routing.
+        # The archive and executable tree have both passed revalidation.
+        rm -f "$NEW_VERSION_DIR/.deferred-owner.json"
+    fi
     installer_tool "$COORDINATOR" record-deferred-install --stage-only --prefix "$PREFIX" --version-root "$NEW_VERSION_DIR" >/dev/null \
         || fail 'cannot preserve the running owner for this staged update; installation was not changed'
     if [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$HAD_CURRENT" -eq 1 ]; then
@@ -2244,21 +2309,7 @@ if [ "$HAD_CURRENT" -eq 1 ] && [ "$RESTART_DAEMON" -eq 1 ] && [ "$DAEMON_DEFERRE
         *[!0-9]*) fail 'the shared-model store schema is unreadable; installation was not changed' ;;
     esac
 fi
-if [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$HAD_CURRENT" -eq 1 ]; then
-    # Only the reviewed worker may publish this tree. Bind it to the installed
-    # source that owns the public launchers at the time of staging.
-    selected_root=$(readlink -f -- "$PREFIX/current") \
-        || fail 'cannot resolve the selected version'
-    [ "${selected_root%/*}" = "$(readlink -f -- "$PREFIX/versions")" ] \
-        || fail 'the selected version belongs to another installation'
-    PREPARED_MARKER_TEMP=$NEW_VERSION_DIR/.local-candidate.$$
-    (set -C; printf '%s\n' "${selected_root##*/}" > "$PREPARED_MARKER_TEMP") \
-        || fail 'cannot mark the staged local build'
-    mv -Tf "$PREPARED_MARKER_TEMP" "$NEW_VERSION_DIR/$LOCAL_CANDIDATE_MARKER" \
-        || fail 'cannot refresh the staged local build'
-    PREPARED_MARKER_TEMP=
-    sync -f "$PREFIX/versions" || fail 'could not durably stage the local build'
-else
+if [ "$STAGE_FOR_UPGRADE" -eq 0 ] || [ "$HAD_CURRENT" -eq 0 ]; then
     CURRENT_TEMP=$PREFIX/.current.$$
     rm -f "$CURRENT_TEMP"
     ln -s "versions/$VERSION" "$CURRENT_TEMP"
@@ -2319,6 +2370,25 @@ if [ "$STAGE_ONLY" -eq 0 ] && [ "$RESTART_DAEMON" -eq 0 ] \
     && [ -x "$NEW_VERSION_DIR/bin/ceditor" ]; then
     installer_tool "$NEW_VERSION_DIR/bin/cagents" settle-editor-install "$PREVIOUS_VERSION_DIR" >/dev/null \
         || fail 'cannot prepare Ceditor launcher rollback'
+fi
+if [ "$STAGE_FOR_UPGRADE" -eq 1 ] && [ "$HAD_CURRENT" -eq 1 ]; then
+    # Publish readiness only after the routing and source census have settled.
+    # Keep the temp file outside the candidate so an interrupted rename can't
+    # invalidate the candidate's file inventory.
+    [ "$(readlink "$PREFIX/current" 2>/dev/null || :)" = "$PREVIOUS_CURRENT_TARGET" ] \
+        && [ "$(readlink -f -- "$PREFIX/current" 2>/dev/null || :)" = "$stage_source" ] \
+        || fail 'current installation changed during private staging; retained the candidate for retry'
+    write_local_stage_marker() {
+        PREPARED_MARKER_TEMP=$(mktemp "$PREFIX/.local-stage.XXXXXX")
+        printf '%s\n' "$1" > "$PREPARED_MARKER_TEMP"
+        mv -Tf "$PREPARED_MARKER_TEMP" "$NEW_VERSION_DIR/$2" || fail 'cannot mark the staged local build'
+        PREPARED_MARKER_TEMP=
+    }
+    if [ "$NEW_VERSION_LOCAL_ARCHIVE" -eq 0 ]; then
+        write_local_stage_marker "$ACTUAL_HASH" "$LOCAL_STAGE_ARCHIVE_MARKER"
+    fi
+    write_local_stage_marker "${stage_source##*/}" "$LOCAL_CANDIDATE_MARKER"
+    sync -f "$PREFIX/versions" || fail 'could not durably stage the local build'
 fi
 TRANSACTION_COMMITTED=1
 if [ "$NEW_VERSION_RETAINED" -eq 1 ]; then
