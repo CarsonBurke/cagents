@@ -112,13 +112,15 @@ pub struct Visible {
     /// The first and last pages that intersect the viewport.
     pub first: usize,
     pub last: usize,
-    /// The page the reader is on: the one under the viewport's upper third.
+    /// The page the reader is on, under the reading line when scrolling.
     pub current: usize,
     /// How far into `current` that line falls, as a fraction of its height,
     /// so a zoom can keep the same line in place.
     pub within: f32,
     /// The pane's width in logical pixels, which `Zoom::FitWidth` fills.
     pub pane_width: f32,
+    /// The height available to the scrolling column in logical pixels.
+    pub pane_height: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -359,26 +361,36 @@ impl PdfDocument {
         // Keep the line the reader was on where it was: the column's length
         // changes with the zoom, so the scroll offset that showed it does not
         // show it any more.
-        let anchor = self
-            .visible
-            .map(|visible| (visible.current, visible.within));
-        let scroll = anchor.map_or_else(Task::none, |(page, within)| {
+        let scroll = self.visible.map_or_else(Task::none, |visible| {
             let geometry = self.geometry();
-            let top = geometry.page_top(page) + within * geometry.page_height(page);
-            // The line sat a third of the way down the viewport, which the
-            // widget does not report; the page's own top is close enough and
-            // never scrolls the page out of view.
-            self.scroll_to_offset(top - geometry.gap)
+            let page = visible.current;
+            let within = visible.within * geometry.page_height(page);
+            let line = geometry.reading_line(visible.pane_height);
+            self.scroll_to_offset(geometry.offset_for_anchor(page, within, &line))
         });
         Task::batch([scroll, self.schedule()])
     }
 
     fn go_to(&mut self, page: usize) -> Task<PdfAction> {
-        if self.sizes.is_empty() {
+        let Some(visible) = self.visible else {
+            return Task::none();
+        };
+        if self.sizes.is_empty() || visible.current == page {
             return Task::none();
         }
         let geometry = self.geometry();
-        self.scroll_to_offset(geometry.page_top(page) - geometry.gap)
+        let line = geometry.reading_line(visible.pane_height);
+        if line.end == 0.0 {
+            // All pages are already visible, so paging only changes which
+            // page is selected. The next layout keeps that selection.
+            self.visible = Some(Visible {
+                current: page,
+                within: 0.0,
+                ..visible
+            });
+            return self.schedule();
+        }
+        self.scroll_to_offset(geometry.offset_for_page(page, &line))
     }
 
     fn scroll_to_offset(&self, y: f32) -> Task<PdfAction> {
@@ -416,6 +428,7 @@ impl PdfDocument {
             current: 0,
             within: 0.0,
             pane_width: FIRST_PANE_WIDTH,
+            pane_height: 0.0,
         });
         let last_page = self.sizes.len() - 1;
         let first = visible.first.min(last_page);
@@ -582,6 +595,7 @@ impl PdfDocument {
             zoom: self.zoom,
             rasters: &self.rasters,
             paper,
+            current: self.current_page(),
             on_visible: Box::new(PdfAction::Visible),
         };
         widget::scrollable(column)
@@ -724,29 +738,86 @@ impl Geometry {
             Err(next) => (next - 1).min(pages - 1),
         }
     }
+
+    fn reading_line(&self, viewport: f32) -> ReadingLine {
+        let end = (self.height() - viewport).max(0.0);
+        let tail_span = viewport.min(end);
+        // Start on page one, even if it is shorter than the usual eye line.
+        let lead = (viewport / 3.0).min(self.page_top(0) + self.page_height(0) / 2.0);
+        ReadingLine {
+            end,
+            lead,
+            tail_start: end - tail_span,
+            tail_slope: if tail_span > 0.0 {
+                (viewport - lead) / tail_span
+            } else {
+                0.0
+            },
+        }
+    }
+
+    fn offset_for_page(&self, page: usize, line: &ReadingLine) -> f32 {
+        if page == 0 {
+            return 0.0;
+        }
+        let within = (self.page_height(page) / 2.0).min(line.lead);
+        self.offset_for_anchor(page, within, line)
+    }
+
+    fn offset_for_anchor(&self, page: usize, within: f32, line: &ReadingLine) -> f32 {
+        // Aim inside the page's band so rounding at its top cannot leave
+        // the reading line on the previous page. The band includes its gap.
+        let y = self.page_top(page) + within.max(self.gap / 2.0);
+        line.offset_for(y)
+    }
+
+    fn visible(&self, top: f32, pane_height: f32, selected: usize) -> Option<Visible> {
+        let (first, last) = self.pages_between(top, top + pane_height)?;
+        let line = self.reading_line(pane_height);
+        let (current, within) = if line.end == 0.0 {
+            (selected.min(last), 0.0)
+        } else {
+            let reading = line.position_at(top);
+            let current = self.page_at(reading);
+            let height = self.page_height(current).max(1.0);
+            let within = ((reading - self.page_top(current)) / height).clamp(0.0, 1.0);
+            (current, within)
+        };
+        Some(Visible {
+            first,
+            last,
+            current,
+            // Coarse on purpose: this is only where a zoom re-anchors, and a
+            // finer value would send a message on every scrolled pixel.
+            within: (within * 50.0).round() / 50.0,
+            pane_width: self.pane_width,
+            pane_height,
+        })
+    }
 }
 
-/// Where in the viewport, as a fraction of its height, the page being read
-/// is taken from.
-///
-/// A third of the way down, as a reader's eye sits, except over the last
-/// screenful: a short last page can never scroll up to that line, so the line
-/// slides down to the viewport's bottom as the scroll reaches its end, and the
-/// last page is reached both by scrolling and by Next.
-fn reading_line(top: f32, viewport: f32, column: f32) -> f32 {
-    const EYE: f32 = 1.0 / 3.0;
-    if viewport <= 0.0 {
-        return EYE;
+/// Maps the scroll offset to a position in the page column. Over the last
+/// screenful the line moves down, reaching the bottom of the column when
+/// scrolling ends so even the shortest last page becomes current.
+struct ReadingLine {
+    end: f32,
+    lead: f32,
+    tail_start: f32,
+    tail_slope: f32,
+}
+
+impl ReadingLine {
+    fn position_at(&self, offset: f32) -> f32 {
+        offset + self.lead + (offset - self.tail_start).max(0.0) * self.tail_slope
     }
-    // The slide starts a screenful before the end, or at the start when the
-    // whole column scrolls less than that, so the first page is read first.
-    let end = column - viewport;
-    let span = viewport.min(end);
-    if span <= 0.0 {
-        return EYE;
+
+    /// Inverts the same line for Previous, Next and zoom anchoring.
+    fn offset_for(&self, y: f32) -> f32 {
+        let distance = y - self.lead;
+        let before_tail = distance.min(self.tail_start);
+        let in_tail = (distance - self.tail_start).max(0.0) / (1.0 + self.tail_slope);
+        (before_tail + in_tail).clamp(0.0, self.end)
     }
-    let tail = ((top - (end - span)) / span).clamp(0.0, 1.0);
-    EYE + (1.0 - EYE) * tail
 }
 
 /// The column of pages: laid out from their sizes, drawn only where seen.
@@ -755,6 +826,7 @@ struct PageColumn<'a> {
     zoom: Zoom,
     rasters: &'a HashMap<usize, Raster>,
     paper: Color,
+    current: usize,
     on_visible: Box<dyn Fn(Visible) -> PdfAction + 'a>,
 }
 
@@ -836,24 +908,11 @@ impl Widget<PdfAction, Theme, Renderer> for PageColumn<'_> {
         let Some(geometry) = &state.geometry else {
             return;
         };
-        let bounds = layout.bounds();
-        let top = viewport.y - bounds.y;
-        let bottom = top + viewport.height;
-        let Some((first, last)) = geometry.pages_between(top, bottom) else {
+        // The viewer's scrollable passes the offset directly to its child.
+        // Subtracting window coordinates would lose subpixel scroll offsets.
+        let top = layout.virtual_offset().y;
+        let Some(visible) = geometry.visible(top, viewport.height, self.current) else {
             return;
-        };
-        let reading = top + viewport.height * reading_line(top, viewport.height, geometry.height());
-        let current = geometry.page_at(reading);
-        let height = geometry.page_height(current).max(1.0);
-        let within = ((reading - geometry.page_top(current)) / height).clamp(0.0, 1.0);
-        let visible = Visible {
-            first,
-            last,
-            current,
-            // Coarse on purpose: this is only where a zoom re-anchors, and a
-            // finer value would send a message on every scrolled pixel.
-            within: (within * 50.0).round() / 50.0,
-            pane_width: geometry.pane_width,
         };
         if state.published != Some(visible) {
             state.published = Some(visible);
@@ -1015,6 +1074,7 @@ mod tests {
             current: 7,
             within: 0.0,
             pane_width: FIRST_PANE_WIDTH,
+            pane_height: 900.0,
         })));
         assert!(old_task.is_aborted());
         assert_eq!(document.rendering.as_ref().unwrap().page, 7);
@@ -1043,9 +1103,7 @@ mod tests {
         let geometry = Geometry::new(&sizes, Zoom::FitWidth, 600.0);
         let viewport = 900.0;
         let end = geometry.height() - viewport;
-        let at = |top: f32| {
-            geometry.page_at(top + viewport * reading_line(top, viewport, geometry.height()))
-        };
+        let at = |top: f32| geometry.visible(top, viewport, 0).unwrap().current;
         assert_eq!(at(0.0), 0);
         assert_eq!(
             at(end),
@@ -1058,6 +1116,83 @@ mod tests {
             let page = at(end * step as f32 / 100.0);
             assert!(page >= previous, "page {page} after {previous}");
             previous = page;
+        }
+    }
+
+    #[test]
+    fn page_targets_advance_through_short_and_mixed_pages() {
+        for heights in [[40.0; 5], [40.0, 900.0, 35.0, 60.0, 1.0]] {
+            let sizes = heights.map(|height| PageSize {
+                width: 612.0,
+                height,
+            });
+            let geometry = Geometry::new(&sizes, Zoom::FitWidth, 600.0);
+            for viewport in [
+                100.0,
+                geometry.height() - 1.0,
+                geometry.height().next_down(),
+            ] {
+                let line = geometry.reading_line(viewport);
+                let at = |top| geometry.visible(top, viewport, 0).unwrap().current;
+                assert_eq!(at(0.0), 0);
+                assert_eq!(at(line.end), 4);
+                let mut previous_offset = -1.0;
+                for page in 0..sizes.len() {
+                    let offset = geometry.offset_for_page(page, &line);
+                    assert!(offset > previous_offset);
+                    assert_eq!(at(offset), page);
+                    previous_offset = offset;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_zoom_from_a_fitted_column_preserves_the_selected_page() {
+        let sizes = [PageSize {
+            width: 612.0,
+            height: 100.0,
+        }; 6];
+        let viewport = 650.0;
+        let fitted = Geometry::new(&sizes, Zoom::Step(1), 900.0);
+        let selected = fitted.visible(0.0, viewport, 1).unwrap();
+        assert_eq!(selected.current, 1);
+        assert_eq!(selected.within, 0.0);
+
+        let zoomed = Geometry::new(&sizes, Zoom::Step(2), 900.0);
+        let line = zoomed.reading_line(viewport);
+        assert!(line.end > 0.0);
+        let within = selected.within * zoomed.page_height(selected.current);
+        let offset = zoomed.offset_for_anchor(selected.current, within, &line);
+        assert_eq!(zoomed.visible(offset, viewport, 0).unwrap().current, 1);
+    }
+
+    #[test]
+    fn page_buttons_select_each_page_when_the_document_fits() {
+        let (mut document, _task) =
+            PdfDocument::open(PathBuf::from("short.pdf"), PdfTone::Original, 1.0);
+        document.sizes = vec![
+            PageSize {
+                width: 600.0,
+                height: 40.0,
+            };
+            3
+        ]
+        .into();
+        let geometry = document.geometry();
+        let viewport = geometry.height() + 10.0;
+        document.visible = geometry.visible(0.0, viewport, 0);
+        for (action, page) in [
+            (PdfAction::NextPage, 1),
+            (PdfAction::NextPage, 2),
+            (PdfAction::PreviousPage, 1),
+            (PdfAction::PreviousPage, 0),
+        ] {
+            drop(document.update(action));
+            assert_eq!(document.current_page(), page);
+            let visible = geometry.visible(0.0, viewport, document.current_page());
+            drop(document.update(PdfAction::Visible(visible.unwrap())));
+            assert_eq!(document.current_page(), page);
         }
     }
 
