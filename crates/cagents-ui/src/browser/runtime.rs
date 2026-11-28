@@ -46,10 +46,8 @@ const ENGINE_PANIC_REASON: &str =
 /// frames, runs no animation, and generates no Wayland traffic worth draining,
 /// so waking for it every 250 ms only burned a trip through the shared Wayland
 /// mutex. Blocking is safe for shutdown too:
-/// `CommandMailbox::request_shutdown` sets its flag before enqueuing, and its
-/// enqueue can only fail while that card's command queue is non-empty - in
-/// which case the select does not block and `Engine::reap` observes the flag
-/// on the very next pass.
+/// `CommandMailbox::request_shutdown` sets its flag before signaling readiness.
+/// The select wakes even on an empty mailbox and `Engine::reap` sees the flag.
 fn select_timeout(visible: bool, animating: bool) -> Option<Duration> {
     if !visible {
         None
@@ -493,7 +491,7 @@ impl Engine {
         let Some(card) = self.cards.get_mut(index) else {
             return;
         };
-        // A ready receiver can still come up empty when a producer lost a race.
+        // A shutdown wake can arrive without a command. `reap` checks the flag.
         let Some(command) = card.mailbox.try_recv() else {
             return;
         };
@@ -567,8 +565,6 @@ impl Engine {
             {
                 card.closed = true;
             }
-            // The shutdown flag is authoritative; its command packet is only a
-            // wake-up that the queue is allowed to reject.
             if card.mailbox.shutdown_requested() {
                 card.closed = true;
             }
@@ -669,6 +665,11 @@ impl Card {
             Command::Hibernate => self.hibernate(),
             Command::Restore => return self.restore_resources(),
             Command::Input(event) => self.forward_input(event),
+            Command::Keys(keys) => {
+                for key in keys {
+                    self.forward_input(key);
+                }
+            }
             Command::ClipboardText { id, result } => {
                 if let Some(request) = self
                     .session
@@ -695,7 +696,6 @@ impl Card {
                     }
                 }
             }
-            Command::Shutdown => self.closed = true,
         }
         CardRequest::None
     }
@@ -788,17 +788,14 @@ impl Card {
     }
 
     fn forward_input(&mut self, event: BrowserInput) {
-        if !self.visible || self.session.is_none() {
+        let Some(session) = self.session.as_ref().filter(|_| self.visible) else {
             return;
-        }
-        let session = self.session.as_ref().expect("session checked");
-        session
-            .webview
-            .notify_input_event(input::to_servo(event.clone()));
+        };
         if let BrowserInput::Wheel { x, y, .. } = event {
             self.restore.scroll_x = (self.restore.scroll_x - x).max(0.0);
             self.restore.scroll_y = (self.restore.scroll_y - y).max(0.0);
         }
+        session.webview.notify_input_event(input::to_servo(event));
     }
 
     /// Loads `url` as a new entry after the current one.
