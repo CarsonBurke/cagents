@@ -2617,7 +2617,10 @@ fn failed_shutdown_stop_keeps_process_authority_until_the_stop_can_be_saved() {
 
 fn fixture_with_codex_listener() -> (tempfile::TempDir, SharedHost, Submit, std::path::PathBuf) {
     // Keep the Unix address short even when fixture data lives under a long TMPDIR.
-    let socket_root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let socket_root = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/var/tmp")
+        .unwrap();
     let (host, request, path) = fixture();
     host.lock().unwrap().codex_listeners =
         crate::host::chat::CodexListenerRoots::at(socket_root.path().to_owned());
@@ -2626,23 +2629,31 @@ fn fixture_with_codex_listener() -> (tempfile::TempDir, SharedHost, Submit, std:
 
 #[test]
 fn fresh_codex_execution_survives_a_long_caller_tmpdir() {
-    let caller = tempfile::tempdir().unwrap();
+    let caller = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
     let long_tmpdir = caller
         .path()
         .join("a".repeat(crate::chat::protocol::codex::OWNED_LISTENER_PATH_CAPACITY));
     std::fs::create_dir(&long_tmpdir).unwrap();
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "host::agent_execution::tests::fresh_codex_execution_uses_owned_listener_and_correlated_provider_result",
-            "--nocapture",
-        ])
+    let case = concat!(
+        module_path!(),
+        "::fresh_codex_execution_uses_owned_listener_and_correlated_provider_result",
+    );
+    // libtest names omit the crate prefix.
+    let case = case.split_once("::").unwrap().1;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case, "--nocapture"])
         .env("TMPDIR", long_tmpdir)
-        .status()
+        .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let passed = format!("test {case} ... ok");
     assert!(
-        status.success(),
-        "Codex execution failed under a long TMPDIR"
+        output.status.success() && stdout.lines().any(|line| line == passed),
+        "Codex execution fixture {case} did not pass under a long TMPDIR\n{stdout}\n{stderr}"
     );
 }
 
