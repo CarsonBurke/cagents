@@ -45,6 +45,7 @@ pub use handle::RetainedInputOutcome;
 /// Process evidence only, without the reader lease: no retirement authority.
 pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
+pub(super) use retained_actor::execution_exit::codex_owner_abandoned;
 #[cfg(target_os = "linux")]
 pub(super) use retained_actor::execution_exit::native_holder_exit;
 #[cfg(any(test, feature = "test-support"))]
