@@ -288,9 +288,15 @@ pub(super) fn prepared_account_for_start(
             .or_else(|| state.workspace_registry.clone())
     };
     let Some(registry) = registry else {
-        if successor.launch.provider == Provider::Claude
-            && successor.launch.session_id.is_some()
+        // A retained writer needs the durable registry both to read any
+        // preparation and to publish its own custody. Standalone actors have
+        // no registry against which a preparation could have been issued.
+        if successor.launch.session_id.is_some()
             && !saved_history_only
+            && super::retained_actor::enabled(
+                successor.launch.provider,
+                &crate::chat::protocol::TransportSpec::JsonLines,
+            )
         {
             return Err(SetupError::Unavailable(
                 "Cannot check the prepared Claude account home while the session registry is unavailable".into(),

@@ -951,18 +951,6 @@ pub(super) fn resume_keeps_the_home_verified_during_prepare(stopped_for_update: 
         }
     };
     select(&replacement);
-    let registration = host.lock().unwrap().execution_registry.take();
-    let Err(unreadable) = start() else {
-        panic!("prepared Claude Resume started without registry evidence");
-    };
-    assert!(unreadable.retryable);
-    assert!(
-        unreadable
-            .message
-            .contains("session registry is unavailable")
-    );
-    host.lock().unwrap().execution_registry = registration;
-
     let mut different_conversation = prepared.clone();
     different_conversation.launch.session_id = None;
     let Err(changed_conversation) = start_session(different_conversation) else {
