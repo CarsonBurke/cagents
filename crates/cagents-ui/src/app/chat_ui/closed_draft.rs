@@ -365,7 +365,7 @@ mod tests {
             ..crate::workspace_model::WorkspaceModel::default()
         };
         drop(app.apply_workspace_model_update(
-            crate::app::workspace_model_sync::ModelUpdate::Connected(replacement),
+            crate::app::workspace_model_sync::test_server::connected(replacement),
         ));
         assert!(!runtime(&app, target).closed_elsewhere);
         assert!(!app.chat_closed_elsewhere(target.card));

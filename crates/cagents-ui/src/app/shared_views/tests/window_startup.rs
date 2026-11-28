@@ -116,9 +116,7 @@ fn joining_the_first_registry_keeps_the_selected_scope_default_intent() {
         views: vec![View::empty(channel)],
         ..Default::default()
     };
-    drop(app.apply_workspace_model_update(
-        super::super::super::workspace_model_sync::ModelUpdate::Connected(model),
-    ));
+    drop(app.apply_workspace_model_update(test_server::connected(model)));
     // The snapshot's empty view admits the scope without a seed, so the
     // intent survives joining and opens exactly one composer.
     assert!(app.shared_views.deferred_default.is_none());

@@ -122,24 +122,21 @@ fn assert_started_once(window: &mut Window) {
 /// The registry's receipt for the scope's in-flight seed.
 fn seed_applied(window: &mut Window, panes: Vec<Pane>, retired: Vec<CardId>) {
     let scope = window.scope.clone();
-    let mut model = window.app.workspace_model.clone();
-    model.sequence += 1;
+    let before = window.app.workspace_model.clone();
+    let mut model = before.clone();
     let mut view = View::empty(scope.clone());
-    view.revision = 1;
     view.panes = panes;
     view.retired.extend(retired);
     model.views.retain(|view| view.scope != scope);
     model.views.push(view);
-    let attempt = window.app.shared_views.seed_attempts[&scope];
-    drop(
-        window
-            .app
-            .apply_workspace_model_update(ModelUpdate::SeedApplied {
-                scope,
-                attempt,
-                model,
-            }),
+    advance_views(&mut model, std::slice::from_ref(&scope));
+    let request = seed_request(
+        &window.app,
+        &scope,
+        window.app.shared_views.seed_attempts[&scope],
     );
+    let receipt = seeded_view(request, &before, &model);
+    drop(window.app.apply_workspace_model_update(receipt));
 }
 
 #[test]
@@ -329,7 +326,7 @@ fn a_first_message_sent_while_connecting_waits_for_the_registry_it_joins() {
     drop(
         window
             .app
-            .apply_workspace_model_update(ModelUpdate::Connected(model)),
+            .apply_workspace_model_update(test_server::connected(model)),
     );
     // Joining seeds the channel, chat and all, in that registry; the message
     // waits for the seed's receipt rather than starting before the registry

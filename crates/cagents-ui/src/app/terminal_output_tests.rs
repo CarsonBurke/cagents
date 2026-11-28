@@ -988,16 +988,32 @@ fn indexed_owners_preserve_duplicate_rows_folder_precedence_and_explicit_filing(
 
 #[test]
 fn equal_full_reads_and_view_acknowledgements_reconcile_but_stale_reads_do_not() {
-    use crate::workspace_model::{WorkspaceModel, views::Scope};
+    use crate::workspace_model::{
+        ModelEdit, WorkspaceModel,
+        delta::{EditEffects, EditReceipt},
+        views::{Change, Scope, View},
+    };
+    use workspace_model_sync::test_server;
     let mut app = super::tests::context_inspector_test_app(false);
+    let scope = Scope::Worktree {
+        repository: "/fixture/.git".into(),
+        path: "/fixture".into(),
+    };
+    let view = View {
+        revision: 1,
+        ..View::empty(scope.clone())
+    };
     let model = WorkspaceModel {
         identity: uuid::Uuid::new_v4(),
         sequence: 3,
+        views: vec![view.clone()],
         ..WorkspaceModel::default()
     };
-    drop(app.update(Message::WorkspaceModelObserved(
-        workspace_model_sync::ModelUpdate::Connected(model.clone()),
-    )));
+    drop(
+        app.update(Message::WorkspaceModelObserved(test_server::connected(
+            model.clone(),
+        ))),
+    );
     reset();
     let durable = Arc::clone(&app.durable);
     drop(app.update(Message::WorkspaceModelObserved(
@@ -1012,13 +1028,25 @@ fn equal_full_reads_and_view_acknowledgements_reconcile_but_stale_reads_do_not()
         workspace_model_sync::ModelUpdate::Read(stale),
     )));
     assert_eq!(counts(), (0, 0));
-    drop(app.update(Message::WorkspaceModelObserved(
-        workspace_model_sync::ModelUpdate::ViewApplied {
-            scope: Scope::Channel(crate::model::ChannelId::new()),
-            operation: Some(uuid::Uuid::new_v4()),
-            model,
+    let receipt = test_server::published(
+        ModelEdit::ChangeView {
+            scope,
+            operation: uuid::Uuid::new_v4(),
+            expected_revision: view.revision,
+            change: Change::Move {
+                id: CardId::new(),
+                before: None,
+            },
+        }
+        .into(),
+        EditReceipt {
+            identity: model.identity,
+            sequence: model.sequence,
+            effects: EditEffects::default(),
         },
-    )));
+        vec![view],
+    );
+    drop(app.update(Message::WorkspaceModelObserved(receipt)));
     assert_eq!(
         counts(),
         (1, 1),
@@ -1027,29 +1055,55 @@ fn equal_full_reads_and_view_acknowledgements_reconcile_but_stale_reads_do_not()
 }
 
 #[test]
-fn a_folded_agents_edge_does_not_hide_the_same_sequence_full_inventory() {
+fn an_agents_edge_does_not_hide_the_same_sequence_full_inventory() {
     use crate::{
         agent::Provider,
         agent_execution::{Agent, Origin, Spec, Surface, Target},
-        workspace_model::{ModelEdit, WorkspaceModel, views::Scope},
+        workspace_model::{
+            ModelEdit, WorkspaceModel,
+            delta::{EditEffects, ViewRevision},
+            views::{Scope, View},
+        },
     };
+    use workspace_model_sync::test_server;
     let mut app = super::tests::context_inspector_test_app(false);
+    let scope = Scope::Worktree {
+        repository: "/fixture/.git".into(),
+        path: "/fixture/missing-checkout".into(),
+    };
     let model = WorkspaceModel {
         identity: uuid::Uuid::new_v4(),
         sequence: 3,
+        views: vec![View {
+            revision: 1,
+            ..View::empty(scope.clone())
+        }],
         ..WorkspaceModel::default()
     };
-    drop(app.update(Message::WorkspaceModelObserved(
-        workspace_model_sync::ModelUpdate::Connected(model),
-    )));
-    drop(app.update(Message::WorkspaceModelObserved(
-        workspace_model_sync::ModelUpdate::Edited {
-            sequence: 4,
-            edit: ModelEdit::AgentsChanged,
+    drop(
+        app.update(Message::WorkspaceModelObserved(test_server::connected(
+            model.clone(),
+        ))),
+    );
+    // The host announces compaction as an execution edge. It proves the
+    // missing checkout view retired, without carrying a complete agent inventory.
+    let edge = test_server::observed(
+        &model,
+        4,
+        ModelEdit::AgentsChanged,
+        EditEffects {
+            views: vec![ViewRevision {
+                scope,
+                before: Some(1),
+                after: None,
+            }],
+            ..EditEffects::default()
         },
-    )));
+    );
+    drop(app.update(Message::WorkspaceModelObserved(edge)));
     assert_eq!(app.workspace_model.sequence, 4);
     assert!(app.workspace_model.agents.is_empty());
+    assert!(app.workspace_model.views.is_empty());
     let mut full = app.workspace_model.clone();
     let path = PathBuf::from("/inventory-fixture");
     full.agents.push(Agent {
@@ -1086,7 +1140,7 @@ fn a_folded_agents_edge_does_not_hide_the_same_sequence_full_inventory() {
     assert_eq!(
         counts(),
         (1, 1),
-        "folding the edge did not provide its inventory"
+        "the edge did not provide a complete inventory"
     );
     reset();
     drop(app.update(Message::WorkspaceModelObserved(
@@ -1102,24 +1156,42 @@ fn a_folded_agents_edge_does_not_hide_the_same_sequence_full_inventory() {
 #[test]
 fn older_complete_inventory_after_newer_metadata_edge_still_projects() {
     use crate::workspace_model::{
-        ModelEdit, WorkspaceModel,
+        ModelEdit, ModelProject, WorkspaceModel,
+        delta::EditEffects,
         views::{Scope, View},
     };
+    use workspace_model_sync::test_server;
     let mut app = super::tests::context_inspector_test_app(false);
     let initial = WorkspaceModel {
         identity: uuid::Uuid::new_v4(),
         sequence: 3,
         ..WorkspaceModel::default()
     };
-    drop(app.update(Message::WorkspaceModelObserved(
-        workspace_model_sync::ModelUpdate::Connected(initial.clone()),
-    )));
-    drop(app.update(Message::WorkspaceModelObserved(
-        workspace_model_sync::ModelUpdate::Edited {
-            sequence: 5,
-            edit: ModelEdit::AgentsChanged,
+    drop(
+        app.update(Message::WorkspaceModelObserved(test_server::connected(
+            initial.clone(),
+        ))),
+    );
+    let project = ModelProject {
+        repository: "/metadata-fixture".into(),
+        name: "Metadata fixture".into(),
+        kind: ProjectKind::Folder,
+        ordinal: 1,
+    };
+    let edge = test_server::observed(
+        &initial,
+        5,
+        ModelEdit::OpenProject {
+            repository: project.repository.clone(),
+            name: project.name.clone(),
+            kind: project.kind,
         },
-    )));
+        EditEffects {
+            projects: vec![project.clone()],
+            ..EditEffects::default()
+        },
+    );
+    drop(app.update(Message::WorkspaceModelObserved(edge)));
     let mut inventory = initial;
     inventory.sequence = 4;
     inventory
@@ -1131,6 +1203,7 @@ fn older_complete_inventory_after_newer_metadata_edge_still_projects() {
     )));
     assert_eq!(app.workspace_model.sequence, 5);
     assert_eq!(app.workspace_model.views, inventory.views);
+    assert_eq!(app.workspace_model.projects, vec![project]);
     assert_eq!(app.shared_views.snapshot_sequence, 4);
     assert_eq!(
         counts(),

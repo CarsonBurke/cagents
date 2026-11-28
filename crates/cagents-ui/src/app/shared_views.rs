@@ -802,23 +802,6 @@ impl Cagents {
         }
     }
 
-    pub(super) fn refuse_conflicting_view_update(
-        &mut self,
-        scope: Scope,
-        operation: uuid::Uuid,
-        change: Change,
-        model: crate::workspace_model::WorkspaceModel,
-        error: String,
-    ) -> Task<Message> {
-        if self.workspace_model.identity != crate::workspace_model::NO_REGISTRY
-            && model.identity != self.workspace_model.identity
-        {
-            return Task::none();
-        }
-        self.install_workspace_model_snapshot(model);
-        self.refuse_conflicting_view_change(scope, operation, change, error)
-    }
-
     pub(super) fn refuse_conflicting_view_change(
         &mut self,
         scope: Scope,

@@ -16560,10 +16560,11 @@ fn a_closing_draft_never_starts() {
 /// either order, including when its chat never got as far as starting.
 #[test]
 fn a_channel_closes_when_its_last_pane_does() {
-    use super::super::workspace_model_sync::ModelUpdate;
+    use super::super::workspace_model_sync::test_server;
     use crate::workspace_model::{
         ModelChannel, ModelEdit, ModelProject,
-        views::{Pane, Scope, View},
+        delta::{EditEffects, EditReceipt, ViewRevision},
+        views::{Change, Pane, Scope, View},
     };
 
     for (chat_first, chat_state) in [(true, 0), (true, 1), (true, 2), (false, 0), (false, 2)] {
@@ -16627,6 +16628,7 @@ fn a_channel_closes_when_its_last_pane_does() {
         };
         let scope = Scope::Channel(channel);
         app.shared_views.registry_unavailable = false;
+        Arc::make_mut(&mut app.durable).workspace_model_identity = Some(home.registry);
         app.workspace_model.identity = home.registry;
         app.workspace_model.sequence = 10;
         app.workspace_model.projects.push(ModelProject {
@@ -16646,21 +16648,20 @@ fn a_channel_closes_when_its_last_pane_does() {
         let panes = [terminal, chat]
             .into_iter()
             .map(|card| Pane::from_card(app.card_state(card).unwrap(), None).unwrap())
-            .collect();
+            .collect::<Vec<_>>();
+        // The fixture starts with an admitted local view, as a window
+        // that has already settled its seed would hold it.
+        app.shared_views.initialize(scope.clone(), panes.clone());
         app.workspace_model.views.push(View {
             scope: scope.clone(),
-            revision: 7,
+            revision: 6,
             panes,
             retired: Vec::new(),
         });
         let (publish, published) = test_model_channel();
         app.workspace_model_tx = publish;
         let occupied = app.workspace_model.clone();
-        drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-            scope: scope.clone(),
-            operation: None,
-            model: occupied,
-        }));
+        drop(app.apply_workspace_model_update(test_server::connected(occupied)));
         let channel_exists = |app: &Cagents| {
             app.durable
                 .channels
@@ -16718,51 +16719,103 @@ fn a_channel_closes_when_its_last_pane_does() {
         );
 
         let mut settled = app.workspace_model.clone();
-        settled.sequence = 11;
-        let view = settled
-            .views
-            .iter_mut()
-            .find(|view| view.scope == scope)
-            .unwrap();
-        view.panes.clear();
-        view.retired = vec![terminal, chat];
-        view.revision = 8;
-        drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-            scope,
-            operation: None,
-            model: settled.clone(),
-        }));
+        let mut closed = Vec::new();
+        for edit in before_ack {
+            let ModelEdit::ChangeView {
+                scope: owner,
+                change,
+                ..
+            } = &edit
+            else {
+                continue;
+            };
+            if *owner != scope {
+                continue;
+            }
+            let id = match change {
+                Change::Remove { id } => *id,
+                Change::RemoveSource { before, .. } => before.id,
+                _ => continue,
+            };
+            let view = settled
+                .views
+                .iter_mut()
+                .find(|view| view.scope == scope)
+                .unwrap();
+            let before = view.revision;
+            assert!(view.apply(change).unwrap());
+            closed.push(id);
+            view.revision += 1;
+            settled.sequence += 1;
+            let receipt = test_server::published(
+                edit.into(),
+                EditReceipt {
+                    identity: settled.identity,
+                    sequence: settled.sequence,
+                    effects: EditEffects {
+                        views: vec![ViewRevision {
+                            scope: scope.clone(),
+                            before: Some(before),
+                            after: Some(view.revision),
+                        }],
+                        closed: vec![id],
+                        ..EditEffects::default()
+                    },
+                },
+                vec![view.clone()],
+            );
+            drop(app.apply_workspace_model_update(receipt));
+        }
+        assert_eq!(closed, vec![first, second]);
         let mut after_ack = Vec::new();
         while let Ok(edit) = published.try_recv() {
             after_ack.push(edit);
         }
+        let retire = ModelEdit::RetireEmptyChannel {
+            home,
+            expected_view_revision: 8,
+        };
         let retire_requests = after_ack
             .iter()
-            .filter_map(|edit| match edit {
-                ModelEdit::RetireEmptyChannel {
-                    home,
-                    expected_view_revision,
-                } => Some((*home, *expected_view_revision)),
-                _ => None,
-            })
+            .filter(|edit| matches!(edit, ModelEdit::RetireEmptyChannel { .. }))
             .collect::<Vec<_>>();
-        assert_eq!(retire_requests, vec![(home, 8)], "{after_ack:?}");
+        assert_eq!(retire_requests, vec![&retire], "{after_ack:?}");
 
-        // These are explicit App model-reply fixtures, not an executed
-        // daemon or Work DB. HOST integration owns the actual ledger check.
-        // A retained-Work reply preserves the confirmed empty Home.
-        settled.sequence = 12;
-        drop(app.apply_workspace_model_update(ModelUpdate::Read(settled.clone())));
+        // The host's Work ledger decides whether retirement can take place.
+        // A retained-Work reply acknowledges the edit and confirms the same row.
+        let retained = test_server::published(
+            retire.clone().into(),
+            EditReceipt {
+                identity: settled.identity,
+                sequence: settled.sequence,
+                effects: EditEffects {
+                    channels: vec![settled.channel(channel).unwrap().clone()],
+                    ..EditEffects::default()
+                },
+            },
+            vec![],
+        );
+        drop(app.apply_workspace_model_update(retained));
         assert!(channel_exists(&app));
         assert!(!app.channel_ui.was_deleted(channel));
         assert!(!app.channel_has_open_card(channel));
-        // An authoritative no-work retirement reply removes that same Home.
-        settled.sequence = 13;
-        settled.channels.retain(|entry| entry.id != channel);
-        settled
-            .views
-            .retain(|view| view.scope != Scope::Channel(channel));
-        drop(app.apply_workspace_model_update(ModelUpdate::Read(settled)));
+
+        // A peer's later retirement after the Work settles removes that Home.
+        let removed = test_server::observed(
+            &settled,
+            settled.sequence + 1,
+            retire,
+            EditEffects {
+                views: vec![ViewRevision {
+                    scope,
+                    before: Some(8),
+                    after: None,
+                }],
+                removed_channels: vec![channel],
+                ..EditEffects::default()
+            },
+        );
+        drop(app.apply_workspace_model_update(removed));
         assert!(!channel_exists(&app));
         assert!(app.channel_ui.was_deleted(channel));
     }
@@ -24934,10 +24987,12 @@ fn live_shared_recovery_fixture() -> LiveSharedRecovery {
 }
 
 fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSharedRecovery {
+    use crate::app::workspace_model_sync::test_server;
     use crate::model::{ChannelId, ProjectChannel, ProjectId, ProjectKind, ProjectState};
     use crate::workspace_model::{
-        ModelChannel, ModelProject, WorkspaceModel,
-        views::{Pane, Scope, View},
+        ModelChannel, ModelEdit, ModelProject, WorkspaceModel,
+        delta::{EditEffects, EditReceipt, ViewRevision},
+        views::{Scope, View},
     };
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
@@ -24997,6 +25052,7 @@ fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSh
         let durable = Arc::make_mut(&mut app.durable);
         durable.workspace_model_identity = Some(identity);
         durable.active_channel = Some(channel);
+        durable.card_scopes.insert(card, repository.clone());
         durable.channels.push(ProjectChannel {
             id: channel,
             project_id: project,
@@ -25010,9 +25066,6 @@ fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSh
         });
     }
     app.shared_views = super::super::shared_views::State::for_workspace(&app.durable);
-    let mut view = View::empty(Scope::Channel(channel));
-    view.panes
-        .push(Pane::from_card(app.card_state(card).unwrap(), Some(repository.clone())).unwrap());
     let mut model = WorkspaceModel {
         identity,
         sequence: 1,
@@ -25030,16 +25083,53 @@ fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSh
             ordinal: 1,
             checkout: None,
         }],
-        views: vec![view],
         ..WorkspaceModel::default()
     };
-    drop(app.update(Message::WorkspaceModelObserved(
-        super::super::workspace_model_sync::ModelUpdate::ViewApplied {
-            scope: Scope::Channel(channel),
-            operation: None,
-            model: model.clone(),
+    let (publisher, requests) = test_model_channel();
+    app.workspace_model_tx = publisher;
+    drop(
+        app.update(Message::WorkspaceModelObserved(test_server::connected(
+            model.clone(),
+        ))),
+    );
+    // The live local source settles the scope before the recovery descriptor
+    // arrives. A connection by itself cannot acknowledge a pending seed.
+    app.persist();
+    let scope = Scope::Channel(channel);
+    let request = std::iter::from_fn(|| requests.try_recv_request().ok())
+        .find(|request| matches!(&request.edit, ModelEdit::SeedView { scope: owner, .. } if *owner == scope))
+        .expect("the unadmitted channel publishes its live source");
+    let ModelEdit::SeedView { panes, .. } = &request.edit else {
+        unreachable!()
+    };
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0].id, card);
+    assert_eq!(panes[0].kind, CardKind::Chat(source.clone()));
+    let view = View {
+        scope: scope.clone(),
+        revision: 1,
+        panes: panes.clone(),
+        retired: vec![],
+    };
+    model.sequence += 1;
+    model.views.push(view.clone());
+    let admitted = test_server::published(
+        request,
+        EditReceipt {
+            identity,
+            sequence: model.sequence,
+            effects: EditEffects {
+                views: vec![ViewRevision {
+                    scope,
+                    before: None,
+                    after: Some(1),
+                }],
+                ..EditEffects::default()
+            },
         },
-    )));
+        vec![view],
+    );
+    drop(app.update(Message::WorkspaceModelObserved(admitted)));
     assert!(!app.chat_start_pending(card));
     assert_eq!(chat_runtime(&app, card).session, source);
     // The assertions inspect the presented body. Hidden panes deliberately
