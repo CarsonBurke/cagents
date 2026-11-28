@@ -12,9 +12,10 @@ in which two subagents failed with oversized provider diagnostics:
                    is kept
 
 Each diagnostic ends with a line naming its byte count, which the preview
-leaves out; a copy holding that line holds the whole original. A prompt plays
-one short turn that changes neither subagent. `--resume ID` reopens the
-conversation as ID; otherwise each process starts a new one.
+leaves out; a copy holding that line holds the whole original. The prompt
+`retry-cannot-start` adds a worker whose retry fails before a second agent end.
+`--resume ID` reopens the conversation as ID; otherwise each process starts a
+new one.
 
 Run it through tests/fixtures/fixture-omp.sh, which checks that HOME is a
 marked fixture home. It writes nothing.
@@ -37,6 +38,9 @@ from fixture_home import require_fixture_home
 RETAINED_BYTES = 96 * 1024
 REFUSED_BYTES = 1024 * 1024 + 64 * 1024
 FIRST_LINE = "The fixture request failed."
+RETRY_CHILD = "retry-worker"
+RETRY_TASK = "Check the offline retry path."
+RETRY_ERROR = "The provider ran out of quota."
 
 
 def diagnostic(size):
@@ -75,6 +79,7 @@ class Peer:
     def __init__(self, session):
         self.session = session
         self.clock = 100
+        self.retry_status = None
         self.history = [
             message("user", 1, "Start both offline workers."),
             message("assistant", 2, "Both workers failed. Their diagnostics are in their tabs."),
@@ -113,7 +118,32 @@ class Peer:
         for value in (user, reply):
             self.send({"type": "message_start", "message": value})
             self.send({"type": "message_end", "message": value})
+        if user["content"][0]["text"] == "retry-cannot-start" and self.retry_status is None:
+            self.retry_status = "running"
+            self.send({"type": "subagent_lifecycle", "payload": self.retry_worker()})
         self.send({"type": "agent_end", "isTerminal": True, "messages": [user, reply]})
+
+    def retry_worker(self):
+        return {"id": RETRY_CHILD, "agent": "task", "description": "Retry worker",
+                "task": RETRY_TASK, "status": self.retry_status}
+
+    def retry_messages(self, request):
+        user = message("user", 10, RETRY_TASK)
+        failed = message("assistant", 11, error=RETRY_ERROR)
+        if self.retry_status == "failed":
+            self.answer(request, {"messages": [user, failed]})
+            return
+        self.answer(request, {"messages": [user]})
+        for event in (
+            {"type": "agent_start"},
+            {"type": "message_end", "message": failed},
+            {"type": "agent_end", "isTerminal": False, "messages": [user, failed]},
+            {"type": "auto_retry_end", "success": False, "attempt": 1,
+             "finalError": "The retry continuation could not start."},
+        ):
+            self.send({"type": "subagent_event", "payload": {"id": RETRY_CHILD, "event": event}})
+        self.retry_status = "failed"
+        self.send({"type": "subagent_lifecycle", "payload": self.retry_worker()})
 
     def handle(self, request):
         kind = request.get("type")
@@ -132,12 +162,18 @@ class Peer:
         elif kind == "get_messages_page":
             self.answer(request, {"messages": self.history, "nextCursor": None})
         elif kind == "get_subagents":
-            self.answer(request, {"subagents": [
+            children = [
                 {"id": child, "agent": "task", "description": name,
                  "task": f"{name}: run the offline check", "status": "failed"}
                 for child, (name, _) in CHILDREN.items()
-            ]})
+            ]
+            if self.retry_status is not None:
+                children.append(self.retry_worker())
+            self.answer(request, {"subagents": children})
         elif kind == "get_subagent_messages":
+            if request.get("subagentId") == RETRY_CHILD and self.retry_status is not None:
+                self.retry_messages(request)
+                return
             child = CHILDREN.get(request.get("subagentId"))
             if child is None:
                 self.answer(request, error="Unknown subagent")

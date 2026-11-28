@@ -608,8 +608,10 @@ diagnostic is larger than a child transcript keeps but within what the daemon
 retains, so Details shows a shortened preview and Copy details copies the
 original. Refused worker's is larger than the daemon retains, so only the
 preview remains. Each diagnostic's last line states its byte count, which the
-preview leaves out. A prompt plays one short turn that changes neither
-subagent. Without `--omp`, the app sees Oh My Pi as not installed.
+preview leaves out. Send `retry-cannot-start` to add Retry worker, whose
+automatic retry fails before another `agent_end`. Its transcript shows the
+provider's original failure reason. Without `--omp`, the app sees Oh My Pi
+as not installed.
 
 ```sh
 evidence cli --json agent spawn --provider omp --surface chat \
