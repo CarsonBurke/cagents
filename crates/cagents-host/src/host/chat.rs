@@ -26,6 +26,7 @@ mod owned_listener;
 pub(super) use owned_listener::{
     Roots as CodexListenerRoots, keep_legacy_listeners_fresh as keep_legacy_codex_listeners_fresh,
 };
+pub(super) mod inventory;
 mod paired_close;
 pub(in crate::host) mod pane_start;
 pub(super) mod queue_transfer;
@@ -5142,6 +5143,9 @@ fn process_inner(
             Ok(ServerResponse::ChatListed {
                 sessions: chat_list_inventory(&state),
             })
+        }
+        ClientRequest::ChatListPage { receipt, offset } => {
+            inventory::read(host, client, receipt, offset)
         }
         ClientRequest::ChatStartInPane {
             pane,

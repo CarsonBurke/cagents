@@ -2079,10 +2079,13 @@ impl ControlClient {
     }
 
     pub fn list_chats(&mut self) -> Result<Vec<crate::chat::Session>, ControlError> {
-        match self.request_strict(ClientRequest::ChatList)? {
-            ServerResponse::ChatListed { sessions } => Ok(sessions),
-            response => Err(unexpected_response("a native chat list", &response)),
-        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        crate::terminal_ipc::ChatInventoryPage::collect(
+            |request| {
+                self.request_with_deadline(request, deadline.min(Instant::now() + io_timeout()))
+            },
+            |message| ControlError::Configure(io::Error::other(message)),
+        )
     }
 
     /// Keep one attachment while an updater observes an already listed owner.
@@ -2181,6 +2184,7 @@ impl ControlClient {
         if !matches!(
             &request,
             ClientRequest::ChatList
+                | ClientRequest::ChatListPage { .. }
                 | ClientRequest::UpgradeImpact { .. }
                 | ClientRequest::ChatCommand {
                     command: crate::chat::Command::Interrupt
@@ -3954,6 +3958,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::ChatAttached { .. } => "chat_attached",
         ServerResponse::ChatSnapshot { .. } => "chat_snapshot",
         ServerResponse::ChatListed { .. } => "chat_listed",
+        ServerResponse::ChatListedPage(_) => "chat_listed_page",
         ServerResponse::ChatCapacity { .. } => "chat_capacity",
         ServerResponse::ChatReleaseInspected { .. } => "chat_release_inspected",
         ServerResponse::ChatLostProcesses { .. } => "chat_lost_processes",

@@ -461,6 +461,96 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
     }
 }
 
+#[test]
+fn oversized_chat_inventory_lists_through_the_connection_writer() {
+    use crate::{
+        control::{ControlClient, ControlError},
+        terminal_ipc::ChatInventoryPage,
+    };
+
+    let (proof, host) = panic_test_host("wire-chat-pages");
+    let (mut session, _) = account_switch_sessions(proof);
+    session
+        .launch
+        .recipe
+        .environment
+        .extend((0..8).map(|index| (format!("FIXTURE_VALUE_{index}"), "x".repeat(120 * 1024))));
+    let mut expected = Vec::new();
+    {
+        let mut state = host.lock().unwrap();
+        for _ in 0..9 {
+            session.id = TerminalId::new();
+            state.chat_spawning.insert(session.id, session.clone());
+            expected.push(session.id);
+        }
+    }
+    expected.sort_unstable();
+
+    thread::scope(|scope| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        scope.spawn(|| serve_fixture_user(peer, 1, host.clone()));
+        let mut client = ControlClient::from_stream(stream).unwrap();
+        let sessions = client.list_chats().unwrap();
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            sessions
+                .iter()
+                .all(|hosted| hosted.launch.recipe == session.launch.recipe)
+        );
+
+        let ServerResponse::ChatListedPage(first) =
+            client.fixture_request(ClientRequest::ChatList).unwrap()
+        else {
+            panic!("oversized inventory must start with a page");
+        };
+        assert!(!first.complete);
+        let removed = expected.pop().unwrap();
+        host.lock().unwrap().chat_spawning.remove(&removed).unwrap();
+        let continuation = ClientRequest::ChatListPage {
+            receipt: first.receipt,
+            offset: first.sessions.len() as u32,
+        };
+        let (other, peer) = UnixStream::pair().unwrap();
+        scope.spawn(|| serve_fixture_user(peer, 2, host.clone()));
+        let mut other = ControlClient::from_stream(other).unwrap();
+        assert!(matches!(
+            other.fixture_request(continuation),
+            Err(ControlError::Remote {
+                retryable: true,
+                ..
+            })
+        ));
+        let mut first = Some(first);
+        let frozen = ChatInventoryPage::collect(
+            |request| match request {
+                ClientRequest::ChatList => {
+                    Ok(ServerResponse::ChatListedPage(first.take().unwrap()))
+                }
+                request => client.fixture_request(request),
+            },
+            |message| ControlError::Configure(io::Error::other(message)),
+        )
+        .unwrap();
+        assert_eq!(frozen.last().unwrap().id, removed);
+        assert_eq!(frozen.len(), expected.len() + 1);
+        assert_eq!(
+            client
+                .list_chats()
+                .unwrap()
+                .iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            expected,
+        );
+    });
+}
+
 fn account_switch_sessions(
     proof: HostSessionProof,
 ) -> (crate::chat::Session, crate::chat::Session) {

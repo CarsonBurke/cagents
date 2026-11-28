@@ -509,6 +509,7 @@ pub(crate) struct HostState {
     pub(super) chat_resolutions: BTreeMap<ClientId, super::chat::upgrade_resolution::Attempt>,
     pub(super) history_retirement: Option<std::sync::mpsc::SyncSender<()>>,
     pub(super) exited_queue_transfers: super::chat::queue_transfer::Transfers,
+    pub(super) chat_inventory_transfers: super::chat::inventory::Transfers,
     pub(super) exited_queue_archive: Arc<super::chat::queue_transfer::Archive>,
     /// Where this daemon's upgrade handoff keeps durable evidence, including
     /// retained conversations a restore could not reattach.
@@ -717,6 +718,7 @@ impl HostState {
             chat_resolutions: BTreeMap::new(),
             history_retirement: None,
             exited_queue_transfers: Default::default(),
+            chat_inventory_transfers: Default::default(),
             exited_queue_archive: Arc::default(),
             upgrade_evidence: None,
         }
@@ -784,6 +786,7 @@ impl HostState {
         self.forget_mobile_client(client_id);
         self.chat_resolutions.remove(&client_id);
         self.exited_queue_transfers.remove(client_id);
+        self.chat_inventory_transfers.remove(client_id);
         if self.notification_watchers.remove(&client_id).is_some()
             && let Some(notifications) = &self.notifications
         {
@@ -1449,6 +1452,7 @@ impl HostState {
             .remove(&client_id)
             .is_some_and(|attempt| attempt.is_history());
         self.exited_queue_transfers.remove(client_id);
+        self.chat_inventory_transfers.remove(client_id);
         if let Some(presence) = self.notification_watchers.remove(&client_id) {
             self.recheck_dropped_window_history(&presence);
             if let Some(notifications) = &self.notifications {

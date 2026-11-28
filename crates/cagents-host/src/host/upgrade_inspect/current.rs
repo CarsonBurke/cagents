@@ -107,6 +107,7 @@ impl Client {
                 | ClientRequest::List
                 | ClientRequest::ListPage { .. }
                 | ClientRequest::ChatList
+                | ClientRequest::ChatListPage { .. }
                 | ClientRequest::ResolveUpgradeChat { .. }
                 | ClientRequest::ChatDetach { .. }
                 | ClientRequest::ChatAttach { .. }
@@ -200,14 +201,12 @@ impl Client {
     }
 
     pub(super) fn list(&mut self) -> Result<Vec<Session>, String> {
-        match self.request(ClientRequest::ChatList, true)? {
-            ServerResponse::ChatListed { sessions }
-                if sessions.len() <= crate::upgrade::handoff::MAX_CHATS =>
-            {
-                Ok(sessions)
-            }
-            _ => Err("Source chat inventory is unsupported or exceeds the inspection limit".into()),
+        let sessions =
+            ipc::ChatInventoryPage::collect(|request| self.request(request, true), String::from)?;
+        if sessions.len() > crate::upgrade::handoff::MAX_CHATS {
+            return Err("Source chat inventory exceeds the inspection limit".into());
         }
+        Ok(sessions)
     }
 
     pub(super) fn terminals(&mut self) -> Result<Vec<ipc::TerminalDescriptor>, String> {
@@ -603,6 +602,9 @@ impl<'de> serde::Deserialize<'de> for InspectionResponse {
                             sessions: value.sessions,
                         }
                     }
+                    61 if !ipc::decoding_before(ipc::CHAT_INVENTORY_PAGES_PROTOCOL) => {
+                        ServerResponse::ChatListedPage(variant.newtype_variant()?)
+                    }
                     18 => {
                         let value: Resolved = variant.newtype_variant()?;
                         ServerResponse::UpgradeChatResolved {
@@ -932,6 +934,16 @@ mod tests {
             })
             .unwrap(),
             [0, 0, 0]
+        );
+        assert_eq!(
+            postcard::to_allocvec(&ServerResponse::ChatListedPage(ipc::ChatInventoryPage {
+                receipt: uuid::Uuid::nil(),
+                offset: 7,
+                sessions: vec![],
+                complete: true,
+            }))
+            .unwrap(),
+            [vec![61, 16], vec![0; 16], vec![7, 0, 1]].concat()
         );
         let source = super::super::tests::session();
         assert_eq!(

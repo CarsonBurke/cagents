@@ -67,6 +67,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::List
         | R::ListPage { .. }
         | R::ChatList
+        | R::ChatListPage { .. }
         | R::Attach { .. }
         | R::Detach { .. }
         | R::Snapshot { .. }
@@ -364,6 +365,7 @@ pub(super) fn admit(host: &SharedHost, request: &ClientRequest) -> Result<(), Pr
                 | ClientRequest::List
                 | ClientRequest::ListPage { .. }
                 | ClientRequest::ChatList
+                | ClientRequest::ChatListPage { .. }
                 // These only see this daemon's live bridge connections.
                 | ClientRequest::WatchMobile {
                     topic: crate::terminal_ipc::MobileWatch::BridgePresence,

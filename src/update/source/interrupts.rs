@@ -370,10 +370,10 @@ fn begin_with(
     deadline: Instant,
 ) -> Result<BTreeMap<TerminalId, Observation>, UpdateError> {
     fence(client, consent, deadline)?;
-    let chats = match request(client, ClientRequest::ChatList, deadline)? {
-        ServerResponse::ChatListed { sessions } => sessions,
-        _ => return Err(invalid("The source did not list its issued conversations")),
-    };
+    let chats = crate::terminal_ipc::ChatInventoryPage::collect(
+        |query| request(client, query, deadline),
+        invalid,
+    )?;
     let entries = directory(client, deadline)?;
     let mut observations = BTreeMap::new();
     for item in consent.sessions.iter().filter(|item| {
