@@ -173,7 +173,7 @@ impl Cagents {
             Some(chat::SideQuestion::unavailable(provider))
         } else if runtime.snapshot.read_only_reason.is_some() {
             Some("This conversation is read-only, so it can't answer a side question.".into())
-        } else if runtime.snapshot.exited {
+        } else if runtime.provider_stopped() {
             Some(format!(
                 "{label} isn't running, so it can't answer a side question. Reopen the conversation, then ask again."
             ))
@@ -575,7 +575,7 @@ mod tests {
         }
         // What a stopped, read-only or starting conversation reports about
         // side questions is not yet its own, so the state is what's said.
-        let cases: [(&dyn Fn(&mut Runtime), &str); 6] = [
+        let cases: [(&dyn Fn(&mut Runtime), &str); 7] = [
             (
                 &|runtime| {
                     let snapshot = snapshot(runtime);
@@ -602,7 +602,19 @@ mod tests {
             (
                 &|runtime| {
                     runtime.disconnected = false;
-                    snapshot(runtime).ready = false;
+                    runtime.resume_failed = true;
+                    let snapshot = snapshot(runtime);
+                    snapshot.ready = true;
+                    snapshot.capabilities.side_questions = true;
+                },
+                "isn't running",
+            ),
+            (
+                &|runtime| {
+                    runtime.resume_failed = false;
+                    let snapshot = snapshot(runtime);
+                    snapshot.ready = false;
+                    snapshot.capabilities.side_questions = false;
                 },
                 "still starting",
             ),

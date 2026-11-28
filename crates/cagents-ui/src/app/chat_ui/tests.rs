@@ -5128,6 +5128,7 @@ fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft
         !runtime.snapshot.exited,
         "the old snapshot has not caught up"
     );
+    assert!(!runtime.composer_available(false));
     assert_eq!(runtime.composer.text().trim(), "Still my draft");
     assert!(
         visible_text(&app, card)

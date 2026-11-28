@@ -6231,6 +6231,12 @@ impl Runtime {
         self.snapshot.capabilities.attachments || self.has_connected_saved_history(&self.snapshot)
     }
 
+    /// A failed handoff can prove the provider stopped before its last
+    /// presentation snapshot reaches this pane.
+    fn provider_stopped(&self) -> bool {
+        self.resume_failed || self.snapshot.exited
+    }
+
     /// A conversation attached to here whose first start has yet to finish. Its
     /// provider would refuse a message, so one waits in the composer until it
     /// can go. One with history that isn't ready has lost its provider instead,
@@ -6239,7 +6245,7 @@ impl Runtime {
         !self.is_draft()
             && self.connected()
             && !self.snapshot.ready
-            && !self.snapshot.exited
+            && !self.provider_stopped()
             && self.snapshot.error.is_none()
             && self.snapshot.items.is_empty()
             && self.queued.is_none()
@@ -6252,7 +6258,7 @@ impl Runtime {
         !transitioning
             && !self.closed_elsewhere
             && !self.disconnected
-            && !self.snapshot.exited
+            && !self.provider_stopped()
             && self.queued.is_none()
     }
 
@@ -6265,7 +6271,7 @@ impl Runtime {
         let commands =
             available && snapshot.ready && !snapshot.busy && snapshot.read_only_reason.is_none();
         let attach = !transitioning
-            && (!snapshot.exited || self.has_connected_saved_history(snapshot))
+            && (!self.provider_stopped() || self.has_connected_saved_history(snapshot))
             && !self.closed_elsewhere
             && !self.disconnected
             && self.queued.is_none()
@@ -17761,8 +17767,7 @@ impl Cagents {
                     || runtime.queued.is_some()
                     || (!runtime.is_draft()
                         && (runtime.disconnected
-                            || runtime.resume_failed
-                            || runtime.snapshot.exited
+                            || runtime.provider_stopped()
                             || runtime.snapshot.read_only_reason.is_some()
                             || runtime.provider_coming_up()))
                 {
@@ -18288,6 +18293,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.provider_stopped() {
+                    return Task::none();
+                }
                 if runtime.interrupt_casualties() > 0 && runtime.interrupt_armed.is_none() {
                     let at = Instant::now();
                     runtime.interrupt_armed = Some(at);
