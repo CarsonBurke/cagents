@@ -150,6 +150,7 @@ fn saved_untyped_blocks_are_skipped_but_live_frames_stay_strict() {
     ]);
     let record = HistoryRecord {
         stop_markers: Vec::new(),
+        stopped_tools: HashSet::new(),
         frame: frame(content),
         tool_calls: HashMap::new(),
         gap: None,
@@ -1773,7 +1774,7 @@ fn replayed_and_historical_child_answers_do_not_clear_a_later_retry_failure() {
         .message_with_tools(
             &answer("previously-unseen-history-carrier"),
             &mut history,
-            &HashMap::new(),
+            None,
             true,
         )
         .unwrap();
@@ -5176,6 +5177,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
         .history_message(
             &HistoryRecord {
                 stop_markers: Vec::new(),
+                stopped_tools: HashSet::new(),
                 frame: json!({"type":"assistant","uuid":"call","message":{"id":"msg-call","role":"assistant","content":[{"type":"tool_use","id":"toolu_skill","name":"Skill","input":{"skill":"release-notes"}}]}}),
                 tool_calls: HashMap::new(),
                 gap: None,
@@ -5188,6 +5190,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
         .history_message(
             &HistoryRecord {
                 stop_markers: Vec::new(),
+                stopped_tools: HashSet::new(),
                 frame: json!({"type":"user","uuid":"instructions","isMeta":true,"sourceToolUseID":"toolu_skill","message":{"role":"user","content":[{"type":"text","text":SKILL_BODY}]}}),
                 tool_calls: HashMap::new(),
                 gap: None,
@@ -9379,6 +9382,7 @@ fn history_notification_rendering_does_not_settle_live_owners() {
     let expected = delivery(&frame);
     let record = HistoryRecord {
         stop_markers: Vec::new(),
+        stopped_tools: HashSet::new(),
         frame: frame.clone(),
         tool_calls: HashMap::new(),
         gap: None,
@@ -14833,18 +14837,13 @@ fn stopping_while_text_streams_shows_one_marker_and_no_failure() {
 fn a_saved_stop_reads_as_the_live_one() {
     let mut adapter = Claude::default();
     let mut step = Step::default();
-    for frame in [
+    let mut history = correlation_history(vec![
         stop_call(),
         stop_refusal(),
         stop_record_frame("stop-record", "[Request interrupted by user for tool use]"),
         json!({"type":"user","uuid":"next","parent_tool_use_id":null,"message":{"role":"user","content":"Carry on differently"}}),
-    ] {
-        let record = HistoryRecord {
-            stop_markers: Vec::new(),
-            frame,
-            tool_calls: HashMap::new(),
-            gap: None,
-        };
+    ]);
+    for record in history.page().unwrap() {
         adapter.history_message(&record, &mut step).unwrap();
     }
     let items = last_items(&step.events);
@@ -14871,6 +14870,30 @@ fn a_saved_stop_reads_as_the_live_one() {
         })
         .collect();
     assert_eq!(prompts, ["Carry on differently"]);
+}
+
+#[test]
+fn a_native_saved_stop_settles_a_refusal_without_its_call() {
+    let mut refusal = stop_refusal();
+    refusal["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"type":"text","text":"Stop this step"}));
+    let mut history = correlation_history(vec![
+        refusal,
+        stop_record_frame("stop-record", "[Request interrupted by user for tool use]"),
+    ]);
+    let mut adapter = Claude::default();
+    let mut step = Step::default();
+    for record in history.page().unwrap() {
+        adapter.history_message(&record, &mut step).unwrap();
+    }
+    let items = last_items(&step.events);
+    assert_eq!(
+        items.iter().find_map(|item| item.content.status()),
+        Some(ToolStatus::Stopped)
+    );
+    assert!(chat::is_stopped_notice(&items.last().unwrap().content));
 }
 
 /// A declined call that no stop follows stays declined, and a person's
@@ -15341,6 +15364,260 @@ fn a_provider_stop_record_replaces_only_its_own_fallback_on_replay() {
         };
         assert_eq!(ids, expected, "scheduled {scheduled}");
     }
+}
+
+#[test]
+fn a_saved_stop_settles_only_its_tools_across_older_pages() {
+    const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
+    let mut transcript = tempfile::tempfile().unwrap();
+    let mut earlier_call = stop_call();
+    earlier_call["uuid"] = json!("earlier-call");
+    earlier_call["message"]["content"][0]["id"] = json!("earlier-denied");
+    let mut earlier_refusal = stop_refusal();
+    earlier_refusal["uuid"] = json!("earlier-refusal");
+    earlier_refusal["message"]["content"][0]["tool_use_id"] = json!("earlier-denied");
+    let mut call = stop_call();
+    for id in ["unfinished", "finished", "failed"] {
+        let mut sibling = call["message"]["content"][0].clone();
+        sibling["id"] = json!(id);
+        call["message"]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(sibling);
+    }
+    let mut stopped_results = stop_refusal();
+    stopped_results["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .extend([
+            correlation_result("finished", false),
+            correlation_result("failed", true),
+        ]);
+    for frame in [
+        json!({"type":"user","uuid":"earlier-prompt","message":{"content":"Earlier prompt"}}),
+        earlier_call,
+        earlier_refusal,
+        json!({"type":"user","uuid":"stopped-prompt","message":{"content":"Stopped prompt"}}),
+        call,
+        stopped_results,
+    ] {
+        writeln!(transcript, "{frame}").unwrap();
+    }
+    // The first page contains later history. The second page holds the
+    // stopped result, with its call and unfinished sibling on the third.
+    for index in 0..199 {
+        writeln!(
+            transcript,
+            "{}",
+            json!({"type":"user","uuid":format!("later-{index}"),"message":{"content":"Later prompt"}})
+        )
+        .unwrap();
+    }
+    for history_only in [false, true] {
+        transcript.rewind().unwrap();
+        let history = History::index_for_start(
+            transcript.try_clone().unwrap(),
+            SESSION,
+            4096,
+            16,
+            vec![StopReceipt {
+                id: "saved:stopped".into(),
+                anchors: if history_only {
+                    vec!["missing-live-refusal".into(), "call-carrier".into()]
+                } else {
+                    vec!["refusal-carrier".into(), "call-carrier".into()]
+                },
+            }],
+        )
+        .unwrap();
+        let mut adapter = Claude {
+            history: Some(history),
+            history_only,
+            ready: true,
+            ..Claude::default()
+        };
+        adapter.initialize_for_start().unwrap();
+        if !history_only {
+            adapter
+                .send_prompt("New active turn".into(), vec![], PromptMode::Send)
+                .unwrap();
+            let mut active = stop_call();
+            active["uuid"] = json!("active-call");
+            active["message"]["id"] = json!("active-message");
+            active["message"]["content"][0]["id"] = json!("active");
+            let mut denied = active["message"]["content"][0].clone();
+            denied["id"] = json!("active-denied");
+            active["message"]["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(denied);
+            adapter.receive(active).unwrap();
+            let mut refusal = stop_refusal();
+            refusal["uuid"] = json!("active-refusal");
+            refusal["message"]["content"][0]["tool_use_id"] = json!("active-denied");
+            adapter.receive(refusal).unwrap();
+        }
+        let older = adapter.command(Command::LoadEarlier).unwrap();
+        let [Event::History { items, .. }] = older.events.as_slice() else {
+            panic!("expected the saved result page");
+        };
+        assert_eq!(
+            items
+                .iter()
+                .find(|item| item.id == "toolu_stop")
+                .unwrap()
+                .content
+                .status(),
+            Some(ToolStatus::Stopped)
+        );
+        assert_eq!(items.first().unwrap().id, "toolu_stop");
+        if !history_only {
+            assert_eq!(items[3].id, "saved:stopped");
+            assert!(chat::is_stopped_notice(&items[3].content));
+        }
+        // Earlier pages must recover the outcome even after the tool cache
+        // evicts the result that has already been shown on a later page.
+        adapter.forget_tool(&ScopedId::new(None, "toolu_stop"));
+
+        let oldest = adapter.command(Command::LoadEarlier).unwrap();
+        let [Event::History { items, .. }] = oldest.events.as_slice() else {
+            panic!("expected the saved call page");
+        };
+        for (id, expected) in [
+            ("earlier-denied", ToolStatus::Denied),
+            ("toolu_stop", ToolStatus::Stopped),
+            ("unfinished", ToolStatus::Stopped),
+            ("finished", ToolStatus::Succeeded),
+            ("failed", ToolStatus::Failed),
+        ] {
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|item| item.id == id)
+                    .unwrap()
+                    .content
+                    .status(),
+                Some(expected),
+                "{id}, read only: {history_only}"
+            );
+        }
+        if history_only {
+            let marker = items.last().unwrap();
+            assert_eq!(marker.id, "saved:stopped");
+            assert!(chat::is_stopped_notice(&marker.content));
+        }
+        if !history_only {
+            assert_eq!(
+                adapter.tools[&ScopedId::new(None, "active")]
+                    .content
+                    .status(),
+                Some(ToolStatus::Running)
+            );
+            assert_eq!(
+                adapter.tools[&ScopedId::new(None, "active-denied")]
+                    .content
+                    .status(),
+                Some(ToolStatus::Denied)
+            );
+            let live_stop = adapter
+                .receive(stop_record_frame(
+                    "live-stop",
+                    "[Request interrupted by user]",
+                ))
+                .unwrap();
+            for id in ["active", "active-denied"] {
+                assert_eq!(
+                    last_items(&live_stop.events)
+                        .iter()
+                        .find(|item| item.id == id)
+                        .unwrap()
+                        .content
+                        .status(),
+                    Some(ToolStatus::Stopped)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_saved_stop_respects_a_scheduled_turn_boundary_and_sibling_branch() {
+    const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
+    let mut transcript = tempfile::tempfile().unwrap();
+    let call = |id, parent| {
+        json!({"type":"assistant","uuid":id,"parentUuid":parent,"message":{"content":[
+            {"type":"tool_use","id":id,"name":"Read","input":{"file_path":"notes.txt"}}
+        ]}})
+    };
+    let mut agent = call("stopped", "timer");
+    agent["message"]["content"][0]["name"] = json!("Agent");
+    agent["message"]["content"][0]["input"] = json!({"description":"Read the notes"});
+    for frame in [
+        json!({"type":"user","uuid":"root","parentUuid":null,"message":{"content":"Start"}}),
+        call("before-timer", "root"),
+        json!({"type":"user","uuid":"timer","parentUuid":"before-timer","isMeta":true,
+            "promptSource":"system","turnOrigin":"scheduled","message":{"content":"Scheduled wakeup"}}),
+        agent,
+        json!({"type":"system","subtype":"task_started","uuid":"agent-started",
+            "parentUuid":"stopped","task_id":"agent-task","tool_use_id":"stopped"}),
+        json!({"type":"assistant","uuid":"stop-carrier","parentUuid":"agent-started",
+            "message":{"content":"Still checking the notes"}}),
+        call("sibling", "root"),
+    ] {
+        writeln!(transcript, "{frame}").unwrap();
+    }
+    transcript.rewind().unwrap();
+    let history = History::index_for_start(
+        transcript,
+        SESSION,
+        4096,
+        16,
+        vec![StopReceipt {
+            id: "saved:stopped".into(),
+            anchors: vec!["stop-carrier".into(), "stopped".into(), "timer".into()],
+        }],
+    )
+    .unwrap();
+    let mut adapter = Claude {
+        history: Some(history),
+        history_only: true,
+        ..Claude::default()
+    };
+    let step = adapter.initialize_for_start().unwrap();
+    let items = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::History { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap();
+    for (id, expected) in [
+        ("before-timer", ToolStatus::Running),
+        ("stopped", ToolStatus::Stopped),
+        ("sibling", ToolStatus::Running),
+    ] {
+        assert_eq!(
+            items
+                .iter()
+                .find(|item| item.id == id)
+                .unwrap()
+                .content
+                .status(),
+            Some(expected),
+            "{id}"
+        );
+    }
+    assert_eq!(
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Subagent { id, status, .. } if id == "stopped" => *status,
+                _ => None,
+            })
+            .last(),
+        Some(ToolStatus::Stopped)
+    );
 }
 
 #[test]
