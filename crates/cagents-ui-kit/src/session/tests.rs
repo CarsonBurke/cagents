@@ -129,6 +129,7 @@ impl SessionStore for FakeStore {
         _card_id: CardId,
         _expected_terminal_id: TerminalId,
         _replacement: &TerminalSession,
+        _previous_output: &[PriorTerminalTranscript],
     ) -> Result<(), StoreError> {
         self.write()
     }
@@ -1579,6 +1580,51 @@ fn conversion_checkpoints_preserve_discovered_identity_before_fast_cli_return() 
 }
 
 #[test]
+fn coalesced_terminal_retries_keep_output_when_the_first_card_snapshot_has_not_landed() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("terminal-retry.sqlite3");
+    let store = StateStore::open(&path, BootId::new("boot-terminal-retry")).unwrap();
+    let workspace = workspace();
+    let card = workspace.cards[0].id;
+    let CardKind::Terminal(first) = workspace.cards[0].kind.clone() else {
+        panic!("expected a terminal fixture");
+    };
+    let next = || TerminalSession {
+        id: TerminalId::new(),
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe: first.launch.clone(),
+            last_exit: None,
+        },
+        ..first.clone()
+    };
+    let second = next();
+    let third = next();
+    let transition = |from: TerminalId, to, log: &str| IdentityReplacement {
+        card_id: card,
+        expected_terminal_id: from,
+        replacement: Replacement::Terminal {
+            session: to,
+            previous_output: vec![PriorTerminalTranscript {
+                terminal_id: from,
+                path: Some(PathBuf::from(log)),
+            }],
+        },
+    };
+
+    let mut queue = QueueState::default();
+    queue.queue_identity_replacement(transition(first.id, second.clone(), "first.log"));
+    queue.queue_identity_replacement(transition(second.id, third, "second.log"));
+    let cutover = queue.identity_replacements.remove(&card).unwrap();
+    assert_eq!(cutover.expected_terminal_id, first.id);
+    cutover.apply(&store).unwrap();
+
+    let mut owners = TranscriptOwners::default();
+    owners.add_window(crate::persistence::read_claimed_transcript_names(&path).unwrap());
+    assert!(owners.saved.contains("first"));
+    assert!(owners.saved.contains("second"));
+}
+
+#[test]
 fn terminal_identity_replacement_precedes_snapshot_on_writer_lane() {
     let directory = tempdir().unwrap();
     let path = directory.path().join("terminal-relaunch.sqlite3");
@@ -2285,6 +2331,7 @@ impl SessionStore for CatalogStore {
         _card_id: CardId,
         _expected_terminal_id: TerminalId,
         _replacement: &TerminalSession,
+        _previous_output: &[PriorTerminalTranscript],
     ) -> Result<(), StoreError> {
         Ok(())
     }
@@ -2628,9 +2675,14 @@ fn retained_copy_explicit_retry_commits_real_bytes_after_its_initial_error() {
             card: CardId,
             expected: TerminalId,
             replacement: &TerminalSession,
+            previous_output: &[PriorTerminalTranscript],
         ) -> Result<(), StoreError> {
-            self.store
-                .replace_terminal_identity(card, expected, replacement)
+            self.store.replace_terminal_identity_with_prior_output(
+                card,
+                expected,
+                replacement,
+                previous_output,
+            )
         }
         fn replace_chat_identity(
             &self,
@@ -4296,12 +4348,22 @@ fn a_relaunch_after_a_refused_one_starts_from_the_stored_identity() {
     );
 
     let latest = relaunch(TerminalId::new());
-    runtime.replace_terminal_identity(card_id, refused.id, latest.clone());
+    runtime.replace_terminal_identity_with_prior_output(
+        card_id,
+        refused.id,
+        latest.clone(),
+        Some(PathBuf::from("intermediate-output.log")),
+    );
     state.cards[0].kind = CardKind::Terminal(latest.clone());
     runtime.snapshot(Arc::new(state));
     runtime.flush(timeout).unwrap();
     assert!(latest_health(&health).quarantined.is_empty());
     runtime.shutdown();
+
+    let mut owners = TranscriptOwners::default();
+    owners.add_window(crate::persistence::read_claimed_transcript_names(&path).unwrap());
+    assert!(owners.saved.contains("intermediate-output"));
+    assert!(owners.saved.contains(&refused.id.to_string()));
 
     let (mut reopened, restored) = SessionRuntime::open(&path, boot).unwrap();
     assert_eq!(restored.unwrap().cards[0].kind, CardKind::Terminal(latest));

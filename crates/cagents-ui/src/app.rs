@@ -7342,7 +7342,21 @@ impl Cagents {
                             last_exit: None,
                         };
                     }
-                    writer.replace_terminal_identity(card, terminal, replacement);
+                    let transcript = self.card_state(card).and_then(|state| {
+                        let CardKind::Terminal(source) = &state.kind else {
+                            return None;
+                        };
+                        if source.id != terminal {
+                            return None;
+                        }
+                        source.transcript_path.clone()
+                    });
+                    writer.replace_terminal_identity_with_prior_output(
+                        card,
+                        terminal,
+                        replacement,
+                        transcript,
+                    );
                 }
                 if let Some(state) = self.card_state_mut(card) {
                     state.kind = CardKind::Terminal(started.session);
@@ -10761,6 +10775,7 @@ impl Cagents {
             && session.continuity.live_proof().is_none()
         {
             let expected_terminal_id = session.id;
+            let transcript = session.transcript_path.clone();
             let replacement = match fresh_terminal_relaunch(session) {
                 Ok(replacement) => replacement,
                 Err(error) => {
@@ -10769,7 +10784,7 @@ impl Cagents {
                 }
             };
             *session = replacement.clone();
-            Some((expected_terminal_id, replacement))
+            Some((expected_terminal_id, replacement, transcript))
         } else {
             None
         };
@@ -10784,17 +10799,22 @@ impl Cagents {
             durable_state.kind = state.kind.clone();
         }
         self.status = None;
-        if let Some((expected_terminal_id, _)) = &terminal_replacement {
+        if let Some((expected_terminal_id, ..)) = &terminal_replacement {
             // A fresh actor must not inherit its predecessor's sidebar news.
             // Retiring that attribution does not acknowledge the old journal.
             self.sidebar_state.forget_card_attention(card);
             // The ended identity's final-screen outcome is spent.
             self.retained_outputs.remove(expected_terminal_id);
         }
-        if let Some((expected_terminal_id, replacement)) = terminal_replacement
+        if let Some((expected_terminal_id, replacement, transcript)) = terminal_replacement
             && let Some(session) = &self.session
         {
-            session.replace_terminal_identity(card, expected_terminal_id, replacement);
+            session.replace_terminal_identity_with_prior_output(
+                card,
+                expected_terminal_id,
+                replacement,
+                transcript,
+            );
         }
         self.persist();
 
