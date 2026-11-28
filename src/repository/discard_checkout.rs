@@ -275,16 +275,23 @@ impl DiscardCheckout {
     /// name a retained directory. A checkout without staged entries can have
     /// no index yet.
     pub(super) fn copy_index(&self, destination: &Path) -> Result<(), ValidationError> {
-        let name = Path::new("index");
-        match fs_safety::metadata_beneath(&self.admin, name) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => return Err(discard_io("the checkout index is not a regular file")),
+        let mut source = match fs_safety::open_beneath(&self.admin, Path::new("index")) {
+            Ok(file) => file,
             Err(error) if error.is_not_found() => return Ok(()),
             Err(error) => return Err(discard_io(error)),
+        };
+        let metadata = source.metadata().map_err(discard_io)?;
+        if !metadata.is_file() {
+            return Err(discard_io("the checkout index is not a regular file"));
         }
-        let mut source = fs_safety::open_beneath(&self.admin, name).map_err(discard_io)?;
+        let modified = metadata.modified().map_err(discard_io)?;
         let mut destination = fs::File::create_new(destination).map_err(discard_io)?;
         io::copy(&mut source, &mut destination).map_err(discard_io)?;
+        // Git compares cached worktree stat data with the index mtime.
+        // Advancing it could make a same-size edit look unchanged.
+        destination
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .map_err(discard_io)?;
         Ok(())
     }
 }

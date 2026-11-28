@@ -4436,15 +4436,24 @@ fn tracked_discard_uses_the_linked_checkout_and_its_own_index_after_relocation()
         OsStr::new("--detach"),
         linked.as_os_str(),
     ]);
-    fs::write(linked.join("selected.txt"), b"linked stage").unwrap();
+    // Give the staged data, worktree edit and index the same mtime. Git
+    // must compare contents even when the size and cached stat data match.
+    fixture.run(&linked, &["config", "core.trustctime", "false"]);
+    let timestamp = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+    let times = fs::FileTimes::new().set_modified(timestamp);
+    let selected = linked.join("selected.txt");
+    fs::write(&selected, b"linked stage").unwrap();
+    fs::File::open(&selected).unwrap().set_times(times).unwrap();
     fixture.run(&linked, &["add", "selected.txt"]);
     fixture.run(&linked, &["update-index", "--split-index"]);
-    fs::write(linked.join("selected.txt"), b"linked edits").unwrap();
     let index = fixture.run(
         &linked,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
     );
     let index = PathBuf::from(String::from_utf8(index).unwrap().trim());
+    fs::File::open(&index).unwrap().set_times(times).unwrap();
+    fs::write(&selected, b"linked edits").unwrap();
+    fs::File::open(&selected).unwrap().set_times(times).unwrap();
     let original_index = fs::read(&index).unwrap();
     let relocated = linked.with_file_name("relocated");
     let service = RepositoryService::new(
