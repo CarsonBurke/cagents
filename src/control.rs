@@ -4517,12 +4517,15 @@ where
     let existing_only = match &cli.command {
         TopCommand::Channel { command } => match channel_list_path_error(command) {
             Ok(Some(error)) => {
-                let absent = crate::terminal_ipc::local_daemon_socket_path().is_ok_and(|socket| {
-                    socket
-                        .symlink_metadata()
-                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-                        && confirm_daemon_absent(&socket).is_ok()
-                });
+                let absent = match crate::terminal_ipc::local_daemon_socket_path() {
+                    Ok(socket) => {
+                        socket
+                            .symlink_metadata()
+                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                            && confirm_daemon_absent(&socket).is_ok()
+                    }
+                    Err(error) => error.kind() == io::ErrorKind::NotFound,
+                };
                 if absent {
                     emit_error(cli.global.json, &error);
                     return ExitCode::FAILURE;
@@ -7277,10 +7280,10 @@ fn channel_list_path_error(command: &ChannelCommand) -> Result<Option<AppError>,
     else {
         return Ok(None);
     };
+    let path = registered_project_path(Some(path.clone()))?;
     if crate::device::is_remote() {
         return Ok(None);
     }
-    let path = registered_project_path(Some(path.clone()))?;
     match std::fs::metadata(&path) {
         Ok(metadata) if metadata.is_dir() => Ok(None),
         Ok(_) => Err(AppError::new(
@@ -7326,7 +7329,8 @@ fn resolve_registered_repository(
                 // Do not fold a `..` after a symlink in an existing path.
                 Ok(existing) => model.project(&existing),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    let named = crate::project_location::lexically_normal(&given);
+                    let named = crate::project_location::canonicalize_with_missing_tail(&given)
+                        .map_err(|error| AppError::new("repository", error))?;
                     match model
                         .project(&named)
                         .or_else(|| model.project(&named.join(".git")))
@@ -10232,26 +10236,35 @@ mod tests {
 
     #[test]
     fn project_close_and_channel_list_can_name_a_missing_linked_checkout() {
-        let Some(checkout) = git_checkout() else {
+        let (Some(left_checkout), Some(right_checkout)) = (git_checkout(), git_checkout()) else {
             return;
         };
-        git(
-            checkout.path(),
-            &["commit", "--allow-empty", "-m", "initial"],
-        );
-        let directory = tempfile::tempdir().unwrap();
-        let linked = directory.path().canonicalize().unwrap().join("linked");
-        git(
-            checkout.path(),
-            &["worktree", "add", "--detach", linked.to_str().unwrap()],
-        );
-        let key = checkout.path().join(".git").canonicalize().unwrap();
-        let mut model = model_with_channels(&key, &[]);
-        model.projects[0].kind = crate::model::ProjectKind::Git;
-        std::fs::remove_dir_all(&linked).unwrap();
+        let left = left_checkout.path().canonicalize().unwrap();
+        let right = right_checkout.path().canonicalize().unwrap();
+        let mut model = WorkspaceModel::default();
+        for repository in [&left, &right] {
+            git(repository, &["commit", "--allow-empty", "-m", "initial"]);
+            let linked = repository.join("removed");
+            git(
+                repository,
+                &["worktree", "add", "--detach", linked.to_str().unwrap()],
+            );
+            std::fs::remove_dir_all(&linked).unwrap();
+            model.projects.push(ModelProject {
+                repository: repository.join(".git"),
+                kind: crate::model::ProjectKind::Git,
+                name: "Repository".into(),
+                ordinal: 1,
+            });
+        }
+        let child = right.join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::os::unix::fs::symlink(child, left.join("link")).unwrap();
+        let named = left.join("link/../removed");
+        let key = right.join(".git");
 
         let ResolvedProject::Close { repository, .. } = (ProjectCommand::Close {
-            path: Some(linked.clone()),
+            path: Some(named.clone()),
             yes: true,
         })
         .resolved_with_model(Some(&model))
@@ -10260,15 +10273,15 @@ mod tests {
         };
         assert_eq!(repository, key);
         let ResolvedChannel::List { repository } = (ChannelCommand::List {
-            repository: Some(linked.clone()),
+            repository: Some(named.clone()),
         })
         .resolved_with_model(Some(&model))
         .unwrap() else {
             panic!("expected a filtered channel list");
         };
         assert_eq!(repository, Some(key));
-        git(checkout.path(), &["worktree", "prune", "--expire", "now"]);
-        assert!(resolve_registered_repository(Some(linked), Some(&model)).is_err());
+        git(&right, &["worktree", "prune", "--expire", "now"]);
+        assert!(resolve_registered_repository(Some(named), Some(&model)).is_err());
     }
 
     #[test]

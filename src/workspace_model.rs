@@ -1024,8 +1024,11 @@ pub(crate) fn registered_linked_worktree(repository: &Path, checkout: &Path) -> 
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .find(|administrative| {
-            gitdir_line(&administrative.join("gitdir"))
-                .is_some_and(|named| crate::project_location::lexically_normal(&named) == marker)
+            gitdir_line(&administrative.join("gitdir")).is_some_and(|named| {
+                named == marker
+                    || crate::project_location::canonicalize_with_missing_tail(&named)
+                        .is_ok_and(|path| path == marker)
+            })
         })
 }
 

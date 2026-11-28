@@ -30,20 +30,44 @@ pub fn resolve(
     discover(&from)
 }
 
-/// Normalizes an absolute path whose final directory cannot be resolved.
-pub(crate) fn lexically_normal(path: &Path) -> PathBuf {
+/// Resolve the existing part of an absolute path through the filesystem,
+/// retaining absent components. A `..` after a symlink refers to the target's
+/// parent, even if the checkout farther along the path is gone.
+pub(crate) fn canonicalize_with_missing_tail(path: &Path) -> io::Result<PathBuf> {
     use std::path::Component;
 
-    let mut normal = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                normal.pop();
+    let mut prefix = path.components();
+    let mut tail = Vec::new();
+    let mut resolved = loop {
+        match prefix.as_path().canonicalize() {
+            Ok(resolved) => break resolved,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(component) = prefix.next_back() else {
+                    return Err(error);
+                };
+                tail.push(component);
             }
-            component => normal.push(component),
+            Err(error) => return Err(error),
+        }
+    };
+    for component in tail.into_iter().rev() {
+        if component == Component::ParentDir {
+            resolved.pop();
+            continue;
+        }
+        resolved.push(component);
+        match resolved.canonicalize() {
+            Ok(path) => resolved = path,
+            // A dangling symlink has a directory entry. Guessing which
+            // project it names would turn a broken path into a destructive edit.
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && fs::symlink_metadata(&resolved)
+                        .is_err_and(|missing| missing.kind() == io::ErrorKind::NotFound) => {}
+            Err(error) => return Err(error),
         }
     }
-    normal
+    Ok(resolved)
 }
 
 /// Git projects use the common metadata directory; plain folders use their

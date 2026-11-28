@@ -216,7 +216,6 @@ struct ProjectRemoval {
 pub enum ProjectRemovalError {
     ChannelsChanged {
         registry: uuid::Uuid,
-        sequence: u64,
         channels: Option<BTreeSet<ChannelId>>,
     },
     Failed(String),
@@ -734,12 +733,15 @@ impl Cagents {
             }
             self.project_ui.close_in_flight.insert(project);
             let cancellation = CancellationToken::default();
+            let registry = self.workspace_model.identity;
             self.project_ui
                 .close_cancellations
                 .insert(project, cancellation.clone());
             cosmic::task::future(async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    close_project_sessions(&repository, kind, roots, &project_sessions, Some(&cancellation))
+                    close_project_sessions(
+                        &repository, registry, kind, roots, &project_sessions, &cancellation,
+                    )
                 })
                 .await
                 .map_err(|error| error.to_string())
@@ -938,9 +940,8 @@ impl Cagents {
         let roots = project_worktree_roots(project);
         self.forget_project_view_seeds(&repository);
         let scope = &closure.scope;
-        // The terminal host was closed before the shared edit. Retire this
-        // window's saved cards too, so reopening the project does not revive
-        // conversations whose processes were deliberately closed.
+        // The session sweep has finished. Retire this window's saved cards
+        // now so reopening the project does not revive sessions the close ended.
         let cards = self
             .durable
             .cards
@@ -1620,32 +1621,16 @@ impl Cagents {
                         self.project_ui.close_started.remove(&project);
                     }
                     match error {
-                        ProjectRemovalError::ChannelsChanged {
-                            registry,
-                            sequence,
-                            channels,
-                        } => {
+                        ProjectRemovalError::ChannelsChanged { registry, channels } => {
                             self.status = Some(TransientNotice::warning(
                                 "The project's channels changed. Review them before removing the project.",
                             ));
-                            if let Some(project) = project
+                            if let (Some(project), Some(channels)) = (project, channels)
                                 && !self.modal_is_open()
                                 && (self.workspace_model.identity == registry
                                     || self.workspace_model.identity.is_nil())
                             {
-                                let channels = if self.workspace_model.sequence > sequence {
-                                    self.workspace_model.project(&repository).map(|_| {
-                                        self.workspace_model
-                                            .project_channels(&repository)
-                                            .map(|channel| channel.id)
-                                            .collect()
-                                    })
-                                } else {
-                                    channels
-                                };
-                                if let Some(channels) = channels {
-                                    return self.ask_project_removal(project, channels);
-                                }
+                                return self.ask_project_removal(project, channels);
                             }
                         }
                         ProjectRemovalError::Failed(error) => {
@@ -2583,7 +2568,7 @@ fn close_sessions_in_worktrees(worktrees: &[PathBuf]) -> Result<(), String> {
 
 fn close_sessions_in_scope(
     worktrees: &[PathBuf],
-    project: Option<&Path>,
+    project: Option<(&Path, uuid::Uuid)>,
     project_sessions: &ProjectSessionOwnership,
     cancellation: Option<&CancellationToken>,
 ) -> Result<ProjectSessionClosure, String> {
@@ -2615,14 +2600,15 @@ fn close_sessions_in_scope(
             ));
         }
     };
+    let chats = client
+        .list_chats()
+        .map_err(|error| format!("Cannot list the worktree's chats: {error}"))?;
     // Project removal leaves every directory in place, unlike deleting a
     // worktree. Independently registered descendant projects keep their live
     // sessions, including those opened in another window.
     let mut project_sessions = project_sessions.clone();
-    let scope = if let Some(project) = project {
-        let (_, projects) = client.read_workspace_projects().map_err(|error| {
-            format!("Could not verify project ownership before closing sessions: {error}")
-        })?;
+    let scope = if let Some((project, registry)) = project {
+        let projects = projects_for_session_close(&mut client, project, registry)?;
         let scope =
             shared_project_session_scope(worktrees, project, &projects, list_worktree_paths)?;
         add_saved_owners(
@@ -2634,10 +2620,7 @@ fn close_sessions_in_scope(
     } else {
         ProjectSessionScope::new(worktrees.to_vec(), Vec::new())
     };
-    for session in client
-        .list_chats()
-        .map_err(|error| format!("Cannot list the worktree's chats: {error}"))?
-    {
+    for session in chats {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err("Project removal was cancelled.".into());
         }
@@ -2661,10 +2644,15 @@ fn close_sessions_in_scope(
     }
     // A native chat may retain its source PTY. Close the actor first, then
     // inventory terminals again because that close may have retired the PTY.
-    for terminal in client
+    let terminals = client
         .list()
-        .map_err(|error| format!("Cannot list the worktree's terminals: {error}"))?
+        .map_err(|error| format!("Cannot list the worktree's terminals: {error}"))?;
+    if !terminals.is_empty()
+        && let Some((project, registry)) = project
     {
+        projects_for_session_close(&mut client, project, registry)?;
+    }
+    for terminal in terminals {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Err("Project removal was cancelled.".into());
         }
@@ -2720,6 +2708,28 @@ fn close_sessions_in_scope(
         scope,
         ownership: project_sessions,
     })
+}
+
+/// Verify the close after inventorying sessions so a peer that already
+/// reopened the project cannot contribute fresh sessions to this sweep.
+fn projects_for_session_close(
+    client: &mut crate::control::ControlClient,
+    repository: &Path,
+    registry: uuid::Uuid,
+) -> Result<Vec<crate::workspace_model::ModelProject>, String> {
+    let (identity, projects) = client.read_workspace_projects().map_err(|error| {
+        format!("Could not verify project ownership before closing sessions: {error}")
+    })?;
+    if !registry.is_nil() && identity != registry {
+        return Err("The workspace registry changed before session cleanup finished.".into());
+    }
+    if projects
+        .iter()
+        .any(|project| project.repository == repository)
+    {
+        return Err("The project was reopened before session cleanup finished.".into());
+    }
+    Ok(projects)
 }
 
 pub use crate::project_sessions::ProjectSessionClosure;
@@ -2810,14 +2820,15 @@ fn project_session_roots(
 
 fn close_project_sessions(
     repository: &Path,
+    registry: uuid::Uuid,
     kind: ProjectKind,
     roots: Vec<PathBuf>,
     ownership: &ProjectSessionOwnership,
-    cancellation: Option<&CancellationToken>,
+    cancellation: &CancellationToken,
 ) -> Result<ProjectSessionClosure, String> {
     if crate::device::is_remote() {
         use crate::device_service::{Operation, Reply, SessionCloseScope, request_for_reader};
-        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        if cancellation.is_cancelled() {
             return Err("Project removal was cancelled.".into());
         }
         return match request_for_reader(Operation::CloseSessions(SessionCloseScope::Project {
@@ -2825,14 +2836,19 @@ fn close_project_sessions(
             kind,
             roots,
             ownership: ownership.clone(),
-            only_if_closed: cancellation.is_some(),
+            only_if_closed: true,
         }))? {
             Reply::SessionsClosed(Some(closure)) => Ok(closure),
             _ => Err("Unexpected project session close reply".into()),
         };
     }
     let roots = project_session_roots(repository, kind, roots);
-    close_sessions_in_scope(&roots, Some(repository), ownership, cancellation)
+    close_sessions_in_scope(
+        &roots,
+        Some((repository, registry)),
+        ownership,
+        Some(cancellation),
+    )
 }
 
 /// Admit the registry close before ending any sessions. The committed close
@@ -2863,7 +2879,6 @@ fn remove_project_from_cagents(
             let model = client.read_workspace_model().map_err(failed)?;
             Err(ProjectRemovalError::ChannelsChanged {
                 registry: model.identity,
-                sequence: model.sequence,
                 channels: model.project(&removal.repository).map(|_| {
                     model
                         .project_channels(&removal.repository)
@@ -3346,7 +3361,6 @@ pub(in crate::app) mod tests {
                 request,
                 result: Err(ProjectRemovalError::ChannelsChanged {
                     registry: identity,
-                    sequence: app.workspace_model.sequence,
                     channels: Some([replacement].into()),
                 }),
             }));
