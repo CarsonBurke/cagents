@@ -107,8 +107,14 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("COMMIT: ${{ needs.admit.outputs.commit }}", sign)
         self.assertIn("needs: admit", macos)
         self.assertIn("runs-on: macos-15", macos)
-        self.assertIn("ref: ${{ needs.admit.outputs.commit }}", macos)
-        self.assertIn("github.event_name == 'push' && needs.admit.outputs.sign == 'true'", macos)
+        self.assertIn("ref: ${{ needs.admit.outputs.commit || github.sha }}", macos)
+        self.assertIn("needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'", macos)
+        self.assertIn("github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped'"
+                      " && inputs.verify_macos", macos)
+        self.assertRegex(workflow(), r"(?m)^      verify_macos:\n        description: .+\n"
+                                     r"        type: boolean\n        default: false$")
+        self.assertIn("github.event_name == 'push'", sign)
+        self.assertIn("needs: [admit, sign]", release_jobs["publish"])
 
     def test_prepared_bundles_keep_signing_on_the_existing_tagged_run_path(self):
         build = jobs()["build"]
@@ -594,7 +600,7 @@ class ReleaseActions(unittest.TestCase):
         result = self.run_step(step, sha, REF=sha, DIST=str(self.root / "complete"), BUNDLE=str(complete))
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_macos_packages_the_admitted_source_export_with_its_exact_version(self):
+    def test_macos_packages_the_exact_source_and_version_for_tags_and_dispatch(self):
         packager = self.repo / "scripts/package-macos"
         self.tool(packager, "#!/bin/sh\n"
                   'test ! -e .git && test "$#" = 3 && test "$1" = --dmg && test "$2" = --output || exit 9\n'
@@ -603,11 +609,16 @@ class ReleaseActions(unittest.TestCase):
         packager.write_text("#!/bin/sh\nexit 9\n")
         step = "Build and inspect the Apple Silicon package and disk image"
         self.assertNotEqual(self.run_step(step, "a" * 40).returncode, 0)
-        self.assertNotEqual(self.run_step(step, sha, VERSION="0.2.6").returncode, 0)
-        result = self.run_step(step, sha)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [VERSION, self.git("show", "-s", "--format=%ct", sha),
-                                                      str(self.root / "macos-dist")])
+        self.assertNotEqual(self.run_step(step, sha, ADMITTED_VERSION="0.2.6").returncode, 0)
+        for label, admitted_version in (("tag", VERSION), ("dispatch", "")):
+            with self.subTest(event=label):
+                scratch = self.root / label
+                scratch.mkdir()
+                result = self.run_step(step, sha, ADMITTED_VERSION=admitted_version, RUNNER_TEMP=str(scratch))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [VERSION, self.git("show", "-s", "--format=%ct", sha),
+                                                              str(scratch / "macos-dist")])
+                self.assertEqual(self.outputs(), {"version": VERSION})
 
     def test_macos_verifies_the_mounted_inputs_and_detaches_on_failure(self):
         sha = self.git("rev-parse", "HEAD")
@@ -646,6 +657,13 @@ class ReleaseActions(unittest.TestCase):
         (resources / "SHA256SUMS-macos").write_text("wrong embedded checksum\n")
         result = self.run_step(step, sha, **env)
         self.assertNotEqual(result.returncode, 0, result.stdout)
+        (dist / DISK_IMAGES[1]).write_bytes(b"changed alias")
+        result = self.run_step(step, sha, **env)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        checksum_file(dist, "SHA256SUMS-macos", members)
+        result = self.run_step(step, sha, **env)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("differ", result.stdout)
         self.assertEqual(mounts.read_text().splitlines(), ["detached", "detached"])
 
     def test_assembly_verifies_complete_alias_and_checksum_sets_and_keeps_inputs_intact(self):

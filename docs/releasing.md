@@ -674,6 +674,10 @@ because the workflow only admits commits in main's history.
    exists. From 0.2.5, the source must include the workflow that builds both
    desktop packages. A cut without `--commit` selects the commit as above.
    The cut copies and signs nothing.
+
+   Add `-f verify_macos=true` to the workflow command to also build the
+   Apple Silicon archive and mount and verify its disk image before cutting
+   the tag.
 2. `mise run release -- publish VERSION --actions` checks the tag as the
    workflow's admission will. If eligible, it requires the tagged commit's
    passing test verdict on fw16 and records it as the `cagents/fw16-tests`
@@ -743,8 +747,8 @@ The workflow's jobs:
   bytes. Draft verification and promotion require that same desktop inventory
   from 0.2.5 onward. Earlier drafts retain their original asset contract.
 
-Manual Release runs build and smoke-test without signing. Only a run on
-`refs/heads/main` can supply a bundle for a later release tag.
+Manual Release runs qualify unsigned packages. A run on `refs/heads/main`
+can supply its Linux bundle for a later release tag.
 
 One-time setup, by the repository owner. First make a fine-grained personal
 access token at <https://github.com/settings/personal-access-tokens/new>:

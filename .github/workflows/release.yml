@@ -14,6 +14,11 @@ on:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
   workflow_dispatch:
+    inputs:
+      verify_macos:
+        description: Also build and verify the Apple Silicon package
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -154,16 +159,18 @@ jobs:
   build-macos:
     name: Qualify the Apple Silicon bundle
     needs: admit
-    if: github.event_name == 'push' && needs.admit.outputs.sign == 'true'
+    if: >-
+      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
+      || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped' && inputs.verify_macos))
     runs-on: macos-15
     timeout-minutes: 350
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - name: Check out the admitted source
+      - name: Check out the release source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ needs.admit.outputs.commit }}
+          ref: ${{ needs.admit.outputs.commit || github.sha }}
           persist-credentials: false
       - name: Install the release build toolchains
         shell: bash
@@ -179,26 +186,32 @@ jobs:
           tar -xJf "$archive" -C "$RUNNER_TEMP"
           printf '%s\n' "$RUNNER_TEMP/$zig" >> "$GITHUB_PATH"
       - name: Build and inspect the Apple Silicon package and disk image
+        id: package
         shell: bash
         env:
-          VERSION: ${{ needs.admit.outputs.version }}
-          COMMIT: ${{ needs.admit.outputs.commit }}
+          ADMITTED_VERSION: ${{ needs.admit.outputs.version }}
+          COMMIT: ${{ needs.admit.outputs.commit || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$COMMIT"
-          test "$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' Cargo.toml)" = "$VERSION"
+          version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' Cargo.toml)
+          test -n "$version"
+          test "$version" = "${ADMITTED_VERSION:-$version}"
           SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$COMMIT")
           export SOURCE_DATE_EPOCH
           source="$RUNNER_TEMP/macos-source"
           mkdir "$source"
           git archive "$COMMIT" | tar -xf - -C "$source"
           cd "$source"
-          scripts/package-macos --dmg --output "$RUNNER_TEMP/macos-dist"
+          VERSION="$version" scripts/package-macos --dmg --output "$RUNNER_TEMP/macos-dist"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Verify the mounted disk image
         shell: bash
         env:
-          VERSION: ${{ needs.admit.outputs.version }}
+          VERSION: ${{ steps.package.outputs.version }}
         run: |
           dist="$RUNNER_TEMP/macos-dist"
+          (cd "$dist" && shasum -a 256 --check --strict SHA256SUMS-macos)
+          cmp "$dist/Cagents-$VERSION-arm64.dmg" "$dist/Cagents-arm64.dmg"
           mount=$(mktemp -d "$RUNNER_TEMP/cagents-disk-image.XXXXXX")
           hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dist/Cagents-$VERSION-arm64.dmg"
           trap 'hdiutil detach "$mount"' EXIT
