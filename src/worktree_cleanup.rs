@@ -832,7 +832,6 @@ impl WindowProtections {
     pub fn can_prepare_initial_sync(&self) -> bool {
         crate::instance::window_is_initialized()
             && crate::device::selected().is_none()
-            && self.directories.is_empty()
             && self.requested.is_empty()
             && self.ready.is_none()
             && self.retry_after.is_none()
@@ -848,12 +847,10 @@ impl WindowProtections {
     #[cfg(feature = "ui")]
     fn install_initial_sync_with(
         &mut self,
-        InitialWindowProtection { mut leases }: InitialWindowProtection,
+        InitialWindowProtection { leases }: InitialWindowProtection,
         ready: impl FnOnce() -> io::Result<crate::instance::OwnedLock>,
     ) -> io::Result<bool> {
-        // Explicit admission may have added its own guards while the worker
-        // ran. Let the ordinary sync reconcile that state.
-        if !self.directories.is_empty() {
+        if !self.requested.is_empty() || self.ready.is_some() || self.retry_after.is_some() {
             return Ok(false);
         }
         let root = crate::fs_safety::Root::open_local(Path::new("/"))?;
@@ -862,17 +859,18 @@ impl WindowProtections {
                 return Ok(false);
             }
         }
-        let paths = leases.keys().cloned().collect::<Vec<_>>();
+        let mut paths = Vec::with_capacity(leases.len());
+        for (path, prepared) in leases {
+            // Restoring the current scope may have acquired its explicit
+            // admission lease already. Keep it until the new lease is held.
+            self.directories.insert(path.clone(), prepared.lease);
+            paths.push(path);
+        }
         self.sync_with(
             paths,
             std::time::Instant::now(),
             |path| Ok(path.to_owned()),
-            |path| {
-                leases
-                    .remove(path)
-                    .map(|prepared| prepared.lease)
-                    .ok_or_else(|| io::Error::other("directory lease was not prepared"))
-            },
+            |_| Err(io::Error::other("directory lease was not prepared")),
             ready,
         )?;
         Ok(true)
@@ -1051,6 +1049,42 @@ mod tests {
         let read =
             InitialWindowProtection::read_in_runtime(BTreeSet::from([alias]), fixture.path());
         assert!(read.is_none());
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn initial_window_protection_can_follow_explicit_scope_admission() {
+        let fixture = tempfile::tempdir().unwrap();
+        let runtime = fixture.path().canonicalize().unwrap();
+        let selected = runtime.join("selected");
+        let restored = runtime.join("restored");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::create_dir(&restored).unwrap();
+        let mut protections = WindowProtections::default();
+        protections.use_fixture_runtime(runtime.clone());
+        protections.protect_next(&selected).unwrap();
+        assert!(protections.protects_path(&selected, &selected));
+        let read = InitialWindowProtection::read_in_runtime(
+            BTreeSet::from([selected.clone(), restored.clone()]),
+            &runtime,
+        )
+        .unwrap();
+        let marker = runtime.join("window-ready.lock");
+        assert!(
+            protections
+                .install_initial_sync_with(read, || {
+                    for path in [&selected, &restored] {
+                        assert!(
+                            acquire(&runtime, path, true)
+                                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                        );
+                    }
+                    crate::instance::owned_lock(&marker, libc::LOCK_EX | libc::LOCK_NB)
+                })
+                .unwrap()
+        );
+        assert!(protections.ready.is_some());
+        assert!(protections.protects_path(&restored, &restored));
     }
 
     #[cfg(feature = "ui")]
