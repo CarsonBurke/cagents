@@ -69,6 +69,36 @@ fn unrestored_codex(
     }
 }
 
+#[test]
+fn direct_resume_admits_only_an_independent_chat_during_startup_recovery() {
+    let proof = crate::model::HostSessionProof {
+        host_session_id: "direct-resume".into(),
+        boot_id: "boot".into(),
+        host_incarnation: "incarnation".into(),
+    };
+    let mut held = unrestored_codex(Path::new("/"), &proof).source;
+    held.native_continuity = crate::chat::NativeContinuity::Durable {
+        provider_version: "fixture".into(),
+    };
+    let mut independent = held.clone();
+    independent.id = TerminalId::new();
+    independent.launch.session_id = Some("019a0000-0000-7000-8000-000000000002".into());
+    let mut state = HostState::new(proof);
+    state.retain_startup_recovery(DETAIL.into());
+    state.recovery_independence.insert(independent.id);
+    let host = std::sync::Arc::new(crate::host::state::HostLock::new(state));
+    let resume = |source| ClientRequest::ChatResumeDirect {
+        source,
+        execution_environment: Default::default(),
+    };
+
+    assert_eq!(
+        admit(&host, &resume(held)).unwrap_err().code,
+        ProtocolErrorCode::StartupRecoveryHeld
+    );
+    assert!(admit(&host, &resume(independent)).is_ok());
+}
+
 fn refused_by_hold(host: &SharedHost, client: u64, request: ClientRequest) {
     let description = format!("{request:?}");
     let refusal = process_request(host, client, request)

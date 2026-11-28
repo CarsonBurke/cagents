@@ -3176,6 +3176,12 @@ done
         // A normal start can replace the ended actor with the same saved
         // descriptor. That new execution is not a reply to this recovery.
         reopened.close_for_resume().unwrap();
+        assert!(process(&host, 1, resume.clone()).is_err());
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .same_actor(&reopened)
+        );
         std::fs::rename(&original_home, &parked).unwrap();
         std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
         std::fs::copy(

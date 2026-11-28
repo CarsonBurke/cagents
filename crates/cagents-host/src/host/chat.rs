@@ -3627,7 +3627,7 @@ fn start_publishing(
             let Some((_, instance)) = state
                 .account_switch_resumes
                 .get_mut(&id)
-                .filter(|(_, instance)| *instance == original.instance)
+                .filter(|(_, instance)| *instance == SwitchExecution::Stopped(original.instance))
             else {
                 drop(state);
                 let _ = record.handle.close();
@@ -3635,7 +3635,7 @@ fn start_publishing(
                     "The account-switch recovery changed before the replacement was installed",
                 ));
             };
-            *instance = execution_instance;
+            *instance = SwitchExecution::Reopened(execution_instance);
         } else {
             state.account_switch_resumes.remove(&id);
         }
@@ -4322,6 +4322,14 @@ struct AdmittedSwitch {
     history: crate::account::handoff::Staged,
 }
 
+pub(super) type AccountSwitchResume = (Session, SwitchExecution);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SwitchExecution {
+    Stopped(uuid::Uuid),
+    Reopened(uuid::Uuid),
+}
+
 /// Everything [`recover_account`] checks before it changes anything. An
 /// automatic switch is given its original's actor and a reservation of it; an
 /// explicit recovery, whose original is no longer hosted, is given nothing.
@@ -4452,18 +4460,24 @@ fn recover_account(
         // Publish what the conversation wrote between staging and its close.
         // A failed publication leaves the source's exact close and its
         // original history available for ordinary recovery.
-        history.commit_after_close().map_err(|failure| {
+        let publication = history.commit_after_close();
+        {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if original.handle.actor_identity().is_none()
+            state.account_switch_resumes.remove(&source.id);
+            if publication.is_err()
+                && original.handle.actor_identity().is_none()
                 && state
                     .chats
                     .get(&source.id)
                     .is_some_and(|record| original.matches(record))
             {
-                state
-                    .account_switch_resumes
-                    .insert(source.id, (source.clone(), original.instance));
+                state.account_switch_resumes.insert(
+                    source.id,
+                    (source.clone(), SwitchExecution::Stopped(original.instance)),
+                );
             }
+        }
+        publication.map_err(|failure| {
             ProtocolError::new(
                 ProtocolErrorCode::AccountSwitchSourceClosed,
                 format!("{failure}. Resume the conversation on its original account."),
@@ -4579,6 +4593,16 @@ fn recover_account(
         }
         return Err(failure);
     }
+    if !automatic {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state
+            .account_switch_resumes
+            .get(&source.id)
+            .is_some_and(|(original, _)| original == &source)
+        {
+            state.account_switch_resumes.remove(&source.id);
+        }
+    }
     response
 }
 
@@ -4604,18 +4628,23 @@ fn resume_direct(
                 "The original conversation is changing. Try again when it settles.",
             ));
         }
-        let instance = state
+        let execution = state
             .account_switch_resumes
             .get(&source.id)
             .filter(|(original, _)| *original == source)
-            .map(|(_, instance)| *instance)
+            .map(|(_, execution)| *execution)
             .ok_or_else(changed)?;
         let record = state.chats.get_mut(&source.id).ok_or_else(changed)?;
+        let expected_execution = if record.handle.is_completed() {
+            SwitchExecution::Stopped(record.execution_instance)
+        } else {
+            SwitchExecution::Reopened(record.execution_instance)
+        };
         let current = record.current_session();
         let mut expected = source.clone();
         // A resumed actor can learn its own continuity after it starts.
         expected.native_continuity = current.native_continuity.clone();
-        if record.execution_instance != instance
+        if execution != expected_execution
             || expected != current
             || source.launch.session_id.is_none()
             || !source.has_valid_native_continuity()
@@ -4628,7 +4657,7 @@ fn resume_direct(
         {
             return Err(changed());
         }
-        if !record.handle.is_completed() {
+        if matches!(execution, SwitchExecution::Reopened(_)) {
             let (session, handle, instance) = record.subscribe(client);
             drop(state);
             return current_session_snapshot(host, session, handle, instance);

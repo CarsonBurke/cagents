@@ -484,7 +484,7 @@ pub(crate) struct HostState {
     pub(super) background_chat_closes: Option<Arc<super::chat::background_close::Journal>>,
     pub(super) chat_handoffs: BTreeMap<TerminalId, super::chat::TerminalHandoff>,
     /// The exact stopped account-switch source and the execution that may resume it.
-    pub(super) account_switch_resumes: BTreeMap<TerminalId, (crate::chat::Session, uuid::Uuid)>,
+    pub(super) account_switch_resumes: BTreeMap<TerminalId, super::chat::AccountSwitchResume>,
     pub(super) chat_spawning: BTreeMap<TerminalId, crate::chat::Session>,
     /// Resident releases fence an allocation without advertising a new owner.
     pub(super) chat_releases: BTreeSet<TerminalId>,
