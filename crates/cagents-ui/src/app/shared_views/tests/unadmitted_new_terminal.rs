@@ -420,7 +420,7 @@ fn admit_insert_with(
 }
 
 /// A terminal whose start failed once its view held it has no source to
-/// close, so its Close removes it by identity instead of being kept with
+/// close, so its Close removes the pending reservation instead of being kept with
 /// "couldn't be removed right now".
 #[test]
 fn an_admitted_new_terminal_that_failed_to_start_closes_when_asked() {
@@ -470,16 +470,18 @@ fn an_admitted_new_terminal_that_failed_to_start_closes_when_asked() {
     );
     let removals = std::iter::from_fn(|| window.rx.try_recv().ok())
         .filter(|edit| {
-            matches!(edit, ModelEdit::ChangeView { change: Change::Remove { id }, .. } if *id == card)
+            matches!(edit, ModelEdit::ChangeView {
+                change: Change::RemoveSource { before, terminal: None, capture: Some(capture), .. }, ..
+            } if before.id == card && before.pending_terminal_start && capture.before.as_ref() == before)
         })
         .count();
     assert_eq!(removals, 1);
 }
 
 /// A peer can complete the start between this window's Close and its
-/// commit. The pane then has a source, so nothing removes it by identity.
+/// commit. The queued Close must keep the pending source captured at the gesture.
 #[test]
-fn a_failed_new_terminal_a_peer_started_is_not_removed_by_identity() {
+fn a_failed_terminal_close_keeps_the_original_pending_start_through_handoff() {
     let mut window = window();
     drain(&window.rx);
     let card = new_terminal(&mut window);
@@ -514,12 +516,17 @@ fn a_failed_new_terminal_a_peer_started_is_not_removed_by_identity() {
     window.app.workspace_model = model.into();
     drop(window.app.update(Message::CommitClose(card)));
     drop(window.app.reconcile_shared_views());
-    assert!(
-        std::iter::from_fn(|| window.rx.try_recv().ok()).all(|edit| !matches!(
-            edit,
-            ModelEdit::ChangeView { change: Change::Remove { id }, .. } if id == card
-        ))
-    );
+    let removal = std::iter::from_fn(|| window.rx.try_recv().ok())
+        .find_map(|edit| match edit {
+            ModelEdit::ChangeView {
+                change: Change::RemoveSource { before, .. },
+                ..
+            } if before.id == card => Some(before),
+            _ => None,
+        })
+        .expect("Close publishes its captured reservation");
+    assert!(removal.pending_terminal_start);
+    assert!(!window.app.card_state(card).unwrap().existence.is_open());
 }
 
 /// An Insert that never reached the publisher's queue was never sent: a view

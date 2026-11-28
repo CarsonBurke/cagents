@@ -1607,7 +1607,11 @@ mod tests {
             views.seeding.clone(),
             views.seed_attempts.keys().cloned().collect::<HashSet<_>>(),
             views.default_requests.clone(),
-            views.fenced_closes.clone(),
+            views
+                .detached_closes
+                .keys()
+                .copied()
+                .collect::<HashSet<_>>(),
             views.removals.keys().copied().collect::<HashSet<_>>(),
         )
     }

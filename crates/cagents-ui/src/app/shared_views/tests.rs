@@ -8685,7 +8685,7 @@ fn closed_chat_its_view_kept_from(
 /// Restored from its view, the pane shows its saved text until the view
 /// admits it; it stays out of sight, its stop saved, until admission lets
 /// its removal reach the view.
-/// A pane its view fences is never admitted, so it goes by identity at once.
+/// A pane its view fences is never admitted, so it closes at once.
 fn next_launch_takes_away(app: &mut Cagents, pane: &Pane) {
     for (from_view, fenced) in [(false, false), (true, false), (true, true)] {
         next_launch_takes_away_as(app, pane, from_view, fenced);
@@ -8754,8 +8754,9 @@ fn next_launch_takes_away_as(app: &mut Cagents, pane: &Pane, from_view: bool, fe
     assert!(!next.chat_start_pending(pane.id));
     if fenced {
         assert!(
-            next.shared_views.fenced_closes.contains(&pane.id),
-            "its view hears that it closed, by identity"
+            matches!(&next.card_state(pane.id).unwrap().existence,
+                Existence::Closed { tombstone } if tombstone.operation_id.is_some()),
+            "the fenced close owns its local tombstone"
         );
     }
     assert!(
@@ -9501,7 +9502,8 @@ fn a_kept_closed_pane_its_view_fences_leaves_a_refused_reopen_attached() {
             "{case}: the fenced pane goes, rather than stay beside it"
         );
         assert_eq!(
-            next.shared_views.fenced_closes.contains(&pane.id),
+            matches!(&next.card_state(pane.id).unwrap().existence,
+                Existence::Closed { tombstone } if tombstone.operation_id.is_some()),
             !unfence,
             "{case}"
         );
@@ -9598,7 +9600,7 @@ fn a_saved_returned_pane_removal_leaves_a_replacement_that_reuses_the_chat_id() 
 
 /// A closed pane its view kept and then fences, whose stop is refused, does
 /// not come back on what still runs, which it could never attach to: it goes
-/// by identity, keeping what it had not sent. A reopen made during the stop
+/// without attaching, keeping what it had not sent. A reopen made during the stop
 /// goes back to what still runs and takes that; without one, the refusal's
 /// notice stays to reopen the conversation.
 #[test]
@@ -9640,8 +9642,9 @@ fn a_kept_closed_pane_its_view_fences_goes_when_its_stop_is_refused() {
             "reopen={reopen}: the fenced pane goes at once, with nothing left to commit"
         );
         assert!(
-            app.shared_views.fenced_closes.contains(&pane.id),
-            "reopen={reopen}: its view hears that it closed, by identity"
+            matches!(&app.card_state(pane.id).unwrap().existence,
+                Existence::Closed { tombstone } if tombstone.operation_id.is_some()),
+            "reopen={reopen}: the detached Close owns its tombstone"
         );
         assert!(!app.chat_start_pending(pane.id), "it never attaches");
         match reopened {

@@ -713,6 +713,7 @@ fn scope_descriptor(
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
         pending_chat_pane_removals: Default::default(),
+        pending_pane_closes: Default::default(),
         agent_updates: Default::default(),
         workspace_history: Vec::new(),
         repository_navigation: HashMap::new(),

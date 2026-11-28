@@ -10,7 +10,7 @@ use super::*;
 use crate::revision::Revisioned;
 use crate::workspace_model::{
     ModelEdit,
-    views::{self, Change, Pane, Scope, View},
+    views::{self, Change, Pane, PendingPaneClose, Scope, View},
 };
 mod removal;
 pub(super) use removal::{TerminalCleanupAuthority, TerminalRemovalReceipt};
@@ -477,9 +477,8 @@ pub(super) struct State {
     /// local presentation and saved evidence: managed panes that fail their
     /// registry proof, and the local aliases of those panes.
     pub quarantined: HashSet<CardId>,
-    /// Fenced panes the reader closed, until no shared view holds them. Their
-    /// close publishes a removal by identity, never a stale source.
-    pub fenced_closes: HashSet<CardId>,
+    /// Fenced and unstarted panes whose close has yet to enter the publisher.
+    pub(super) detached_closes: HashMap<CardId, PendingPaneClose>,
     pub adoptions: Vec<crate::persistence::TerminalPaneAdoption>,
     /// Chat cards whose shared view re-pointed them since this window last
     /// saved, which its own store must be told explicitly.
@@ -520,7 +519,7 @@ impl State {
              requested transfers: {}\ndefaults: {}\nstrip detached: {}\n\
              closed chats: {}\nobserved chats: {}\nobserved terminals: {}\n\
              adoptions: {:?}\nchat adoptions: {}\nrestorations: {:?}\n\
-             restoration requests: {}\ndeferred default: {:?}\nfenced closes: {}",
+             restoration requests: {}\ndeferred default: {:?}\ndetached closes: {}",
             self.pending,
             set(&mut self.blocked.iter().map(|scope| format!("{scope:?}"))),
             set(&mut self.quarantined.iter().map(|id| format!("{id:?}"))),
@@ -544,7 +543,7 @@ impl State {
             self.restorations,
             sorted_entries(&self.restoration_requests),
             self.deferred_default,
-            set(&mut self.fenced_closes.iter().map(|id| format!("{id:?}"))),
+            set(&mut self.detached_closes.keys().map(|id| format!("{id:?}"))),
         )
     }
 
@@ -696,7 +695,7 @@ impl State {
             default_requests,
             blocked,
             quarantined,
-            fenced_closes,
+            detached_closes,
             adoptions,
             chat_adoptions,
             restorations,
@@ -742,7 +741,7 @@ impl State {
             default_requests: default_requests.clone(),
             blocked: blocked.clone(),
             quarantined: quarantined.clone(),
-            fenced_closes: fenced_closes.clone(),
+            detached_closes: detached_closes.clone(),
             adoptions: adoptions.clone(),
             chat_adoptions: chat_adoptions.clone(),
             restorations: restorations.clone(),
@@ -754,6 +753,7 @@ impl State {
     pub(super) fn for_workspace(workspace: &WorkspaceState) -> Self {
         Self {
             retained: workspace.local_only_cards.clone().into(),
+            detached_closes: workspace.pending_pane_closes.clone(),
             attached: workspace
                 .channels
                 .iter()
@@ -833,10 +833,10 @@ impl Cagents {
             // An old-scope receipt cannot retire an already retargeted retry.
             return self.reconcile_workspace_model();
         };
-        if let Change::RemoveSource { before, .. } = &change {
-            self.shared_views.pending.remove(index);
-            self.shared_views.source_bases.remove(&operation);
-            let card = before.id;
+        if matches!(change, Change::RemoveSource { .. } | Change::Remove { .. }) {
+            self.shared_views.refused(operation);
+            self.settle_detached_close(&scope, operation);
+            let card = change.pane_id();
             let projected = self.reconcile_workspace_model();
             self.report_refused_close(&scope, operation, card, &error);
             return projected;
@@ -1003,13 +1003,18 @@ impl Cagents {
             tracing::debug!(?scope, %operation, %error, %card, "a refused close's pane is already gone");
             return;
         };
-        if let CardKind::Chat(session) = &kept.kind
-            && (self.chat_close_can_retry_removal(card, session)
-                || self.shared_views.pending.iter().any(|(_, _, change)| {
-                    matches!(change, Change::RemoveSource { before, .. }
-                        if before.id == card && matches!(&before.kind, CardKind::Chat(source)
-                            if super::chat_ui::shares_conversation(source, session)))
-                }))
+        if self
+            .shared_views
+            .pending
+            .iter()
+            .any(|(_, _, change)| match change {
+                Change::Remove { id } => *id == card,
+                Change::RemoveSource { before, .. } => views::same_removal_source(before, kept),
+                _ => false,
+            })
+            || self.detached_close_waiting_for(kept)
+            || matches!(&kept.kind, CardKind::Chat(session)
+                if self.chat_close_can_retry_removal(card, session))
         {
             // The close is still settling, or reconciliation has already
             // sent the removal of a pane whose conversation stopped.
@@ -1087,6 +1092,7 @@ impl Cagents {
             }
         }
         self.shared_views.refused(operation);
+        self.settle_detached_close(scope, operation);
         if let Some(card) = refused_creation {
             self.refuse_terminal_creation(scope, card, error);
         }
@@ -2816,59 +2822,7 @@ impl Cagents {
             }
         }
         phase.mark("publish_transfers");
-        // A fenced pane the reader closed leaves the view that holds it,
-        // wherever this window showed it. Its saved source is unconfirmed, so
-        // the close names the pane rather than a source the registry would
-        // refuse, as a seed's closed list does. Until a scope has seeded, its
-        // seed carries the close instead; a refused removal is derived again.
-        let mut closed_fenced = Vec::new();
-        if !self.shared_views.fenced_closes.is_empty() {
-            let mut held = HashSet::new();
-            for view in &self.workspace_model.views {
-                for pane in &view.panes {
-                    if !self.shared_views.fenced_closes.contains(&pane.id) {
-                        continue;
-                    }
-                    // A new terminal's Close removes it by identity only while
-                    // its start never ran. Once started, by a peer say, it
-                    // has a source, and an identity removal would bypass it.
-                    if matches!(pane.kind, CardKind::Terminal(_))
-                        && !pane.pending_terminal_start
-                        && !self.shared_views.quarantined.contains(&pane.id)
-                    {
-                        continue;
-                    }
-                    held.insert(pane.id);
-                    if self.shared_views.initialized.contains(&view.scope)
-                        && self
-                            .card_state(pane.id)
-                            .is_some_and(|card| !card.existence.is_open())
-                        && !self.shared_views.pending.iter().any(|(_, _, change)| {
-                            matches!(change, Change::Remove { id } if *id == pane.id)
-                        })
-                    {
-                        closed_fenced.push((view.scope.clone(), view.revision, pane.id));
-                    }
-                }
-            }
-            // Once no view holds it, the removal has landed.
-            self.shared_views
-                .fenced_closes
-                .retain(|id| held.contains(id));
-        }
-        for (scope, expected_revision, id) in closed_fenced {
-            let operation = uuid::Uuid::new_v4();
-            let change = Change::Remove { id };
-            self.shared_views
-                .pending
-                .push((operation, scope.clone(), change.clone()));
-            self.publish_model_edit(ModelEdit::ChangeView {
-                scope,
-                expected_revision,
-                operation,
-                change,
-            });
-        }
+        self.publish_detached_closes();
         for scope in scopes {
             if self.shared_views.blocked.contains(&scope)
                 || self.shared_views.seed_failures.contains_key(&scope)
@@ -2885,6 +2839,7 @@ impl Cagents {
                 if self.shared_views.seeding.insert(scope.clone()) {
                     // Only close IDs belonging to this host view. Other views'
                     // tombstones and utility panes are unrelated client state.
+                    // A detached Close has its own scoped, bounded publication.
                     let closed: Vec<CardId> = view_indices
                         .get(&scope)
                         .map(|&index| &self.workspace_model.views[index])
@@ -2893,8 +2848,14 @@ impl Cagents {
                                 .iter()
                                 .filter_map(|pane| {
                                     self.card_state(pane.id)
-                                        .filter(|card| !card.existence.is_open())
-                                        .map(|_| pane.id)
+                                        .is_some_and(|card| {
+                                            matches!(
+                                                &card.existence,
+                                                Existence::Closed { tombstone }
+                                                    if tombstone.operation_id.is_none()
+                                            )
+                                        })
+                                        .then_some(pane.id)
                                 })
                                 .collect()
                         })
@@ -3085,6 +3046,7 @@ impl Cagents {
 
     pub(super) fn acknowledge_view_edit(&mut self, scope: Scope, operation: Option<uuid::Uuid>) {
         if let Some(operation) = operation {
+            self.settle_detached_close(&scope, operation);
             self.shared_views.requested_transfers.remove(&operation);
             self.shared_views.source_bases.remove(&operation);
             self.shared_views
@@ -5127,9 +5089,13 @@ impl Cagents {
         self.card_indices
             .get(&id)
             .and_then(|index| self.durable.cards.get(*index))
-            .is_some_and(|card| card.id == id && matches!(card.existence, Existence::Closed { .. }))
-            && !self.shared_views.quarantined.contains(&id)
-            && !self.chat_close_returns_through_stop(id)
+            .is_some_and(|card| {
+                card.id == id
+                    && matches!(&card.existence, Existence::Closed { tombstone }
+                        if tombstone.operation_id.is_some()
+                            || (!self.shared_views.quarantined.contains(&id)
+                                && !self.chat_close_returns_through_stop(id)))
+            })
     }
 
     /// The title a notice names `card` by, open or closed, when it has one.

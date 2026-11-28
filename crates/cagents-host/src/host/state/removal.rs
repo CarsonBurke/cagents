@@ -363,9 +363,13 @@ impl HostState {
             return Ok(());
         }
         let ModelEdit::ChangeView {
-            change: Change::RemoveSource {
-                before, terminal, ..
-            },
+            change:
+                Change::RemoveSource {
+                    before,
+                    terminal,
+                    capture,
+                    ..
+                },
             ..
         } = edit
         else {
@@ -395,6 +399,18 @@ impl HostState {
             || self.removal_chat_owner(source.id)
         {
             return Err(EditError::RemovalConflict);
+        }
+        // A failed initial start has no worker receipt. The write transaction
+        // also checks that the captured reservation is still pending and unbound.
+        if before.pending_terminal_start {
+            return if terminal.is_none()
+                && capture.is_some()
+                && !self.terminals.contains_key(&source.id)
+            {
+                Ok(())
+            } else {
+                Err(EditError::RemovalConflict)
+            };
         }
         let latest = self
             .published_terminal_workers

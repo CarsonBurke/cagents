@@ -86,6 +86,8 @@ type Unsent = (ModelRequest, std::time::SystemTime);
 pub(super) struct ModelRequest {
     pub(super) edit: ModelEdit,
     pub(super) seed_attempt: Option<uuid::Uuid>,
+    placement_close: Option<(uuid::Uuid, Box<crate::workspace_model::views::Pane>)>,
+    close_committed_at: Option<std::time::SystemTime>,
     #[cfg(feature = "development")]
     fixture_unchanged_edge: bool,
 }
@@ -96,6 +98,8 @@ impl From<ModelEdit> for ModelRequest {
         Self {
             edit,
             seed_attempt,
+            placement_close: None,
+            close_committed_at: None,
             #[cfg(feature = "development")]
             fixture_unchanged_edge: false,
         }
@@ -598,33 +602,44 @@ fn publish_with_mirror(
 ) -> Result<(), String> {
     loop {
         let (request, first) = match pending.take() {
-            Some((request, first)) => {
-                if !may_resend(&request.edit, first, std::time::SystemTime::now()) {
-                    tracing::warn!(
-                        "a pane change waited too long for the daemon and was not resent"
-                    );
-                    if let ModelEdit::ChangeView {
-                        scope, operation, ..
-                    } = &request.edit
-                    {
-                        let _ = updates.send_blocking(ModelUpdate::ViewRefused {
-                            scope: scope.clone(),
-                            operation: *operation,
-                            error: "The pane change waited too long for the daemon to be resent"
-                                .into(),
-                        });
-                    }
-                    continue;
-                }
+            Some(unsent) => unsent,
+            None => {
+                let request = requests
+                    .recv_blocking()
+                    .map_err(|_| "the window stopped publishing".to_owned())?;
+                let first = request
+                    .close_committed_at
+                    .unwrap_or_else(std::time::SystemTime::now);
                 (request, first)
             }
-            None => (
-                requests
-                    .recv_blocking()
-                    .map_err(|_| "the window stopped publishing".to_owned())?,
-                std::time::SystemTime::now(),
-            ),
         };
+        if !may_resend(&request.edit, first, std::time::SystemTime::now()) {
+            tracing::warn!("a pane change waited too long for the daemon and was not resent");
+            if let ModelEdit::ChangeView {
+                scope, operation, ..
+            } = &request.edit
+            {
+                let _ = updates.send_blocking(ModelUpdate::ViewRefused {
+                    scope: scope.clone(),
+                    operation: *operation,
+                    error: "The pane change waited too long for the daemon to be resent".into(),
+                });
+            }
+            continue;
+        }
+        if let ModelEdit::ChangeView {
+            scope, operation, ..
+        } = &request.edit
+            && let Some((registry, _)) = &request.placement_close
+            && mirror.identity() != Some(*registry)
+        {
+            let _ = updates.send_blocking(ModelUpdate::ViewRefused {
+                scope: scope.clone(),
+                operation: *operation,
+                error: "The workspace registry changed before the pane could be removed".into(),
+            });
+            continue;
+        }
         #[cfg(feature = "development")]
         if let Some(update) = terminal_creation_fixture::update(&request, client)? {
             updates
@@ -636,8 +651,19 @@ fn publish_with_mirror(
         // reconnection rather than the edit.
         *pending = Some((request.clone(), first));
         let seed_attempt = request.seed_attempt;
+        let placement = request
+            .placement_close
+            .as_ref()
+            .map(|(_, pane)| pane.as_ref());
         let request = request.edit;
-        match send_with_mirror(client, request.clone(), seed_attempt, updates, mirror) {
+        match send_with_mirror(
+            client,
+            request.clone(),
+            seed_attempt,
+            updates,
+            mirror,
+            placement,
+        ) {
             Ok(()) => {
                 *pending = None;
                 if matches!(&request, ModelEdit::ReorderProjects { .. }) {
@@ -682,28 +708,41 @@ fn publish_with_mirror(
                         let _ = updates.send_blocking(ModelUpdate::RestoreCanonicalTitle);
                     }
                     if let ModelEdit::ChangeView {
-                        scope, operation, ..
+                        scope,
+                        operation,
+                        change,
+                        ..
                     } = &request
                     {
-                        if let ModelEdit::ChangeView { change, .. } = &request
-                            && matches!(
-                                change,
-                                crate::workspace_model::views::Change::RemoveSource { .. }
-                                    | crate::workspace_model::views::Change::UpdateTerminalSource { .. }
-                            )
-                        {
-                            let (view, sequence) = client
-                                .read_workspace_view(scope.clone())
-                                .map_err(|error| error.to_string())?;
-                            let views = mirror.install_at(scope.clone(), view, sequence);
-                            let _ = updates.send_blocking(ModelUpdate::ScopeConflicted {
-                                identity: mirror.identity(),
-                                scope: scope.clone(),
-                                operation: *operation,
-                                change: change.clone(),
-                                views,
-                                error: error.to_string(),
-                            });
+                        if matches!(
+                            change,
+                            crate::workspace_model::views::Change::Remove { .. }
+                                | crate::workspace_model::views::Change::RemoveSource { .. }
+                                | crate::workspace_model::views::Change::UpdateTerminalSource { .. }
+                        ) {
+                            match client.read_workspace_view(scope.clone()) {
+                                Ok((view, sequence)) => {
+                                    let views = mirror.install_at(scope.clone(), view, sequence);
+                                    let _ = updates.send_blocking(ModelUpdate::ScopeConflicted {
+                                        identity: mirror.identity(),
+                                        scope: scope.clone(),
+                                        operation: *operation,
+                                        change: change.clone(),
+                                        views,
+                                        error: error.to_string(),
+                                    });
+                                }
+                                Err(read_error) => {
+                                    // The refusal is definitive even if the
+                                    // connection dropped before the follow-up read.
+                                    let _ = updates.send_blocking(ModelUpdate::ViewRefused {
+                                        scope: scope.clone(),
+                                        operation: *operation,
+                                        error: error.to_string(),
+                                    });
+                                    return Err(read_error.to_string());
+                                }
+                            }
                         } else {
                             tracing::debug!(%error, "the registry refused a view edit");
                             // The registry's own sentence, which a refused
@@ -772,8 +811,17 @@ fn send(
     seed_attempt: Option<uuid::Uuid>,
     updates: &async_channel::Sender<ModelUpdate>,
 ) -> Result<(), ControlError> {
-    send_with_mirror(client, edit, seed_attempt, updates, &mut Mirror::default())
+    send_with_mirror(
+        client,
+        edit,
+        seed_attempt,
+        updates,
+        &mut Mirror::default(),
+        None,
+    )
 }
+
+const VIEW_CONFLICT_RETRIES: u64 = 8;
 
 fn send_with_mirror(
     client: &mut ControlClient,
@@ -781,9 +829,36 @@ fn send_with_mirror(
     seed_attempt: Option<uuid::Uuid>,
     updates: &async_channel::Sender<ModelUpdate>,
     mirror: &mut Mirror,
+    placement: Option<&crate::workspace_model::views::Pane>,
 ) -> Result<(), ControlError> {
     use crate::workspace_model::views::{Change, Scope};
     let mut request = edit;
+    // A retained placement removal has no daemon-side source predicate.
+    // Check the descriptor before the first write too: a cold conversion
+    // of the registry can reuse a revision held in the saved workspace.
+    if let Some(before) = placement
+        && let ModelEdit::ChangeView {
+            scope,
+            operation,
+            change,
+            expected_revision,
+        } = &mut request
+    {
+        let (view, sequence) = client.read_workspace_view(scope.clone())?;
+        let views = mirror.install_at(scope.clone(), view.clone(), sequence);
+        if !view_holds_removal_source(view.as_ref(), before) {
+            let _ = updates.send_blocking(ModelUpdate::ScopeConflicted {
+                identity: mirror.identity(),
+                scope: scope.clone(),
+                operation: *operation,
+                change: change.clone(),
+                views,
+                error: crate::workspace_model::views::REMOVAL_SOURCE_CONFLICT.into(),
+            });
+            return Ok(());
+        }
+        *expected_revision = view.map_or(0, |view| view.revision);
+    }
     let mut conflicts = 0;
     let mut title_busy = 0;
     let receipt = loop {
@@ -810,10 +885,6 @@ fn send_with_mirror(
                 },
             ) => {
                 conflicts += 1;
-                if conflicts > 8 {
-                    return Err(error);
-                }
-                std::thread::sleep(Duration::from_millis(20 * conflicts));
                 let ModelEdit::ChangeView {
                     scope,
                     operation,
@@ -823,26 +894,43 @@ fn send_with_mirror(
                 else {
                     return Err(error);
                 };
-                let previous = mirror.views().find(|view| &view.scope == scope).cloned();
-                let (view, read_sequence) = client.read_workspace_view(scope.clone())?;
-                mirror.install_at(scope.clone(), view.clone(), read_sequence);
+                let exhausted = conflicts > VIEW_CONFLICT_RETRIES;
+                if exhausted
+                    && !matches!(change, Change::RemoveSource { .. } | Change::Remove { .. })
+                {
+                    return Err(error);
+                }
+                let removal = matches!(change, Change::Remove { .. } | Change::RemoveSource { .. });
+                if !exhausted {
+                    std::thread::sleep(Duration::from_millis(20 * conflicts));
+                }
+                let (view, read_sequence) = match client.read_workspace_view(scope.clone()) {
+                    Ok(current) => current,
+                    Err(_) if removal => {
+                        // The write was refused. Failure to refresh its
+                        // scope does not renew the removal on reconnect.
+                        let _ = updates.send_blocking(ModelUpdate::ViewRefused {
+                            scope: scope.clone(),
+                            operation: *operation,
+                            error: error.to_string(),
+                        });
+                        return Ok(());
+                    }
+                    Err(read_error) => return Err(read_error),
+                };
                 let scoped = WorkspaceModel {
                     views: view.clone().into_iter().collect(),
                     ..Default::default()
                 };
-                let removal_changed = match change {
-                    Change::RemoveSource { before, .. } => !view.as_ref().is_some_and(|view| {
-                        let mut sources = view.panes.iter().filter(|pane| pane.id == before.id);
-                        sources.next().is_some_and(|pane| {
-                            crate::workspace_model::views::same_removal_source(before, pane)
-                        }) && sources.next().is_none()
-                    }),
-                    Change::Remove { id } => {
-                        started_meanwhile(previous.as_ref(), view.as_ref(), *id)
-                    }
-                    _ => false,
+                let original = match change {
+                    Change::RemoveSource { before, .. } => Some(&*before),
+                    Change::Remove { .. } => placement,
+                    _ => None,
                 };
-                if removal_changed || source_update_conflicts(&scoped, scope, change) {
+                let removal_changed = removal
+                    && !original
+                        .is_some_and(|before| view_holds_removal_source(view.as_ref(), before));
+                if exhausted || removal_changed || source_update_conflicts(&scoped, scope, change) {
                     let views = mirror.install_at(scope.clone(), view, read_sequence);
                     let _ = updates.send_blocking(ModelUpdate::ScopeConflicted {
                         identity: mirror.identity(),
@@ -854,6 +942,7 @@ fn send_with_mirror(
                     });
                     return Ok(());
                 }
+                mirror.install_at(scope.clone(), view.clone(), read_sequence);
                 *expected_revision = view.as_ref().map_or(0, |view| view.revision);
             }
             Err(error) => return Err(error),
@@ -905,20 +994,17 @@ fn send_with_mirror(
     Ok(())
 }
 
-/// Whether the terminal `card`, whose start was pending in `previous`, has
-/// started by `current`. An identity Remove is for a pane with no source:
-/// started meanwhile, by a peer say, it has one, which that Remove must not
-/// bypass, so the Remove is refused as a conflict rather than retried.
-fn started_meanwhile(
-    previous: Option<&crate::workspace_model::views::View>,
-    current: Option<&crate::workspace_model::views::View>,
-    card: CardId,
+fn view_holds_removal_source(
+    view: Option<&crate::workspace_model::views::View>,
+    before: &crate::workspace_model::views::Pane,
 ) -> bool {
-    let pending = |view: Option<&crate::workspace_model::views::View>| {
-        view.and_then(|view| view.panes.iter().find(|pane| pane.id == card))
-            .map(|pane| pane.pending_terminal_start)
-    };
-    pending(previous) == Some(true) && pending(current) == Some(false)
+    view.is_some_and(|view| {
+        let mut sources = view.panes.iter().filter(|pane| pane.id == before.id);
+        sources
+            .next()
+            .is_some_and(|pane| crate::workspace_model::views::same_removal_source(before, pane))
+            && sources.next().is_none()
+    })
 }
 
 pub(in crate::app) fn source_update_conflicts(
@@ -1979,18 +2065,18 @@ impl Cagents {
                 if self.shared_views.is_requested_transfer(operation) {
                     self.reject_pane_transfer(operation, error);
                 } else {
-                    let closed = self
+                    let Some((_, _, change)) = self
                         .shared_views
                         .pending
                         .iter()
                         .find(|(id, owner, _)| *id == operation && *owner == scope)
-                        .and_then(|(_, _, change)| match change {
-                            crate::workspace_model::views::Change::Remove { id } => Some(*id),
-                            crate::workspace_model::views::Change::RemoveSource {
-                                before, ..
-                            } => Some(before.id),
-                            _ => None,
-                        });
+                    else {
+                        return Task::none();
+                    };
+                    use crate::workspace_model::views::Change;
+                    let closed =
+                        matches!(change, Change::Remove { .. } | Change::RemoveSource { .. })
+                            .then(|| change.pane_id());
                     let refused_creation = self.refuse_shared_view_edit(&scope, operation, &error);
                     // The error is the registry's own wording, or a resend's
                     // deadline; the trace keeps it, and the person is told
@@ -3985,20 +4071,43 @@ impl Cagents {
     /// the outcome as an update like any other.
     /// Whether the edit was queued.
     pub(super) fn publish_model_edit(&mut self, edit: ModelEdit) -> bool {
+        self.publish_model_request(edit.into())
+    }
+
+    pub(super) fn publish_pending_pane_close(
+        &mut self,
+        close: &crate::workspace_model::views::PendingPaneClose,
+        closed_at_unix_ms: i64,
+    ) -> bool {
+        let mut request = ModelRequest::from(ModelEdit::ChangeView {
+            scope: close.scope.clone(),
+            expected_revision: close.revision,
+            operation: close.operation.as_uuid(),
+            change: close.change.clone(),
+        });
+        request.placement_close = close.placement.clone().map(|pane| (close.registry, pane));
+        request.close_committed_at = Some(
+            std::time::UNIX_EPOCH
+                + Duration::from_millis(closed_at_unix_ms.try_into().unwrap_or(0)),
+        );
+        self.publish_model_request(request)
+    }
+
+    fn publish_model_request(&mut self, request: ModelRequest) -> bool {
+        let edit = &request.edit;
         #[cfg(test)]
         super::reconcile_oracle::published();
-        self.capture_view_update_source(&edit);
+        self.capture_view_update_source(edit);
         let navigation = matches!(
-            &edit,
+            edit,
             ModelEdit::ReorderNavigation { .. }
                 | ModelEdit::ResetNavigation { .. }
                 | ModelEdit::ReorderProjects { .. }
         );
-        let retitle = match &edit {
+        let retitle = match edit {
             ModelEdit::RetitleChannel { id, title } => Some((*id, !title.is_empty())),
             _ => None,
         };
-        let request = ModelRequest::from(edit);
         #[cfg(feature = "development")]
         if terminal_creation_fixture::terminal_insert(&request.edit).is_some()
             && terminal_creation_fixture::take(terminal_creation_fixture::UNQUEUED)

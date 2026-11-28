@@ -253,6 +253,7 @@ pub(in crate::app) fn published(
         request.seed_attempt,
         &updates,
         &mut mirror,
+        None,
     )
     .unwrap();
     drop(client);
@@ -387,7 +388,7 @@ pub(in crate::app) fn publish_view_conflict(
         identity,
         ..Default::default()
     });
-    send_with_mirror(&mut client, edit, None, &updates, &mut mirror).unwrap();
+    send_with_mirror(&mut client, edit, None, &updates, &mut mirror, None).unwrap();
     drop(client);
     server.join().unwrap();
     let update = received.try_recv().unwrap();

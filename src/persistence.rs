@@ -295,6 +295,7 @@ pub struct WorkspaceManifest {
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
     pub stopping_chats: Vec<crate::model::StoppingChat>,
     pub pending_chat_pane_removals: HashMap<CardId, crate::chat::Session>,
+    pub pending_pane_closes: HashMap<CardId, crate::workspace_model::views::PendingPaneClose>,
     pub agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
     pub workspace_history: Vec<WorkspaceDestination>,
     pub repository_navigation: HashMap<CardId, crate::model::RepositoryNavigation>,
@@ -2418,6 +2419,7 @@ impl StateStore {
             returned_chat_queues,
             stopping_chats: manifest.stopping_chats,
             pending_chat_pane_removals: manifest.pending_chat_pane_removals,
+            pending_pane_closes: manifest.pending_pane_closes,
             agent_updates: manifest.agent_updates,
             workspace_history: manifest.workspace_history,
             repository_navigation: manifest.repository_navigation,
@@ -4984,6 +4986,11 @@ fn save_workspace_transaction(
     )?;
     set_metadata(
         transaction,
+        &format!("workspace:{workspace_id}:navigation:pending_pane_closes"),
+        &ordered_map_json(&state.pending_pane_closes)?,
+    )?;
+    set_metadata(
+        transaction,
         &format!("workspace:{workspace_id}:navigation:repository_navigation"),
         &ordered_map_json(&state.repository_navigation)?,
     )?;
@@ -7185,6 +7192,13 @@ fn load_workspace_manifest_connection(
         .map(|value| from_json("pending chat pane removals", &value))
         .transpose()?
         .unwrap_or_default(),
+        pending_pane_closes: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:pending_pane_closes"),
+        )?
+        .map(|value| from_json("pending pane closes", &value))
+        .transpose()?
+        .unwrap_or_default(),
         local_only_cards: metadata(
             connection,
             &format!("workspace:{id}:navigation:local_only_cards"),
@@ -7904,6 +7918,7 @@ mod tests {
             returned_chat_queues: Default::default(),
             stopping_chats: Vec::new(),
             pending_chat_pane_removals: Default::default(),
+            pending_pane_closes: Default::default(),
             agent_updates: BTreeMap::new(),
             workspace_history: Vec::new(),
             repository_navigation: HashMap::new(),
@@ -9517,6 +9532,61 @@ mod tests {
         let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
         assert!(restored.stopping_chats.is_empty());
         assert!(restored.pending_chat_pane_removals.is_empty());
+    }
+
+    #[test]
+    fn a_pending_pane_close_is_saved_with_its_tombstone_until_settled() {
+        use crate::workspace_model::views::{Change, Pane, PendingPaneClose, Scope};
+
+        let directory = tempdir().unwrap();
+        let store =
+            StateStore::open(directory.path().join("close.sqlite3"), boot("chat-boot")).unwrap();
+        let (mut workspace, _) = agent_workspace(crate::agent::Provider::Claude);
+        let before = Pane::from_card(&workspace.cards[0], None).unwrap();
+        let repository = directory.path().to_owned();
+        let registry = uuid::Uuid::new_v4();
+        let operation = OperationId::new();
+        workspace.cards[0].existence = Existence::Closed {
+            tombstone: Tombstone {
+                operation_id: Some(operation),
+                closed_at_unix_ms: 1,
+                reason: None,
+            },
+        };
+        workspace.focused = None;
+        let card = before.id;
+        workspace.pending_pane_closes.insert(
+            card,
+            PendingPaneClose {
+                registry,
+                scope: Scope::Worktree {
+                    repository: repository.clone(),
+                    path: repository.clone(),
+                },
+                revision: 12,
+                operation,
+                change: Change::RemoveSource {
+                    registry,
+                    repository,
+                    before,
+                    terminal: None,
+                    capture: None,
+                },
+                placement: None,
+            },
+        );
+        let mut lane = SaveLane::default();
+        lane.save(&store, &workspace).unwrap();
+        let load = || store.load_workspace(workspace.id, None).unwrap().unwrap();
+        let restored = load();
+        assert_eq!(restored.pending_pane_closes, workspace.pending_pane_closes);
+        assert_eq!(restored.cards[0].existence, workspace.cards[0].existence);
+
+        workspace.pending_pane_closes.clear();
+        lane.save(&store, &workspace).unwrap();
+        let restored = load();
+        assert!(restored.pending_pane_closes.is_empty());
+        assert_eq!(restored.cards[0].existence, workspace.cards[0].existence);
     }
 
     fn agent_workspace(provider: crate::agent::Provider) -> (WorkspaceState, crate::chat::Session) {

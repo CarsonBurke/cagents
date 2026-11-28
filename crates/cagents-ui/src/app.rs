@@ -10726,7 +10726,7 @@ impl Cagents {
         }
         // A Close of the failed pane that didn't go through no longer removes
         // what this retry starts.
-        self.shared_views.fenced_closes.remove(&card);
+        self.shared_views.detached_closes.remove(&card);
         // Nor in a new terminal its view refused: it asks the view again.
         if self.shared_views.refused_creations.contains_key(&card) {
             return self.retry_refused_terminal_creation(card);
@@ -20035,26 +20035,18 @@ impl Cagents {
             }
             Message::CancelRepositoryClose => self.cancel_dirty_close(),
             Message::CommitClose(id) => {
-                // A fenced pane's close already asked nothing of its session;
-                // routing it back through a close would request it again.
-                if self.shared_views.quarantined.contains(&id) {
+                // This Close asked for the placement only. A newly admitted
+                // source must not turn the focus callback into a stop request.
+                if self.shared_views.quarantined.contains(&id)
+                    || self.shared_views.detached_closes.contains_key(&id)
+                {
                     if !self
                         .card_state(id)
                         .is_some_and(|card| card.existence.is_open())
                     {
                         return Task::none();
                     }
-                    // Recorded first: committing the close publishes it.
-                    self.shared_views.fenced_closes.insert(id);
-                    let closed = self.commit_card_removal(id, None);
-                    if self
-                        .card_state(id)
-                        .is_none_or(|card| card.existence.is_open())
-                    {
-                        self.shared_views.fenced_closes.remove(&id);
-                    }
-                    // Projected after this update, as any closed pane is.
-                    closed.unwrap_or_else(Task::none)
+                    self.commit_card_removal(id, None).unwrap_or_else(Task::none)
                 } else {
                     if self
                         .workspace

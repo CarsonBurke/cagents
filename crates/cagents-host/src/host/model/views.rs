@@ -798,7 +798,10 @@ pub(super) fn apply_recorded(
                     changed
                 }
                 Change::RemoveSource {
-                    before, capture, ..
+                    before,
+                    terminal,
+                    capture,
+                    ..
                 } => {
                     if matches!(before.kind, crate::model::CardKind::Terminal(_))
                         && capture.is_none()
@@ -809,7 +812,10 @@ pub(super) fn apply_recorded(
                         if capture.scope != *scope || *capture.before != *before {
                             return Err(EditError::RemovalConflict);
                         }
-                        bindings::captured(transaction, capture, None)?;
+                        if before.pending_terminal_start && terminal.is_some() {
+                            return Err(EditError::RemovalConflict);
+                        }
+                        bindings::captured_for_removal(transaction, capture)?;
                     }
                     if owner(transaction, before.id)?.as_ref() != Some(scope) {
                         return Err(EditError::RemovalConflict);
