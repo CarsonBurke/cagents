@@ -898,7 +898,8 @@ inspect_update_recovery() {
         --candidate-cli "$NEW_VERSION_DIR/bin/cagents" >/dev/null
 }
 mark_retained_candidate() {
-    if [ "$NEW_VERSION_FRESH" -eq 1 ] && [ "$NEW_VERSION_PREPARED" -eq 0 ]; then
+    if [ "$NEW_VERSION_FRESH" -eq 1 ] && [ "$NEW_VERSION_PREPARED" -eq 0 ] \
+        && [ "$NEW_VERSION_RETAINED" -eq 0 ]; then
         # This private marker permits only a later archive/tree revalidation.
         # It grants neither recovery custody nor authority over a daemon.
         retained_temp=$NEW_VERSION_DIR/.retained-marker.$$
@@ -1992,6 +1993,11 @@ else
     if [ -n "$PREPARE_CANDIDATE" ]; then
         prepared_marker_contents > "$INSTALL_STAGE/$TOP_LEVEL/$PREPARED_MARKER"
         chmod 0600 "$INSTALL_STAGE/$TOP_LEVEL/$PREPARED_MARKER"
+    elif [ "$STAGE_ONLY" -eq 0 ]; then
+        # Publish retry metadata with the tree. An interruption after the
+        # rename can then revalidate the archive and reuse the exact files.
+        retained_marker_contents > "$INSTALL_STAGE/$TOP_LEVEL/$RETAINED_MARKER"
+        NEW_VERSION_RETAINED=1
     fi
     NEW_VERSION_DIR=$PREFIX/versions/$VERSION
     mv -T "$INSTALL_STAGE/$TOP_LEVEL" "$NEW_VERSION_DIR"
