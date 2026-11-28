@@ -577,7 +577,9 @@ Never delete a release that began a generation.
 
 `publish-release` refuses a release that would strand anyone. It counts the
 releases published on GitHub, read from their tags in the checkout;
-`--verify-only` counts every release tag in the tagged history.
+`--verify-only` counts every earlier release tag in the checkout. A release cut
+from a maintenance branch, as 0.2.3 was, counts although it is not in the new
+release's history: its builds read the new release all the same.
 
 - Its signature must verify with the keys of its tagged source, and with those
   of every earlier release tag of its generation.
