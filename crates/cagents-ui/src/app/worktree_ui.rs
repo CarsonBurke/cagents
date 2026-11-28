@@ -1101,6 +1101,14 @@ impl Cagents {
             return Task::none();
         }
         self.channel_ui.pending_worktree_owners = None;
+        let Some((generation, aliases)) = self
+            .repository_generations
+            .get(&read.project)
+            .copied()
+            .zip(read.aliases)
+        else {
+            return self.recover_strip_adoption();
+        };
         if self.workspace_view_generation != read.view_generation
             || self.workspace_model.identity != read.model
             || self.durable.active_channel.is_some()
@@ -1108,21 +1116,11 @@ impl Cagents {
             || !self.project_owns_active_scope(read.project, &read.active)
             || crate::device::is_remote()
         {
-            if self.channel_ui.strip_adoption_pending {
-                self.refresh_worktree_owners(None);
-                self.adopt_strip_cards();
-            }
-            return Task::none();
+            return self.recover_strip_adoption();
         }
-        let Some(&generation) = self.repository_generations.get(&read.project) else {
-            return Task::none();
-        };
         if generation != read.repository_generation {
             return self.read_passive_owners(read.project, generation, read.active);
         }
-        let Some(aliases) = read.aliases else {
-            return Task::none();
-        };
         self.refresh_known_worktree_roots();
         if read.owners_revision != crate::revision::Revisioned::revision(&self.worktree_owners)
             || self
@@ -1149,6 +1147,14 @@ impl Cagents {
             .1;
         self.adopt_strip_cards();
         task
+    }
+
+    fn recover_strip_adoption(&mut self) -> Task<Message> {
+        if self.channel_ui.strip_adoption_pending {
+            self.refresh_worktree_owners(None);
+            self.adopt_strip_cards();
+        }
+        Task::none()
     }
 
     /// Rebuilds the index of the paths Projects lists, and places each
@@ -3012,6 +3018,16 @@ mod tests {
         drop(app.update(completion));
         assert_eq!(app.active_workspace.as_ref(), Some(&nested));
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![shell.id]);
+
+        let read = app.read_passive_owners(project, 1, nested);
+        app.channel_ui.strip_adoption_pending = true;
+        let Message::PassiveWorktreeOwners(mut failed) = result(read).await else {
+            unreachable!();
+        };
+        failed.aliases = None;
+        drop(app.update(Message::PassiveWorktreeOwners(failed)));
+        assert!(app.channel_ui.pending_worktree_owners.is_none());
+        assert!(!app.channel_ui.strip_adoption_pending);
     }
 
     /// A root is resolved once, when it becomes known. One that did not
