@@ -127,7 +127,6 @@ fn sweep_keeps_every_guard_including_disabled_automation_targets() {
     let eligible = worktree(&repository, "eligible");
     fs::create_dir(existing_path).unwrap();
     for edit in [
-        seed_edit(&Scope::Channel(channel), vec![], vec![]),
         seed_edit(&populated, vec![pane()], vec![]),
         seed_edit(&retired, vec![], vec![CardId::new()]),
         seed_edit(&operation, vec![], vec![]),

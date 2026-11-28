@@ -958,9 +958,10 @@ fn view_revision_reads_scope_metadata_without_decoding_panes() {
         repository: "/repo".into(),
         path: "/repo/checkout".into(),
     };
+    assert!(registry.view_revision(&channel).unwrap() > 0);
+    assert_eq!(registry.view_revision(&worktree).unwrap(), 0);
     let scopes = [channel, worktree];
     for scope in &scopes {
-        assert_eq!(registry.view_revision(scope).unwrap(), 0);
         seed(&mut registry, scope, vec![browser("retained pane")]);
     }
     let revisions = scopes

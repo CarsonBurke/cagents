@@ -775,6 +775,20 @@ impl Registry {
                             ],
                         )
                         .map_err(|error| error.to_string())?;
+                    // A named channel survives an unattended empty view. Seed
+                    // it here so opening its first pane needs one fewer write.
+                    if *title_source == ChannelTitleSource::Manual && !title.is_empty() {
+                        views::apply_recorded(
+                            &transaction,
+                            &ModelEdit::SeedView {
+                                scope: crate::workspace_model::views::Scope::Channel(*id),
+                                panes: Vec::new(),
+                                closed: Vec::new(),
+                            },
+                            &mut recorder,
+                            serving,
+                        )?;
+                    }
                     true
                 }
             }
