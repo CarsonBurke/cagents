@@ -2174,6 +2174,8 @@ impl Adapter for Acp {
             Command::LoadEarlier => Err(format!(
                 "{label} loads a resumed conversation completely when it opens."
             )),
+            // ACP has no request for a question beside the conversation.
+            Command::SideQuestion(_) => Err(format!("{label} doesn't support side questions.")),
             Command::LoadLater => Err("Newer history is served by the transcript cache".into()),
             Command::Seek { .. } => {
                 Err("History positions are served by the transcript cache".into())
