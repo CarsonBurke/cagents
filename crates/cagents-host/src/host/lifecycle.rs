@@ -930,7 +930,7 @@ mod tests {
             source,
             previous_sources: Vec::new(),
         };
-        let store = Store::open(&paths.directory).unwrap();
+        let store = Arc::new(Store::open(&paths.directory).unwrap());
         let retained = UnattachedChat::new(evidence.clone(), "retained fixture".into());
         store.record_unattached(&[retained], &[]).unwrap();
         host.lock().unwrap().upgrade_evidence = Some(store.clone());
