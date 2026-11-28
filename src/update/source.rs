@@ -568,6 +568,23 @@ impl Client {
             .close_chat_with_snapshot(session)
             .map_err(|error| invalid(error.to_string()))
     }
+
+    /// Reads the completed actor's held input through the same authenticated
+    /// source. Older daemons may have no way to return an exact receipt.
+    pub(crate) fn read_exited_chat_queue(
+        &mut self,
+        session: crate::chat::Session,
+    ) -> Result<Option<crate::chat::ExitedQueue>, UpdateError> {
+        use crate::terminal_ipc::{EXITED_QUEUE_PAGE_BYTES, EXITED_QUEUE_PROTOCOL};
+        if self.protocol() < EXITED_QUEUE_PROTOCOL {
+            return Ok(None);
+        }
+        // The update saves only bounded plain text. Avoid fetching the
+        // rest of a large receipt with long messages or attachments.
+        self.verified()?
+            .read_exited_chat_queue_bounded(session, Some(EXITED_QUEUE_PAGE_BYTES))
+            .map_err(|error| invalid(error.to_string()))
+    }
 }
 
 pub(super) struct InstalledIdentity {
@@ -719,6 +736,11 @@ pub const UNSOLICITED_SINCE: &[(&str, &str, u16)] = &[
     ("ServerMessage", "chat_agent_addresses", 173),
     ("ServerMessage", "chat_active_model", 182),
     ("ServerMessage", "terminal_worker", 183),
+    (
+        "ServerMessage",
+        "chat_queue_ended",
+        crate::terminal_ipc::EXITED_QUEUE_PROTOCOL,
+    ),
 ];
 
 /// Lifecycle requests and their replies that the source clients use only with
@@ -728,6 +750,16 @@ pub const UNSOLICITED_SINCE: &[(&str, &str, u16)] = &[
 pub const LIFECYCLE_SINCE: &[(&str, &str, u16)] = &[
     ("ClientRequest", "ListPage", 190),
     ("ServerResponse", "listed_page", 190),
+    (
+        "ClientRequest",
+        "ChatReadExitedQueue",
+        crate::terminal_ipc::EXITED_QUEUE_PROTOCOL,
+    ),
+    (
+        "ServerResponse",
+        "chat_exited_queue",
+        crate::terminal_ipc::EXITED_QUEUE_PROTOCOL,
+    ),
     ("ClientRequest", "ChatListPage", 236),
     ("ServerResponse", "chat_listed_page", 236),
 ];

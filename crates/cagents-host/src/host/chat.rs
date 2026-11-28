@@ -5210,7 +5210,7 @@ fn completed_queue_page(
     // and descriptor. A helper receipt may require I/O, so read it outside
     // HostState, then require the same owner before binding its bytes to us.
     let current = |record: &&Record| completed_queue_owner(record, source, execution);
-    let (owner, archive) = {
+    let (owner, archive, retired_claude) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(source.proof.as_ref(), state.proof())?;
         let owner = state.chats.get(&source.id);
@@ -5225,6 +5225,12 @@ fn completed_queue_page(
         (
             resident.map(|record| (record.execution_instance, record.handle.clone())),
             Arc::clone(&state.exited_queue_archive),
+            owner.is_none()
+                && execution.is_none()
+                && matches!(
+                    source.native_continuity,
+                    chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
+                ),
         )
     };
     // History names an exact descriptor without an execution. A replacement
@@ -5246,6 +5252,12 @@ fn completed_queue_page(
                 .transpose()?,
             Some((instance, handle)),
         )
+    } else if retired_claude {
+        let bytes = retained_resume::confirmed_retired_queue(host, source)
+            .map_err(|error| retryable_unavailable(error.to_string()))?
+            .map(|queue| queue_transfer::encode(&queue))
+            .transpose()?;
+        (bytes, None)
     } else {
         (None, None)
     };
@@ -5266,6 +5278,7 @@ fn completed_queue_page(
                         && !archive.returned(*instance)
                 })
         }
+        None if retired_claude => !state.chats.contains_key(&source.id),
         None => execution.is_none_or(|execution| {
             state
                 .chats
