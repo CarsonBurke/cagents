@@ -336,6 +336,8 @@ winit-wayland = { path = "vendor/winit-wayland" }
 # Preserve pointer positions while Iced dispatches a queued event batch.
 [patch."https://github.com/pop-os/libcosmic.git"]
 libcosmic = { path = "vendor/libcosmic" }
+# Use the shared Notify major for libcosmic and cosmic-theme.
+cosmic-config = { path = "vendor/cosmic-config" }
 iced_core = { path = "vendor/iced-core" }
 iced_graphics = { path = "vendor/iced-graphics" }
 # Keep every event for subscriptions that fall behind; see vendor/iced-futures/README.cagents.md.
