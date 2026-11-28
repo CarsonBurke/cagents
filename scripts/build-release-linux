@@ -265,8 +265,7 @@ printf '%s: artifact smoke completed in %ss\n' "$PROGRAM" "$((SECONDS - stage_st
 # installed cagents trusts the release through one signature.
 if [[ -z $NOTES ]]; then
     NOTES=$WORK/notes.md
-    previous=$(git -C "$ROOT_DIR" describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "$SOURCE_COMMIT^" 2>/dev/null) || previous=
-    "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" ${previous:+--from "$previous"} \
+    "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" --version "$VERSION" \
         --to "$SOURCE_COMMIT" > "$NOTES"
 fi
 "$ROOT_DIR/scripts/release-metadata" write --dir "$WORK/dist" --version "$VERSION" \

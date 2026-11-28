@@ -271,7 +271,7 @@ class ReleaseCut(unittest.TestCase):
         self.tool(self.host / "repo/scripts/main-build-sentinel", SENTINEL)
         # The repository: the release scripts under test, and stand-ins for
         # what they hand on to.
-        for name in ("release", "release-metadata"):
+        for name in ("release", "release-github-tags.sh", "release-metadata"):
             shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
         shutil.copy2(ROOT / "scripts/release-actions", self.repo / "scripts/real-release-actions")
         self.tool(self.repo / "scripts/publish-release", PUBLISH)
@@ -1107,15 +1107,18 @@ class ReleaseCut(unittest.TestCase):
         self.assertEqual(list(bundle.parent.glob(".dry-run-*")), [])
         self.assertFalse(any(line.startswith(("sign ", "publish ")) for line in self.log("calls.log")))
 
-    def test_dry_and_normal_cuts_use_the_same_remote_only_previous_tag(self):
-        # The feature was in the last release, whose annotated tag the
-        # checkout has never fetched. A newer local draft must not hide the fix.
+    def test_dry_and_normal_cuts_use_the_remote_maintenance_release(self):
+        # The previous release branched off after the feature. Its annotated
+        # tag and commit are available only on origin.
         self.git("tag", "-a", "v0.2.2", "-m", "earlier release", self.base)
         self.git("push", "-q", "origin", "v0.2.2")
         self.git("tag", "-d", "v0.2.3")
+        maintenance = self.git("-c", "user.email=fixture@example.invalid", "-c", "user.name=fixture",
+                               "commit-tree", f"{self.feature}^{{tree}}", "-p", self.feature,
+                               "-m", "fix: maintenance only", cwd=self.origin)
         self.git("-c", "user.email=fixture@example.invalid", "-c", "user.name=fixture",
-                 "tag", "-f", "-a", "v0.2.3", "-m", "last release", self.feature, cwd=self.origin)
-        self.git("tag", "-a", "v0.2.99", "-m", "local draft", self.fix)
+                 "tag", "-f", "-a", "v0.2.3", "-m", "last release", maintenance, cwd=self.origin)
+        self.git("tag", "-a", "v0.2.3", "-m", "stale local tag", self.fix)
         candidate = self.commit("perf(release): qualify bundles faster")
         self.git("push", "-q", "origin", "main")
         self.git("update-ref", "refs/remotes/origin/main", self.fix)

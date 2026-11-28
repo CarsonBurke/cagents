@@ -17,9 +17,10 @@ the next generation (see docs/releasing.md#trust-generations).
   check --dir DIR [--version V] [--source-commit SHA]
         check its schema and every listed file's size and digest, then print
         the metadata's SHA-256
-  notes --repository PATH --to REF [--from TAG]
-        print release notes from the Conventional Commit subjects in FROM..TO:
-        features and fixes, with their pull request numbers
+  notes --repository PATH --to REF [--from REF | --version V [--tags-from-stdin]]
+        print release notes from Conventional Commit subjects. With --version,
+        start at the highest earlier stable tag. --tags-from-stdin reads
+        `git ls-remote --refs` output instead of local tags.
   feed --dir DIR --feed FEED [--generation G] [--bridge BRIDGE]
         lay out DIR as a file feed: FEED/download/vV/* and, when V is the
         newest there, FEED/latest/download points to it. DIR is unchanged. The
@@ -246,6 +247,7 @@ def check(directory: Path, version: str | None, source_commit: str | None) -> st
 
 def git(repository: Path, *args: str) -> str:
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment["GIT_NO_REPLACE_OBJECTS"] = "1"
     return subprocess.run(
         ["git", "-C", str(repository), *args], check=True, text=True,
         stdout=subprocess.PIPE, env=environment,
@@ -256,12 +258,42 @@ SUBJECT = re.compile(r"^(feat|fix|perf)(\([^)]*\))?!?: (.+)$")
 HEADINGS = {"feat": "New", "fix": "Fixed", "perf": "Faster"}
 
 
+def previous_release(repository: Path, version: str, advertised_tags: str | None) -> str | None:
+    current = version_key(version)
+    if current is None:
+        raise Refused("version must be a stable semantic version")
+    refs = advertised_tags
+    if refs is None:
+        refs = git(repository, "for-each-ref", "--format=%(objectname)%09%(refname)", "refs/tags/v*")
+    prefix = "refs/tags/v"
+    previous = None
+    for line in refs.splitlines():
+        oid, _, ref = line.partition("\t")
+        if not ref.startswith(prefix):
+            continue
+        earlier = version_key(ref.removeprefix(prefix))
+        if earlier is not None and earlier < current and (previous is None or earlier > previous[0]):
+            previous = earlier, ref, oid
+    if previous is None:
+        return None
+    _, ref, oid = previous
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
+        raise Refused(f"invalid object ID for {ref}")
+    try:
+        return git(repository, "rev-parse", "--verify", "--quiet", f"{oid}^{{commit}}").strip()
+    except subprocess.CalledProcessError as error:
+        raise Refused(f"{ref} does not resolve to a commit here; fetch its history or pass --notes FILE") from error
+
+
 def notes(repository: Path, start: str | None, end: str) -> str:
     """Features, fixes and speedups since the previous release, newest first,
     in the words their commits used for people."""
+    # Excluding the previous tag's ancestors excludes the shared history. On
+    # diverged branches this starts at the merge base(s), even if the prior
+    # release itself is off this branch.
     revisions = f"{start}..{end}" if start else end
     sections: dict[str, list[str]] = {kind: [] for kind in HEADINGS}
-    for subject in git(repository, "log", "--no-merges", "--format=%s", revisions).splitlines():
+    for subject in git(repository, "log", "--no-merges", "--format=%s", "--end-of-options", revisions, "--").splitlines():
         match = SUBJECT.match(subject)
         if match:
             text = match.group(3)
@@ -388,7 +420,10 @@ def main() -> int:
     check_parser.add_argument("--source-commit")
     notes_parser = commands.add_parser("notes")
     notes_parser.add_argument("--repository", type=Path, required=True)
-    notes_parser.add_argument("--from", dest="start")
+    notes_start = notes_parser.add_mutually_exclusive_group()
+    notes_start.add_argument("--from", dest="start")
+    notes_start.add_argument("--version")
+    notes_parser.add_argument("--tags-from-stdin", action="store_true")
     notes_parser.add_argument("--to", required=True)
     feed_parser = commands.add_parser("feed")
     feed_parser.add_argument("--dir", type=Path, required=True)
@@ -408,7 +443,13 @@ def main() -> int:
         elif arguments.command == "check":
             print(check(arguments.dir, arguments.version, arguments.source_commit))
         elif arguments.command == "notes":
-            sys.stdout.write(notes(arguments.repository, arguments.start, arguments.to))
+            if arguments.tags_from_stdin and arguments.version is None:
+                notes_parser.error("--tags-from-stdin requires --version")
+            start = arguments.start
+            if arguments.version is not None:
+                advertised = sys.stdin.read() if arguments.tags_from_stdin else None
+                start = previous_release(arguments.repository, arguments.version, advertised)
+            sys.stdout.write(notes(arguments.repository, start, arguments.to))
         else:
             feed(arguments.dir, arguments.feed, arguments.generation, arguments.bridge)
     except Refused as error:

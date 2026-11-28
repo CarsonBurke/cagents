@@ -96,7 +96,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 state = Path(os.environ["FAKE_GITHUB"])
-checkout = os.environ["FAKE_CHECKOUT"]
+origin = os.environ["FAKE_ORIGIN"]
 arguments = sys.argv[1:]
 with open(state / "requests.log", "a") as log:
     log.write(" ".join(arguments) + "\n")
@@ -133,7 +133,7 @@ def reply(value):
     sys.stdout.write(text if text.endswith("\n") else text + "\n")
 
 def git(*args):
-    return subprocess.run(["git", "-C", checkout, *args], text=True, capture_output=True, check=True).stdout.strip()
+    return subprocess.run(["git", "-C", origin, *args], text=True, capture_output=True, check=True).stdout.strip()
 
 if arguments[:2] == ["release", "download"]:
     directory = Path(option("--dir"))
@@ -174,8 +174,8 @@ elif arguments[0] == "api":
         reply({"object": {"sha": git("rev-parse", f"refs/tags/{tag}"), "type": git("cat-file", "-t", f"refs/tags/{tag}")}})
     elif tail.startswith("git/tags/"):
         sha = tail.removeprefix("git/tags/")
-        target = git("rev-parse", f"{sha}^{{}}")
-        reply({"object": {"sha": target, "type": git("cat-file", "-t", target)}})
+        object_line, type_line, *_ = git("cat-file", "tag", sha).splitlines()
+        reply({"object": {"sha": object_line.split()[1], "type": type_line.split()[1]}})
     elif tail.startswith("releases?"):
         if method == "POST":
             raise SystemExit("unexpected")
@@ -221,12 +221,15 @@ class PublisherSignatures(unittest.TestCase):
         self.checkout = self.directory / "checkout"
         scripts = self.checkout / "scripts"
         scripts.mkdir(parents=True)
-        for name in ("publish-release", "release-metadata", "package-android"):
+        for name in ("publish-release", "release-github-tags.sh", "release-metadata", "package-android"):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
         # Artifact smoke has its own suite; here it only must be reached.
         (scripts / "smoke-release-artifacts").write_text("#!/bin/sh\nexit 0\n")
         (scripts / "smoke-release-artifacts").chmod(0o755)
         self.git("init", "-q")
+        self.origin = self.directory / "origin.git"
+        self.git("init", "-q", "--bare", str(self.origin))
+        self.git("remote", "add", "origin", str(self.origin))
         self.release("0.2.3", ["old"], generation=1)
         self.release("0.2.4", ["old", "new"])
         self.release("0.2.5", ["old", "new"])
@@ -344,6 +347,8 @@ class PublisherSignatures(unittest.TestCase):
             f'{{"id": {len(list(github.glob("releases/*")))}, "tag_name": "v{version}", "draft": false, "body": ""}}')
         for published, name in names.items():
             shutil.copyfile(bundle / name, assets / published)
+        if self.git("tag", "--list", f"v{version}"):
+            self.git("push", "-q", "origin", f"refs/tags/v{version}")
 
     def publish(self, version: str, dist: Path, *extra: str) -> subprocess.CompletedProcess:
         tools = self.directory / "tools"
@@ -351,8 +356,10 @@ class PublisherSignatures(unittest.TestCase):
         (tools / "gh").write_text(GH)
         (tools / "gh").chmod(0o755)
         (self.directory / "github").mkdir(exist_ok=True)
+        if "--push-tag" not in extra:
+            self.git("push", "-q", "origin", f"refs/tags/v{version}")
         environment = dict(self.environment, PATH=f"{tools}:{os.environ['PATH']}",
-                           FAKE_GITHUB=str(self.directory / "github"), FAKE_CHECKOUT=str(self.checkout))
+                           FAKE_GITHUB=str(self.directory / "github"), FAKE_ORIGIN=str(self.origin))
         return subprocess.run([str(self.checkout / "scripts/publish-release"), "--version", version,
                                "--dist", str(dist), *extra], cwd=self.checkout, text=True, capture_output=True,
                               env=environment, timeout=HANG_GUARD)
@@ -360,7 +367,7 @@ class PublisherSignatures(unittest.TestCase):
     def promote(self, version: str, digest: str) -> subprocess.CompletedProcess:
         """Publishes VERSION's draft as rehearsed with metadata of DIGEST."""
         environment = dict(self.environment, PATH=f"{self.directory / 'tools'}:{os.environ['PATH']}",
-                           FAKE_GITHUB=str(self.directory / "github"), FAKE_CHECKOUT=str(self.checkout))
+                           FAKE_GITHUB=str(self.directory / "github"), FAKE_ORIGIN=str(self.origin))
         return subprocess.run([str(self.checkout / "scripts/publish-release"), "--version", version,
                                "--promote", digest], cwd=self.checkout, text=True, capture_output=True,
                               env=environment, timeout=HANG_GUARD)
@@ -614,6 +621,9 @@ class PublisherSignatures(unittest.TestCase):
         bundle = self.bundle("0.2.3", ["old"])
         self.published("0.2.3", bundle, {"release-metadata.json": "release-metadata.json",
                                          "release-metadata.json.sig": "release-metadata.json.sig"})
+        # The published annotation and a lightweight local tag can point to
+        # the same commit. Only the new release's own tag must match by object.
+        self.git("tag", "-f", "v0.2.3", "v0.2.3^{commit}")
         # Its builds read 0.2.4 though it is not 0.2.4's ancestor, so the
         # bridge must still be signed once by a key it trusts.
         self.assertRefused(self.verify("0.2.4", self.bundle("0.2.4", ["new"])), "v0.2.3 trusts")
@@ -621,6 +631,21 @@ class PublisherSignatures(unittest.TestCase):
         result = self.publish("0.2.4", self.bundle("0.2.4", ["old"]))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('"draft": false', (self.directory / "github/releases/v0.2.4/release.json").read_text())
+
+    def test_publication_refuses_a_stale_local_tag_for_a_maintenance_release(self):
+        self.maintenance_release("0.2.3")
+        self.published("0.2.3", self.bundle("0.2.3", ["old"]), {})
+        published = self.git("rev-parse", "v0.2.3^{commit}").strip()
+        stale = self.git("rev-parse", f"{published}^").strip()
+        self.git("tag", "-f", "v0.2.3", stale)
+        candidate = self.bundle("0.2.4", ["old"])
+
+        offline = self.verify("0.2.4", candidate)
+        self.assertEqual(offline.returncode, 0, offline.stderr)
+        result = self.publish("0.2.4", candidate, "--push-tag")
+        self.assertRefused(result, f"the published v0.2.3 points to {published}, but the local tag points to {stale}")
+        self.assertEqual(self.git("ls-remote", "--refs", "origin", "refs/tags/v0.2.4"), "")
+        self.assertFalse((self.directory / "github/releases/v0.2.4").exists())
 
     def test_a_release_may_carry_the_macos_build_whole_and_checked(self):
         result = self.verify("0.2.4", self.bundle("0.2.4", ["old"], macos=True))

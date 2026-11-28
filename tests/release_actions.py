@@ -21,6 +21,19 @@ GH = r"""#!/bin/bash
 echo "$*" >> "$FIXTURE/gh.log"
 case "$1 $2" in
     "release list") cat "$FIXTURE/published" 2>/dev/null ;;
+    "api --hostname")
+        case $4 in
+            repos/*/git/ref/tags/*)
+                ref=refs/tags/${4##*/}
+                sha=$(git --git-dir="$FIXTURE/origin.git" rev-parse --verify "$ref") || exit 1
+                kind=$(git --git-dir="$FIXTURE/origin.git" cat-file -t "$sha") || exit 1 ;;
+            repos/*/git/tags/*)
+                contents=$(git --git-dir="$FIXTURE/origin.git" cat-file tag "${4##*/}") || exit 1
+                sha=$(sed -n '1s/^object //p' <<< "$contents")
+                kind=$(sed -n '2s/^type //p' <<< "$contents") ;;
+            *) exit 99 ;;
+        esac
+        printf '{"object":{"sha":"%s","type":"%s"}}\n' "$sha" "$kind" ;;
     "api repos/"*/status\?per_page=100) cat "$FIXTURE/status-response" ;;
     "api --method")
         [[ $3 == GET ]] || exit 99
@@ -103,6 +116,7 @@ class ReleaseActions(unittest.TestCase):
             directory.mkdir(parents=True)
         self.tool(self.bin / "gh", GH)
         shutil.copy2(ROOT / "scripts/release-actions", self.repo / "scripts/release-actions")
+        shutil.copy2(ROOT / "scripts/release-github-tags.sh", self.repo / "scripts/release-github-tags.sh")
         self.tool(self.repo / "scripts/release-metadata", METADATA)
         self.keys = {name: self.keygen(name) for name in ("security", "actions", "stranger")}
 
@@ -140,6 +154,9 @@ class ReleaseActions(unittest.TestCase):
 
     def published(self, *tags):
         (self.root / "published").write_text("".join(f"{tag}\n" for tag in tags))
+        for tag in tags:
+            if self.git("tag", "--list", tag):
+                self.git("push", "-q", "origin", f"refs/tags/{tag}")
 
     def run_actions(self, *args, actions="actions", trusted=("security", "actions"), env=None, stdin=None):
         environment = {
@@ -217,6 +234,28 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs()["sign"], "false")
         self.assertIn("v0.2.4 does not trust the Actions key", result.stdout)
+
+    def test_stale_local_release_tag_cannot_admit_signing(self):
+        published = self.tag("0.2.4", "security")
+        self.published("v0.2.3", "v0.2.4")
+        candidate = self.tag("0.2.5", "security", "actions")
+        self.git("tag", "-f", "v0.2.4", candidate)
+
+        result = self.run_actions("admit", "v0.2.5")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"the published v0.2.4 points to {published}, but the local tag points to {candidate}", result.stderr)
+        self.assertNotIn("sign", self.outputs())
+
+    def test_local_replacement_cannot_change_the_published_trust_keys(self):
+        published = self.tag("0.2.4", "security")
+        self.published("v0.2.3", "v0.2.4")
+        candidate = self.tag("0.2.5", "security", "actions")
+        self.git("replace", published, candidate)
+
+        result = self.run_actions("admit", "v0.2.5")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("v0.2.4 does not trust the Actions key", result.stdout)
+        self.assertEqual(self.outputs()["sign"], "false")
 
     def test_without_an_actions_key_every_release_is_signed_locally(self):
         self.tag("0.2.4", "security")
@@ -406,6 +445,11 @@ class ReleaseActions(unittest.TestCase):
 
     def test_workflow_refreshes_prepared_notes_only_after_verifying_the_download(self):
         shutil.copy2(ROOT / "scripts/release-metadata", self.repo / "scripts/release-metadata")
+        self.git("tag", "v0.2.2")
+        self.git("commit", "-qm", "feat: shipped on the maintenance branch", "--allow-empty")
+        fork = self.git("rev-parse", "HEAD")
+        maintenance = self.git("commit-tree", f"{fork}^{{tree}}", "-p", fork, "-m", "fix: maintenance only")
+        self.git("tag", "-fa", "v0.2.3", "-m", "maintenance release", maintenance)
         self.git("commit", "-qm", "fix(release): improve the release gate", "--allow-empty")
         sha = self.git("rev-parse", "HEAD")
         dist = self.root / "prepared-dist"
