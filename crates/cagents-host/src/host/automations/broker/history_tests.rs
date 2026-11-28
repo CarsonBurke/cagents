@@ -167,34 +167,24 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 .set_automation_history_ack_failure_for_test(true)
                 .unwrap();
         }
-        loop {
+        let owner_directory = root.join(claim.firing.id.to_string());
+        while owner_directory.exists() {
             if use_startup_sweep {
                 // A bounded new census keeps this oracle on the sweep path if
                 // the first pass reaches the owner just before process exit.
                 *handle.0.cleanup.lock().unwrap() = Some(std::fs::read_dir(&root).unwrap());
-            }
-            match if use_startup_sweep {
-                handle.sweep_prechecks().map(|_| ())
+                handle.sweep_prechecks().unwrap();
             } else {
-                handle.tick(&host).map(|_| ())
-            } {
-                Err(error) => {
-                    assert!(error.contains("fixture durable ACK failure"));
-                    break;
-                }
-                Ok(_) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "Worker never reached actual retirement/ACK"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                handle.tick(&host).unwrap();
+            }
+            if owner_directory.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "Worker never reached actual retirement/ACK"
+                );
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
-        assert!(
-            !root.join(claim.firing.id.to_string()).exists(),
-            "actual retire removed its owned proof directory before ACK"
-        );
         {
             let workers = handle.0.workers.lock().unwrap();
             assert!(

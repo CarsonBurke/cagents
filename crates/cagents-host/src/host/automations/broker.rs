@@ -1119,11 +1119,18 @@ impl Handle {
         // survives both directory deletion and ACK-triggered compaction.
         drop(workers);
         if state.needs_ack() {
-            self.0
+            let acknowledged = self
+                .0
                 .registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .confirm_retired_automation_precheck(id, revision, service::now()?)?;
+                .confirm_retired_automation_precheck(id, revision, service::now()?);
+            if let Err(error) = acknowledged {
+                // The mapped worker still owns this receipt. Retry its ACK
+                // on the normal retirement cadence while scheduling other work.
+                tracing::warn!(%id, %error, "precheck retirement could not be acknowledged");
+                return Ok(());
+            }
         }
         let mut workers = self.0.workers.lock().unwrap_or_else(|p| p.into_inner());
         let worker = workers
@@ -1450,6 +1457,23 @@ mod tests {
         (directory, host, handle, automation)
     }
 
+    fn overdue_daily_schedule(
+        definition: &mut crate::automations::Definition,
+        now: u64,
+    ) -> crate::automations::Occurrence {
+        let minute = (now / 60_000 + 12 * 60) % (24 * 60);
+        definition.schedule.pattern = crate::automations::SchedulePattern::Daily {
+            hour: (minute / 60).try_into().unwrap(),
+            minute: (minute % 60).try_into().unwrap(),
+        };
+        let previous = Compiled::new(&definition.schedule)
+            .unwrap()
+            .next_after(now - 24 * 60 * 60 * 1000)
+            .unwrap();
+        assert!(previous.due_ms < now);
+        previous
+    }
+
     #[test]
     fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication() {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
@@ -1653,17 +1677,8 @@ mod tests {
 
         let (_directory, host, handle, automation) = manual_precheck_fixture();
         let now = service::now().unwrap();
-        let minute = (now / 60_000 + 12 * 60) % (24 * 60);
         let mut definition = automation.definition;
-        definition.schedule.pattern = crate::automations::SchedulePattern::Daily {
-            hour: (minute / 60).try_into().unwrap(),
-            minute: (minute % 60).try_into().unwrap(),
-        };
-        let previous = Compiled::new(&definition.schedule)
-            .unwrap()
-            .next_after(now - 24 * 60 * 60 * 1000)
-            .unwrap();
-        assert!(previous.due_ms < now);
+        let previous = overdue_daily_schedule(&mut definition, now);
         {
             let mut registry = handle.0.registry.lock().unwrap();
             let (_, identity) = registry.automation_for_start(automation.id).unwrap();
@@ -1725,6 +1740,104 @@ mod tests {
             !receipt.exists(),
             "the next tick should reclaim the receipt"
         );
+    }
+
+    #[test]
+    fn a_failed_precheck_retirement_ack_does_not_block_due_work() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        for startup in [false, true] {
+            let (_directory, host, handle, original) = manual_precheck_fixture();
+            let now = service::now().unwrap();
+            let (firing, due) = {
+                let mut registry = handle.0.registry.lock().unwrap();
+                let firing = registry
+                    .claim_automation(
+                        original.id,
+                        original.execution_revision,
+                        None,
+                        Trigger::Manual {
+                            request: Uuid::new_v4(),
+                        },
+                        None,
+                        true,
+                        now,
+                    )
+                    .unwrap()
+                    .firing;
+                registry
+                    .finish_automation_precheck(
+                        firing.id,
+                        super::super::precheck::Outcome::Stopped {
+                            state: FiringState::Skipped,
+                            skip: Some(crate::automations::SkipReason::PrecheckExit),
+                            diagnostic: "fixture precheck completed".into(),
+                        },
+                        now,
+                    )
+                    .unwrap();
+                let mut definition = original.definition;
+                let previous = overdue_daily_schedule(&mut definition, now);
+                let due = registry
+                    .create_automation(definition, now, original.target_identity)
+                    .unwrap();
+                registry
+                    .set_automation_enabled(due.id, due.revision, Some(previous), true, now)
+                    .unwrap();
+                registry
+                    .set_automation_history_ack_failure_for_test(true)
+                    .unwrap();
+                (firing, due.id)
+            };
+
+            let root = &handle.0.root;
+            std::fs::DirBuilder::new().mode(0o700).create(root).unwrap();
+            let receipt = root.join(format!("{}.retired", firing.id));
+            serde_json::to_writer(
+                std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&receipt)
+                    .unwrap(),
+                &serde_json::json!({
+                    "version": 1,
+                    "firing": firing.id,
+                    "revision": firing.revision,
+                    "device": 2,
+                    "inode": 3,
+                }),
+            )
+            .unwrap();
+            if startup {
+                *handle.0.cleanup.lock().unwrap() = Some(std::fs::read_dir(root).unwrap());
+            } else {
+                handle
+                    .0
+                    .workers
+                    .lock()
+                    .unwrap()
+                    .insert(firing.id, Worker::recover(root, firing.id, firing.revision));
+            }
+
+            handle
+                .tick(&host)
+                .expect("retirement ACK must not gate scheduling");
+            assert!(receipt.exists(), "failed ACK must retain exact custody");
+            {
+                let registry = handle.0.registry.lock().unwrap();
+                let next = registry.automation(due).unwrap().next.unwrap();
+                assert!(
+                    next.due_ms > now,
+                    "unrelated overdue schedule did not advance"
+                );
+                registry
+                    .set_automation_history_ack_failure_for_test(false)
+                    .unwrap();
+            }
+            handle.tick(&host).unwrap();
+            assert!(!receipt.exists(), "a successful ACK allows retirement");
+        }
     }
 
     #[test]
