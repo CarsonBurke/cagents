@@ -4,7 +4,7 @@
 use super::Recovery;
 use crate::{
     chat::{
-        Session,
+        NATIVE_HOLDER_START_IO_TIMEOUT as START_TIMEOUT, Session,
         protocol::{LaunchCleanup, LaunchOutcome, ProcessSpec, TransportSpec},
     },
     daemon::{
@@ -35,7 +35,6 @@ use std::{
 const ARGUMENT: &str = "--cagents-native-holder";
 const PROTOCOL: u32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(5);
-const START_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_FRAME: usize = 16 << 20;
 // This status is emitted only after the helper's owned descendants have all
 // been reaped. Signals, panics and ordinary setup exits are not cleanup proof.
@@ -300,6 +299,23 @@ impl Holder {
         &self.identity.record.root
     }
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::chat) fn observe_server(&mut self, server: Process) {
+        self.identity.server_process = Some(server);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::chat) fn retire_after_transport_loss(
+        &mut self,
+    ) -> Result<super::NativeExit, String> {
+        let exit = self.identity.retire_after_transport_loss()?;
+        if matches!(exit, super::NativeExit::Exited) {
+            self.control.take();
+            self.release_on_drop = false;
+        }
+        Ok(exit)
+    }
+
     pub fn is_durable(&self) -> bool {
         self.durable
     }
@@ -511,8 +527,21 @@ impl Holder {
         // A holder that exited with its provider closes its control connection
         // without answering, and never will. If it wrote its receipt first,
         // that receipt settles the close as a reply would have.
-        if !self.identity.receipt(retain, detached)? && !self.identity.retire_exited() {
-            return Err(unanswered);
+        if !self.identity.receipt(retain, detached)? {
+            #[cfg(target_os = "linux")]
+            let abandoned = if self.identity.server_process.is_some() {
+                matches!(
+                    self.retire_after_transport_loss()?,
+                    super::NativeExit::Exited
+                )
+            } else {
+                self.identity.retire_exited()
+            };
+            #[cfg(target_os = "macos")]
+            let abandoned = self.identity.retire_exited();
+            if !abandoned {
+                return Err(unanswered);
+            }
         }
         self.control.take();
         self.release_on_drop = false;
@@ -778,6 +807,8 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
                 proof: source_proof.clone(),
                 source: retained_source,
                 original_role: None,
+                #[cfg(target_os = "linux")]
+                server_process: None,
                 receipt_proof: source_proof.clone(),
             },
         }),
@@ -916,6 +947,8 @@ pub fn adopt(
                         source: recovery.source.clone(),
                         proof: proof.clone(),
                         original_role,
+                        #[cfg(target_os = "linux")]
+                        server_process: recovery.server_process.clone(),
                         receipt_proof: proof.clone(),
                     },
                 },

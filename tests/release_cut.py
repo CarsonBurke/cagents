@@ -162,7 +162,9 @@ echo "$root" >> "$FIXTURE/rehearse-roots.log"
 case $command in
     cleanup) rm -rf "$root" ;;
     run)
-        feed=; while (($#)); do
+        git -C "$(dirname "$0")" rev-parse HEAD >> "$FIXTURE/rehearse-heads.log" || exit 99
+        feed=
+        while (($#)); do
             [[ $1 == --feed ]] && feed=$2
             [[ $1 != --new-dir ]] || cat "$2"/cagents-*.tar.gz > "$FIXTURE/rehearsed-archive"
             shift
@@ -420,6 +422,54 @@ class ReleaseCut(unittest.TestCase):
         self.assertIn(f"unpin {self.fix}", self.log("prebuild.log"))
         self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
 
+    def test_cut_only_attaches_prepared_android_assets_for_its_source(self):
+        self.set_version("0.2.5")
+        shutil.copy2(ROOT / "scripts/package-android", self.repo / "scripts/package-android")
+        commit = self.commit("feat(android): package the companion APK")
+        self.git("push", "-q", "origin", "main")
+        self.bundle(commit, version="0.2.5")
+        assets = self.root / "android-assets"
+        assets.mkdir()
+        apk, alias = "cagents-android-0.2.5.apk", "cagents-android.apk"
+        content = b"fixture APK"
+        for name in (apk, alias):
+            (assets / name).write_bytes(content)
+        sha = hashlib.sha256(content).hexdigest()
+        manifest = f"{sha}  {apk}\n{sha}  {alias}\n"
+        (assets / "SHA256SUMS-android").write_text(manifest)
+        receipt = assets / "android-build-receipt"
+        manifest_hash = hashlib.sha256(manifest.encode()).hexdigest()
+        receipt.write_text(f"{self.fix}\n{manifest_hash}\n")
+        args = ("cut", "--commit", commit, "--android-assets", str(assets))
+        refused = self.release(*args)
+        self.assertIn("receipt does not match", refused.stderr)
+        self.assertEqual(self.git("tag", "--list", "v0.2.5"), "")
+        self.assertFalse((self.root / "bundles/0.2.5").exists())
+
+        receipt.write_text(f"{commit}\n{manifest_hash}\n")
+        fingerprint = "a" * 64
+        self.env["CAGENTS_ANDROID_BUILD_TOOLS"] = str(self.bin)
+        self.env["CAGENTS_ANDROID_SIGNER_SHA256"] = fingerprint
+        self.tool(self.bin / "aapt", "#!/bin/sh\n"
+                  "echo \"package: name='dev.cagents.mobile' versionCode='2005' versionName='0.2.5'\"\n")
+        self.tool(self.bin / "apksigner", "#!/bin/sh\n"
+                  f"echo 'Signer #1 certificate SHA-256 digest: {fingerprint}'\n")
+        result = self.release(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        bundle = self.root / "bundles/0.2.5"
+        metadata = json.loads((bundle / "release-metadata.json").read_text())
+        self.assertEqual(metadata["source_commit"], commit)
+        self.assertEqual(metadata["assets"][apk], metadata["assets"][alias])
+        self.assertIn("SHA256SUMS-android", metadata["assets"])
+        self.assertFalse((bundle / receipt.name).exists())
+        self.assertEqual(self.git("rev-parse", "v0.2.5^{commit}"), commit)
+
+    def test_actions_cut_refuses_prepared_android_assets(self):
+        result = self.release("cut", "--actions", "--android-assets", "/fixture")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--android-assets is for local cut and build", result.stderr)
+        self.assertEqual(self.log("prebuild.log"), [])
+
     def test_wait_prebuilds_the_tip_and_requires_its_tests(self):
         self.bundle(self.feature)
         self.bundle(self.fix, where=self.root / "waiting")
@@ -585,6 +635,9 @@ class ReleaseCut(unittest.TestCase):
 
     def test_rehearse_updates_the_published_release_to_the_cut_with_the_cut_commits_harness(self):
         self.cut_signed()
+        (self.repo / "scripts/release-rehearsal-capabilities.txt").write_text("ended-provider\n")
+        self.commit("test: declare a capability in the operator checkout")
+        self.git("push", "-q", "origin", "main")
         result = self.release("rehearse", "0.2.4")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Rehearsing the in-app update from 0.2.3 to 0.2.4", result.stdout)
@@ -592,14 +645,15 @@ class ReleaseCut(unittest.TestCase):
         self.assertIn("Update status: Complete", result.stdout)
         self.assertRegex(result.stdout, r"Rehearsed 0\.2\.3 to 0\.2\.4 in \d+ min \d+ s")
         harness = self.host / "repo/.worktrees/.rehearse-release"
-        run = next(line for line in self.log("rehearse.log") if " run " in line)
+        upgrade, = [line for line in self.log("rehearse.log") if " run " in line]
         old = self.host / ".cache/cagents-release-rehearsal/0.2.3"
         new = self.host / ".cache/cagents-release-rehearsal/cut-0.2.4"
         feed = self.host / ".cache/cagents-release-rehearsal/feed-0.2.4"
-        self.assertEqual(run, f"{harness}/scripts/rehearse-update run --old-dir {old} --old-version 0.2.3 "
-                              f"--old-installer {old}/install.sh --new-dir {new} --new-version 0.2.4 "
-                              f"--new-installer {new}/install.sh --answer yes --ended-provider "
-                              f"--feed {feed} --empty-window --restart-after-update")
+        command = (f"{harness}/scripts/rehearse-update run --old-dir {old} --old-version 0.2.3 "
+                   f"--old-installer {old}/install.sh --new-dir {new} --new-version 0.2.4 "
+                   f"--new-installer {new}/install.sh --answer yes")
+        self.assertEqual(upgrade, f"{command} --feed {feed} --empty-window --restart-after-update")
+        self.assertEqual(self.log("rehearse-heads.log"), [self.fix])
         # The feed the published build read offered the signed cut; it goes once the rehearsal passes.
         self.assertIn(f"feed {feed} offers v0.2.4", self.log("rehearse-feed.log"))
         self.assertFalse(feed.exists())
@@ -610,13 +664,55 @@ class ReleaseCut(unittest.TestCase):
         self.assertFalse(new.exists())
         cache = self.host / ".cache/cagents-release-rehearsal"
         self.assertEqual(sorted(path.name for path in cache.iterdir()), ["0.2.3", "lock", "passed-0.2.4.txt"])
-        self.assertIn("Outcome: PASS", (cache / "passed-0.2.4.txt").read_text())
+        report = (cache / "passed-0.2.4.txt").read_text()
+        self.assertEqual(report.count("Outcome: PASS"), 1)
         self.assertFalse((self.root / "cr").exists())
         self.assertFalse(harness.exists())
         # The published release is fetched once and kept.
         self.assertEqual(sum(line.startswith("release download") for line in self.log("gh.log")), 1)
         self.assertEqual(self.release("rehearse", "0.2.4").returncode, 0)
         self.assertEqual(sum(line.startswith("release download") for line in self.log("gh.log")), 1)
+
+    def test_rehearsal_reads_ended_provider_capability_from_the_published_source_tag(self):
+        candidate = self.bundle(self.fix, where=self.root / "candidate", version="0.2.6")
+        bundle = self.root / "bundles/0.2.6"
+        shutil.copytree(candidate, bundle)
+        (bundle / "release-metadata.json.sig").write_text("fixture signature\n")
+        self.git("tag", "v0.2.4", self.fix)
+        self.git("tag", "v0.2.5", self.fix)  # A stale local copy has no capability.
+        self.git("push", "-q", "origin", "refs/tags/v0.2.4")
+        publisher = self.root / "publisher"
+        self.git("clone", "-q", "--branch", "main", str(self.origin), str(publisher))
+        self.git("config", "user.name", "fixture", cwd=publisher)
+        self.git("config", "user.email", "fixture@example.invalid", cwd=publisher)
+        marker = publisher / "scripts/release-rehearsal-capabilities.txt"
+        marker.write_text("ended-provider\n")
+        self.git("add", str(marker.relative_to(publisher)), cwd=publisher)
+        self.git("commit", "-qm", "test: publish the ended-provider capability", cwd=publisher)
+        self.git("tag", "-a", "v0.2.5", "-m", "published fixture", cwd=publisher)
+        self.git("push", "-q", "origin", "refs/tags/v0.2.5", cwd=publisher)
+        self.git("push", "-q", "origin", f"{self.fix}:refs/tags/v0.2.2")
+        self.git("fetch", "-q", "--no-tags", "origin", "main")
+        fetch_head = (self.repo / ".git/FETCH_HEAD").read_bytes()
+        refs = self.git("for-each-ref", "refs/tags", "refs/remotes")
+        for version, supported in (("0.2.2", False), ("0.2.4", False), ("0.2.5", True)):
+            with self.subTest(version=version):
+                (self.root / "published").write_text(f"v{version}\n")
+                result = self.release("rehearse", "0.2.6")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                run = [line for line in self.log("rehearse.log") if " run " in line][-1]
+                self.assertIn(f"--old-version {version}", run)
+                self.assertEqual("--ended-provider" in run, supported)
+                self.assertNotIn("--expect-refusal", run)
+        self.assertEqual(len(self.log("rehearse-heads.log")), 3)
+        self.assertEqual(self.git("for-each-ref", "refs/tags", "refs/remotes"), refs)
+        self.assertEqual((self.repo / ".git/FETCH_HEAD").read_bytes(), fetch_head)
+        # A supported source must still pass the entire matrix and finish Complete.
+        (self.root / "rehearse-status").write_text('{"phase":"Failed","refusal":{"title":"codex-ended"}}')
+        result = self.release("rehearse", "0.2.6")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the update ended Failed refused, not Complete", result.stderr)
+        self.assertFalse((self.host / ".cache/cagents-release-rehearsal/passed-0.2.6.txt").exists())
 
     def test_release_rehearsal_launches_the_editor_when_the_cut_bundles_it(self):
         (self.repo / "crates/ceditor/build.rs").touch()
@@ -763,8 +859,8 @@ class ReleaseCut(unittest.TestCase):
         result = self.release("rehearse", "0.2.4", "--staged")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Rehearsing the staged update", result.stdout)
-        run = next(line for line in self.log("rehearse.log") if " run " in line)
-        self.assertTrue(run.endswith("--answer yes --ended-provider"), run)
+        run, = [line for line in self.log("rehearse.log") if " run " in line]
+        self.assertTrue(run.endswith("--answer yes"), run)
         self.assertIn("--staged and --from-draft are for rehearse", self.release("publish", "0.2.4", "--staged").stderr)
 
     def test_a_failed_rehearsal_reports_what_regressed(self):
@@ -1010,6 +1106,36 @@ class ReleaseCut(unittest.TestCase):
         self.assertEqual(list(bundle.parent.glob(".dry-run-*")), [])
         self.assertFalse(any(line.startswith(("sign ", "publish ")) for line in self.log("calls.log")))
 
+    def test_dry_and_normal_cuts_use_the_same_remote_only_previous_tag(self):
+        # The feature was in the last release, whose annotated tag the
+        # checkout has never fetched. A newer local draft must not hide the fix.
+        self.git("tag", "-a", "v0.2.2", "-m", "earlier release", self.base)
+        self.git("push", "-q", "origin", "v0.2.2")
+        self.git("tag", "-d", "v0.2.3")
+        self.git("-c", "user.email=fixture@example.invalid", "-c", "user.name=fixture",
+                 "tag", "-f", "-a", "v0.2.3", "-m", "last release", self.feature, cwd=self.origin)
+        self.git("tag", "-a", "v0.2.99", "-m", "local draft", self.fix)
+        candidate = self.commit("perf(release): qualify bundles faster")
+        self.git("push", "-q", "origin", "main")
+        self.git("update-ref", "refs/remotes/origin/main", self.fix)
+        self.bundle(candidate)
+        self.git("config", "remote.origin.tagOpt", "--tags")
+        local_refs = self.git("show-ref")
+        remote_refs = self.git("show-ref", cwd=self.origin)
+        dry = self.release("cut", "--commit", candidate, "--dry-run")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        refs_after_dry_run = self.git("show-ref")
+        self.assertEqual(self.git("show-ref", cwd=self.origin), remote_refs)
+        normal = self.release("cut", "--commit", candidate)
+        self.assertEqual(normal.returncode, 0, normal.stderr)
+        metadata = json.loads((self.root / "bundles/0.2.4/release-metadata.json").read_text())
+        self.assertEqual(metadata["notes"], "### Fixed\n- Something that broke\n\n### Faster\n- Qualify bundles faster\n")
+        dry_notes = dry.stdout.split(". Its notes:\n\n", 1)[1]
+        self.assertEqual(dry_notes.splitlines()[:len(metadata["notes"].splitlines())],
+                         [f"  {line}" for line in metadata["notes"].splitlines()])
+        self.assertEqual(refs_after_dry_run, local_refs)
+        self.assertEqual(self.git("show-ref", cwd=self.origin), remote_refs)
+
     def test_prepare_macos_resolves_the_zig_shim_before_packaging(self):
         self.tool(self.repo / "scripts/package-macos", PACKAGE_MACOS)
         (self.repo / "mise.toml").write_text('[tools]\nzig = "0.15.2"\n')
@@ -1232,7 +1358,7 @@ printf '%s\n' '{pinned / "zig"}'
         result = self.release("rehearse", "0.2.4", "--from-draft")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Rehearsing the in-app update from 0.2.3 to 0.2.4 as drafted on GitHub", result.stdout)
-        run = [line for line in self.log("rehearse.log") if " run " in line][-1]
+        run, = [line for line in self.log("rehearse.log") if " run " in line]
         self.assertIn("--bundled-ceditor", run.split())
         # The host fetched what the updater reads of the draft; nothing went from here.
         self.assertIn("release download v0.2.4 -R CarsonBurke/cagents", "\n".join(self.log("gh.log")))

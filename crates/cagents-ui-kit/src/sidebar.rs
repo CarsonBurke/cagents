@@ -45,6 +45,8 @@ use row_interaction::RowInteraction;
 mod attention;
 pub use attention::{State as AttentionState, Summary as AttentionSummary};
 
+mod attention_inputs;
+
 mod members;
 pub use members::{
     Ground as MembersGround, Member as ChannelMember, MemberState as ChannelMemberState,
@@ -3484,6 +3486,14 @@ fn attention_roots(project: &SidebarProject) -> impl Iterator<Item = (WorktreeId
         )))
 }
 
+/// The pane rows the Attention list keeps after their read.
+fn retained_cards(retained: &BTreeMap<SelectionRow, Listing>) -> impl Iterator<Item = CardId> + '_ {
+    retained.keys().filter_map(|row| match row {
+        SelectionRow::Card(card) => Some(*card),
+        _ => None,
+    })
+}
+
 /// A pane with a row of its own: the first open chat or terminal card of one
 /// conversation that no channel holds. The Attention list names those with
 /// something to show; hidden checkouts give way to every one.
@@ -3506,7 +3516,14 @@ struct AttentionProjection {
     /// conversation in [`Self::cards`]: aliases of one conversation share
     /// their first card's row.
     card_rows: BTreeMap<CardId, CardId>,
+    /// The workspace last found to hold [`Self::inputs`]: while it is the
+    /// current one, nothing need be compared.
     source: std::sync::Weak<crate::model::WorkspaceState>,
+    /// What the fold read of the workspace. Any other edit keeps the fold.
+    inputs: attention_inputs::Inputs,
+    /// The pane rows kept after their read when the fold ran. A kept pane
+    /// with nothing to show is still placed where it was listed.
+    retained_cards: Vec<CardId>,
     inventory: Vec<(ProjectId, Vec<(WorktreeId, PathBuf)>)>,
     folders: BTreeSet<ProjectId>,
     projects: BTreeMap<ProjectId, AttentionSummary>,
@@ -3525,6 +3542,37 @@ impl PartialEq for AttentionProjection {
     }
 }
 impl Eq for AttentionProjection {}
+
+impl AttentionProjection {
+    fn reuse_workspace_inputs(&mut self, durable: &Arc<crate::model::WorkspaceState>) -> bool {
+        if self.source.as_ptr() == Arc::as_ptr(durable) {
+            return true;
+        }
+        if !self.inputs.describes(durable) {
+            return false;
+        }
+        self.source = Arc::downgrade(durable);
+        true
+    }
+
+    /// Whether the fold ran over exactly these projects' roots, in order,
+    /// with the same projects being folders.
+    fn lists(&self, projects: &[SidebarProject]) -> bool {
+        self.inventory.len() == projects.len()
+            && self
+                .inventory
+                .iter()
+                .zip(projects)
+                .all(|((id, roots), project)| {
+                    *id == project.id
+                        && self.folders.contains(id) == (project.kind == ProjectKind::Folder)
+                        && roots
+                            .iter()
+                            .map(|(id, path)| (*id, path.as_path()))
+                            .eq(attention_roots(project))
+                })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SidebarState {
@@ -3846,8 +3894,8 @@ impl SidebarState {
         if !self.list_hold.is_held() {
             return;
         }
-        let rows: Vec<_> = in_progress_rows(model, self, compact)
-            .into_iter()
+        let rows: Vec<_> = self
+            .held_progress_rows(model, compact)
             .map(InProgressRow::row)
             .collect();
         // What the rail drew since stays drawn as well.
@@ -3878,6 +3926,18 @@ impl SidebarState {
         self.list_hold
             .get()
             .is_some_and(|hold| hold.in_progress.contains(&row))
+    }
+
+    /// Only the expanded section has visible child positions to hold.
+    fn held_progress_rows<'a>(
+        &self,
+        model: &'a SidebarModel,
+        compact: bool,
+    ) -> impl Iterator<Item = InProgressRow<'a>> {
+        (!self.in_progress_collapsed)
+            .then(|| in_progress_rows(model, self, compact))
+            .into_iter()
+            .flatten()
     }
 
     pub fn saved_view(&self) -> SidebarView {
@@ -4566,33 +4626,56 @@ impl SidebarState {
 
     /// Fold open conversation metadata when attention or filing changes.
     /// Drawing reads counters; it never scans transcripts or saved history.
+    ///
+    /// The fold is kept until attention changes, the projects' roots change,
+    /// the kept pane rows change, or the workspace's open cards, their
+    /// conversations and scopes, or channel membership change. An edit to
+    /// anything else in the workspace, such as focus, a title or a draft,
+    /// gives it a new address but costs only a comparison of those inputs.
     pub fn refresh_attention_projection(
         &mut self,
         durable: &Arc<crate::model::WorkspaceState>,
         projects: &[SidebarProject],
     ) {
-        if self.attention_projection.as_ref().is_some_and(|cache| {
-            !cache.dirty
-                && cache
-                    .source
-                    .upgrade()
-                    .is_some_and(|old| Arc::ptr_eq(&old, durable))
-                && cache.inventory.len() == projects.len()
-                && cache
-                    .inventory
-                    .iter()
-                    .zip(projects)
-                    .all(|((id, roots), project)| {
-                        *id == project.id
-                            && cache.folders.contains(id) == (project.kind == ProjectKind::Folder)
-                            && roots
-                                .iter()
-                                .map(|(id, path)| (*id, path.as_path()))
-                                .eq(attention_roots(project))
-                    })
-        }) {
+        if let Some(cache) = &mut self.attention_projection
+            && !cache.dirty
+            && cache.lists(projects)
+            && cache
+                .retained_cards
+                .iter()
+                .copied()
+                .eq(retained_cards(&self.retained_attention))
+            && cache.reuse_workspace_inputs(durable)
+        {
+            #[cfg(all(test, debug_assertions))]
+            self.assert_attention_projection_current(durable, projects);
             return;
         }
+        self.fold_attention(durable, attention_inputs::Inputs::read(durable), projects);
+    }
+
+    /// Fails unless folding attention again would give what the cache holds:
+    /// its key leaves out nothing the fold reads.
+    #[cfg(all(test, debug_assertions))]
+    fn assert_attention_projection_current(
+        &self,
+        durable: &Arc<crate::model::WorkspaceState>,
+        projects: &[SidebarProject],
+    ) {
+        let mut fresh = self.clone();
+        fresh.fold_attention(durable, attention_inputs::Inputs::read(durable), projects);
+        assert_eq!(
+            fresh.attention_projection, self.attention_projection,
+            "the attention cache kept a fold its inputs no longer give"
+        );
+    }
+
+    fn fold_attention(
+        &mut self,
+        durable: &Arc<crate::model::WorkspaceState>,
+        inputs: attention_inputs::Inputs,
+        projects: &[SidebarProject],
+    ) {
         let inventory: Vec<_> = projects
             .iter()
             .map(|project| {
@@ -4640,18 +4723,16 @@ impl SidebarState {
             .map(|card| (card.card, (card.project, card.worktree)))
             .collect();
         let mut channels = BTreeMap::new();
-        for channel in &durable.channels {
-            for card in &channel.cards {
-                let owner = (channel.project_id, channel.id);
-                channels
-                    .entry(*card)
-                    .and_modify(|old| {
-                        if *old != Some(owner) {
-                            *old = None;
-                        }
-                    })
-                    .or_insert(Some(owner));
-            }
+        for &(card, project, channel) in &inputs.members {
+            let owner = (project, channel);
+            channels
+                .entry(card)
+                .and_modify(|old| {
+                    if *old != Some(owner) {
+                        *old = None;
+                    }
+                })
+                .or_insert(Some(owner));
         }
         // Shared native/console recipes can have one logical Session UUID.
         // Count it once, and refuse conflicting project attribution.
@@ -4673,17 +4754,8 @@ impl SidebarState {
         // Conversations with news that no loaded project could own. A quiet
         // card of one must not give it a row the news could not.
         let mut unowned = BTreeSet::new();
-        for (position, card) in durable
-            .cards
-            .iter()
-            .filter(|card| card.existence.is_open())
-            .enumerate()
-        {
-            let resource = match &card.kind {
-                crate::model::CardKind::Chat(session) => (0, session.id.as_uuid()),
-                crate::model::CardKind::Terminal(session) => (0, session.id.as_uuid()),
-                _ => (1, card.id.as_uuid()),
-            };
+        for (position, card) in inputs.cards.iter().enumerate() {
+            let resource = card.conversation;
             let summary = self.card_attention(card.id);
             // Inventory-only draft aliases carry no attention evidence. They
             // cannot veto the canonical card selected by journal attribution.
@@ -4698,7 +4770,7 @@ impl SidebarState {
             }
             let owner = if let Some(channel) = channels.get(&card.id) {
                 channel.map(|owner| owner.0)
-            } else if let Some(scope) = durable.card_scopes.get(&card.id) {
+            } else if let Some(scope) = &card.scope {
                 roots
                     .get(scope.as_path())
                     .copied()
@@ -4719,7 +4791,7 @@ impl SidebarState {
             // left a bell there that nothing under it could clear.
             let worktree = if channels.contains_key(&card.id) {
                 None
-            } else if let Some(scope) = durable.card_scopes.get(&card.id) {
+            } else if let Some(scope) = &card.scope {
                 roots.get(scope.as_path()).copied().flatten()
             } else {
                 self.attention_owner(card.id).or_else(|| {
@@ -4733,16 +4805,8 @@ impl SidebarState {
             card_resources.insert(card.id, resource);
             if channels.contains_key(&card.id) {
                 channeled.insert(resource);
-            } else if let crate::model::CardKind::Chat(_) | crate::model::CardKind::Terminal(_) =
-                &card.kind
-                && seen.insert(resource)
-            {
-                panes.push((
-                    position,
-                    resource,
-                    card.id,
-                    matches!(card.kind, crate::model::CardKind::Terminal(_)),
-                ));
+            } else if card.pane.is_pane() && seen.insert(resource) {
+                panes.push((position, resource, card.id, card.pane.is_terminal()));
             }
             conversations
                 .entry(resource)
@@ -4774,13 +4838,10 @@ impl SidebarState {
                 channeled.insert(resource);
                 continue;
             }
-            if !matches!(
-                card.kind,
-                crate::model::CardKind::Chat(_) | crate::model::CardKind::Terminal(_)
-            ) {
+            if !card.pane.is_pane() {
                 continue;
             }
-            let placed = match durable.card_scopes.get(&card.id) {
+            let placed = match &card.scope {
                 Some(scope) => roots.get(scope.as_path()).copied().flatten(),
                 None => self.pane_checkouts.get(&card.id).copied(),
             };
@@ -4800,12 +4861,7 @@ impl SidebarState {
                 })
                 .or_insert(Some((owner, Some(worktree))));
             if seen.insert(resource) {
-                panes.push((
-                    position,
-                    resource,
-                    card.id,
-                    matches!(card.kind, crate::model::CardKind::Terminal(_)),
-                ));
+                panes.push((position, resource, card.id, card.pane.is_terminal()));
             }
         }
         panes.sort_by_key(|(position, ..)| *position);
@@ -4861,6 +4917,8 @@ impl SidebarState {
             cards,
             card_rows,
             source: Arc::downgrade(durable),
+            inputs,
+            retained_cards: retained_cards(&self.retained_attention).collect(),
             inventory,
             folders: projects
                 .iter()
@@ -4930,7 +4988,7 @@ impl SidebarState {
     /// their probes interleave.
     pub fn toggle_in_progress(&mut self) -> bool {
         if self.in_progress_collapsed {
-            self.in_progress_collapsed = false;
+            self.unfold_in_progress();
         } else {
             self.in_progress_fold_pending = !self.in_progress_fold_pending;
         }
@@ -4941,7 +4999,12 @@ impl SidebarState {
     /// whether there was one: a later press may have taken it back.
     pub fn fold_in_progress(&mut self) -> bool {
         let pending = std::mem::take(&mut self.in_progress_fold_pending);
-        self.in_progress_collapsed |= pending;
+        if pending {
+            self.in_progress_collapsed = true;
+            if let Some(hold) = self.list_hold.get_mut() {
+                hold.in_progress = Default::default();
+            }
+        }
         pending
     }
 
@@ -5261,8 +5324,12 @@ impl SidebarState {
                 }
             }
             SidebarAction::ToggleInProgress => {
-                self.in_progress_collapsed = !self.in_progress_collapsed;
-                self.in_progress_fold_pending = false;
+                if self.in_progress_collapsed {
+                    self.unfold_in_progress();
+                } else {
+                    self.in_progress_fold_pending = true;
+                    self.fold_in_progress();
+                }
             }
             SidebarAction::ToggleControls => {
                 self.list_hold.release();
@@ -5274,6 +5341,7 @@ impl SidebarState {
                 }
             }
             SidebarAction::CloseControls => {
+                self.release_list_hold();
                 self.controls_expanded = false;
                 self.query.clear();
             }
@@ -14649,26 +14717,20 @@ struct ListHold {
 impl ListHold {
     /// What `state`, holding nothing, shows of `model` now.
     fn capture(model: &SidebarModel, state: &SidebarState, compact: bool) -> Self {
+        let projects = filtered_projects(model, state, compact);
         let mut hold = Self {
             in_progress: crate::interaction::hover_hold::Held::new(
-                in_progress_rows(model, state, compact)
-                    .into_iter()
+                state
+                    .held_progress_rows(model, compact)
                     .map(InProgressRow::row),
             ),
-            hide_read: model.projects.iter().any(|project| {
-                project
-                    .channels
-                    .iter()
-                    .any(|channel| state.channel_listing(channel) != Listing::Live)
-                    || project
-                        .panes
-                        .iter()
-                        .any(|card| state.card_listing(card) != Listing::Live)
-            }),
+            hide_read: lists_kept_attention_rows(&projects),
             ..Self::default()
         };
-        hold.rail = Self::rail_rows(model, state).collect();
-        for project in &model.projects {
+        if compact {
+            hold.rail = Self::rail_rows(model, state).collect();
+        }
+        for project in projects {
             hold.listed.extend(
                 project
                     .channels
@@ -14678,7 +14740,7 @@ impl ListHold {
             );
             hold.listed.extend(
                 project
-                    .panes
+                    .cards
                     .iter()
                     .filter(|card| state.lists_card(card))
                     .map(|card| SelectionRow::Card(card.id)),
@@ -14692,19 +14754,25 @@ impl ListHold {
         model: &'a SidebarModel,
         state: &'a SidebarState,
     ) -> impl Iterator<Item = SelectionRow> + 'a {
-        model.projects.iter().flat_map(move |project| {
-            let channels = project
-                .channels
-                .iter()
-                .filter(move |channel| compact_rail_shows_channel(state, channel))
-                .map(|channel| SelectionRow::Channel(channel.id));
-            let worktrees = project
-                .worktrees
-                .iter()
-                .filter(move |worktree| compact_rail_shows_worktree(state, project.id, worktree))
-                .map(move |worktree| SelectionRow::Worktree(project.id, worktree.id));
-            channels.chain(worktrees)
-        })
+        model
+            .projects
+            .iter()
+            .filter(|project| project.unreachable.is_none())
+            .flat_map(move |project| {
+                let channels = project
+                    .channels
+                    .iter()
+                    .filter(move |channel| compact_rail_shows_channel(state, channel))
+                    .map(|channel| SelectionRow::Channel(channel.id));
+                let worktrees = project
+                    .worktrees
+                    .iter()
+                    .filter(move |worktree| {
+                        compact_rail_shows_worktree(state, project.id, worktree)
+                    })
+                    .map(move |worktree| SelectionRow::Worktree(project.id, worktree.id));
+                channels.chain(worktrees)
+            })
     }
 }
 
@@ -14791,7 +14859,7 @@ pub fn pane_row_place(
 /// one holds whatever needs the user or was dealt with there.
 fn in_progress_rows<'a>(
     model: &'a SidebarModel,
-    state: &'a SidebarState,
+    state: &SidebarState,
     compact: bool,
 ) -> Vec<InProgressRow<'a>> {
     if state.filter != SidebarFilter::Attention {
@@ -14803,11 +14871,11 @@ fn in_progress_rows<'a>(
         fold(state.query.trim())
     };
     let mut rows = Vec::new();
-    for project in model
+    let reachable = model
         .projects
         .iter()
-        .filter(|project| project.unreachable.is_none())
-    {
+        .filter(|project| project.unreachable.is_none());
+    for project in reachable.clone() {
         let project_matches = query.is_empty() || project.matches(query.as_ref());
         let matches =
             |title: &str| project_matches || search_score(title, query.as_ref()).is_some();
@@ -14841,14 +14909,18 @@ fn in_progress_rows<'a>(
             }),
         );
     }
-    let Some(hold) = state.list_hold.get() else {
+    let Some(hold) = state
+        .list_hold
+        .get()
+        .filter(|_| !state.in_progress_collapsed)
+    else {
         return rows;
     };
     // Held rows keep their slots whatever their agents have done since;
     // only a row that went, or is going, gives its slot up. One pass finds
     // them all, however many rows are held.
     let mut held = BTreeMap::new();
-    for project in &model.projects {
+    for project in reachable {
         for channel in &project.channels {
             let row = SelectionRow::Channel(channel.id);
             if channel.deletion != Some(RowDeletion::Deleting) && hold.in_progress.contains(&row) {

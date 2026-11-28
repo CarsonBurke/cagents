@@ -233,6 +233,12 @@ pub enum Request {
     Remove(Box<Removal>),
     /// The snapshots earlier removals kept, newest first.
     Snapshots { scope: Scope },
+    /// A board interaction names the actual repository and card key.
+    PinCard {
+        repository: PathBuf,
+        key: ItemKey,
+        column: Option<Column>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -252,6 +258,10 @@ pub enum Response {
     WatchingConversation {
         revision: u64,
         pull_requests: Box<ConversationPullRequests>,
+    },
+    /// Boards published through this revision predate the saved pin.
+    PinSaved {
+        through_revision: u64,
     },
 }
 
@@ -665,6 +675,12 @@ pub struct ConversationWorktree {
     /// the list shows once.
     #[serde(default)]
     pub pull_request: Option<u64>,
+    /// When its files or commits last changed, as the Work board dates a
+    /// card (see [`last_activity`]), without its sessions' activity: an
+    /// agent at work there changes files, while one reading or waiting
+    /// changes nothing. `None` until the worktree's status has been read.
+    #[serde(default)]
+    pub last_activity_unix_ms: Option<u64>,
 }
 
 /// Lines a change adds and removes.

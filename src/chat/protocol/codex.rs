@@ -1665,6 +1665,7 @@ impl Codex {
             let inputs = array(entry, "input")?;
             let mut parts = Vec::new();
             let mut attachments = Vec::new();
+            let mut has_unnamed_image = false;
             let mut synthetic = std::collections::HashSet::new();
             let mut references = std::collections::HashMap::new();
             let mut unverified = std::collections::HashSet::new();
@@ -1705,6 +1706,7 @@ impl Codex {
                     }
                     Some("image") => {
                         let Some(name) = input["url"].as_str().and_then(image_url_file_name) else {
+                            has_unnamed_image = true;
                             continue;
                         };
                         name
@@ -1719,7 +1721,15 @@ impl Codex {
                     _ => "Attachment".to_owned(),
                 });
             }
-            let mut message = chat::QueuedMessage::new(id, parts.join("\n"));
+            let preview = if has_unnamed_image
+                && attachments.is_empty()
+                && parts.iter().all(|part| part.trim().is_empty())
+            {
+                "Image".into()
+            } else {
+                parts.join("\n")
+            };
+            let mut message = chat::QueuedMessage::new(id, preview);
             // Only what the composer can hold again counts as the whole
             // message: one text, the skills that text names again when it is
             // sent, and local images.
@@ -2158,15 +2168,20 @@ impl Codex {
             self.cursor = page["nextCursor"].as_str().map(str::to_owned);
             self.history_initialized = true;
         }
+        // Codex pages its turns by cursor alone and never says how many are
+        // left, so the reader is shown that earlier history exists, not how
+        // much of it.
         step.events.push(if earlier {
             Event::History {
                 items,
                 has_earlier: self.cursor.is_some(),
+                unfetched: None,
             }
         } else {
             Event::LatestHistory {
                 items,
                 has_earlier: self.cursor.is_some(),
+                unfetched: None,
             }
         });
         step.events
@@ -2777,6 +2792,7 @@ impl Adapter for Codex {
             Command::LoadFileChanges { .. } | Command::LoadFileChangePatches { .. } =>
                 return Err("File changes are served by the transcript cache".into()),
             Command::LoadLater => return Err("Newer history is served by the transcript cache".into()),
+            Command::Seek { .. } => return Err("History positions are served by the transcript cache".into()),
             Command::LoadEarlier => {
                 let cursor = self.cursor.clone().ok_or("No earlier Codex history is available")?;
                 self.history(&mut step, Some(cursor))?;

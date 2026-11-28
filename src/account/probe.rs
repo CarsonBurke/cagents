@@ -646,7 +646,11 @@ pub async fn refresh_search_path() -> Option<OsString> {
 
 async fn read_search_path() -> Option<OsString> {
     #[cfg(target_os = "linux")]
-    return read_linux_search_path(login_path::launcher_path()).await;
+    return read_linux_search_path(
+        login_path::launcher_path(),
+        std::env::var_os("XDG_CONFIG_HOME"),
+    )
+    .await;
     #[cfg(not(target_os = "linux"))]
     {
         let shell = crate::model::login_shell().ok()?;
@@ -655,22 +659,44 @@ async fn read_search_path() -> Option<OsString> {
 }
 
 #[cfg(target_os = "linux")]
-async fn read_linux_search_path(inherited: Option<OsString>) -> Option<OsString> {
-    tokio::task::spawn_blocking(move || login_path::discovery_path(inherited.as_deref()))
-        .await
-        .ok()
-        .flatten()
+async fn read_linux_search_path(
+    inherited: Option<OsString>,
+    config_home: Option<OsString>,
+) -> Option<OsString> {
+    tokio::task::spawn_blocking(move || {
+        login_path::discovery_path(inherited.as_deref(), config_home.as_deref())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
-/// A local client can have a different launcher PATH from the daemon. Use it
-/// as the input to the same shell read Accounts makes in that client. Keep the
-/// daemon's shared discovery cache scoped to its own launcher environment.
+/// Use the local client's launcher PATH and XDG profile as Accounts does.
+/// Remote windows and daemon-owned launches supply no caller environment.
+/// Preserve the daemon cache for its own profile only.
 #[cfg(all(feature = "host", target_os = "linux"))]
-pub async fn launch_shell_search_path(caller: Option<&str>, refresh: bool) -> Option<OsString> {
-    if let Some(path) = caller.map(OsStr::new)
-        && Some(path) != login_path::launcher_path().as_deref()
-    {
-        return read_linux_search_path(Some(path.to_owned())).await;
+pub async fn launch_shell_search_path(
+    caller: Option<&std::collections::BTreeMap<String, String>>,
+    refresh: bool,
+) -> Option<OsString> {
+    let daemon_path = login_path::launcher_path();
+    let daemon_config = std::env::var_os("XDG_CONFIG_HOME");
+    if let Some(caller) = caller {
+        let caller_path = caller.get("PATH").map(OsStr::new);
+        let caller_config = caller.get("XDG_CONFIG_HOME").map(OsStr::new);
+        let path = caller_path.or(daemon_path.as_deref());
+        // A launcher snapshot can select the shell's default XDG profile by
+        // leaving the variable unset. A request supplying only credentials
+        // does not carry a launcher snapshot.
+        let config = if caller_path.is_some() || caller_config.is_some() {
+            caller_config
+        } else {
+            daemon_config.as_deref()
+        };
+        if path != daemon_path.as_deref() || config != daemon_config.as_deref() {
+            return read_linux_search_path(path.map(OsStr::to_owned), config.map(OsStr::to_owned))
+                .await;
+        }
     }
     if refresh {
         refresh_search_path().await;
@@ -880,7 +906,7 @@ pub async fn provider_version(
     command.arg("--version");
     match provider {
         Provider::Claude => {
-            command.env("DISABLE_AUTOUPDATER", "1");
+            command.env("DISABLE_UPDATES", "1");
         }
         Provider::Muse => {
             command
@@ -1414,8 +1440,13 @@ async fn read_claude_cli(
 ) -> Result<Probed, String> {
     let mut status = command_with_path(account, program, search_path);
     status.args(["auth", "status", "--json"]);
-    let mut usage = command_with_path(account, program, search_path);
-    usage.args([
+    let usage = claude_usage_command(account, program, search_path);
+    join_claude(run_json(status), claude_usage(usage)).await
+}
+
+fn claude_usage_command(account: &Account, program: &Path, search_path: Option<&OsStr>) -> Command {
+    let mut command = command_with_path(account, program, search_path);
+    command.args([
         "-p",
         "--input-format",
         "stream-json",
@@ -1428,7 +1459,40 @@ async fn read_claude_cli(
         "",
         "--disable-slash-commands",
     ]);
-    join_claude(run_json(status), claude_usage(usage)).await
+    command
+}
+
+/// Refreshes draft model choices from the newly selected Claude executable.
+/// An account reader already in flight gets to finish publishing first.
+#[cfg(feature = "host")]
+pub async fn refresh_claude_catalog(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+    cache: &Cache,
+    version: &str,
+) -> Result<(), String> {
+    let result = tokio::time::timeout(TIMEOUT, async {
+        let _lock = loop {
+            if let Some(lock) = cache
+                .try_probe_lock(&account.lock_name())
+                .map_err(|error| error.to_string())?
+            {
+                break lock;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let mut session =
+            Session::spawn(claude_usage_command(account, program, search_path)).await?;
+        let catalog = claude_initialize(&mut session).await;
+        let (_, catalog) = after_close(catalog, session.close()).await?;
+        let catalog = catalog.ok_or("Claude Code did not list available models")?;
+        cache
+            .store_managed_claude_catalog(catalog, version)
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    result.map_err(|_| "Claude Code did not list models in time".to_owned())?
 }
 
 async fn invalidate_claude_plan(account: &Account, cache: Option<&Cache>) -> Result<(), String> {
@@ -1632,15 +1696,22 @@ async fn claude_usage(command: Command) -> Result<ClaudeSession, String> {
     after_close(result, session.close()).await
 }
 
-async fn claude_exchange(session: &mut Session) -> Result<ClaudeSession, String> {
+async fn claude_initialize(
+    session: &mut Session,
+) -> Result<(Observed<Result<Value, String>>, Option<CatalogObservation>), String> {
     const INITIALIZE: &str = "cagents-usage-initialize";
-    const USAGE: &str = "cagents-usage";
     session
         .send(&json!({"type": "control_request", "request_id": INITIALIZE,
             "request": {"subtype": "initialize"}}))
         .await?;
     let initialized = claude_response(session, INITIALIZE).await?;
     let catalog = claude_catalog(&initialized);
+    Ok((initialized, catalog))
+}
+
+async fn claude_exchange(session: &mut Session) -> Result<ClaudeSession, String> {
+    const USAGE: &str = "cagents-usage";
+    let (initialized, catalog) = claude_initialize(session).await?;
     if initialized.value.is_err() {
         return Ok(ClaudeSession {
             catalog,

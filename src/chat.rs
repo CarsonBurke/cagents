@@ -19,6 +19,11 @@ pub mod readable;
 pub(crate) const INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub(crate) const TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Time for each frame of a native holder's startup exchange.
+#[cfg(any(feature = "host", target_os = "macos", test))]
+pub(crate) const NATIVE_HOLDER_START_IO_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
 #[cfg(feature = "host")]
 pub(crate) mod claude_metadata;
 #[cfg(any(
@@ -1453,27 +1458,42 @@ pub fn is_unstarted_resume_successor(session: &Session) -> bool {
         && session.launch.session_id.is_some()
 }
 
+/// The opaque conversation ID accepted by ACP's session/load.
+pub(crate) fn valid_acp_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.contains(char::is_control)
+}
+
 /// An identity-only projection: `replacement` is `source` with nothing changed
-/// but the conversation ID and native continuity its provider confirmed. It
-/// covers retained Claude helpers and daemon-hosted Codex threads on their own
-/// listener, the two actors whose first identity arrives after the descriptor
-/// was saved. This shape grants no authority: callers must authenticate the
-/// exact source lineage (the hosted actor, the helper's census, or the
-/// daemon's own saved agent record) before updating a saved agent or pane.
+/// but the conversation ID and native continuity its provider confirmed.
+/// Callers must authenticate the exact source lineage before updating an
+/// agent or pane.
 pub fn is_confirmed_identity_update(source: &Session, replacement: &Session) -> bool {
+    let Some(id) = replacement.launch.session_id.as_deref() else {
+        return false;
+    };
     let learns = match source.launch.provider {
-        Provider::Claude => matches!(
-            source.native_continuity,
-            NativeContinuity::RetainedClaudeActor { protocol: 2 }
-        ),
-        // A begun Codex thread never changes identity, and only a thread on
-        // its own listener belongs to this one hosted conversation.
+        Provider::Claude => {
+            uuid::Uuid::parse_str(id).is_ok()
+                && matches!(
+                    source.native_continuity,
+                    NativeContinuity::RetainedClaudeActor { protocol: 2 }
+                )
+        }
+        // Only a thread on its own listener belongs to this hosted chat.
         Provider::Codex => {
-            source.launch.session_id.is_none()
+            uuid::Uuid::parse_str(id).is_ok()
+                && source.launch.session_id.is_none()
                 && source.owns_codex_listener()
                 && source.native_continuity == NativeContinuity::ReconnectOnly
         }
-        _ => false,
+        // An ACP connection serves one conversation for its entire lifetime.
+        Provider::Antigravity | Provider::Muse => {
+            valid_acp_session_id(id)
+                && source.launch.session_id.is_none()
+                && source.owned_codex_listener.is_none()
+                && source.native_continuity == NativeContinuity::ReconnectOnly
+        }
+        Provider::Omp => false,
     };
     if !learns
         || !source.has_valid_native_continuity()
@@ -1482,11 +1502,6 @@ pub fn is_confirmed_identity_update(source: &Session, replacement: &Session) -> 
             .proof
             .as_ref()
             .is_some_and(|proof| proof.is_complete())
-        || replacement
-            .launch
-            .session_id
-            .as_ref()
-            .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
     {
         return false;
     }
@@ -1503,15 +1518,14 @@ pub fn is_confirmed_identity_update(source: &Session, replacement: &Session) -> 
     projected == *replacement
 }
 
-/// [`is_confirmed_identity_update`] for a daemon-hosted Codex thread only: the
-/// first ID its provider confirmed for a thread that had none. A Codex thread
-/// never changes identity once begun, so a saved copy holding this ID is never
-/// outdated by the copy without it, and either may be restored from the other.
-/// A Claude conversation can be cleared or replaced under the same process, so
-/// copying a saved Claude ID onto a descriptor that lacks one could revive a
-/// conversation the person left; callers that restore an ID use this instead.
-pub fn is_first_codex_identity_update(source: &Session, replacement: &Session) -> bool {
-    source.launch.provider == Provider::Codex && is_confirmed_identity_update(source, replacement)
+/// First identity for a daemon-owned Codex thread or an ACP conversation.
+/// Their adapters keep the same conversation throughout each actor's lifetime,
+/// so a stale copy without an ID can safely learn it from the saved copy.
+pub fn is_first_stable_identity_update(source: &Session, replacement: &Session) -> bool {
+    matches!(
+        source.launch.provider,
+        Provider::Codex | Provider::Antigravity | Provider::Muse
+    ) && is_confirmed_identity_update(source, replacement)
 }
 
 /// A formerly hosted pane may never have observed its first provider identity.
@@ -2131,6 +2145,12 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_acp_reasoning_observations"
     )]
     pub reasoning_observed_at: Option<std::sync::Arc<std::collections::BTreeMap<String, u64>>>,
+    /// Where the presented window sits in the whole conversation.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_history_extents"
+    )]
+    pub history: HistoryExtent,
 }
 
 impl Serialize for Snapshot {
@@ -2142,13 +2162,17 @@ impl Serialize for Snapshot {
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
-            ACP_REASONING_OBSERVATIONS, SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
+            ACP_REASONING_OBSERVATIONS, HISTORY_EXTENTS, SEND_QUEUED_NOW, WithoutTrailing,
+            decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+        }
+        if decoding_before(HISTORY_EXTENTS) {
             return Self::deserialize(WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -2178,6 +2202,34 @@ impl SendNow {
     /// only repeat it.
     pub fn in_flight(self) -> bool {
         self != Self::Declined
+    }
+}
+
+/// How many transcript items lie on each side of the presented window.
+///
+/// An item the window shows only some parts of counts as inside it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryExtent {
+    /// Cached items before the window.
+    pub before: u64,
+    /// Cached items after the window.
+    pub after: u64,
+    /// Items before the cached ones that the provider has not handed over,
+    /// as it reported them: `None` when it cannot tell how many, although
+    /// `has_earlier` then still says that there are some.
+    pub unfetched: Option<u64>,
+}
+
+impl HistoryExtent {
+    /// How many items the whole cached conversation holds, given how many
+    /// the window holds. That is items, not rows: a long message the window
+    /// shows as several parts is one item.
+    pub fn total(self, window_items: usize) -> u64 {
+        self.before + window_items as u64 + self.after
+    }
+    /// How many items, cached or not, are known to come before the window.
+    pub fn earlier(self) -> u64 {
+        self.before + self.unfetched.unwrap_or(0)
     }
 }
 
@@ -2703,6 +2755,7 @@ impl Command {
             | Self::ReadTextCopy { .. }
             // The messages it hurries gave their work when they were queued,
             // and asking twice changes nothing.
+            | Self::Seek { .. }
             | Self::SendQueuedNow => false,
         }
     }
@@ -2736,6 +2789,7 @@ impl Command {
             | Self::ListBranches
             | Self::LoadLater
             | Self::ReadTextCopy { .. }
+            | Self::Seek { .. }
             | Self::SendQueuedNow => false,
         }
     }
@@ -2830,6 +2884,11 @@ pub enum Command {
     /// [`Capabilities::send_queued_now`] says so; [`Snapshot::send_now`]
     /// says how it went.
     SendQueuedNow,
+    /// Present the cached window around the item at `index`, counted from the
+    /// start of the cached conversation; never asks the provider for history.
+    Seek {
+        index: u64,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
@@ -4136,6 +4195,12 @@ pub enum Event {
     History {
         items: Vec<Item>,
         has_earlier: bool,
+        /// How many items the provider holds before this page and has not
+        /// handed over: exact when it knows its length, an estimate when it
+        /// can only tell roughly, and `None` when it cannot tell at all.
+        /// Meaningless once `has_earlier` is false, when there are none.
+        #[serde(default)]
+        unfetched: Option<u64>,
     },
     TextDelta {
         id: String,
@@ -4227,6 +4292,9 @@ pub enum Event {
     LatestHistory {
         items: Vec<Item>,
         has_earlier: bool,
+        /// See [`Event::History`].
+        #[serde(default)]
+        unfetched: Option<u64>,
     },
     /// Establish the cached/live boundary before an asynchronous newest-page
     /// request. Its response may arrive after newer live items.
