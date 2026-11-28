@@ -12710,13 +12710,19 @@ fn converted_chat_applies_configured_auto_before_its_first_prompt() {
         assert!(!actual.iter().any(|arg| arg == "--permission-mode"));
     }
 
-    launch.recipe.arguments = vec!["--system-prompt".into(), "--settings".into()];
-    assert!(
-        arguments(&launch)
-            .unwrap()
-            .windows(2)
-            .any(|pair| pair == ["--permission-mode", "auto"])
-    );
+    for supplied in [
+        ["--system-prompt", "--settings"],
+        ["--permission-prompt-tool", "stdio"],
+    ] {
+        launch.recipe.arguments = supplied.into_iter().map(str::to_owned).collect();
+        assert!(
+            arguments(&launch)
+                .unwrap()
+                .windows(2)
+                .any(|pair| pair == ["--permission-mode", "auto"]),
+            "{supplied:?}"
+        );
+    }
 }
 
 #[test]

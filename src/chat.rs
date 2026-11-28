@@ -6019,13 +6019,21 @@ fn claude_configured_default_mode_in(
     }
     // Claude applies explicit settings and source selection itself. Pinning a
     // permission mode would override them.
-    let options =
-        crate::agent_execution::permission::launched_options(Provider::Claude, &recipe.arguments)?;
-    if options
-        .iter()
-        .any(|(flag, _)| matches!(*flag, "--settings" | "--setting-sources"))
-    {
-        return None;
+    let settings_option = |flag: &str| matches!(flag, "--settings" | "--setting-sources");
+    if recipe.arguments.iter().any(|argument| {
+        settings_option(
+            argument
+                .split_once('=')
+                .map_or(argument.as_str(), |(flag, _)| flag),
+        )
+    }) {
+        let options = crate::agent_execution::permission::launched_options(
+            Provider::Claude,
+            &recipe.arguments,
+        )?;
+        if options.iter().any(|(flag, _)| settings_option(flag)) {
+            return None;
+        }
     }
     let (user_home, root) = claude_launch_homes(recipe)?;
     if claude_project_setting(
