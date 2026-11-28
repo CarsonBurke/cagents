@@ -3764,11 +3764,9 @@ impl Cagents {
                 .cloned()
                 .collect(),
         };
-        for view in &views {
-            self.startup_gate
-                .initial_panes
-                .observe_initial_view(view, &self.durable.cards);
-        }
+        self.startup_gate
+            .initial_panes
+            .observe_initial_views(&views, &self.durable.cards);
         for (_, source, change) in &self.shared_views.pending {
             if let Change::Transfer {
                 id,
