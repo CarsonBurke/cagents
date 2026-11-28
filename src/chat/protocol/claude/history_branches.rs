@@ -510,6 +510,11 @@ pub(super) fn index_activity(
     for &offset in agent_stops.keys() {
         updates.entry(offset).or_insert(None);
     }
+    let mut first_starts = agent_stops
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<HashSet<_>>();
     let mut ended = HashMap::new();
     let mut warned = HashSet::new();
     for (offset, notice) in updates {
@@ -642,6 +647,13 @@ pub(super) fn index_activity(
                     continue;
                 }
                 if started {
+                    // A local receipt may fall back to the Agent call before
+                    // its initial task_started, which is not a restart.
+                    if first_starts.remove(&identity)
+                        && ended.get(&identity) == Some(&ToolStatus::Stopped)
+                    {
+                        continue;
+                    }
                     ended.remove(&identity);
                 } else if status == Some(ToolStatus::Waiting) {
                     // A waiting agent hasn't ended, but a stop still has: a

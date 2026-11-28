@@ -15560,8 +15560,6 @@ fn a_saved_stop_respects_a_scheduled_turn_boundary_and_sibling_branch() {
         agent,
         json!({"type":"system","subtype":"task_started","uuid":"agent-started",
             "parentUuid":"stopped","task_id":"agent-task","tool_use_id":"stopped"}),
-        json!({"type":"assistant","uuid":"stop-carrier","parentUuid":"agent-started",
-            "message":{"content":"Still checking the notes"}}),
         call("sibling", "root"),
     ] {
         writeln!(transcript, "{frame}").unwrap();
@@ -15574,7 +15572,7 @@ fn a_saved_stop_respects_a_scheduled_turn_boundary_and_sibling_branch() {
         16,
         vec![StopReceipt {
             id: "saved:stopped".into(),
-            anchors: vec!["stop-carrier".into(), "stopped".into(), "timer".into()],
+            anchors: vec!["stopped".into(), "timer".into()],
         }],
     )
     .unwrap();
