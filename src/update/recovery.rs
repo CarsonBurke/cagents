@@ -1,5 +1,6 @@
-//! Read-only, transaction-bound proof that an update left a usable service.
-//! No checkpoint in this module is replayed, promoted, archived or removed.
+//! Transaction-bound proof that an update left a usable service.
+//! Ordinary verification reads evidence. Retiring verification can finish
+//! archiving the exact settled checkpoint.
 use super::*;
 use crate::{
     model::{HostSessionProof, TerminalContinuity, TerminalId, TerminalSession},

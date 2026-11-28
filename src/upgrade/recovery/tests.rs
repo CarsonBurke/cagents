@@ -42,9 +42,13 @@ fn reviewed(proof: &HostSessionProof, terminal: TerminalId) -> DaemonImpact {
 }
 
 pub(super) fn preparation(root: &Path) -> Preparation {
+    preparation_on_boot(root, BootId::new("boot"))
+}
+
+fn preparation_on_boot(root: &Path, boot_id: BootId) -> Preparation {
     let source = HostSessionProof {
         host_session_id: HostSessionId::new("acknowledged-source"),
-        boot_id: BootId::new("boot"),
+        boot_id,
         host_incarnation: HostIncarnation::new("exact-daemon"),
     };
     let terminal = TerminalSession {
@@ -3239,9 +3243,15 @@ struct SettledFiles {
 }
 
 fn settled_files() -> SettledFiles {
+    settled_files_with_daemon(BootId::new("boot"), |daemon| {
+        fs::write(daemon, b"private cagentsd").unwrap();
+    })
+}
+
+fn settled_files_with_daemon(boot_id: BootId, install_daemon: impl FnOnce(&Path)) -> SettledFiles {
     let root = crate::test_fixture::tempdir().unwrap();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let preparation = preparation(root.path());
+    let preparation = preparation_on_boot(root.path(), boot_id);
     let checkpoint_bytes = checkpoint(&preparation, "Prepared");
     let authority = preparation.authority.clone();
     drop(preparation);
@@ -3253,9 +3263,10 @@ fn settled_files() -> SettledFiles {
         "cagents install root\n",
     )
     .unwrap();
-    for name in ["cagents", "cagents-ui", "cagentsd"] {
+    for name in ["cagents", "cagents-ui"] {
         fs::write(bin.join(name), format!("private {name}")).unwrap();
     }
+    install_daemon(&bin.join("cagentsd"));
     let target = fs::canonicalize(bin.join("cagentsd")).unwrap();
     let state = prefix.join(".update");
     fs::create_dir(&state).unwrap();
@@ -3975,24 +3986,7 @@ fn checkpoint_retirement_replays_the_exact_custody_after_interruption() {
         let recovered = pending_retirement(&files.checkpoint, &files.target)
             .unwrap()
             .unwrap();
-        ARCHIVE_TEST_HOOK.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(|stage| {
-                if stage == "after-claim" {
-                    panic!("interrupted after the durable custody rename");
-                }
-            }));
-        });
-        let interrupted = std::panic::catch_unwind(|| complete_files(&files));
-        ARCHIVE_TEST_HOOK.with(|hook| hook.borrow_mut().take());
-        assert!(interrupted.is_err());
-        let custody = checkpoint_custody(&files.checkpoint)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        assert!(!files.checkpoint.exists());
-        assert!(archived_proof(&files.checkpoint, &files.target).is_err());
-        assert_eq!(fs::read(&custody).unwrap(), files.checkpoint_bytes);
+        let custody = interrupt_checkpoint_archive(&files);
 
         if case == "changed bytes" {
             save(&custody, b"different custody bytes");
@@ -4031,6 +4025,266 @@ fn checkpoint_retirement_replays_the_exact_custody_after_interruption() {
         }
         assert_eq!(fs::read(&files.outcome).unwrap(), files.outcome_bytes);
     }
+}
+
+fn interrupt_checkpoint_archive(files: &SettledFiles) -> PathBuf {
+    ARCHIVE_TEST_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|stage| {
+            if stage == "after-claim" {
+                panic!("interrupted after the durable custody rename");
+            }
+        }));
+    });
+    let interrupted = std::panic::catch_unwind(|| complete_files(files));
+    ARCHIVE_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+    assert!(interrupted.is_err());
+    let custody = checkpoint_custody(&files.checkpoint)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(!files.checkpoint.exists());
+    assert!(archived_proof(&files.checkpoint, &files.target).is_err());
+    assert_eq!(fs::read(&custody).unwrap(), files.checkpoint_bytes);
+    custody
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retiring_verifier_recovers_interrupted_checkpoint_custody() {
+    use crate::terminal_ipc::{
+        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, SHUTDOWN_VERSION, ServerEnvelope,
+        ServerMessage, ServerResponse, ShutdownCapability, ShutdownOperation, ShutdownPreflight,
+        StartupState,
+    };
+    use crate::update::recovery::{
+        Census as UpdateCensus, Outcome, Receipt, verify_file, verify_file_retiring,
+    };
+    use std::time::{Duration, Instant};
+
+    const PRIVATE: &str = "CAGENTS_TEST_RETIRING_VERIFIER_ROOT";
+    let Some(root) = std::env::var_os(PRIVATE) else {
+        let root = crate::test_fixture::try_tempdir_in(Path::new("/var/tmp"), "verify-retirement-")
+            .unwrap();
+        let runtime = root.path().join("run");
+        let home = root.path().join("home");
+        crate::secure_file::prepare_private_directory(&runtime).unwrap();
+        crate::secure_file::prepare_private_directory(&home).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .env(PRIVATE, root.path())
+            .env("XDG_RUNTIME_DIR", runtime)
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("TMPDIR", root.path())
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+        return;
+    };
+    let root = PathBuf::from(root);
+    let mut files = settled_files_with_daemon(crate::daemon::read_boot_id().unwrap(), |daemon| {
+        fs::copy("/usr/bin/python3", daemon).unwrap();
+    });
+    let store = super::super::handoff::Store::discover().unwrap();
+    files.checkpoint = store.path;
+    files.outcome = files
+        .checkpoint
+        .with_file_name(recovery_name(&files.record.checkpoint_hash));
+    save(&files.checkpoint, &files.checkpoint_bytes);
+    save(&files.outcome, &files.outcome_bytes);
+    super::super::floor::Record::new(
+        files.record.source.clone(),
+        vec![],
+        files.record.paused_terminals.clone(),
+    )
+    .save()
+    .unwrap();
+    let custody = interrupt_checkpoint_archive(&files);
+    let census: UpdateCensus = serde_json::from_value(serde_json::json!({
+        "version": 1,
+        "transaction": files.record.job,
+        "source": files.record.source,
+        "terminals": files.record.census.terminals,
+        "chats": [],
+        "checkpoint_before": files.record.checkpoint_hash,
+    }))
+    .unwrap();
+    let census_path = root.join("census.json");
+    census.save(&census_path).unwrap();
+    let receipt_path = root.join("receipt.json");
+
+    let serving = files.record.successor.as_ref().unwrap();
+    let exchanges = [
+        (
+            ClientRequest::Connect {
+                expected_host: None,
+                resume: vec![],
+            },
+            ServerResponse::Connected {
+                proof: serving.clone(),
+                resumed: vec![],
+            },
+        ),
+        (
+            ClientRequest::ShutdownV1 {
+                version: SHUTDOWN_VERSION,
+                operation: ShutdownOperation::Preflight,
+            },
+            ServerResponse::ShutdownPreflight(ShutdownPreflight {
+                capability: ShutdownCapability {
+                    proof: serving.clone(),
+                    token: "private-verifier-fixture".into(),
+                    inventory_generation: 1,
+                    live_terminals: 0,
+                    background_subagents: 0,
+                    background_identity: String::new(),
+                    expires_at_unix_ms: i64::MAX,
+                },
+            }),
+        ),
+        (
+            ClientRequest::StartupState,
+            ServerResponse::StartupState(StartupState::Ready),
+        ),
+        (
+            ClientRequest::ListPage { after: None },
+            ServerResponse::ListedPage {
+                terminals: vec![],
+                complete: true,
+            },
+        ),
+        (
+            ClientRequest::ChatList,
+            ServerResponse::ChatListed { sessions: vec![] },
+        ),
+    ];
+    let frames: Vec<_> = (1..=8)
+        .flat_map(|request_id| {
+            exchanges.iter().map(move |(request, response)| {
+                let request = ClientEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id,
+                    proof: (!matches!(request, ClientRequest::Connect { .. }))
+                        .then(|| serving.clone()),
+                    request: request.clone(),
+                };
+                let response = ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request_id),
+                    proof: serving.clone(),
+                    message: ServerMessage::Response {
+                        response: response.clone(),
+                    },
+                };
+                (
+                    postcard::to_stdvec(&request).unwrap(),
+                    postcard::to_stdvec(&response).unwrap(),
+                )
+            })
+        })
+        .collect();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    crate::secure_file::prepare_private_directory(&paths.directory).unwrap();
+    let config = root.join("server.json");
+    let ready = root.join("server.ready");
+    save(
+        &config,
+        &serde_json::to_vec(&serde_json::json!({
+            "lock": paths.lock, "socket": paths.socket, "proof": serving, "frames": frames, "ready": ready,
+        }))
+        .unwrap(),
+    );
+
+    // Serve from the authenticated daemon path with a small executable to
+    // keep hashing within the verifier's request budget. The fixture accepts
+    // only inventory requests and the read-only shutdown preflight.
+    struct PrivateDaemon(std::process::Child);
+    impl Drop for PrivateDaemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut daemon = PrivateDaemon(
+        Command::new(&files.target)
+            .args([
+                "-I",
+                "-c",
+                r#"
+import fcntl, json, os, socket, struct, sys, time
+with open(sys.argv[1]) as file:
+    fixture = json.load(file)
+frames = {bytes(request): bytes(response) for request, response in fixture['frames']}
+with open(fixture['lock'], 'x') as lock, socket.socket(socket.AF_UNIX) as listener:
+    os.fchmod(lock.fileno(), 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    json.dump(dict(pid=os.getpid(), proof=fixture['proof']), lock)
+    lock.flush()
+    listener.bind(fixture['socket'])
+    listener.listen()
+    open(fixture['ready'], 'x').close()
+    deadline = time.monotonic() + 30
+    while (remaining := deadline - time.monotonic()) > 0:
+        listener.settimeout(remaining)
+        connection, _ = listener.accept()
+        with connection, connection.makefile('rwb') as stream:
+            connection.settimeout(min(5, remaining))
+            while header := stream.read(4):
+                size, = struct.unpack('>I', header)
+                assert size <= 4096
+                response = frames[stream.read(size)]
+                stream.write(struct.pack('>I', len(response)) + response)
+                stream.flush()
+"#,
+            ])
+            .arg(&config)
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        assert!(daemon.0.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline, "private daemon did not bind");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(verify_file(&census_path, &receipt_path, false, false, false, false).is_err());
+    let refused: Receipt = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+    refused.matches(&census).unwrap();
+    assert!(
+        matches!(&refused.outcome, Outcome::Unverified {
+            serving: Some(proof), readiness: Some(StartupState::Ready), detail, ..
+        } if proof == serving && detail.contains("no actual checkpoint archive")),
+        "{:?}",
+        refused.outcome
+    );
+    assert!(custody.exists());
+
+    let receipt = verify_file_retiring(&census_path, &receipt_path, false, false, false).unwrap();
+    receipt.matches(&census).unwrap();
+    assert!(
+        matches!(&receipt.outcome, Outcome::Usable { serving: proof, paused_terminals, .. }
+        if proof == serving && paused_terminals == &files.record.paused_terminals)
+    );
+    let saved: Receipt = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+    assert_eq!(saved, receipt);
+    assert!(!custody.exists());
+    assert_eq!(fs::read(&files.outcome).unwrap(), files.outcome_bytes);
+    let archive = archived_proof(&files.checkpoint, &files.target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read(archive.archive_path).unwrap(),
+        files.checkpoint_bytes
+    );
+    assert!(!files.checkpoint.exists());
 }
 
 #[test]
