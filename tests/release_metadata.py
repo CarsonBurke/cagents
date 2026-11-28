@@ -315,13 +315,18 @@ class ReleaseMetadata(unittest.TestCase):
         repository.mkdir()
         git("init", "-q")
         git("commit", "-q", "--allow-empty", "-m", "feat: the previous release")
-        git("tag", "v1.2.2")
+        git("tag", "v1.2.10")
         for subject in ("chore: bump", "fix(chat): keep drafts across a restart (#2)",
                         "feat(update)!: update from the app (#1)", "perf: draw less (#3)", "docs: explain"):
             git("commit", "-q", "--allow-empty", "-m", subject)
-        printed = run("notes", "--repository", str(repository), "--from", "v1.2.2", "--to", "HEAD").stdout
-        self.assertEqual(printed, "### New\n- Update from the app (#1)\n\n### Fixed\n"
-                                  "- Keep drafts across a restart (#2)\n\n### Faster\n- Draw less (#3)\n")
+        for tag in ("v1.2.9", "v1.2.11", "v1.2.12", "v1.2.11-rc1"):
+            git("tag", tag)
+        expected = ("### New\n- Update from the app (#1)\n\n### Fixed\n"
+                    "- Keep drafts across a restart (#2)\n\n### Faster\n- Draw less (#3)\n")
+        for options in (("--from", "v1.2.10"), ("--version", "1.2.11")):
+            with self.subTest(options=options):
+                printed = run("notes", "--repository", str(repository), "--to", "HEAD", *options).stdout
+                self.assertEqual(printed, expected)
 
     def test_feed_offers_the_newest_signed_release(self):
         self.write()

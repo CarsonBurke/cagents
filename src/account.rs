@@ -1311,10 +1311,14 @@ impl LiveReport {
     /// plans are ordered separately from usage figures.
     pub fn apply(self, current: &mut UsageSnapshot, observed_at: u64, now: u64) -> bool {
         match self {
-            Self::Claude(update) => {
+            Self::Claude(mut update) => {
                 if current.observed_at > observed_at
                     && current.observed_at <= now.saturating_add(schedule::CLOCK_SLACK)
                 {
+                    return false;
+                }
+                update.discard_older_reset_windows(current, observed_at, now);
+                if update.windows.is_empty() && update.status.is_none() {
                     return false;
                 }
                 if claude::merge_live(current, update, observed_at) {

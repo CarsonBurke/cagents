@@ -41,8 +41,9 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    $CAGENTS_RELEASE_BUNDLES/VERSION, checks every file against
                    what was built and smoke-tested, writes the notes (FILE, or
                    by default the features, fixes and speedups since the
-                   previous tag), tags the commit vVERSION here, and signs
-                   with KEY (default CAGENTS_RELEASE_SIGNING_KEY), or says how.
+                   highest earlier release tag), tags the commit vVERSION
+                   here, and signs with KEY (default
+                   CAGENTS_RELEASE_SIGNING_KEY), or says how.
                    VERSION is the one the commit declares; an unpublished
                    earlier cut of it is replaced. Without a terminal, a
                    bundle behind main needs --wait or --commit. With
@@ -71,7 +72,7 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    $CAGENTS_RELEASE_BUNDLES/VERSION (default under
                    ~/.local/state/cagents-release). FILE holds the notes an
                    installed cagents shows; by default they are the features,
-                   fixes and speedups since the previous tag here.
+                   fixes and speedups since the highest earlier release tag here.
                    --macos-host and --android-assets add assets as for cut.
   rehearse VERSION [--staged | --from-draft] [--build-host HOST]
                    Rehearse installed cagents updating from the newest
@@ -247,24 +248,19 @@ build() {
     lock_release_bundle
     bundle=$BUNDLES/$VERSION
     [[ ! -e $bundle ]] || fail "$bundle exists; remove it to build $VERSION again"
+    if [[ -z $NOTES ]]; then
+        NOTES=$(mktemp)
+        trap 'rm -f -- "$NOTES"' EXIT
+        "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" --version "$VERSION" \
+            --to "$commit" > "$NOTES"
+    fi
+    [[ -f $NOTES ]] || fail "release notes not found: $NOTES"
+    [[ $(wc -c < "$NOTES") -le 65536 ]] || fail 'release notes exceed 64 KiB; pass a shorter --notes FILE'
     relative=$(host_repository)
     # The build runs the tag's own scripts from a checkout this command owns.
     # This checkout's tag is authoritative and replaces any other there.
     repository_git push --quiet --force "ssh://$BUILD_HOST/~/$relative" "refs/tags/$TAG:refs/tags/$TAG"
     remote_output=/var/tmp/cagents-release/$VERSION
-    # Notes come from this checkout, which has every earlier tag, and are
-    # checked before hours of building rather than after.
-    if [[ -z $NOTES ]]; then
-        local previous
-        previous=$(repository_git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "$commit^" 2>/dev/null) \
-            || previous=
-        NOTES=$(mktemp)
-        trap 'rm -f -- "$NOTES"' EXIT
-        "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" ${previous:+--from "$previous"} \
-            --to "$commit" > "$NOTES"
-    fi
-    [[ -f $NOTES ]] || fail "release notes not found: $NOTES"
-    [[ $(wc -c < "$NOTES") -le 65536 ]] || fail 'release notes exceed 64 KiB; pass a shorter --notes FILE'
     ssh "$BUILD_HOST" mkdir -p /var/tmp/cagents-release
     scp -q -- "$NOTES" "$BUILD_HOST:/var/tmp/cagents-release/$VERSION-notes.md"
     # The host's login shell may not be POSIX; bash reads the script instead.
@@ -642,27 +638,14 @@ fetch_cut_objects() {
     [[ -z $missing ]] || repository_git fetch --quiet --no-tags --no-write-fetch-head --refmap= --stdin origin <<< "$missing"
 }
 
-cut_notes() (
-    local sha=$1 tags=$2 view previous objects format
+cut_notes() {
+    local sha=$1 tags=$2
     if [[ -n $tags ]]; then
         cut -f1 <<< "$tags" | fetch_cut_objects || fail 'cannot fetch the release tag objects'
-        view=$(mktemp -d)
-        trap 'rm -rf -- "$view"' EXIT
-        format=$(repository_git rev-parse --show-object-format)
-        repository_git init --quiet --bare --template= --object-format="$format" "$view"
-        objects=$(repository_git rev-parse --path-format=absolute --git-path objects)
-        printf '%s\n' "$objects" > "$view/objects/info/alternates"
-        # Use only advertised release tags, including annotated tags. Keep
-        # Git's ancestry and tie-breaking rules for selecting the prior tag.
-        awk '{print "update", $2, $1}' <<< "$tags" | repository_git --git-dir="$view" update-ref --stdin
-        previous=$(repository_git --git-dir="$view" describe --tags --abbrev=0 \
-            --match 'v[0-9]*.[0-9]*.[0-9]*' "$sha^" 2>/dev/null) || previous=
-        if [[ -n $previous ]]; then
-            previous=$(repository_git --git-dir="$view" rev-parse --verify "refs/tags/$previous^{commit}")
-        fi
     fi
-    "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" ${previous:+--from "$previous"} --to "$sha"
-)
+    "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" --version "$VERSION" \
+        --to "$sha" --tags-from-stdin <<< "$tags"
+}
 
 # The newest bundle main contains whose tests passed and whose version is not
 # released yet, as "SHA BEHIND", where BEHIND counts the main commits after it.

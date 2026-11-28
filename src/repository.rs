@@ -1993,6 +1993,8 @@ pub enum GitParseError {
     },
     #[error("counter overflow while parsing {format}")]
     CounterOverflow { format: &'static str },
+    #[error("Git reported diagnostics while listing the index")]
+    IndexListingDiagnostics,
 }
 
 pub fn parse_worktree_list(output: &[u8]) -> Result<Vec<WorktreeRecord>, GitParseError> {
@@ -5801,7 +5803,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     ) -> Result<Option<HashSet<Vec<u8>>>, RepositoryError> {
         let command = self.git_literal_read(worktree, ["ls-files", "-s", "-z"]);
         Ok(self
-            .membership_census(&command, parse_index_entries, cancellation)?
+            .membership_census(
+                &command,
+                |output| parse_index_entries(&output.stdout),
+                cancellation,
+            )?
             .map(|entries| {
                 entries
                     .into_iter()
@@ -5836,7 +5842,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let indexed = if sources.is_empty() {
             HashSet::new()
         } else {
-            self.index_membership(index_listing, &sources, cancellation)?
+            self.index_membership(index_listing, &sources, false, cancellation)?
                 .into_iter()
                 .map(|(path, _)| path)
                 .collect()
@@ -5876,6 +5882,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             let membership = self.index_membership(
                 &self.git_literal_read(&request.worktree, ["ls-files", "-t", "-z"]),
                 &paths,
+                false,
                 cancellation,
             )?;
             let skip_worktree = membership.iter().any(|(_, skip)| *skip);
@@ -6065,6 +6072,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .index_membership(
                 &self.git_literal_read(worktree, ["ls-files", "-t", "-z"]),
                 paths,
+                false,
                 cancellation,
             )?
             .into_iter()
@@ -6078,16 +6086,22 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         &self,
         index_listing: &CommandSpec,
         paths: &[RepoPath],
+        require_complete: bool,
         cancellation: &CancellationToken,
     ) -> Result<Vec<(RepoPath, bool)>, RepositoryError> {
+        let parse = |output: &ProcessOutput| {
+            if require_complete && !output.stderr.is_empty() {
+                return Err(GitParseError::IndexListingDiagnostics);
+            }
+            parse_tagged_index_paths(&output.stdout)
+        };
         let mut listed = HashMap::new();
         let mut census = None;
         if bounded_pathspec_batches(paths).nth(1).is_some() {
             // Matching many literal pathspecs makes Git compare every index
             // entry against the selection, once again for each argv batch.
             // A single bounded census avoids that quadratic matching cost.
-            census =
-                self.membership_census(index_listing, parse_tagged_index_paths, cancellation)?;
+            census = self.membership_census(index_listing, parse, cancellation)?;
         }
         if let Some(entries) = census {
             listed.extend(entries);
@@ -6101,7 +6115,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     .arg("--")
                     .args(batch.iter().map(|path| path.as_os_str()));
                 let output = self.run_checked(&command, cancellation)?;
-                let parsed = parse_tagged_index_paths(&output.stdout);
+                let parsed = parse(&output);
                 listed.extend(invalid_output(parsed, output)?);
             }
         }
@@ -6126,7 +6140,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if bounded_pathspec_batches(paths).nth(1).is_some() {
             let command =
                 self.git_literal_read(worktree, ["ls-tree", "-r", "-z", revision.as_str()]);
-            census = self.membership_census(&command, parse_tree_entries, cancellation)?;
+            census = self.membership_census(
+                &command,
+                |output| parse_tree_entries(&output.stdout),
+                cancellation,
+            )?;
         }
         if let Some(entries) = census {
             listed.extend(entries.into_iter().map(|entry| (entry.path.clone(), entry)));
@@ -6161,7 +6179,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     fn membership_census<T>(
         &self,
         command: &CommandSpec,
-        parse: impl FnOnce(&[u8]) -> Result<Vec<T>, GitParseError>,
+        parse: impl FnOnce(&ProcessOutput) -> Result<Vec<T>, GitParseError>,
         cancellation: &CancellationToken,
     ) -> Result<Option<Vec<T>>, RepositoryError> {
         let output = match self.executor.execute(command, cancellation) {
@@ -6178,7 +6196,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 return Err(failure.into());
             }
         };
-        let parsed = parse(&output.stdout);
+        let parsed = parse(&output);
         Ok(Some(invalid_output(parsed, output)?))
     }
 
@@ -6249,8 +6267,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             tempfile::tempdir().map_err(|error| ValidationError::Io(error.to_string()))?;
         let index = scratch.path().join("index");
         checkout.copy_index(&index)?;
-        let git = checkout.git(self, &index)?;
-        let index_listing = read_options(git.clone()).args(["ls-files", "-t", "-z"]);
+        let git = checkout.git(self, &index, !request.tracked.is_empty(), cancellation)?;
+        let index_listing = read_options(git.clone()).args([
+            "-c",
+            "advice.sparseIndexExpanded=false",
+            "ls-files",
+            "-t",
+            "-z",
+        ]);
         let tracked = self.matchable_pathspecs(&index_listing, &request.tracked, cancellation)?;
         if !tracked.is_empty() {
             if let Err(reason) = index_lock.check() {
@@ -6271,14 +6295,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 MutationOutcome::Applied { mut paths } => applied.append(&mut paths),
                 outcome => return Ok(outcome),
             }
-            #[cfg(target_os = "macos")]
-            if let Err(error) = checkout.check_admin_locations() {
-                return Ok(MutationOutcome::OutcomeUnknown {
-                    failure: MutationFailure::Rejected {
-                        reason: error.to_string(),
-                    },
-                });
-            }
         }
 
         let mut failures = (|| {
@@ -6290,19 +6306,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             if let Err(error) = checkout.check_locations() {
                 return discard_failures(&untracked, error.to_string());
             }
-            let tracked_now = match self.index_membership(&index_listing, &untracked, cancellation)
-            {
-                Ok(paths) => paths
-                    .into_iter()
-                    .map(|(path, _)| path)
-                    .collect::<HashSet<_>>(),
-                Err(error) => {
-                    return discard_failures(
-                        &untracked,
-                        format!("could not verify that the path is still untracked: {error}"),
-                    );
-                }
-            };
+            // Older Git can exit successfully after an index expansion
+            // error and leave tracked names out of the listing.
+            let tracked_now =
+                match self.index_membership(&index_listing, &untracked, true, cancellation) {
+                    Ok(paths) => paths
+                        .into_iter()
+                        .map(|(path, _)| path)
+                        .collect::<HashSet<_>>(),
+                    Err(error) => {
+                        return discard_failures(
+                            &untracked,
+                            format!("could not verify that the path is still untracked: {error}"),
+                        );
+                    }
+                };
             if let Err(error) = checkout.check_locations() {
                 return discard_failures(&untracked, error.to_string());
             }
@@ -12126,12 +12144,14 @@ mod tests {
         classifications: Vec<Result<ProcessOutput, ProcessFailure>>,
     ) -> RepositoryService<FakeExecutor> {
         fs::create_dir_all(worktree.join(".git")).unwrap();
-        fake_service(
-            classifications
-                .into_iter()
-                .flat_map(|classification| [success(b"true\n\n"), classification])
-                .collect(),
-        )
+        let mut results = Vec::new();
+        for classification in classifications {
+            results.push(success(b"true\n\n"));
+            #[cfg(target_os = "macos")]
+            results.push(success(b""));
+            results.push(classification);
+        }
+        fake_service(results)
     }
 
     #[test]

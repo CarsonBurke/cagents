@@ -292,25 +292,22 @@ impl FloorSource for FakeSource {
         })
     }
     fn retain_closed_queue(&mut self, chat: &crate::chat::Session) {
-        if self.queue_census.is_some() {
-            assert!(
-                self.ledger().blocks_chat(chat),
-                "save the stopped pane before sampling its queue"
-            );
-            self.event("attest the closed queue");
-            let (_, snapshot) = queued_fixture(chat);
-            let exit = crate::chat::ExitedQueue {
-                account_scope: Some([1; 32]),
-                confirmed_session: chat.launch.session_id.clone(),
-                messages: snapshot.queued_messages,
-            };
-            assert!(
-                self.queue_census
-                    .as_mut()
-                    .unwrap()
-                    .confirm_exit(chat, &exit)
-            );
-        }
+        let Some(mut census) = self.queue_census.take() else {
+            return;
+        };
+        assert!(
+            self.ledger().blocks_chat(chat),
+            "save the stopped pane before sampling its queue"
+        );
+        self.event("attest the closed queue");
+        let (_, snapshot) = queued_fixture(chat);
+        let exit = crate::chat::ExitedQueue {
+            account_scope: Some([1; 32]),
+            confirmed_session: chat.launch.session_id.clone(),
+            messages: snapshot.queued_messages,
+        };
+        assert!(census.confirm_exit(chat, &exit));
+        self.queue_census = Some(census);
     }
     fn final_queue_census(&self) -> Option<&super::super::resume_census::Capture> {
         if self.queue_census.is_some() {
@@ -641,6 +638,7 @@ fn job(directory: &Path) -> UpdateJob {
         file,
         &UpdateRequest::InstalledFromTerminal {
             root: "/fake".into(),
+            window_owner_bin: None,
         },
     )
     .unwrap();

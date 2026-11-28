@@ -305,26 +305,10 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
     let serving = confirm_owner()?;
     guard.set_recovery_restore_only();
     let ui = selected.join("bin/cagents-ui");
-    let launched = guard.relaunch_missing_windows_with_notes(&saved.slots, &ui);
+    let launched = guard.relaunch_missing_window_outcomes(&saved.slots, &ui);
     let guard = crate::instance::UiUpdateGuard::acquire_for_cutover()?;
-    let verified = guard.recheck_cutover_windows(&saved.slots, &ui, id);
-    let notes = match (launched, verified) {
-        (Ok(launched), Ok(verified)) => Some(
-            launched
-                .into_iter()
-                .chain(verified)
-                .collect::<Vec<_>>()
-                .join("\n\n"),
-        )
-        .filter(|notes| !notes.is_empty()),
-        (Err(_), Ok(notes)) => notes,
-        (Err(launch), Err(verify)) => {
-            return Err(invalid(format!(
-                "{launch}. The verification retry reported {verify}"
-            )));
-        }
-        (Ok(_), Err(error)) => return Err(error.into()),
-    };
+    let verified = guard.verify_cutover_window_outcomes(&saved.slots, &ui, Some(id));
+    let notes = crate::instance::verified_window_restore_notes(&saved.slots, launched, verified)?;
     if confirm_owner()? != serving {
         return Err(invalid(
             "The terminal service changed during window verification",

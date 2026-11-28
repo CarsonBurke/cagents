@@ -11,8 +11,8 @@
 //! gives it a new pane in the destination instead: the same conversation,
 //! with no provider started or replayed.
 use super::{
-    super::agent_execution::terminals, Registry, edit_delta, edit_then, edit_then_guarded,
-    snapshot, unavailable,
+    super::agent_execution::terminals, Registry, edit_then, edit_then_guarded, snapshot,
+    unavailable,
 };
 use crate::{
     host::state::{ClientId, SharedHost},
@@ -41,10 +41,10 @@ pub(in crate::host) fn before_transfer(hook: Option<Box<dyn FnMut()>>) {
     BEFORE_TRANSFER.with(|slot| *slot.borrow_mut() = hook);
 }
 
-/// A channel this request made, as it was made: only that incarnation, still
-/// empty at that revision, is removed when the move fails.
+/// The metadata this request created and the view revision it may retire.
 struct Made {
-    home: ChannelIncarnation,
+    registry: uuid::Uuid,
+    channel: ModelChannel,
     view_revision: u64,
 }
 
@@ -67,21 +67,23 @@ pub(in crate::host) fn move_pane(
         &mut made,
     );
     if moved.is_err()
-        && let Some(Made {
-            home,
-            view_revision,
-        }) = made
+        && let Some(made) = made
     {
-        // The move that would have filled the channel failed before it
-        // committed. Retire the channel only while it is still the empty one
-        // this request made: whatever a window has put there since stays.
-        let _ = edit_delta(
+        // A rename and a pane edit can each make the provisional channel
+        // worth keeping. Check both in the retirement transaction.
+        let _ = edit_then_guarded(
             host,
             origin,
             ModelEdit::RetireEmptyChannel {
-                home,
-                expected_view_revision: view_revision,
+                home: ChannelIncarnation {
+                    registry: made.registry,
+                    channel: made.channel.id,
+                    creation_ordinal: made.channel.ordinal,
+                },
+                expected_view_revision: made.view_revision,
             },
+            |_, db| Registry::guard_unchanged_channel(db, &made.channel),
+            |_| Ok(()),
         );
     }
     moved
@@ -97,6 +99,7 @@ fn attempt(
     made: &mut Option<Made>,
 ) -> Result<PaneMove, ProtocolError> {
     let mut conflicts = 0;
+    let mut tried_creation = false;
     loop {
         let model = snapshot(host, None)?;
         let found = locate(host, &model, mover, pane)?;
@@ -114,8 +117,9 @@ fn attempt(
         };
         let channel = match (model.channel(target), destination) {
             (Some(channel), _) => channel,
-            (None, PaneDestination::NewChannel { id, title }) if made.is_none() => {
-                *made = Some(make_channel(host, origin, *id, title, repository)?);
+            (None, PaneDestination::NewChannel { id, title }) if !tried_creation => {
+                *made = make_channel(host, origin, *id, title, repository)?;
+                tried_creation = true;
                 // Read again, so the new channel is checked as any other is.
                 continue;
             }
@@ -191,7 +195,7 @@ fn attempt(
         // Read with the writer still held, so the reply describes this edit
         // and no later one. Once the transfer commits the move has happened:
         // nothing after it may fail the request or remove the channel.
-        let (receipt, after) = match edit_then_guarded(
+        let (applied, after) = match edit_then_guarded(
             host,
             origin,
             edit,
@@ -211,6 +215,7 @@ fn attempt(
             }
             result => result?,
         };
+        let receipt = applied.receipt;
         let after = after.as_ref();
         let placed = after
             .and_then(|model| model.views.iter().find(|view| view.scope == to))
@@ -226,8 +231,8 @@ fn attempt(
                 // Accept only the revision this edit produced directly from
                 // the one the move created, so window edits fence retirement.
                 if let Some(made) = made.as_mut()
-                    && made.home.channel == target
-                    && made.home.registry == receipt.identity
+                    && made.channel.id == target
+                    && made.registry == receipt.identity
                     && let Some(edge) = receipt.effects.views.iter().find(|view| {
                         view.scope == to && view.before.unwrap_or(0) == made.view_revision
                     })
@@ -259,14 +264,15 @@ fn attempt(
     }
 }
 
-/// Makes the channel a `--new` move names, in the pane's project.
+/// Makes the channel a `--new` move names. If another request created it
+/// first, this move can use it but has no claim to retire it.
 fn make_channel(
     host: &SharedHost,
     origin: ClientId,
     id: ChannelId,
     title: &str,
     repository: &Path,
-) -> Result<Made, ProtocolError> {
+) -> Result<Option<Made>, ProtocolError> {
     let title = crate::workspace_model::channel_title(title)
         .ok_or_else(|| refused("Name the new channel: `--new TITLE` with a visible title"))?;
     let edit = ModelEdit::CreateChannel {
@@ -276,23 +282,29 @@ fn make_channel(
         title_source: crate::model::ChannelTitleSource::Manual,
         checkout: None,
     };
-    let (_, made) = edit_then(host, origin, edit, |registry| {
-        let model = registry.model().map_err(unavailable)?;
-        Ok(model.channel(id).map(|channel| Made {
-            home: ChannelIncarnation {
-                registry: model.identity,
-                channel: id,
-                creation_ordinal: channel.ordinal,
-            },
-            view_revision: model
-                .views
-                .iter()
-                .find(|view| view.scope == Scope::Channel(id))
-                .map_or(0, |view| view.revision),
-        }))
-    })?;
+    let (applied, ()) = edit_then(host, origin, edit, |_| Ok(()))?;
     // The registry does not make a deleted channel's id again.
-    made.ok_or_else(|| refused("That channel was closed; run the move again"))
+    let channel = applied
+        .receipt
+        .effects
+        .channels
+        .into_iter()
+        .find(|channel| channel.id == id)
+        .ok_or_else(|| refused("That channel was closed; run the move again"))?;
+    let scope = Scope::Channel(id);
+    let view_revision = applied
+        .receipt
+        .effects
+        .views
+        .iter()
+        .find(|view| view.scope == scope)
+        .and_then(|view| view.after)
+        .unwrap_or(0);
+    Ok(applied.changed.then_some(Made {
+        registry: applied.receipt.identity,
+        channel,
+        view_revision,
+    }))
 }
 
 /// What a move places.

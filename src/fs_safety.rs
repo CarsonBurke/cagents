@@ -838,6 +838,23 @@ pub(crate) fn first_entries_within(
 /// [`reopen_directory_for_reading`]), and `fdopendir` then owns that new
 /// descriptor for the whole enumeration.
 fn entry_names(directory: &Root, limit: usize) -> Result<(Vec<OsString>, bool), ResolveError> {
+    let mut names = Vec::new();
+    let more = any_entry_within(directory, |name| {
+        if names.len() == limit {
+            return true;
+        }
+        names.push(name.to_owned());
+        false
+    })?;
+    Ok((names, more))
+}
+
+/// Finds a matching child name through the retained directory. The scan
+/// stops at the first match and never opens or allocates a path for a child.
+pub fn any_entry_within(
+    directory: &Root,
+    mut matches: impl FnMut(&OsStr) -> bool,
+) -> Result<bool, ResolveError> {
     let reported = directory.path();
     let descriptor = reopen_directory_for_reading(directory)
         .map_err(|error| ResolveError::io(reported, &error))?;
@@ -852,7 +869,6 @@ fn entry_names(directory: &Root, limit: usize) -> Result<(Vec<OsString>, bool), 
         return Err(ResolveError::io(reported, &error));
     }
     let stream = DirectoryStream(stream);
-    let mut names = Vec::new();
     loop {
         clear_errno();
         // SAFETY: the stream is open and owned by `stream` until it drops.
@@ -860,7 +876,7 @@ fn entry_names(directory: &Root, limit: usize) -> Result<(Vec<OsString>, bool), 
         if entry.is_null() {
             let error = io::Error::last_os_error();
             if error.raw_os_error() == Some(0) {
-                return Ok((names, false));
+                return Ok(false);
             }
             return Err(ResolveError::io(reported, &error));
         }
@@ -870,10 +886,9 @@ fn entry_names(directory: &Root, limit: usize) -> Result<(Vec<OsString>, bool), 
         if name == b"." || name == b".." {
             continue;
         }
-        if names.len() == limit {
-            return Ok((names, true));
+        if matches(OsStr::from_bytes(name)) {
+            return Ok(true);
         }
-        names.push(OsString::from_vec(name.to_vec()));
     }
 }
 

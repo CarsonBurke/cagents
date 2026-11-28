@@ -593,12 +593,12 @@ class SmokeBoundary(unittest.TestCase):
                 text=True, timeout=HANG_GUARD,
             ).strip()
 
-        def materialize(repository, destination, commit):
+        def materialize(repository, destination, commit, **environment):
             subprocess.run(
                 ["bash", "-ec", 'source "$1"; CACHE=$2 checkout_release_source "$3" "$4"',
                  "checkout", str(ROOT / "scripts/release-build-cache"),
                  str(destination), str(repository), commit],
-                check=True, timeout=HANG_GUARD,
+                env=os.environ | environment, check=True, timeout=HANG_GUARD,
             )
 
         git("init", "-q")
@@ -623,7 +623,12 @@ class SmokeBoundary(unittest.TestCase):
         unchanged_mtime = unchanged.stat().st_mtime_ns
         (checkout / "untracked").write_text("left by the build\n")
 
-        materialize(source, cache, before)
+        # Git hooks can supply a temporary index with caller-owned staging.
+        caller_index = self.directory / "caller-index"
+        shutil.copyfile(source / ".git/index", caller_index)
+        staged = caller_index.read_bytes()
+        materialize(source, cache, before, GIT_INDEX_FILE=str(caller_index))
+        self.assertEqual(caller_index.read_bytes(), staged, "export overwrote the caller's index")
         self.assertEqual((checkout / "changed").read_text(), "before\n")
         self.assertEqual(unchanged.stat().st_mtime_ns, unchanged_mtime)
         self.assertFalse((checkout / "untracked").exists())

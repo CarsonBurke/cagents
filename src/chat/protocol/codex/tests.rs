@@ -2369,6 +2369,7 @@ fn adapter() -> Codex {
         subagent_waiting: false,
         subagent_detail: String::new(),
         unloaded_notice_pending: false,
+        initializing: false,
         ready: true,
         attached: true,
         direct_input: true,
@@ -5776,6 +5777,7 @@ fn first_prompt_waits_for_skill_paths_in_either_response_order() {
             adapter.thread = None;
             adapter.materialized = false;
             let initialize = adapter.initialize().unwrap();
+            assert!(adapter.initialization_pending());
             let setup = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":"/tmp"}})).unwrap();
             let id = |method| {
                 setup
@@ -5801,6 +5803,7 @@ fn first_prompt_waits_for_skill_paths_in_either_response_order() {
             };
             let first = adapter.receive(responses[0].clone()).unwrap();
             assert!(!first.events.contains(&Event::Ready(true)));
+            assert!(adapter.initialization_pending());
             let prompt = || Command::Prompt {
                 text: PROMPT.into(),
                 attachments: Vec::new(),
@@ -5809,6 +5812,7 @@ fn first_prompt_waits_for_skill_paths_in_either_response_order() {
             assert!(adapter.command(prompt()).is_err());
             let second = adapter.receive(responses[1].clone()).unwrap();
             assert!(second.events.contains(&Event::Ready(true)));
+            assert!(!adapter.initialization_pending());
             let sent = adapter.command(prompt()).unwrap();
             let input = sent.writes[0]["params"]["input"].as_array().unwrap();
             assert_eq!(input[0], json!({"type":"text","text":PROMPT}));
@@ -5830,6 +5834,11 @@ fn first_prompt_waits_for_skill_paths_in_either_response_order() {
                     .any(|frame| frame["method"] == "skills/list")
             );
             assert!(adapter.ready);
+            let closed = adapter
+                .receive(json!({"method":"thread/closed","params":{"threadId":"fresh"}}))
+                .unwrap();
+            assert!(closed.events.contains(&Event::Ready(false)));
+            assert!(!adapter.initialization_pending());
         }
     }
 }

@@ -439,6 +439,22 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
         self.assertEqual(archive.read_bytes(), b"previous archive")
         self.assertEqual(list(self.dist.iterdir()), [archive])
 
+    def test_failed_debian_writer_leaves_the_previous_bundle_intact(self):
+        first = self.package("full")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        prior = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in self.dist.iterdir()}
+        self.tool("dpkg-deb", r'''
+assert sys.argv[1:3] == ['--root-owner-group', '--build']
+Path(sys.argv[-1]).write_bytes(b'partial Debian package')
+sys.exit(17)
+''')
+        result = self.package("full", SOURCE_DATE_EPOCH="1")
+        self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
+        self.assertEqual({path.name for path in self.dist.iterdir()}, set(prior))
+        for name, checksum in prior.items():
+            with self.subTest(asset=name):
+                self.assertEqual(hashlib.sha256((self.dist / name).read_bytes()).hexdigest(), checksum)
+
     def test_streaming_keeps_the_spooled_archive_bytes_at_each_compression_level(self):
         stage = self.directory / "staged packages"
         tree = stage / "fixture"

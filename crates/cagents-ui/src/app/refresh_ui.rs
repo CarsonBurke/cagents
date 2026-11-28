@@ -826,23 +826,31 @@ impl Cagents {
         {
             previous.cancel();
         }
-        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
-        let kind = kind
-            .or_else(|| {
-                self.sidebar_model
-                    .projects
-                    .iter()
-                    .find(|project| project.id == project_id || project.repository == canonical)
-                    .map(|project| project.kind)
-            })
-            .or_else(|| {
-                self.workspace_model
-                    .project(&canonical)
-                    .map(|project| project.kind)
-            });
+        // The picker can use an alias for a project registered as a Folder.
+        // Resolve its path once, in the loader, before consulting these rows.
+        let known = kind.is_none().then(|| {
+            self.sidebar_model
+                .projects
+                .iter()
+                .map(|project| (Some(project.id), project.repository.clone(), project.kind))
+                .chain(
+                    self.workspace_model
+                        .projects
+                        .iter()
+                        .map(|project| (None, project.repository.clone(), project.kind)),
+                )
+                .collect::<Vec<_>>()
+        });
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                load_project(&path, Some(project_id), cancellation, kind)
+                load_project(&path, Some(project_id), cancellation, |canonical| {
+                    kind.or_else(|| {
+                        known?.into_iter().find_map(|(id, repository, kind)| {
+                            (id == Some(project_id) || repository.as_path() == canonical)
+                                .then_some(kind)
+                        })
+                    })
+                })
             })
             .await
             .map_err(|error| format!("repository loader join failed: {error}"))

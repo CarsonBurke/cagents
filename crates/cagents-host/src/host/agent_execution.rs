@@ -1,7 +1,10 @@
 //! One execution path for interactive CLI callers and scheduled firings.
 //! SQLite never runs under HostState; provider callbacks carry the accepted
 //! RunId rather than consulting whichever turn happens to be current.
-use super::{model::Registry, state::SharedHost};
+use super::{
+    model::Registry,
+    state::{ClientId, HostState, SharedHost},
+};
 use crate::{
     account::{Account, home::Homes, registry::Store},
     agent_execution::{
@@ -1584,50 +1587,92 @@ pub(in crate::host) fn given_work(host: &SharedHost, chat: TerminalId) {
         .remove(&chat);
 }
 
-/// Let the agent of `started`, a conversation this daemon just (re)started,
-/// follow it, as [`adopt_resumed`] allows. The provider already runs, so a
-/// refusal leaves the agent with its ended process (still closable) rather
-/// than failing anything; it is logged. Returns whether the agent moved.
-pub(in crate::host) fn follow_restart(host: &SharedHost, started: &chat::Session) -> bool {
-    let live = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .get(&started.id)
-        .is_some_and(|record| {
-            record.provider_running()
-                && crate::agent_execution::same_chat_process(&record.session, started)
-        });
-    if !live {
-        return false;
+/// A restart candidate identifies one resident actor, and for a window
+/// request, the subscriber that asked it to take over.
+pub(super) struct RestartAttachment<'a> {
+    session: chat::Session,
+    instance: uuid::Uuid,
+    client: Option<ClientId>,
+    published: Option<&'a super::chat::PublishedStart>,
+}
+
+impl<'a> RestartAttachment<'a> {
+    pub(super) fn capture(
+        state: &HostState,
+        started: &chat::Session,
+        client: Option<ClientId>,
+        published: Option<&'a super::chat::PublishedStart>,
+    ) -> Option<Self> {
+        let record = state.chats.get(&started.id)?;
+        let restart = Self {
+            session: started.clone(),
+            instance: record.execution_instance,
+            client,
+            published,
+        };
+        restart.is_current(state).then_some(restart)
     }
-    match adopt_resumed(host, started) {
-        Ok(true) => {
-            // Until it is given work, ending it only reopens the agent's
-            // conversation.
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .idle_adoptions
-                .insert(started.id);
-            true
-        }
-        Ok(false) => false,
-        Err(error) => {
-            tracing::warn!(chat = %started.id, %error, "The restarted conversation did not take over its agent");
-            false
+
+    fn is_current(&self, state: &HostState) -> bool {
+        let id = self.session.id;
+        self.session.proof.as_ref() == Some(state.proof())
+            && !state.native_closing.contains_key(&id)
+            && state.chats.get(&id).is_some_and(|record| {
+                record.execution_instance == self.instance
+                    && record.provider_running()
+                    && !record.handle.is_close_only()
+                    && !record.returning_terminal
+                    && self.published.map_or_else(
+                        || !state.chat_spawning.contains_key(&id),
+                        |published| published.permits_adoption(state, record),
+                    )
+                    && record.session.terminal.as_ref().is_none_or(|terminal| {
+                        state.ensure_retention_available(&[terminal.id]).is_ok()
+                    })
+                    && self
+                        .client
+                        .is_none_or(|client| record.subscribers.contains_key(&client))
+                    && crate::agent_execution::same_chat_process(&record.session, &self.session)
+            })
+    }
+
+    pub(super) fn follow(self, host: &SharedHost) -> bool {
+        match adopt_resumed(host, &self) {
+            Ok(changed) => changed,
+            Err(error) => {
+                tracing::warn!(chat = %self.session.id, %error, "The restarted conversation did not take over its agent");
+                false
+            }
         }
     }
 }
 
-/// Bind the agent of a resumed conversation to `successor`, the process that
-/// just started under a new chat ID. The predecessor is found through the
-/// lineage the successor joined when its resume was prepared, so a retry after
-/// a failed start, or a daemon restart between preparation and start, still
-/// finds it. A successor that started its own lineage adopts nothing.
-pub(in crate::host) fn adopt_resumed(
+/// Let a running restart take over its agent. A refusal leaves the agent
+/// with its earlier process without failing the conversation start.
+pub(in crate::host) fn follow_restart(host: &SharedHost, started: &chat::Session) -> bool {
+    follow_published_restart(host, started, None)
+}
+
+/// Boot resume still owns its startup reservation after publishing the actor.
+pub(in crate::host) fn follow_published_restart(
     host: &SharedHost,
-    successor: &chat::Session,
-) -> Result<bool, String> {
+    started: &chat::Session,
+    published: Option<&super::chat::PublishedStart>,
+) -> bool {
+    let restart = RestartAttachment::capture(
+        &host.lock().unwrap_or_else(|p| p.into_inner()),
+        started,
+        None,
+        published,
+    );
+    restart.is_some_and(|restart| restart.follow(host))
+}
+
+/// Find the predecessor through the lineage that the restart joined when
+/// its resume was prepared, including after a failed start or daemon restart.
+/// A successor in its own lineage can only replace a binding in place.
+fn adopt_resumed(host: &SharedHost, restart: &RestartAttachment<'_>) -> Result<bool, String> {
+    let successor = &restart.session;
     let Ok(registry) = registry(host) else {
         return Ok(false);
     };
@@ -1652,7 +1697,7 @@ pub(in crate::host) fn adopt_resumed(
             Some(HostedSession::Chat(previous))
                 if !HostedSession::Chat(previous.clone()).same_process(&next) =>
             {
-                adopt_successor(host, &previous, successor)
+                adopt_successor(host, &previous, restart)
             }
             _ => Ok(false),
         };
@@ -1660,7 +1705,7 @@ pub(in crate::host) fn adopt_resumed(
     if predecessors.next().is_some() {
         return Err("More than one open agent claims the resumed conversation's lineage".into());
     }
-    adopt_successor(host, &predecessor, successor)
+    adopt_successor(host, &predecessor, restart)
 }
 
 /// Bind a stopped agent to the process that resumed its conversation, under a
@@ -1669,11 +1714,12 @@ pub(in crate::host) fn adopt_resumed(
 /// with an earlier daemon of this boot is recorded as stopped first (see
 /// [`ended_with_its_daemon`]). Takes the agent's dispatch gate, so call it
 /// without holding that gate or the host lock.
-pub(in crate::host) fn adopt_successor(
+fn adopt_successor(
     host: &SharedHost,
     predecessor: &chat::Session,
-    successor: &chat::Session,
+    restart: &RestartAttachment<'_>,
 ) -> Result<bool, String> {
+    let successor = &restart.session;
     let Ok(registry) = registry(host) else {
         return Ok(false);
     };
@@ -1688,36 +1734,45 @@ pub(in crate::host) fn adopt_successor(
     // ended; adoption must not change that between their check and commit.
     let gate = agent_gate(host, agent.id);
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
-    {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        // A chat reopened in place is itself the one running under its ID.
-        if predecessor.id != successor.id
-            && state
-                .chats
-                .get(&predecessor.id)
-                .is_some_and(|record| !record.handle.is_completed())
-        {
-            return Err("The predecessor is still running in this daemon".into());
-        }
-        if successor.proof.as_ref() != Some(state.proof()) {
-            return Err("The successor was not started by this daemon".into());
-        }
-    }
     // Read again under the gate: a close or another adoption may have won.
     let agent = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .agent(agent.id)?;
-    if ended_with_its_daemon(host, &registry, &agent, predecessor, successor)? {
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .stop_agent_process(&HostedSession::Chat(predecessor.clone()), now())?;
-    }
-    let changed = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .adopt_successor(predecessor, successor)?;
+    let predecessor_ended = ended_with_its_daemon(host, &registry, &agent, predecessor, successor)?;
+    let changed = {
+        // Closes outside the dispatch gate reserve the chat before taking
+        // this registry lock for retirement preflight.
+        let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            // The attachment may have closed while we waited for the gate,
+            // or a same-ID replacement may have installed a different actor.
+            if !restart.is_current(&state) {
+                return Ok(false);
+            }
+            if predecessor.id != successor.id
+                && state
+                    .chats
+                    .get(&predecessor.id)
+                    .is_some_and(|record| !record.handle.is_completed())
+            {
+                return Err("The predecessor is still running in this daemon".into());
+            }
+        }
+        if predecessor_ended {
+            store.stop_agent_process(&HostedSession::Chat(predecessor.clone()), now())?;
+        }
+        let changed = store.adopt_successor(predecessor, successor)?;
+        if changed {
+            // Close and dispatch must see the idle marker with the new binding.
+            host.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .idle_adoptions
+                .insert(successor.id);
+        }
+        changed
+    };
     if changed {
         announce(host, &registry);
     }

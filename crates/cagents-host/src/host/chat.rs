@@ -1197,6 +1197,108 @@ pub(super) fn start_for_paired_resume(
     start(host, client, session, None, false, None, Default::default())
 }
 
+/// The exact worker the boot pass launched. A named retained resume still
+/// has to authenticate its conversation before the saved pane can follow it.
+pub(super) enum BootProvider {
+    Published(Box<PublishedStart>),
+    Confirming(Box<RetainedStart>),
+}
+
+pub(super) struct PublishedStart {
+    pub(super) handle: Handle,
+    admission: Option<capacity::Reservation>,
+}
+
+pub(super) fn start_for_boot_resume(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+    paired: bool,
+) -> Result<(Session, Option<BootProvider>), ProtocolError> {
+    let session = normalize_start_session(host, session)?;
+    let id = session.id;
+    let start = start_publishing(
+        host,
+        client,
+        session,
+        None,
+        false,
+        None,
+        Default::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )?;
+    match start {
+        StartPublication::Attached(response, published) => {
+            finish_start(host, id, &response);
+            let ServerResponse::ChatAttached { session, .. } = response else {
+                return Err(unavailable(
+                    "The daemon answered the start with something else",
+                ));
+            };
+            if !paired {
+                super::agent_execution::follow_published_restart(
+                    host,
+                    &session,
+                    published.as_ref(),
+                );
+            }
+            Ok((
+                session,
+                published.map(|worker| BootProvider::Published(Box::new(worker))),
+            ))
+        }
+        // The exact chat remains reserved until confirmation. This keeps
+        // ordinary attachments from taking an unconfirmed worker.
+        StartPublication::Confirming(pending) => Ok((
+            pending.source.clone(),
+            Some(BootProvider::Confirming(pending)),
+        )),
+    }
+}
+
+impl PublishedStart {
+    pub(super) fn permits_adoption(&self, state: &HostState, record: &Record) -> bool {
+        record.handle.same_attachment(&self.handle)
+            && self
+                .admission
+                .as_ref()
+                .is_some_and(|admission| admission.holds(state, record.session.id))
+    }
+
+    pub(super) fn release(&mut self) {
+        drop(self.admission.take());
+    }
+
+    /// Keep the launch reservation through exact cleanup so a window
+    /// cannot take over the failed worker between observation and close.
+    pub(super) fn close_failed(
+        &mut self,
+        host: &SharedHost,
+        id: TerminalId,
+        client: ClientId,
+    ) -> Result<(), ProtocolError> {
+        let target = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(record) = state
+                .chats
+                .get(&id)
+                .filter(|record| record.handle.same_attachment(&self.handle))
+            else {
+                return Ok(());
+            };
+            CloseTarget {
+                only_subscriber: Some(client),
+                ..CloseTarget::capture(&state, record)?
+            }
+        };
+        close_captured_with_startup(host, target, self.admission.take()).map(|_| ())
+    }
+}
+
 fn start(
     host: &SharedHost,
     client: ClientId,
@@ -2414,7 +2516,7 @@ fn start_with_execution(
     pane: Option<crate::terminal_ipc::PaneChatStart>,
 ) -> Result<ServerResponse, ProtocolError> {
     let id = session.id;
-    let response = start_publishing(
+    let start = start_publishing(
         host,
         client,
         session,
@@ -2428,12 +2530,33 @@ fn start_with_execution(
         None,
         None,
     )?;
+    let response = start.into_response(host)?;
+    finish_start(host, id, &response);
+    Ok(response)
+}
+
+fn finish_start(host: &SharedHost, id: TerminalId, response: &ServerResponse) {
     // An update that stopped this conversation's failed restart reported it
     // as needing a reopen. Starting it again is that reopen.
-    if matches!(&response, ServerResponse::ChatAttached { session, .. } if session.id == id) {
+    if matches!(response, ServerResponse::ChatAttached { session, .. } if session.id == id) {
         super::state::retire_stopped_upgrade_chat(host, id);
     }
-    Ok(response)
+}
+
+// The normal response is already assembled for IPC. Keep it inline.
+#[allow(clippy::large_enum_variant)]
+enum StartPublication {
+    Attached(ServerResponse, Option<PublishedStart>),
+    Confirming(Box<RetainedStart>),
+}
+
+impl StartPublication {
+    fn into_response(self, host: &SharedHost) -> Result<ServerResponse, ProtocolError> {
+        match self {
+            Self::Attached(response, _) => Ok(response),
+            Self::Confirming(mut pending) => pending.wait(host),
+        }
+    }
 }
 
 fn start_publishing(
@@ -2449,7 +2572,7 @@ fn start_publishing(
     pane: Option<crate::terminal_ipc::PaneChatStart>,
     reconnect: Option<&codex_reconnect::Managed>,
     direct_resume: Option<&CloseTarget>,
-) -> Result<ServerResponse, ProtocolError> {
+) -> Result<StartPublication, ProtocolError> {
     let restart_launch = upgrade_restart.map(|restart| restart.launch);
     if let Some(original) = direct_resume {
         original.require_current(host)?;
@@ -2491,7 +2614,7 @@ fn start_publishing(
         let response = native_recovery::restore_for_start(host, client, &pending.source)?;
         pending.context.installed();
         retained_actor::forget_startup(host, &pending.source, &pending.context);
-        return Ok(response);
+        return Ok(StartPublication::Attached(response, None));
     }
     // A failed pre-discovery helper still owns its exact cleanup context.
     retained_actor::reconcile_startup_for_start(host, &session).map_err(setup_error)?;
@@ -2584,7 +2707,8 @@ fn start_publishing(
                 record.execution_instance,
             );
             drop(state);
-            return current_session_snapshot(host, attachment.0, attachment.1, attachment.2);
+            return current_session_snapshot(host, attachment.0, attachment.1, attachment.2)
+                .map(|response| StartPublication::Attached(response, None));
         }
     }
     if !execution_environment.0.is_empty() && (source.is_some() || session.terminal.is_some()) {
@@ -2600,7 +2724,8 @@ fn start_publishing(
         }
         return native_recovery::restore_with_admission_for_start(
             host, client, &session, admission,
-        );
+        )
+        .map(|response| StartPublication::Attached(response, None));
     }
     if reconnect.is_none() && source.is_none() && restart_launch.is_none() {
         codex_reconnect::require_current_binding(host, client, &session)?;
@@ -2731,7 +2856,8 @@ fn start_publishing(
                 record.execution_instance,
             );
             drop(state);
-            return current_session_snapshot(host, attachment.0, attachment.1, attachment.2);
+            return current_session_snapshot(host, attachment.0, attachment.1, attachment.2)
+                .map(|response| StartPublication::Attached(response, None));
         }
     }
     // All adapter validation happens before a source terminal can be changed.
@@ -3589,7 +3715,7 @@ fn start_publishing(
         };
         // A fast named SDK failure may already prevent a snapshot. Install
         // its exact cleanup owner before observing confirmation or that error.
-        let mut response = if expected_saved.is_some() {
+        let response = if expected_saved.is_some() {
             None
         } else {
             Some(session_snapshot(&record.session, &record.handle).map_err(retryable_unavailable)?)
@@ -3681,111 +3807,32 @@ fn start_publishing(
             installed_handle.wake_retained_outcomes();
             retained_actor::wake(host, id);
             if let Some(expected) = expected_saved {
-                let confirmation = confirm_saved_conversation(
-                    &installed_handle,
-                    expected,
-                    true,
-                    Instant::now() + Duration::from_secs(15),
-                    || {
-                        crate::daemon::termination_requested()
-                            || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
-                    },
-                )
-                .and_then(|()| {
-                    let session = {
-                        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                        let record = state
-                            .chats
-                            .get(&id)
-                            .ok_or("The resumed conversation disappeared")?;
-                        if !record.handle.same_attachment(&installed_handle) {
-                            return Err("The resumed conversation changed its owner".into());
-                        }
-                        record.session.clone()
-                    };
-                    let current = current_session_snapshot(
-                        host,
-                        session,
-                        installed_handle.clone(),
-                        execution_instance,
-                    )
-                    .map_err(|error| error.message)?;
-                    match &current {
-                        ServerResponse::ChatAttached { snapshot, .. }
-                            if snapshot.ready
-                                && !snapshot.exited
-                                && snapshot.session_id.as_deref() == Some(expected) =>
-                        {
-                            Ok(current)
-                        }
-                        _ => Err(
-                            "The provider stopped before its saved conversation was ready".into(),
-                        ),
-                    }
-                });
-                match confirmation {
-                    Ok(confirmed) => response = Some(confirmed),
-                    Err(message) => {
-                        #[cfg(test)]
-                        retained_admission_tests::pause_failed_confirmation(id);
-                        // A named resume confirms its exact conversation in the
-                        // initialize reply, without a prompt. Keep the ordinary HOST
-                        // record and semantic consumer until normal Close commits all
-                        // attention/loss evidence, retires the helper and revokes its
-                        // authority. A successful attachment must not hide SDK exit.
-                        let target = {
-                            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-                            let record = state.chats.get(&id).ok_or_else(|| {
-                                unavailable("The unconfirmed conversation lost its cleanup owner")
-                            })?;
-                            if !record.handle.same_attachment(&installed_handle) {
-                                // A new authenticated proxy for this very same
-                                // installed actor owns cleanup now. Release
-                                // only this obsolete startup reservation; a
-                                // different actor keeps its original evidence.
-                                let same_actor = record.execution_instance == execution_instance
-                                    && record.handle.same_actor(&installed_handle);
-                                drop(state);
-                                if same_actor && let Some(context) = &execution {
-                                    retained_actor::forget_startup(host, &startup_source, context);
-                                }
-                                return Err(unavailable(
-                                    "The unconfirmed conversation changed its owner",
-                                ));
-                            }
-                            let target = CloseTarget::from_record(record);
-                            let pending =
-                                state.native_actor_startups.get_mut(&id).ok_or_else(|| {
-                                    unavailable(
-                                        "The unconfirmed conversation lost its startup reservation",
-                                    )
-                                })?;
-                            pending.failed_close = Some(target.clone());
-                            target
-                        };
-                        // Publication now owns capacity. Do not hold the startup
-                        // reservation while normal Close takes its own exact fence.
-                        drop(admission.take());
-                        if let Err(cleanup) = close_captured(host, target) {
-                            return Err(retryable_unavailable(format!(
-                                "{message}. The exact startup cleanup owner is retained: {}. Retry finishes its normal close before another launch.",
-                                cleanup.message
-                            )));
-                        }
-                        if let Some(context) = &execution {
-                            retained_actor::forget_startup(host, &startup_source, context);
-                        }
-                        return Err(retryable_unavailable(message));
-                    }
-                }
+                return Ok(StartPublication::Confirming(Box::new(RetainedStart {
+                    source: startup_source,
+                    handle: installed_handle,
+                    expected: expected.to_owned(),
+                    instance: execution_instance,
+                    context: execution
+                        .clone()
+                        .expect("retained startup has its execution context"),
+                    admission: admission.take(),
+                })));
             }
             if let Some(context) = &execution {
                 retained_actor::forget_startup(host, &startup_source, context);
             }
         }
-        response.ok_or_else(|| {
-            unavailable("The saved conversation did not publish its confirmed attachment")
-        })
+        response
+            .map(|response| {
+                let worker = PublishedStart {
+                    handle: installed_handle,
+                    admission: admission.take(),
+                };
+                StartPublication::Attached(response, Some(worker))
+            })
+            .ok_or_else(|| {
+                unavailable("The saved conversation did not publish its confirmed attachment")
+            })
     })();
     let result = result.map_err(|mut failure| {
         if let Some(pending) = managed_startup {
@@ -3828,6 +3875,7 @@ pub(super) fn reopen_codex_terminal(
     host: &SharedHost,
     client: ClientId,
     started: &Session,
+    expected: Option<&Handle>,
 ) -> Result<Session, ProtocolError> {
     super::account_lifecycle::ensure_idle(host)?;
     let (owners, closing, session, recipe) = {
@@ -3837,6 +3885,7 @@ pub(super) fn reopen_codex_terminal(
             .get_mut(&started.id)
             .ok_or_else(|| retryable_unavailable("The resumed Codex provider is unavailable"))?;
         if !crate::agent_execution::same_chat_process(&record.session, started)
+            || expected.is_some_and(|handle| !record.handle.same_actor(handle))
             || !record.provider_running()
             || record.handle.is_close_only()
             || record.handle.confirmed_session_id() != started.launch.session_id
@@ -3870,6 +3919,7 @@ pub(super) fn reopen_codex_terminal(
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let record = attached(&state, client, started.id)?;
     if !crate::agent_execution::same_chat_process(&record.session, started)
+        || expected.is_some_and(|handle| !record.handle.same_actor(handle))
         || !record.session.terminal.as_ref().is_some_and(|source| {
             matches_paired_terminal(&terminal, source, state.proof())
                 && state.terminals.get(&source.id).is_some_and(|live| {
@@ -4699,7 +4749,8 @@ fn resume_direct(
         None,
         None,
         Some(&ended),
-    )?;
+    )?
+    .into_response(host)?;
     if let ServerResponse::ChatAttached { session, .. } = &response {
         super::agent_execution::follow_restart(host, session);
     }
@@ -4740,6 +4791,193 @@ fn require_same_resume_account(
     Ok(())
 }
 
+/// A named retained start has published an exact cleanup owner, but has
+/// not yet proved that it opened the saved conversation. Keep its startup
+/// record until confirmation or normal semantic close commits.
+pub(super) struct RetainedStart {
+    source: Session,
+    handle: Handle,
+    expected: String,
+    instance: uuid::Uuid,
+    context: Arc<chat::protocol::ExecutionContext>,
+    admission: Option<capacity::Reservation>,
+}
+
+impl RetainedStart {
+    pub(super) fn status(&self, host: &SharedHost) -> Option<Result<(), String>> {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Err(error) = self.record(&state) {
+            return Some(Err(error));
+        }
+        drop(state);
+        saved_conversation_status(&self.handle, &self.expected, true)
+    }
+
+    fn wait(&mut self, host: &SharedHost) -> Result<ServerResponse, ProtocolError> {
+        let ready = confirm_saved_conversation(
+            &self.handle,
+            &self.expected,
+            true,
+            Instant::now() + Duration::from_secs(15),
+            || {
+                crate::daemon::termination_requested()
+                    || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+            },
+        );
+        self.finish(host, ready)
+    }
+
+    pub(super) fn finish_boot(
+        &mut self,
+        host: &SharedHost,
+        ready: Result<(), String>,
+    ) -> Result<Session, ProtocolError> {
+        let session = ready.and_then(|()| {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let record = self.record(&state)?;
+            saved_conversation_status(&record.handle, &self.expected, true)
+                .ok_or("The provider stopped before its saved conversation was ready")??;
+            let session = record.current_session();
+            if session.launch.session_id.as_deref() != Some(self.expected.as_str()) {
+                return Err(SAVED_CONVERSATION_MISMATCH.into());
+            }
+            Ok(session)
+        });
+        let session = self.finish_cleanup(host, session)?;
+        drop(self.admission.take());
+        super::state::retire_stopped_upgrade_chat(host, session.id);
+        super::agent_execution::follow_restart(host, &session);
+        Ok(session)
+    }
+
+    fn record<'a>(&self, state: &'a HostState) -> Result<&'a Record, String> {
+        let record = state
+            .chats
+            .get(&self.source.id)
+            .ok_or("The resumed conversation disappeared")?;
+        if record.execution_instance != self.instance
+            || !record.handle.same_attachment(&self.handle)
+        {
+            return Err("The resumed conversation changed its owner".into());
+        }
+        Ok(record)
+    }
+
+    fn finish(
+        &mut self,
+        host: &SharedHost,
+        ready: Result<(), String>,
+    ) -> Result<ServerResponse, ProtocolError> {
+        let confirmation = ready.and_then(|()| {
+            let session = {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                self.record(&state)?.session.clone()
+            };
+            let current =
+                current_session_snapshot(host, session, self.handle.clone(), self.instance)
+                    .map_err(|error| error.message)?;
+            match &current {
+                ServerResponse::ChatAttached { snapshot, .. }
+                    if snapshot.ready
+                        && !snapshot.exited
+                        && snapshot.session_id.as_deref() == Some(self.expected.as_str()) =>
+                {
+                    Ok(current)
+                }
+                _ => Err("The provider stopped before its saved conversation was ready".into()),
+            }
+        });
+        self.finish_cleanup(host, confirmation)
+    }
+
+    fn finish_cleanup<T>(
+        &mut self,
+        host: &SharedHost,
+        confirmation: Result<T, String>,
+    ) -> Result<T, ProtocolError> {
+        let message = match confirmation {
+            Ok(confirmed) => {
+                retained_actor::forget_startup(host, &self.source, &self.context);
+                return Ok(confirmed);
+            }
+            Err(message) => message,
+        };
+        let id = self.source.id;
+        #[cfg(test)]
+        retained_admission_tests::pause_failed_confirmation(id);
+        let target = {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let record = state.chats.get(&id).ok_or_else(|| {
+                unavailable("The unconfirmed conversation lost its cleanup owner")
+            })?;
+            if record.execution_instance != self.instance
+                || !record.handle.same_attachment(&self.handle)
+            {
+                // A newly authenticated proxy for this same actor owns
+                // cleanup. Release only our obsolete startup reservation.
+                let same_actor = record.execution_instance == self.instance
+                    && record.handle.same_actor(&self.handle);
+                drop(state);
+                if same_actor {
+                    retained_actor::forget_startup(host, &self.source, &self.context);
+                }
+                return Err(unavailable(
+                    "The unconfirmed conversation changed its owner",
+                ));
+            }
+            let target = CloseTarget::from_record(record);
+            let pending = state
+                .native_actor_startups
+                .get_mut(&id)
+                .filter(|pending| Arc::ptr_eq(&pending.context, &self.context))
+                .ok_or_else(|| {
+                    unavailable("The unconfirmed conversation lost its startup reservation")
+                })?;
+            pending.failed_close = Some(target.clone());
+            target
+        };
+        if let Err(cleanup) = close_captured_with_startup(host, target, self.admission.take()) {
+            return Err(retryable_unavailable(format!(
+                "{message}. The exact startup cleanup owner is retained: {}. Retry finishes its normal close before another launch.",
+                cleanup.message
+            )));
+        }
+        retained_actor::forget_startup(host, &self.source, &self.context);
+        Err(retryable_unavailable(message))
+    }
+}
+
+const SAVED_CONVERSATION_MISMATCH: &str =
+    "The provider opened a different conversation; the saved conversation is unchanged";
+
+fn saved_conversation_status(
+    handle: &Handle,
+    expected: &str,
+    require_ready: bool,
+) -> Option<Result<(), String>> {
+    if let Some(failure) = handle.failure() {
+        return Some(Err(failure));
+    }
+    if handle.is_completed() {
+        return Some(Err(
+            "The provider exited before confirming the saved conversation; it remains unchanged"
+                .into(),
+        ));
+    }
+    if let Some(actual) = handle.confirmed_session_id() {
+        if actual != expected {
+            return Some(Err(
+                "The provider opened a different conversation; the saved conversation is unchanged"
+                    .into(),
+            ));
+        }
+        if !require_ready || handle.is_ready() {
+            return Some(Ok(()));
+        }
+    }
+    None
+}
+
 /// With `require_ready`, confirmation also waits for the provider to answer
 /// initialize, for a caller that goes on to require a ready provider.
 fn confirm_saved_conversation(
@@ -4755,19 +4993,8 @@ fn confirm_saved_conversation(
                 "Opening the saved conversation was cancelled; it remains unchanged".into(),
             );
         }
-        if let Some(failure) = handle.failure() {
-            return Err(failure);
-        }
-        if handle.is_completed() {
-            return Err("The provider exited before confirming the saved conversation; it remains unchanged".into());
-        }
-        if let Some(actual) = handle.confirmed_session_id() {
-            if actual != expected {
-                return Err("The provider opened a different conversation; the saved conversation is unchanged".into());
-            }
-            if !require_ready || handle.is_ready() {
-                return Ok(());
-            }
+        if let Some(status) = saved_conversation_status(handle, expected, require_ready) {
+            return status;
         }
         if Instant::now() >= deadline {
             return Err("The provider did not confirm the exact saved conversation in time; it remains unchanged".into());
@@ -6101,6 +6328,7 @@ pub(super) struct CloseTarget {
     source: Session,
     handle: Handle,
     instance: uuid::Uuid,
+    only_subscriber: Option<ClientId>,
 }
 
 impl CloseTarget {
@@ -6123,6 +6351,7 @@ impl CloseTarget {
             source: record.session.clone(),
             handle: record.handle.clone(),
             instance: record.execution_instance,
+            only_subscriber: None,
         }
     }
 
@@ -6158,6 +6387,9 @@ impl CloseTarget {
         record.session == self.source
             && record.execution_instance == self.instance
             && record.handle.same_attachment(&self.handle)
+            && self
+                .only_subscriber
+                .is_none_or(|client| record.subscribers.keys().all(|owner| *owner == client))
     }
 
     fn require_current(&self, host: &SharedHost) -> Result<(), ProtocolError> {
@@ -6181,6 +6413,14 @@ pub(super) fn close_captured(
     host: &SharedHost,
     target: CloseTarget,
 ) -> Result<ServerResponse, ProtocolError> {
+    close_captured_with_startup(host, target, None)
+}
+
+fn close_captured_with_startup(
+    host: &SharedHost,
+    target: CloseTarget,
+    mut startup: Option<capacity::Reservation>,
+) -> Result<ServerResponse, ProtocolError> {
     let chat_id = target.source.id;
     let handle = target.handle.clone();
     let source = target.source.clone();
@@ -6196,7 +6436,16 @@ pub(super) fn close_captured(
             ));
         };
         let current = record.current_session();
-        let closing = capacity::Reservation::removing(host, &mut state, &source, current.clone())?;
+        if startup
+            .as_ref()
+            .is_some_and(|reservation| !reservation.holds(&state, chat_id))
+        {
+            return Err(unavailable("The failed start lost its exact reservation"));
+        }
+        let closing = match startup.take() {
+            Some(startup) => startup,
+            None => capacity::Reservation::removing(host, &mut state, &source, current.clone())?,
+        };
         (closing, current)
     };
     super::agent_execution::preflight_retirement(host, &source).map_err(unavailable)?;

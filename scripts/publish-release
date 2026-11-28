@@ -7,6 +7,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(dirname -- "$SCRIPT_DIR")
 DIST_DIR=${CAGENTS_DIST_DIR:-"$ROOT_DIR/dist"}
 REPOSITORY=CarsonBurke/cagents
+source "$SCRIPT_DIR/release-github-tags.sh"
 TARGET=x86_64-unknown-linux-gnu
 VERSION=
 VERIFY_ONLY=false
@@ -82,7 +83,7 @@ checkout_git() (
     # A caller's Git routing must not redirect this checkout's tag checks.
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
         GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-    git -C "$ROOT_DIR" "$@"
+    GIT_NO_REPLACE_OBJECTS=1 git -C "$ROOT_DIR" "$@"
 )
 
 manifest_version() {
@@ -221,13 +222,12 @@ published_candidates() {
 
 # The releases before this one whose builds check for updates, oldest first,
 # as `TAG GENERATION` lines. Publication takes them from GitHub: a tag pushed
-# but never published is no one's build, and no bridge. Every one must be in
-# this checkout, where its keys and generation are read, but not necessarily
-# in this release's history: a release cut from a maintenance branch, as 0.2.3
-# was, has builds that read this one all the same. --verify-only, which works
-# offline, takes every earlier release tag here.
+# but never published is no one's build, and no bridge. Read each release's
+# keys and generation at its verified commit. Releases from maintenance
+# branches count too, as their builds read this one. Offline --verify-only
+# takes every earlier release tag here.
 EARLIER=()
-declare -A MACOS_READERS=()
+declare -A EARLIER_COMMITS=() MACOS_READERS=()
 if "$VERIFY_ONLY"; then
     candidates=$(checkout_git tag --list 'v[0-9]*') || fail 'cannot list the release tags here'
 else
@@ -239,11 +239,13 @@ fi
 while IFS=$'\t' read -r earlier apple_silicon; do
     [[ $earlier =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
     version_after "$VERSION" "${earlier#v}" || continue
-    checkout_git rev-parse --quiet --verify "refs/tags/$earlier^{commit}" >/dev/null \
+    earlier_commit=$(checkout_git rev-parse --quiet --verify "refs/tags/$earlier^{commit}") \
         || fail "the published $earlier is not in this checkout; fetch the release tags"
-    checkout_git cat-file -e "$earlier:src/update/release-keys.pub" 2>/dev/null || continue
-    earlier_generation=$(generation_at "$earlier")
+    if ! "$VERIFY_ONLY"; then check_published_tag_commit "$earlier" "$earlier_commit"; fi
+    checkout_git cat-file -e "$earlier_commit:src/update/release-keys.pub" 2>/dev/null || continue
+    earlier_generation=$(generation_at "$earlier_commit")
     EARLIER+=("$earlier $earlier_generation")
+    EARLIER_COMMITS[$earlier]=$earlier_commit
     if [[ $apple_silicon == true ]]; then MACOS_READERS[$earlier_generation]=$earlier; fi
 done < <(sort -uV <<< "$candidates")
 PREVIOUS_GENERATION=1
@@ -387,7 +389,7 @@ check_metadata() {
         ((${#readers[@]})) || fail "no release of generation $GENERATION or $((GENERATION - 1)) comes before $TAG here; fetch the release tags"
     fi
     for reader in "${readers[@]}"; do
-        tagged_signers "$reader" "$WORK_DIR/reader-signers" || fail "$reader trusts no release signing key"
+        tagged_signers "${EARLIER_COMMITS[$reader]}" "$WORK_DIR/reader-signers" || fail "$reader trusts no release signing key"
         verify_signature "$1/release-metadata.json" "$1/release-metadata.json.sig" "$WORK_DIR/reader-signers" \
             || fail "release-metadata.json.sig is not signed by a key $reader trusts, so its users could not update"
     done
@@ -509,7 +511,7 @@ check_bridge() {
     mapfile -t readers < <(tags_of_generation "$generation")
     ((${#readers[@]})) || fail "no release of generation $generation is found to check $bridge's metadata against"
     for reader in "${readers[@]}"; do
-        tagged_signers "$reader" "$WORK_DIR/bridge-signers" || fail "$reader trusts no release signing key"
+        tagged_signers "${EARLIER_COMMITS[$reader]}" "$WORK_DIR/bridge-signers" || fail "$reader trusts no release signing key"
         verify_signature "$directory/$name" "$directory/$name.sig" "$WORK_DIR/bridge-signers" \
             || fail "the bridge metadata $name is not signed by a key $reader trusts"
     done
@@ -721,19 +723,10 @@ if "$PUSH_TAG"; then
     checkout_git push --quiet origin "refs/tags/$TAG" || fail "cannot push $TAG to origin"
 fi
 check_remote_tag() {
-    local object kind sha depth=0
-    object=$(gh api --hostname github.com "repos/$REPOSITORY/git/ref/tags/$TAG")
-    sha=$(jq -er '.object.sha' <<< "$object")
-    kind=$(jq -er '.object.type' <<< "$object")
-    [[ $sha == "$TAG_OBJECT" ]] || fail "remote $TAG is not the identical local tag object"
-    while [[ $kind == tag ]]; do
-        ((depth += 1))
-        ((depth <= 16)) || fail "remote $TAG has an excessive annotated-tag chain"
-        object=$(gh api --hostname github.com "repos/$REPOSITORY/git/tags/$sha")
-        sha=$(jq -er '.object.sha' <<< "$object")
-        kind=$(jq -er '.object.type' <<< "$object")
-    done
-    [[ $kind == commit && $sha == "$SOURCE_COMMIT" ]] \
+    local remote
+    remote=$(github_release_tag "$TAG") || exit 1
+    [[ ${remote% *} == "$TAG_OBJECT" ]] || fail "remote $TAG is not the identical local tag object"
+    [[ ${remote#* } == "$SOURCE_COMMIT" ]] \
         || fail "remote $TAG does not resolve to the bundle source commit"
     [[ $(checkout_git rev-parse --verify "refs/tags/$TAG") == "$TAG_OBJECT" ]] \
         || fail 'local release tag changed during publication'

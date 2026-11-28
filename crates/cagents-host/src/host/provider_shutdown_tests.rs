@@ -250,6 +250,14 @@ fn record(session: chat::Session, handle: Handle) -> super::chat::Record {
     }
 }
 
+fn publish_restart_fixture(host: &SharedHost, session: &chat::Session) {
+    let handle = quiet_chat(&session.launch.recipe.working_directory);
+    host.lock()
+        .unwrap()
+        .chats
+        .insert(session.id, record(session.clone(), handle));
+}
+
 fn terminal(root: &Path) -> TerminalSession {
     let recipe = LaunchRecipe {
         program: "/bin/sh".into(),
@@ -1170,11 +1178,13 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
         .unwrap()
         .succeed(successor.id, session.id, None, |_| false)
         .unwrap();
+    publish_restart_fixture(&host, &unrelated);
     assert!(
-        !agent_execution::adopt_resumed(&host, &unrelated).unwrap(),
+        !agent_execution::follow_restart(&host, &unrelated),
         "a session outside the lineage adopts nothing"
     );
-    assert!(agent_execution::adopt_resumed(&host, &successor).unwrap());
+    publish_restart_fixture(&host, &successor);
+    assert!(agent_execution::follow_restart(&host, &successor));
     let registry = registry.lock().unwrap();
     let agent = registry.agent(accepted.agent.id).unwrap();
     assert!(!agent.closed);
@@ -1195,7 +1205,8 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
 
     // A successor given no work is only a reopening its card may give up:
     // ending it leaves the agent stopped, for the next resume to take over.
-    host.lock().unwrap().idle_adoptions.insert(successor.id);
+    let actor = host.lock().unwrap().remove_chat(successor.id).unwrap();
+    actor.handle.close().unwrap();
     agent_execution::retired(&host, &successor).unwrap();
     let agent = registry.lock().unwrap().agent(accepted.agent.id).unwrap();
     assert!(!agent.closed, "giving up a reopening keeps the agent");
@@ -1208,11 +1219,13 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
         .unwrap()
         .succeed(again.id, successor.id, None, |_| false)
         .unwrap();
-    assert!(agent_execution::adopt_resumed(&host, &again).unwrap());
+    publish_restart_fixture(&host, &again);
+    assert!(agent_execution::follow_restart(&host, &again));
 
     // Once given work, ending it ends the agent's process and the agent.
-    host.lock().unwrap().idle_adoptions.insert(again.id);
     agent_execution::given_work(&host, again.id);
+    let actor = host.lock().unwrap().remove_chat(again.id).unwrap();
+    actor.handle.close().unwrap();
     agent_execution::retired(&host, &again).unwrap();
     assert!(
         registry
@@ -1399,7 +1412,8 @@ fn a_chat_reopened_in_place_after_a_reboot_keeps_its_agent_and_pane() {
         proof: Some(current),
         ..session.clone()
     };
-    assert!(agent_execution::adopt_resumed(&host, &reopened).unwrap());
+    publish_restart_fixture(&host, &reopened);
+    assert!(agent_execution::follow_restart(&host, &reopened));
 
     let registry = agent_execution::registry(&host).unwrap();
     let registry = registry.lock().unwrap();
@@ -1421,7 +1435,7 @@ fn a_chat_reopened_in_place_after_a_reboot_keeps_its_agent_and_pane() {
     assert!(pane_opens(&registry, agent.id));
     drop(registry);
     assert!(
-        !agent_execution::adopt_resumed(&host, &reopened).unwrap(),
+        !agent_execution::follow_restart(&host, &reopened),
         "adopting the running process again changes nothing"
     );
 }
@@ -1541,7 +1555,8 @@ fn a_chat_reopened_in_place_after_a_recorded_stop_keeps_its_agent() {
     let mut state = HostState::new(restarted);
     state.install_model(registry);
     let host = Arc::new(state::HostLock::new(state));
-    assert!(agent_execution::adopt_resumed(&host, &reopened).unwrap());
+    publish_restart_fixture(&host, &reopened);
+    assert!(agent_execution::follow_restart(&host, &reopened));
     let registry = agent_execution::registry(&host).unwrap();
     assert_eq!(
         registry.lock().unwrap().agent(agent.id).unwrap().session,
@@ -1575,7 +1590,8 @@ fn a_chat_reopened_in_place_after_its_daemon_was_lost_keeps_its_agent() {
         proof: Some(restarted),
         ..session.clone()
     };
-    assert!(agent_execution::adopt_resumed(&host, &reopened).unwrap());
+    publish_restart_fixture(&host, &reopened);
+    assert!(agent_execution::follow_restart(&host, &reopened));
 
     let registry = agent_execution::registry(&host).unwrap();
     let registry = registry.lock().unwrap();
@@ -1623,7 +1639,8 @@ fn a_retained_provider_from_an_earlier_daemon_keeps_its_agent() {
         native_continuity: chat::NativeContinuity::ReconnectOnly,
         ..session.clone()
     };
-    assert!(agent_execution::adopt_resumed(&host, &reopened).is_err());
+    publish_restart_fixture(&host, &reopened);
+    assert!(!agent_execution::follow_restart(&host, &reopened));
 
     let registry = agent_execution::registry(&host).unwrap();
     let registry = registry.lock().unwrap();
@@ -1711,11 +1728,70 @@ fn a_send_to_a_restarted_chat_lets_its_agent_follow() {
     );
     send_from_window(&host, reopened.id).unwrap();
     let registry = agent_execution::registry(&host).unwrap();
+    assert!(host.lock().unwrap().idle_adoptions.contains(&reopened.id));
     assert_eq!(
         registry.lock().unwrap().agent(agent.id).unwrap().session,
         Some(HostedSession::Chat(reopened))
     );
     handle.close().unwrap();
+}
+
+#[test]
+fn a_restart_closed_before_adoption_keeps_the_previous_binding() {
+    use crate::{
+        agent_execution::HostedSession,
+        terminal_ipc::{ClientRequest, ServerResponse},
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let (host, agent, previous, reopened, handle) = restarted_beside_its_agent(
+        directory.path(),
+        crate::agent::Provider::Antigravity,
+        chat::NativeContinuity::ReconnectOnly,
+        true,
+    );
+    let capture = || {
+        agent_execution::RestartAttachment::capture(
+            &host.lock().unwrap(),
+            &reopened,
+            Some(17),
+            None,
+        )
+        .unwrap()
+    };
+    let reserved = capture();
+    // Paired terminal close first reserves the native actor while it is live.
+    host.lock()
+        .unwrap()
+        .chat_spawning
+        .insert(reopened.id, reopened.clone());
+    assert!(handle.owns_work());
+    assert!(!reserved.follow(&host));
+    assert!(host.lock().unwrap().clear_chat_reservation(&reopened));
+
+    let restart = capture();
+    // Close wins the dispatch gate after the send has captured its candidate.
+    let result = super::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatClose {
+            chat_id: reopened.id,
+        },
+    )
+    .unwrap();
+    assert!(matches!(result, ServerResponse::ChatClosed { .. }));
+    assert!(handle.is_completed());
+    assert!(!restart.follow(&host));
+    let refused = send_from_window(&host, reopened.id).unwrap_err();
+    assert_eq!(refused.message, chat::failure::delivery::DETACHED_REQUEST);
+
+    let registry = agent_execution::registry(&host).unwrap();
+    let registry = registry.lock().unwrap();
+    assert_eq!(
+        registry.agent(agent.id).unwrap().session,
+        Some(HostedSession::Chat(previous))
+    );
+    assert!(!registry.agent_process_ended(agent.id).unwrap());
+    assert!(!host.lock().unwrap().idle_adoptions.contains(&reopened.id));
 }
 
 #[test]

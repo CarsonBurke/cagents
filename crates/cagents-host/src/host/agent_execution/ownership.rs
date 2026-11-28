@@ -17,7 +17,7 @@ pub(in crate::host) enum Reconciliation {
 
 pub(in crate::host) fn interactive(
     host: &SharedHost,
-    client: super::super::state::ClientId,
+    client: ClientId,
     request: ClientRequest,
     apply: impl FnOnce(ClientRequest) -> Result<ServerResponse, ProtocolError>,
 ) -> Result<ServerResponse, ProtocolError> {
@@ -82,7 +82,7 @@ pub(in crate::host) fn interactive(
     // ended. Adoption proves that again under the agent's gate, so a window
     // attached to the restart tries once before being refused.
     if claims && let Some(successor) = running_successor(host, client, &agent, id) {
-        follow_restart(host, &successor);
+        successor.follow(host);
     }
     let gate = agent_gate(host, agent.id);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -139,21 +139,22 @@ pub(in crate::host) fn interactive(
 /// to it, when `agent` is bound to an earlier one under the same ID.
 fn running_successor(
     host: &SharedHost,
-    client: super::super::state::ClientId,
+    client: ClientId,
     agent: &Agent,
     id: TerminalId,
-) -> Option<chat::Session> {
+) -> Option<RestartAttachment<'static>> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let record = state.chats.get(&id)?;
     let running = HostedSession::Chat(record.session.clone());
-    (record.subscribers.contains_key(&client)
-        && record.session.proof.as_ref() == Some(state.proof())
-        && record.provider_running()
-        && agent
-            .session
-            .as_ref()
-            .is_some_and(|bound| bound.id() == id && !bound.same_process(&running)))
-    .then(|| record.session.clone())
+    if agent
+        .session
+        .as_ref()
+        .is_some_and(|bound| bound.id() == id && !bound.same_process(&running))
+    {
+        RestartAttachment::capture(&state, &record.session, Some(client), None)
+    } else {
+        None
+    }
 }
 
 /// Reconcile only the exact finished firing inspected by the scheduler. A

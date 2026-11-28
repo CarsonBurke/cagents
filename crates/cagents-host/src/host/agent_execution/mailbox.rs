@@ -181,6 +181,12 @@ pub(in crate::host) fn post(
 /// which must see every prompt its readiness check admitted. `None`, without
 /// running it, once the daemon no longer takes work.
 pub(super) fn with_control<T>(host: &SharedHost, work: impl FnOnce() -> T) -> Option<T> {
+    with_open_control(host, || (!defers_for_update(host)).then(work)).flatten()
+}
+
+/// Finishes already admitted work under the checkpoint barrier while the
+/// daemon still serves, including when the update fence defers new starts.
+pub(super) fn with_open_control<T>(host: &SharedHost, work: impl FnOnce() -> T) -> Option<T> {
     let gate = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -188,9 +194,6 @@ pub(super) fn with_control<T>(host: &SharedHost, work: impl FnOnce() -> T) -> Op
         .clone();
     let _control = gate.shared();
     crate::host::client::ensure_control_open(host).ok()?;
-    if defers_for_update(host) {
-        return None;
-    }
     Some(work())
 }
 

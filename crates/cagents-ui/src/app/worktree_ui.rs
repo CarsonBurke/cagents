@@ -130,6 +130,18 @@ struct CanonicalRoots {
     resolutions: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct PassiveWorktreeOwners {
+    request: u64,
+    project: ProjectId,
+    repository_generation: u64,
+    active: PathBuf,
+    view_generation: u64,
+    model: uuid::Uuid,
+    owners_revision: u64,
+    aliases: Option<HashMap<PathBuf, Option<PathBuf>>>,
+}
+
 impl KnownWorktreeRoots {
     /// Adds `root`, returning whether it was new.
     pub(super) fn insert(&mut self, root: PathBuf) -> bool {
@@ -185,6 +197,15 @@ impl KnownWorktreeRoots {
     /// unresolved that `rows` lists.
     fn resolve_new(&mut self, rows: &WorktreePathIndex) {
         let remote = crate::device::is_remote();
+        self.resolve_new_with(rows, remote, &|path| resolve_local_alias(path, remote));
+    }
+
+    fn resolve_new_with(
+        &mut self,
+        rows: &WorktreePathIndex,
+        remote: bool,
+        resolve: &impl Fn(&Path) -> Option<PathBuf>,
+    ) {
         let canonical = &mut self.canonical;
         if canonical.remote != remote {
             *canonical = CanonicalRoots {
@@ -193,13 +214,6 @@ impl KnownWorktreeRoots {
                 ..CanonicalRoots::default()
             };
         }
-        let resolve = |root: &Path| {
-            if remote {
-                Some(root.to_owned())
-            } else {
-                root.canonicalize().ok()
-            }
-        };
         for root in std::mem::take(&mut canonical.pending) {
             #[cfg(test)]
             {
@@ -242,6 +256,26 @@ impl KnownWorktreeRoots {
         canonical.listed = listed;
     }
 
+    fn add_unresolved_listed_paths(&self, rows: &WorktreePathIndex, paths: &mut HashSet<PathBuf>) {
+        let canonical = &self.canonical;
+        if canonical.remote {
+            paths.extend(self.roots.iter().cloned());
+            return;
+        }
+        paths.extend(canonical.pending.iter().cloned());
+        if canonical.checked_rows == Some(rows.generation()) {
+            paths.extend(canonical.listed.iter().cloned());
+        } else {
+            paths.extend(
+                canonical
+                    .unresolved
+                    .iter()
+                    .filter(|root| rows.lists(root))
+                    .cloned(),
+            );
+        }
+    }
+
     /// The known root nearest above `directory`, whose canonical form is
     /// `resolved` when it could be resolved. Of two aliases of that root, the
     /// one `listed` is preferred.
@@ -270,6 +304,14 @@ impl KnownWorktreeRoots {
                 by_form(ancestor).or_else(|| self.roots.get(ancestor).map(PathBuf::as_path))
             }),
         }
+    }
+}
+
+fn resolve_local_alias(path: &Path, remote: bool) -> Option<PathBuf> {
+    if remote {
+        Some(path.to_owned())
+    } else {
+        path.canonicalize().ok()
     }
 }
 
@@ -921,6 +963,13 @@ impl Cagents {
     /// resolves only the directories of open panes and `selected`, not every
     /// worktree the window has known.
     pub(super) fn refresh_worktree_owners(&mut self, selected: Option<&Path>) -> Option<PathBuf> {
+        self.refresh_known_worktree_roots();
+        self.known_worktree_roots.resolve_new(&self.worktree_paths);
+        let remote = crate::device::is_remote();
+        self.apply_worktree_owners(selected, |path| resolve_local_alias(path, remote))
+    }
+
+    fn refresh_known_worktree_roots(&mut self) {
         // Deleted worktree rows disappear from navigation, not from ownership.
         // Otherwise a surviving nested session would fall into its parent repo.
         self.known_worktree_roots
@@ -948,16 +997,17 @@ impl Cagents {
                     }),
             );
         self.refresh_worktree_paths();
-        self.known_worktree_roots.resolve_new(&self.worktree_paths);
+    }
+
+    fn apply_worktree_owners(
+        &mut self,
+        selected: Option<&Path>,
+        alias: impl Fn(&Path) -> Option<PathBuf>,
+    ) -> Option<PathBuf> {
         let index = &self.worktree_paths;
         let known = &self.known_worktree_roots;
-        let remote = crate::device::is_remote();
         let resolve = |directory: &Path| {
-            let resolved = if remote {
-                Some(directory.to_path_buf())
-            } else {
-                directory.canonicalize().ok()
-            };
+            let resolved = alias(directory);
             known
                 .owner(directory, resolved.as_deref(), |root| index.lists(root))
                 .map(Path::to_path_buf)
@@ -987,6 +1037,125 @@ impl Cagents {
             self.worktree_owners = owners.into();
         }
         selected.map(resolve)
+    }
+
+    fn passive_ownership_paths(&self, active: &Path) -> HashSet<PathBuf> {
+        let mut paths = HashSet::from([active.to_owned()]);
+        paths.extend(
+            self.durable
+                .cards
+                .iter()
+                .filter(|card| {
+                    card.existence.is_open() && !self.durable.card_scopes.contains_key(&card.id)
+                })
+                .filter_map(|card| card_directory(card).map(Path::to_path_buf)),
+        );
+        self.known_worktree_roots
+            .add_unresolved_listed_paths(&self.worktree_paths, &mut paths);
+        paths
+    }
+
+    /// Passive repository reloads keep the current view while reading aliases.
+    /// Explicit selection still resolves a scope before placing any new panes.
+    pub(super) fn read_passive_owners(
+        &mut self,
+        project: ProjectId,
+        repository_generation: u64,
+        active: PathBuf,
+    ) -> Task<Message> {
+        if crate::device::is_remote() {
+            return self.select_worktree(active, false);
+        }
+        self.refresh_known_worktree_roots();
+        let paths = self.passive_ownership_paths(&active);
+        let request = crate::revision::next_revision();
+        self.channel_ui.pending_worktree_owners = Some(request);
+        let view_generation = self.workspace_view_generation;
+        let model = self.workspace_model.identity;
+        let owners_revision = crate::revision::Revisioned::revision(&self.worktree_owners);
+        cosmic::task::future(async move {
+            let aliases = tokio::task::spawn_blocking(move || {
+                paths
+                    .into_iter()
+                    .map(|path| {
+                        let alias = path.canonicalize().ok();
+                        (path, alias)
+                    })
+                    .collect()
+            })
+            .await;
+            Message::PassiveWorktreeOwners(Box::new(PassiveWorktreeOwners {
+                request,
+                project,
+                repository_generation,
+                active,
+                view_generation,
+                model,
+                owners_revision,
+                aliases: aliases.ok(),
+            }))
+        })
+    }
+
+    pub(super) fn apply_passive_owners(&mut self, read: PassiveWorktreeOwners) -> Task<Message> {
+        if self.channel_ui.pending_worktree_owners != Some(read.request) {
+            return Task::none();
+        }
+        self.channel_ui.pending_worktree_owners = None;
+        let Some((generation, aliases)) = self
+            .repository_generations
+            .get(&read.project)
+            .copied()
+            .zip(read.aliases)
+        else {
+            return self.recover_strip_adoption();
+        };
+        if self.workspace_view_generation != read.view_generation
+            || self.workspace_model.identity != read.model
+            || self.durable.active_channel.is_some()
+            || self.active_workspace.as_ref() != Some(&read.active)
+            || !self.project_owns_active_scope(read.project, &read.active)
+            || crate::device::is_remote()
+        {
+            return self.recover_strip_adoption();
+        }
+        if generation != read.repository_generation {
+            return self.read_passive_owners(read.project, generation, read.active);
+        }
+        self.refresh_known_worktree_roots();
+        if read.owners_revision != crate::revision::Revisioned::revision(&self.worktree_owners)
+            || self
+                .passive_ownership_paths(&read.active)
+                .iter()
+                .any(|path| !aliases.contains_key(path))
+        {
+            // The owners changed, or a pane or root appeared during the read.
+            return self.read_passive_owners(read.project, read.repository_generation, read.active);
+        }
+        let local_alias = |path: &Path| aliases.get(path).cloned().flatten();
+        self.known_worktree_roots
+            .resolve_new_with(&self.worktree_paths, false, &local_alias);
+        let active = self
+            .apply_worktree_owners(Some(&read.active), local_alias)
+            .expect("selected scope");
+        let protected = active == read.active
+            && aliases
+                .get(&read.active)
+                .and_then(Option::as_deref)
+                .is_some_and(|physical| self.worktree_protections.protects_path(&active, physical));
+        let task = self
+            .show_resolved_worktree(active, false, DurableChange::Content, protected)
+            .1;
+        self.adopt_strip_cards();
+        task
+    }
+
+    fn recover_strip_adoption(&mut self) -> Task<Message> {
+        if self.channel_ui.strip_adoption_pending {
+            self.refresh_worktree_owners(None);
+            self.adopt_strip_cards();
+        }
+        Task::none()
     }
 
     /// Rebuilds the index of the paths Projects lists, and places each
@@ -1258,7 +1427,17 @@ impl Cagents {
         let path = self
             .refresh_worktree_owners(Some(&path))
             .expect("selected scope");
-        if let Err(error) = self.worktree_protections.protect_next(&path) {
+        self.show_resolved_worktree(path, create_if_empty, change, false)
+    }
+
+    fn show_resolved_worktree(
+        &mut self,
+        path: PathBuf,
+        create_if_empty: bool,
+        change: DurableChange,
+        protected: bool,
+    ) -> (bool, Task<Message>) {
+        if !protected && let Err(error) = self.worktree_protections.protect_next(&path) {
             self.status = Some(TransientNotice::warning(format!(
                 "Cannot open this worktree yet: {error}"
             )));
@@ -2786,6 +2965,70 @@ mod tests {
         assert_eq!(app.card_state(shell.id).unwrap().kind, shell.kind);
         let _ = app.select_worktree(alias, false);
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![editor.id]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_passive_owner_read_reconciles_aliases_and_cannot_replace_a_new_selection() {
+        use iced::futures::StreamExt;
+
+        async fn result(task: Task<Message>) -> Message {
+            let mut stream = iced::runtime::task::into_stream(task).unwrap();
+            match stream.next().await {
+                Some(iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::PassiveWorktreeOwners(_),
+                ))) => message,
+                _ => panic!("the passive worktree owner read did not complete"),
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap().join("repo");
+        let nested = root.join("linked");
+        std::fs::create_dir_all(nested.join("src")).unwrap();
+        let alias = directory.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let shell = terminal(alias.join("linked/src").to_str().unwrap());
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        Arc::make_mut(&mut app.durable).cards = vec![shell.clone()].into();
+        register_worktrees(&mut app, &[root.to_str().unwrap()]);
+        drop(app.select_worktree(root.clone(), false));
+        assert_eq!(app.worktree_owners[&shell.id], root);
+
+        // The passive result arrives after the project gains a linked row.
+        register_worktrees(
+            &mut app,
+            &[root.to_str().unwrap(), nested.to_str().unwrap()],
+        );
+        let project = app.sidebar_model.projects[0].id;
+        app.repository_generations.insert(project, 1);
+        let read = app.read_passive_owners(project, 1, root.clone());
+        assert_eq!(app.worktree_owners[&shell.id], root);
+        app.channel_ui.strip_adoption_pending = true;
+        app.adopt_strip_cards();
+        assert!(app.channel_ui.strip_adoption_pending);
+        let completion = result(read).await;
+        drop(app.update(completion));
+        assert_eq!(app.worktree_owners[&shell.id], nested);
+        assert_eq!(app.card_state(shell.id).unwrap().kind, shell.kind);
+        assert!(app.channel_ui.pending_worktree_owners.is_none());
+
+        let read = app.read_passive_owners(project, 1, root);
+        drop(app.select_worktree(nested.clone(), false));
+        let completion = result(read).await;
+        drop(app.update(completion));
+        assert_eq!(app.active_workspace.as_ref(), Some(&nested));
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![shell.id]);
+
+        let read = app.read_passive_owners(project, 1, nested);
+        app.channel_ui.strip_adoption_pending = true;
+        let Message::PassiveWorktreeOwners(mut failed) = result(read).await else {
+            unreachable!();
+        };
+        failed.aliases = None;
+        drop(app.update(Message::PassiveWorktreeOwners(failed)));
+        assert!(app.channel_ui.pending_worktree_owners.is_none());
+        assert!(!app.channel_ui.strip_adoption_pending);
     }
 
     /// A root is resolved once, when it becomes known. One that did not

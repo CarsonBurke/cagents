@@ -462,6 +462,14 @@ name, not only by terminal id, because a terminal returned from a conversation
 appends to its predecessor's transcript. It removes nothing when the daemon
 cannot be asked.
 
+Retry and Restart save the previous attempt's log claims in the same
+transaction that replaces its terminal ID. The claims use archived terminal
+records in a closed workspace reserved for transcript pruning. Older builds
+recognize those records, so the logs stay at their original paths and remain
+subject to the same retention limits after a downgrade. Each window converts
+claims from intermediate builds when it opens its store. Startup pruning also
+attempts to convert claims in other windows' stores.
+
 ## Provider history index
 
 The daemon keeps a persistent index per provider transcript file in its data

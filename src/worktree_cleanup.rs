@@ -731,6 +731,17 @@ impl WindowProtections {
         }
         Ok(())
     }
+
+    /// A physical path read by a worker is already covered by the retained
+    /// pathname lease. No directory or lock needs to be reopened.
+    #[cfg(feature = "ui")]
+    pub fn protects_path(&self, directory: &Path, physical: &Path) -> bool {
+        self.resolved
+            .get(directory)
+            .is_some_and(|held| held == physical)
+            && self.directories.contains_key(physical)
+    }
+
     pub fn sync(&mut self, directories: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
         if !crate::instance::window_is_initialized() {
             return Ok(());

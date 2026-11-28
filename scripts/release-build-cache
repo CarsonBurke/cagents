@@ -48,7 +48,14 @@ reclaim_release_runs() (
 # files that differ from the previous build, keeping unchanged path crates
 # fresh for Cargo. Only automatic notes need the caller's history and tags.
 checkout_release_source() (
-    local repository=$1 commit=$2 object_format
+    local repository=$1 commit=$2 object_format git_variables variable
+    # Git hooks can export repository-local settings such as GIT_INDEX_FILE.
+    # Explicit --git-dir and --work-tree do not isolate those settings.
+    git_variables=$(git rev-parse --local-env-vars)
+    while IFS= read -r variable; do
+        unset -v "$variable"
+    done <<< "$git_variables"
+
     source_git() {
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
             git -c core.hooksPath=/dev/null -c core.autocrlf=false -c gc.autoDetach=false \

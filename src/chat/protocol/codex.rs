@@ -547,6 +547,7 @@ fn create_inner(
             subagent_waiting: false,
             subagent_detail: String::new(),
             unloaded_notice_pending: false,
+            initializing: false,
             ready: false,
             attached: false,
             direct_input: false,
@@ -935,6 +936,8 @@ struct Codex {
     subagent_detail: String,
     /// A catalog notice is still in the projection after promoting this child.
     unloaded_notice_pending: bool,
+    /// This connection's first attachment and skills catalog are pending.
+    initializing: bool,
     ready: bool,
     attached: bool,
     direct_input: bool,
@@ -1741,6 +1744,7 @@ impl Codex {
                 .values()
                 .any(|pending| matches!(pending, Pending::Skills))
         {
+            self.initializing = false;
             self.ready = true;
             self.model_events(step);
             step.events.push(Event::Ready(true));
@@ -2796,11 +2800,16 @@ impl Adapter for Codex {
     }
     fn initialize(&mut self) -> Result<Step, String> {
         let mut step = Step::default();
+        self.initializing = true;
         self.ready = false;
         self.attached = false;
         self.call(&mut step, "initialize", json!({"clientInfo":{"name":"cagents","title":"cagents native chat","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}), Pending::Initialize)?;
         Ok(step)
     }
+    fn initialization_pending(&self) -> bool {
+        self.initializing
+    }
+
     fn command(&mut self, command: Command) -> Result<Step, String> {
         let mut step = Step::default();
         if !self.ready {

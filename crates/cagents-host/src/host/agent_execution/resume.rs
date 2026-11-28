@@ -19,7 +19,7 @@ use crate::{
         resume::{Resumed, Scope, Stopped, StoppedSessions},
     },
     chat::{self, Session},
-    model::{BootId, ChannelId, TerminalId},
+    model::{AgentId, BootId, ChannelId, TerminalId},
     terminal_ipc::{ClientRequest, ProtocolError, ServerResponse},
 };
 use std::{
@@ -33,10 +33,6 @@ use std::{
 /// The request holds the daemon's shared control admission meanwhile, so
 /// this stays short: an update asked for then waits for no more than this.
 const SETTLE: Duration = Duration::from_secs(5);
-
-/// The boot pass can wait longer for a paired provider, outside control
-/// admission, before taking it again to open the terminal.
-const BOOT_PAIR_SETTLE: Duration = Duration::from_secs(25);
 
 /// Who asks for a conversation to reopen, which decides what proves its
 /// earlier process can no longer write it.
@@ -368,7 +364,7 @@ pub(super) fn resume(
     authority: &Authority,
     handle: &str,
 ) -> Result<Resumed, String> {
-    resume_as(host, authority, handle, Basis::Explicit)
+    resume_as(host, authority, handle, Basis::Explicit).map(|(resumed, _)| resumed)
 }
 
 fn resume_as(
@@ -376,7 +372,7 @@ fn resume_as(
     authority: &Authority,
     handle: &str,
     basis: Basis,
-) -> Result<Resumed, String> {
+) -> Result<(Resumed, Option<BootStart>), String> {
     let (origin, _) = caller(host, authority)?;
     let listing = directory::list(
         host,
@@ -403,32 +399,39 @@ fn resume_as(
         |id| may_resume(&origin, open_agent(&agents, id)),
     )? {
         Resolved::Running(member) => {
-            let repaired = retry_codex_pair(host, &registry, &origin, &agents, member)?;
+            let repaired = if basis == Basis::Boot {
+                None
+            } else {
+                retry_codex_pair(host, &registry, &origin, &agents, member)?
+            };
             let id = member.session.id;
-            return Ok(Resumed {
-                stopped: repaired.as_ref().map_or(id, |(stopped, _)| *stopped),
-                session: id,
-                provider: member
-                    .session
-                    .provider
-                    .ok_or("That session runs no provider")?,
-                title: member.session.title.clone(),
-                agent: registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .agent_for_session(id)?
-                    .filter(|agent| !agent.closed)
-                    .map(|agent| agent.id),
-                already_running: true,
-                starting: repaired
-                    .as_ref()
-                    .is_some_and(|(_, reopened)| reopened.starting == Some(true)),
-                note: repaired.and_then(|(_, reopened)| {
-                    reopened.note.or_else(|| {
-                        (basis != Basis::Boot).then(|| "Reopened its paired terminal.".into())
-                    })
-                }),
-            });
+            return Ok((
+                Resumed {
+                    stopped: repaired.as_ref().map_or(id, |(stopped, _)| *stopped),
+                    session: id,
+                    provider: member
+                        .session
+                        .provider
+                        .ok_or("That session runs no provider")?,
+                    title: member.session.title.clone(),
+                    agent: registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .agent_for_session(id)?
+                        .filter(|agent| !agent.closed)
+                        .map(|agent| agent.id),
+                    already_running: true,
+                    starting: repaired
+                        .as_ref()
+                        .is_some_and(|(_, reopened)| reopened.starting == Some(true)),
+                    note: repaired.and_then(|(_, reopened)| {
+                        reopened
+                            .note
+                            .or_else(|| Some("Reopened its paired terminal.".into()))
+                    }),
+                },
+                None,
+            ));
         }
         Resolved::Stopped(id, title) => (id, title),
     };
@@ -454,16 +457,19 @@ fn resume_as(
             .get(&id)
             .map(|record| record.session.launch.provider);
         return match session {
-            Some(provider) => Ok(Resumed {
-                stopped: id,
-                session: id,
-                provider,
-                title,
-                agent: agent.map(|agent| agent.id),
-                already_running: true,
-                starting: false,
-                note: None,
-            }),
+            Some(provider) => Ok((
+                Resumed {
+                    stopped: id,
+                    session: id,
+                    provider,
+                    title,
+                    agent: agent.map(|agent| agent.id),
+                    already_running: true,
+                    starting: false,
+                    note: None,
+                },
+                None,
+            )),
             None => Err(format!(
                 "Session {id} has no saved conversation to resume; it may have been closed"
             )),
@@ -475,38 +481,63 @@ fn resume_as(
     let reopened = reopen(host, &source, basis)?;
     drop(starting_gate);
     let started = reopened.session;
-    let starting = match reopened.starting {
-        Some(starting) => starting,
-        None => settle(host, &started)?,
-    };
-    let bound = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_for_session(started.id)?
-        .filter(|agent| !agent.closed);
-    let note = reopened.note.or_else(|| match (&agent, &bound) {
-        (Some(agent), None) => Some(format!(
-            "Its agent {} did not take the reopened conversation over, so prompts for that agent still cannot reach it",
-            agent.id
-        )),
-        _ => None,
-    });
-    Ok(Resumed {
+    let mut resumed = Resumed {
         stopped: id,
         session: started.id,
         provider: started.launch.provider,
         title,
-        agent: bound.map(|agent| agent.id),
-        already_running: false,
-        starting,
-        note,
-    })
+        agent: None,
+        already_running: basis == Basis::Boot && reopened.boot.is_none(),
+        starting: reopened.starting.unwrap_or(false),
+        note: reopened.note,
+    };
+    // Once a boot start owns a worker, deliver its receipt before reading
+    // reporting data. A registry error cannot release its startup admission.
+    if let Some(boot) = reopened.boot {
+        return Ok((resumed, Some(boot)));
+    }
+    if reopened.starting.is_none() {
+        resumed.starting = settle(host, &started)?;
+    }
+    describe_agent_binding(
+        &registry,
+        &mut resumed,
+        agent.as_ref().map(|agent| agent.id),
+    )?;
+    Ok((resumed, None))
+}
+
+fn describe_agent_binding(
+    registry: &super::SharedRegistry,
+    resumed: &mut Resumed,
+    expected: Option<AgentId>,
+) -> Result<(), String> {
+    let bound = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(resumed.session)?
+        .filter(|agent| !agent.closed);
+    resumed.agent = bound.map(|agent| agent.id);
+    if let Some(id) = expected.filter(|_| resumed.agent.is_none()) {
+        resumed.note.get_or_insert_with(|| format!(
+            "Its agent {id} did not take the reopened conversation over, so prompts for that agent still cannot reach it"
+        ));
+    }
+    Ok(())
 }
 
 pub(super) struct Reopened {
     pub(super) session: Session,
     pub(super) note: Option<String>,
     starting: Option<bool>,
+    boot: Option<BootStart>,
+}
+
+struct BootStart {
+    provider: super::super::chat::BootProvider,
+    /// A retained or paired start must confirm before the saved pane moves.
+    recovery: Session,
+    paired: bool,
 }
 
 /// Reopens `source`'s conversation as its pane would, and moves the pane
@@ -616,6 +647,27 @@ pub(super) fn reopen(
             start.launch.recipe.working_directory.display()
         ));
     }
+    if basis == Basis::Boot {
+        use super::super::chat::BootProvider;
+        let (session, provider) =
+            super::super::chat::start_for_boot_resume(host, EXECUTION_CLIENT, start, codex_pair)
+                .map_err(|error| error.message)?;
+        let keeps_source = codex_pair || matches!(provider, Some(BootProvider::Confirming(_)));
+        if !keeps_source {
+            save_pane(host, &registry, source, &session);
+        }
+        let boot = provider.map(|provider| BootStart {
+            provider,
+            recovery: if keeps_source { source } else { &session }.clone(),
+            paired: codex_pair,
+        });
+        return Ok(Reopened {
+            session,
+            note: None,
+            starting: Some(boot.is_some()),
+            boot,
+        });
+    }
     let response = if codex_pair {
         // Keep the original pane and agent binding until both views attach
         // so a temporary terminal failure can reuse this same provider.
@@ -643,6 +695,7 @@ pub(super) fn reopen(
         session: started,
         note: None,
         starting: None,
+        boot: None,
     })
 }
 
@@ -739,10 +792,23 @@ fn finish_codex_pair(
     started: Session,
 ) -> Result<Reopened, String> {
     let starting = settle(host, &started)?;
+    Ok(attach_codex_pair(
+        host, registry, source, started, None, starting,
+    ))
+}
+
+fn attach_codex_pair(
+    host: &SharedHost,
+    registry: &super::SharedRegistry,
+    source: &Session,
+    started: Session,
+    expected: Option<&chat::runtime::Handle>,
+    starting: bool,
+) -> Reopened {
     let paired = if starting {
         Err("The provider is still starting".into())
     } else {
-        super::super::chat::reopen_codex_terminal(host, EXECUTION_CLIENT, &started)
+        super::super::chat::reopen_codex_terminal(host, EXECUTION_CLIENT, &started, expected)
             .map_err(|error| error.message)
     };
     let (session, note) = match paired {
@@ -759,11 +825,12 @@ fn finish_codex_pair(
             )),
         ),
     };
-    Ok(Reopened {
+    Reopened {
         session,
         note,
         starting: Some(starting),
-    })
+        boot: None,
+    }
 }
 
 fn save_pane(
@@ -822,20 +889,15 @@ fn has_managed_console(session: &Session) -> bool {
         .is_some_and(|terminal| crate::agent_execution::console_agent(&terminal.launch).is_some())
 }
 
+const READ_ONLY_RESUME: &str = "The conversation is only available as saved history. Restore its working directory before resuming the provider";
+
 /// Waits a bounded time for the provider `started` runs to be ready, and
 /// fails with its reason when it stops instead. Returns whether it is still
 /// starting.
 fn settle(host: &SharedHost, started: &Session) -> Result<bool, String> {
-    settle_for(host, started.id, started.launch.provider, SETTLE)
-}
-
-fn settle_for(
-    host: &SharedHost,
-    session: TerminalId,
-    provider: crate::agent::Provider,
-    budget: Duration,
-) -> Result<bool, String> {
-    let deadline = Instant::now() + budget;
+    let session = started.id;
+    let provider = started.launch.provider;
+    let deadline = Instant::now() + SETTLE;
     loop {
         let handle = host
             .lock()
@@ -847,7 +909,7 @@ fn settle_for(
             return Err("The reopened conversation stopped as soon as it started".into());
         };
         if handle.is_read_only_history() {
-            return Err("The conversation is only available as saved history. Restore its working directory before resuming the provider".into());
+            return Err(READ_ONLY_RESUME.into());
         }
         if handle.is_completed() {
             return Err(match handle.failure() {
@@ -1219,9 +1281,14 @@ pub(super) fn resume_once_per_boot(
         record();
         return AfterBoot::Off;
     }
-    let pass = pass(host);
-    if !pass.interrupted {
-        record();
+    let mut pass = pass(host);
+    if !pass.interrupted
+        && host
+            .upgrade()
+            .and_then(|host| mailbox::with_open_control(&host, record))
+            .is_none()
+    {
+        pass.interrupted = true;
     }
     AfterBoot::Ran(pass)
 }
@@ -1262,6 +1329,7 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
         left: in_app,
         ..Pass::default()
     };
+    let mut pending = Vec::new();
     for stopped in found.sessions {
         let Some(host) = host.upgrade() else {
             pass.interrupted = true;
@@ -1298,45 +1366,15 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
             break;
         };
         match outcome {
-            Ok(mut resumed) => {
-                if resumed.starting && will_reopen_codex_terminal(&source) == Ok(true) {
-                    // Provider startup can outlast a control request. Wait
-                    // without holding admission, then finish the same pair.
-                    let deferred = match settle_for(
-                        &host,
-                        resumed.session,
-                        resumed.provider,
-                        BOOT_PAIR_SETTLE,
-                    ) {
-                        Ok(false) => mailbox::with_control(&host, || {
-                            finish_boot_codex_pair(&host, &source, &resumed).map(Some)
-                        }),
-                        Ok(true) => Some(Ok(None)),
-                        Err(reason) => Some(Err(reason)),
-                    };
-                    match deferred {
-                        Some(Ok(Some(finished))) => resumed = finished,
-                        Some(Ok(None)) => {}
-                        None => {
-                            pass.interrupted = true;
-                            break;
-                        }
-                        Some(Err(_)) if open_for_work(&host).is_err() => {
-                            pass.interrupted = true;
-                            break;
-                        }
-                        Some(Err(reason)) => {
-                            announce_failure(&host, &source, &stopped, &reason);
-                            pass.failed.push((stopped, reason));
-                            continue;
-                        }
-                    }
-                }
-                if let Some(note) = &resumed.note {
-                    tracing::warn!(session = %stopped.id, %note, "resume after boot needs attention");
-                }
-                tracing::info!(session = %stopped.id, running = %resumed.session, "resumed now that this computer started");
-                pass.resumed.push(resumed);
+            Ok((resumed, Some(start))) => {
+                pending.push(PendingBoot {
+                    stopped,
+                    resumed,
+                    start,
+                });
+            }
+            Ok((_, None)) => {
+                tracing::info!(session = %stopped.id, "not resumed: another action reopened it");
             }
             // Not this session's failure: the next daemon of this boot
             // tries again.
@@ -1355,6 +1393,22 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
             }
         }
     }
+    // A canceled update can leave this daemon serving. Keep responsibility
+    // for the workers it published even if admission paused further starts.
+    while !pending.is_empty() {
+        let Some(host) = host.upgrade().filter(|host| {
+            !crate::daemon::termination_requested()
+                && crate::host::client::ensure_control_open(host).is_ok()
+        }) else {
+            pass.interrupted = true;
+            break;
+        };
+        pending.retain_mut(|pending| !pending.settle(&host, &mut pass));
+        drop(host);
+        if !pending.is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     if !pass.interrupted
         && let Some(host) = host.upgrade()
     {
@@ -1363,29 +1417,152 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
     pass
 }
 
+struct PendingBoot {
+    stopped: Stopped,
+    resumed: Resumed,
+    start: BootStart,
+}
+
+impl PendingBoot {
+    /// Returns true when this attempt no longer needs observation.
+    fn settle(&mut self, host: &SharedHost, pass: &mut Pass) -> bool {
+        use super::super::chat::BootProvider;
+        let outcome = match &mut self.start.provider {
+            BootProvider::Confirming(start) => {
+                let Some(ready) = start.status(host) else {
+                    return false;
+                };
+                let Some(outcome) = mailbox::with_open_control(host, || {
+                    finish_boot_retained(
+                        host,
+                        &self.start.recovery,
+                        self.resumed.provider,
+                        start,
+                        ready,
+                    )
+                }) else {
+                    return false;
+                };
+                outcome
+            }
+            BootProvider::Published(start) => {
+                let expected = start.handle.clone();
+                let current = {
+                    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                    state
+                        .chats
+                        .get(&self.resumed.session)
+                        .filter(|record| record.handle.same_actor(&expected))
+                        .map(|record| record.handle.clone())
+                };
+                let handle = current.as_ref().unwrap_or(&expected);
+                let stopped = handle.worker_stopped();
+                let ready = !stopped && handle.is_ready();
+                // A retained proxy can report loss of its endpoint without declaring
+                // the provider's cleanup complete. Local presentation errors alone
+                // do not prove that initialization failed.
+                let failure = (stopped || (!ready && handle.actor_identity().is_some()))
+                    .then(|| handle.failure())
+                    .flatten();
+                if handle.is_read_only_history() {
+                    Err(READ_ONLY_RESUME.into())
+                } else if let Some(failure) = failure {
+                    if stopped && handle.actor_identity().is_none() {
+                        let Some(cleanup) = mailbox::with_open_control(host, || {
+                            start.close_failed(host, self.resumed.session, EXECUTION_CLIENT)
+                        }) else {
+                            return false;
+                        };
+                        if let Err(error) = cleanup {
+                            tracing::warn!(session = %self.resumed.session, reason = %error.message, "the failed boot provider still owns cleanup");
+                        }
+                    }
+                    Err(chat::failure::summary(self.resumed.provider, &failure).into_owned())
+                } else if current.is_none() {
+                    // A close or replacement ended our observation. A new worker at
+                    // the same address is not evidence that our attempt succeeded.
+                    return true;
+                } else if handle.is_completed() {
+                    Err("The reopened conversation stopped as soon as it started".into())
+                } else if !ready {
+                    return false;
+                } else if self.start.paired {
+                    start.release();
+                    let Some(outcome) = mailbox::with_control(host, || {
+                        finish_boot_codex_pair(
+                            host,
+                            &self.start.recovery,
+                            &mut self.resumed,
+                            handle,
+                        )
+                    }) else {
+                        return false;
+                    };
+                    outcome
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        match outcome {
+            Ok(()) => {
+                if let Err(reason) = registry(host).and_then(|store| {
+                    describe_agent_binding(&store, &mut self.resumed, self.stopped.agent)
+                }) {
+                    tracing::warn!(session = %self.resumed.session, %reason, "could not read the reopened conversation's agent binding");
+                }
+                self.resumed.starting = false;
+                if let Some(note) = &self.resumed.note {
+                    tracing::warn!(session = %self.stopped.id, %note, "resume after boot needs attention");
+                }
+                tracing::info!(session = %self.stopped.id, running = %self.resumed.session, "resumed now that this computer started");
+                pass.resumed.push(self.resumed.clone());
+            }
+            Err(reason) => {
+                tracing::warn!(session = %self.stopped.id, %reason, "could not resume now that this computer started");
+                announce_failure(host, &self.start.recovery, &self.stopped, &reason);
+                pass.failed.push((self.stopped.clone(), reason));
+            }
+        }
+        true
+    }
+}
+
+fn finish_boot_retained(
+    host: &SharedHost,
+    source: &Session,
+    provider: crate::agent::Provider,
+    start: &mut super::super::chat::RetainedStart,
+    ready: Result<(), String>,
+) -> Result<(), String> {
+    let session = start
+        .finish_boot(host, ready)
+        .map_err(|error| chat::failure::summary(provider, &error.message).into_owned())?;
+    let registry = registry(host)?;
+    save_pane(host, &registry, source, &session);
+    Ok(())
+}
+
 fn finish_boot_codex_pair(
     host: &SharedHost,
     source: &Session,
-    resumed: &Resumed,
-) -> Result<Resumed, String> {
-    open_for_work(host)?;
+    resumed: &mut Resumed,
+    expected: &chat::runtime::Handle,
+) -> Result<(), String> {
     let registry = registry(host)?;
-    let started = hosted_provider(host, resumed.session)
-        .filter(|started| is_exact_paired_successor(source, started))
-        .ok_or("The resumed provider changed before its terminal could be reopened")?;
-    let finished = finish_codex_pair(host, &registry, source, started)?;
-    let agent = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_for_session(finished.session.id)?
-        .filter(|agent| !agent.closed)
-        .map(|agent| agent.id);
-    Ok(Resumed {
-        starting: finished.starting == Some(true),
-        note: finished.note,
-        agent,
-        ..resumed.clone()
-    })
+    let started = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&resumed.session)
+            .filter(|record| record.handle.same_actor(expected) && record.provider_running())
+            .map(|record| record.current_session())
+    }
+    .filter(|started| is_exact_paired_successor(source, started))
+    .ok_or("The resumed provider changed before its terminal could be reopened")?;
+    let finished = attach_codex_pair(host, &registry, source, started, Some(expected), false);
+    resumed.note = finished.note;
+    Ok(())
 }
 
 /// Whether `session`'s complete saved record says this boot ran it. One
@@ -1474,7 +1651,7 @@ fn failure_notice(
     stopped: &Stopped,
     reason: &str,
 ) -> crate::notifications::Event {
-    let short = crate::agent_execution::mailbox::short(stopped.id);
+    let short = crate::agent_execution::mailbox::short(source.id);
     let title = stopped
         .title
         .clone()

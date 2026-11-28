@@ -5,6 +5,7 @@ use crate::flock::fdinfo_owns_lock as fdinfo_owns_slot;
 use crate::flock::process_owns_lock as process_owns_slot;
 use crate::pinned_process::PinnedProcess;
 use std::{
+    collections::BTreeMap,
     env,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
@@ -1930,6 +1931,119 @@ fn end_saved_windows(
     Ok(())
 }
 
+#[derive(Debug)]
+enum RestoredWindow {
+    Ready(Option<String>),
+    // macOS activation can prove the window opened. Only its launch reply
+    // carries pane notes.
+    #[cfg(target_os = "macos")]
+    Opened,
+    Reconnecting {
+        device: String,
+        note: Option<String>,
+    },
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct WindowRestoreOutcomes {
+    by_slot: BTreeMap<String, io::Result<RestoredWindow>>,
+    failed_lease_check: bool,
+}
+
+impl WindowRestoreOutcomes {
+    fn notes(self, slots: &[String], verifying: bool) -> io::Result<Option<String>> {
+        let mut by_slot = self.by_slot;
+        let attempted = by_slot.len();
+        let mut device_windows: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for result in slots.iter().filter_map(|slot| by_slot.get(slot)) {
+            if let Ok(RestoredWindow::Reconnecting { device, .. }) = result {
+                let (count, _) = device_windows.entry(device.clone()).or_default();
+                *count += 1;
+            }
+        }
+        let mut errors = Vec::new();
+        let mut notes = Vec::new();
+        for slot in slots {
+            match by_slot.remove(slot) {
+                Some(Ok(RestoredWindow::Ready(Some(note)))) => notes.push((slot.clone(), note)),
+                Some(Ok(RestoredWindow::Reconnecting { device, note })) => {
+                    let (count, ordinal) = device_windows.entry(device.clone()).or_default();
+                    *ordinal += 1;
+                    if let Some(note) = note {
+                        let label = if *count > 1 {
+                            format!("window {ordinal} on {device}")
+                        } else {
+                            format!("the window on {device}")
+                        };
+                        notes.push((label, note));
+                    }
+                }
+                Some(Err(error)) if verifying && slots.len() == 1 => return Err(error),
+                Some(Err(error)) => errors.push((slot.as_str(), error.to_string())),
+                _ => {}
+            }
+        }
+        let notes = (!notes.is_empty()).then(|| window_failures(&notes, Some(attempted)));
+        if errors.is_empty() {
+            return Ok(notes);
+        }
+        let common = (!verifying && !self.failed_lease_check).then_some(attempted);
+        let mut failure = window_failures(&errors, common);
+        if let Some(notes) = notes {
+            failure.push('\n');
+            failure.push_str(&notes);
+        }
+        Err(io::Error::other(failure))
+    }
+}
+
+/// The authenticated reply supersedes earlier evidence for the same slot.
+/// Reconnect screens have no activation reply, so keep that slot's launch note.
+pub(crate) fn verified_window_restore_notes(
+    slots: &[String],
+    launched: io::Result<WindowRestoreOutcomes>,
+    verified: io::Result<WindowRestoreOutcomes>,
+) -> io::Result<Option<String>> {
+    let (launched, launch_error) = match launched {
+        Ok(outcomes) => (outcomes, None),
+        Err(error) => (WindowRestoreOutcomes::default(), Some(error)),
+    };
+    let include_launch_error = |verify: io::Error| match &launch_error {
+        None => verify,
+        Some(launch) => io::Error::new(
+            verify.kind(),
+            format!("{launch}. The verification retry reported {verify}"),
+        ),
+    };
+    let mut verified = verified.map_err(include_launch_error)?;
+    for (slot, earlier) in launched.by_slot {
+        match (earlier, verified.by_slot.get_mut(&slot)) {
+            (
+                Ok(RestoredWindow::Reconnecting { device, note }),
+                Some(Ok(RestoredWindow::Reconnecting {
+                    device: confirmed,
+                    note: current,
+                })),
+            ) if device == *confirmed && current.is_none() => *current = note,
+            #[cfg(target_os = "macos")]
+            (
+                Ok(earlier @ RestoredWindow::Ready(_)),
+                Some(Ok(current @ RestoredWindow::Opened)),
+            ) => {
+                *current = earlier;
+            }
+            (Err(launch), Some(Err(verify))) if launch.to_string() != verify.to_string() => {
+                *verify = io::Error::new(
+                    verify.kind(),
+                    format!("{launch}. The verification retry reported {verify}"),
+                );
+            }
+            _ => {}
+        }
+    }
+    verified.notes(slots, true).map_err(include_launch_error)
+}
+
 impl UiUpdateGuard {
     /// Retain this exact exclusive fence through an authenticated recovery.
     /// A plain File duplicate closes without explicitly unlocking its parent.
@@ -2493,163 +2607,197 @@ impl UiUpdateGuard {
         slots: &[String],
         executable: &Path,
     ) -> io::Result<Option<String>> {
-        let running = running_window_slots(&self.runtime)?;
-        let mut missing = Vec::new();
-        for slot in slots {
-            if running.contains(slot) {
-                continue;
+        self.relaunch_missing_window_outcomes(slots, executable)?
+            .notes(slots, false)
+    }
+
+    pub(crate) fn relaunch_missing_window_outcomes(
+        self,
+        slots: &[String],
+        executable: &Path,
+    ) -> io::Result<WindowRestoreOutcomes> {
+        require_owned_runtime_directory(&self.runtime)?;
+        self.relaunch_selected_windows(slots, executable, |guard, slot| {
+            if guard.saved_window_lease(slot)?.is_some() {
+                return Ok(false);
             }
             #[cfg(target_os = "linux")]
-            if self.reconnecting_slot(slot, executable)? {
-                continue;
+            if guard.reconnecting_slot(slot, executable)?.is_some() {
+                return Ok(false);
             }
-            missing.push(slot.clone());
-        }
-        self.relaunch_windows_with_notes(&missing, executable)
+            Ok(true)
+        })
+    }
+
+    fn saved_window_lease(&self, slot: &str) -> io::Result<Option<PathBuf>> {
+        validate_window_slot(slot)?;
+        let lease = self.runtime.join(slot_lock_name(slot));
+        Ok(private_lock_is_held(&lease)?.then_some(lease))
     }
 
     #[cfg(target_os = "linux")]
-    fn reconnecting_slot(&self, slot: &str, image: &Path) -> io::Result<bool> {
+    fn reconnecting_slot(&self, slot: &str, image: &Path) -> io::Result<Option<String>> {
         let lock = device_reconnect_lock_path(slot)?;
-        if !private_lock_is_held(&lock)?
-            || window_device_identity(&self.runtime, slot, &crate::device::list()?)?.is_none()
-        {
-            return Ok(false);
+        if !private_lock_is_held(&lock)? {
+            return Ok(None);
         }
-        Ok(
-            verified_window_lease_owner(&lock, Path::new("/proc"), slot)?
-                .is_some_and(|owner| owner.executable == image),
-        )
+        let Some(device) = window_device_identity(&self.runtime, slot, &crate::device::list()?)?
+        else {
+            return Ok(None);
+        };
+        let owner = verified_window_lease_owner(&lock, Path::new("/proc"), slot)?;
+        Ok(owner
+            .filter(|owner| owner.executable == image)
+            .map(|_| device))
     }
 
     pub(crate) fn verify_cutover_windows(&self, slots: &[String], image: &Path) -> io::Result<()> {
-        self.verify_cutover_window_slots(slots, image, None)
-            .map(|_| ())
+        require_owned_runtime_directory(&self.runtime)?;
+        let started = Instant::now();
+        for slot in slots {
+            self.verify_cutover_window(slot, image, started, None)?;
+        }
+        Ok(())
     }
 
-    pub(crate) fn recheck_cutover_windows(
-        &self,
-        slots: &[String],
-        image: &Path,
-        job: &str,
-    ) -> io::Result<Option<String>> {
-        self.verify_cutover_window_slots(slots, image, Some(job))
-    }
-
-    fn verify_cutover_window_slots(
+    pub(crate) fn verify_cutover_window_outcomes(
         &self,
         slots: &[String],
         image: &Path,
         recheck_job: Option<&str>,
-    ) -> io::Result<Option<String>> {
-        #[cfg(target_os = "macos")]
-        let deadline = Instant::now() + CUTOVER_READY_TIMEOUT + ACTIVATION_IO_TIMEOUT;
-        let windows = self.verified_windows()?;
+    ) -> io::Result<WindowRestoreOutcomes> {
+        require_owned_runtime_directory(&self.runtime)?;
+        let started = Instant::now();
+        let mut outcomes = WindowRestoreOutcomes::default();
+        for slot in slots {
+            let outcome = self.verify_cutover_window(slot, image, started, recheck_job);
+            outcomes.by_slot.insert(slot.clone(), outcome);
+        }
+        Ok(outcomes)
+    }
+
+    fn verify_cutover_window(
+        &self,
+        slot: &str,
+        image: &Path,
+        started: Instant,
+        recheck_job: Option<&str>,
+    ) -> io::Result<RestoredWindow> {
         #[cfg(target_os = "linux")]
-        let mut notes = Vec::new();
+        let deadline = {
+            let _ = started;
+            Instant::now() + crate::control::ui_launch_timeout(true)?
+        };
+        #[cfg(target_os = "macos")]
+        let deadline = started + CUTOVER_READY_TIMEOUT + ACTIVATION_IO_TIMEOUT;
+        let owner = match self.saved_window_lease(slot)? {
+            Some(lease) => verified_window_lease_owner(&lease, Path::new("/proc"), slot)?,
+            None => None,
+        };
+        let Some(owner) = owner else {
+            #[cfg(target_os = "linux")]
+            if let Some(device) = self.reconnecting_slot(slot, image)? {
+                return Ok(RestoredWindow::Reconnecting { device, note: None });
+            }
+            return Err(io::Error::other(
+                "A saved window has no matching restored owner",
+            ));
+        };
+        if owner.executable != image {
+            return Err(io::Error::other(
+                "A saved window has no matching restored owner",
+            ));
+        }
+        let ready = request_cutover_window(&self.runtime, slot, &owner, deadline, "update-ready");
         #[cfg(target_os = "macos")]
         let _ = recheck_job;
-        for slot in slots {
-            #[cfg(target_os = "linux")]
-            let deadline = Instant::now() + crate::control::ui_launch_timeout(true)?;
-            let lease = self.runtime.join(slot_lock_name(slot));
-            let Some(owner) = windows.iter().find(|window| window.lease_path == lease) else {
-                #[cfg(target_os = "linux")]
-                if self.reconnecting_slot(slot, image)? {
-                    continue;
+        #[cfg(target_os = "linux")]
+        if let (Some(job), Err(first)) = (recheck_job, &ready)
+            && first.kind() == io::ErrorKind::Other
+            && first
+                .to_string()
+                .starts_with(UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX)
+        {
+            if !owner.still_owns_lease()? {
+                return Err(io::Error::other("A saved window is still reopening"));
+            }
+            let deadline = Instant::now() + CUTOVER_READY_TIMEOUT + ACTIVATION_IO_TIMEOUT;
+            let request = format!("update-recheck {job}");
+            return match request_cutover_window(&self.runtime, slot, &owner, deadline, &request) {
+                // An older activation listener replies with a bare "error".
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    Err(io::Error::other(format!(
+                        "Window {slot}: {first}. Save your work and reopen this same window after resolving the reported problem, then retry verification."
+                    )))
                 }
-                return Err(io::Error::other(
-                    "A saved window has no matching restored owner",
-                ));
+                result => result.map(RestoredWindow::Ready),
             };
-            if owner.executable != image {
-                return Err(io::Error::other(
-                    "A saved window has no matching restored owner",
-                ));
-            }
-            let ready =
-                request_cutover_window(&self.runtime, slot, owner, deadline, "update-ready");
-            #[cfg(target_os = "linux")]
-            if let (Some(job), Err(first)) = (recheck_job, &ready)
-                && first.kind() == io::ErrorKind::Other
-                && first
-                    .to_string()
-                    .starts_with(UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX)
-            {
-                if !owner.still_owns_lease()? {
-                    return Err(io::Error::other("A saved window is still reopening"));
-                }
-                let deadline = Instant::now() + CUTOVER_READY_TIMEOUT + ACTIVATION_IO_TIMEOUT;
-                let request = format!("update-recheck {job}");
-                match request_cutover_window(&self.runtime, slot, owner, deadline, &request) {
-                    Ok(Some(note)) => notes.push((slot.as_str(), note)),
-                    Ok(None) => {}
-                    // An older activation listener replies with a bare "error".
-                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                        return Err(io::Error::other(format!(
-                            "Window {slot}: {first}. Save your work and reopen this same window after resolving the reported problem, then retry verification."
-                        )));
-                    }
-                    Err(error) => return Err(error),
-                }
-                continue;
-            }
-            ready?;
         }
         #[cfg(target_os = "linux")]
-        let result = (!notes.is_empty()).then(|| relaunch_failure(slots.len(), &notes));
+        {
+            ready.map(RestoredWindow::Ready)
+        }
         #[cfg(target_os = "macos")]
-        let result = None;
-        Ok(result)
+        {
+            ready.map(|_| RestoredWindow::Opened)
+        }
     }
 
     fn relaunch_windows_with_notes(
-        mut self,
+        self,
         slots: &[String],
         executable: &Path,
     ) -> io::Result<Option<String>> {
+        self.relaunch_selected_windows(slots, executable, |_, _| Ok(true))?
+            .notes(slots, false)
+    }
+
+    fn relaunch_selected_windows(
+        mut self,
+        slots: &[String],
+        executable: &Path,
+        should_launch: impl Fn(&Self, &str) -> io::Result<bool>,
+    ) -> io::Result<WindowRestoreOutcomes> {
+        let mut planned = Vec::new();
+        let mut outcomes = WindowRestoreOutcomes::default();
+        for slot in slots {
+            match should_launch(&self, slot) {
+                Ok(true) => planned.push(slot),
+                Ok(false) => (),
+                Err(error) => {
+                    outcomes.failed_lease_check = true;
+                    outcomes.by_slot.insert(slot.clone(), Err(error));
+                }
+            }
+        }
         self.prepared.clear();
         self.release_launch_fence()?;
         self.closed.clear();
-        let mut notes = Vec::new();
         let mut failures = Vec::new();
-        for slot in slots {
+        for slot in planned {
             match launch_window_at(executable, false, Some(slot), None, self.restore_policy) {
-                Ok(Some(note)) => notes.push((slot.clone(), note)),
-                Ok(None) => {}
-                Err(error) => failures.push((slot.clone(), error.to_string())),
+                Ok(note) => {
+                    outcomes
+                        .by_slot
+                        .insert(slot.clone(), Ok(RestoredWindow::Ready(note)));
+                }
+                Err(error) => failures.push((slot, error)),
             }
         }
-        let devices = || crate::device::list().unwrap_or_default();
-        let (errors, device_notes) = split_relaunch_failures(failures, |slot| {
-            window_device_identity(&self.runtime, slot, &devices())
-                .ok()
-                .flatten()
-                // A window that failed for its device's sake shows why on a
-                // screen of this build: proof the build opens windows. One
-                // that shows nothing may be this build's fault.
-                .filter(|_| device_reconnect_shown(slot))
-        });
-        notes.extend(device_notes);
-        let errors: Vec<_> = errors
-            .iter()
-            .map(|(slot, error)| (slot.as_str(), error.clone()))
-            .collect();
-        let notes: Vec<_> = notes
-            .iter()
-            .map(|(window, note)| (window.as_str(), note.clone()))
-            .collect();
-        let notes = (!notes.is_empty()).then(|| relaunch_failure(slots.len(), &notes));
-        if errors.is_empty() {
-            Ok(notes)
-        } else {
-            let mut error = relaunch_failure(slots.len(), &errors);
-            if let Some(notes) = notes {
-                error.push('\n');
-                error.push_str(&notes);
-            }
-            Err(io::Error::other(error))
+        for (slot, error) in failures {
+            let device = window_device_identity(
+                &self.runtime,
+                slot,
+                &crate::device::list().unwrap_or_default(),
+            )
+            .ok()
+            .flatten()
+            .filter(|_| device_reconnect_shown(slot));
+            outcomes
+                .by_slot
+                .insert(slot.clone(), classify_window_launch_error(error, device));
         }
+        Ok(outcomes)
     }
 
     fn release_launch_fence(&mut self) -> io::Result<()> {
@@ -2745,30 +2893,28 @@ fn device_reconnect_shown(slot: &str) -> bool {
     }
 }
 
-/// Splits the windows that did not reopen into errors, which say this build
-/// cannot open a window, and notes. A device window that cannot reach its
-/// device, or must wait for the device's update, says so on its own screen;
-/// that is no reason to take the update back. `device_of` names the device a
-/// window shows, when it explained its failure itself.
-fn split_relaunch_failures(
-    failures: Vec<(String, String)>,
-    device_of: impl Fn(&str) -> Option<String>,
-) -> (Vec<(String, String)>, Vec<(String, String)>) {
-    let mut errors = Vec::new();
-    let mut notes = Vec::new();
-    for (slot, error) in failures {
-        match device_of(&slot) {
-            Some(device) => notes.push((format!("the window on {device}"), error)),
-            None => errors.push((slot, error)),
-        }
+/// A device reconnect screen explains the launch failure at the window.
+fn classify_window_launch_error(
+    error: io::Error,
+    reconnecting_device: Option<String>,
+) -> io::Result<RestoredWindow> {
+    match reconnecting_device {
+        Some(device) => Ok(RestoredWindow::Reconnecting {
+            device,
+            note: Some(error.to_string()),
+        }),
+        None => Err(error),
     }
-    (errors, notes)
 }
 
 /// What the update reports when windows did not reopen cleanly. Someone reads
 /// this: the launcher's handshake prefix goes, and windows stopped by the same
 /// thing share one sentence instead of repeating it per window.
 pub fn relaunch_failure(windows: usize, errors: &[(&str, String)]) -> String {
+    window_failures(errors, Some(windows))
+}
+
+fn window_failures(errors: &[(impl AsRef<str>, String)], common_to_all: Option<usize>) -> String {
     let mut groups: Vec<(Vec<&str>, String)> = Vec::new();
     for (slot, error) in errors {
         let text = error
@@ -2780,12 +2926,12 @@ pub fn relaunch_failure(windows: usize, errors: &[(&str, String)]) -> String {
             .map(|first| first.to_uppercase().chain(chars).collect::<String>())
             .unwrap_or_default();
         match groups.iter_mut().find(|(_, known)| *known == reason) {
-            Some((slots, _)) => slots.push(slot),
-            None => groups.push((vec![slot], reason)),
+            Some((slots, _)) => slots.push(slot.as_ref()),
+            None => groups.push((vec![slot.as_ref()], reason)),
         }
     }
     if let [(slots, reason)] = groups.as_slice()
-        && slots.len() == windows
+        && Some(slots.len()) == common_to_all
     {
         return reason.clone();
     }
@@ -4796,52 +4942,74 @@ mod tests {
     const LINGERING_LEASE: &str = "CAGENTS_TEST_LINGERING_WINDOW_LEASE";
     const LINGERING_IGNORES_TERM: &str = "CAGENTS_TEST_LINGERING_WINDOW_IGNORES_TERM";
     const LINGERING_SOCKET: &str = "CAGENTS_TEST_LINGERING_WINDOW_SOCKET";
+    const LINGERING_READY_REPLY: &str = "CAGENTS_TEST_LINGERING_WINDOW_READY_REPLY";
 
     impl LingeringWindow {
+        fn runtime() -> tempfile::TempDir {
+            tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap()
+        }
+
         fn spawn(runtime: &Path, slot: &str, ignores_term: bool) -> Self {
-            Self::spawn_with(runtime, slot, ignores_term, false)
+            Self::spawn_with(runtime, slot, ignores_term, None)
         }
 
         /// One that also answers update-prepare and update-commit, as a
         /// window does before it stalls in teardown.
         fn spawn_answering(runtime: &Path, slot: &str) -> Self {
-            Self::spawn_with(runtime, slot, false, true)
+            Self::spawn_with(
+                runtime,
+                slot,
+                false,
+                Some("error: recovery-incomplete: shared workspace unavailable"),
+            )
         }
 
-        fn spawn_with(runtime: &Path, slot: &str, ignores_term: bool, answers: bool) -> Self {
+        fn spawn_with(
+            runtime: &Path,
+            slot: &str,
+            ignores_term: bool,
+            ready_reply: Option<&str>,
+        ) -> Self {
+            let lease = runtime.join(slot_lock_name(slot));
+            let socket = runtime.join(slot_socket_name(slot));
             let mut command = process::Command::new(env::current_exe().unwrap());
-            if answers {
-                command.env(LINGERING_SOCKET, runtime.join(slot_socket_name(slot)));
+            if let Some(reply) = ready_reply {
+                command
+                    .env(LINGERING_SOCKET, &socket)
+                    .env(LINGERING_READY_REPLY, reply);
             }
             command
                 .args([
                     "--exact",
                     "instance::tests::lingering_window_child",
                     "--include-ignored",
+                    "--nocapture",
                 ])
-                .env(LINGERING_LEASE, runtime.join(slot_lock_name(slot)))
-                .stdout(process::Stdio::null())
-                .stderr(process::Stdio::null());
+                .env(LINGERING_LEASE, &lease)
+                .stdout(process::Stdio::null());
             if ignores_term {
                 command.env(LINGERING_IGNORES_TERM, "1");
             }
-            let child = Self(command.spawn().unwrap());
+            let mut child = Self(command.spawn().unwrap());
+            let pid = child.0.id();
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
             // A window publishes its owner just after it takes the lease, and
             // Darwin, with no kernel lock index, proves the owner from that.
             let published = || {
-                File::open(runtime.join(slot_lock_name(slot))).is_ok_and(|lease| {
-                    daemon_admission::recorded_owner(&lease).map(|owner| owner.pid())
-                        == Some(child.0.id())
+                File::open(&lease).is_ok_and(|lease| {
+                    daemon_admission::recorded_owner(&lease).map(|owner| owner.pid()) == Some(pid)
                 })
             };
-            while !running_window_slots(runtime)
-                .unwrap()
-                .iter()
-                .any(|live| live == slot)
+            while !private_lock_is_held(&lease).unwrap()
                 || !published()
-                || (answers && !runtime.join(slot_socket_name(slot)).exists())
+                || (ready_reply.is_some() && !socket.exists())
             {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    panic!("fixture window {slot} exited before it was ready: {status}");
+                }
                 assert!(
                     std::time::Instant::now() < deadline,
                     "the window never took its slot"
@@ -4886,16 +5054,18 @@ mod tests {
             // it could be refused: bind apart and move it into place.
             let mut binding = socket.clone();
             binding.push(".binding");
-            let listener = crate::descriptor::bind(&binding).unwrap();
+            let listener = crate::descriptor::with_socket_address(Path::new(&binding), |address| {
+                crate::descriptor::bind(address)
+            })
+            .unwrap();
             fs::rename(&binding, &socket).unwrap();
+            let ready_reply = env::var(LINGERING_READY_REPLY).unwrap();
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     let stream = stream.unwrap();
                     let request = read_capped_line(&stream).unwrap();
                     let response = match request.as_str() {
-                        "update-ready" => {
-                            "error: recovery-incomplete: shared workspace unavailable"
-                        }
+                        "update-ready" => ready_reply.as_str(),
                         request if request.starts_with("update-recheck ") => {
                             "ready-with-pane-notes: One saved pane needs attention"
                         }
@@ -4911,7 +5081,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn verification_retry_asks_the_same_live_window_for_a_current_verdict() {
-        let runtime = tempdir().unwrap();
+        let runtime = LingeringWindow::runtime();
         let guard = guard_in(runtime.path());
         let mut window = LingeringWindow::spawn_answering(runtime.path(), "second");
         let executable = env::current_exe().unwrap().canonicalize().unwrap();
@@ -4926,12 +5096,79 @@ mod tests {
                 .starts_with(UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX)
         );
         let job = uuid::Uuid::new_v4().to_string();
-        let notes = guard
-            .recheck_cutover_windows(&slots, &executable, &job)
-            .unwrap();
+        let recheck = |slots: &[String]| {
+            verified_window_restore_notes(
+                slots,
+                Ok(WindowRestoreOutcomes::default()),
+                guard.verify_cutover_window_outcomes(slots, &executable, Some(&job)),
+            )
+        };
+        let notes = recheck(&slots).unwrap();
         assert_eq!(notes.as_deref(), Some("One saved pane needs attention"));
         assert!(window.0.try_wait().unwrap().is_none());
         assert_eq!(guard.verified_windows().unwrap()[0].pid(), window.0.id());
+
+        fs::create_dir(runtime.path().join(slot_lock_name("broken-lease"))).unwrap();
+        let slots = ["broken-lease".to_owned(), "second".to_owned()];
+        let failure = recheck(&slots).unwrap_err().to_string();
+        assert!(failure.contains("broken-lease"), "{failure}");
+        assert!(
+            failure.contains("second: One saved pane needs attention"),
+            "{failure}"
+        );
+        assert!(window.0.try_wait().unwrap().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_slot_does_not_mask_an_already_open_windows_pane_notes() {
+        let runtime = LingeringWindow::runtime();
+        let guard = guard_in(runtime.path());
+        fs::create_dir(runtime.path().join(slot_lock_name("broken-lease"))).unwrap();
+        let mut window = LingeringWindow::spawn_with(
+            runtime.path(),
+            "second",
+            false,
+            Some("ready-with-pane-notes: Its terminal could not reconnect"),
+        );
+        let mut clean =
+            LingeringWindow::spawn_with(runtime.path(), "third", false, Some(UI_LAUNCH_READY));
+        let executable = env::current_exe().unwrap().canonicalize().unwrap();
+        let slots = ["broken-lease", "second", "third"].map(str::to_owned);
+        let job = uuid::Uuid::new_v4().to_string();
+        let launched = WindowRestoreOutcomes {
+            by_slot: BTreeMap::from([
+                (
+                    "second".into(),
+                    Ok(RestoredWindow::Ready(Some(
+                        "Its terminal could not reconnect".into(),
+                    ))),
+                ),
+                (
+                    "third".into(),
+                    Ok(RestoredWindow::Ready(Some(
+                        "An outdated pane warning".into(),
+                    ))),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let verified = guard.verify_cutover_window_outcomes(&slots, &executable, Some(&job));
+        let failure = verified_window_restore_notes(&slots, Ok(launched), verified)
+            .unwrap_err()
+            .to_string();
+        assert!(failure.contains("broken-lease"), "{failure}");
+        assert!(
+            failure.contains("second: Its terminal could not reconnect"),
+            "{failure}"
+        );
+        assert_eq!(
+            failure.matches("Its terminal could not reconnect").count(),
+            1
+        );
+        assert!(!failure.contains("An outdated pane warning"), "{failure}");
+        assert!(window.0.try_wait().unwrap().is_none());
+        assert!(clean.0.try_wait().unwrap().is_none());
     }
 
     fn pin_committed(guard: &mut UiUpdateGuard, slot: &str) {
@@ -5028,7 +5265,7 @@ mod tests {
 
     #[test]
     fn a_window_that_saves_after_commit_but_lingers_is_ended_at_the_close_deadline() {
-        let runtime = tempdir().unwrap();
+        let runtime = LingeringWindow::runtime();
         let mut guard = guard_in(runtime.path());
         let mut window = LingeringWindow::spawn_answering(runtime.path(), "second");
         let slots = guard.prepare_windows(Duration::from_secs(5)).unwrap();
@@ -5068,7 +5305,7 @@ mod tests {
 
     #[test]
     fn a_window_whose_only_save_predates_the_commit_cancels_the_update() {
-        let runtime = tempdir().unwrap();
+        let runtime = LingeringWindow::runtime();
         let mut guard = guard_in(runtime.path());
         let mut window = LingeringWindow::spawn_answering(runtime.path(), "second");
         let slots = guard.prepare_windows(Duration::from_secs(5)).unwrap();
@@ -5339,6 +5576,48 @@ mod tests {
                     .lines()
                     .any(|arg| arg == RESTORE_EXISTING_ONLY_ARGUMENT)
             );
+
+            fs::remove_file(&arguments).unwrap();
+            let mut guard = UiUpdateGuard::acquire().unwrap();
+            guard.set_recovery_restore_only();
+            let mut slots = vec!["broken-lease".to_owned()];
+            let lease = guard.runtime.join(slot_lock_name(&slots[0]));
+            fs::write(&lease, "saved window evidence").unwrap();
+            fs::set_permissions(&lease, fs::Permissions::from_mode(0o644)).unwrap();
+            let alias = guard.runtime.join("lease-evidence");
+            fs::hard_link(&lease, &alias).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                let slot = crate::device::scoped_window_slot("unavailable", PRIMARY_WINDOW);
+                fs::create_dir(device_reconnect_lock_path(&slot).unwrap()).unwrap();
+                slots.push(slot);
+            }
+            slots.push(PRIMARY_WINDOW.into());
+            let failure = guard
+                .relaunch_missing_windows(&slots, &executable)
+                .unwrap_err()
+                .to_string();
+            for slot in &slots[..slots.len() - 1] {
+                assert!(failure.contains(slot));
+            }
+            let recovery_arguments = fs::read_to_string(&arguments).unwrap();
+            assert!(recovery_arguments.contains("--window\nprimary\n"));
+            assert!(recovery_arguments.contains(RESTORE_EXISTING_ONLY_ARGUMENT));
+
+            let guard = UiUpdateGuard::acquire_for_cutover().unwrap();
+            let error = guard
+                .verify_cutover_windows(&slots, &executable)
+                .unwrap_err();
+            assert_eq!(error.to_string(), "update ownership is unavailable");
+            assert_eq!(fs::read_to_string(&alias).unwrap(), "saved window evidence");
+            assert_eq!(fs::metadata(&lease).unwrap().mode() & 0o777, 0o644);
+            assert_eq!(fs::metadata(&alias).unwrap().mode() & 0o777, 0o644);
+            assert_eq!(fs::metadata(&lease).unwrap().nlink(), 2);
+            let failure = guard
+                .relaunch_missing_windows(&["broken-lease".into(), "second".into()], &executable)
+                .unwrap_err()
+                .to_string();
+            assert!(failure.contains("broken-lease"));
 
             // A later ordinary launch from this same process has no recovery
             // argv or environment policy to inherit.
@@ -5697,24 +5976,48 @@ mod tests {
 
     #[test]
     fn a_device_window_that_cannot_reopen_does_not_take_the_update_back() {
-        let device_slot = crate::device::scoped_window_slot("build-host", "primary");
-        let (errors, notes) = split_relaunch_failures(
-            vec![
+        let device = "build-host";
+        let slots =
+            ["primary", "second"].map(|slot| crate::device::scoped_window_slot(device, slot));
+        let launched = WindowRestoreOutcomes {
+            by_slot: BTreeMap::from([
                 (
-                    device_slot.clone(),
-                    "build-host runs an older cagents".into(),
+                    slots[0].clone(),
+                    classify_window_launch_error(
+                        io::Error::other("device runs an older cagents"),
+                        Some(device.into()),
+                    ),
                 ),
-                ("window-2".into(), "no display".into()),
-            ],
-            |slot| (slot == device_slot).then(|| "build-host".to_owned()),
-        );
-        assert_eq!(errors, [("window-2".to_owned(), "no display".to_owned())]);
+                (
+                    slots[1].clone(),
+                    classify_window_launch_error(
+                        io::Error::other("device could not be reached"),
+                        Some(device.into()),
+                    ),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let verified = WindowRestoreOutcomes {
+            by_slot: slots
+                .iter()
+                .map(|slot| {
+                    (
+                        slot.clone(),
+                        Ok(RestoredWindow::Reconnecting {
+                            device: device.into(),
+                            note: None,
+                        }),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
         assert_eq!(
-            notes,
-            [(
-                "the window on build-host".to_owned(),
-                "build-host runs an older cagents".to_owned()
-            )]
+            verified_window_restore_notes(&slots, Ok(launched), Ok(verified)).unwrap(),
+            Some(format!(
+                "window 1 on {device}: Device runs an older cagents; window 2 on {device}: Device could not be reached"
+            ))
         );
     }
 
