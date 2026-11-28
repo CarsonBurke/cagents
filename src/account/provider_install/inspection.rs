@@ -10,6 +10,14 @@ use super::{ProviderInstallMethod, ProviderStatus};
 use crate::{account::probe, agent::Provider};
 
 impl ProviderStatus {
+    /// Locate the PATH entry and its target for enrollment checks.
+    pub fn locate_on_path(provider: Provider, search_path: Option<&OsStr>) -> Self {
+        Self::with_executable(
+            provider,
+            probe::find_executable(provider.executable(), search_path),
+        )
+    }
+
     pub fn detect(provider: Provider, search_path: Option<&OsStr>) -> Self {
         let base_dirs = directories::BaseDirs::new();
         detect(
@@ -20,6 +28,27 @@ impl ProviderStatus {
             &|name| std::env::var_os(name),
         )
     }
+
+    fn with_executable(provider: Provider, executable: Option<PathBuf>) -> Self {
+        let resolved_executable = executable
+            .as_deref()
+            .and_then(|path| path.canonicalize().ok());
+        let install_method = if executable.is_some() {
+            ProviderInstallMethod::Unknown
+        } else {
+            ProviderInstallMethod::Missing
+        };
+        Self {
+            provider,
+            executable,
+            resolved_executable,
+            version: None,
+            install_method,
+            last_checked_at: None,
+            last_result: None,
+            error: None,
+        }
+    }
 }
 
 fn detect(
@@ -29,27 +58,17 @@ fn detect(
     data: Option<&Path>,
     environment: &impl Fn(&str) -> Option<OsString>,
 ) -> ProviderStatus {
-    let executable = find_provider_executable(provider, search_path);
-    let resolved_executable = executable
-        .as_deref()
-        .and_then(|path| path.canonicalize().ok());
-    let install_method = match (executable.as_deref(), resolved_executable.as_deref()) {
-        (Some(entry), Some(resolved)) => {
-            classify(provider, entry, resolved, home, data, environment)
-        }
-        (Some(_), None) => ProviderInstallMethod::Unknown,
-        (None, _) => ProviderInstallMethod::Missing,
-    };
-    ProviderStatus {
+    let mut status = ProviderStatus::with_executable(
         provider,
-        executable,
-        resolved_executable,
-        version: None,
-        install_method,
-        last_checked_at: None,
-        last_result: None,
-        error: None,
+        find_provider_executable(provider, search_path),
+    );
+    if let (Some(entry), Some(resolved)) = (
+        status.executable.as_deref(),
+        status.resolved_executable.as_deref(),
+    ) {
+        status.install_method = classify(provider, entry, resolved, home, data, environment);
     }
+    status
 }
 
 fn find_provider_executable(provider: Provider, search_path: Option<&OsStr>) -> Option<PathBuf> {

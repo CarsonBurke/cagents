@@ -50,7 +50,7 @@ impl Operation {
         if self.schedules() {
             // Use filesystem metadata to check enrollment before the automatic
             // updater invokes a provider executable.
-            ProviderStatus::detect(provider, path)
+            ProviderStatus::locate_on_path(provider, path)
         } else {
             super::provider_status::inspect(provider, path).await
         }
@@ -469,13 +469,16 @@ async fn periodically(host: &Weak<HostLock>) {
 #[cfg(test)]
 mod tests {
     use super::{Operation, Provider};
+    use crate::account::provider_install::ProviderInstallMethod;
     use std::{fs, os::unix::fs::PermissionsExt};
 
     #[tokio::test]
     async fn scheduled_inspection_does_not_run_a_shadowing_executable() {
         let root = tempfile::tempdir().unwrap();
-        let program = root.path().join("claude");
-        let marker = root.path().join("ran");
+        let directory = root.path().join("lib/node_modules/@anthropic-ai/claude-code/bin");
+        fs::create_dir_all(&directory).unwrap();
+        let program = directory.join("claude");
+        let marker = directory.join("ran");
         fs::write(
             &program,
             r#"#!/bin/sh
@@ -486,18 +489,25 @@ printf '3.1.0 (Claude Code)\n'
         )
         .unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
-        let path = Some(root.path().as_os_str());
+        let path = Some(directory.as_os_str());
 
         let scheduled = Operation::Scheduled
             .initial_status(Provider::Claude, path)
             .await;
         assert_eq!(scheduled.executable.as_deref(), Some(program.as_path()));
+        assert_eq!(scheduled.install_method, ProviderInstallMethod::Unknown);
         assert_eq!(scheduled.version, None);
         assert!(!marker.exists());
 
         let requested = Operation::Update
             .initial_status(Provider::Claude, path)
             .await;
+        assert_eq!(
+            requested.install_method,
+            ProviderInstallMethod::Npm {
+                prefix: root.path().canonicalize().unwrap(),
+            }
+        );
         assert_eq!(requested.version.as_deref(), Some("3.1.0"));
         assert!(marker.exists());
     }
