@@ -475,7 +475,9 @@ mod tests {
     #[tokio::test]
     async fn scheduled_inspection_does_not_run_a_shadowing_executable() {
         let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("lib/node_modules/@anthropic-ai/claude-code/bin");
+        let directory = root
+            .path()
+            .join("lib/node_modules/@anthropic-ai/claude-code/bin");
         fs::create_dir_all(&directory).unwrap();
         let program = directory.join("claude");
         let marker = directory.join("ran");

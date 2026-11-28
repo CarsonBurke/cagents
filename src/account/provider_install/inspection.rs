@@ -58,10 +58,8 @@ fn detect(
     data: Option<&Path>,
     environment: &impl Fn(&str) -> Option<OsString>,
 ) -> ProviderStatus {
-    let mut status = ProviderStatus::with_executable(
-        provider,
-        find_provider_executable(provider, search_path),
-    );
+    let mut status =
+        ProviderStatus::with_executable(provider, find_provider_executable(provider, search_path));
     if let (Some(entry), Some(resolved)) = (
         status.executable.as_deref(),
         status.resolved_executable.as_deref(),
