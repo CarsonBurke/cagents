@@ -78,7 +78,6 @@ if ((REQUIRE_APPIMAGE)) || [[ -e $DIST_DIR/$appimage || -L $DIST_DIR/$appimage |
     for image in "$appimage" "$appimage_alias"; do
         [[ -f $DIST_DIR/$image && ! -L $DIST_DIR/$image ]] || fail "missing regular artifact: $image"
     done
-    command -v cmp >/dev/null || fail 'required command not found: cmp'
     cmp -s -- "$DIST_DIR/$appimage" "$DIST_DIR/$appimage_alias" ||
         fail "AppImage alias differs from $appimage"
     artifacts+=("$appimage")
@@ -86,6 +85,7 @@ fi
 declare -A debian_for=(
     ["$full_archive"]=$full_deb
     ["$browserless_archive"]=$browserless_deb
+    ["$appimage"]=$full_deb
 )
 for artifact in "${artifacts[@]}"; do
     [[ -f $DIST_DIR/$artifact && ! -L $DIST_DIR/$artifact ]] || fail "missing regular artifact: $artifact"
@@ -165,7 +165,7 @@ for index in "${!artifacts[@]}"; do
     if ((status == 0)); then
         cat -- "$WORK/$index/log"
         artifact=${artifacts[index]}
-        if [[ $artifact != "$editor_archive" && $artifact != "$appimage" ]]; then
+        if [[ $artifact != "$editor_archive" ]]; then
             compare_payload "$artifact" "$WORK/$index/scratch/payload.sha256" || status=1
         fi
         if ((status == 0 && BUNDLED_EDITOR)) && [[ $artifact == "$full_deb" || $artifact == "$full_archive" || $artifact == "$editor_archive" || $artifact == "$appimage" ]]; then

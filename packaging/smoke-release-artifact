@@ -6,6 +6,22 @@ version=$2
 fail() { printf 'artifact smoke: %s\n' "$*" >&2; exit 1; }
 [[ -r /usr/share/zoneinfo/UTC && -r /usr/share/zoneinfo/America/Vancouver ]] || fail 'runtime timezone database is unavailable'
 
+select_payload() {
+    payload=(cagents cagents-ui cagentsd)
+    # Packages that predate the dictation helper have only the core programs.
+    if [[ -e $binaries/cagents-dictate || -L $binaries/cagents-dictate ]]; then
+        payload+=(cagents-dictate)
+    fi
+}
+
+require_executable() {
+    [[ -f $1 && ! -L $1 && -x $1 ]] || fail "missing executable: ${1##*/}"
+}
+
+write_payload_report() {
+    (cd "$binaries" && sha256sum -- "${payload[@]}")
+}
+
 if [[ $artifact == *.AppImage ]]; then
     [[ $(id -u) != 0 ]] || fail 'AppImage requires an ordinary user'
     if [[ -z ${DBUS_SESSION_BUS_ADDRESS:-} ]]; then
@@ -67,6 +83,11 @@ if [[ $artifact == *.AppImage ]]; then
     same_process "$window_pid" "$binaries/cagents-ui" "$window_start" &&
         same_process "$daemon_pid" "$binaries/cagentsd" "$daemon_start" ||
         fail 'second launch replaced a running process'
+    select_payload
+    for executable in "${payload[@]}"; do
+        require_executable "$binaries/$executable"
+    done
+    write_payload_report > /tmp/payload.sha256
     if [[ $CAGENTS_SMOKE_BUNDLED_EDITOR == 1 ]]; then
         digest=$(sha256sum -- "$binaries/ceditor")
         printf '%s\n' "${digest%% *}" > /tmp/ceditor.sha256
@@ -142,13 +163,8 @@ if [[ $product == ceditor ]]; then
     executables=(ceditor cagents cagentsd)
     editor_command=$public_command
 else
-    executables=(cagents cagents-ui cagentsd)
-    # The release build and the publisher require the dictation helper of
-    # every release that has one; here it must also load and run offline.
-    if [[ -e $binaries/cagents-dictate || -L $binaries/cagents-dictate ]]; then
-        executables+=(cagents-dictate)
-    fi
-    payload=("${executables[@]}")
+    select_payload
+    executables=("${payload[@]}")
     if [[ $product == cagents && $CAGENTS_SMOKE_BUNDLED_EDITOR == 1 ]]; then
         executables+=(ceditor)
         editor_command=$binaries/ceditor
@@ -162,7 +178,7 @@ else
     fi
 fi
 for executable in "${executables[@]}"; do
-    [[ -f $binaries/$executable && ! -L $binaries/$executable && -x $binaries/$executable ]] || fail "missing executable: $executable"
+    require_executable "$binaries/$executable"
     actual=$("$binaries/$executable" --version)
     [[ $actual == "$executable $version" ]] || fail "wrong shipped version: $actual"
     "$binaries/$executable" --help > /tmp/help
@@ -232,8 +248,7 @@ if [[ -n $daemon_cli ]]; then
     daemon_cli=
 fi
 if [[ $product != ceditor ]]; then
-    # Hash the actual shipped executables before removing the package.
-    (cd "$binaries" && sha256sum -- "${payload[@]}") > /tmp/payload.sha256
+    write_payload_report > /tmp/payload.sha256
 fi
 case $artifact in
     *.deb)
