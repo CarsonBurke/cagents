@@ -87,7 +87,10 @@ impl Cagents {
             };
             if changed {
                 entry.remove();
-            } else {
+            } else if binding.resolved.is_some() {
+                // Unresolved reads may add then remove an unrelated remote.
+                // Only a successful resolution can refresh the evidence for
+                // the watch's original repository.
                 watch.remotes = Some(binding.remotes);
             }
         }
@@ -408,6 +411,41 @@ mod tests {
         }));
         assert!(!app.watches_review_requests());
         assert!(app.refresh_ui.review_requests.snapshots().next().is_none());
+    }
+
+    #[test]
+    fn a_resolved_remote_alias_survives_unrelated_changes_during_an_outage() {
+        let mut app = watching_one_repository();
+        let project = app.sidebar_model.projects[0].id;
+        let repository = app.review_watches[&project].repository.clone();
+        let origin = GitHubRepoKey::new("work-alias.example", None, "owner", "repo").unwrap();
+        let other = GitHubRepoKey::new("github.com", None, "other", "upstream").unwrap();
+        let ready = GitHubAvailability::Ready {
+            repository_key: repository.clone(),
+            pull_requests: Vec::new(),
+            refreshed_at: 1,
+        };
+        let bound = |repo: &GitHubRepoKey, resolved, extra| {
+            let mut remotes = BTreeMap::from([("origin".into(), repo.clone())]);
+            if let Some(extra) = extra {
+                remotes.insert("upstream".into(), extra);
+            }
+            Some(RepositoryBinding {
+                local: Some(repo.clone()),
+                resolved,
+                remotes,
+            })
+        };
+        app.update_review_binding(project, &ready, bound(&origin, Some(repository), None));
+        let failed = GitHubAvailability::Failed {
+            detail: "resolver unavailable".into(),
+        };
+        for extra in [Some(other.clone()), None] {
+            app.update_review_binding(project, &failed, bound(&origin, None, extra));
+            assert!(app.watches_review_requests());
+        }
+        app.update_review_binding(project, &failed, bound(&other, None, None));
+        assert!(!app.watches_review_requests());
     }
 
     #[test]
