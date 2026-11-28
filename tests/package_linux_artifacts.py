@@ -38,7 +38,7 @@ class PackageLinuxArtifacts(unittest.TestCase):
         for leaf in ("scripts", "packaging"):
             (self.checkout / leaf).mkdir(parents=True)
         for name in ("package-linux.sh", "package-ceditor-linux.sh", "package-release-linux",
-                     "build-ceditor-product", "cargo_artifacts.py"):
+                     "package-portable-linux", "build-ceditor-product", "cargo_artifacts.py"):
             shutil.copy2(ROOT / "scripts" / name, self.checkout / "scripts" / name)
         for name in ("dev.cagents.Cagents.desktop", "dev.cagents.Cagents.Daemon.desktop",
                      "dev.cagents.Cagents.svg", "dev.cagents.Cagents.png",
@@ -420,6 +420,45 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
         self.assertEqual(len(self.builds()), 8)
         self.assertFalse(self.dist.exists())
 
+    def test_failed_compressor_leaves_the_previous_portable_archive_intact(self):
+        self.dist.mkdir()
+        archive = self.dist / f"cagents-{VERSION}-{NATIVE}.tar.gz"
+        archive.write_bytes(b"previous archive")
+        self.tool("gzip", 'print("partial gzip output")\nsys.exit(17)\n')
+        result = self.package("full", "--archive-only")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.events("gzip"), [["-n", "-1", "-c"]])
+        self.assertEqual(archive.read_bytes(), b"previous archive")
+        self.assertEqual(list(self.dist.iterdir()), [archive])
+
+    def test_streaming_keeps_the_spooled_archive_bytes_at_both_compression_levels(self):
+        stage = self.directory / "staged packages"
+        tree = stage / "fixture"
+        tree.mkdir(parents=True)
+        self.executable(tree / "command", "#!/bin/sh\nprintf fixture\n")
+        (tree / "alias").symlink_to("command")
+        spool = self.directory / "old.tar"
+        subprocess.run(
+            ["tar", "--sort=name", "--mtime=@42", "--owner=0", "--group=0",
+             "--numeric-owner", "--format=gnu", "-cf", str(spool), "fixture"],
+            cwd=stage, env=self.environment, check=True, timeout=HANG_GUARD,
+        )
+        self.dist.mkdir()
+        archive = self.dist / "fixture.tar.gz"
+        helper = self.checkout / "scripts/package-portable-linux"
+        for level in ("-1", "-9"):
+            with self.subTest(level=level):
+                before = subprocess.check_output(
+                    ["gzip", "-n", level, "-c", str(spool)],
+                    env=self.environment, timeout=HANG_GUARD,
+                )
+                subprocess.run(
+                    [str(helper), str(stage), "fixture", str(archive), "42", level],
+                    env=self.environment, check=True, timeout=HANG_GUARD,
+                )
+                self.assertEqual(archive.read_bytes(), before)
+                self.assertEqual(list(self.dist.iterdir()), [archive])
+
     def test_release_keeps_each_cargo_timing_outside_the_bundle(self):
         timings = self.directory / "qualification-timings"
         timings.mkdir()
@@ -590,7 +629,7 @@ signal.pause()
         self.assert_packages("browserless")
 
     def test_prebuilt_layout_does_not_require_python(self):
-        for command in ("awk", "date", "gzip", "install", "mktemp", "sed",
+        for command in ("awk", "date", "gzip", "install", "mktemp", "mv", "sed",
                         "sha256sum", "sort", "tar", "touch", "wc", "dirname", "rm",
                         "chmod", "ln", "find", "cat"):
             (self.tools / command).symlink_to(shutil.which(command))

@@ -394,7 +394,7 @@ class PackageDependencies(unittest.TestCase):
         # Leave only explicit ordinary commands and fixtures on PATH, so a real
         # host readelf cannot accidentally satisfy the missing-tool control.
         for command in (
-            "awk", "date", "dpkg-deb", "gzip", "install", "mktemp", "sed",
+            "awk", "date", "dpkg-deb", "gzip", "install", "mktemp", "mv", "sed",
             "sha256sum", "sort", "tar", "touch", "wc", "dirname", "uname", "getconf",
         ):
             executable = shutil.which(command)

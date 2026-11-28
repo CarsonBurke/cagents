@@ -119,7 +119,7 @@ case $VARIANT in
     *) fail "unknown package variant: $VARIANT" ;;
 esac
 
-for command in awk cargo date gzip install mktemp readelf sed sha256sum sort strip tar touch wc; do
+for command in awk cargo date gzip install mktemp mv readelf sed sha256sum sort strip tar touch wc; do
     command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
 done
 [ "$ARCHIVE_ONLY" = 1 ] || command -v dpkg-deb >/dev/null 2>&1 || fail 'required command not found: dpkg-deb'
@@ -497,20 +497,8 @@ install -m 0644 "$ROOT_DIR/packaging/THIRD-PARTY-NOTICES" "$SHARE_DIR/doc/cagent
 
 install -d -m 0755 "$DIST_DIR"
 PACKAGE_STARTED=$(date +%s)
-PORTABLE_TAR=$WORK_DIR/portable.tar
-(
-    cd "$WORK_DIR"
-    tar \
-        --sort=name \
-        --mtime="@$SOURCE_DATE_EPOCH" \
-        --owner=0 \
-        --group=0 \
-        --numeric-owner \
-        --format=gnu \
-        -cf "$PORTABLE_TAR" \
-        "$TOP_LEVEL"
-)
-gzip -n "$GZIP_LEVEL" -c "$PORTABLE_TAR" > "$DIST_DIR/$ARCHIVE_NAME"
+"$SCRIPT_DIR/package-portable-linux" "$WORK_DIR" "$TOP_LEVEL" "$DIST_DIR/$ARCHIVE_NAME" \
+    "$SOURCE_DATE_EPOCH" "$GZIP_LEVEL"
 
 if [ "$ARCHIVE_ONLY" = 1 ]; then
     (

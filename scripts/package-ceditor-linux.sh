@@ -51,7 +51,7 @@ case ${CARGO_BUILD_TARGET:-} in
     '') ;;
     *) fail 'unset CARGO_BUILD_TARGET; this script packages native release binaries' ;;
 esac
-for command in cargo gzip install jq mktemp sha256sum strip tar; do
+for command in cargo gzip install jq mktemp mv sha256sum strip tar; do
     command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
 done
 
@@ -135,12 +135,8 @@ ln -s ../lib/ceditor/current/bin/ceditor "$PACKAGE_ROOT/bin/ceditor"
 install -m 0644 "$ROOT_DIR/packaging/$DESKTOP_ID.desktop" "$PACKAGE_ROOT/share/applications/$DESKTOP_ID.desktop"
 install -m 0644 "$ROOT_DIR/packaging/$DESKTOP_ID.svg" "$PACKAGE_ROOT/share/icons/hicolor/scalable/apps/$DESKTOP_ID.svg"
 install -m 0644 "$ROOT_DIR/LICENSE" "$PACKAGE_ROOT/share/doc/ceditor/LICENSE"
-(
-    cd "$WORK_DIR"
-    tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 \
-        --numeric-owner --format=gnu -cf "$WORK_DIR/portable.tar" "$TOP_LEVEL"
-)
-gzip -n -9 -c "$WORK_DIR/portable.tar" > "$DIST_DIR/$ARCHIVE_NAME"
+"$SCRIPT_DIR/package-portable-linux" "$WORK_DIR" "$TOP_LEVEL" "$DIST_DIR/$ARCHIVE_NAME" \
+    "$SOURCE_DATE_EPOCH" -9
 (
     cd "$DIST_DIR"
     sha256sum "$ARCHIVE_NAME" > SHA256SUMS-ceditor
