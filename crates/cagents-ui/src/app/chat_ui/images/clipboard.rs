@@ -123,15 +123,16 @@ fn copy_whole(item: Arc<chat::Item>, origin: Origin) -> Task<Message> {
     let intent = text_copy::Intent::begin();
     let current = intent.clone();
     cosmic::task::future(async move {
-        let result = match worker(move || load(&item, &origin, Fit::Full)).await {
-            Loaded::Ready(_) if !current.is_current() => Ok(None),
-            Loaded::Ready(handle) => encode_admitted(handle, current).await,
-            Loaded::Failed(error) => Err(error),
-            Loaded::Deferred(_) => {
-                Err("Image memory is busy. Close other images and copy this one again.".into())
-            }
-            Loaded::Unavailable => Err("The image could not be read again to copy it.".into()),
-        };
+        let result =
+            match worker(move || load(&item, &origin, Fit::Full, DecodeAdmission::Wait)).await {
+                Loaded::Ready(_) if !current.is_current() => Ok(None),
+                Loaded::Ready(handle) => encode_admitted(handle, current).await,
+                Loaded::Failed(error) => Err(error),
+                Loaded::Deferred(_) => {
+                    Err("Image memory is busy. Close other images and copy this one again.".into())
+                }
+                Loaded::Unavailable => Err("The image could not be read again to copy it.".into()),
+            };
         action(Action::ImageCopied(intent, result))
     })
 }
@@ -142,16 +143,16 @@ async fn encode_admitted(
     handle: Handle,
     current: text_copy::Intent,
 ) -> Result<Option<Png>, String> {
-    let permits = encode_admission(&handle);
-    match budget().decode.clone().acquire_many_owned(permits).await {
-        Ok(memory) => run_worker(move || {
-            let _memory = memory;
-            current.is_current().then(|| encode(&handle)).transpose()
-        })
-        .await
-        .and_then(|result| result),
-        Err(_) => Err("Image memory admission is closed.".into()),
-    }
+    run_worker(move || {
+        if !current.is_current() {
+            return Ok(None);
+        }
+        let _memory = DecodeAdmission::Wait
+            .reserve(&budget().decode, encode_admission(&handle))
+            .map_err(|_| "Image memory admission is closed.".to_owned())?;
+        current.is_current().then(|| encode(&handle)).transpose()
+    })
+    .await?
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -616,7 +616,6 @@ pub enum Action {
     /// A click or context menu entry acting on a Markdown image.
     Figure(Target, u64, images::figure::Command),
     ThumbnailLoaded(Target, Arc<PathBuf>, images::Loaded),
-    RetryThumbnails(Target),
     /// Keyboard to the pane's image viewer, as sending from its composer
     /// hands it back.
     FocusImage(Target),
@@ -1161,7 +1160,6 @@ impl Action {
             Self::FigureOutOfSight => "FigureOutOfSight",
             Self::Figure(..) => "Figure",
             Self::ThumbnailLoaded(..) => "ThumbnailLoaded",
-            Self::RetryThumbnails(..) => "RetryThumbnails",
             Self::FocusImage(..) => "FocusImage",
             Self::CloseImage(..) => "CloseImage",
             Self::ImageNext(..) => "ImageNext",
@@ -1316,7 +1314,6 @@ impl Action {
                 | Self::MarkdownPrepared(..)
                 | Self::LocalPromptPrepared(..)
                 | Self::ThumbnailLoaded(..)
-                | Self::RetryThumbnails(..)
                 | Self::HandoffFinished(..)
                 | Self::ReturnedLocally(..)
                 | Self::CloseFinished(..)
@@ -19044,11 +19041,6 @@ impl Cagents {
             Action::FigureOutOfSight => {}
             Action::Figure(target, id, command) => {
                 return self.figure_command(target, id, command);
-            }
-            Action::RetryThumbnails(target) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.thumbnails.retry_deferred();
-                }
             }
             Action::ThumbnailLoaded(target, path, loaded) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
