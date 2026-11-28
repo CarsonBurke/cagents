@@ -307,7 +307,7 @@ pub(in crate::host) fn snapshot(
     after: u64,
 ) -> Result<Option<TerminalSnapshot>, ProtocolError> {
     for _ in 0..4 {
-        let (handle, offset, rows, epoch, shown, gate) = {
+        let (handle, offset, rows, epoch, shown, gate, requested_base) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             let handle = state.history_handle(client, id)?;
             let revision = state.presentation_revision(client, id);
@@ -322,15 +322,26 @@ pub(in crate::host) fn snapshot(
                 view.epoch,
                 state.subscriptions.visibility(id) == TerminalVisibility::Visible,
                 Arc::clone(&state.control_gate),
+                state
+                    .subscriptions
+                    .last_sent(client, id)
+                    .filter(|base| base.generation == after && after != 0)
+                    .cloned(),
             )
         };
         // Queue the read as terminal I/O, so no read enters a worker while an
         // exclusive request holds the gate; wait for its frame outside it.
-        let capture = handle
+        let captured = handle
             .viewport_snapshot_admitted(offset, rows, shown, || gate.terminal_io())
             .map_err(|message| {
                 ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true)
             })?;
+        let mut capture = (*captured).clone();
+        // Compare cell contents outside HostState. Equal rows can safely be
+        // shared even if another reply has since replaced the requested base.
+        if let Some(base) = &requested_base {
+            capture.share_unchanged_rows(base);
+        }
         let (capture, previous) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             let source = capture.generation;
@@ -339,17 +350,10 @@ pub(in crate::host) fn snapshot(
             else {
                 continue;
             };
-            let mut capture = (*capture).clone();
             capture.generation = revision;
             // Keep the previous grid alive until after releasing the host lock,
             // including when a full reply replaces it.
             let previous = state.subscriptions.last_sent(client, id).cloned();
-            if let Some(base) = previous
-                .as_ref()
-                .filter(|base| base.generation == after && after != 0)
-            {
-                capture.share_unchanged_rows(base);
-            }
             let capture = Arc::new(capture);
             state
                 .subscriptions
