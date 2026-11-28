@@ -171,7 +171,6 @@ struct LaunchOwnership {
 pub struct ExecutionContext {
     pub directory: Option<std::sync::Arc<std::fs::File>>,
     expected_directory: Option<crate::agent_execution::DirectoryIdentity>,
-    prepared_account: std::sync::OnceLock<crate::account::scope::LaunchAccountScope>,
     ownership: std::sync::Mutex<LaunchOwnership>,
     provider_directory: std::sync::Mutex<Option<PathBuf>>,
 }
@@ -239,27 +238,6 @@ impl ExecutionContext {
             ..Default::default()
         }
     }
-
-    pub fn bind_prepared_account(
-        &self,
-        account: crate::account::scope::LaunchAccountScope,
-    ) -> Result<(), SetupError> {
-        self.prepared_account
-            .set(account)
-            .map_err(|_| "The provider start already has a prepared account home".into())
-    }
-
-    pub(crate) fn prepared_account(&self) -> Option<&crate::account::scope::LaunchAccountScope> {
-        self.prepared_account.get()
-    }
-
-    pub fn check_prepared_account(&self, spec: &ProcessSpec) -> Result<(), SetupError> {
-        if let Some(account) = self.prepared_account() {
-            account.verified_resume_selector(&spec.working_directory, &spec.environment)?;
-        }
-        Ok(())
-    }
-
     pub fn directory_identity(
         &self,
     ) -> Result<Option<crate::agent_execution::DirectoryIdentity>, String> {
@@ -650,13 +628,6 @@ pub fn create_for_start(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter
         _ => return create(launch).map_err(SetupError::Invalid),
     }
     .map(|created| pinned(launch, created))
-}
-
-pub fn create_for_claude_resume(
-    launch: &Launch,
-    account: &crate::account::scope::LaunchAccountScope,
-) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
-    claude::create_for_resume(launch, account).map(|created| pinned(launch, created))
 }
 
 /// The provider's process keeps its sign-in where the daemon can read it,

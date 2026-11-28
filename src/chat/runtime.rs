@@ -691,22 +691,11 @@ impl LocalHandle {
         if source.launch.provider != crate::agent::Provider::Claude {
             return Err("Retained stream actors require Claude".into());
         }
-        let scope = if let Some(account) = spec
-            .execution
-            .as_ref()
-            .and_then(|context| context.prepared_account())
-        {
-            account
-                .verified_resume_selector(&spec.working_directory, &spec.environment)
-                .map_err(|error| error.to_string())?;
-            account.clone()
-        } else {
-            crate::account::scope::LaunchAccountScope::resolve(
-                source.launch.provider,
-                &spec.working_directory,
-                |name| spec.environment.get(name).map(std::ffi::OsString::from),
-            )?
-        };
+        let scope = crate::account::scope::LaunchAccountScope::resolve(
+            source.launch.provider,
+            &spec.working_directory,
+            |name| spec.environment.get(name).map(std::ffi::OsString::from),
+        )?;
         super::protocol::claude::apply_spawn_attribution(&mut spec, store.directory());
         let confirmed_session = Arc::new(Mutex::new(None));
         let followed = confirmed_session.clone();
@@ -2611,53 +2600,22 @@ fn spawn_provider(
             )
         }
     };
-    let _account =
-        crate::account::registry::authorize_command(&process).map_err(|e| e.to_string())?;
-    let prepared_home = spec
-        .execution
-        .as_ref()
-        .and_then(|context| context.prepared_account())
-        .map(|account| {
-            use std::os::unix::ffi::OsStrExt;
-
-            let selector = account
-                .verified_resume_selector(&spec.working_directory, &spec.environment)
-                .map_err(|error| error.to_string())?;
-            let selector = std::ffi::CString::new(selector.as_os_str().as_bytes())
-                .map_err(|error| error.to_string())?;
-            Ok::<_, String>((selector, account.device, account.inode))
-        })
-        .transpose()?;
-    let verify_prepared_home = prepared_home.is_some();
     {
         let directory = directory.clone();
-        // SAFETY: fchdir and stat are async-signal-safe. The selector and
-        // directory descriptor were captured in the parent and remain live.
+        // SAFETY: fchdir is async-signal-safe; the captured File remains open
+        // across fork until the provider execs.
         unsafe {
             process.pre_exec(move || {
-                if libc::fchdir(directory.as_raw_fd()) != 0 {
-                    return Err(std::io::Error::last_os_error());
+                if libc::fchdir(directory.as_raw_fd()) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
                 }
-                if let Some((selector, device, inode)) = &prepared_home {
-                    // This also checks relative selectors against the very
-                    // directory descriptor that the child uses.
-                    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
-                    if libc::stat(selector.as_ptr(), metadata.as_mut_ptr()) != 0 {
-                        return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
-                    }
-                    let metadata = metadata.assume_init();
-                    #[allow(clippy::unnecessary_cast)]
-                    let same_home = metadata.st_dev as u64 == *device
-                        && metadata.st_ino as u64 == *inode
-                        && metadata.st_mode & libc::S_IFMT == libc::S_IFDIR;
-                    if !same_home {
-                        return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
-                    }
-                }
-                Ok(())
             });
         }
     }
+    let _account =
+        crate::account::registry::authorize_command(&process).map_err(|e| e.to_string())?;
     if stop.load(Ordering::Acquire) {
         return Err("Provider startup was cancelled before process creation".into());
     }
@@ -2677,13 +2635,7 @@ fn spawn_provider(
     };
     // A retained actor sweeps its unregistered exited children; this
     // registration keeps the provider's status for its ChildGuard.
-    let failure = |error: std::io::Error| {
-        if verify_prepared_home && error.raw_os_error() == Some(libc::ESTALE) {
-            crate::account::scope::PREPARED_CLAUDE_HOME_CHANGED.to_owned()
-        } else {
-            format!("Cannot start {}: {error}", spec.program)
-        }
-    };
+    let failure = |e| format!("Cannot start {}: {e}", spec.program);
     #[cfg(target_os = "linux")]
     let (child, registration) =
         crate::daemon::adopted_orphans::spawn_owned(&mut process).map_err(failure)?;

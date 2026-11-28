@@ -73,20 +73,13 @@ pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String
 pub(crate) fn create_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, false, None)
-}
-
-pub(super) fn create_for_resume(
-    launch: &Launch,
-    account: &crate::account::scope::LaunchAccountScope,
-) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, false, Some(account))
+    create_inner(launch, None, false)
 }
 
 pub(super) fn create_history_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, true, None)
+    create_inner(launch, None, true)
 }
 
 /// Whether a non-JSON stdout line carries a complete Claude frame next to other
@@ -191,27 +184,16 @@ impl PreparedIdentity {
 pub(crate) fn create_prepared(
     launch: &Launch,
     identity: PreparedIdentity,
-    account: Option<&crate::account::scope::LaunchAccountScope>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     identity.validate(launch)?;
-    create_inner(launch, Some(identity), false, account).map_err(|error| error.to_string())
+    create_inner(launch, Some(identity), false).map_err(|error| error.to_string())
 }
 
 fn create_inner(
     launch: &Launch,
     prepared: Option<PreparedIdentity>,
     forced_history: bool,
-    account: Option<&crate::account::scope::LaunchAccountScope>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    let config = if let Some(account) = account {
-        account.verified_resume_selector(
-            &launch.recipe.working_directory,
-            &launch.recipe.environment,
-        )?;
-        Some(account.canonical_home.as_path())
-    } else {
-        None
-    };
     if forced_history
         && (launch
             .session_id
@@ -241,12 +223,9 @@ fn create_inner(
     let transcript = launch
         .session_id
         .as_deref()
-        .map(|id| History::locate(launch, id, config).map(|place| (place, id)))
+        .map(|id| History::locate(launch, id).map(|place| (place, id)))
         .transpose()?;
     let stop_marker_root = stop_markers::root();
-    if let Some(account) = account {
-        account.revalidate_for_start()?;
-    }
     let (history, history_error) = match transcript
         .map(|((config, cwd), id)| History::open(&config, &cwd, id, stop_marker_root.as_deref()))
         .transpose()
@@ -287,7 +266,7 @@ fn create_inner(
             history,
             history_error,
             stop_marker_root,
-            titles: super::claude_titles::ClaudeTitles::for_launch(launch, config),
+            titles: super::claude_titles::ClaudeTitles::new(launch),
             selected: launch_model(&launch.recipe.arguments),
             ..Claude::default()
         }),
@@ -9679,11 +9658,7 @@ impl History {
     }
     /// The account configuration and resolved directory whose transcript a
     /// launch resumes. Only a launch that names neither exactly fails here.
-    fn locate(
-        launch: &Launch,
-        id: &str,
-        prepared_config: Option<&Path>,
-    ) -> Result<(PathBuf, PathBuf), super::SetupError> {
+    fn locate(launch: &Launch, id: &str) -> Result<(PathBuf, PathBuf), super::SetupError> {
         validate_id(id).map_err(super::SetupError::Invalid)?;
         let saved_cwd = &launch.recipe.working_directory;
         let cwd = match saved_cwd.canonicalize() {
@@ -9706,9 +9681,6 @@ impl History {
                 )));
             }
         };
-        if let Some(config) = prepared_config {
-            return Ok((config.to_owned(), cwd));
-        }
         let config = launch
             .recipe
             .environment

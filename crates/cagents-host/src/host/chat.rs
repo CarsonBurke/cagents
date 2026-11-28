@@ -2759,6 +2759,11 @@ fn start_publishing(
             source_execution.as_ref()
         },
     )?;
+    // Claude's adapter opens saved history during construction. Compare the
+    // prepared home before either the adapter or the provider can read it.
+    retained_resume::prepared_account_for_start(host, &session, Some(&process_launch))
+        .map(drop)
+        .map_err(setup_error)?;
     #[cfg(target_os = "linux")]
     let ambient_path = if source.is_none()
         && session.terminal.is_none()
@@ -2874,18 +2879,7 @@ fn start_publishing(
         &process_launch.recipe.unset_environment,
         false,
     )?;
-    // Claude's adapter opens saved history during construction. Carry the
-    // checked home into both constructors and the provider spawn.
-    let prepared_account = retained_resume::prepared_account_for_start(
-        host,
-        &session,
-        Some(&process_launch),
-        saved_history_only,
-    )
-    .map_err(setup_error)?;
-    let (mut spec, mut adapter) = if let Some(account) = &prepared_account {
-        chat::protocol::create_for_claude_resume(&process_launch, account)
-    } else if let Some(owned_socket) = owned_socket {
+    let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
         chat::protocol::create_for_terminal_handoff(&process_launch)
@@ -2900,11 +2894,6 @@ fn start_publishing(
             .err()
             .unwrap_or_else(|| setup_error(message))
     })?;
-    if saved_history_only && !matches!(spec.transport, chat::protocol::TransportSpec::History) {
-        return Err(retryable_unavailable(
-            "The saved working directory became available during setup. Retry to start the provider.",
-        ));
-    }
     let remote = retained_actor::enabled(session.launch.provider, &spec.transport);
     // An agent's conversation keeps its checked directory when switching
     // from a terminal. A socket attachment also needs its pin for dispatch.
@@ -2918,7 +2907,7 @@ fn start_publishing(
     } else {
         None
     };
-    let mut execution = match (execution, &agent_directory) {
+    let execution = match (execution, &agent_directory) {
         (Some(context), _) => Some(context),
         (None, Some((_, opened))) => Some(Arc::new(chat::protocol::ExecutionContext::new(Some(
             opened.directory.clone(),
@@ -2929,14 +2918,6 @@ fn start_publishing(
         )),
         (None, None) => None,
     };
-    if let Some(account) = prepared_account
-        && !matches!(spec.transport, chat::protocol::TransportSpec::History)
-    {
-        execution
-            .get_or_insert_with(|| Arc::new(chat::protocol::ExecutionContext::new(None)))
-            .bind_prepared_account(account)
-            .map_err(setup_error)?;
-    }
     if matches!(spec.transport, chat::protocol::TransportSpec::History)
         && (source.is_some()
             || terminate_source
@@ -3299,9 +3280,6 @@ fn start_publishing(
         ) {
             let _account = crate::account::registry::authorize_spawn(&spec.environment, None)
                 .map_err(launch_account_error)?;
-            if let Some(context) = &spec.execution {
-                context.check_prepared_account(&spec).map_err(setup_error)?;
-            }
             crate::agent_execution::bundled::install(
                 Some(session.launch.provider),
                 &spec.environment,
@@ -4779,7 +4757,7 @@ fn prepare_resume(
     let closed = if previous_boot || unconfirmed {
         true
     } else if unstarted == Some(retained_resume::Unstarted::InLineage) {
-        account = retained_resume::prepared_account_for_start(host, &source, None, false)
+        account = retained_resume::prepared_account_for_start(host, &source, None)
             .map_err(setup_error)?;
         true
     } else if source.launch.provider == Provider::Claude {
@@ -4844,10 +4822,8 @@ fn record_resume_successor(
     successor: &Session,
     account: Option<crate::account::scope::LaunchAccountScope>,
 ) -> Result<(), String> {
-    let registry = match super::agent_execution::registry(host) {
-        Ok(registry) => registry,
-        Err(_) if account.is_none() => return Ok(()),
-        Err(error) => return Err(error),
+    let Ok(registry) = super::agent_execution::registry(host) else {
+        return Ok(());
     };
     let account = account
         .zip(successor.launch.session_id.as_ref())

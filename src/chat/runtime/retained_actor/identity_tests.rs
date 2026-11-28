@@ -38,7 +38,7 @@ fn original_adapter_identity_preserves_option_values_and_fresh_mode() {
         &format!("--session-id={}", selected["session_id"].as_str().unwrap())
     );
     let (rebuilt, mut adapter) =
-        chat::protocol::claude::create_prepared(&source.launch, prepared, None).unwrap();
+        chat::protocol::claude::create_prepared(&source.launch, prepared).unwrap();
     assert_eq!(rebuilt.arguments, spec.arguments);
     assert!(source.launch.session_id.is_none());
     assert!(
@@ -65,8 +65,7 @@ fn helper_refuses_prepared_identity_with_wrong_launch_mode_or_resume_id() {
     assert!(
         chat::protocol::claude::create_prepared(
             &source.launch,
-            serde_json::from_value(wrong_mode).unwrap(),
-            None,
+            serde_json::from_value(wrong_mode).unwrap()
         )
         .is_err()
     );
@@ -77,8 +76,7 @@ fn helper_refuses_prepared_identity_with_wrong_launch_mode_or_resume_id() {
     assert!(
         chat::protocol::claude::create_prepared(
             &resumed,
-            serde_json::from_value(wrong_resume).unwrap(),
-            None,
+            serde_json::from_value(wrong_resume).unwrap()
         )
         .is_err()
     );
@@ -87,55 +85,8 @@ fn helper_refuses_prepared_identity_with_wrong_launch_mode_or_resume_id() {
     assert!(
         chat::protocol::claude::create_prepared(
             &source.launch,
-            serde_json::from_value(malformed).unwrap(),
-            None,
+            serde_json::from_value(malformed).unwrap()
         )
         .is_err()
     );
-}
-
-#[test]
-fn helper_checks_the_prepared_home_again_before_opening_history() {
-    let (directory, mut source) = source();
-    let home = directory.path().join("claude");
-    let alias = directory.path().join("account");
-    let replacement = directory.path().join("replacement");
-    std::fs::create_dir(&replacement).unwrap();
-    std::os::unix::fs::symlink(&home, &alias).unwrap();
-    let conversation = uuid::Uuid::new_v4().to_string();
-    let project: String = directory
-        .path()
-        .canonicalize()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let history = home.join("projects").join(&project);
-    std::fs::create_dir_all(&history).unwrap();
-    std::fs::write(history.join(format!("{conversation}.jsonl")), "").unwrap();
-    source.launch.session_id = Some(conversation);
-    source
-        .launch
-        .recipe
-        .environment
-        .insert("CLAUDE_CONFIG_DIR".into(), alias.to_str().unwrap().into());
-    let scope = crate::account::scope::LaunchAccountScope::resolve(
-        source.launch.provider,
-        directory.path(),
-        |name| source.launch.recipe.environment.get(name).map(Into::into),
-    )
-    .unwrap();
-    let (_, adapter) = chat::protocol::create_for_claude_resume(&source.launch, &scope).unwrap();
-    let prepared = adapter.prepared_launch_identity().unwrap();
-    std::fs::remove_file(&alias).unwrap();
-    std::os::unix::fs::symlink(&replacement, &alias).unwrap();
-
-    let Err(refusal) =
-        chat::protocol::claude::create_prepared(&source.launch, prepared, Some(&scope))
-    else {
-        panic!("the retained helper accepted the replacement Claude account home");
-    };
-    assert!(refusal.contains("account home changed after Resume"));
 }

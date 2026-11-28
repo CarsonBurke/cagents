@@ -922,19 +922,18 @@ pub(super) fn resume_keeps_the_home_verified_during_prepare(stopped_for_update: 
             .unwrap();
     host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(reopened)));
     let saved = fixture.history();
-    let start_session = |session: Session| {
+    let start = || {
         process_inner(
             &host,
             0,
             ClientRequest::ChatStart {
-                session,
+                session: prepared.clone(),
                 source: None,
                 terminate_source: false,
                 execution_environment: Default::default(),
             },
         )
     };
-    let start = || start_session(prepared.clone());
     let launched_home = || {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -951,29 +950,6 @@ pub(super) fn resume_keeps_the_home_verified_during_prepare(stopped_for_update: 
         }
     };
     select(&replacement);
-    let registration = host.lock().unwrap().execution_registry.take();
-    let Err(unreadable) = start() else {
-        panic!("prepared Claude Resume started without registry evidence");
-    };
-    assert!(unreadable.retryable);
-    assert!(
-        unreadable
-            .message
-            .contains("session registry is unavailable")
-    );
-    host.lock().unwrap().execution_registry = registration;
-
-    let mut different_conversation = prepared.clone();
-    different_conversation.launch.session_id = None;
-    let Err(changed_conversation) = start_session(different_conversation) else {
-        panic!("prepared Claude Resume started a fresh conversation");
-    };
-    assert!(
-        changed_conversation
-            .message
-            .contains("changed the prepared conversation")
-    );
-
     let refused = match start() {
         Err(refusal) => refusal,
         Ok(_) => panic!(

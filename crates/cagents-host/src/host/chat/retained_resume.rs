@@ -4,7 +4,7 @@
 use super::{Handle, Provider, Session, SharedHost};
 use crate::chat::protocol::SetupError;
 use crate::{
-    account::scope::{LaunchAccountScope, PREPARED_CLAUDE_HOME_CHANGED},
+    account::scope::LaunchAccountScope,
     daemon::holder_registry::{OriginalRole, Record},
     host::model::{ArchivedHistory, NativeActorOwnership, NativeActorRetirement},
     model::HostSessionProof,
@@ -278,24 +278,11 @@ pub(super) fn prepared_account_for_start(
     host: &SharedHost,
     successor: &Session,
     launch: Option<&crate::chat::Launch>,
-    saved_history_only: bool,
 ) -> Result<Option<LaunchAccountScope>, SetupError> {
-    let registry = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .execution_registry
-            .clone()
-            .or_else(|| state.workspace_registry.clone())
-    };
-    let Some(registry) = registry else {
-        if successor.launch.provider == Provider::Claude
-            && successor.launch.session_id.is_some()
-            && !saved_history_only
-        {
-            return Err(SetupError::Unavailable(
-                "Cannot check the prepared Claude account home while the session registry is unavailable".into(),
-            ));
-        }
+    if successor.launch.provider != Provider::Claude || successor.launch.session_id.is_none() {
+        return Ok(None);
+    }
+    let Ok(registry) = super::super::agent_execution::registry(host) else {
         return Ok(None);
     };
     let prepared = registry
@@ -306,9 +293,7 @@ pub(super) fn prepared_account_for_start(
     let Some(prepared) = prepared else {
         return Ok(None);
     };
-    if successor.launch.provider != Provider::Claude
-        || successor.launch.session_id.as_deref() != Some(&prepared.conversation)
-    {
+    if successor.launch.session_id.as_deref() != Some(&prepared.conversation) {
         return Err("Claude Start changed the prepared conversation".into());
     }
     let selected = match launch {
@@ -322,7 +307,9 @@ pub(super) fn prepared_account_for_start(
         same_home_across_boots(&prepared.scope, &selected)
     };
     if !same {
-        return Err(SetupError::Unavailable(PREPARED_CLAUDE_HOME_CHANGED.into()));
+        return Err(SetupError::Unavailable(
+            "The Claude account home changed after Resume was prepared. Restore the original account home and retry".into(),
+        ));
     }
     Ok(Some(selected))
 }

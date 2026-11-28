@@ -2942,7 +2942,13 @@ impl ClientHandle {
                     },
                 )
                 .map_err(|error| error.to_string())?;
-            let prepared = match receive_start(&mut stream, &mut codec, request_id, Some(&proof))? {
+            let prepared = match receive(
+                &mut stream,
+                &mut codec,
+                request_id,
+                Some(&proof),
+                CHAT_ATTACH_TIMEOUT,
+            )? {
                 ServerResponse::ChatResumePrepared { session: prepared }
                     if super::is_retained_resume_successor(&session, &prepared) =>
                 {
