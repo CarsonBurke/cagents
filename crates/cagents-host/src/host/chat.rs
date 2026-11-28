@@ -4307,8 +4307,7 @@ fn admit_account_recovery(
         let record = state.chats.get(&source.id).ok_or_else(|| {
             error("The original conversation is no longer hosted; reconnect before switching accounts")
         })?;
-        if record.session.launch.provider != source.launch.provider
-            || record.session.launch.recipe != source.launch.recipe
+        if record.current_session() != *source
             || record.handle.confirmed_session_id() != source.launch.session_id
             || record.returning_terminal
             || record.paired_terminal.is_some()

@@ -16516,18 +16516,14 @@ impl Cagents {
                         // The daemon proved the original stopped and refused
                         // before the alternate provider started. Resume from
                         // the original descriptor without the switch's submit.
+                        let source = account_source.expect("checked account switch source");
                         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                             runtime.refresh();
+                            runtime.session = source.clone();
                             runtime.resume_failed = true;
                             runtime.error = Some(failure.message);
                         }
-                        return self.start_chat(
-                            target.card,
-                            account_source.expect("checked account switch source"),
-                            chat::Intent::Resume,
-                            None,
-                            false,
-                        );
+                        return self.start_chat(target.card, source, chat::Intent::Resume, None, false);
                     }
                     Err(failure)
                         if matches!(
