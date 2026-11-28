@@ -11994,9 +11994,6 @@ impl Cagents {
         self.settings_blur_pending()
             || !self.queued_card_closes.is_empty()
             || self.workspace.pending_close().is_some()
-            || self.held_close_answer.is_some()
-            || !self.hidden_closes.is_empty()
-            || self.chat_ui.returns_await_removal
             || !self.kept_panes.is_empty()
     }
 
@@ -21267,16 +21264,9 @@ impl Cagents {
         } = entry;
         #[rustfmt::skip]
         let task = (|| {
-        let Some(OwedProjection { mut projection, camera_only, reconcile_row_selection, model_update, save_view }) = self.owed_projection.take() else {
+        let Some(OwedProjection { mut projection, mut camera_only, reconcile_row_selection, model_update, save_view }) = self.owed_projection.take() else {
             return task;
         };
-        // Scoped proof was established during dispatch. Settings commit and
-        // close processing can invalidate it before chrome is projected.
-        if matches!(projection, Projection::ScopedChrome(_))
-            && self.update_tail_may_close_or_commit()
-        {
-            projection = Projection::Full;
-        }
         let scoped_source = matches!(projection, Projection::ScopedChrome(_))
             .then(|| Arc::downgrade(&self.durable));
         // `status` is the shell's write channel: ninety-odd call sites raise a
@@ -21286,13 +21276,18 @@ impl Cagents {
         // Before the notices drain, so one raised by a committed draft is
         // recorded with this update rather than the next.
         self.reconcile_terminal_review_owner();
-        let task = Task::batch([
-            task,
-            self.flush_settings_on_blur(),
-            self.settle_close_queue(),
-        ]);
-        if scoped_source.is_some_and(|source| source.as_ptr() != Arc::as_ptr(&self.durable)) {
+        let settings_due = self.settings_blur_pending();
+        let settings = self.flush_settings_on_blur();
+        let (close, advanced) = self.settle_close_queue();
+        let task = Task::batch([task, settings, close]);
+        // The shared tail can change the workspace of a repaint or camera
+        // update too. A close that is still waiting owes no extra work.
+        if settings_due
+            || advanced
+            || scoped_source.is_some_and(|source| source.as_ptr() != Arc::as_ptr(&self.durable))
+        {
             projection = Projection::Full;
+            camera_only = false;
         }
         let _projection_trace = crate::performance::ui_trace::projection(
             if camera_only && projection == Projection::Full {
