@@ -4168,29 +4168,24 @@ mod tests {
 
     #[test]
     fn a_holder_can_be_detached_again_by_its_successor() {
-        let mut directory = tempfile::tempdir().unwrap();
-        // Preserve the exact detached socket/checkpoint namespace on success
-        // and panic until the outer original-family guardian has settled it.
-        directory.disable_cleanup(true);
-        eprintln!(
-            "Retained terminal carry fixture: {}",
-            directory.path().display()
-        );
-        let (socket, root) = detached(
-            "stty -echo; echo ready; read line; exit 2",
-            directory.path(),
-        );
+        // Keep the original socket namespace if a step fails before both
+        // pinned processes have exited.
+        let directory = tempfile::tempdir().unwrap().keep();
+        eprintln!("Terminal carry fixture: {}", directory.display());
+        let (socket, root) = detached("stty -echo; echo ready; read line; exit 2", &directory);
         let (exits, _exited) = crossbeam_channel::bounded(1);
-        let held = adopt(&socket, exits).unwrap().held;
-        let Held { mut holder, .. } = held;
-        if let Err(error) = holder.detach(&socket, b"again") {
-            panic!("{error}");
-        }
+        let mut held = adopt(&socket, exits).unwrap().held;
+        held.holder
+            .detach(&socket, b"again")
+            .expect("detach again from the first successor");
+        drop(held);
         let (exits, exited) = crossbeam_channel::bounded(1);
         let Adopted { held, screen, .. } = adopt(&socket, exits).unwrap();
         assert_eq!(held.child.pid(), root);
         // Each detach carries its own daemon's screen.
         assert_eq!(screen, b"again");
+        let terminal_process = held.child.duplicate_pin().unwrap();
+        let holder_process = held.holder.original_process_descriptor().unwrap().unwrap();
         let mut writer = File::from(held.master.duplicate().unwrap());
         std::io::Write::write_all(&mut writer, b"\n").unwrap();
         let status = exited
@@ -4198,6 +4193,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(status.exit_code(), 2);
+        drop(writer);
+        drop(held);
+        for (role, process) in [("terminal", terminal_process), ("holder", holder_process)] {
+            assert!(
+                process.wait_for_exit(Duration::from_secs(5)).unwrap(),
+                "the original {role} outlived its terminal carry fixture"
+            );
+        }
+        std::fs::remove_dir_all(&directory).expect("remove settled terminal carry fixture");
+        assert!(!directory.try_exists().unwrap());
     }
 
     #[test]
