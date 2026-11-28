@@ -145,13 +145,14 @@ fn install_codex(root: &Path) {
 /// Serve the saved thread to the native adapter, reporting each method it
 /// calls. Connections that only probe whether anything listens are passed over.
 fn serve(listener: UnixListener, home: PathBuf, methods: mpsc::Sender<Value>) {
-    serve_until(listener, home, methods, || false);
+    serve_until(listener, home, methods, false, || false);
 }
 
 fn serve_until(
     listener: UnixListener,
     home: PathBuf,
     methods: mpsc::Sender<Value>,
+    stall_resume: bool,
     cancelled: impl Fn() -> bool,
 ) {
     listener.set_nonblocking(true).unwrap();
@@ -187,6 +188,10 @@ fn serve_until(
         let Some(id) = frame.get("id").cloned() else {
             continue;
         };
+        if stall_resume && frame["method"] == "thread/resume" {
+            let _ = methods.send(frame);
+            continue;
+        }
         let thread = json!({"id":thread_id(),"canAcceptDirectInput":true,"status":{"type":"idle"}});
         let result = match frame["method"].as_str().unwrap() {
             "initialize" => json!({"userAgent":"codex/0.166.0","codexHome":home}),
@@ -344,7 +349,7 @@ fn headless_resume_reopens_the_exact_codex_chat_and_its_cli_view() {
     if isolated(NAME).is_some() {
         return;
     }
-    resume_paired_fixture(false);
+    resume_paired_fixture(PairedResume::Headless);
 }
 
 #[test]
@@ -353,16 +358,33 @@ fn boot_resume_finishes_the_pair_after_slow_provider_startup() {
     if isolated(NAME).is_some() {
         return;
     }
-    resume_paired_fixture(true);
+    resume_paired_fixture(PairedResume::SlowBoot);
 }
 
-fn resume_paired_fixture(boot: bool) {
+#[test]
+fn boot_resume_times_out_a_stalled_codex_thread_and_the_notice_retries_the_pair() {
+    const NAME: &str = "host::chat::unserved_resume_tests::boot_resume_times_out_a_stalled_codex_thread_and_the_notice_retries_the_pair";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    resume_paired_fixture(PairedResume::StalledBoot);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PairedResume {
+    Headless,
+    SlowBoot,
+    StalledBoot,
+}
+
+fn resume_paired_fixture(mode: PairedResume) {
     use crate::{
         agent_execution::{Authority, Operation, Placement, Reply, directory::Scope, resume},
         host::agent_execution,
         model::{BootId, CardId, CardKind},
         workspace_model::{ModelEdit, views::Pane},
     };
+    let boot = mode != PairedResume::Headless;
     let (host, _, path) = fixture();
     let _lease = daemon_lease(&host);
     let root = path.parent().unwrap();
@@ -462,46 +484,111 @@ exec /bin/sleep 60
     drop(host.lock().unwrap().retire_terminal(saved.id));
 
     let (methods, received) = mpsc::channel();
-    let server_root = root.to_path_buf();
-    let server_host = host.clone();
-    let server = thread::spawn(move || {
-        let arguments = crate::test_timing::wait_for("the resumed Codex server to start", || {
-            std::fs::read_to_string(server_root.join("codex-server")).ok()
-        });
-        let arguments: Vec<_> = arguments.lines().collect();
-        let ["app-server", "--listen", address] = arguments.as_slice() else {
-            panic!("unexpected server arguments {arguments:?}");
-        };
-        let socket = address.strip_prefix("unix://").unwrap();
-        if boot {
-            crate::test_timing::wait_for("the daemon to publish the starting provider", || {
-                (!server_host.lock().unwrap().chats.is_empty()).then_some(())
-            });
-            // Cross the control request's five-second wait. The boot pass
-            // must finish the pair once the same provider becomes ready.
-            thread::sleep(Duration::from_millis(5_500));
-        } else {
-            // The server already launched. Fail the first terminal spawn
-            // before serving readiness, then restore the program for retry.
-            std::fs::rename(
-                server_root.join("bin/codex"),
-                server_root.join("bin/codex.saved"),
+    let start_server = |first_attempt| {
+        let server_root = root.to_path_buf();
+        let server_host = host.clone();
+        let methods = methods.clone();
+        thread::spawn(move || {
+            let arguments =
+                crate::test_timing::wait_for("the resumed Codex server to start", || {
+                    std::fs::read_to_string(server_root.join("codex-server")).ok()
+                });
+            let arguments: Vec<_> = arguments.lines().collect();
+            let ["app-server", "--listen", address] = arguments.as_slice() else {
+                panic!("unexpected server arguments {arguments:?}");
+            };
+            let socket = address.strip_prefix("unix://").unwrap();
+            if first_attempt && mode == PairedResume::SlowBoot {
+                crate::test_timing::wait_for("the daemon to publish the starting provider", || {
+                    (!server_host.lock().unwrap().chats.is_empty()).then_some(())
+                });
+                // Cross the control request's five-second wait. The boot pass
+                // must finish the pair once the same provider becomes ready.
+                thread::sleep(Duration::from_millis(5_500));
+            } else if first_attempt && mode == PairedResume::Headless {
+                // Fail the first terminal spawn after the provider starts.
+                std::fs::rename(
+                    server_root.join("bin/codex"),
+                    server_root.join("bin/codex.saved"),
+                )
+                .unwrap();
+            }
+            serve_until(
+                crate::descriptor::bind(socket).unwrap(),
+                server_root.join("home/.codex"),
+                methods,
+                first_attempt && mode == PairedResume::StalledBoot,
+                || false,
             )
-            .unwrap();
-        }
-        serve(
-            crate::descriptor::bind(socket).unwrap(),
-            server_root.join("home/.codex"),
-            methods,
-        );
-    });
+        })
+    };
+    let mut server = start_server(true);
 
     let running = if boot {
         let settings = crate::instance::settings_path().unwrap();
         std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
         std::fs::write(settings, "resume_sessions_after_reboot = true\n").unwrap();
-        agent_execution::resume_after_boot(Arc::downgrade(&host));
-        *host.lock().unwrap().chats.keys().next().unwrap()
+        if mode == PairedResume::StalledBoot {
+            use crate::notifications::{Application, Kind, Preferences};
+            let notifications =
+                crate::host::notifications::Broker::start(&host, Application::Cagents).unwrap();
+            let notices = notifications.handle();
+            notices.reload(Some(Preferences {
+                message_previews: true,
+                ..Default::default()
+            }));
+            host.lock().unwrap().notifications = Some(notices.clone());
+            {
+                let _budget =
+                    chat::runtime::scope_provider_startup_budget_for_test(Duration::from_secs(4));
+                agent_execution::resume_after_boot(Arc::downgrade(&host));
+            }
+            server.join().unwrap();
+            // The initialize reply reached the adapter and it asked for the
+            // exact thread; that request never got a reply.
+            resumed(&received);
+            {
+                let state = host.lock().unwrap();
+                assert!(state.chats.is_empty() && state.chat_spawning.is_empty());
+                assert!(state.terminals.is_empty() && !root.join("codex-view").exists());
+            }
+            assert_eq!(
+                store
+                    .lock()
+                    .unwrap()
+                    .chat_pane_descriptor(saved.id)
+                    .unwrap()
+                    .as_ref(),
+                Some(&saved),
+            );
+            let notice = crate::test_timing::wait_for("the boot recovery notice", || {
+                notices.snapshot().notices.into_iter().find(|notice| {
+                    notice.event.evidence.kind == Kind::NotResumed
+                        && notice.event.source_session() == Some(saved.id)
+                })
+            });
+            let preview = notice.event.content.unwrap().preview;
+            assert!(preview.contains("initialization timed out"), "{preview}");
+            let short = crate::agent_execution::mailbox::short(saved.id);
+            assert!(
+                preview.ends_with(&format!("Then run `cagents resume {short}`.")),
+                "{preview}"
+            );
+
+            std::fs::remove_file(root.join("codex-server")).unwrap();
+            server = start_server(false);
+            let Reply::Resumed(reopened) = request(Operation::Resume(short)).unwrap() else {
+                panic!("expected the exact pair to resume after the timeout");
+            };
+            assert!(
+                !reopened.already_running && !reopened.starting,
+                "{reopened:?}"
+            );
+            reopened.session
+        } else {
+            agent_execution::resume_after_boot(Arc::downgrade(&host));
+            *host.lock().unwrap().chats.keys().next().unwrap()
+        }
     } else {
         let Reply::Resumed(first) = request(Operation::Resume(saved.id.to_string())).unwrap()
         else {
@@ -1345,6 +1432,7 @@ fn a_reopened_codex_thread_served_on_another_private_listener_is_refused() {
                         crate::descriptor::bind(socket).unwrap(),
                         home,
                         methods,
+                        false,
                         || {
                             matches!(
                                 fallback_cancelled.try_recv(),

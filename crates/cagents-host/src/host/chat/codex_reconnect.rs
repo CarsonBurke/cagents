@@ -125,7 +125,8 @@ pub(in crate::host) fn restore(host: &SharedHost, source: &Session) -> Result<bo
         None,
         Some(&reconnect),
         None,
-    );
+    )
+    .and_then(|started| started.into_response(host));
     match response {
         Ok(_) => {
             host.lock()
