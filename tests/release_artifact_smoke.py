@@ -434,6 +434,7 @@ class SmokeBoundary(unittest.TestCase):
         result = self.invoke(PREPARE, ["--cache", str(cache)])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("cache marker does not match", result.stderr)
+        self.assertFalse((cache / ".lock").exists())
         self.assertEqual(marker.read_text(), old)
         self.assertEqual(provision_marker.read_text(), old)
         self.assertEqual(sentinel.read_text(), "preserve\n")
