@@ -4698,6 +4698,8 @@ fn discard_refuses_retargeted_linked_worktree_metadata() {
 
 #[test]
 fn discard_preserves_gits_repository_ownership_check() {
+    use cagents::repository::RepositoryError;
+
     struct DifferentOwner;
 
     impl ProcessExecutor for DifferentOwner {
