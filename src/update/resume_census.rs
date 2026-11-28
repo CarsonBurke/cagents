@@ -3,6 +3,8 @@
 //! Earlier builds reserialize the recovery census to verify the same
 //! rollback proof. Keep these details in a separate job artifact so those
 //! builds can still return to the exact original checkpoint.
+#[cfg(any(feature = "ui", test))]
+use super::in_flight::MAX_QUEUED;
 use super::in_flight::{InFlight, QueuedText, ResumeData};
 use super::{UpdateError, retention, write_state_file_through};
 use crate::chat::{QueuedMessage, Snapshot};
@@ -160,9 +162,36 @@ pub(super) fn enrich(state: &Path, job: &mut super::UpdateJob) {
             && let Some(entry) = entries.remove(&outcome.work.id)
             && outcome.work.queued == entry.queued
         {
-            outcome.resume = entry.details;
+            outcome.resume.queued_text = attested_text(&outcome.work, entry.details.queued_text);
         }
     }
+}
+
+#[cfg(any(feature = "ui", test))]
+fn attested_text(work: &InFlight, captured: Vec<QueuedText>) -> Vec<QueuedText> {
+    if work.queued.len() > MAX_QUEUED || captured.len() > MAX_QUEUED {
+        return Vec::new();
+    }
+    // A payload must name exactly one entry in the public census and exactly
+    // one entry in the private file. Keep the source daemon's queue order.
+    let mut by_id = std::collections::HashMap::new();
+    for message in captured {
+        by_id
+            .entry(message.id.clone())
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(message));
+    }
+    work.queued
+        .iter()
+        .filter_map(|id| {
+            if id.is_empty() || work.queued.iter().filter(|other| *other == id).count() != 1 {
+                return None;
+            }
+            by_id.remove(id).flatten().filter(|message| {
+                !message.text.is_empty() && message.text.len() <= QueuedMessage::PREVIEW_BYTES
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -247,6 +276,63 @@ mod tests {
         job.in_flight[0].work.queued.push("later".into());
         enrich(directory.path(), &mut job);
         assert!(job.in_flight[0].resume.queued_text.is_empty());
+    }
+
+    #[test]
+    fn the_resume_offer_only_reads_unambiguous_text_for_census_ids() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let work = InFlight {
+            id: TerminalId::new(),
+            queued: [
+                "first",
+                "ambiguous",
+                "ambiguous",
+                "last",
+                "repeated",
+                "oversize",
+                "empty",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..InFlight::default()
+        };
+        let mut job = job(work.clone());
+        let message = |id: &str, text: &str| QueuedText {
+            id: id.into(),
+            text: text.into(),
+        };
+        let last = message("last", "finish the job");
+        let first = message("first", "start the job");
+        let saved = Saved {
+            job: job.id.clone(),
+            entries: vec![Entry {
+                id: work.id,
+                queued: work.queued,
+                details: ResumeData {
+                    queued_text: vec![
+                        last.clone(),
+                        message("unknown", "does not belong to this queue"),
+                        message("ambiguous", "which entry is it?"),
+                        message("repeated", "one copy"),
+                        first.clone(),
+                        message("repeated", "another copy"),
+                        message("oversize", &"x".repeat(QueuedMessage::PREVIEW_BYTES + 1)),
+                        message("empty", ""),
+                    ],
+                },
+            }],
+        };
+        write_state_file_through(
+            directory.path(),
+            FILE,
+            &directory.path().join(TEMPORARY),
+            &saved,
+        )
+        .unwrap();
+
+        enrich(directory.path(), &mut job);
+
+        assert_eq!(job.in_flight[0].resume.queued_text, [first, last]);
     }
 
     #[test]
