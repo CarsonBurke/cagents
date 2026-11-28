@@ -428,10 +428,9 @@ where
             | TopCommand::Provider {
                 command: ProviderCommand::Storage { clean: true, .. },
             }
-    )
-        && ["CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN"]
-            .iter()
-            .any(|name| std::env::var_os(name).is_some());
+    ) && ["CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
     if (hosted || legacy_caller)
         && let Some(message) = user_only_message
     {

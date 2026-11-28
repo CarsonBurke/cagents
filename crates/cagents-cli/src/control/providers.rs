@@ -1,6 +1,8 @@
 use super::*;
 use cagents::{
-    account::provider_install::{ProviderStatus, ProviderStorage, ProviderUpdateResult, claude_storage::Install},
+    account::provider_install::{
+        ProviderStatus, ProviderStorage, ProviderUpdateResult, claude_storage::Install,
+    },
     agent::Provider,
 };
 

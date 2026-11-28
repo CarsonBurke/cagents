@@ -29,6 +29,7 @@ use cagents::{
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
+    settings::{self, AppSettings},
     terminal::TerminalSpawnOptions,
     terminal_ipc::{SOCKET_FILE_NAME, StartupState, TerminalDescriptor},
 };
@@ -138,11 +139,7 @@ impl Fixture {
         }
         let config = fixture.path("config").join(STORAGE_NAME);
         fs::DirBuilder::new().mode(0o700).create(&config).unwrap();
-        fs::write(
-            config.join("settings.toml"),
-            "update_providers_automatically = false\n",
-        )
-        .unwrap();
+        fixture.settings(AppSettings::default().provider_cli_storage_limit_mib);
         executable(&fixture.path("bin/curl"), CURL);
         executable(
             &fixture.path("bin/gpgv"),
@@ -232,15 +229,20 @@ impl Fixture {
         ControlClient::connect(&self.socket()).unwrap()
     }
 
-    fn settings(&self, content: &str) {
-        fs::write(
+    fn settings(&self, limit_mib: u32) {
+        let settings = AppSettings {
+            update_providers_automatically: false,
+            provider_cli_storage_limit_mib: limit_mib,
+            ..AppSettings::default()
+        };
+        settings::save(
             self.path("config").join(STORAGE_NAME).join("settings.toml"),
-            content,
+            &settings,
         )
         .unwrap();
     }
 
-    fn storage(&self, clean: bool) -> Result<ProviderStorage, String> {
+    fn storage(&self, clean: bool) -> Result<ProviderStorage, Value> {
         let mut args = vec!["storage", "claude"];
         if clean {
             args.push("--clean");
@@ -248,7 +250,7 @@ impl Fixture {
         let output = self.cli(&args);
         if output.exit_code != Some(0) {
             let response: Value = serde_json::from_slice(&output.stderr).unwrap();
-            return Err(response["error"]["kind"].as_str().unwrap().into());
+            return Err(response["error"].clone());
         }
         let response: Value = serde_json::from_slice(&output.stdout).unwrap();
         Ok(serde_json::from_value(response["data"].clone()).unwrap())
@@ -427,7 +429,10 @@ fn the_daemon_keeps_running_claude_versions_and_preserves_update_failures() {
             Some(Deferred)
         );
         assert_eq!(fixture.status(), managed);
-        assert_eq!(fixture.storage(true).unwrap_err(), "provider_storage_busy");
+        assert_eq!(
+            fixture.storage(true).unwrap_err()["kind"],
+            "provider_storage_busy"
+        );
         let settings = fixture.path("home/.claude/settings.json");
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
         fs::write(&settings, r#"{"requiredMaximumVersion":"1.0.0"}"#).unwrap();
@@ -670,8 +675,7 @@ fn cleanup_keeps_saved_recipes_launches_and_external_pins_at_capacity() {
     );
     client.write(saved.id, b"proceed\n".to_vec()).unwrap();
 
-    fixture
-        .settings("update_providers_automatically = false\nprovider_cli_storage_limit_mib = 1\n");
+    fixture.settings(1);
     fixture.expose_with_padding("4.0.0", "4.0.0", 600 * 1024);
     let deferred = fixture.maintain(Operation::Update);
     assert_eq!(deferred.last_result, Some(Deferred));
@@ -687,8 +691,7 @@ fn cleanup_keeps_saved_recipes_launches_and_external_pins_at_capacity() {
     assert!(!fixture.path("releases/4.0.0/claude.downloaded").exists());
     assert!(first.is_file());
 
-    fixture
-        .settings("update_providers_automatically = false\nprovider_cli_storage_limit_mib = 2\n");
+    fixture.settings(2);
     assert_eq!(
         fixture.maintain(Operation::Update).last_result,
         Some(Updated)
