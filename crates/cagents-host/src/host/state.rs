@@ -4869,6 +4869,8 @@ fn restore_upgrade_checkpoint(
     // Restoration records its progress on disk, but retained-owner admission
     // must still use the exact Ready payload accepted at this boundary.
     let ready_checkpoint = (checkpoint.phase == Phase::Ready).then(|| checkpoint.clone());
+    // Finishing a console intent must never admit unfinished recipe replay.
+    let can_resume_console = checkpoint.phase != Phase::Prepared && checkpoint.terminals.is_empty();
     checkpoint.phase = Phase::Restoring;
     #[cfg(target_os = "macos")]
     let restoring_digest = store.save_with_digest(&checkpoint)?;
@@ -4921,6 +4923,18 @@ fn restore_upgrade_checkpoint(
                 interrupted_setups = true;
                 setup_restore::retain_pane(host, &terminal.source, &terminal.source.launch);
             } else if checkpoint.preserve_carried {
+                if can_resume_console
+                    && restore_interrupted_console(
+                        host,
+                        ready_checkpoint.as_ref().unwrap_or(&checkpoint),
+                        terminal,
+                        holders,
+                    )?
+                {
+                    adopted.push(terminal.source.id);
+                    reattached.push(terminal.source.id);
+                    continue;
+                }
                 return Err(format!(
                     "Terminal {} could not be authenticated for continued ownership; no recipe restart was authorized. Its checkpoint was retained for explicit recovery",
                     terminal.source.id
@@ -4941,7 +4955,9 @@ fn restore_upgrade_checkpoint(
         // thread's rollout, is that conversation's problem to report, not a
         // reason to keep every other session and the daemon itself down.
         for chat in &checkpoint.chats {
-            if ChatRestore::of(chat) != ChatRestore::Retained {
+            if ChatRestore::of(chat) != ChatRestore::Retained
+                || reattached.contains(&chat.source.id)
+            {
                 continue;
             }
             if crate::daemon::termination_requested() {
@@ -5277,6 +5293,64 @@ const ADOPTION_RETRY: Duration = Duration::from_millis(500);
 /// How long the processes of a carried terminal that could not be adopted may
 /// take to end, once their holder hangs them up, before a restart is refused.
 const ABANDONED_EXIT_GRACE: Duration = Duration::from_secs(2);
+
+fn restore_interrupted_console(
+    host: &SharedHost,
+    checkpoint: &crate::upgrade::handoff::Checkpoint,
+    terminal: &crate::upgrade::handoff::Carried,
+    holders: Option<&std::path::Path>,
+) -> Result<bool, String> {
+    use crate::daemon::holder_registry::{self as registry, Kind};
+
+    let id = terminal.source.id;
+    // The validated checkpoint has already matched this carried descriptor
+    // to the chat's exact issued pair.
+    let Some(chat) = checkpoint.chats.iter().find(|chat| {
+        chat.source.id == id
+            && matches!(
+                chat.source.native_continuity,
+                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
+            )
+    }) else {
+        return Ok(false);
+    };
+    let Some(holders) = holders else {
+        return Ok(false);
+    };
+    if crate::agent_execution::console_agent(&terminal.source.launch).is_none()
+        || registry::recovery_candidate(&holder_socket(holders, id), Kind::Terminal)?.is_some()
+        || !super::agent_execution::registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .has_console_relaunch(id)?
+    {
+        return Ok(false);
+    }
+
+    // A prior restore may have released the old view and journaled the
+    // replacement before stopping. Let the retained actor authenticate that
+    // intent and publish its new pair through the regular console path.
+    if checkpoint.phase == crate::upgrade::handoff::Phase::Ready {
+        super::chat::restore_ready_checkpoint(host, &chat.source, checkpoint)?;
+    } else {
+        super::chat::restore_upgrade(host, chat)?;
+    }
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let paired = state
+        .chats
+        .get(&id)
+        .and_then(|chat| chat.paired_terminal.as_ref());
+    if !state.terminals.get(&id).is_some_and(|terminal| {
+        !terminal.handle.is_completed()
+            && terminal.handle.holder_identity().is_some()
+            && paired.is_some_and(|paired| paired.same_worker(&terminal.handle))
+    }) {
+        return Err(format!(
+            "The retained console {id} did not restore its live pair"
+        ));
+    }
+    Ok(true)
+}
 
 /// Adopts a carried terminal from the holder its predecessor left it with,
 /// reporting whether it did.
