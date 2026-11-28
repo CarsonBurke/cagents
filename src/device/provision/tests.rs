@@ -165,10 +165,7 @@ esac
     .unwrap();
 
     let output = Command::new("sh")
-        .args([
-            "-c",
-            &format!("exe=cagents\nwanted=0.2.4\nmarker={STAGED_MARKER}\n{PROBE}"),
-        ])
+        .args(["-c", &probe_script("cagents", "0.2.4")])
         .env_clear()
         .env("HOME", home.path())
         .env("PATH", format!("{}:/usr/bin:/bin", shim.display()))
@@ -274,8 +271,16 @@ fn a_device_without_cagents_gets_a_first_install() {
             upgrade: false,
         }
     );
+    assert_eq!(first.note, None);
+    let custom = plan(
+        &device("/opt/cagents/bin/cagents"),
+        &OURS,
+        &bare,
+        &Daemon::Stopped,
+    )
+    .unwrap();
     assert!(
-        first
+        custom
             .note
             .unwrap()
             .contains("/home/user/.local/bin/cagents")
@@ -400,13 +405,12 @@ fn the_device_shell_reports_its_installation() {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        write!(
-            child.stdin.take().unwrap(),
-            "exe={}\nwanted={}\nmarker={STAGED_MARKER}\n{PROBE}",
-            quote(executable),
-            quote(wanted)
-        )
-        .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(probe_script(executable, wanted).as_bytes())
+            .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success());
         Remote::parse(&String::from_utf8(output.stdout).unwrap())
@@ -436,7 +440,11 @@ fn the_device_shell_reports_its_installation() {
             wanted_staged_beside: Some("0.2.4+local.old".into()),
         })
     );
-    // SSH commands often lack ~/.local/bin; the installer's tree is found anyway.
+    // The default executable can reach the same link with a restricted SSH PATH.
+    let installed = probe("cagents", system);
+    assert!(!installed.off_path);
+    assert_eq!(installed.installation, remote.installation);
+    fs::remove_file(bin.join("cagents")).unwrap();
     let off_path = probe("cagents", system);
     assert!(off_path.off_path);
     assert_eq!(off_path.installation, remote.installation);
