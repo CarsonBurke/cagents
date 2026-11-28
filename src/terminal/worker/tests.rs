@@ -3494,7 +3494,7 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
                 "shutdown with expected exit {expected_code:?} failed after {:?}: {error}; root exited {:?}; session census {:?}",
                 started.elapsed(),
                 held.child.exited_within(Duration::ZERO),
-                close_processes::session_is_empty(held.child.pid(), Instant::now() + Duration::from_secs(2)),
+                close_processes::session_status(held.child.pid(), Instant::now() + Duration::from_secs(2)),
             );
         });
         // Escalation follows the hangup grace, long before the deadline's

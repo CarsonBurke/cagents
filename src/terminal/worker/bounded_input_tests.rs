@@ -170,7 +170,7 @@ fn finish_captured_input_worker(
 ) {
     let published = worker.published.clone();
     worker.run();
-    published.release_completed_holder();
+    published.release_retained_holder();
     assert!(published.retained_holder.lock().unwrap().is_none());
     let shutdown = handle.shutdown();
     assert!(
