@@ -3116,7 +3116,7 @@ mod tests {
         );
         assert_eq!(
             registrations.desired[&root.join(".git/worktrees")],
-            RecursiveMode::Recursive
+            RecursiveMode::NonRecursive
         );
     }
 
