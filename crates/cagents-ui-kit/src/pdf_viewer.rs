@@ -6,11 +6,9 @@
 //! zoom that fits the page to the pane until they choose a size.
 //!
 //! Pages are rasterized by the same sandboxed helper the editor uses
-//! ([`crate::document_render`]), one process per page, so a hostile document
-//! costs a helper rather than the window and no parsing happens on the UI
-//! thread. Only pages at or near the viewport are rendered, at most
-//! [`MAX_RENDERS`] at a time, and rasters far from it are dropped, so the
-//! memory held stays a few pages' worth however long the document is.
+//! ([`crate::document_render`]). The helper keeps the parsed PDF and renders
+//! one page at a time off the UI thread. Only pages at or near the viewport
+//! are rendered, and rasters far from it are dropped.
 //!
 //! The column itself is [`PageColumn`], a widget that lays the pages out from
 //! their printed sizes before any of them is drawn, draws only the ones that
@@ -36,16 +34,10 @@ use cosmic::{
 
 use crate::{
     design::{self, space},
+    document_render::DocumentRenderer,
     editor::{PDF_LOGICAL_SCALE, PageSize, PdfTone},
     ui_controls::{Icon, icon_button},
 };
-
-/// How many page renders may run at once.
-///
-/// Each is a helper process parsing the document, so this is also how many
-/// cores a fast scroll can occupy. Two keeps the page being read and the next
-/// one moving without the rest of the machine noticing.
-const MAX_RENDERS: usize = 2;
 
 /// Pages beyond the visible ones, on each side, that are rendered ahead so a
 /// reader scrolling at reading speed rarely meets a blank sheet.
@@ -152,17 +144,20 @@ struct Raster {
     tone: PdfTone,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Render {
+    page: usize,
     request: u64,
     pixels_per_point: f32,
     tone: PdfTone,
+    task: iced::task::Handle,
 }
 
 /// One open document and how it is being read.
 #[derive(Debug)]
 pub struct PdfDocument {
     path: PathBuf,
+    renderer: DocumentRenderer,
     /// Every page's printed size, learned from the first page rendered.
     sizes: Arc<[PageSize]>,
     zoom: Zoom,
@@ -174,7 +169,7 @@ pub struct PdfDocument {
     /// it is drawn on.
     scale_factor: f32,
     rasters: HashMap<usize, Raster>,
-    renders: HashMap<usize, Render>,
+    rendering: Option<Render>,
     /// Pages whose render failed at the current size and tone, with why.
     failed: HashMap<usize, String>,
     visible: Option<Visible>,
@@ -189,6 +184,7 @@ impl PdfDocument {
     /// answers the column has nothing to lay out and says it is opening.
     pub fn open(path: PathBuf, tone: PdfTone, scale_factor: f32) -> (Self, Task<PdfAction>) {
         let mut document = Self {
+            renderer: DocumentRenderer::new(&path),
             path,
             sizes: Arc::from([]),
             zoom: Zoom::default(),
@@ -196,7 +192,7 @@ impl PdfDocument {
             tone_chosen: false,
             scale_factor: sanitize_scale(scale_factor),
             rasters: HashMap::new(),
-            renders: HashMap::new(),
+            rendering: None,
             failed: HashMap::new(),
             visible: None,
             next_request: 0,
@@ -264,13 +260,12 @@ impl PdfDocument {
                 request,
                 result,
             } => {
-                let Some(render) = self.renders.get(&page).copied() else {
-                    return self.schedule();
+                let Some(render) = self
+                    .rendering
+                    .take_if(|render| render.request == request && render.page == page)
+                else {
+                    return Task::none();
                 };
-                if render.request != request {
-                    return self.schedule();
-                }
-                self.renders.remove(&page);
                 match result {
                     Ok(rendered) => {
                         if self.sizes.is_empty() || self.sizes.len() != rendered.pages {
@@ -284,7 +279,7 @@ impl PdfDocument {
                                 handle: iced::widget::image::Handle::from_rgba(
                                     raster.width,
                                     raster.height,
-                                    raster.rgba.to_vec(),
+                                    raster.rgba,
                                 ),
                                 // What was asked for, not what came back:
                                 // the helper caps a huge page's raster, and
@@ -432,28 +427,31 @@ impl PdfDocument {
         // ones just past either edge.
         let ahead = first.saturating_sub(RENDER_AHEAD)..=(last + RENDER_AHEAD).min(last_page);
         let current = visible.current.clamp(first, last);
-        let mut order = vec![current];
-        order.extend((first..=last).filter(|page| *page != current));
-        order.extend(ahead.filter(|page| *page < first || *page > last));
-        let mut tasks = Vec::new();
-        for page in order {
-            if self.renders.len() >= MAX_RENDERS {
-                break;
+        let mut on_screen =
+            std::iter::once(current).chain((first..=last).filter(|page| *page != current));
+        let next = if let Some(active) = &self.rendering {
+            if (first..=last).contains(&active.page) {
+                return Task::none();
             }
-            if self.failed.contains_key(&page) || !self.needs_render(page, wanted) {
-                continue;
-            }
-            tasks.push(self.start_render(page, wanted));
-        }
-        Task::batch(tasks)
+            // When scrolling leaves an active render behind, an empty page
+            // on screen should not wait for it. Keep work in progress when
+            // the pages on screen already have something to draw.
+            let Some(required) = on_screen
+                .find(|page| !self.failed.contains_key(page) && !self.rasters.contains_key(page))
+            else {
+                return Task::none();
+            };
+            active.task.abort();
+            Some(required)
+        } else {
+            on_screen
+                .chain(ahead.filter(|page| *page < first || *page > last))
+                .find(|page| !self.failed.contains_key(page) && self.needs_render(*page, wanted))
+        };
+        next.map_or_else(Task::none, |page| self.start_render(page, wanted))
     }
 
     fn needs_render(&self, page: usize, wanted: f32) -> bool {
-        // A page already rendering is looked at again when it lands, so a
-        // burst of zoom clicks never runs more helpers than MAX_RENDERS.
-        if self.renders.contains_key(&page) {
-            return false;
-        }
         self.rasters
             .get(&page)
             .is_none_or(|raster| !adequate(raster.pixels_per_point, raster.tone, wanted, self.tone))
@@ -463,27 +461,23 @@ impl PdfDocument {
         self.next_request = self.next_request.wrapping_add(1);
         let request = self.next_request;
         let tone = self.tone;
-        self.renders.insert(
-            page,
-            Render {
-                request,
-                pixels_per_point,
-                tone,
-            },
-        );
-        let path = self.path.clone();
-        cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                crate::editor::render_document_page_at(&path, page, tone, pixels_per_point)
-            })
-            .await
-            .unwrap_or_else(|error| Err(format!("The page worker failed: {error}.")));
+        let render = self.renderer.render(page, tone, pixels_per_point);
+        let (task, handle) = cosmic::task::future(async move {
             PdfAction::Rendered {
                 page,
                 request,
-                result,
+                result: render.await,
             }
         })
+        .abortable();
+        self.rendering = Some(Render {
+            page,
+            request,
+            pixels_per_point,
+            tone,
+            task: handle.abort_on_drop(),
+        });
+        task
     }
 
     /// The page and zoom controls, for the host to place in its toolbar
@@ -976,6 +970,63 @@ mod tests {
             };
             pages
         ]
+    }
+
+    #[test]
+    fn a_received_raster_is_handed_to_iced_without_copying_its_pixels() {
+        let (mut document, _task) =
+            PdfDocument::open(PathBuf::from("report.pdf"), PdfTone::Original, 1.0);
+        let request = document.rendering.as_ref().unwrap().request;
+        let rgba = vec![255; 16].into();
+        let rendered = crate::editor::DocumentPage {
+            pages: 1,
+            sizes: letter(1).into(),
+            page: crate::editor::PdfPage {
+                index: 0,
+                width: 2,
+                height: 2,
+                points_wide: 612.0,
+                rgba,
+            },
+        };
+        let allocation = rendered.page.rgba.clone();
+        drop(document.update(PdfAction::Rendered {
+            page: 0,
+            request,
+            result: Ok(rendered),
+        }));
+        let iced::widget::image::Handle::Rgba { pixels, .. } = &document.rasters[&0].handle else {
+            panic!("expected a decoded image");
+        };
+        assert_eq!(pixels.as_ptr(), allocation.as_ptr());
+    }
+
+    #[test]
+    fn jumping_to_an_uncached_page_cancels_the_offscreen_render() {
+        let (mut document, _task) =
+            PdfDocument::open(PathBuf::from("report.pdf"), PdfTone::Original, 1.0);
+        document.sizes = letter(10).into();
+        let active = document.rendering.as_ref().unwrap();
+        let old_task = active.task.clone();
+        let request = active.request;
+        drop(document.update(PdfAction::Visible(Visible {
+            first: 7,
+            last: 7,
+            current: 7,
+            within: 0.0,
+            pane_width: FIRST_PANE_WIDTH,
+        })));
+        assert!(old_task.is_aborted());
+        assert_eq!(document.rendering.as_ref().unwrap().page, 7);
+
+        // A result already queued at cancellation cannot replace the new render.
+        drop(document.update(PdfAction::Rendered {
+            page: 0,
+            request,
+            result: Err("stale request".into()),
+        }));
+        assert_eq!(document.rendering.as_ref().unwrap().page, 7);
+        assert!(document.failed.is_empty());
     }
 
     #[test]
