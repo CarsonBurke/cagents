@@ -2921,10 +2921,14 @@ impl ClientHandle {
                     wake.as_ref(),
                 )?
             }
-        } else if intent == Intent::Start
+        } else if (intent == Intent::Start
+            || (intent == Intent::RetryStart
+                && session.launch.provider == crate::agent::Provider::Claude))
             && let Ok(ledger) = crate::upgrade::floor::load()
             && let Some(original) = ledger.resume_source(&session).cloned()
         {
+            // A failed Start left the saved reader in the pane. Its explicit
+            // retry must prepare a new floor successor, just as Resume did.
             let request_id = attach_request;
             attach_request += 1;
             codec
