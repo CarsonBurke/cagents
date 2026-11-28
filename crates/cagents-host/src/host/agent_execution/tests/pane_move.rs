@@ -543,7 +543,10 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
     let accepted = submit(&host, &Authority::default(), request).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     const USER: u64 = 1;
-    host.lock().unwrap().register_client(USER);
+    const WINDOW: u64 = 2;
+    for client in [USER, WINDOW] {
+        host.lock().unwrap().register_client(client);
+    }
     let request_as = |request: ClientRequest| {
         process_request(&host, USER, request).map(|(response, _, _)| response)
     };
@@ -648,62 +651,66 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
     );
     assert!(showing(plain).is_empty());
 
-    // A window saves the same conversation first. The skipped insertion
-    // must leave the window's pane in place and retire the channel it never filled.
-    let raced = ChannelId::new();
-    let winner = pane(CardKind::Chat(
-        host.lock().unwrap().chats[&plain].current_session(),
-    ));
-    let source = winner.clone();
-    let shared = host.clone();
-    crate::host::workspace::before_transfer(Some(Box::new(move || {
-        process_request(
-            &shared,
-            USER,
-            ClientRequest::EditWorkspaceModel {
-                edit: ModelEdit::SeedView {
-                    scope: Scope::Channel(other),
-                    panes: vec![source.clone()],
-                    closed: vec![],
-                },
+    // A window saves the same conversation first. Cleanup may retire the
+    // empty destination only if the window has left its metadata alone.
+    for rename in [None, Some("Keep for later")] {
+        let destination = ChannelId::new();
+        let winner = pane(CardKind::Chat(
+            host.lock().unwrap().chats[&plain].current_session(),
+        ));
+        let source = winner.clone();
+        let shared = host.clone();
+        let scope = Scope::Channel(other);
+        crate::host::workspace::before_transfer(Some(Box::new(move || {
+            let window_edit = |edit| {
+                process_request(&shared, WINDOW, ClientRequest::EditWorkspaceModel { edit })
+                    .unwrap();
+            };
+            if let Some(title) = rename {
+                window_edit(ModelEdit::RetitleChannel {
+                    id: destination,
+                    title: title.into(),
+                });
+            }
+            window_edit(ModelEdit::SeedView {
+                scope: Scope::Channel(other),
+                panes: vec![source.clone()],
+                closed: vec![],
+            });
+        })));
+        let lost = request_as(ClientRequest::MovePane {
+            pane: Some(CardId::from_uuid(plain.as_uuid())),
+            destination: PaneDestination::NewChannel {
+                id: destination,
+                title: "Lost race".into(),
             },
-        )
-        .unwrap();
-    })));
-    let lost = request_as(ClientRequest::MovePane {
-        pane: Some(CardId::from_uuid(plain.as_uuid())),
-        destination: PaneDestination::NewChannel {
-            id: raced,
-            title: "Lost race".into(),
-        },
-        operation: uuid::Uuid::new_v4(),
-    });
-    crate::host::workspace::before_transfer(None);
-    assert!(
-        lost.unwrap_err()
-            .message
-            .contains("A window showed this session")
-    );
-    assert_eq!(
-        showing(plain),
-        vec![(Scope::Channel(other), winner.clone())]
-    );
-    assert!(
-        model().channel(raced).is_none(),
-        "the skipped insert left an empty channel"
-    );
-    let scope = Scope::Channel(other);
-    edit(ModelEdit::ChangeView {
-        expected_revision: model()
-            .views
-            .iter()
-            .find(|view| view.scope == scope)
-            .unwrap()
-            .revision,
-        scope,
-        operation: uuid::Uuid::new_v4(),
-        change: Change::Remove { id: winner.id },
-    });
+            operation: uuid::Uuid::new_v4(),
+        });
+        crate::host::workspace::before_transfer(None);
+        let error = lost.unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::InvalidRequest);
+        assert!(error.message.contains("A window showed this session"));
+        assert_eq!(showing(plain), vec![(scope.clone(), winner.clone())]);
+        let after = model();
+        assert_eq!(
+            after
+                .channel(destination)
+                .map(|channel| channel.title.as_str()),
+            rename,
+            "cleanup must preserve a renamed destination and retire an untouched one"
+        );
+        edit(ModelEdit::ChangeView {
+            expected_revision: after
+                .views
+                .iter()
+                .find(|view| view.scope == scope)
+                .unwrap()
+                .revision,
+            scope,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Remove { id: winner.id },
+        });
+    }
 
     // Into its own project's: a new pane showing the same conversation.
     let canonical = std::fs::canonicalize(&project).unwrap();

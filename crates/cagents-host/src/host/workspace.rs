@@ -144,7 +144,7 @@ pub(super) fn edit_delta(
     origin: ClientId,
     edit: ModelEdit,
 ) -> Result<crate::workspace_model::delta::EditReceipt, ProtocolError> {
-    edit_then(host, origin, edit, |_| Ok(())).map(|(receipt, ())| receipt)
+    edit_then(host, origin, edit, |_| Ok(())).map(|(applied, ())| applied.receipt)
 }
 
 /// Commit and publish an edit, then run `then` before the writer is released,
@@ -154,7 +154,7 @@ fn edit_then<T>(
     origin: ClientId,
     edit: ModelEdit,
     then: impl FnOnce(&Registry) -> Result<T, ProtocolError>,
-) -> Result<(crate::workspace_model::delta::EditReceipt, T), ProtocolError> {
+) -> Result<(DeltaApplied, T), ProtocolError> {
     edit_then_guarded(host, origin, edit, |_, _| Ok(()), then)
 }
 
@@ -164,7 +164,7 @@ fn edit_then_guarded<T>(
     edit: ModelEdit,
     guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<(), EditError>,
     then: impl FnOnce(&Registry) -> Result<T, ProtocolError>,
-) -> Result<(crate::workspace_model::delta::EditReceipt, T), ProtocolError> {
+) -> Result<(DeltaApplied, T), ProtocolError> {
     let edit = edit
         .canonicalized()
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false))?;
@@ -253,7 +253,7 @@ fn edit_then_guarded<T>(
         );
     }
     let then = then(&registry)?;
-    Ok((applied.receipt, then))
+    Ok((applied, then))
 }
 
 fn apply_title(

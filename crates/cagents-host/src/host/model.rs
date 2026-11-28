@@ -377,6 +377,20 @@ impl Registry {
         channel_row(&self.db, id)
     }
 
+    /// A provisional channel cannot be rolled back after another edit changes
+    /// its metadata. Check under the same SQL writer admission as retirement.
+    pub(super) fn guard_unchanged_channel(
+        db: &Connection,
+        expected: &ModelChannel,
+    ) -> Result<(), EditError> {
+        if channel_row(db, expected.id)?.as_ref() != Some(expected) {
+            return Err(EditError::ChangeRefused(
+                "The channel metadata changed before retirement".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn pane_view_in_snapshot(
         &self,
         pane: crate::model::CardId,
