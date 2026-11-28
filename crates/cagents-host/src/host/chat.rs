@@ -4642,7 +4642,7 @@ fn prepare_resume(
     source: Session,
     queue: Option<&mut Option<chat::ExitedQueue>>,
 ) -> Result<Session, ProtocolError> {
-    if let Some(session) = floor_history::prepare_resume(host, &source).map_err(unavailable)? {
+    if let Some(session) = floor_history::prepare_resume(host, &source)? {
         return Ok(session);
     }
     let proof = host

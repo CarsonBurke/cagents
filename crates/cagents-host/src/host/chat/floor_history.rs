@@ -241,16 +241,14 @@ fn install(
 pub(super) fn prepare_resume(
     host: &SharedHost,
     requested: &Session,
-) -> Result<Option<Session>, String> {
-    let ledger = crate::upgrade::floor::load()?;
+) -> Result<Option<Session>, ProtocolError> {
+    let ledger = crate::upgrade::floor::load().map_err(unavailable)?;
     let Some(source) = ledger.resume_source(requested) else {
         return Ok(None);
     };
-    let conversation = source
-        .launch
-        .session_id
-        .as_deref()
-        .ok_or("This pane has no recorded conversation; start a new conversation instead")?;
+    let conversation = source.launch.session_id.as_deref().ok_or_else(|| {
+        unavailable("This pane has no recorded conversation; start a new conversation instead")
+    })?;
     let proof = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -267,56 +265,72 @@ pub(super) fn prepare_resume(
                     && record.handle.session_id().as_deref() == Some(conversation)
             })
         {
-            return Err("This conversation still has a provider or a transition in progress; nothing was started".into());
+            return Err(unavailable(
+                "This conversation still has a provider or a transition in progress; nothing was started",
+            ));
         }
     }
-    if has_native_owner(source).map_err(|error| error.message)? {
-        return Err("This conversation is still running, not attached; stop its earlier provider before resuming".into());
+    if has_native_owner(source).map_err(|error| unavailable(error.message))? {
+        return Err(unavailable(
+            "This conversation is still running, not attached; stop its earlier provider before resuming",
+        ));
     }
     if let Some(listener) = &source.owned_codex_listener
-        && owned_listener::served(&listener.socket).map_err(|error| error.to_string())?
+        && owned_listener::served(&listener.socket)
+            .map_err(|error| unavailable(error.to_string()))?
     {
-        return Err("This conversation is still running, not attached; stop its earlier provider before resuming".into());
+        return Err(unavailable(
+            "This conversation is still running, not attached; stop its earlier provider before resuming",
+        ));
     }
     if source
         .proof
         .as_ref()
         .is_some_and(|old| old.boot_id == proof.boot_id)
     {
-        verify_resume_processes(host, source, &proof)?;
+        verify_resume_processes(host, source, &proof).map_err(unavailable)?;
         if matches!(
             source.native_continuity,
             chat::NativeContinuity::RetainedClaudeActor { .. }
         ) {
-            let retirement = retained_resume::inspect_resume_retirement(host, source)?;
-            if !retained_resume::prepare_resume_verified(host, source, retirement.verified())? {
-                return Err(
-                    "The earlier Claude provider's end could not be proved; nothing was started"
-                        .into(),
-                );
+            let retirement =
+                retained_resume::inspect_resume_retirement(host, source).map_err(unavailable)?;
+            if !retained_resume::prepare_resume_verified(host, source, retirement.verified())
+                .map_err(unavailable)?
+            {
+                return Err(unavailable(
+                    "The earlier Claude provider's end could not be proved; nothing was started",
+                ));
             }
         }
+    } else if source.launch.provider == Provider::Claude {
+        // The next ID has no ownership rows for the old account home.
+        retained_resume::ensure_prior_boot_account_for_start(host, source).map_err(setup_error)?;
     }
-    super::super::agent_execution::stopped(host, source)?;
+    super::super::agent_execution::stopped(host, source).map_err(unavailable)?;
     let mut successor = source.clone();
     successor.reset_owned_codex_listener();
     successor.id = TerminalId::new();
     successor.proof = None;
     successor.terminal = None;
     if let Ok(registry) = super::super::agent_execution::registry(host) {
-        registry.lock().unwrap_or_else(|p| p.into_inner()).succeed(
-            successor.id,
-            source.id,
-            source
-                .terminal
-                .as_ref()
-                .and_then(|terminal| terminal.recovery_origin),
-            |members| {
-                host.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .any_other_live(members, source.id)
-            },
-        )?;
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .succeed(
+                successor.id,
+                source.id,
+                source
+                    .terminal
+                    .as_ref()
+                    .and_then(|terminal| terminal.recovery_origin),
+                |members| {
+                    host.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .any_other_live(members, source.id)
+                },
+            )
+            .map_err(unavailable)?;
     }
     Ok(Some(successor))
 }
@@ -1087,6 +1101,7 @@ mod flow_tests {
         assert!(
             prepare_resume(&host, source)
                 .unwrap_err()
+                .message
                 .contains("still has a provider")
         );
         live_handle.close().unwrap();
@@ -1114,5 +1129,6 @@ mod flow_tests {
             })
             .unwrap();
         verify_history_retirement(&host, unnamed_codex);
+        super::super::lost_agent_close_tests::stopped_update_resume_keeps_the_prior_boot_account();
     }
 }
