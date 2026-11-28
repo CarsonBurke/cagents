@@ -4392,6 +4392,349 @@ fn discard_reports_restored_paths_when_untracked_classification_fails() {
     }
 }
 
+#[test]
+fn tracked_discard_uses_the_linked_checkout_and_its_own_index_after_relocation() {
+    struct RelocateAtRestore {
+        worktree: PathBuf,
+        relocated: PathBuf,
+    }
+
+    impl ProcessExecutor for RelocateAtRestore {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            if command.arguments.iter().any(|arg| arg == "restore") {
+                fs::rename(&self.worktree, &self.relocated).unwrap();
+                fs::create_dir(&self.worktree).unwrap();
+                fs::write(self.worktree.join("selected.txt"), b"replacement edits").unwrap();
+            }
+            SystemProcessExecutor.execute(&isolate(command.clone()), cancellation)
+        }
+    }
+
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.write("selected.txt", b"base");
+    fixture.git_in_work(&["add", "selected.txt"]);
+    fixture.commit("base");
+    let linked = fixture.root.path().join("linked");
+    fixture.git_in_work(&[
+        OsStr::new("worktree"),
+        OsStr::new("add"),
+        OsStr::new("--detach"),
+        linked.as_os_str(),
+    ]);
+    fs::write(linked.join("selected.txt"), b"linked stage").unwrap();
+    fixture.run(&linked, &["add", "selected.txt"]);
+    fixture.run(&linked, &["update-index", "--split-index"]);
+    fs::write(linked.join("selected.txt"), b"linked edits").unwrap();
+    let index = fixture.run(
+        &linked,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    );
+    let index = PathBuf::from(String::from_utf8(index).unwrap().trim());
+    let original_index = fs::read(&index).unwrap();
+    let relocated = linked.with_file_name("relocated");
+    let service = RepositoryService::new(
+        &fixture.git,
+        Arc::new(RelocateAtRestore {
+            worktree: linked.clone(),
+            relocated: relocated.clone(),
+        }),
+    );
+
+    let outcome = service
+        .discard(
+            &DiscardRequest {
+                worktree: linked.clone(),
+                tracked: vec![PathSelection::new(path("selected.txt"))],
+                untracked: Vec::new(),
+                confirmed: true,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        MutationOutcome::Applied {
+            paths: vec![path("selected.txt")],
+        }
+    );
+    assert_eq!(
+        fs::read(linked.join("selected.txt")).unwrap(),
+        b"replacement edits"
+    );
+    assert_eq!(
+        fs::read(relocated.join("selected.txt")).unwrap(),
+        b"linked stage"
+    );
+    assert_eq!(fs::read(index).unwrap(), original_index);
+    assert_eq!(
+        fs::read(fixture.work().join("selected.txt")).unwrap(),
+        b"base"
+    );
+    assert!(!relocated.read_dir().unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".cagents-tmp-")
+    }));
+}
+
+#[test]
+fn tracked_discard_requires_the_selected_checkout_after_git_changes_directory() {
+    struct EnterReplacement(PathBuf);
+
+    impl ProcessExecutor for EnterReplacement {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let mut command = isolate(command.clone());
+            if command.arguments.iter().any(|arg| arg == "restore") {
+                // Model Git having entered a replacement after resolving its
+                // canonical worktree. Keep the selected index and Git dirs.
+                command = command.cwd(&self.0);
+            }
+            SystemProcessExecutor.execute(&command, cancellation)
+        }
+    }
+
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.write("selected.txt", b"staged");
+    fixture.git_in_work(&["add", "selected.txt"]);
+    fixture.write("selected.txt", b"original edits");
+    fixture.write("draft.txt", b"original draft");
+    let replacement = fixture.root.path().join("replacement");
+    fs::create_dir(&replacement).unwrap();
+    fs::write(replacement.join("selected.txt"), b"replacement edits").unwrap();
+    let service = RepositoryService::new(
+        &fixture.git,
+        Arc::new(EnterReplacement(replacement.clone())),
+    );
+
+    let outcome = service
+        .discard(
+            &DiscardRequest {
+                worktree: fixture.work(),
+                tracked: vec![PathSelection::new(path("selected.txt"))],
+                untracked: vec![path("draft.txt")],
+                confirmed: true,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(!matches!(outcome, MutationOutcome::Applied { .. }));
+    assert_eq!(
+        fs::read(replacement.join("selected.txt")).unwrap(),
+        b"replacement edits"
+    );
+    assert_eq!(
+        fs::read(fixture.work().join("selected.txt")).unwrap(),
+        b"original edits"
+    );
+    assert_eq!(
+        fs::read(fixture.work().join("draft.txt")).unwrap(),
+        b"original draft"
+    );
+    assert!(!fixture.work().join(".git/index.lock").exists());
+}
+
+#[test]
+fn discard_keeps_files_when_the_admin_directory_is_replaced_under_its_lock() {
+    struct ReplaceAdmin {
+        admin: PathBuf,
+        relocated: PathBuf,
+    }
+
+    impl ProcessExecutor for ReplaceAdmin {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let output = SystemProcessExecutor.execute(&isolate(command.clone()), cancellation)?;
+            if command.arguments.iter().any(|arg| arg == "ls-files") {
+                fs::rename(&self.admin, &self.relocated).unwrap();
+                fs::create_dir(&self.admin).unwrap();
+                fs::write(self.admin.join("index.lock"), b"replacement lock").unwrap();
+            }
+            Ok(output)
+        }
+    }
+
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.write("draft.txt", b"keep this draft");
+    let admin = fixture.work().join(".git");
+    let relocated = fixture.root.path().join("relocated-git");
+    let service = RepositoryService::new(
+        &fixture.git,
+        Arc::new(ReplaceAdmin {
+            admin: admin.clone(),
+            relocated: relocated.clone(),
+        }),
+    );
+    let outcome = service
+        .discard(
+            &DiscardRequest {
+                worktree: fixture.work(),
+                tracked: Vec::new(),
+                untracked: vec![path("draft.txt")],
+                confirmed: true,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+    assert!(matches!(outcome, MutationOutcome::NotApplied { .. }));
+    assert_eq!(
+        fs::read(fixture.work().join("draft.txt")).unwrap(),
+        b"keep this draft"
+    );
+    assert!(!relocated.join("index.lock").exists());
+    assert_eq!(
+        fs::read(admin.join("index.lock")).unwrap(),
+        b"replacement lock"
+    );
+}
+
+#[test]
+fn discard_refuses_retargeted_linked_worktree_metadata() {
+    struct RetargetGitfile {
+        locator: PathBuf,
+        target: PathBuf,
+        indirect: bool,
+    }
+
+    fn write_gitfile(path: &Path, target: &Path) {
+        let mut contents = b"gitdir: ".to_vec();
+        contents.extend_from_slice(target.as_os_str().as_encoded_bytes());
+        contents.push(b'\n');
+        fs::write(path, contents).unwrap();
+    }
+
+    impl ProcessExecutor for RetargetGitfile {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let output = SystemProcessExecutor.execute(&isolate(command.clone()), cancellation)?;
+            if command.arguments.iter().any(|arg| arg == "ls-files") {
+                if self.indirect {
+                    fs::remove_file(&self.locator).unwrap();
+                    std::os::unix::fs::symlink(&self.target, &self.locator).unwrap();
+                } else {
+                    write_gitfile(&self.locator, &self.target);
+                }
+            }
+            Ok(output)
+        }
+    }
+
+    for indirect in [false, true] {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        fixture.write("draft.txt", b"tracked in the main checkout");
+        fixture.git_in_work(&["add", "draft.txt"]);
+        fixture.commit("base");
+        let linked = fixture.root.path().join("linked");
+        fixture.git_in_work(&[
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("--detach"),
+            linked.as_os_str(),
+        ]);
+        fixture.run(&linked, &["rm", "--cached", "draft.txt"]);
+        fs::write(linked.join("draft.txt"), b"linked work to keep").unwrap();
+        let gitfile = linked.join(".git");
+        let locator = if indirect {
+            let admin = fixture.run(&linked, &["rev-parse", "--absolute-git-dir"]);
+            let admin = PathBuf::from(String::from_utf8(admin).unwrap().trim());
+            let alias = linked.join("admin-alias");
+            std::os::unix::fs::symlink(admin, &alias).unwrap();
+            write_gitfile(&gitfile, Path::new("admin-alias"));
+            alias
+        } else {
+            gitfile
+        };
+        let service = RepositoryService::new(
+            &fixture.git,
+            Arc::new(RetargetGitfile {
+                locator,
+                target: fixture.work().join(".git"),
+                indirect,
+            }),
+        );
+        let outcome = service
+            .discard(
+                &DiscardRequest {
+                    worktree: linked.clone(),
+                    tracked: Vec::new(),
+                    untracked: vec![path("draft.txt")],
+                    confirmed: true,
+                },
+                &CancellationToken::new(),
+            )
+            .unwrap();
+
+        assert!(matches!(outcome, MutationOutcome::NotApplied { .. }));
+        assert_eq!(
+            fs::read(linked.join("draft.txt")).unwrap(),
+            b"linked work to keep"
+        );
+    }
+}
+
+#[test]
+fn discard_preserves_gits_repository_ownership_check() {
+    struct DifferentOwner;
+
+    impl ProcessExecutor for DifferentOwner {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            SystemProcessExecutor.execute(
+                &isolate(command.clone()).env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "true"),
+                cancellation,
+            )
+        }
+    }
+
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.write("draft.txt", b"keep this draft");
+    let service = RepositoryService::new(&fixture.git, Arc::new(DifferentOwner));
+    let result = service.discard(
+        &DiscardRequest {
+            worktree: fixture.work(),
+            tracked: Vec::new(),
+            untracked: vec![path("draft.txt")],
+            confirmed: true,
+        },
+        &CancellationToken::new(),
+    );
+    assert!(matches!(result, Err(RepositoryError::Process(failure))
+        if String::from_utf8_lossy(&failure.stderr).contains("dubious ownership")));
+    assert_eq!(
+        fs::read(fixture.work().join("draft.txt")).unwrap(),
+        b"keep this draft"
+    );
+}
+
 /// Both main and linked worktrees must hold their own index lock, so an
 /// external Git client cannot stage a selected file after classification.
 #[test]
@@ -4518,22 +4861,21 @@ fn discard_blocks_external_staging_under_the_correct_worktree_index_lock() {
 
 #[test]
 fn symlinked_worktree_discard_keeps_using_the_original_index_after_retargeting() {
-    struct RetargetAfterIndexLookup {
+    struct RetargetDuringClassification {
         alias: PathBuf,
         target: PathBuf,
     }
-    impl ProcessExecutor for RetargetAfterIndexLookup {
+    impl ProcessExecutor for RetargetDuringClassification {
         fn execute(
             &self,
             command: &CommandSpec,
             cancellation: &CancellationToken,
         ) -> Result<ProcessOutput, ProcessFailure> {
-            let output = SystemProcessExecutor.execute(&isolate(command.clone()), cancellation)?;
-            if output.success && command.arguments.iter().any(|arg| arg == "--git-path") {
+            if command.arguments.iter().any(|arg| arg == "ls-files") {
                 fs::remove_file(&self.alias).unwrap();
                 std::os::unix::fs::symlink(&self.target, &self.alias).unwrap();
             }
-            Ok(output)
+            SystemProcessExecutor.execute(&isolate(command.clone()), cancellation)
         }
     }
 
@@ -4558,7 +4900,7 @@ fn symlinked_worktree_discard_keeps_using_the_original_index_after_retargeting()
     std::os::unix::fs::symlink(fixture.work(), &alias).unwrap();
     let service = RepositoryService::new(
         &fixture.git,
-        Arc::new(RetargetAfterIndexLookup {
+        Arc::new(RetargetDuringClassification {
             alias: alias.clone(),
             target: linked.clone(),
         }),
