@@ -16523,7 +16523,13 @@ impl Cagents {
                             runtime.resume_failed = true;
                             runtime.error = Some(failure.message);
                         }
-                        return self.start_chat(target.card, source, chat::Intent::Resume, None, false);
+                        return self.start_chat(
+                            target.card,
+                            source,
+                            chat::Intent::Resume,
+                            None,
+                            false,
+                        );
                     }
                     Err(failure)
                         if matches!(
