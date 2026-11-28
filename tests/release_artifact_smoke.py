@@ -313,6 +313,13 @@ class SmokeBoundary(unittest.TestCase):
         self.assertEqual(unexpected.read_text(), "preserve me\n")
         self.assertEqual(self.recorded(), [])
         unexpected.unlink()
+        unrelated_lock = cache / ".lock"
+        unrelated_lock.write_text("unrelated lock data\n")
+        refused = self.invoke(PREPARE, ["--cache", str(cache)])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("unmarked nonempty", refused.stderr)
+        self.assertEqual(unrelated_lock.read_text(), "unrelated lock data\n")
+        unrelated_lock.unlink()
         for entry in (".lock", ".cagents-release-smoke-cache", "ubuntu-base.tar.gz"):
             with self.subTest(entry=entry):
                 link = cache / entry
@@ -324,6 +331,31 @@ class SmokeBoundary(unittest.TestCase):
         self.assertNotEqual(self.invoke(PREPARE, ["--cache", str(cache)]).returncode, 0)
         self.assertEqual(self.recorded(), [])
         self.assertFalse(self.network_calls.exists())
+
+    def test_preparation_recovers_after_the_first_cache_writer_left_only_its_lock(self):
+        cache = self.directory / "interrupted-smoke-cache"
+        cache.mkdir(mode=0o700)
+        lock_path = cache / ".lock"
+        lock_path.touch(mode=0o600)
+        marker = cache / ".cagents-release-smoke-cache"
+        arguments = ["--cache", str(cache)]
+
+        with self.subTest("original writer holds the lock"):
+            with lock_path.open("r+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                blocked = self.invoke(PREPARE, arguments)
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn("another preparation owns this cache", blocked.stderr)
+                self.assertFalse(marker.exists())
+                self.assertFalse(self.network_calls.exists())
+
+        with self.subTest("interruption releases the lock"):
+            resumed = self.invoke(PREPARE, arguments)
+            # The offline downloader records entry to the next stage and stops.
+            self.assertEqual(resumed.returncode, 99, resumed.stderr)
+            self.assertEqual(marker.read_text(), SMOKE_CACHE_ID)
+            self.assertEqual(self.network_calls.read_text(), "unexpected network\n")
+            self.assertEqual(self.recorded(), [])
 
     def test_previous_runtime_cache_is_rejected_before_fetch_or_execution(self):
         cache = self.directory / "old-runtime-cache"

@@ -40,18 +40,25 @@ for path in .lock .cagents-release-smoke-cache ubuntu-base.tar.gz; do
     [[ ! -L $CACHE/$path && ( ! -e $CACHE/$path || -f $CACHE/$path ) ]] \
         || fail "unsafe cache entry: $path"
 done
-if [[ -e $CACHE/.cagents-release-smoke-cache ]]; then
-    [[ $(cat "$CACHE/.cagents-release-smoke-cache") == "$CACHE_ID" ]] \
+marker=$CACHE/.cagents-release-smoke-cache
+if [[ ! -e $marker ]]; then
+    # The first writer can stop after creating the lock and before marking the cache.
+    (
+        shopt -s nullglob dotglob
+        for entry in "$CACHE"/*; do
+            [[ $entry == "$CACHE/.lock" && -O $entry && ! -s $entry ]] \
+                || fail 'refusing to adopt an unmarked nonempty cache'
+        done
+    )
+fi
+exec 9>>"$CACHE/.lock"
+flock -n 9 || fail 'another preparation owns this cache'
+if [[ -e $marker ]]; then
+    [[ $(cat "$marker") == "$CACHE_ID" ]] \
         || fail 'cache marker does not match this runtime; use a different cache'
 else
-    shopt -s nullglob dotglob
-    entries=("$CACHE"/*)
-    ((${#entries[@]} == 0)) || fail 'refusing to adopt an unmarked nonempty cache'
-    shopt -u nullglob dotglob
+    printf '%s\n' "$CACHE_ID" > "$marker"
 fi
-exec 9>"$CACHE/.lock"
-flock -n 9 || fail 'another preparation owns this cache'
-printf '%s\n' "$CACHE_ID" > "$CACHE/.cagents-release-smoke-cache"
 # A previous preparation can leave its scratch tree if it was killed. Every
 # writer uses this lock, and smoke runs only read the published rootfs.
 (
