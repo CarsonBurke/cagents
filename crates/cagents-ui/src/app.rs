@@ -5210,6 +5210,10 @@ pub enum Message {
         result: Result<Box<LoadedRepository>, String>,
     },
     PassiveWorktreeOwners(Box<worktree_ui::PassiveWorktreeOwners>),
+    InitialWorktreeProtection {
+        request: u64,
+        read: Arc<std::sync::Mutex<Option<crate::worktree_cleanup::InitialWindowProtection>>>,
+    },
     AttachedWorktreePrsResolved {
         project_id: ProjectId,
         generation: u64,
@@ -9913,7 +9917,8 @@ impl Cagents {
     /// the state as it now stands. This is the `Full` projection, which every
     /// narrower one must agree with.
     fn project_workspace(&mut self, reconcile_row_selection: bool) -> Task<Message> {
-        projection_stage!("worktree_protections", self.sync_worktree_protections());
+        let protections =
+            projection_stage!("worktree_protections", self.sync_worktree_protections());
         projection_stage!("sidebar_selection", self.synchronize_sidebar_selection());
         projection_stage!("sidebar_channels", self.refresh_sidebar_channels());
         projection_stage!(
@@ -9962,7 +9967,7 @@ impl Cagents {
         // Another project shown, or a review or the workspace switcher closed.
         let approval =
             projection_stage!("automation_requests", self.read_owed_automation_requests());
-        Task::batch([binding, chrome, terminal_probes, approval, git])
+        Task::batch([protections, binding, chrome, terminal_probes, approval, git])
     }
 
     /// Builds chrome for cards that appeared or were renamed, drops entries for
@@ -17568,7 +17573,6 @@ impl Application for Cagents {
             .apply_project_order(&app.durable.project_order);
         app.sidebar_state
             .set_worktree_sort(app.settings.worktree_sort);
-        app.sync_worktree_protections();
         app.sidebar_state
             .set_sidebar_worktrees(app.settings.sidebar_worktrees);
         app.sidebar_state
@@ -17619,7 +17623,8 @@ impl Application for Cagents {
             app.pane_inspectors = pane_inspector::PaneInspectors::default();
             app.sync_refresh_reconciliation_deadline();
             let chrome = app.sync_chrome();
-            return (app, chrome);
+            let protections = app.sync_worktree_protections();
+            return (app, Task::batch([chrome, protections]));
         }
         let scope = app.restore_window_view(window_view, scope_project);
         // Closed/exited replacements can still owe a lost durable acknowledgement.
@@ -17639,6 +17644,7 @@ impl Application for Cagents {
         app.start_notifications();
         let mut tasks = vec![
             scope,
+            app.sync_worktree_protections(),
             app.commit_terminal_handoffs(),
             Self::editor_discovery_task(),
             app.rehydrate_worktree_operations(),
@@ -19116,6 +19122,9 @@ impl Cagents {
                 handled!(task)
             }
             Message::PassiveWorktreeOwners(owners) => self.apply_passive_owners(*owners),
+            Message::InitialWorktreeProtection { request, read } => {
+                self.finish_initial_protection(request, &read)
+            }
             Message::AttachedWorktreePrsResolved {
                 project_id,
                 generation,
@@ -21384,8 +21393,7 @@ impl Cagents {
             // worktree or repository binding. A frame can end an animation
             // that releases a pane, so its worktree protection is kept.
             Projection::Full if camera_only => {
-                projection_stage!("worktree_protections", self.sync_worktree_protections());
-                Task::none()
+                projection_stage!("worktree_protections", self.sync_worktree_protections())
             }
             Projection::Full => {
                 #[cfg(test)]
