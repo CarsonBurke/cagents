@@ -2046,7 +2046,11 @@ impl ControlClient {
         let timed_out = |error: &ControlError| {
             matches!(error, ControlError::WaitTimeout { .. })
                 || is_timeout_error(error)
-                || (matches!(error, ControlError::DeviceAccess(_)) && Instant::now() >= deadline)
+                || matches!(
+                    error,
+                    ControlError::Connect(error)
+                        if error.kind() == io::ErrorKind::TimedOut && Instant::now() >= deadline
+                )
         };
         let budget = Some(RequestDeadline::TerminalWait(deadline));
         let result = (|| {
@@ -2062,9 +2066,9 @@ impl ControlClient {
                 )
                 .and_then(|()| self.wait_attached(terminal_id, text, deadline));
             match result {
-                Ok((generation, snapshot)) => {
+                Ok(snapshot) => {
                     let released = self
-                        .acknowledge_snapshot(terminal_id, generation, budget)
+                        .acknowledge_snapshot(&snapshot, budget)
                         .and_then(|()| self.detach_before(terminal_id, budget));
                     match released {
                         Ok(()) => Ok(snapshot),
@@ -2273,26 +2277,27 @@ impl ControlClient {
         terminal_id: TerminalId,
         text: &str,
         deadline: Instant,
-    ) -> Result<(u64, RenderedSnapshot), ControlError> {
+    ) -> Result<RenderedSnapshot, ControlError> {
         let budget = Some(RequestDeadline::TerminalWait(deadline));
-        loop {
-            if Instant::now() >= deadline {
-                return Err(ControlError::WaitTimeout {
-                    terminal_id,
-                    text: text.to_owned(),
-                });
-            }
-            if let Some((generation, snapshot)) = self.request_snapshot(terminal_id, budget)? {
+        while Instant::now() < deadline {
+            if let Some(snapshot) = self.request_snapshot(terminal_id, budget)? {
                 if snapshot.text.contains(text) {
-                    return Ok((generation, snapshot));
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    return Ok(snapshot);
                 }
-                self.acknowledge_snapshot(terminal_id, generation, budget)?;
+                self.acknowledge_snapshot(&snapshot, budget)?;
             }
             let now = Instant::now();
             if now < deadline {
                 thread::sleep(WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
             }
         }
+        Err(ControlError::WaitTimeout {
+            terminal_id,
+            text: text.to_owned(),
+        })
     }
 
     fn snapshot_until(
@@ -2309,8 +2314,8 @@ impl ControlClient {
                 .request_snapshot(terminal_id, None)
                 .and_then(|snapshot| {
                     snapshot
-                        .map(|(generation, snapshot)| {
-                            self.acknowledge_snapshot(terminal_id, generation, None)?;
+                        .map(|snapshot| {
+                            self.acknowledge_snapshot(&snapshot, None)?;
                             Ok(snapshot)
                         })
                         .transpose()
@@ -2334,7 +2339,7 @@ impl ControlClient {
         &mut self,
         terminal_id: TerminalId,
         deadline: Option<RequestDeadline>,
-    ) -> Result<Option<(u64, RenderedSnapshot)>, ControlError> {
+    ) -> Result<Option<RenderedSnapshot>, ControlError> {
         let response = self.request_attached_before(
             ClientRequest::Snapshot {
                 terminal_id,
@@ -2348,11 +2353,7 @@ impl ControlClient {
                 terminal_id: actual,
                 snapshot,
             } if actual == terminal_id => snapshot
-                .map(|snapshot| {
-                    let generation = snapshot.generation;
-                    RenderedSnapshot::from_snapshot(terminal_id, snapshot)
-                        .map(|snapshot| (generation, snapshot))
-                })
+                .map(|snapshot| RenderedSnapshot::from_snapshot(terminal_id, snapshot))
                 .transpose(),
             ServerResponse::Snapshot {
                 terminal_id: actual,
@@ -2367,16 +2368,15 @@ impl ControlClient {
 
     fn acknowledge_snapshot(
         &mut self,
-        terminal_id: TerminalId,
-        generation: u64,
+        snapshot: &RenderedSnapshot,
         deadline: Option<RequestDeadline>,
     ) -> Result<(), ControlError> {
         self.expect_accepted_before(
             ClientRequest::AcknowledgeRedraw {
-                terminal_id,
-                generation,
+                terminal_id: snapshot.terminal_id,
+                generation: snapshot.generation,
             },
-            terminal_id,
+            snapshot.terminal_id,
             deadline,
         )
     }
@@ -2415,8 +2415,11 @@ impl ControlClient {
         self.terminal_streams.insert(terminal_id);
         let replay = self.read_attachment_replay_before(terminal_id, deadline);
         if deadline.is_some() {
-            let restored = self.restore_read_timeout();
-            replay.and(restored)?;
+            let replay = replay.and(self.restore_read_timeout());
+            if replay.is_err() {
+                self.end_terminal_wait_connection();
+            }
+            replay?;
         } else {
             replay?;
         }
@@ -2434,15 +2437,7 @@ impl ControlClient {
     ) -> Result<(), ControlError> {
         let budget = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         loop {
-            let envelope = match deadline {
-                Some(deadline) => read_server_frame_from(
-                    self.protocol,
-                    &mut DeadlineReader::new(&mut self.stream, deadline),
-                )
-                .map_err(|error| reply_error(error, budget))?
-                .ok_or(ControlError::ConnectionClosed)?,
-                None => self.read_envelope()?,
-            };
+            let envelope = self.read_envelope_before(deadline, budget)?;
             self.validate_pinned_envelope(&envelope)?;
             if envelope.request_id.is_some() {
                 return Err(ControlError::RequestIdMismatch {
@@ -2916,15 +2911,7 @@ impl ControlClient {
         }
 
         loop {
-            let envelope = match deadline {
-                Some(deadline) => read_server_frame_from(
-                    self.protocol,
-                    &mut DeadlineReader::new(&mut self.stream, deadline),
-                )
-                .map_err(|error| reply_error(error, Some(reply_timeout)))?
-                .ok_or(ControlError::ConnectionClosed)?,
-                None => self.read_envelope()?,
-            };
+            let envelope = self.read_envelope_before(deadline, Some(reply_timeout))?;
             self.validate_pinned_envelope(&envelope)?;
             match envelope.request_id {
                 Some(actual) if actual != request_id => {
@@ -3060,6 +3047,22 @@ impl ControlClient {
         read_server_frame_from(self.protocol, &mut self.stream)
             .map_err(|error| reply_error(error, timeout))?
             .ok_or(ControlError::ConnectionClosed)
+    }
+
+    fn read_envelope_before(
+        &mut self,
+        deadline: Option<Instant>,
+        budget: Option<Duration>,
+    ) -> Result<ServerEnvelope, ControlError> {
+        let Some(deadline) = deadline else {
+            return self.read_envelope();
+        };
+        read_server_frame_from(
+            self.protocol,
+            &mut DeadlineReader::new(&mut self.stream, deadline),
+        )
+        .map_err(|error| reply_error(error, budget))?
+        .ok_or(ControlError::ConnectionClosed)
     }
 
     fn validate_pinned_envelope(&self, envelope: &ServerEnvelope) -> Result<(), ControlError> {
@@ -5799,23 +5802,29 @@ mod tests {
     }
 
     #[test]
-    fn terminal_wait_deadline_bounds_attachment_and_preserves_an_observed_match() {
+    fn terminal_wait_cancels_unfinished_exchanges_and_preserves_an_observed_match() {
         use std::io::Read as _;
 
         #[derive(Clone, Copy, Debug)]
-        enum Stall {
+        enum Case {
             Attach,
             Replay,
+            InvalidReplay,
+            Snapshot,
             Acknowledge,
             Detach,
+            Complete,
         }
 
         let _budget = ordinary_budget::quick();
-        for stall in [
-            Stall::Attach,
-            Stall::Replay,
-            Stall::Acknowledge,
-            Stall::Detach,
+        for case in [
+            Case::Attach,
+            Case::Replay,
+            Case::InvalidReplay,
+            Case::Snapshot,
+            Case::Acknowledge,
+            Case::Detach,
+            Case::Complete,
         ] {
             let terminal_id = TerminalId::new();
             let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
@@ -5847,7 +5856,7 @@ mod tests {
                     attach.request,
                     ClientRequest::Attach { terminal_id: id, .. } if id == terminal_id
                 ));
-                if !matches!(stall, Stall::Attach) {
+                if !matches!(case, Case::Attach) {
                     let recipe = LaunchRecipe {
                         program: "/bin/sh".into(),
                         arguments: Vec::new(),
@@ -5862,7 +5871,14 @@ mod tests {
                         ServerResponse::Attached { terminal },
                     );
                 }
-                if matches!(stall, Stall::Acknowledge | Stall::Detach) {
+                if matches!(case, Case::InvalidReplay) {
+                    reply(
+                        &mut server_stream,
+                        attach.request_id,
+                        ServerResponse::Accepted,
+                    );
+                }
+                if !matches!(case, Case::Attach | Case::Replay | Case::InvalidReplay) {
                     write_frame(
                         &mut server_stream,
                         &ServerEnvelope {
@@ -5890,27 +5906,70 @@ mod tests {
                     assert!(matches!(snapshot.request, ClientRequest::Snapshot {
                         terminal_id: id, ..
                     } if id == terminal_id));
-                    reply(
-                        &mut server_stream,
-                        snapshot.request_id,
-                        ServerResponse::Snapshot {
-                            terminal_id,
-                            snapshot: Some(TerminalSnapshot::full(
-                                &crate::terminal::RenderSnapshot::empty(),
-                            )),
-                        },
-                    );
-                    let ack: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
-                    assert!(matches!(ack.request, ClientRequest::AcknowledgeRedraw {
-                        terminal_id: id, ..
-                    } if id == terminal_id));
-                    if matches!(stall, Stall::Detach) {
-                        reply(&mut server_stream, ack.request_id, ServerResponse::Accepted);
-                        let detach: ClientEnvelope =
-                            read_frame(&mut server_stream).unwrap().unwrap();
-                        assert!(matches!(detach.request, ClientRequest::Detach {
-                            terminal_id: id
-                        } if id == terminal_id));
+                    if matches!(case, Case::Snapshot) {
+                        let redraw = ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: None,
+                            proof: pinned.clone(),
+                            message: ServerMessage::Redraw {
+                                terminal_id,
+                                generation: 1,
+                            },
+                        };
+                        // Each frame arrives within a fresh per-read timeout. No
+                        // snapshot reply arrives within the overall wait budget.
+                        for _ in 0..30 {
+                            if let Err(error) = write_frame(&mut server_stream, &redraw) {
+                                assert!(matches!(error, FrameError::Io(error)
+                                    if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)));
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(40));
+                        }
+                    } else {
+                        reply(
+                            &mut server_stream,
+                            snapshot.request_id,
+                            ServerResponse::Snapshot {
+                                terminal_id,
+                                snapshot: Some(TerminalSnapshot::full(
+                                    &crate::terminal::RenderSnapshot::empty(),
+                                )),
+                            },
+                        );
+                        let ack: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+                        assert!(matches!(
+                            ack.request,
+                            ClientRequest::AcknowledgeRedraw { terminal_id: id, .. } if id == terminal_id
+                        ));
+                        if matches!(case, Case::Detach | Case::Complete) {
+                            reply(&mut server_stream, ack.request_id, ServerResponse::Accepted);
+                            let detach: ClientEnvelope =
+                                read_frame(&mut server_stream).unwrap().unwrap();
+                            assert!(matches!(
+                                detach.request,
+                                ClientRequest::Detach { terminal_id: id } if id == terminal_id
+                            ));
+                            if matches!(case, Case::Complete) {
+                                reply(
+                                    &mut server_stream,
+                                    detach.request_id,
+                                    ServerResponse::Detached,
+                                );
+                                let list: ClientEnvelope =
+                                    read_frame(&mut server_stream).unwrap().unwrap();
+                                assert_eq!(list.request, ClientRequest::ListPage { after: None });
+                                reply(
+                                    &mut server_stream,
+                                    list.request_id,
+                                    ServerResponse::ListedPage {
+                                        terminals: Vec::new(),
+                                        complete: true,
+                                    },
+                                );
+                                return;
+                            }
+                        }
                     }
                 }
                 // The client cancels the unfinished exchange, handing
@@ -5918,25 +5977,35 @@ mod tests {
                 assert_eq!(server_stream.read(&mut [0; 1]).unwrap(), 0);
             });
             let mut client = ControlClient::from_stream(client_stream).unwrap();
-            let knows_match = matches!(stall, Stall::Acknowledge | Stall::Detach);
+            let knows_match = matches!(case, Case::Acknowledge | Case::Detach | Case::Complete);
             let needle = if knows_match { "" } else { "ready" };
             let start = Instant::now();
             let result = client.wait_for_text(terminal_id, needle, Duration::from_millis(250));
             let elapsed = start.elapsed();
+            if matches!(case, Case::Complete) {
+                assert_eq!(client.stream.read_timeout().unwrap(), Some(io_timeout()));
+                assert_eq!(client.stream.write_timeout().unwrap(), Some(io_timeout()));
+                assert!(client.list().unwrap().is_empty());
+            }
             server.join().unwrap();
             assert!(
                 elapsed < Duration::from_millis(850),
-                "{stall:?} used the ordinary I/O timeout: {elapsed:?}"
+                "{case:?} used the ordinary I/O timeout: {elapsed:?}"
             );
             if knows_match {
                 assert_eq!(result.unwrap().terminal_id, terminal_id);
+            } else if matches!(case, Case::InvalidReplay) {
+                assert!(
+                    matches!(result, Err(ControlError::RequestIdMismatch { .. })),
+                    "{case:?} should preserve the replay error: {result:?}"
+                );
             } else {
                 assert!(
                     matches!(
                         result,
                         Err(ControlError::WaitTimeout { terminal_id: actual, .. }) if actual == terminal_id
                     ),
-                    "{stall:?} must respect the wait deadline: {result:?}"
+                    "{case:?} must respect the wait deadline: {result:?}"
                 );
             }
         }
