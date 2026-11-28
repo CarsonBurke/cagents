@@ -227,6 +227,7 @@ fn workspace() -> WorkspaceState {
         card_scopes: Default::default(),
         chat_drafts: HashMap::new(),
         chat_draft_attachments: HashMap::new(),
+        chat_draft_deliveries: HashMap::new(),
         chat_draft_models: HashMap::new(),
         chat_waiting_messages: HashMap::new(),
         kept_chat_drafts: HashMap::new(),

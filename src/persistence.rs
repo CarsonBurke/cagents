@@ -288,6 +288,7 @@ pub struct WorkspaceManifest {
     pub card_scopes: HashMap<CardId, PathBuf>,
     pub chat_drafts: HashMap<CardId, String>,
     pub chat_draft_attachments: HashMap<CardId, Vec<crate::chat::Attachment>>,
+    pub chat_draft_deliveries: HashMap<CardId, crate::model::ChatDraftDelivery>,
     pub chat_draft_models: HashMap<CardId, crate::model::ChatDraftModel>,
     pub chat_waiting_messages: HashMap<CardId, crate::model::SavedQueue>,
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
@@ -2377,6 +2378,7 @@ impl StateStore {
             card_scopes: manifest.card_scopes.into(),
             chat_drafts: manifest.chat_drafts,
             chat_draft_attachments: manifest.chat_draft_attachments,
+            chat_draft_deliveries: manifest.chat_draft_deliveries,
             chat_draft_models: manifest.chat_draft_models,
             chat_waiting_messages: manifest.chat_waiting_messages,
             kept_chat_drafts: manifest.kept_chat_drafts,
@@ -2392,6 +2394,20 @@ impl StateStore {
             pending_terminal_creations: manifest.pending_terminal_creations,
         };
         let open_chats = open_chat_sessions(&state.cards);
+        state.chat_draft_deliveries.retain(|id, delivery| {
+            open_chats
+                .get(id)
+                .is_some_and(|session| delivery.matches_session(session))
+                && state
+                    .chat_drafts
+                    .get(id)
+                    .is_some_and(|text| delivery.matches_draft(text))
+                && state
+                    .chat_draft_attachments
+                    .get(id)
+                    .is_none_or(Vec::is_empty)
+        });
+
         state
             .pending_chat_admissions
             .retain(|id, source| open_chats.get(id).is_some_and(|open| **open == *source));
@@ -4844,6 +4860,11 @@ fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:chat_draft_attachments"),
         &ordered_map_json(&state.chat_draft_attachments)?,
     )?;
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:chat_draft_deliveries"),
+        &ordered_map_json(&state.chat_draft_deliveries)?,
+    )?;
     // Only an open chat can come back to show what its provider held.
     let open_chats = open_chat_sessions(&state.cards);
     let models = state
@@ -6911,6 +6932,13 @@ fn load_workspace_manifest_connection(
         .map(|value| from_json("workspace chat draft attachments", &value))
         .transpose()?
         .unwrap_or_default(),
+        chat_draft_deliveries: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:chat_draft_deliveries"),
+        )?
+        .map(|value| from_json("workspace chat draft deliveries", &value))
+        .transpose()?
+        .unwrap_or_default(),
         chat_draft_models: metadata(
             connection,
             &format!("workspace:{id}:navigation:chat_draft_models"),
@@ -7658,6 +7686,7 @@ mod tests {
             card_scopes: Default::default(),
             chat_drafts: HashMap::new(),
             chat_draft_attachments: HashMap::new(),
+            chat_draft_deliveries: HashMap::new(),
             chat_draft_models: HashMap::new(),
             chat_waiting_messages: HashMap::new(),
             kept_chat_drafts: HashMap::new(),
