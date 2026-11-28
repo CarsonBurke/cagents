@@ -4,7 +4,8 @@
 //! has an opaque origin, so not even the page itself can read the response
 //! again. The application fetches the URL once more instead, with a client
 //! built as Servo builds its own (hyper over rustls, verified by the
-//! platform's certificate store) and the cookies and user agent Servo sent.
+//! platform's certificate store), using Servo's user agent and its cookies
+//! for each URL until a redirect crosses origins.
 //! It is a plain GET with no proxy, so a page that only a POST or a proxy
 //! produced fails here and is left to the system browser. The response goes
 //! to a fresh directory under the application's cache, named as the server
@@ -24,10 +25,10 @@ use hyper::{
     body::Bytes,
     header::{self, HeaderMap},
 };
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, sync::oneshot};
 use url::Url;
 
-use super::content::{UnrenderableDocument, is_pdf_type};
+use super::content::{CookieRequest, UnrenderableDocument, is_pdf_type};
 
 /// A server may redirect this many times before the fetch stops following.
 const MAX_REDIRECTS: usize = 10;
@@ -143,15 +144,15 @@ async fn fetch(
 
     let client = http_client()?;
     let mut url = document.url.clone();
-    let mut cookie = document.fetch.cookie.clone();
+    let mut send_cookies = true;
     let mut redirects = 0;
     let response = loop {
         let mut request = hyper::Request::get(url.as_str())
-            .header(header::USER_AGENT, &document.fetch.user_agent)
+            .header(header::USER_AGENT, &document.user_agent)
             .header(header::ACCEPT, "*/*")
             // The bytes are saved as they are, so they must come as they are.
             .header(header::ACCEPT_ENCODING, "identity");
-        if let Some(cookie) = &cookie {
+        if send_cookies && let Some(cookie) = document_cookies(document, &url).await? {
             request = request.header(header::COOKIE, cookie);
         }
         let request = request
@@ -175,10 +176,9 @@ async fn fetch(
         if redirects > MAX_REDIRECTS {
             return Err("The server redirected too many times.".into());
         }
-        // Cookies were read for the page's own site, so they go no further.
-        if next.origin() != url.origin() {
-            cookie = None;
-        }
+        // Once a redirect leaves the original origin, the rest of the chain
+        // stays unauthenticated, even if it returns to that origin.
+        send_cookies = send_cookies && next.origin() == url.origin();
         url = next;
     };
     let status = response.status();
@@ -271,6 +271,25 @@ async fn fetch(
         original: false,
         lease,
     })
+}
+
+async fn document_cookies(
+    document: &UnrenderableDocument,
+    url: &Url,
+) -> Result<Option<String>, String> {
+    let unavailable = || "The browser couldn't read the site's cookies.".to_owned();
+    let (reply, cookies) = oneshot::channel();
+    document
+        .cookies
+        .try_send(CookieRequest {
+            url: url.clone(),
+            reply,
+        })
+        .map_err(|_| unavailable())?;
+    tokio::time::timeout(STALL_TIMEOUT, cookies)
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())
 }
 
 /// A client that connects as Servo's does: HTTP/1.1 or 2 over rustls, with
@@ -495,27 +514,66 @@ fn file_name(disposition: Option<&str>, url: &Url, pdf: bool) -> String {
 
 /// The `filename*` or `filename` parameter of a `Content-Disposition` header.
 fn disposition_file_name(disposition: &str) -> Option<String> {
+    let (_, mut parameters) = disposition.split_once(';')?;
     let mut plain = None;
-    for parameter in disposition.split(';').skip(1) {
-        let Some((key, value)) = parameter.split_once('=') else {
+    while let Some(separator) = parameters.find(['=', ';']) {
+        let (key, rest) = parameters.split_at(separator);
+        let (delimiter, rest) = rest.split_at(1);
+        parameters = rest;
+        if delimiter == ";" {
             continue;
-        };
-        let key = key.trim().to_ascii_lowercase();
-        let value = value.trim();
-        if key == "filename*" {
-            // RFC 8187: charset'language'percent-encoded
-            let mut parts = value.splitn(3, '\'');
-            let charset = parts.next()?;
-            let _language = parts.next()?;
-            let encoded = parts.next()?;
-            if charset.eq_ignore_ascii_case("utf-8") {
-                return Some(percent_decode(encoded));
+        }
+        let key = key.trim();
+        let value = rest.trim_start();
+        if let Some(quoted) = value.strip_prefix('"') {
+            let Some((value, tail)) = quoted_parameter(quoted) else {
+                break;
+            };
+            let (trailing, next) = split_parameter(tail);
+            if trailing.trim().is_empty() && key.eq_ignore_ascii_case("filename") {
+                plain = Some(value);
             }
-        } else if key == "filename" {
-            plain = Some(value.trim_matches('"').to_owned());
+            parameters = next;
+        } else {
+            let (value, next) = split_parameter(value);
+            let value = value.trim_end();
+            if key.eq_ignore_ascii_case("filename*")
+                && let Some(name) = extended_filename(value)
+            {
+                return Some(name);
+            }
+            if key.eq_ignore_ascii_case("filename") {
+                plain = Some(value.to_owned());
+            }
+            parameters = next;
         }
     }
     plain
+}
+
+fn split_parameter(text: &str) -> (&str, &str) {
+    text.split_once(';').unwrap_or((text, ""))
+}
+
+/// Reads an HTTP quoted-string after its opening quote (RFC 9110 §5.6.4).
+fn quoted_parameter(text: &str) -> Option<(String, &str)> {
+    let mut chars = text.char_indices();
+    let mut value = String::new();
+    while let Some((index, character)) = chars.next() {
+        match character {
+            '"' => return Some((value, &text[index + 1..])),
+            '\\' => value.push(chars.next()?.1),
+            character => value.push(character),
+        }
+    }
+    None
+}
+
+/// RFC 8187 encodes the extended filename as charset'language'value.
+fn extended_filename(value: &str) -> Option<String> {
+    let (charset, rest) = value.split_once('\'')?;
+    let (_, encoded) = rest.split_once('\'')?;
+    (charset.eq_ignore_ascii_case("utf-8") && !encoded.is_empty()).then(|| percent_decode(encoded))
 }
 
 /// Decodes `%XX` escapes, keeping any that are malformed as written.
@@ -639,6 +697,32 @@ mod tests {
     }
 
     #[test]
+    fn quoted_filenames_keep_semicolons_and_unescape_quoted_pairs() {
+        let page = url("https://example.test/download");
+        for (disposition, expected) in [
+            (r#"attachment; filename="a;b.pdf""#, "a;b.pdf"),
+            (
+                r#"attachment; note="x; filename=wrong"; FILENAME="a\";b\\c.pdf""#,
+                "a\";b_c.pdf",
+            ),
+            (
+                r#"attachment; filename="a;b.pdf"; filename*=UTF-8'en'm%C3%A9mo%3B.pdf"#,
+                "mémo;.pdf",
+            ),
+            (
+                r#"attachment; filename*=broken; filename="a;b.pdf""#,
+                "a;b.pdf",
+            ),
+            (
+                r#"attachment; filename="unterminated; filename=wrong"#,
+                "download",
+            ),
+        ] {
+            assert_eq!(file_name(Some(disposition), &page, false), expected);
+        }
+    }
+
+    #[test]
     fn a_name_cannot_reorder_how_it_reads() {
         assert_eq!(sanitize("invoice\u{202E}fdp.exe"), "invoice_fdp.exe");
     }
@@ -725,10 +809,20 @@ mod tests {
     /// Serves `responses` in order, one per connection, and returns each
     /// request's head as it arrived.
     async fn serve(responses: Vec<String>) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
-        use tokio::io::AsyncReadExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let served = tokio::spawn(async move {
+        (
+            Url::parse(&format!("http://{address}/")).unwrap(),
+            serve_on(listener, responses),
+        )
+    }
+
+    fn serve_on(
+        listener: tokio::net::TcpListener,
+        responses: Vec<String>,
+    ) -> tokio::task::JoinHandle<Vec<String>> {
+        use tokio::io::AsyncReadExt;
+        tokio::spawn(async move {
             let mut requests = Vec::new();
             for response in responses {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -744,18 +838,26 @@ mod tests {
                 stream.shutdown().await.unwrap();
             }
             requests
-        });
-        (Url::parse(&format!("http://{address}/")).unwrap(), served)
+        })
     }
 
-    fn document(url: Url, cookie: Option<&str>) -> UnrenderableDocument {
+    fn document(
+        url: Url,
+        cookie_for_url: impl Fn(&Url) -> Option<&'static str> + Send + 'static,
+    ) -> UnrenderableDocument {
+        let (cookies, requests) = crossbeam_channel::bounded::<CookieRequest>(1);
+        tokio::task::spawn_blocking(move || {
+            for request in requests {
+                let _ = request
+                    .reply
+                    .send(cookie_for_url(&request.url).map(str::to_owned));
+            }
+        });
         UnrenderableDocument {
             url,
             content_type: "application/pdf".into(),
-            fetch: super::super::FetchRequest {
-                cookie: cookie.map(str::to_owned),
-                user_agent: "TestAgent/1".into(),
-            },
+            user_agent: "TestAgent/1".into(),
+            cookies,
         }
     }
 
@@ -771,12 +873,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pdf_is_fetched_through_a_redirect_as_the_browser_asked_for_it() {
+    async fn a_pdf_redirect_uses_the_cookies_for_each_hop() {
         let body = "%PDF-1.4\n%%EOF\n";
         let (base, served) = serve(vec![
             "HTTP/1.1 302 Found\r\nLocation: /files/paper\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
             format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"a;b.pdf\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ),
         ])
@@ -784,45 +886,64 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
 
         let fetched = finish(fetch_document(
-            document(base.join("pdf/paper").unwrap(), Some("session=1")),
+            document(base.join("pdf/paper").unwrap(), |url| match url.path() {
+                "/pdf/paper" => Some("page=1; session=1"),
+                "/files/paper" => Some("files=1; session=1"),
+                path => panic!("unexpected cookie lookup for {path}"),
+            }),
             cache.path().to_owned(),
         ))
         .await
         .unwrap();
 
-        assert_eq!(fetched.file_name(), "paper.pdf");
+        assert_eq!(fetched.file_name(), "a;b.pdf");
         assert!(fetched.is_pdf);
         assert!(!fetched.original);
         assert!(fetched.path.starts_with(cache.path()));
         assert_eq!(std::fs::read_to_string(&fetched.path).unwrap(), body);
         let requests = served.await.unwrap();
         assert_eq!(requests.len(), 2);
-        for request in &requests {
+        for (request, cookies) in requests
+            .iter()
+            .zip(["page=1; session=1", "files=1; session=1"])
+        {
             let request = request.to_ascii_lowercase();
             assert!(request.contains("user-agent: testagent/1"), "{request}");
-            assert!(
-                request.contains("cookie: session=1"),
-                "same-site keeps cookies: {request}"
+            assert_eq!(
+                request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("cookie: ")),
+                Some(cookies)
             );
             assert!(request.contains("accept-encoding: identity"), "{request}");
         }
     }
 
     #[tokio::test]
-    async fn cookies_stay_with_the_site_they_were_read_for() {
-        let (elsewhere, elsewhere_served) = serve(vec![
-            "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 2\r\nConnection: close\r\n\r\nPK".into(),
-        ])
-        .await;
-        let (base, served) = serve(vec![format!(
+    async fn cookies_are_dropped_after_an_origin_change_even_on_return() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = url(&format!("http://{}/", listener.local_addr().unwrap()));
+        let (elsewhere, elsewhere_served) = serve(vec![format!(
             "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            elsewhere.join("archive.zip").unwrap()
+            base.join("archive.zip").unwrap()
         )])
         .await;
+        let served = serve_on(
+            listener,
+            vec![
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {elsewhere}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 2\r\nConnection: close\r\n\r\nPK".into(),
+            ],
+        );
         let cache = tempfile::tempdir().unwrap();
 
         let fetched = finish(fetch_document(
-            document(base.join("get").unwrap(), Some("session=1")),
+            document(base.join("get").unwrap(), |url| {
+                assert_eq!(url.path(), "/get");
+                Some("session=1")
+            }),
             cache.path().to_owned(),
         ))
         .await
@@ -830,13 +951,15 @@ mod tests {
 
         assert_eq!(fetched.file_name(), "archive.zip");
         assert!(!fetched.is_pdf);
-        assert!(served.await.unwrap()[0].contains("session=1"));
-        let followed = elsewhere_served.await.unwrap();
-        assert!(
-            !followed[0].to_ascii_lowercase().contains("cookie:"),
-            "{}",
-            followed[0]
-        );
+        let requests = served.await.unwrap();
+        assert!(requests[0].contains("cookie: session=1"));
+        let elsewhere_requests = elsewhere_served.await.unwrap();
+        for request in [&elsewhere_requests[0], &requests[1]] {
+            assert!(
+                !request.to_ascii_lowercase().contains("cookie:"),
+                "{request}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -847,7 +970,7 @@ mod tests {
         .await;
         let cache = tempfile::tempdir().unwrap();
         let result = finish(fetch_document(
-            document(base.join("paper.pdf").unwrap(), None),
+            document(base.join("paper.pdf").unwrap(), |_| None),
             cache.path().to_owned(),
         ))
         .await;
@@ -864,7 +987,7 @@ mod tests {
         .await;
         let cache = tempfile::tempdir().unwrap();
         let result = finish(fetch_document(
-            document(base.join("missing.pdf").unwrap(), None),
+            document(base.join("missing.pdf").unwrap(), |_| None),
             cache.path().to_owned(),
         ))
         .await;
