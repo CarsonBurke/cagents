@@ -1240,7 +1240,11 @@ pub(super) fn start_for_boot_resume(
                 ));
             };
             if !paired {
-                super::agent_execution::follow_restart(host, &session);
+                super::agent_execution::follow_published_restart(
+                    host,
+                    &session,
+                    published.as_ref(),
+                );
             }
             Ok((
                 session,
@@ -1257,6 +1261,14 @@ pub(super) fn start_for_boot_resume(
 }
 
 impl PublishedStart {
+    pub(super) fn permits_adoption(&self, state: &HostState, record: &Record) -> bool {
+        record.handle.same_attachment(&self.handle)
+            && self
+                .admission
+                .as_ref()
+                .is_some_and(|admission| admission.holds(state, record.session.id))
+    }
+
     pub(super) fn release(&mut self) {
         drop(self.admission.take());
     }
