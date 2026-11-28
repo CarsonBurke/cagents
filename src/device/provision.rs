@@ -498,14 +498,17 @@ if [ -n "$resolved" ]; then
 fi
 "#;
 
+fn probe_script(executable: &str, wanted: &str) -> String {
+    format!(
+        "exe={}\nwanted={}\nmarker={STAGED_MARKER}\n{FIND_REMOTE_CLI}\n{PROBE}",
+        remote_executable(executable),
+        quote(wanted)
+    )
+}
+
 impl Remote {
     fn probe(session: &Session, device: &Device, wanted: &str) -> io::Result<Self> {
-        let script = format!(
-            "exe={}\nwanted={}\nmarker={STAGED_MARKER}\n{FIND_REMOTE_CLI}\n{PROBE}",
-            remote_executable(&device.executable),
-            quote(wanted)
-        );
-        let output = session.script(&script)?;
+        let output = session.script(&probe_script(&device.executable, wanted))?;
         if !output.status.success() {
             return Err(session.failure("inspect", &output));
         }
