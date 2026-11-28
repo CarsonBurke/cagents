@@ -2,10 +2,12 @@
 //! are layered over snapshots until acknowledged; snapshots never erase them.
 mod discovery;
 pub(super) mod seed_refusal;
+mod settled_publication;
 mod settlement;
 mod view_index;
 
 use super::*;
+use crate::revision::Revisioned;
 use crate::workspace_model::{
     ModelEdit,
     views::{self, Change, Pane, Scope, View},
@@ -438,7 +440,7 @@ pub(super) struct State {
     source_bases: HashMap<uuid::Uuid, (uuid::Uuid, PathBuf)>,
     /// Explicit moves wait for host acceptance before changing local membership.
     requested_transfers: HashMap<uuid::Uuid, CardId>,
-    pub attached: HashSet<CardId>,
+    pub attached: Revisioned<HashSet<CardId>>,
     /// New terminals whose Insert has been published, until the view accepts
     /// or drops them. Until then a view that does not list one has not yet
     /// been asked to.
@@ -450,8 +452,8 @@ pub(super) struct State {
     /// New terminals whose Insert the registry refused, with its reason. Each
     /// keeps its pane, showing that reason, until it is retried or closed;
     /// nothing publishes it or closes it for being absent meanwhile.
-    pub(super) refused_creations: HashMap<CardId, String>,
-    retained: HashSet<CardId>,
+    pub(super) refused_creations: Revisioned<HashMap<CardId, String>>,
+    retained: Revisioned<HashSet<CardId>>,
     /// Exact chat identity retired by an authoritative view, never inferred from EOF.
     pub closed_chats: HashMap<CardId, crate::chat::Session>,
     /// Last actual canonical descriptors, before optimistic local edits.
@@ -467,7 +469,7 @@ pub(super) struct State {
     /// to the scope and directory that asked so navigating elsewhere cannot
     /// replay it into another channel.
     pub deferred_default: Option<(Scope, PathBuf)>,
-    pub defaults: HashMap<CardId, TerminalSession>,
+    pub defaults: Revisioned<HashMap<CardId, TerminalSession>>,
     default_requests: HashSet<CardId>,
     /// Scopes whose local aliases cannot yet adopt their canonical panes.
     pub blocked: HashSet<Scope>,
@@ -488,6 +490,7 @@ pub(super) struct State {
     discovery: discovery::ViewDiscovery,
     /// Where each scope's view is in the model, kept between publications.
     view_index: view_index::ViewIndex,
+    settled_publication: Option<settled_publication::Inputs>,
 }
 
 impl State {
@@ -624,7 +627,13 @@ impl State {
     pub(super) fn forget_settled_creations(&mut self, pending: &HashSet<CardId>) {
         self.sent_creations.retain(|id| pending.contains(id));
         self.unqueued_creations.retain(|id| pending.contains(id));
-        self.refused_creations.retain(|id, _| pending.contains(id));
+        if self
+            .refused_creations
+            .keys()
+            .any(|id| !pending.contains(id))
+        {
+            self.refused_creations.retain(|id, _| pending.contains(id));
+        }
     }
 
     /// A copy of everything a publication reads or writes, so a test can
@@ -694,6 +703,7 @@ impl State {
             restoration_requests,
             discovery: _,
             view_index: _,
+            settled_publication: _,
         } = self;
         Self {
             removals: removals.clone(),
@@ -743,7 +753,7 @@ impl State {
 
     pub(super) fn for_workspace(workspace: &WorkspaceState) -> Self {
         Self {
-            retained: workspace.local_only_cards.clone(),
+            retained: workspace.local_only_cards.clone().into(),
             attached: workspace
                 .channels
                 .iter()
@@ -2598,8 +2608,16 @@ impl Cagents {
         {
             return;
         }
+        let topology = self.view_topology_revision();
+        if self.settled_publication_still_holds(topology) {
+            tracing::debug!(target: "cagents::workspace_pipeline", stage = "publish_unchanged",
+                "Reused a settled shared-view publication");
+            return;
+        }
         let projected = self.kept_local_views();
-        self.publish_projected_view_changes(projected, ViewProjection::All);
+        let settled = self.publish_projected_view_changes(projected, ViewProjection::All);
+        self.shared_views.settled_publication =
+            settled.then(|| settled_publication::Inputs::capture(self, topology));
     }
 
     /// Builds the discovery complete passes keep, as the first one would.
@@ -2649,11 +2667,11 @@ impl Cagents {
         &mut self,
         projected: LocalViews,
         projection: ViewProjection<'_>,
-    ) {
+    ) -> bool {
         if self.shared_views.applying
             || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
         {
-            return;
+            return false;
         }
         let mut phase = WorkspaceProjectionTiming::new(matches!(projection, ViewProjection::All));
         let LocalViews {
@@ -2707,6 +2725,12 @@ impl Cagents {
             self.shared_views.settled_publications += settled.len();
         }
         phase.mark("publish_owners");
+        if matches!(projection, ViewProjection::All)
+            && panes.is_empty()
+            && self.publication_has_no_outstanding_default_or_close()
+        {
+            return true;
+        }
         // Only the projected scopes and the sources their panes may leave are
         // published, so only their canonical views are looked up: a complete
         // pass projects what the window shows, not every historical scope.
@@ -3071,6 +3095,7 @@ impl Cagents {
             }
         }
         phase.mark("publish_scopes");
+        false
     }
 
     pub(super) fn acknowledge_view_edit(&mut self, scope: Scope, operation: Option<uuid::Uuid>) {

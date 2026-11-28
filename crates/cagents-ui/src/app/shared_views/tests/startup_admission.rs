@@ -478,7 +478,7 @@ fn cached_chat() -> (Cagents, ChannelId, ChannelId, Pane, uuid::Uuid) {
     });
     app.workspace = Cagents::rebuild_workspace(&app.durable);
     app.shared_views = State::for_workspace(&app.durable);
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     (app, active, hidden, pane, identity)
 }
 

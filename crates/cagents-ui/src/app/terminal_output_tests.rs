@@ -1233,7 +1233,7 @@ fn refused_optimistic_channel_title_is_restored_by_equal_authoritative_read() {
             }],
             ..WorkspaceModel::default()
         };
-        app.workspace_model = authoritative.clone();
+        app.workspace_model = authoritative.clone().into();
         app.shared_views.snapshot_sequence = authoritative.sequence;
         app.refresh_sidebar_channels();
 

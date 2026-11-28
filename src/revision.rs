@@ -1,29 +1,32 @@
-//! A value that can say cheaply that it has not changed.
+//! One counter for every cache that tells states apart by a revision.
 //!
-//! The navigation list is rebuilt only when its inputs change, and the check
-//! runs on every frame. Comparing every project, worktree and channel to a
-//! saved copy costs time in proportion to the workspace, even when nothing
-//! moved, which is nearly always. A [`Revisioned`] value carries a revision
-//! that is new whenever anything could have changed it, so an unchanged value
-//! is recognised by one comparison.
-//!
-//! Revisions come from one counter shared by every value, so two values with
-//! the same revision hold equal contents: a value cannot reach a revision
-//! another value had unless it was cloned from it. The value is only
-//! reachable for writing through [`DerefMut`], which takes a new revision
-//! before handing out the reference, so a change can never keep the revision
-//! it had before. A mutable borrow that changes nothing still takes one; a
-//! revision says "may have changed", and the caller compares contents to tell.
+//! A value that takes a new revision on each change can be recognised as
+//! unchanged by one comparison. Drawing every revision from the same counter
+//! means two values hold the same revision only if one was copied from the
+//! other, whichever kind of value they are.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// A revision no earlier call returned.
+pub fn next_revision() -> u64 {
+    NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 use std::ops::{Deref, DerefMut};
 
-use crate::revision::next_revision;
+use serde::{Deserialize, Serialize};
 
-/// Clones keep the revision, since they hold the same contents; equality
-/// compares the contents alone.
-#[derive(Clone)]
+/// A value whose owner can cheaply check whether it may have changed.
+///
+/// Every mutable borrow advances the revision. Clones keep the revision,
+/// while equality and serialization use the contents alone.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Revisioned<T> {
     value: T,
+    #[serde(skip, default = "next_revision")]
     revision: u64,
 }
 
@@ -33,6 +36,10 @@ impl<T> Revisioned<T> {
             value,
             revision: next_revision(),
         }
+    }
+
+    pub fn into_inner(self) -> T {
+        self.value
     }
 
     /// Equal for two values only while both hold the contents one of them
@@ -107,9 +114,37 @@ where
     }
 }
 
+impl<T: IntoIterator> IntoIterator for Revisioned<T> {
+    type Item = T::Item;
+    type IntoIter = T::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.value.into_iter()
+    }
+}
+
+impl<Item, T: FromIterator<Item>> FromIterator<Item> for Revisioned<T> {
+    fn from_iter<I: IntoIterator<Item = Item>>(items: I) -> Self {
+        Self::new(items.into_iter().collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Revisioned;
+
+    #[test]
+    fn serialization_preserves_the_payload_but_not_its_revision() {
+        let original = Revisioned::new(vec![1, 2]);
+        let json = serde_json::to_string(&original).unwrap();
+        assert_eq!(json, "[1,2]");
+        let restored = serde_json::from_str::<Revisioned<Vec<i32>>>(&json).unwrap();
+        assert_eq!(restored, original);
+        assert_ne!(
+            Revisioned::revision(&restored),
+            Revisioned::revision(&original)
+        );
+    }
 
     #[test]
     fn only_a_mutable_borrow_or_a_new_value_takes_a_new_revision() {

@@ -99,7 +99,7 @@ pub(super) struct State {
     pub(super) loading: bool,
     queued_draft_check: Option<u64>,
     /// Panes put in place for conversations still being prepared to resume.
-    pub(super) reopening: HashMap<CardId, Reopening>,
+    pub(super) reopening: crate::revision::Revisioned<HashMap<CardId, Reopening>>,
     /// Numbers each preparation, so only the latest answer is applied.
     attempts: u64,
     queue_queries: HashMap<CardId, u64>,

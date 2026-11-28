@@ -217,7 +217,7 @@ fn reopened_window_saving(with_projected: bool, saved: TerminalSession) -> Windo
     durable.cards = vec![cached.clone()].into();
     app.workspace = Cagents::rebuild_workspace(&app.durable);
     app.shared_views = State::for_workspace(&app.durable);
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.startup_gate = crate::app::startup_gate::State::fixture_opened();
     drop(app.initialize_runtimes());
     // What opening the window does for the gate.
@@ -807,7 +807,7 @@ fn reopened_observed_window(with_projected: bool) -> Window {
     visible.cards.retain(|card| card.id == active_pane.id);
     app.workspace = Cagents::rebuild_workspace(&visible);
     app.shared_views = State::for_workspace(&app.durable);
-    app.workspace_model = crate::workspace_model::WorkspaceModel::default();
+    app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.startup_gate = crate::app::startup_gate::State::fixture_opened();
     drop(app.initialize_runtimes());
     assert_eq!(app.workspace.focused(), Some(active_pane.id));

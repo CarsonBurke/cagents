@@ -29,6 +29,7 @@ pub(super) const JOURNAL_LIMIT: usize = 1024;
 #[derive(Debug)]
 struct Journal {
     identity: u64,
+    revision: u64,
     changed: Vec<Scope>,
     overflowed: bool,
 }
@@ -37,6 +38,7 @@ impl Default for Journal {
     fn default() -> Self {
         Self {
             identity: next_revision(),
+            revision: next_revision(),
             changed: Vec::new(),
             overflowed: false,
         }
@@ -45,11 +47,16 @@ impl Default for Journal {
 
 impl Journal {
     fn record(&mut self, scope: &Scope) {
+        self.touch();
         if self.changed.len() < JOURNAL_LIMIT {
             self.changed.push(scope.clone());
         } else {
             self.overflowed = true;
         }
+    }
+
+    fn touch(&mut self) {
+        self.revision = next_revision();
     }
 
     fn take(&mut self) -> KeyChanges {
@@ -112,6 +119,10 @@ impl<'a> IntoIterator for &'a ScopeSet {
 }
 
 impl ScopeSet {
+    pub(super) fn revision(&self) -> u64 {
+        self.journal.revision
+    }
+
     /// Adds `scope`, returning whether it was new.
     pub(in crate::app) fn insert(&mut self, scope: Scope) -> bool {
         // `HashSet` has no stable entry API, so a new scope is hashed twice
@@ -201,9 +212,16 @@ impl<'a, V> IntoIterator for &'a ScopeMap<V> {
 }
 
 impl<V> ScopeMap<V> {
+    pub(super) fn revision(&self) -> u64 {
+        self.journal.revision
+    }
+
     pub(in crate::app) fn insert(&mut self, scope: Scope, value: V) -> Option<V> {
         match self.values.entry(scope) {
-            Entry::Occupied(mut entry) => Some(entry.insert(value)),
+            Entry::Occupied(mut entry) => {
+                self.journal.touch();
+                Some(entry.insert(value))
+            }
             Entry::Vacant(entry) => {
                 self.journal.record(entry.key());
                 entry.insert(value);
@@ -223,7 +241,9 @@ impl<V> ScopeMap<V> {
 
     /// The value at `scope`, which keeps its key.
     pub(in crate::app) fn get_mut(&mut self, scope: &Scope) -> Option<&mut V> {
-        self.values.get_mut(scope)
+        let value = self.values.get_mut(scope)?;
+        self.journal.touch();
+        Some(value)
     }
 
     pub(in crate::app) fn entry_or_default(&mut self, scope: Scope) -> &mut V
@@ -231,7 +251,10 @@ impl<V> ScopeMap<V> {
         V: Default,
     {
         match self.values.entry(scope) {
-            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Occupied(entry) => {
+                self.journal.touch();
+                entry.into_mut()
+            }
             Entry::Vacant(entry) => {
                 self.journal.record(entry.key());
                 entry.insert(V::default())

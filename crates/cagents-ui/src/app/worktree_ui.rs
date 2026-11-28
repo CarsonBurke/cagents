@@ -661,7 +661,7 @@ fn scope_descriptor(
         channels: Vec::new(),
         active_channel: None,
         // A projected strip is a view, never a place to file a card.
-        card_scopes: HashMap::new(),
+        card_scopes: Default::default(),
         chat_drafts: HashMap::new(),
         chat_draft_attachments: HashMap::new(),
         chat_draft_models: HashMap::new(),
@@ -964,7 +964,7 @@ impl Cagents {
                 .unwrap_or_else(|| directory.into())
         };
         let mut directories = HashMap::<&Path, PathBuf>::new();
-        self.worktree_owners = self
+        let owners = self
             .durable
             .cards
             .iter()
@@ -982,6 +982,9 @@ impl Cagents {
                 Some((card.id, owner.clone()))
             })
             .collect();
+        if *self.worktree_owners != owners {
+            self.worktree_owners = owners.into();
+        }
         selected.map(resolve)
     }
 
@@ -3028,7 +3031,7 @@ mod tests {
             cards: vec![source.clone()].into(),
             focused: Some(source.id),
             active_worktree: Some(root.clone()),
-            card_scopes: HashMap::from([(source.id, root.clone())]),
+            card_scopes: HashMap::from([(source.id, root.clone())]).into(),
             ..WorkspaceState::default()
         });
         *app.sidebar_model.projects = vec![SidebarProject::new(

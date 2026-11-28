@@ -15,6 +15,49 @@ use crate::workspace_model::{
     project_order_after,
 };
 
+/// The window's mirror, with a revision distinct from the registry's sequence.
+/// A delayed receipt can install a newer view at the same registry watermark.
+#[derive(Debug, Default)]
+pub(super) struct WindowModel(crate::revision::Revisioned<WorkspaceModel>);
+
+impl WindowModel {
+    pub(super) fn revision(&self) -> u64 {
+        crate::revision::Revisioned::revision(&self.0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_model(self) -> WorkspaceModel {
+        self.0.into_inner()
+    }
+}
+
+impl From<WorkspaceModel> for WindowModel {
+    fn from(model: WorkspaceModel) -> Self {
+        Self(model.into())
+    }
+}
+
+impl std::ops::Deref for WindowModel {
+    type Target = WorkspaceModel;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for WindowModel {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<WorkspaceModel> for WindowModel {
+    fn eq(&self, other: &WorkspaceModel) -> bool {
+        **self == *other
+    }
+}
+
 #[cfg(feature = "development")]
 mod terminal_creation_fixture;
 
@@ -1270,7 +1313,7 @@ impl Cagents {
         let fenced =
             super::shared_views::quarantined_managed_panes(&model, &model.views, &display_index);
         self.shared_views.quarantined.extend(fenced);
-        self.workspace_model = model;
+        self.workspace_model = model.into();
         self.channel_ui.strip_adoption_pending = true;
         true
     }
