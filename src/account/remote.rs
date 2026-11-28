@@ -744,7 +744,7 @@ fn restore_reserved(
     if !homes.is_unregistered(&registry, provider, key) {
         return Err(RestoreFailure::settled(NO_HOME));
     }
-    if homes.is_released(provider, key) || registry.is_released(key) {
+    if homes.sign_in_was_released(&registry, provider, key) {
         return Err(RestoreFailure::settled(RELEASED));
     }
     let cli = probe::cli_name(provider);

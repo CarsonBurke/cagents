@@ -169,7 +169,6 @@ impl Homes {
             .join(key.hyphenated().to_string())
     }
 
-    #[cfg(any(feature = "host", test))]
     fn released_marker(&self, provider: Provider, key: Uuid) -> PathBuf {
         self.provider_directory(provider)
             .join(format!(".released-{}", key.hyphenated()))
@@ -208,10 +207,20 @@ impl Homes {
 
     /// Whether a regular marker beside the home records that its sign-in
     /// was given up, even if the account list was lost.
-    #[cfg(any(feature = "host", test))]
     pub fn is_released(&self, provider: Provider, key: Uuid) -> bool {
         fs::symlink_metadata(self.released_marker(provider, key))
             .is_ok_and(|metadata| metadata.is_file())
+    }
+
+    /// The list and the home marker can each establish that the sign-in
+    /// was given up. The marker survives a reset of the list.
+    pub fn sign_in_was_released(
+        &self,
+        registry: &super::registry::Registry,
+        provider: Provider,
+        key: Uuid,
+    ) -> bool {
+        registry.is_released(key) || self.is_released(provider, key)
     }
 
     /// Whether `key` names a home of `provider` that exists as this user's
@@ -232,6 +241,17 @@ impl Homes {
         key: Uuid,
     ) -> bool {
         !registry.contains_managed_home(self, provider, key) && self.is_kept(provider, key)
+    }
+
+    /// Whether a kept home may be added back to the account list.
+    pub fn is_restorable(
+        &self,
+        registry: &super::registry::Registry,
+        provider: Provider,
+        key: Uuid,
+    ) -> bool {
+        self.is_unregistered(registry, provider, key)
+            && !self.sign_in_was_released(registry, provider, key)
     }
 
     /// The managed homes `registry` does not name, oldest first, with when
