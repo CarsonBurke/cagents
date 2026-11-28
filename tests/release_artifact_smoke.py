@@ -47,6 +47,7 @@ ARTIFACTS = (
 APPIMAGE = f"cagents-{VERSION}-x86_64.AppImage"
 APPIMAGE_ALIAS = "cagents-x86_64.AppImage"
 EDITOR_ARTIFACTS = (ARTIFACTS[0], ARTIFACTS[2], ARTIFACTS[4], APPIMAGE)
+PAYLOAD_ARTIFACTS = (*ARTIFACTS[:4], APPIMAGE)
 
 
 class SmokeBoundary(unittest.TestCase):
@@ -69,12 +70,22 @@ class SmokeBoundary(unittest.TestCase):
             "    import time; time.sleep(600)\n"
             "artifact=sys.argv[-2]\n"
             "bundled=sys.argv[sys.argv.index('CAGENTS_SMOKE_BUNDLED_EDITOR')+1]=='1'\n"
+            "scratch=next(sys.argv[i + 1] for i, arg in enumerate(sys.argv)\n"
+            "             if arg=='--bind' and sys.argv[i + 2]=='/tmp')\n"
             f"has_editor=artifact=={ARTIFACTS[4]!r} or bundled and artifact in {EDITOR_ARTIFACTS!r}\n"
             "if has_editor and artifact!=os.environ.get('SMOKE_CONTRACT_NO_DIGEST'):\n"
-            "    scratch=next(sys.argv[i + 1] for i, arg in enumerate(sys.argv)\n"
-            "                 if arg=='--bind' and sys.argv[i + 2]=='/tmp')\n"
             "    letter='b' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_EDITOR') else 'a'\n"
             "    pathlib.Path(scratch, 'ceditor.sha256').write_text(letter*64+'\\n')\n"
+            f"if artifact in {PAYLOAD_ARTIFACTS!r} and artifact!=os.environ.get('SMOKE_CONTRACT_NO_PAYLOAD'):\n"
+            "    letter='b' if artifact.startswith('cagents-browserless') else 'a'\n"
+            "    daemon='c' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_DAEMON') else letter\n"
+            "    report=f'{letter * 64}  cagents\\n{letter * 64}  cagents-ui\\n{daemon * 64}  cagentsd\\n'\n"
+            "    if os.environ.get('SMOKE_CONTRACT_NO_DICTATE') not in ('all', artifact):\n"
+            "        helper='d' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_DICTATE') else letter\n"
+            "        report+=f'{helper * 64}  cagents-dictate\\n'\n"
+            "    if artifact==os.environ.get('SMOKE_CONTRACT_BAD_PAYLOAD'):\n"
+            "        report=report.replace('cagentsd\\n', 'cagents-ui\\n')\n"
+            "    pathlib.Path(scratch, 'payload.sha256').write_text(report)\n"
             "sys.exit(17 if artifact==os.environ.get('SMOKE_CONTRACT_FAIL_ARTIFACT') else 0)\n"
         )
         boundary.chmod(0o755)
@@ -256,9 +267,49 @@ class SmokeBoundary(unittest.TestCase):
         self.assertNotIn(f"Artifact smoke passed: {ARTIFACTS[2]}\n", result.stdout)
         self.assert_clean()
 
+    def test_missing_or_malformed_payload_digests_fail_the_release_smoke(self):
+        artifact = ARTIFACTS[0]
+        for fault in ("SMOKE_CONTRACT_NO_PAYLOAD", "SMOKE_CONTRACT_BAD_PAYLOAD"):
+            with self.subTest(fault=fault):
+                result = self.invoke(**{fault: artifact})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{artifact} produced no valid payload digests", result.stderr)
+                self.assertNotIn(f"Artifact smoke passed: {artifact}\n", result.stdout)
+                self.assert_clean()
+
+    def test_portable_and_debian_packages_must_ship_the_same_daemon(self):
+        for debian, portable in zip(ARTIFACTS[:2], ARTIFACTS[2:4]):
+            with self.subTest(portable=portable):
+                result = self.invoke(SMOKE_CONTRACT_OTHER_DAEMON=portable)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{portable} ships different executable bytes from {debian}", result.stderr)
+                self.assertNotIn(f"Artifact smoke passed: {portable}\n", result.stdout)
+                self.assert_clean()
+
+    def test_portable_and_debian_packages_must_agree_on_the_optional_dictation_helper(self):
+        debian, portable = ARTIFACTS[1], ARTIFACTS[3]
+        for fault in ("SMOKE_CONTRACT_OTHER_DICTATE", "SMOKE_CONTRACT_NO_DICTATE"):
+            with self.subTest(fault=fault):
+                result = self.invoke(**{fault: portable})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{portable} ships different executable bytes from {debian}", result.stderr)
+                self.assert_clean()
+
+    def test_appimage_must_match_the_full_debian_payload(self):
+        (self.dist / APPIMAGE).write_text("boundary fixture only\n")
+        (self.dist / APPIMAGE_ALIAS).hardlink_to(self.dist / APPIMAGE)
+        for fault in ("SMOKE_CONTRACT_OTHER_DAEMON", "SMOKE_CONTRACT_NO_DICTATE"):
+            with self.subTest(fault=fault):
+                result = self.invoke(**{fault: APPIMAGE})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{APPIMAGE} ships different executable bytes from {ARTIFACTS[0]}", result.stderr)
+                self.assertNotIn(f"Artifact smoke passed: {APPIMAGE}\n", result.stdout)
+                self.assert_clean()
+
     def test_legacy_layout_smokes_all_artifacts_without_full_package_editor_digests(self):
         result = self.invoke(arguments=["--dist", str(self.dist), "--version", VERSION,
-                                        "--rootfs", str(self.base), "--legacy-editor-layout"])
+                                        "--rootfs", str(self.base), "--legacy-editor-layout"],
+                             SMOKE_CONTRACT_NO_DICTATE="all")
         self.assertEqual(result.returncode, 0, result.stderr)
         for artifact in ARTIFACTS:
             self.assertIn(f"Artifact smoke passed: {artifact}\n", result.stdout)
