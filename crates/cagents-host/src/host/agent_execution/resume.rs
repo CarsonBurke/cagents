@@ -58,7 +58,12 @@ pub(super) fn stopped(
     authority: &Authority,
     scope: Scope,
 ) -> Result<StoppedSessions, String> {
-    listed(host, authority, scope).map(|listing| listing.found)
+    listed(host, authority, scope, ListingPurpose::Requested).map(|listing| listing.found)
+}
+
+enum ListingPurpose {
+    Requested,
+    Boot,
 }
 
 /// What [`stopped`] found, with what it read on the way.
@@ -78,7 +83,12 @@ struct ListedSource {
     lineage: Lineage,
 }
 
-fn listed(host: &SharedHost, authority: &Authority, scope: Scope) -> Result<Listing, String> {
+fn listed(
+    host: &SharedHost,
+    authority: &Authority,
+    scope: Scope,
+    purpose: ListingPurpose,
+) -> Result<Listing, String> {
     let (origin, _) = caller(host, authority)?;
     let wanted = match scope {
         Scope::Sessions(scope) => directory::Wanted::Scope(scope),
@@ -145,11 +155,29 @@ fn listed(host: &SharedHost, authority: &Authority, scope: Scope) -> Result<List
             let Some(provider) = member.session.provider else {
                 return Candidate::Ends;
             };
-            let agent = open_agent(&agents, member.session.id);
+            let id = member.session.id;
+            let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let bound;
+            let agent = match purpose {
+                ListingPurpose::Requested => open_agent(&agents, id),
+                ListingPurpose::Boot => {
+                    // A saved pane can outlast the bounded open-agent list.
+                    // Capture the same exact binding the boot start will check.
+                    bound = match store.agent_for_session(id) {
+                        Ok(agent) => agent,
+                        Err(error) => {
+                            unreadable.push((id, error));
+                            return Candidate::Ends;
+                        }
+                    };
+                    bound.as_ref()
+                }
+            };
             if !may_resume(&origin, agent) {
                 return Candidate::NotTheirs;
             }
-            let read = descriptor(host, &registry, member.session.id, agent);
+            let read = descriptor_in(host, &store, id, agent);
+            drop(store);
             // What the boot pass needs of each one, read once here.
             match &read {
                 Ok(Some(source)) if resumable(source) => {
@@ -1381,7 +1409,12 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
     let Some(shared) = host.upgrade() else {
         return interrupted();
     };
-    let listing = match listed(&shared, &person, Scope::Sessions(Sessions::All)) {
+    let listing = match listed(
+        &shared,
+        &person,
+        Scope::Sessions(Sessions::All),
+        ListingPurpose::Boot,
+    ) {
         Ok(listing) => listing,
         Err(error) => {
             tracing::warn!(%error, "the sessions to resume could not be listed");
@@ -1855,7 +1888,13 @@ mod tests {
                 }],
             })
             .unwrap();
-        let listing = listed(&host, &Authority::default(), Scope::Sessions(Sessions::All)).unwrap();
+        let listing = listed(
+            &host,
+            &Authority::default(),
+            Scope::Sessions(Sessions::All),
+            ListingPurpose::Boot,
+        )
+        .unwrap();
         let stopped = &listing.found.sessions[0];
         assert_eq!(stopped.id, session.id);
         let source = &listing.sources[&stopped.id];
@@ -1875,7 +1914,13 @@ mod tests {
         );
         // A draft is outside the saved inventory, even for a successor that
         // already has a lineage record.
-        let listing = listed(&host, &Authority::default(), Scope::Sessions(Sessions::All)).unwrap();
+        let listing = listed(
+            &host,
+            &Authority::default(),
+            Scope::Sessions(Sessions::All),
+            ListingPurpose::Boot,
+        )
+        .unwrap();
         let stopped = &listing.found.sessions[0];
         assert_eq!(stopped.id, session.id);
         let source = &listing.sources[&stopped.id];

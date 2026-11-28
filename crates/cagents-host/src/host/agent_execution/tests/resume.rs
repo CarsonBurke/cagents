@@ -690,6 +690,54 @@ fn after_a_reboot_the_daemon_resumes_what_an_earlier_boot_ran() {
     assert_eq!(handled_boot().as_deref(), Some("a-later-boot"));
 }
 
+#[test]
+fn boot_resumes_a_pane_whose_agent_is_outside_the_open_agent_list() {
+    if in_child("boot_resumes_a_pane_whose_agent_is_outside_the_open_agent_list") {
+        return;
+    }
+    opt_in(true);
+    let (host, accepted, conversation) = stopped_agent(BootId::new("a-later-boot"));
+    let before = session_of(&host, accepted.agent.id);
+    let store = registry(&host).unwrap();
+    let path = store.lock().unwrap().path().to_owned();
+    // Seed newer open agents without starting any more providers.
+    let inserted = rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE numbers(n) AS (
+                VALUES(1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 1024
+             ), newer(id) AS (
+                SELECT printf('00000000-0000-4000-8000-%012x', n) FROM numbers
+             )
+             INSERT INTO agents(id, origin, record, closed)
+             SELECT newer.id, agents.origin,
+                    json_set(agents.record, '$.id', newer.id, '$.session', NULL, '$.name', NULL), 0
+             FROM agents CROSS JOIN newer WHERE agents.id = ?1",
+            [accepted.agent.id.to_string()],
+        )
+        .unwrap();
+    assert_eq!(inserted, 1024);
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .agents(None)
+            .unwrap()
+            .iter()
+            .all(|agent| agent.id != accepted.agent.id)
+    );
+
+    let pass = ran(after_boot(&host));
+    assert!(pass.failed.is_empty(), "{pass:?}");
+    assert_eq!(pass.resumed.len(), 1, "{pass:?}");
+    assert_eq!(pass.resumed[0].stopped, before.id);
+    assert_eq!(pass.resumed[0].agent, Some(accepted.agent.id));
+    assert_eq!(
+        session_of(&host, accepted.agent.id).launch.session_id,
+        Some(conversation)
+    );
+}
+
 /// An agent started from a shell, which no pane shows, resumes too.
 #[test]
 fn after_a_reboot_an_agent_no_pane_shows_resumes_too() {
