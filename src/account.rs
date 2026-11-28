@@ -1192,6 +1192,9 @@ pub struct UsageSnapshot {
     pub source: UsageSource,
     /// The plan the usage response named, where it named one.
     pub plan: Option<String>,
+    /// When Codex named this plan, independently of its usage figures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_plan_observed_at: Option<u64>,
     /// The provider's literal display name, kept separate from legacy labels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_display_name: Option<String>,
@@ -1218,6 +1221,7 @@ impl UsageSnapshot {
             observed_at,
             source: UsageSource::Probe,
             plan: None,
+            codex_plan_observed_at: None,
             plan_display_name: None,
             rate_limit_tier: None,
             detail: Some(detail.into()),
@@ -1300,35 +1304,27 @@ impl LiveReport {
 
     /// Folds the figures this report carries into `current`, the reading the
     /// account already has from a probe or the cache, observed at
-    /// `observed_at`, and says whether it took them.
+    /// `observed_at`, and says whether it took any usage figures.
     ///
-    /// A report only refines a reading: it carries the windows the CLI
-    /// happened to stream, not the plan, the credits or every model's window,
-    /// so an account without one waits for its probe. A report older than
-    /// `current` is dropped rather than rewinding a newer reading, unless
-    /// `current` is stamped further ahead of `now` than a clock can drift - a
-    /// stamp from before the clock was set back. A login report carries no
-    /// figures and is never taken.
+    /// An account without a reading waits for its probe. Within a reading,
+    /// newer figures take precedence unless the clock was set back. Codex
+    /// plans are ordered separately from usage figures.
     pub fn apply(self, current: &mut UsageSnapshot, observed_at: u64, now: u64) -> bool {
-        if current.observed_at > observed_at
-            && current.observed_at <= now.saturating_add(schedule::CLOCK_SLACK)
-        {
-            return false;
-        }
         match self {
             Self::Claude(update) => {
+                if current.observed_at > observed_at
+                    && current.observed_at <= now.saturating_add(schedule::CLOCK_SLACK)
+                {
+                    return false;
+                }
                 if claude::merge_live(current, update, observed_at) {
                     current.observed_at = observed_at;
                 }
+                true
             }
-            Self::CodexLimits(update) => {
-                if codex::merge_update(current, update, observed_at) {
-                    current.observed_at = observed_at;
-                }
-            }
-            Self::CodexLogin(_) => return false,
+            Self::CodexLimits(update) => codex::merge_update(current, update, observed_at, now),
+            Self::CodexLogin(_) => false,
         }
-        true
     }
 }
 
@@ -1693,6 +1689,7 @@ mod tests {
             observed_at: 0,
             source: UsageSource::Probe,
             plan: None,
+            codex_plan_observed_at: None,
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,
@@ -2412,6 +2409,7 @@ mod tests {
             observed_at,
             source: UsageSource::Probe,
             plan: Some("max".into()),
+            codex_plan_observed_at: None,
             plan_display_name: None,
             rate_limit_tier: None,
             detail: None,

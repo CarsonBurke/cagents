@@ -1890,7 +1890,7 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, St
         Err(_) => None,
     };
     let observed_at = limits_read.observed_at;
-    let snapshot = match limits_read.value {
+    let mut snapshot = match limits_read.value {
         Ok(result) => super::codex::probe_rate_limits(&result, observed_at)?,
         Err(error) => match super::codex::error_status(&error) {
             Some(UsageStatus::NeedsLogin) => UsageSnapshot::state(
@@ -1906,6 +1906,24 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, St
             None => return Err("Codex could not read usage just now".into()),
         },
     };
+    if matches!(
+        snapshot.status,
+        UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
+    ) && let Some(plan) = identity
+        .as_ref()
+        .and_then(|identity| identity.plan.as_ref())
+    {
+        match snapshot.plan.as_ref() {
+            None => {
+                snapshot.plan = Some(plan.clone());
+                snapshot.codex_plan_observed_at = Some(account_read.observed_at);
+            }
+            Some(usage_plan) if usage_plan == plan => {
+                snapshot.codex_plan_observed_at = Some(observed_at.max(account_read.observed_at));
+            }
+            Some(_) => {}
+        }
+    }
     Ok(Probed {
         identity,
         snapshot,
@@ -2716,6 +2734,7 @@ mod tests {
                 assert_eq!(snapshot.observed_at, if signed_in { 10 } else { 15 });
                 if signed_in {
                     assert_eq!(identity.unwrap().plan.as_deref(), Some("prolite"));
+                    assert_eq!(snapshot.codex_plan_observed_at, Some(15));
                     assert_eq!(snapshot.ordinary_usage_allowed, Some(true));
                     assert!(!snapshot.windows.is_empty());
                 } else {
@@ -2759,6 +2778,29 @@ mod tests {
                     Some("Codex could not read usage just now")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn codex_probe_stamps_the_response_that_actually_named_the_plan() {
+        for (usage_plan, plan_at, plan) in [(None, 10, "plus"), (Some("team"), 20, "team")] {
+            let mut answers = CodexAnswers::default();
+            answers.take(
+                json!({"id": 2, "result": {"account": {
+                    "type": "chatgpt", "email": "user@example.com", "planType": "plus",
+                }}}),
+                || 10,
+            );
+            answers.take(
+                json!({"id": 3, "result": {
+                    "ordinaryUsageAllowed": true, "rateLimits": {"planType": usage_plan},
+                }}),
+                || 20,
+            );
+            let snapshot = finish_codex_probe(Ok(answers.finish())).unwrap().snapshot;
+            assert_eq!(snapshot.observed_at, 20);
+            assert_eq!(snapshot.plan.as_deref(), Some(plan));
+            assert_eq!(snapshot.codex_plan_observed_at, Some(plan_at));
         }
     }
 
