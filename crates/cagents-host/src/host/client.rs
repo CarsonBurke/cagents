@@ -629,6 +629,7 @@ fn chat_startup_request(request: &ClientRequest) -> bool {
     matches!(
         request,
         ClientRequest::ChatStart { .. }
+            | ClientRequest::ChatResumeDirect { .. }
             | ClientRequest::ChatStartSelected { .. }
             | ClientRequest::ChatAttach { .. }
             | ClientRequest::ChatList
@@ -2380,6 +2381,7 @@ fn process_admitted_request(
         }
         request @ (ClientRequest::ChatStart { .. }
         | ClientRequest::ChatStartInPane { .. }
+        | ClientRequest::ChatResumeDirect { .. }
         | ClientRequest::ChatPrepareResume { .. }
         | ClientRequest::ChatPrepareResumeWithQueue { .. }
         | ClientRequest::ChatQueueRecipientScope { .. }

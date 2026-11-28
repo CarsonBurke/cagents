@@ -8468,20 +8468,19 @@ impl Runtime {
             )
             && source.fresh_start().is_some()
     }
-    /// Whether this card's provider stopped while the daemon that ran it still
-    /// holds its ended actor, so a new provider can resume the same
-    /// conversation in this card. Only a retained Claude actor proves its end
-    /// that way; a saved-history reader resumes through its own action.
+    /// Whether this card can ask its daemon to resume the stopped actor.
+    /// Retained Claude communicates exit through its attachment. A failed
+    /// account handoff confirms the stop on its separate connection.
     pub(super) fn resumes_in_place(&self) -> bool {
-        self.connected()
-            && self.snapshot.exited
-            && self.session.launch.provider == crate::agent::Provider::Claude
-            && matches!(
-                self.session.native_continuity,
-                chat::NativeContinuity::RetainedClaudeActor { .. }
-            )
-            && self.session.proof.is_some()
+        self.session.proof.is_some()
             && !self.has_connected_saved_history(&self.snapshot)
+            && (self.resume_failed
+                || (self.connected()
+                    && self.snapshot.exited
+                    && matches!(
+                        self.session.native_continuity,
+                        chat::NativeContinuity::RetainedClaudeActor { .. }
+                    )))
     }
     /// Whether this runtime still has a daemon connection to its own actor.
     fn connected(&self) -> bool {
@@ -14267,7 +14266,7 @@ impl Cagents {
         let Some(handle) = runtime.handle().cloned() else {
             return Task::none();
         };
-        if !runtime.commands.is_idle() || runtime.disconnected {
+        if !runtime.commands.is_idle() || runtime.disconnected || runtime.resume_failed {
             return Task::none();
         }
         let latest = handle.snapshot();
@@ -15889,9 +15888,13 @@ impl Cagents {
                         // A standalone Start reads a completed direct actor
                         // before replacing it. Retained-helper retirement has
                         // its own lifetime and never releases that archive here.
-                        let archive_source = (attempt.intent == chat::Intent::Start
-                            && !attempt.session.native_continuity.retains_provider())
-                        .then(|| attempt.session.clone());
+                        let archive_source =
+                            (matches!(attempt.intent, chat::Intent::Start | chat::Intent::Resume)
+                                && !matches!(
+                                    attempt.session.native_continuity,
+                                    chat::NativeContinuity::RetainedClaudeActor { .. }
+                                ))
+                            .then(|| attempt.session.clone());
                         self.restore_authenticated_chat_exit_queue(target.card, source, &messages);
                         archive_source
                             .zip(completed_queue_key(source, &messages))
@@ -16231,7 +16234,11 @@ impl Cagents {
                             // A provider that ended took its queue with it,
                             // whichever daemon starts the next one.
                             let previous = runtime.latest_snapshot();
-                            if previous.exited || other_daemon || resumed_source.is_some() {
+                            if previous.exited
+                                || runtime.resume_failed
+                                || other_daemon
+                                || resumed_source.is_some()
+                            {
                                 for message in runtime.waiting_messages_in(&previous) {
                                     if !waiting.iter().any(|saved| saved.id == message.id) {
                                         waiting.push(message);
@@ -16500,6 +16507,29 @@ impl Cagents {
                             self.retire_chat(target.card, None, Some(attempt.session)),
                             restore,
                         ]);
+                    }
+                    Err(failure)
+                        if failure.recovery == chat::Recovery::AccountSwitchSourceClosed
+                            && automatic_submit.is_some()
+                            && account_source.is_some() =>
+                    {
+                        // The daemon proved the original stopped and refused
+                        // before the alternate provider started. Resume from
+                        // the original descriptor without the switch's submit.
+                        let source = account_source.expect("checked account switch source");
+                        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
+                            runtime.refresh();
+                            runtime.session = source.clone();
+                            runtime.resume_failed = true;
+                            runtime.error = Some(failure.message);
+                        }
+                        return self.start_chat(
+                            target.card,
+                            source,
+                            chat::Intent::Resume,
+                            None,
+                            false,
+                        );
                     }
                     Err(failure)
                         if matches!(
@@ -17192,7 +17222,8 @@ impl Cagents {
                 // The window is already reconnecting this agent's pane. The
                 // press makes that attempt now, and starts nothing it would
                 // not (see `reattach`).
-                if self.chat_ui.reattach.waits(target.card)
+                if !resumes
+                    && self.chat_ui.reattach.waits(target.card)
                     && self.chat_runs_as_open_agent(target.card, &session)
                 {
                     return self.reattach_now(target.card, Instant::now());
@@ -17644,6 +17675,7 @@ impl Cagents {
                     || runtime.queued.is_some()
                     || (!runtime.is_draft()
                         && (runtime.disconnected
+                            || runtime.resume_failed
                             || runtime.snapshot.exited
                             || runtime.snapshot.read_only_reason.is_some()
                             || runtime.provider_coming_up()))

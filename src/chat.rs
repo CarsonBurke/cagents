@@ -883,6 +883,9 @@ pub enum Recovery {
     /// ([`crate::terminal_ipc::ProtocolErrorCode::NotAdmitted`]). As with
     /// [`Self::Busy`], the conversation it would have moved is untouched.
     NotAdmitted,
+    /// The original actor stopped before account history publication failed.
+    /// Its exact conversation can be resumed without sending the draft.
+    AccountSwitchSourceClosed,
     /// The daemon refused this start and reported that repeating it cannot help.
     /// Keep the saved conversation and diagnostic without offering a retry.
     Blocked,

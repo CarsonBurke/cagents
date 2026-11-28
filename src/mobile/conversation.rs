@@ -1127,6 +1127,7 @@ pub fn refused(error: &ProtocolError) -> api::Error {
         | ProtocolErrorCode::ProofMismatch => api::ErrorCode::Internal,
         ProtocolErrorCode::TerminalAlreadyExists
         | ProtocolErrorCode::TerminalUnavailable
+        | ProtocolErrorCode::AccountSwitchSourceClosed
         | ProtocolErrorCode::QueueFull
         | ProtocolErrorCode::ViewConflict
         | ProtocolErrorCode::ChatCapacity

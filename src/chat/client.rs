@@ -144,6 +144,7 @@ fn start_failure(error: ipc::ProtocolError) -> StartFailure {
         ProtocolErrorCode::ChatCapacity => Recovery::Capacity,
         ProtocolErrorCode::DaemonBusy if class.is_daemon_busy() => Recovery::Busy,
         ProtocolErrorCode::NotAdmitted => Recovery::NotAdmitted,
+        ProtocolErrorCode::AccountSwitchSourceClosed => Recovery::AccountSwitchSourceClosed,
         _ => match class.retry_advice() {
             RetryAdvice::Retry => Recovery::Retry,
             RetryAdvice::AfterStartupRecovery => Recovery::UpdateRecovery,
@@ -2035,6 +2036,36 @@ fn read_queue_before_direct_restart(
     Ok(())
 }
 
+fn resume_direct(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    next: &mut u64,
+    proof: &HostSessionProof,
+    source: &Session,
+    wake: &dyn Fn(Wake),
+) -> Result<ClientRequest, StartFailure> {
+    if source.proof.as_ref() != Some(proof) {
+        return Err(StartFailure::retry(
+            "The daemon changed after stopping the conversation. Reopen it from Resume.",
+        ));
+    }
+    read_queue_before_direct_restart(stream, codec, next, proof, source, wake)?;
+    Ok(ClientRequest::ChatResumeDirect {
+        source: source.clone(),
+        execution_environment: native_environment(source, true),
+    })
+}
+
+fn matches_direct_resume(source: &Session, attached: &Session, snapshot: &Snapshot) -> bool {
+    source.id == attached.id
+        && source.proof == attached.proof
+        && source.launch == attached.launch
+        && source.terminal == attached.terminal
+        && source.owned_codex_listener == attached.owned_codex_listener
+        && attached.has_valid_native_continuity()
+        && snapshot.session_id == source.launch.session_id
+}
+
 /// A retained Claude card whose helper no daemon hosts any more, typically
 /// because an application update or crash outlived it.
 ///
@@ -2795,20 +2826,26 @@ impl ClientHandle {
         {
             return Err("Only an exact explicit history start can be retried".into());
         }
+        let retained_resume = matches!(
+            session.native_continuity,
+            super::NativeContinuity::RetainedClaudeActor { .. }
+        ) && session.launch.provider == crate::agent::Provider::Claude;
         if intent == Intent::Resume
             && (source.is_some()
                 || terminate_source
                 || selection.is_some()
                 || account_recovery.is_some()
                 || upgrade_expected.is_some()
-                || session.launch.provider != crate::agent::Provider::Claude
-                || !matches!(
-                    session.native_continuity,
-                    super::NativeContinuity::RetainedClaudeActor { .. }
-                ))
+                || (!retained_resume
+                    && (!matches!(
+                        session.launch.provider,
+                        crate::agent::Provider::Claude | crate::agent::Provider::Codex
+                    ) || session.launch.session_id.is_none()
+                        || session.proof.is_none()
+                        || session.terminal.is_some())))
         {
             return Err(StartFailure::from(
-                "Only a Claude conversation whose provider stopped can be resumed in its card",
+                "Only an exact stopped standalone conversation can be resumed in its card",
             ));
         }
         if let Some(expected) = &upgrade_expected
@@ -2849,6 +2886,7 @@ impl ClientHandle {
         let mut attach_request = 2;
         let mut upgrade_recovery = None;
         let mut resumed_from = None;
+        let direct_resume = (intent == Intent::Resume && !retained_resume).then(|| session.clone());
         let request = if let Some(expected) = upgrade_expected {
             if expected.proof.as_ref() != Some(&proof) {
                 return Err("The canonical chat belongs to a different daemon".into());
@@ -2893,6 +2931,15 @@ impl ClientHandle {
                     .ok_or("Selected conversation activation requires a proven source terminal")?,
                 token,
             }
+        } else if let Some(source) = &direct_resume {
+            resume_direct(
+                &mut stream,
+                &mut codec,
+                &mut attach_request,
+                &proof,
+                source,
+                wake.as_ref(),
+            )?
         } else if intent == Intent::Resume {
             // Only this daemon's own proof names the ended actor it still
             // holds. A card from an earlier incarnation has no actor here to
@@ -3186,6 +3233,16 @@ impl ClientHandle {
                 _ => return Err("Daemon did not attach the exact native chat".into()),
             }
         };
+        if let Some(source) = direct_resume
+            && (!matches_direct_resume(&source, &session, &initial)
+                || initial.exited
+                || !initial.ready
+                || initial.read_only_reason.is_some())
+        {
+            return Err(StartFailure::retry(
+                "The original conversation did not reopen.",
+            ));
+        }
         if let Some((revision, model)) = early_model {
             initial.active_model_revision = revision;
             initial.active_model = model;

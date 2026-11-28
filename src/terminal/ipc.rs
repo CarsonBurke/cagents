@@ -409,7 +409,11 @@ use crate::{
 /// `Command::SideQuestion`, and `ChatSideAnswer`, the answer delivered to the
 /// conversation's subscribers. An older client is sent the capabilities it
 /// knows and never an answer.
-pub const PROTOCOL_VERSION: u16 = 237;
+///
+/// Version 240 reports a late account-switch publication failure after the
+/// original actor stopped, and adds a request to resume or reattach that
+/// exact direct actor's conversation. Older clients receive TerminalUnavailable.
+pub const PROTOCOL_VERSION: u16 = 240;
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
@@ -1034,6 +1038,10 @@ pub enum ClientRequest {
     ChatListPage {
         receipt: uuid::Uuid,
         offset: u32,
+    },
+    ChatResumeDirect {
+        source: crate::chat::Session,
+        execution_environment: ChatExecutionEnvironment,
     },
 }
 
@@ -1936,6 +1944,11 @@ impl Serialize for ProtocolError {
                 ProtocolErrorCode::InvalidRequest
             }
             code if older_clients::encoding_before(failure::TYPED_REFUSALS) => code.legacy_code(),
+            code @ ProtocolErrorCode::AccountSwitchSourceClosed
+                if older_clients::encoding_before(failure::ACCOUNT_SWITCH_SOURCE_CLOSED) =>
+            {
+                code.legacy_code()
+            }
             code => code,
         };
         let mut error = serializer.serialize_struct("ProtocolError", 3)?;
@@ -2013,6 +2026,9 @@ pub enum ProtocolErrorCode {
     TerminalCloseSourceConflict,
     TerminalCloseSourceAbsent,
     DaemonShutdownCommitted,
+    /// A switch stopped its original actor, then failed to publish history
+    /// before starting the alternate account.
+    AccountSwitchSourceClosed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

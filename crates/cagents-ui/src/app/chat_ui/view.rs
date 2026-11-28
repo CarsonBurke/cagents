@@ -4489,7 +4489,8 @@ impl Runtime {
                     .into(),
             );
         } else if self.start_blocked.is_some()
-            || ((self.disconnected || snapshot.exited) && self.auth_error().is_none())
+            || ((self.disconnected || self.resume_failed || snapshot.exited)
+                && self.auth_error().is_none())
         {
             content.push(self.stopped_controls(
                 transitioning,
