@@ -14,9 +14,13 @@ the next generation (see docs/releasing.md#trust-generations).
 
   write --dir DIR --version V --source-commit SHA --protocol N [--notes FILE]
         write DIR/release-metadata.json for the files in DIR
-  check --dir DIR [--version V] [--source-commit SHA]
+  check --dir DIR [--version V] [--source-commit SHA] [--require-assets {linux,desktop}]
         check its schema and every listed file's size and digest, then print
-        the metadata's SHA-256
+        the metadata's SHA-256. The Actions inventories require all Linux
+        assets, including AppImages, and for desktop also all Apple Silicon assets
+  assemble --linux LINUX --macos MACOS --output DIR --version V --source-commit SHA
+        verify and combine the unsigned Linux bundle and macOS assets in a
+        new directory, then write metadata for the complete inventory
   notes --repository PATH --to REF [--from REF | --version V [--tags-from-stdin]]
         print release notes from Conventional Commit subjects. With --version,
         start at the highest earlier stable tag. --tags-from-stdin reads
@@ -62,6 +66,7 @@ def metadata_name(generation: int) -> str:
 VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 NAME = re.compile(r"^[-A-Za-z0-9_.]+$")
+CHECKSUM_LINE = re.compile(rb"([0-9a-f]{64})  ([-A-Za-z0-9_.]+)")
 # The newest release notes an installed build shows; GitHub's own page keeps more.
 NOTES_LIMIT = 64 * 1024
 # The installed updater bounds the complete document before decoding it (src/update.rs).
@@ -103,6 +108,10 @@ def payloads(directory: Path) -> list[Path]:
             raise Refused(f"release file is empty: {path.name}")
         found.append(path)
     return found
+
+
+def describe_files(files: list[Path]) -> dict:
+    return {path.name: {"size": path.stat().st_size, "sha256": digest(path)} for path in files}
 
 
 def products(version: str, names: set[str]) -> dict:
@@ -147,6 +156,63 @@ def darwin_target(version: str, names: set[str]) -> dict | None:
     }
 
 
+def appimage_names(version: str) -> tuple[str, str]:
+    return f"cagents-{version}-x86_64.AppImage", "cagents-x86_64.AppImage"
+
+
+def dmg_names(version: str) -> tuple[str, str]:
+    return f"Cagents-{version}-arm64.dmg", "Cagents-arm64.dmg"
+
+
+def macos_checksum_members(version: str) -> set[str]:
+    return {f"cagents-{version}-{DARWIN_TARGET}.tar.gz", DARWIN_INSTALLER, *dmg_names(version)}
+
+
+def require_inventory(actual: set[str], expected: set[str], description: str) -> None:
+    if actual != expected:
+        missing = ", ".join(sorted(expected - actual)) or "none"
+        extra = ", ".join(sorted(actual - expected)) or "none"
+        raise Refused(f"{description} has missing assets ({missing}) and unexpected assets ({extra})")
+
+
+def check_manifest(directory: Path, name: str, members: set[str], assets: dict) -> None:
+    seen = set()
+    for line in (directory / name).read_bytes().splitlines():
+        match = CHECKSUM_LINE.fullmatch(line)
+        if match is None:
+            raise Refused(f"invalid checksum record in {name}")
+        sha, member = (field.decode("ascii") for field in match.groups())
+        if member not in members or member in seen:
+            raise Refused(f"unexpected or duplicate checksum in {name}: {member}")
+        if sha != assets[member]["sha256"]:
+            raise Refused(f"checksum verification failed: {name}: {member}")
+        seen.add(member)
+    require_inventory(seen, members, name)
+
+
+def check_actions_assets(directory: Path, metadata: dict, profile: str) -> None:
+    version, assets = metadata["version"], metadata["assets"]
+    browserless = {f"cagents-browserless-{version}-{TARGET}.tar.gz",
+                   f"cagents-browserless_{version}_amd64.deb", f"cagents-browserless-{version}-sizes.txt"}
+    editor = {f"ceditor-{version}-{TARGET}.tar.gz"}
+    linux = {f"cagents-{version}-{TARGET}.tar.gz", f"cagents_{version}_amd64.deb",
+             f"cagents-{version}-sizes.txt", f"cagents-{version}-artifact-comparison.txt", "install.sh",
+             *browserless, *editor, "SHA256SUMS-browserless", "SHA256SUMS-ceditor", *appimage_names(version)}
+    manifests = {"SHA256SUMS": linux, "SHA256SUMS-browserless": browserless, "SHA256SUMS-ceditor": editor}
+    expected = linux | {"SHA256SUMS"}
+    if profile == "desktop":
+        macos = macos_checksum_members(version)
+        expected |= macos | {DARWIN_CHECKSUMS}
+        manifests[DARWIN_CHECKSUMS] = macos
+    require_inventory(set(assets), expected, f"the Actions {profile} bundle")
+    if profile == "desktop":
+        dmg, alias = dmg_names(version)
+        if assets[dmg] != assets[alias]:
+            raise Refused(f"{alias} differs from {dmg}")
+    for name, members in manifests.items():
+        check_manifest(directory, name, members, assets)
+
+
 def check_android(directory: Path, version: str, assets: dict):
     apk = f"cagents-android-{version}.apk"
     alias = "cagents-android.apk"
@@ -185,15 +251,14 @@ def build(directory: Path, version: str, source_commit: str, protocol: int, note
     darwin = darwin_target(version, names)
     if darwin is not None:
         targets.append(darwin)
-    appimage = f"cagents-{version}-x86_64.AppImage"
-    appimage_alias = "cagents-x86_64.AppImage"
+    appimage, appimage_alias = appimage_names(version)
     image_names = {appimage, appimage_alias}
     if names & image_names and not image_names <= names:
         raise Refused(f"a Linux AppImage release needs {appimage} and {appimage_alias}")
-    assets = {path.name: {"size": path.stat().st_size, "sha256": digest(path)} for path in files}
+    assets = describe_files(files)
     check_android(directory, version, assets)
     if appimage in assets and assets[appimage] != assets[appimage_alias]:
-        raise Refused(f"{appimage_alias} differs from the versioned AppImage")
+        raise Refused(f"{appimage_alias} differs from the versioned AppImage {appimage}")
     return {
         "schema_version": SCHEMA,
         "repository": REPOSITORY,
@@ -231,8 +296,12 @@ def unique_json_object(fields: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def check(directory: Path, version: str | None, source_commit: str | None) -> tuple[str, str]:
-    raw = read_metadata_bytes(directory / METADATA)
+def verified_bundle(directory: Path, version: str | None, source_commit: str | None,
+                    required_assets: str | None) -> tuple[dict, str]:
+    path = directory / METADATA
+    if path.is_symlink() or not path.is_file():
+        raise Refused(f"{directory} has no regular {METADATA}")
+    raw = read_metadata_bytes(path)
     try:
         metadata = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -255,7 +324,52 @@ def check(directory: Path, version: str | None, source_commit: str | None) -> tu
         if listed != present:
             raise Refused(f"{METADATA} lists {sorted(listed ^ present)} differently from the release files")
         raise Refused(f"{METADATA} does not match the release files it lists")
-    return expected["version"], hashlib.sha256(raw).hexdigest()
+    if required_assets:
+        check_actions_assets(directory, metadata, required_assets)
+        expected_names = set(metadata["assets"]) | {METADATA}
+        signature = directory / SIGNATURE
+        if required_assets == "desktop" and signature.is_file() and not signature.is_symlink():
+            expected_names.add(SIGNATURE)
+        require_inventory({file.name for file in directory.iterdir()}, expected_names,
+                          f"the Actions {required_assets} bundle directory")
+    return metadata, hashlib.sha256(raw).hexdigest()
+
+
+def check(directory: Path, version: str | None, source_commit: str | None,
+          required_assets: str | None = None) -> tuple[str, str]:
+    metadata, metadata_hash = verified_bundle(directory, version, source_commit, required_assets)
+    return metadata["version"], metadata_hash
+
+
+def assemble(linux: Path, macos: Path, output: Path, version: str, source_commit: str) -> str:
+    if output.exists() or output.is_symlink():
+        raise Refused(f"{output} already exists")
+    linux_files = payloads(linux)
+    require_inventory({path.name for path in linux.iterdir()}, {path.name for path in linux_files} | {METADATA},
+                      "the unsigned Linux input")
+    require_inventory({path.name for path in macos.iterdir()}, macos_checksum_members(version) | {DARWIN_CHECKSUMS},
+                      "the macOS input")
+    macos_files = payloads(macos)
+    linux_metadata = linux / METADATA
+    if linux_metadata.is_symlink() or not linux_metadata.is_file():
+        raise Refused(f"{linux} has no regular {METADATA}")
+    with tempfile.TemporaryDirectory(prefix=".release-bundle-", dir=output.parent) as work:
+        staged = Path(work) / "bundle"
+        staged.mkdir()
+        for path in [*linux_files, linux_metadata]:
+            shutil.copy2(path, staged / path.name)
+        metadata, _ = verified_bundle(staged, version, source_commit, "linux")
+        for path in macos_files:
+            shutil.copy2(path, staged / path.name)
+        macos_assets = describe_files([staged / path.name for path in macos_files])
+        metadata["assets"].update(macos_assets)
+        metadata["targets"].append(darwin_target(version, set(macos_assets)))
+        check_actions_assets(staged, metadata, "desktop")
+        raw = encode(metadata)
+        require_metadata_size(raw, staged / METADATA)
+        (staged / METADATA).write_bytes(raw)
+        staged.rename(output)
+    return hashlib.sha256(raw).hexdigest()
 
 
 def git(repository: Path, *args: str) -> str:
@@ -429,6 +543,13 @@ def main() -> int:
     check_parser.add_argument("--dir", type=Path, required=True)
     check_parser.add_argument("--version")
     check_parser.add_argument("--source-commit")
+    check_parser.add_argument("--require-assets", choices=("linux", "desktop"))
+    assemble_parser = commands.add_parser("assemble")
+    assemble_parser.add_argument("--linux", type=Path, required=True)
+    assemble_parser.add_argument("--macos", type=Path, required=True)
+    assemble_parser.add_argument("--output", type=Path, required=True)
+    assemble_parser.add_argument("--version", required=True)
+    assemble_parser.add_argument("--source-commit", required=True)
     notes_parser = commands.add_parser("notes")
     notes_parser.add_argument("--repository", type=Path, required=True)
     notes_start = notes_parser.add_mutually_exclusive_group()
@@ -454,8 +575,12 @@ def main() -> int:
             target.write_bytes(raw)
             print(hashlib.sha256(raw).hexdigest())
         elif arguments.command == "check":
-            _, metadata_hash = check(arguments.dir, arguments.version, arguments.source_commit)
+            _, metadata_hash = check(arguments.dir, arguments.version, arguments.source_commit,
+                                     arguments.require_assets)
             print(metadata_hash)
+        elif arguments.command == "assemble":
+            print(assemble(arguments.linux, arguments.macos, arguments.output,
+                           arguments.version, arguments.source_commit))
         elif arguments.command == "notes":
             if arguments.tags_from_stdin and arguments.version is None:
                 notes_parser.error("--tags-from-stdin requires --version")
