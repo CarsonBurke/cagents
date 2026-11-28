@@ -1553,20 +1553,21 @@ if (root/'persist-history').exists():
     history=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])/'projects'/project/(session+'.jsonl')
     history.parent.mkdir(parents=True,exist_ok=True)
 records=[json.loads(line) for line in history.read_text().splitlines()] if history is not None and history.exists() else []
+def record_history(value):
+    record=dict(value,uuid=f'history-{len(records)}',sessionId=session,parentUuid=records[-1]['uuid'] if records else None)
+    records.append(record)
+    with history.open('a') as log: log.write(json.dumps(record)+'\n')
 def send(value):
     print(json.dumps(value),flush=True)
     if history is not None and value.get('type') in ('user','assistant','result'):
-        record=dict(value,uuid=f'history-{len(records)}',sessionId=session,parentUuid=records[-1]['uuid'] if records else None)
-        records.append(record)
-        with history.open('a') as log: log.write(json.dumps(record)+'\n')
+        record_history(value)
 def on_shutdown(_signal, _frame):
     marker=root/'fail-handoff-on-shutdown'
     if marker.is_file():
         marker.unlink()
         original=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
         destination=root/'home'/'alternate-claude'/history.relative_to(original)
-        with history.open('a') as log:
-            log.write(json.dumps({'type':'system','subtype':'fixture_shutdown'})+'\n')
+        record_history({'type':'system','subtype':'fixture_shutdown'})
         destination.write_text('{"fixture_conflict":true}\n')
         sys.exit(0)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
