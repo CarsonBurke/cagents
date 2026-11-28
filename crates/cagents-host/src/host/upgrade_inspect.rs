@@ -896,15 +896,34 @@ impl ExecutionEvidence {
             .filter(|(pane, owner)| *pane == source.id || owner.terminal == source.id)
             .map(|(_, owner)| owner)
             .collect::<Vec<_>>();
-        // No registered owner is no evidence that one ended.
-        if owners.is_empty() {
+        let previous_boot = source
+            .proof
+            .as_ref()
+            .is_some_and(|proof| proof.boot_id != self.boot);
+        // A same-boot pane needs a census owner to prove its old work ended.
+        if owners.is_empty() && !previous_boot {
             return SavedExecution::Unproved;
         }
-        let discovered = match holder_registry::recovery_candidate(
-            &holder_registry::socket(native_holders, source.id),
-            Kind::Native,
-        ) {
+        let socket = holder_registry::socket(native_holders, source.id);
+        let discovered = match holder_registry::recovery_candidate(&socket, Kind::Native) {
             Ok(discovered) => discovered,
+            // A private endpoint record from before the reboot cannot
+            // identify a current process, even when the kernel reused its PID.
+            Err(_)
+                if previous_boot
+                    && holder_registry::execution_record(&socket).is_ok_and(|record| {
+                        record.is_some_and(|record| {
+                            let boot = record.boot.as_str();
+                            record.kind == Kind::Native
+                                && record.boot != self.boot
+                                && !boot.is_empty()
+                                && boot.len() <= 128
+                                && boot == boot.trim()
+                        })
+                    }) =>
+            {
+                None
+            }
             Err(_) => return SavedExecution::Unchecked,
         };
         owners.extend(&discovered);
@@ -957,14 +976,7 @@ impl ExecutionEvidence {
             .filter(|(pane, _)| *pane == source.id)
             .map(|(_, owner)| owner)
             .peekable();
-        let execution = if previous_boot
-            && !census.iter().any(|(pane, owner)| {
-                (*pane == source.id || owner.terminal == source.id) && owner.boot == self.boot
-            }) {
-            SavedExecution::Ended
-        } else {
-            self.classify_current_owners(source, true)
-        };
+        let execution = self.classify_current_owners(source, true);
         if execution != SavedExecution::Ended {
             return execution;
         }
@@ -4884,6 +4896,33 @@ mod tests {
         assert_eq!(evidence.classify_for_resume(&pane), SavedExecution::Ended);
         evidence.census = Ok(Vec::new());
         assert_eq!(evidence.classify_for_resume(&pane), SavedExecution::Ended);
+    }
+
+    #[test]
+    fn an_earlier_boot_pane_still_checks_current_discovery() {
+        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let mut pane = retained_card(BootId::new("previous-boot"));
+        pane.launch.session_id = None;
+        let current = owner(&pane, running_process(), running_process());
+        let scope = evidence(holders.path(), Vec::new());
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Ended);
+        let mut stale = current.clone();
+        stale.boot = pane.proof.as_ref().unwrap().boot_id.clone();
+        stale.create(holders.path()).unwrap();
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Ended);
+        stale.remove_record(holders.path()).unwrap();
+        for invalid_boot in [BootId::new(""), BootId::new("x".repeat(129))] {
+            stale.boot = invalid_boot;
+            stale.create(holders.path()).unwrap();
+            assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Unchecked);
+            stale.remove_record(holders.path()).unwrap();
+        }
+        current.create(holders.path()).unwrap();
+        assert_eq!(
+            scope.classify_for_resume(&pane),
+            SavedExecution::Running,
+            "a current exact discovery record must count before census registration"
+        );
     }
 
     #[test]
