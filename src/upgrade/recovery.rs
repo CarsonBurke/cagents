@@ -2941,25 +2941,60 @@ fn read_checkpoint_input(file: &File) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+const CHECKPOINT_CUSTODY_PREFIX: &str = ".checkpoint-retirement.";
+
 fn require_absent_checkpoint(path: &Path) -> Result<(), String> {
     if read_checkpoint(path)?.is_some() {
         return Err("An earlier upgrade checkpoint already exists. Its bytes were preserved and this update did not prepare the source; resolve that checkpoint before attempting another preparation.".into());
     }
-    let directory = path.parent().ok_or("Upgrade checkpoint has no directory")?;
-    for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".checkpoint-retirement.")
-        {
-            return Err(format!(
-                "An earlier checkpoint remains in retirement custody at {}. Its bytes were preserved; inspect that evidence and the serving daemon before another preparation",
-                entry.path().display()
-            ));
+    let Some(custody) = checkpoint_custody(path)?.next().transpose()? else {
+        return Ok(());
+    };
+    // The preparation caller can try mechanical completion without waiting
+    // for a verifier that may itself be reading the serving daemon.
+    if let RetirementAcquisition::Acquired(guard) =
+        RetirementGuard::acquire_for(path, std::time::Duration::ZERO)?
+    {
+        guard.replay_checkpoint_claims(path, RetirementClaimScope::Any)?;
+        if let Some(retained) = checkpoint_custody(path)?.next().transpose()? {
+            return Err(unfinished_checkpoint_claim(&retained));
         }
+        if read_checkpoint(path)?.is_some() {
+            return Err(
+                "An upgrade checkpoint appeared during archival; its bytes were preserved".into(),
+            );
+        }
+        return Ok(());
     }
-    Ok(())
+    Err(unfinished_checkpoint_claim(&custody))
+}
+
+fn checkpoint_custody(
+    checkpoint: &Path,
+) -> Result<impl Iterator<Item = Result<PathBuf, String>>, String> {
+    let directory = checkpoint
+        .parent()
+        .ok_or("Upgrade checkpoint has no directory")?;
+    let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
+    Ok(entries.filter_map(|entry| match entry {
+        Ok(entry)
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(CHECKPOINT_CUSTODY_PREFIX) =>
+        {
+            Some(Ok(entry.path()))
+        }
+        Ok(_) => None,
+        Err(error) => Some(Err(error.to_string())),
+    }))
+}
+
+fn unfinished_checkpoint_claim(custody: &Path) -> String {
+    format!(
+        "An earlier checkpoint remains in retirement custody at {}. Its bytes were preserved; inspect that evidence and the serving daemon before another preparation",
+        custody.display()
+    )
 }
 
 fn executable_hash(path: &Path) -> Result<String, String> {
@@ -4142,7 +4177,76 @@ pub(crate) enum RetirementAcquisition {
     Busy,
 }
 
+pub(crate) enum RetirementClaimScope<'a> {
+    Any,
+    Source(&'a HostSessionProof),
+    #[cfg(feature = "host")]
+    Target(&'a Path),
+}
+
+pub(crate) fn replay_retirement_for_source(
+    checkpoint: &Path,
+    source: &HostSessionProof,
+) -> Result<bool, String> {
+    if checkpoint_custody(checkpoint)?
+        .next()
+        .transpose()?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let RetirementAcquisition::Acquired(guard) = RetirementGuard::acquire(checkpoint)? else {
+        return Ok(false);
+    };
+    guard.replay_checkpoint_claims(checkpoint, RetirementClaimScope::Source(source))
+}
+
 impl RetirementGuard {
+    /// Complete the filesystem move after a verifier held custody of the
+    /// exact settled checkpoint. This only completes archival.
+    pub(crate) fn replay_checkpoint_claims(
+        &self,
+        checkpoint: &Path,
+        scope: RetirementClaimScope<'_>,
+    ) -> Result<bool, String> {
+        let mut replayed = false;
+        for custody in checkpoint_custody(checkpoint)? {
+            let custody = custody?;
+            let Some(hash) = checkpoint_claim_hash(&custody) else {
+                continue;
+            };
+            let Some((_, proof, record)) = load_retirement(checkpoint, Some(hash))? else {
+                continue;
+            };
+            let target = record
+                .target
+                .as_deref()
+                .ok_or("Settled target is missing")?;
+            match scope {
+                RetirementClaimScope::Source(source) if &record.source != source => continue,
+                #[cfg(feature = "host")]
+                RetirementClaimScope::Target(expected) if target != expected => continue,
+                _ => (),
+            }
+            let Some(bytes) = read_checkpoint(&custody)? else {
+                continue;
+            };
+            if digest(&bytes) != proof.checkpoint_sha256 {
+                continue;
+            }
+            self.matches(checkpoint)?;
+            validate_settled_record(&record, &bytes, checkpoint, target)?;
+            place_checkpoint_claim(&custody, &proof.archive_path, &bytes)?;
+            sync_directory(
+                checkpoint
+                    .parent()
+                    .ok_or("Checkpoint custody has no directory")?,
+            )?;
+            replayed = true;
+        }
+        Ok(replayed)
+    }
+
     pub(crate) fn acquire(checkpoint: &Path) -> Result<RetirementAcquisition, String> {
         Self::acquire_for(checkpoint, std::time::Duration::from_secs(2))
     }
@@ -4441,7 +4545,7 @@ fn archive_claimed_checkpoint(
     expected: &[u8],
 ) -> Result<(), String> {
     let custody = checkpoint.with_file_name(format!(
-        ".checkpoint-retirement.{}.{}.json",
+        "{CHECKPOINT_CUSTODY_PREFIX}{}.{}.json",
         digest(expected),
         uuid::Uuid::new_v4()
     ));
@@ -4461,29 +4565,13 @@ fn archive_claimed_checkpoint(
     let directory = checkpoint
         .parent()
         .ok_or("Checkpoint custody has no directory")?;
-    // The custody entry must be durable before a crash can remove the only
-    // canonical name. It is intentionally never swept or replayed.
+    // Make custody durable before removing its name. Replay requires the
+    // exact original bytes and the already-published retirement proof.
     let result = (|| {
         sync_directory(directory)?;
         #[cfg(any(test, feature = "test-support"))]
         archive_test_hook("after-claim");
-        let bytes = read_checkpoint(&custody)?.ok_or("Claimed checkpoint disappeared")?;
-        if bytes != expected {
-            return Err("Canonical checkpoint changed before the archive claim".into());
-        }
-        super::handoff::validate_checkpoint_bytes(&bytes)?;
-        match rename_noreplace(&custody, archive) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if read_checkpoint(archive)?.as_deref() != Some(expected) {
-                    return Err("Archive destination contains different evidence".into());
-                }
-                // Both copies are fully verified and identical; only the
-                // duplicate claimed inode can now be discarded.
-                fs::remove_file(&custody).map_err(|e| e.to_string())?;
-            }
-            Err(error) => return Err(error.to_string()),
-        }
+        place_checkpoint_claim(&custody, archive, expected)?;
         sync_directory(directory)
     })();
     if let Err(error) = result {
@@ -4507,6 +4595,36 @@ fn archive_claimed_checkpoint(
         return Err(error);
     }
     Ok(())
+}
+
+fn checkpoint_claim_hash(custody: &Path) -> Option<&str> {
+    let (hash, nonce) = custody
+        .file_name()?
+        .to_str()?
+        .strip_prefix(CHECKPOINT_CUSTODY_PREFIX)?
+        .strip_suffix(".json")?
+        .split_once('.')?;
+    (valid_hash(hash) && uuid::Uuid::parse_str(nonce).is_ok_and(|id| id.to_string() == nonce))
+        .then_some(hash)
+}
+
+fn place_checkpoint_claim(custody: &Path, archive: &Path, expected: &[u8]) -> Result<(), String> {
+    let bytes = read_checkpoint(custody)?.ok_or("Claimed checkpoint disappeared")?;
+    if bytes != expected {
+        return Err("Canonical checkpoint changed before the archive claim".into());
+    }
+    super::handoff::validate_checkpoint_bytes(&bytes)?;
+    match rename_noreplace(custody, archive) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if read_checkpoint(archive)?.as_deref() != Some(expected) {
+                return Err("Archive destination contains different evidence".into());
+            }
+            // Both copies are fully verified and identical.
+            fs::remove_file(custody).map_err(|error| error.to_string())
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 fn valid_hash(hash: &str) -> bool {

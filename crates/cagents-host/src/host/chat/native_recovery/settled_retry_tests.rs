@@ -1010,6 +1010,20 @@ fn assert_retired_fixture_evidence(data: &ColdFixtureData, target: &Path) {
     assert_eq!(archive.outcome_path, data.outcome);
 }
 
+fn leave_checkpoint_in_retirement_custody(
+    archive: &crate::upgrade::recovery::ArchiveProof,
+) -> PathBuf {
+    // Recreate the durable state after the verified checkpoint was moved out
+    // of its canonical path and before it reached the archive.
+    let custody = archive.archive_path.with_file_name(format!(
+        ".checkpoint-retirement.{}.{}.json",
+        archive.checkpoint_sha256,
+        uuid::Uuid::new_v4()
+    ));
+    fs::rename(&archive.archive_path, &custody).unwrap();
+    custody
+}
+
 fn cold_host_hop(root: PathBuf, incarnation: &str) {
     let data: ColdFixtureData =
         serde_json::from_slice(&fs::read(root.join("cold-fixture.json")).unwrap()).unwrap();
@@ -1198,6 +1212,12 @@ fn cold_host_hop(root: PathBuf, incarnation: &str) {
                 .unwrap()
                 .unwrap();
             let bytes = fs::read(&before.retirement_path).unwrap();
+            let custody = leave_checkpoint_in_retirement_custody(&before);
+            assert_eq!(
+                crate::update::recovery::refresh_completed_service().unwrap(),
+                crate::update::recovery::RetirementStatus::AlreadyCompleted
+            );
+            assert!(!custody.exists());
             assert_eq!(
                 crate::update::recovery::refresh_completed_service().unwrap(),
                 crate::update::recovery::RetirementStatus::AlreadyCompleted
@@ -1208,7 +1228,7 @@ fn cold_host_hop(root: PathBuf, incarnation: &str) {
                 "cold start must not rewrite or extend issued history"
             );
             eprintln!(
-                "{incarnation}: completed archive skipped cold census/socket verification without rewriting history"
+                "{incarnation}: cold start finished interrupted retirement without a socket or rewriting history"
             );
         }
         assert_retired_fixture_evidence(&data, &target);
