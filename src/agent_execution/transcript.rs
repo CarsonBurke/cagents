@@ -787,9 +787,10 @@ mod tests {
         assert_eq!(one.len(), CURSOR_DIGITS);
         assert!(one.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(one, other);
-        assert_eq!(one, cursor("msg_011Ch5wPqUWsnCetdsGqDMp3:0"), "stable");
+        assert_eq!(one, "299b5f3b90", "stable wire cursor");
         assert!(matches_cursor(&one, "msg_011Ch5wPqUWsnCetdsGqDMp3:0"));
         assert!(!matches_cursor(&one[..8], "msg_011Ch5wPqUWsnCetdsGqDMp3:0"));
+        assert!(matches_cursor("not-hex-id", "not-hex-id"));
     }
 
     #[test]
