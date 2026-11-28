@@ -494,6 +494,17 @@ fn acquire(runtime: &Path, directory: &Path, exclusive: bool) -> io::Result<Prot
             .open(path)
     })
 }
+
+fn worktree_ancestors(directory: &Path) -> impl Iterator<Item = io::Result<&Path>> {
+    directory.ancestors().skip(1).filter_map(|ancestor| {
+        match crate::git_marker::present(&ancestor.join(".git")) {
+            Ok(true) => Some(Ok(ancestor)),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        }
+    })
+}
+
 fn acquire_with_directory_pin(
     runtime: &Path,
     directory: &Path,
@@ -516,20 +527,18 @@ fn acquire_with_directory_pin(
     let directory = directory.canonicalize()?;
     // A nested folder or submodule editor also protects containing Git worktrees.
     // Ordinary folder ancestors do not consume a descriptor each.
-    let mut roots = vec![directory.clone()];
+    let mut roots = vec![directory.as_path()];
     if !exclusive {
-        for ancestor in directory.ancestors().skip(1) {
-            if crate::git_marker::present(&ancestor.join(".git"))? {
-                roots.push(ancestor.to_owned());
-            }
+        for ancestor in worktree_ancestors(&directory) {
+            roots.push(ancestor?);
         }
     }
     let mut locks = Vec::with_capacity(roots.len() * 2);
     let mut directories = Vec::with_capacity(roots.len());
     for root in roots {
-        let held_directory = pin(&root)?;
+        let held_directory = pin(root)?;
         let identity = held_directory.metadata()?;
-        let path = lock_path(runtime, &root)?;
+        let path = lock_path(runtime, root)?;
         let inode_path = path.with_file_name(format!(
             "directory-{:x}-{:x}.lock",
             identity.dev(),
@@ -723,9 +732,9 @@ impl InitialWindowProtection {
         let mut leases = BTreeMap::new();
         for path in paths {
             let lease = protect(&path).ok()?;
-            // Aliases are resolved again during the ordinary synchronous
-            // pass, since their spelling is not covered by the pathname lock.
-            if lease.directory() != path {
+            // The handoff covers physical scopes without Git ancestors.
+            // The ordinary pass resolves aliases and nested checkouts anew.
+            if lease.directory() != path || lease._directories.len() != 1 {
                 return None;
             }
             leases.insert(path, lease);
@@ -803,6 +812,7 @@ impl WindowProtections {
         InitialWindowProtection { mut leases }: InitialWindowProtection,
         ready: impl FnOnce() -> io::Result<crate::instance::OwnedLock>,
     ) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
         // Explicit admission may have added its own guards while the worker
         // ran. Let the ordinary sync reconcile that state.
         if !self.directories.is_empty() {
@@ -810,18 +820,19 @@ impl WindowProtections {
         }
         let root = crate::fs_safety::Root::open_local(Path::new("/"))?;
         for (path, lease) in &leases {
-            use std::os::unix::fs::MetadataExt;
             let Ok(relative) = path.strip_prefix("/") else {
                 return Ok(false);
             };
             let Ok(named) = crate::fs_safety::open_directory_beneath(&root, relative) else {
                 return Ok(false);
             };
-            // The first held directory is the checkout itself. The rest
-            // protect Git ancestors and cannot authenticate this pathname.
             let pinned = lease._directories[0].metadata()?;
             let named = named.metadata()?;
-            if (pinned.dev(), pinned.ino()) != (named.dev(), named.ino()) {
+            // A new Git marker can require a parent lease even when the
+            // original directory is unchanged.
+            if (pinned.dev(), pinned.ino()) != (named.dev(), named.ino())
+                || worktree_ancestors(path).next().transpose()?.is_some()
+            {
                 return Ok(false);
             }
         }
@@ -1048,6 +1059,44 @@ mod tests {
             );
             assert!(protection.ready.is_none());
         }
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn initial_window_protection_rejects_git_ancestors_added_after_preparation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let runtime = fixture.path().canonicalize().unwrap();
+        let worktree = runtime.join("worktree");
+        let nested = worktree.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let read = InitialWindowProtection::read_with(BTreeSet::from([nested.clone()]), |path| {
+            acquire(&runtime, path, false)
+        })
+        .unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../metadata\n").unwrap();
+
+        let mut protection = WindowProtections::default();
+        assert!(
+            !protection
+                .install_initial_sync_with(read, || panic!("the Git ancestor is unprotected"))
+                .unwrap()
+        );
+        assert!(protection.ready.is_none());
+        let marker = runtime.join("window-ready.lock");
+        protection
+            .sync_with(
+                [nested],
+                std::time::Instant::now(),
+                |path| path.canonicalize(),
+                |path| acquire(&runtime, path, false),
+                || crate::instance::owned_lock(&marker, libc::LOCK_EX | libc::LOCK_NB),
+            )
+            .unwrap();
+        assert!(protection.ready.is_some());
+        assert!(
+            acquire(&runtime, &worktree, true)
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        );
     }
 
     /// A plain `File` holding a lock releases it only when every copy closes, and
