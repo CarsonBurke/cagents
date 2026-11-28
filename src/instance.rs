@@ -2015,7 +2015,21 @@ pub(crate) fn verified_window_restore_notes(
             format!("{launch}. The verification retry reported {verify}"),
         ),
     };
-    let mut verified = verified.map_err(include_launch_error)?;
+    let mut verified = match verified {
+        Ok(verified) => verified,
+        Err(verify) => {
+            let verify = include_launch_error(verify);
+            let launch_report = match launched.notes(slots, false) {
+                Ok(None) => return Err(verify),
+                Ok(Some(notes)) => notes,
+                Err(launch) => launch.to_string(),
+            };
+            return Err(io::Error::new(
+                verify.kind(),
+                format!("{verify}\n{launch_report}"),
+            ));
+        }
+    };
     for (slot, earlier) in launched.by_slot {
         match (earlier, verified.by_slot.get_mut(&slot)) {
             (
@@ -2636,7 +2650,11 @@ impl UiUpdateGuard {
     }
 
     #[cfg(target_os = "linux")]
-    fn reconnecting_slot(&self, slot: &str, image: &Path) -> io::Result<Option<String>> {
+    fn reconnecting_slot(
+        &self,
+        slot: &str,
+        image: &Path,
+    ) -> io::Result<Option<(VerifiedWindow, String)>> {
         let lock = device_reconnect_lock_path(slot)?;
         if !private_lock_is_held(&lock)? {
             return Ok(None);
@@ -2648,9 +2666,10 @@ impl UiUpdateGuard {
         let owner = verified_window_lease_owner(&lock, Path::new("/proc"), slot)?;
         Ok(owner
             .filter(|owner| owner.executable == image)
-            .map(|_| device))
+            .map(|owner| (owner, device)))
     }
 
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn verify_cutover_windows(&self, slots: &[String], image: &Path) -> io::Result<()> {
         require_owned_runtime_directory(&self.runtime)?;
         let started = Instant::now();
@@ -2658,6 +2677,22 @@ impl UiUpdateGuard {
             self.verify_cutover_window(slot, image, started, None)?;
         }
         Ok(())
+    }
+
+    /// Keep the reacquired fence through the caller's daemon verification.
+    /// An acquisition error is reported alongside successful launch notes.
+    pub(crate) fn verify_reopened_window_outcomes(
+        slots: &[String],
+        image: &Path,
+        recheck_job: Option<&str>,
+    ) -> (Option<Self>, io::Result<WindowRestoreOutcomes>) {
+        match Self::acquire_for_cutover() {
+            Ok(guard) => {
+                let verified = guard.verify_cutover_window_outcomes(slots, image, recheck_job);
+                (Some(guard), verified)
+            }
+            Err(error) => (None, Err(error)),
+        }
     }
 
     pub(crate) fn verify_cutover_window_outcomes(
@@ -2696,8 +2731,11 @@ impl UiUpdateGuard {
         };
         let Some(owner) = owner else {
             #[cfg(target_os = "linux")]
-            if let Some(device) = self.reconnecting_slot(slot, image)? {
-                return Ok(RestoredWindow::Reconnecting { device, note: None });
+            if let Some((owner, device)) = self.reconnecting_slot(slot, image)? {
+                let note = device_reconnect_reason(&owner, slot, &device);
+                if owner.still_owns_lease()? {
+                    return Ok(RestoredWindow::Reconnecting { device, note });
+                }
             }
             return Err(io::Error::other(
                 "A saved window has no matching restored owner",
@@ -2844,6 +2882,51 @@ fn request_cutover_window(
         return Err(io::Error::other("A saved window is still reopening"));
     }
     Ok(result)
+}
+
+// The reconnect helper carries the original startup failure in its launch
+// request. Only the matched screen's leased process can supply that note.
+#[cfg(target_os = "linux")]
+const RECONNECT_COMMAND_LIMIT: u64 = 32 * 1024;
+
+#[cfg(target_os = "linux")]
+fn device_reconnect_reason(owner: &VerifiedWindow, slot: &str, device: &str) -> Option<String> {
+    let mut arguments = Vec::new();
+    File::open(format!("/proc/{}/cmdline", owner.pid))
+        .ok()?
+        .take(RECONNECT_COMMAND_LIMIT + 1)
+        .read_to_end(&mut arguments)
+        .ok()?;
+    parse_device_reconnect_reason(&arguments, slot, device)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_device_reconnect_reason(arguments: &[u8], slot: &str, device: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct ReconnectRequest {
+        device: String,
+        slot: String,
+        reason: String,
+    }
+
+    if arguments.len() as u64 > RECONNECT_COMMAND_LIMIT {
+        return None;
+    }
+    let mut arguments = arguments.strip_suffix(&[0])?.split(|byte| *byte == 0);
+    arguments.next()?;
+    if arguments.next()? != DEVICE_RECONNECT_MODE.as_bytes() {
+        return None;
+    }
+    let request: ReconnectRequest = serde_json::from_slice(arguments.next()?).ok()?;
+    if arguments.next().is_some()
+        || request.slot != slot
+        || request.device != device
+        || request.reason.is_empty()
+        || request.reason.len() > 4096
+    {
+        return None;
+    }
+    Some(request.reason.replace('\n', " "))
 }
 
 /// A naturally opened window can take its lease before binding activation.
@@ -6018,6 +6101,83 @@ mod tests {
             Some(format!(
                 "window 1 on {device}: Device runs an older cagents; window 2 on {device}: Device could not be reached"
             ))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cutover_replays_the_reason_from_an_already_open_device_reconnect_screen() {
+        let slot = "device-primary";
+        let device = "build-host";
+        let command = b"cagents-ui\0--device-reconnect\0{\"device\":\"build-host\",\"slot\":\"device-primary\",\"reason\":\"device refused\\nprotocol 42\"}\0";
+        let note = parse_device_reconnect_reason(command, slot, device).unwrap();
+        assert!(parse_device_reconnect_reason(command, "other", device).is_none());
+        assert!(parse_device_reconnect_reason(command, slot, "other").is_none());
+        assert!(
+            parse_device_reconnect_reason(&command[..command.len() - 1], slot, device).is_none()
+        );
+
+        let slots = ["primary".to_owned(), slot.to_owned()];
+        let verified = WindowRestoreOutcomes {
+            by_slot: BTreeMap::from([
+                ("primary".into(), Ok(RestoredWindow::Ready(None))),
+                (
+                    slot.into(),
+                    Ok(RestoredWindow::Reconnecting {
+                        device: device.into(),
+                        note: Some(note),
+                    }),
+                ),
+            ]),
+            ..WindowRestoreOutcomes::default()
+        };
+        assert_eq!(
+            verified_window_restore_notes(
+                &slots,
+                Ok(WindowRestoreOutcomes::default()),
+                Ok(verified)
+            )
+            .unwrap()
+            .as_deref(),
+            Some("the window on build-host: Device refused protocol 42")
+        );
+    }
+
+    #[test]
+    fn cutover_keeps_launch_warnings_when_global_verification_fails() {
+        let slots = ["second", "device-primary", "first"].map(str::to_owned);
+        let launched = WindowRestoreOutcomes {
+            by_slot: BTreeMap::from([
+                (
+                    "second".into(),
+                    Ok(RestoredWindow::Ready(Some(
+                        "one pane needs attention".into(),
+                    ))),
+                ),
+                (
+                    "device-primary".into(),
+                    Ok(RestoredWindow::Reconnecting {
+                        device: "build-host".into(),
+                        note: Some("device refused startup".into()),
+                    }),
+                ),
+                ("first".into(), Err(io::Error::other("no display"))),
+            ]),
+            ..WindowRestoreOutcomes::default()
+        };
+        let error = verified_window_restore_notes(
+            &slots,
+            Ok(launched),
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "update verification unavailable",
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            "update verification unavailable\nfirst: No display\nsecond: One pane needs attention; the window on build-host: Device refused startup"
         );
     }
 

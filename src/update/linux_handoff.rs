@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     daemon::holder_registry::Process,
     descriptor_frame::{FrameByteOrder, receive_json_with_fds_until, send_json_with_fds_until},
-    instance::{UiUpdateGuard, WindowRestorePolicy},
+    instance::{UiUpdateGuard, WindowRestorePolicy, verified_window_restore_notes},
     model::HostSessionProof,
     pinned_process::PinnedProcess,
     upgrade::handoff::Phase,
@@ -478,18 +478,13 @@ fn finish_windows(
 
     guard.set_restore_policy(handoff.restore_policy);
     let ui = layout.version_root.join("bin/cagents-ui");
-    let launched = guard.relaunch_missing_windows_with_notes(&handoff.windows, &ui);
-    let guard = UiUpdateGuard::acquire_for_cutover()?;
+    let launched = guard.relaunch_missing_window_outcomes(&handoff.windows, &ui);
     // The previous worker or an ordinary launch may already have taken
-    // a slot. The matched window must confirm its workspace finished opening.
-    let verified = guard.verify_cutover_windows(&handoff.windows, &ui);
-    let pane_notes = match (launched, verified) {
-        (Ok(notes), Ok(())) => notes,
-        (Err(_), Ok(())) => None,
-        (Err(error), Err(_)) | (Ok(_), Err(error)) => {
-            return Err(windows::reopen_failure(state, job, error));
-        }
-    };
+    // a slot. Its authenticated startup reply also carries recovery notes.
+    let (_guard, verified) =
+        UiUpdateGuard::verify_reopened_window_outcomes(&handoff.windows, &ui, None);
+    let pane_notes = verified_window_restore_notes(&handoff.windows, launched, verified)
+        .map_err(|error| windows::reopen_failure(state, job, error))?;
 
     recovery::retire_current_service(source::BusyPatience::for_one_run())?;
     let receipt = verify_inventory()?;

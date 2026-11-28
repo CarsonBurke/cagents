@@ -306,8 +306,11 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
     guard.set_recovery_restore_only();
     let ui = selected.join("bin/cagents-ui");
     let launched = guard.relaunch_missing_window_outcomes(&saved.slots, &ui);
-    let guard = crate::instance::UiUpdateGuard::acquire_for_cutover()?;
-    let verified = guard.verify_cutover_window_outcomes(&saved.slots, &ui, Some(id));
+    let (_guard, verified) = crate::instance::UiUpdateGuard::verify_reopened_window_outcomes(
+        &saved.slots,
+        &ui,
+        Some(id),
+    );
     let notes = crate::instance::verified_window_restore_notes(&saved.slots, launched, verified)?;
     if confirm_owner()? != serving {
         return Err(invalid(
