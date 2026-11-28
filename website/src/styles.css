@@ -286,15 +286,6 @@ kbd + kbd {
   pointer-events: none;
 }
 
-.eyebrow {
-  color: var(--accent-text);
-  font-size: 0.8125rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  line-height: 1.4;
-  text-transform: uppercase;
-}
-
 /* Navigation */
 
 .nav {
