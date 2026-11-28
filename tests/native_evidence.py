@@ -950,18 +950,21 @@ class Evidence(unittest.TestCase):
             (state / "failed").unlink(missing_ok=True)
         self.run_tool("stop")
 
-    def test_the_repositorys_own_runner_starts_through_the_session_cargo(self) -> None:
+    def checkout_with_repository_runner(self) -> Path:
         checkout = self.checkout("after")
         shutil.copytree(REPOSITORY / "scripts", checkout / "scripts", dirs_exist_ok=True)
-        # The runner builds the UI and the daemon as their own packages, as this
-        # repository lays them out.
-        for package in ("cagents-ui", "cagents-host"):
+        # Native evidence selects each product's build from its manifest.
+        for package in ("cagents-cli", "cagents-ui", "cagents-host"):
             (checkout / "crates" / package).mkdir(parents=True)
             shutil.copy(REPOSITORY / "crates" / package / "Cargo.toml", checkout / "crates" / package)
         (checkout / "mise.toml").write_text('[tools]\nzig = "0.15.2"\n')
         git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
         subprocess.run([*git, "add", "."], check=True, env=self.env)
         subprocess.run([*git, "commit", "-qm", "real runner"], check=True, env=self.env)
+        return checkout
+
+    def test_the_repositorys_own_runner_starts_through_the_session_cargo(self) -> None:
+        checkout = self.checkout_with_repository_runner()
         self.run_tool("build", "after", str(checkout))
         built = (self.logs / "cargo").read_text()
         metadata = (self.logs / "cargo-metadata").read_text()
@@ -974,17 +977,7 @@ class Evidence(unittest.TestCase):
         self.run_tool("stop")
 
     def test_an_integrated_side_builds_and_runs_the_embedded_browser_lane(self) -> None:
-        checkout = self.checkout("after")
-        shutil.copytree(REPOSITORY / "scripts", checkout / "scripts", dirs_exist_ok=True)
-        # The runner builds the UI and the daemon as their own packages, as this
-        # repository lays them out.
-        for package in ("cagents-ui", "cagents-host"):
-            (checkout / "crates" / package).mkdir(parents=True)
-            shutil.copy(REPOSITORY / "crates" / package / "Cargo.toml", checkout / "crates" / package)
-        (checkout / "mise.toml").write_text('[tools]\nzig = "0.15.2"\n')
-        git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-        subprocess.run([*git, "add", "."], check=True, env=self.env)
-        subprocess.run([*git, "commit", "-qm", "real runner"], check=True, env=self.env)
+        checkout = self.checkout_with_repository_runner()
         self.run_tool("build", "after", str(checkout), "--integrated")
         built = (self.logs / "cargo").read_text()
         self.assertIn("-p cagents-ui --features development,integrated-browser --bin cagents-ui", built)
