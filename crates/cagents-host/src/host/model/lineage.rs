@@ -4,8 +4,9 @@
 
 use super::Registry;
 use crate::{
+    account::scope::LaunchAccountScope,
     agent_execution::{Agent, HostedSession, Lineage, Origin},
-    model::TerminalId,
+    model::{BootId, TerminalId},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
@@ -75,6 +76,20 @@ pub(super) fn migrate_predecessors(tx: &Transaction<'_>) -> Result<(), String> {
          ) STRICT;",
     )
     .map_err(|error| error.to_string())
+}
+
+pub(super) fn migrate_prepared_claude_account(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch("ALTER TABLE session_lineages ADD COLUMN prepared_claude_account TEXT;")
+        .map_err(|error| error.to_string())
+}
+
+/// Physical home actually verified when this allocation was prepared. The
+/// lineage row keeps it across daemon restarts without trusting the client.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(in crate::host) struct PreparedClaudeAccount {
+    pub conversation: String,
+    pub boot: BootId,
+    pub scope: LaunchAccountScope,
 }
 
 /// Reconstructs lineages from the sessions that were issued authority, whose
@@ -294,9 +309,23 @@ impl Registry {
         successor: TerminalId,
         predecessor: TerminalId,
         root: Option<TerminalId>,
+        live: impl FnMut(&[TerminalId]) -> bool,
+    ) -> Result<Lineage, String> {
+        self.succeed_with_prepared_account(successor, predecessor, root, None, live)
+    }
+
+    pub(in crate::host) fn succeed_with_prepared_account(
+        &mut self,
+        successor: TerminalId,
+        predecessor: TerminalId,
+        root: Option<TerminalId>,
+        account: Option<&PreparedClaudeAccount>,
         mut live: impl FnMut(&[TerminalId]) -> bool,
     ) -> Result<Lineage, String> {
         if let Some(lineage) = self.session_lineage(successor)? {
+            if account.is_some() {
+                return Err("This Claude resume allocation already exists".into());
+            }
             let tx = self
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -352,11 +381,20 @@ impl Registry {
         {
             return Err("This pane's newer conversation still owns work".into());
         }
-        tx.execute(
-            "INSERT OR IGNORE INTO session_lineages(session_id, lineage) VALUES (?1, ?2)",
-            params![successor.to_string(), lineage.to_string()],
-        )
-        .map_err(|error| error.to_string())?;
+        let account = account
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO session_lineages(session_id,lineage,prepared_claude_account)
+             VALUES (?1,?2,?3)",
+                params![successor.to_string(), lineage.to_string(), account],
+            )
+            .map_err(|error| error.to_string())?;
+        if inserted == 0 && account.is_some() {
+            return Err("This Claude resume allocation already exists".into());
+        }
         if lineage != Lineage(successor) {
             let recorded = if pane_predecessor != predecessor
                 && lineage_in(&tx, pane_predecessor)? == Some(lineage)
@@ -377,6 +415,27 @@ impl Registry {
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(lineage)
+    }
+
+    pub(in crate::host) fn prepared_claude_account(
+        &self,
+        successor: TerminalId,
+    ) -> Result<Option<PreparedClaudeAccount>, String> {
+        self.db
+            .prepare_cached(
+                "SELECT prepared_claude_account FROM session_lineages WHERE session_id=?1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row([successor.to_string()], |row| {
+                        row.get::<_, Option<String>>(0)
+                    })
+                    .optional()
+            })
+            .map_err(|error| error.to_string())?
+            .flatten()
+            .map(|raw| serde_json::from_str(&raw).map_err(|error| error.to_string()))
+            .transpose()
     }
 
     fn lineage_members(&self, lineage: Lineage) -> Result<Vec<TerminalId>, String> {

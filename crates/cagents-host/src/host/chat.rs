@@ -2462,7 +2462,8 @@ fn start_publishing(
         && !session.native_continuity.retains_provider()
         && super::agent_execution::registry(host).is_ok()
     {
-        retained_resume::ensure_prior_boot_account_for_start(host, &session)
+        retained_resume::prior_boot_account_for_start(host, &session)
+            .map(drop)
             .map_err(setup_error)?;
     }
     // Reserve before provider/account initialization. Pending owners recovered above
@@ -2758,6 +2759,11 @@ fn start_publishing(
             source_execution.as_ref()
         },
     )?;
+    // Claude's adapter opens saved history during construction. Compare the
+    // prepared home before either the adapter or the provider can read it.
+    retained_resume::prepared_account_for_start(host, &session, Some(&process_launch))
+        .map(drop)
+        .map_err(setup_error)?;
     #[cfg(target_os = "linux")]
     let ambient_path = if source.is_none()
         && session.terminal.is_none()
@@ -4747,35 +4753,43 @@ fn prepare_resume(
         session.id = TerminalId::new();
         return Ok(session);
     }
-    let closed =
-        if previous_boot || unconfirmed || unstarted == Some(retained_resume::Unstarted::InLineage)
-        {
-            true
-        } else if source.launch.provider == Provider::Claude {
-            retained_resume::prepare_resume_verified_for_start(host, &source, retirement.verified())
-                .map_err(setup_error)?
-        } else {
-            // An owner lost without its receipt was closed all the same,
-            // proved while no start or close can take its allocation.
-            chat::native_holder::closed_source(&source, &proof)
-                .map_err(retryable_unavailable)?
-                .is_some_and(|(_, paired_closed)| paired_closed)
-                || match reserve_unhosted_allocation(host, &source, None) {
-                    Ok(_fence) => {
-                        require_ended_codex_execution(host, &source, &proof.boot_id).map_err(
-                            |failure| {
-                                ProtocolError::new(
-                                    ProtocolErrorCode::TerminalUnavailable,
-                                    failure.to_string(),
-                                    source.launch.provider == Provider::Codex,
-                                )
-                            },
-                        )?;
-                        true
-                    }
-                    Err(()) => false,
+    let mut account = None;
+    let closed = if previous_boot || unconfirmed {
+        true
+    } else if unstarted == Some(retained_resume::Unstarted::InLineage) {
+        account = retained_resume::prepared_account_for_start(host, &source, None)
+            .map_err(setup_error)?;
+        true
+    } else if source.launch.provider == Provider::Claude {
+        account = retained_resume::prepare_resume_verified_for_start(
+            host,
+            &source,
+            retirement.verified(),
+        )
+        .map_err(setup_error)?;
+        account.is_some()
+    } else {
+        // An owner lost without its receipt was closed all the same,
+        // proved while no start or close can take its allocation.
+        chat::native_holder::closed_source(&source, &proof)
+            .map_err(retryable_unavailable)?
+            .is_some_and(|(_, paired_closed)| paired_closed)
+            || match reserve_unhosted_allocation(host, &source, None) {
+                Ok(_fence) => {
+                    require_ended_codex_execution(host, &source, &proof.boot_id).map_err(
+                        |failure| {
+                            ProtocolError::new(
+                                ProtocolErrorCode::TerminalUnavailable,
+                                failure.to_string(),
+                                source.launch.provider == Provider::Codex,
+                            )
+                        },
+                    )?;
+                    true
                 }
-        };
+                Err(()) => false,
+            }
+    };
     if !closed {
         return Err(retryable_unavailable(
             "The old provider owner has no confirmed close receipt. Restore its original pane and close it before reopening; no replacement was started.",
@@ -4784,17 +4798,13 @@ fn prepare_resume(
     // A changed boot proves the old owner is gone, not that the
     // recorded launch still selects the account home it ran under.
     if previous_boot && source.launch.provider == Provider::Claude {
-        retained_resume::ensure_prior_boot_account_for_start(host, &source).map_err(setup_error)?;
+        account =
+            retained_resume::prior_boot_account_for_start(host, &source).map_err(setup_error)?;
     }
     // The old process is proved ended, as after a daemon stop: its
     // authority and unfinished runs end and its agent stays open, so
     // the successor's start can take the agent over.
     super::agent_execution::stopped(host, &ended).map_err(retryable_unavailable)?;
-    let predecessor = source.id;
-    let root = source
-        .terminal
-        .as_ref()
-        .and_then(|terminal| terminal.recovery_origin);
     let mut session = source;
     session.reset_owned_codex_listener();
     session.id = TerminalId::new();
@@ -4802,18 +4812,52 @@ fn prepare_resume(
     session.terminal = None;
     // The old owner's close is proved, so the reopened conversation
     // takes over its lineage, unless another of its sessions runs.
-    if let Ok(registry) = super::agent_execution::registry(host) {
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .succeed(session.id, predecessor, root, |members| {
+    record_resume_successor(host, &ended, &session, account).map_err(retryable_unavailable)?;
+    Ok(session)
+}
+
+fn record_resume_successor(
+    host: &SharedHost,
+    source: &Session,
+    successor: &Session,
+    account: Option<crate::account::scope::LaunchAccountScope>,
+) -> Result<(), String> {
+    let Ok(registry) = super::agent_execution::registry(host) else {
+        return Ok(());
+    };
+    let account = account
+        .zip(successor.launch.session_id.as_ref())
+        .map(
+            |(scope, conversation)| super::model::PreparedClaudeAccount {
+                conversation: conversation.clone(),
+                boot: host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .proof()
+                    .boot_id
+                    .clone(),
+                scope,
+            },
+        );
+    let root = source
+        .terminal
+        .as_ref()
+        .and_then(|terminal| terminal.recovery_origin);
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .succeed_with_prepared_account(
+            successor.id,
+            source.id,
+            root,
+            account.as_ref(),
+            |members| {
                 host.lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .any_other_live(members, predecessor)
-            })
-            .map_err(retryable_unavailable)?;
-    }
-    Ok(session)
+                    .any_other_live(members, source.id)
+            },
+        )?;
+    Ok(())
 }
 
 fn queue_recipient_scope(

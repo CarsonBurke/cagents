@@ -848,6 +848,135 @@ fn register_owner(host: &SharedHost, source: &Session, home: &std::path::Path) {
         .unwrap();
 }
 
+pub(super) fn resume_keeps_the_home_verified_during_prepare(stopped_for_update: bool) {
+    let host = host();
+    let mut fixture = retained_source(&host, "earlier-boot");
+    let original = fixture.directory.path().join("claude");
+    let replacement = fixture.directory.path().join("replacement");
+    let account = fixture.directory.path().join("linked-account");
+    let replacement_history = replacement.join(fixture.history.strip_prefix(&original).unwrap());
+    std::fs::create_dir_all(replacement_history.parent().unwrap()).unwrap();
+    std::fs::copy(&fixture.history, replacement_history).unwrap();
+    let select = |home: &std::path::Path| {
+        if account.is_symlink() {
+            std::fs::remove_file(&account).unwrap();
+        }
+        std::os::unix::fs::symlink(home, &account).unwrap();
+    };
+    select(&original);
+    let source = &mut fixture.source;
+    source
+        .launch
+        .recipe
+        .environment
+        .insert("CLAUDE_CONFIG_DIR".into(), account.to_str().unwrap().into());
+    std::fs::write(
+        &source.launch.recipe.program,
+        format!(
+            "#!/bin/sh\n(cd \"$CLAUDE_CONFIG_DIR\" && pwd -P) > '{}'\nexit 91\n",
+            fixture.marker.display()
+        ),
+    )
+    .unwrap();
+    register_owner(&host, source, &original);
+
+    let prepared = if stopped_for_update {
+        crate::upgrade::floor::Record::new(
+            source.proof.clone().unwrap(),
+            vec![source.clone()],
+            Vec::new(),
+        )
+        .save()
+        .unwrap();
+        let mut reader = current(&host, source);
+        reader.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        let ServerResponse::ChatResumePreparedWithQueue { prepared, .. } = process_inner(
+            &host,
+            0,
+            ClientRequest::ChatPrepareResumeWithQueue { source: reader },
+        )
+        .unwrap() else {
+            panic!("expected stopped-update preparation");
+        };
+        prepared.unwrap()
+    } else {
+        let ServerResponse::ChatResumePrepared { session } = process_inner(
+            &host,
+            0,
+            ClientRequest::ChatPrepareResume {
+                source: source.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("expected ordinary preparation");
+        };
+        session
+    };
+    assert_ne!(prepared.id, source.id);
+    assert_eq!(prepared.launch.session_id, source.launch.session_id);
+    assert!(!fixture.marker.exists());
+    // Start can run after the daemon opens the registry again. The client
+    // sends the same launch recipe regardless of which home the alias names.
+    let reopened =
+        super::super::model::Registry::at(&fixture.directory.path().join("lost-agent.sqlite"))
+            .unwrap();
+    host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(reopened)));
+    let saved = fixture.history();
+    let start = || {
+        process_inner(
+            &host,
+            0,
+            ClientRequest::ChatStart {
+                session: prepared.clone(),
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        )
+    };
+    let launched_home = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(path) = std::fs::read_to_string(&fixture.marker)
+                && !path.is_empty()
+            {
+                break std::path::PathBuf::from(path.trim());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "provider did not record its home"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    select(&replacement);
+    let refused = match start() {
+        Err(refusal) => refusal,
+        Ok(_) => panic!(
+            "prepared Resume started the provider in {:?}",
+            launched_home()
+        ),
+    };
+    assert_eq!(refused.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(refused.retryable);
+    assert!(
+        refused.message.contains("Claude account home"),
+        "{}",
+        refused.message
+    );
+    assert!(!fixture.marker.exists());
+    assert_eq!(fixture.history(), saved);
+    assert_idle(&host);
+
+    select(&original);
+    assert!(matches!(
+        start().unwrap(),
+        ServerResponse::ChatAttached { session, .. } if session.id == prepared.id
+    ));
+    assert_eq!(launched_home(), original.canonicalize().unwrap());
+    assert_eq!(fixture.history(), saved);
+}
+
 // Called from the stopped update flow's isolated process, where saving its
 // floor record cannot touch another test's ledger or a real installation.
 pub(super) fn stopped_update_resume_keeps_the_prior_boot_account() {

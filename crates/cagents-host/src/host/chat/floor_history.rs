@@ -283,55 +283,43 @@ pub(super) fn prepare_resume(
             "This conversation is still running, not attached; stop its earlier provider before resuming",
         ));
     }
-    if source
-        .proof
-        .as_ref()
-        .is_some_and(|old| old.boot_id == proof.boot_id)
-    {
-        verify_resume_processes(host, source, &proof).map_err(unavailable)?;
-        if matches!(
-            source.native_continuity,
-            chat::NativeContinuity::RetainedClaudeActor { .. }
-        ) {
-            let retirement =
-                retained_resume::inspect_resume_retirement(host, source).map_err(unavailable)?;
-            if !retained_resume::prepare_resume_verified(host, source, retirement.verified())
-                .map_err(unavailable)?
-            {
-                return Err(unavailable(
-                    "The earlier Claude provider's end could not be proved; nothing was started",
-                ));
+    let account =
+        if source
+            .proof
+            .as_ref()
+            .is_some_and(|old| old.boot_id == proof.boot_id)
+        {
+            verify_resume_processes(host, source, &proof).map_err(unavailable)?;
+            if matches!(
+                source.native_continuity,
+                chat::NativeContinuity::RetainedClaudeActor { .. }
+            ) {
+                let retirement = retained_resume::inspect_resume_retirement(host, source)
+                    .map_err(unavailable)?;
+                let selected = retained_resume::prepare_resume_verified_for_start(
+                    host,
+                    source,
+                    retirement.verified(),
+                )
+                .map_err(|error| unavailable(error.to_string()))?;
+                Some(selected.ok_or_else(|| unavailable(
+                "The earlier Claude provider's end could not be proved; nothing was started",
+            ))?)
+            } else {
+                None
             }
-        }
-    } else if source.launch.provider == Provider::Claude {
-        // The next ID has no ownership rows for the old account home.
-        retained_resume::ensure_prior_boot_account_for_start(host, source).map_err(setup_error)?;
-    }
+        } else if source.launch.provider == Provider::Claude {
+            retained_resume::prior_boot_account_for_start(host, source).map_err(setup_error)?
+        } else {
+            None
+        };
     super::super::agent_execution::stopped(host, source).map_err(unavailable)?;
     let mut successor = source.clone();
     successor.reset_owned_codex_listener();
     successor.id = TerminalId::new();
     successor.proof = None;
     successor.terminal = None;
-    if let Ok(registry) = super::super::agent_execution::registry(host) {
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .succeed(
-                successor.id,
-                source.id,
-                source
-                    .terminal
-                    .as_ref()
-                    .and_then(|terminal| terminal.recovery_origin),
-                |members| {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .any_other_live(members, source.id)
-                },
-            )
-            .map_err(unavailable)?;
-    }
+    record_resume_successor(host, source, &successor, account).map_err(unavailable)?;
     Ok(Some(successor))
 }
 
@@ -722,33 +710,56 @@ mod flow_tests {
         wait_for_release();
     }
 
+    fn isolated_floor_fixture() -> Option<std::path::PathBuf> {
+        const ROOT: &str = "CAGENTS_FLOOR_HISTORY_FLOW_ROOT";
+        if let Some(root) = std::env::var_os(ROOT) {
+            return Some(root.into());
+        }
+        let root = tempfile::tempdir().unwrap();
+        for directory in ["home", "run", "data", "config", "cache", "project"] {
+            std::fs::create_dir_all(root.path().join(directory)).unwrap();
+        }
+        let selector = thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &selector, "--nocapture", "--test-threads=1"])
+            .env(ROOT, root.path())
+            .env("HOME", root.path().join("home"))
+            .env("XDG_RUNTIME_DIR", root.path().join("run"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        None
+    }
+
+    #[test]
+    fn ordinary_resume_keeps_the_home_verified_during_prepare() {
+        if isolated_floor_fixture().is_some() {
+            super::super::lost_agent_close_tests::resume_keeps_the_home_verified_during_prepare(
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn stopped_update_resume_keeps_the_home_verified_during_prepare() {
+        if isolated_floor_fixture().is_some() {
+            super::super::lost_agent_close_tests::resume_keeps_the_home_verified_during_prepare(
+                true,
+            );
+        }
+    }
+
     #[test]
     fn recorded_floor_resolves_stopped_and_explicit_resume_requires_a_new_quiet_allocation() {
-        const ROOT: &str = "CAGENTS_FLOOR_HISTORY_FLOW_ROOT";
-        let root = if let Some(root) = std::env::var_os(ROOT) {
-            std::path::PathBuf::from(root)
-        } else {
-            let root = tempfile::tempdir().unwrap();
-            for directory in ["home", "run", "data", "config", "cache", "project"] {
-                std::fs::create_dir_all(root.path().join(directory)).unwrap();
-            }
-            let selector = thread::current().name().unwrap().to_owned();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &selector, "--nocapture", "--test-threads=1"])
-                .env(ROOT, root.path())
-                .env("HOME", root.path().join("home"))
-                .env("XDG_RUNTIME_DIR", root.path().join("run"))
-                .env("XDG_DATA_HOME", root.path().join("data"))
-                .env("XDG_CONFIG_HOME", root.path().join("config"))
-                .env("XDG_CACHE_HOME", root.path().join("cache"))
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        let Some(root) = isolated_floor_fixture() else {
             return;
         };
         let processes = root.join("proc");
