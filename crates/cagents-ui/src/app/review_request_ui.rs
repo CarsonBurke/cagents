@@ -30,6 +30,28 @@ pub(super) struct Watch {
     remotes: Option<BTreeMap<String, GitHubRepoKey>>,
 }
 
+impl Watch {
+    fn local_binding_changed(&self, current: &BTreeMap<String, GitHubRepoKey>) -> bool {
+        self.remotes.as_ref().is_some_and(|previous| {
+            let matches = |key: &GitHubRepoKey| key.same_repository(&self.repository);
+            if current.values().any(matches) {
+                return false;
+            }
+            if previous.values().any(matches) {
+                return true;
+            }
+            // The resolver can name a repository that does not match a
+            // literal fetch URL. While it is unavailable, retain the watch
+            // as long as the earlier remote evidence still holds.
+            previous.iter().any(|(name, key)| {
+                current
+                    .get(name)
+                    .is_none_or(|new| !key.same_repository(new))
+            })
+        })
+    }
+}
+
 impl Cagents {
     pub(super) fn update_review_binding(
         &mut self,
@@ -61,15 +83,7 @@ impl Cagents {
             let watch = entry.get_mut();
             let changed = match &binding.resolved {
                 Some(resolved) => !watch.repository.same_repository(resolved),
-                None => watch.remotes.as_ref().is_some_and(|old| {
-                    old.len() != binding.remotes.len()
-                        || old.iter().any(|(name, key)| {
-                            binding
-                                .remotes
-                                .get(name)
-                                .is_none_or(|new| !key.same_repository(new))
-                        })
-                }),
+                None => watch.local_binding_changed(&binding.remotes),
             };
             if changed {
                 entry.remove();
@@ -308,16 +322,26 @@ mod tests {
             .0
             .clone();
 
-        for availability in [
-            GitHubAvailability::Failed {
-                detail: "listing unavailable".into(),
-            },
-            GitHubAvailability::RateLimited {
-                limit: crate::github::polling::RateLimit::secondary(
-                    crate::github::polling::now() + 60,
-                ),
-            },
+        let failed = || GitHubAvailability::Failed {
+            detail: "listing unavailable".into(),
+        };
+        let unrelated = GitHubRepoKey::new("github.com", None, "other", "upstream").unwrap();
+        for (availability, extra) in [
+            (failed(), None),
+            (
+                GitHubAvailability::RateLimited {
+                    limit: crate::github::polling::RateLimit::secondary(
+                        crate::github::polling::now() + 60,
+                    ),
+                },
+                Some(unrelated),
+            ),
+            (failed(), None),
         ] {
+            let mut remotes = BTreeMap::from([("origin".into(), original.clone())]);
+            if let Some(extra) = extra {
+                remotes.insert("upstream".into(), extra);
+            }
             drop(app.update_git(git_ui::Action::Remote {
                 project,
                 generation: 1,
@@ -327,7 +351,7 @@ mod tests {
                     binding: Some(Box::new(RepositoryBinding {
                         local: Some(original.clone()),
                         resolved: None,
-                        remotes: BTreeMap::from([("origin".into(), original.clone())]),
+                        remotes,
                     })),
                 }),
             }));
