@@ -15619,6 +15619,48 @@ fn a_saved_stop_respects_a_scheduled_turn_boundary_and_sibling_branch() {
 }
 
 #[test]
+fn a_saved_stop_keeps_an_agent_start_in_a_later_turn() {
+    const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
+    for native_stop in [false, true] {
+        let mut transcript = tempfile::tempfile().unwrap();
+        let prompt = json!({"type":"user","uuid":"prompt","message":{"content":"Read the notes"}});
+        let call = json!({"type":"assistant","uuid":"call","parentUuid":"prompt","message":{"content":[
+            {"type":"tool_use","id":"agent","name":"Agent","input":{"description":"Read the notes"}}
+        ]}});
+        writeln!(transcript, "{prompt}\n{call}").unwrap();
+        let (receipts, parent) = if native_stop {
+            let mut stop = stop_record_frame("provider-stop", "[Request interrupted by user]");
+            stop["parentUuid"] = json!("call");
+            writeln!(transcript, "{stop}").unwrap();
+            (vec![], "provider-stop")
+        } else {
+            (
+                vec![StopReceipt {
+                    id: "saved:stop".into(),
+                    anchors: vec!["call".into()],
+                }],
+                "call",
+            )
+        };
+        for frame in [
+            json!({"type":"user","uuid":"resume","parentUuid":parent,"message":{"content":"Continue"}}),
+            json!({"type":"system","subtype":"task_started","uuid":"agent-started",
+                "parentUuid":"resume","task_id":"resumed-task","tool_use_id":"agent"}),
+        ] {
+            writeln!(transcript, "{frame}").unwrap();
+        }
+        transcript.rewind().unwrap();
+        let history = History::index_for_start(transcript, SESSION, 4096, 16, receipts).unwrap();
+        assert_eq!(history.stopped_tools.len(), 1, "native stop {native_stop}");
+        assert_eq!(
+            history.agent_status.get("agent"),
+            Some(&ToolStatus::Running),
+            "native stop {native_stop}"
+        );
+    }
+}
+
+#[test]
 fn a_late_interrupt_reply_cannot_mark_a_completed_turn_stopped() {
     for result in [
         json!({"type":"result","uuid":"done","subtype":"success","is_error":false}),

@@ -422,11 +422,12 @@ pub(super) fn index_activity(
     notices: &[(u64, u64, usize)],
 ) -> Result<(), crate::chat::protocol::SetupError> {
     use super::{ToolStatus, string};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     let mut identities = HashMap::new();
     let mut raw_calls = HashSet::new();
     let mut agent_order = BTreeMap::new();
     let mut agent_stops = BTreeMap::<u64, Vec<String>>::new();
+    let mut starts_pending_at_stop = HashMap::new();
     for node in nodes.values().filter(|node| node.visible) {
         let mut agents = node.agents.iter().peekable();
         for (raw, block, result) in &node.tool_refs {
@@ -462,6 +463,9 @@ pub(super) fn index_activity(
                     .get(&node.range.0)
                     .and_then(|blocks| blocks.get(block))
                 {
+                    if offset == node.range.0 {
+                        starts_pending_at_stop.insert(identity.clone(), offset);
+                    }
                     agent_stops.entry(offset).or_default().push(identity);
                 }
             }
@@ -510,11 +514,15 @@ pub(super) fn index_activity(
     for &offset in agent_stops.keys() {
         updates.entry(offset).or_insert(None);
     }
-    let mut first_starts = agent_stops
-        .values()
-        .flatten()
-        .cloned()
-        .collect::<HashSet<_>>();
+    let mut turn_boundaries = BTreeSet::new();
+    if !starts_pending_at_stop.is_empty() {
+        turn_boundaries.extend(
+            nodes
+                .values()
+                .filter(|node| node.top_level && node.turn_boundary)
+                .map(|node| node.range.0),
+        );
+    }
     let mut ended = HashMap::new();
     let mut warned = HashSet::new();
     for (offset, notice) in updates {
@@ -647,10 +655,12 @@ pub(super) fn index_activity(
                     continue;
                 }
                 if started {
-                    // A local receipt may fall back to the Agent call before
-                    // its initial task_started, which is not a restart.
-                    if first_starts.remove(&identity)
+                    // A receipt anchored to the Agent call precedes the
+                    // original task_started when it arrives in the same turn.
+                    if let Some(call) = starts_pending_at_stop.remove(&identity)
+                        && call < offset
                         && ended.get(&identity) == Some(&ToolStatus::Stopped)
+                        && turn_boundaries.range(call..offset).next().is_none()
                     {
                         continue;
                     }
