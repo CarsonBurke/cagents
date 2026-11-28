@@ -323,7 +323,8 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         // Commit above do, and removes nothing a recovery holds.
         | O::Repository(_) => Access::Open,
         O::Git { operation, .. } => match operation {
-            GitOperation::RemoveWorktree { .. } => Access::Held,
+            GitOperation::RemoveWorktree { .. }
+            | GitOperation::CloseAndRemoveWorktree { .. } => Access::Held,
             GitOperation::Status
             | GitOperation::Worktrees
             | GitOperation::CreateWorktree { .. }

@@ -156,6 +156,10 @@ pub enum GitOperation {
         branch: String,
         base: String,
     },
+    /// Close the checkout's sessions and remove it under one daemon reservation.
+    CloseAndRemoveWorktree {
+        name: String,
+    },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -726,16 +730,12 @@ impl crate::process::ProcessExecutor for DevicePushExecutor {
 
 #[cfg(feature = "host")]
 fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
+    use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let lock = mutation_lock(root.clone());
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut command =
-        CommandSpec::new("git")
-            .cwd(root.clone())
-            .args(["--no-pager", "-c", "color.ui=false"]);
+    let mut command = git_command(&root);
     command.stdout_limit = MAX_TEXT_BYTES as usize;
-    command.timeout = Some(std::time::Duration::from_secs(30));
     let staging = matches!(&operation, GitOperation::Stage { .. });
     let mut created = None;
     command = match operation {
@@ -763,14 +763,19 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
             );
             create_worktree_command(command, &name, &branch, Some(&base))?
         }
-        GitOperation::RemoveWorktree { name } => remove_worktree_command(command, &name)?,
+        GitOperation::RemoveWorktree { .. } | GitOperation::CloseAndRemoveWorktree { .. } => {
+            return Err("Worktree removal requires daemon admission".into());
+        }
         GitOperation::CheckWorktreeRemoval { name } => {
             let root = command
                 .current_dir
                 .as_ref()
                 .ok_or("repository directory unavailable")?;
             return Ok(Reply::Text(
-                removable_worktree(root, &name).err().unwrap_or_default(),
+                managed_worktree_path(root, &name)
+                    .and_then(|path| check_removable_worktree(root, &path))
+                    .err()
+                    .unwrap_or_default(),
             ));
         }
         GitOperation::Diff { staged } => {
@@ -907,18 +912,24 @@ fn create_worktree_command(
 }
 
 #[cfg(feature = "host")]
+const DEVICE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(feature = "host")]
+fn git_command(root: &std::path::Path) -> crate::process::CommandSpec {
+    crate::process::CommandSpec::new("git")
+        .cwd(root)
+        .args(["--no-pager", "-c", "color.ui=false"])
+        .timeout(DEVICE_GIT_TIMEOUT)
+}
+
+#[cfg(feature = "host")]
 fn remove_worktree_command(
-    command: crate::process::CommandSpec,
-    name: &str,
-) -> Result<crate::process::CommandSpec, String> {
-    let root = command
-        .current_dir
-        .as_ref()
-        .ok_or("repository directory unavailable")?;
-    let destination = removable_worktree(root, name)?;
+    root: &std::path::Path,
+    destination: &std::path::Path,
+) -> crate::process::CommandSpec {
     // Git checks again before removing the checkout. Count files created
     // after our own check even when the repository hides untracked files.
-    Ok(command
+    git_command(root)
         .args([
             "-c",
             "status.showUntrackedFiles=all",
@@ -926,22 +937,30 @@ fn remove_worktree_command(
             "remove",
             "--",
         ])
-        .arg(destination))
+        .arg(destination)
 }
 
-/// Where worktree `name` of the repository at `root` is, when the device
-/// would remove it: checked without changing anything, for both the removal
-/// and the check a window runs before closing the worktree's sessions.
+#[cfg(feature = "host")]
+fn managed_worktree_path(root: &std::path::Path, name: &str) -> Result<PathBuf, String> {
+    worktree_name(name)?;
+    Ok(root
+        .join(crate::settings::DEFAULT_MANAGED_WORKTREE_DIRECTORY)
+        .join(name))
+}
+
+/// Check without changing anything, both before closing sessions and again
+/// before removing the checkout.
 ///
 /// The removal runs without `--force`, so this refuses what Git would, and
 /// more: Git's own check follows `status.showUntrackedFiles`, which can hide
 /// untracked files it would then delete, while this counts every one.
 #[cfg(feature = "host")]
-fn removable_worktree(root: &std::path::Path, name: &str) -> Result<PathBuf, String> {
+fn check_removable_worktree(
+    root: &std::path::Path,
+    destination: &std::path::Path,
+) -> Result<(), String> {
     use crate::process::CancellationToken;
-    worktree_name(name)?;
-    let destination = root.join(".worktrees").join(name);
-    crate::secure_file::reject_symlink_components(&destination)
+    crate::secure_file::reject_symlink_components(destination)
         .map_err(|error| error.to_string())?;
     let service = crate::repository::RepositoryService::system("git");
     let cancellation = CancellationToken::new();
@@ -950,7 +969,8 @@ fn removable_worktree(root: &std::path::Path, name: &str) -> Result<PathBuf, Str
         .map_err(|error| error.to_string())?;
     let record = records
         .iter()
-        .find(|record| record.path == destination)
+        .skip(1) // The first record is the primary worktree.
+        .find(|record| record.path == destination && !record.bare)
         .ok_or("worktree is not registered with Git")?;
     if record.lock.locked {
         return Err("the worktree is locked; unlock it in Git on the device first".into());
@@ -963,7 +983,7 @@ fn removable_worktree(root: &std::path::Path, name: &str) -> Result<PathBuf, Str
     // removed like any directory. Only a gitlink can hold one: every other
     // index entry is a file.
     let index = service
-        .index_paths(&destination, &cancellation)
+        .index_paths(destination, &cancellation)
         .map_err(|error| error.to_string())?;
     if index.gitlinks
         && index.paths.iter().any(|path| {
@@ -981,7 +1001,7 @@ fn removable_worktree(root: &std::path::Path, name: &str) -> Result<PathBuf, Str
         );
     }
     if service
-        .status_for_removal(&destination, &cancellation)
+        .status_for_removal(destination, &cancellation)
         .map_err(|error| error.to_string())?
         .dirty
         .is_dirty()
@@ -992,7 +1012,121 @@ fn removable_worktree(root: &std::path::Path, name: &str) -> Result<PathBuf, Str
                 .into(),
         );
     }
-    Ok(destination)
+    Ok(())
+}
+
+/// The checkout and administrative directory inspected before any session
+/// was closed. Their descriptors keep either inode from being reused.
+#[cfg(feature = "host")]
+pub struct PreparedWorktreeRemoval {
+    root: PathBuf,
+    checkout: crate::fs_safety::Root,
+    admin: crate::fs_safety::Root,
+}
+
+#[cfg(feature = "host")]
+impl PreparedWorktreeRemoval {
+    pub fn prepare(root: PathBuf, name: &str) -> Result<Self, String> {
+        let root = root.canonicalize().map_err(|error| error.to_string())?;
+        let path = managed_worktree_path(&root, name)?;
+        let lock = mutation_lock(root.clone());
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        crate::secure_file::reject_symlink_components(&path).map_err(|error| error.to_string())?;
+        let checkout = crate::fs_safety::Root::open(&path).map_err(|error| error.to_string())?;
+        let admin = crate::fs_safety::Root::open(&worktree_admin_dir(&path)?)
+            .map_err(|error| error.to_string())?;
+        let removal = Self {
+            root,
+            checkout,
+            admin,
+        };
+        removal.ensure_current()?;
+        Ok(removal)
+    }
+
+    pub fn checkout(&self) -> &crate::fs_safety::Root {
+        &self.checkout
+    }
+
+    /// Check the content after the daemon reserves the checkout and before
+    /// it closes any sessions.
+    pub fn ensure_removable(&self) -> Result<(), String> {
+        let lock = mutation_lock(self.root.clone());
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        check_removable_worktree(&self.root, self.checkout.path())?;
+        self.ensure_current()
+    }
+
+    /// Cheap identity check before acting on a captured session.
+    pub fn ensure_directories_current(&self) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let current = |directory: &crate::fs_safety::Root| {
+            let identity = |metadata: std::fs::Metadata| (metadata.dev(), metadata.ino());
+            directory
+                .metadata()
+                .ok()
+                .map(identity)
+                .is_some_and(|expected| {
+                    directory
+                        .path()
+                        .symlink_metadata()
+                        .is_ok_and(|actual| actual.is_dir() && identity(actual) == expected)
+                })
+        };
+        if current(&self.checkout) && current(&self.admin) {
+            return Ok(());
+        }
+        Err(WORKTREE_CHANGED.into())
+    }
+
+    fn ensure_current(&self) -> Result<(), String> {
+        self.ensure_directories_current()?;
+        if worktree_admin_dir(self.checkout.path())? == self.admin.path() {
+            return Ok(());
+        }
+        Err(WORKTREE_CHANGED.into())
+    }
+
+    /// The caller retains the daemon's worktree reservation through this call.
+    pub fn remove(
+        self,
+        deadline: std::time::Instant,
+        check_occupancy: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Reply, String> {
+        use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+        let path = self.checkout.path();
+        // Worktree creation and deletion address the main checkout. Source
+        // control writes, including detached commits, address the linked one.
+        let root_lock = mutation_lock(self.root.clone());
+        let checkout_lock = mutation_lock(path.to_owned());
+        let _root_guard = root_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _checkout_guard = checkout_lock.lock().unwrap_or_else(|p| p.into_inner());
+        check_removable_worktree(&self.root, path)?;
+        check_occupancy()?;
+        self.ensure_current()?;
+        if deadline.saturating_duration_since(std::time::Instant::now()) < DEVICE_GIT_TIMEOUT {
+            return Err("The worktree removal took too long to start. Retry to remove it.".into());
+        }
+        let command = remove_worktree_command(&self.root, path);
+        let output = SystemProcessExecutor
+            .execute(&command, &CancellationToken::new())
+            .and_then(|output| output.require_success(&command.program))
+            .map_err(|error| error.reported_detail())?;
+        String::from_utf8(output.stdout)
+            .map(Reply::Text)
+            .map_err(|_| "Git output is not UTF-8".into())
+    }
+}
+
+#[cfg(feature = "host")]
+const WORKTREE_CHANGED: &str =
+    "The worktree changed before it could be removed. Refresh and retry.";
+
+#[cfg(feature = "host")]
+fn worktree_admin_dir(path: &std::path::Path) -> Result<PathBuf, String> {
+    crate::repository::RepositoryService::system("git")
+        .git_dir(path, &crate::process::CancellationToken::new())
+        .map_err(|error| error.to_string())
 }
 /// Existing commits use the original restore operation. An unborn branch
 /// instead removes selected index entries, leaving even edited files intact.
@@ -1922,9 +2056,7 @@ mod tests {
 
     #[test]
     fn final_device_worktree_removal_preserves_a_new_untracked_file() {
-        use crate::process::{
-            CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor,
-        };
+        use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
 
         let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
             module_path!(),
@@ -1944,8 +2076,9 @@ mod tests {
         );
         git_output(root, &["config", "status.showUntrackedFiles", "no"]);
 
-        let command =
-            remove_worktree_command(CommandSpec::new("git").cwd(root), "feature").unwrap();
+        let path = managed_worktree_path(root, "feature").unwrap();
+        check_removable_worktree(root, &path).unwrap();
+        let command = remove_worktree_command(root, &path);
         let draft = root.join(".worktrees/feature/notes.txt");
         // An editor can save new work after the preflight census.
         std::fs::write(&draft, "unsaved in Git\n").unwrap();
@@ -1965,6 +2098,50 @@ mod tests {
                 .unwrap()
                 .success
         );
+    }
+
+    #[test]
+    fn final_device_worktree_removal_preserves_a_replacement_checkout() {
+        use std::time::{Duration, Instant};
+
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::final_device_worktree_removal_preserves_a_replacement_checkout"
+        )) else {
+            return;
+        };
+        let directory = crate::repository::retained_managed_fixture_directory();
+        let root = directory.path();
+        git_output(root, &["init", "-q", "-b", "main"]);
+        git_output(root, &["config", "user.name", "Test"]);
+        git_output(root, &["config", "user.email", "test@example.invalid"]);
+        git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+        git_output(
+            root,
+            &["worktree", "add", "-b", "feature", ".worktrees/feature"],
+        );
+
+        let prepare = || PreparedWorktreeRemoval::prepare(root.into(), "feature").unwrap();
+        let error = prepare().remove(Instant::now(), || Ok(())).unwrap_err();
+        assert!(error.contains("too long to start"), "{error}");
+        assert!(root.join(".worktrees/feature").is_dir());
+
+        let error = prepare()
+            .remove(Instant::now() + Duration::from_secs(60), || {
+                git_output(
+                    root,
+                    &["worktree", "move", ".worktrees/feature", ".worktrees/moved"],
+                );
+                git_output(
+                    root,
+                    &["worktree", "add", "-b", "replacement", ".worktrees/feature"],
+                );
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error, WORKTREE_CHANGED);
+        assert!(root.join(".worktrees/moved").is_dir());
+        assert!(root.join(".worktrees/feature").is_dir());
     }
 
     #[test]
@@ -1993,11 +2170,23 @@ mod tests {
         run(&["config", "user.name", "Test"]);
         run(&["config", "user.email", "test@example.invalid"]);
         std::fs::write(root.join("-option"), "initial\n").unwrap();
-        let invoke = |operation| {
-            execute(Operation::Git {
+        let invoke = |operation| match operation {
+            GitOperation::RemoveWorktree { ref name } => {
+                assert!(
+                    execute(Operation::Git {
+                        root: root.clone(),
+                        operation: operation.clone(),
+                    })
+                    .unwrap_err()
+                    .contains("requires daemon admission")
+                );
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                PreparedWorktreeRemoval::prepare(root.clone(), name)?.remove(deadline, || Ok(()))
+            }
+            operation => execute(Operation::Git {
                 root: root.clone(),
                 operation,
-            })
+            }),
         };
         invoke(GitOperation::Stage {
             paths: vec!["-option".into()],
@@ -2967,6 +3156,30 @@ mod wire_tests {
         roundtrip(&Reply::SavedUnconfirmed {
             error: "directory sync failed".into(),
         });
+    }
+
+    #[test]
+    fn worktree_removal_preserves_the_removal_only_wire_tag() {
+        for (operation, tag) in [
+            (
+                GitOperation::RemoveWorktree {
+                    name: "feature".into(),
+                },
+                3,
+            ),
+            (
+                GitOperation::CloseAndRemoveWorktree {
+                    name: "feature".into(),
+                },
+                10,
+            ),
+        ] {
+            assert_eq!(postcard::to_allocvec(&operation).unwrap()[0], tag);
+            roundtrip(&Operation::Git {
+                root: "/project".into(),
+                operation,
+            });
+        }
     }
 
     #[test]

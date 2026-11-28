@@ -416,7 +416,10 @@ use crate::{
 ///
 /// Version 241 lets a window writer verify a chat-to-terminal handoff while
 /// recovering an unreadable saved chat.
-pub const PROTOCOL_VERSION: u16 = 241;
+///
+/// Version 242 appends device Git removal that closes sessions and removes
+/// the worktree under one daemon reservation.
+pub const PROTOCOL_VERSION: u16 = 242;
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";

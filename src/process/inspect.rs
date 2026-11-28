@@ -162,8 +162,13 @@ pub(super) fn working_directory_identity(pid: u32) -> io::Result<(u64, u64)> {
 
 /// The working directory reported for a process. This is a kernel path
 /// observation, not a retained directory or proof it cannot change.
+///
+/// # Errors
+///
+/// Returns an error if the process or its working-directory vnode cannot be
+/// observed, or the reported path no longer names that vnode.
 #[cfg(feature = "host")]
-pub(crate) fn working_directory(pid: u32) -> io::Result<PathBuf> {
+pub fn working_directory(pid: u32) -> io::Result<PathBuf> {
     let paths = working_directory_record(pid)?;
     // SAFETY: vip_path contains only bytes and its bindings lay them out in
     // contiguous arrays. Inspect at most the size actually in the record.

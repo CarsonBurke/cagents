@@ -2,12 +2,17 @@
 use super::{ClientRequest, ProtocolErrorCode, ServerResponse, SharedHost, process_request};
 use crate::{
     agent_execution::Lineage,
+    device_service::{GitOperation, Operation, Reply},
     github_identity::{GitHubRepoKey, PullRequestKey},
     host::state::{HostLock, HostState},
-    model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, TerminalId},
+    model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe, TerminalId},
     worktree_cleanup::RemovalRequest,
 };
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const USER: u64 = 1;
 const AGENT: u64 = 2;
@@ -124,12 +129,23 @@ fn worktree_sessions_close_in_one_user_request_without_attaching() {
 }
 
 fn spawn(host: &SharedHost, cwd: &Path) -> crate::model::TerminalSession {
-    use crate::model::{LaunchRecipe, TerminalContinuity, TerminalSession};
+    spawn_with_recipe(host, USER, cat_in(cwd)).unwrap()
+}
+
+fn cat_in(cwd: &Path) -> LaunchRecipe {
     let mut recipe = LaunchRecipe::shell(cwd.to_owned()).unwrap();
     recipe.program = "/bin/cat".into();
-    let id = TerminalId::new();
+    recipe
+}
+
+fn spawn_with_recipe(
+    host: &SharedHost,
+    client_id: u64,
+    recipe: LaunchRecipe,
+) -> Result<crate::model::TerminalSession, super::ProtocolError> {
+    use crate::model::{TerminalContinuity, TerminalSession};
     let session = TerminalSession {
-        id,
+        id: TerminalId::new(),
         launch: recipe.clone(),
         transcript_path: None,
         resume_hint: None,
@@ -143,14 +159,223 @@ fn spawn(host: &SharedHost, cwd: &Path) -> crate::model::TerminalSession {
     };
     process_request(
         host,
-        USER,
+        client_id,
         ClientRequest::Spawn {
             session: session.clone(),
             options: Default::default(),
         },
-    )
-    .unwrap();
-    session
+    )?;
+    Ok(session)
+}
+
+fn worktree_fixture(root: &Path) -> (SharedHost, PathBuf, PathBuf) {
+    let root = root.canonicalize().unwrap();
+    let path = root.join(".worktrees/feature");
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "initial",
+        ],
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature",
+            ".worktrees/feature",
+        ],
+    ] {
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let host = fixture();
+    host.lock()
+        .unwrap()
+        .install_model(crate::host::model::Registry::at(&root.join("model.sqlite3")).unwrap());
+    (host, root, path)
+}
+
+fn remove_request(root: &Path, close_sessions: bool) -> ClientRequest {
+    let name = "feature".into();
+    ClientRequest::DeviceOperation {
+        operation: Operation::Git {
+            root: root.into(),
+            operation: if close_sessions {
+                GitOperation::CloseAndRemoveWorktree { name }
+            } else {
+                GitOperation::RemoveWorktree { name }
+            },
+        },
+    }
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the fixture"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn device_removal_refuses_a_launch_during_the_final_census() {
+    let test = std::thread::current();
+    let Some(_git) = crate::repository::isolated_git_test(test.name().unwrap()) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let (host, root, worktree) = worktree_fixture(directory.path());
+    let request = remove_request(&root, true);
+    let denied = process_request(&host, AGENT, request.clone()).unwrap_err();
+    assert_eq!(denied.code, ProtocolErrorCode::PermissionDenied);
+    assert!(worktree.is_dir());
+
+    const SECOND_WINDOW: u64 = 3;
+    host.lock().unwrap().register_client(SECOND_WINDOW);
+    let closing = spawn(&host, &worktree).id;
+    let probes = Arc::clone(&host.lock().unwrap().agent_probes);
+    std::thread::scope(|scope| {
+        // A provider observation admitted before the reservation keeps Git
+        // waiting after the hosted terminal has settled.
+        let probe = probes.admit(crate::host::activity::Probe {
+            working_directory: worktree.clone(),
+            environment: Default::default(),
+            unset: Default::default(),
+        });
+        let removing = scope.spawn(|| process_request(&host, USER, request));
+        wait_until(|| !host.lock().unwrap().terminals.contains_key(&closing));
+        let error = spawn_with_recipe(&host, SECOND_WINDOW, cat_in(&worktree))
+            .expect_err("the second window's launch must be refused during removal");
+        assert!(
+            error.retryable && error.message.contains("worktree is being removed"),
+            "{error:?}"
+        );
+        drop(probe);
+        assert!(matches!(
+            removing.join().unwrap().unwrap().0,
+            ServerResponse::DeviceOperation {
+                reply: Reply::Text(_)
+            }
+        ));
+    });
+    assert!(!worktree.exists());
+    assert!(
+        host.lock()
+            .unwrap()
+            .worktree_removals
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn device_removal_preserves_an_outside_terminal_with_a_moved_or_stale_directory() {
+    let test = std::thread::current();
+    let Some(_git) = crate::repository::isolated_git_test(test.name().unwrap()) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let (host, root, worktree) = worktree_fixture(directory.path());
+    let moved = root.join("moved");
+    let mut recipe = cat_in(&root);
+    recipe.program = "/bin/sh".into();
+    recipe.arguments = vec![
+        "-c".into(),
+        r#"cd "$1" && touch "$2" && read -r line &&
+           cd "$3" && printf '\033]7;file://localhost%s\033\\' "$1" && read -r line &&
+           printf '\033]7;file://localhost%s\033\\' "$PWD" && exec /bin/cat"#
+            .into(),
+        "sh".into(),
+        worktree.to_str().unwrap().into(),
+        moved.to_str().unwrap().into(),
+        root.to_str().unwrap().into(),
+    ];
+    let id = spawn_with_recipe(&host, USER, recipe).unwrap().id;
+    wait_until(|| moved.exists());
+    let error = process_request(&host, USER, remove_request(&root, true)).unwrap_err();
+    assert!(error.message.contains("using this worktree"), "{error:?}");
+    assert!(worktree.is_dir());
+    assert!(host.lock().unwrap().terminals.contains_key(&id));
+
+    let enter = || {
+        process_request(
+            &host,
+            USER,
+            ClientRequest::Input {
+                terminal_id: id,
+                bytes: vec![b'\n'],
+            },
+        )
+        .unwrap();
+    };
+    enter();
+    wait_until(|| host.lock().unwrap().terminals[&id].current_directory() == worktree);
+
+    for close_sessions in [false, true] {
+        let error =
+            process_request(&host, USER, remove_request(&root, close_sessions)).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("A terminal is running in this worktree"),
+            "{error:?}"
+        );
+        assert!(worktree.is_dir());
+        assert!(host.lock().unwrap().terminals.contains_key(&id));
+    }
+    enter();
+    wait_until(|| host.lock().unwrap().terminals[&id].current_directory() == root);
+
+    let inside = spawn(&host, &worktree).id;
+    let draft = worktree.join("untracked.txt");
+    std::fs::write(&draft, "keep this").unwrap();
+    let error = process_request(&host, USER, remove_request(&root, true)).unwrap_err();
+    assert!(
+        error.message.contains("uncommitted or untracked"),
+        "{error:?}"
+    );
+    assert!(host.lock().unwrap().terminals.contains_key(&inside));
+    std::fs::remove_file(draft).unwrap();
+
+    let error = process_request(&host, USER, remove_request(&root, false)).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("A terminal is running in this worktree"),
+        "{error:?}"
+    );
+    assert!(worktree.is_dir());
+    assert!(host.lock().unwrap().terminals.contains_key(&id));
+
+    process_request(&host, USER, remove_request(&root, true)).unwrap();
+    assert!(!worktree.exists());
+    let worker = {
+        let state = host.lock().unwrap();
+        assert!(!state.terminals.contains_key(&inside));
+        assert!(state.worktree_removals.lock().unwrap().is_empty());
+        state.terminals[&id].handle.clone()
+    };
+    worker.shutdown().unwrap();
 }
 
 #[test]
