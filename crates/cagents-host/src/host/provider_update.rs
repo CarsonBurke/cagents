@@ -45,6 +45,16 @@ impl Operation {
     fn schedules(self) -> bool {
         matches!(self, Self::Scheduled)
     }
+
+    async fn initial_status(self, provider: Provider, path: Option<&OsStr>) -> ProviderStatus {
+        if self.schedules() {
+            // Use filesystem metadata to check enrollment before the automatic
+            // updater invokes a provider executable.
+            ProviderStatus::detect(provider, path)
+        } else {
+            super::provider_status::inspect(provider, path).await
+        }
+    }
 }
 
 type Report = (ProviderUpdateResult, Option<String>);
@@ -89,7 +99,7 @@ async fn wait_for_close(host: &SharedHost) {
 async fn run(host: &SharedHost, provider: Provider, operation: Operation) -> ProviderStatus {
     let path = probe::refresh_search_path().await;
     let path = path.as_deref();
-    let mut status = super::provider_status::inspect(provider, path).await;
+    let mut status = operation.initial_status(provider, path).await;
     let Some(install) = Install::discover().filter(|_| provider == Provider::Claude) else {
         return finish(
             status,
@@ -453,5 +463,42 @@ async fn periodically(host: &Weak<HostLock>) {
         }
         drop(shared);
         tokio::time::sleep(INTERVAL).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Operation, Provider};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[tokio::test]
+    async fn scheduled_inspection_does_not_run_a_shadowing_executable() {
+        let root = tempfile::tempdir().unwrap();
+        let program = root.path().join("claude");
+        let marker = root.path().join("ran");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+test "$*" = --version || exit 1
+: > "${0%/*}/ran"
+printf '3.1.0 (Claude Code)\n'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = Some(root.path().as_os_str());
+
+        let scheduled = Operation::Scheduled
+            .initial_status(Provider::Claude, path)
+            .await;
+        assert_eq!(scheduled.executable.as_deref(), Some(program.as_path()));
+        assert_eq!(scheduled.version, None);
+        assert!(!marker.exists());
+
+        let requested = Operation::Update
+            .initial_status(Provider::Claude, path)
+            .await;
+        assert_eq!(requested.version.as_deref(), Some("3.1.0"));
+        assert!(marker.exists());
     }
 }
