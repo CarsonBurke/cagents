@@ -2197,7 +2197,7 @@ impl Adapter for Acp {
             Command::ResumeAfterLogin { .. } if !self.profile.rereads_sign_in => Err(format!(
                 "Signing in again is not yet available for {label} chats."
             )),
-            Command::ResumeAfterLogin { failure, .. } => {
+            Command::ResumeAfterLogin { failure, expected } => {
                 if self.stage != Stage::Ready || self.turn.is_some() {
                     return Err("Finish the active turn before resuming".into());
                 }
@@ -2206,6 +2206,9 @@ impl Adapter for Acp {
                 }
                 if chat::sign_in_needs_update(crate::agent::Provider::Antigravity, &failure) {
                     return Err("Update Antigravity before resuming this conversation".into());
+                }
+                if expected.is_some() {
+                    return Err("Antigravity cannot verify a named sign-in identity".into());
                 }
                 // The actor checks the file sign-in in a separate session.
                 // A successful command admission does not clear the failure.

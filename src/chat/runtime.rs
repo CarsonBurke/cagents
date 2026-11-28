@@ -3587,6 +3587,7 @@ impl Actor {
                 self.output.drain(..consumed);
             }
             if !frames_ready
+                && !stdout_eof
                 && closing.is_none()
                 && let Some(event) = self
                     .login_probe

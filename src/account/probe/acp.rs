@@ -8,7 +8,9 @@
 //! reader's conversations; Antigravity's keeps it in a data directory of its
 //! own (see [`probe_antigravity`]).
 use std::{
-    ffi::OsStr,
+    ffi::{CString, OsStr},
+    io,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -19,6 +21,7 @@ use super::{CatalogObservation, Identity, Observed, Probed, Session, UsageSnapsh
 use crate::{
     account::Account,
     chat::{Model, acp_levels},
+    fs_safety::{self, Root},
 };
 
 /// ACP's `auth_required` error code.
@@ -87,21 +90,30 @@ fn keep_sign_in_private(home: &Path) {
 /// credentials. Anything else in its place, such as a file `agy` saved over
 /// the link when it renewed the sign-in, is replaced by the link again; a
 /// directory there is left alone.
-fn share_sign_in(data: &Path) -> std::io::Result<()> {
-    let link = data.join(super::inputs::ANTIGRAVITY_SIGN_IN);
+fn share_sign_in(data: &Root) -> io::Result<()> {
+    let link = OsStr::new(super::inputs::ANTIGRAVITY_SIGN_IN);
     let target = Path::new("..").join(super::inputs::ANTIGRAVITY_SIGN_IN);
-    match std::fs::symlink_metadata(&link) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Ok(metadata)
-            if metadata.is_symlink()
-                && std::fs::read_link(&link).is_ok_and(|found| found == target) =>
-        {
-            return Ok(());
-        }
-        Ok(_) => std::fs::remove_file(&link)?,
-        Err(error) => return Err(error),
+    if fs_safety::read_link_beneath(data, Path::new(link)).is_ok_and(|found| found == target) {
+        return Ok(());
     }
-    std::os::unix::fs::symlink(&target, &link)
+    let staged = c".cagents-probe-sign-in";
+    let staged_name = OsStr::from_bytes(staged.to_bytes());
+    if let Err(error) = fs_safety::unlink_within(data, staged_name)
+        && !error.is_not_found()
+    {
+        return Err(io::Error::other(error));
+    }
+    let target = CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: the descriptor is retained and both C strings are alive. Only
+    // one new directory entry is created relative to the open scratch root.
+    if unsafe { libc::symlinkat(target.as_ptr(), data.descriptor(), staged.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let published = fs_safety::rename_within(data, staged_name, link).map_err(io::Error::other);
+    if published.is_err() {
+        let _ = fs_safety::unlink_within(data, staged_name);
+    }
+    published
 }
 
 /// Probes with `command`, an `agy acp` keeping its data in `data`.
@@ -121,41 +133,65 @@ async fn open_antigravity_in(
     data: PathBuf,
     mut command: Command,
 ) -> Result<Observed<Opened>, String> {
-    let workspace = data.join("workspace");
     // Waited for without blocking a thread, so a probe abandoned by its
     // timeout stops waiting as well, whatever holds the lock.
-    let lock = loop {
-        let (data, workspace) = (data.clone(), workspace.clone());
+    let claimed = loop {
+        let data = data.clone();
         let attempt = tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&data)?;
+            // The reader's home and Antigravity's own data directory may be
+            // links. The cagents-owned scratch child itself must be real.
+            let (parent, name) = data
+                .parent()
+                .zip(data.file_name())
+                .ok_or_else(|| io::Error::other("Antigravity's probe directory has no parent"))?;
+            std::fs::create_dir_all(parent)?;
+            let data = parent.canonicalize()?.join(name);
+            crate::secure_file::prepare_private_directory(&data)?;
             let lock =
                 crate::instance::owned_lock(&data.join(PROBE_LOCK), libc::LOCK_EX | libc::LOCK_NB)?;
-            forget(&data);
-            share_sign_in(&data)?;
-            std::fs::create_dir_all(&workspace)?;
-            Ok::<_, std::io::Error>(lock)
+            let root = Root::open_local(&data)?;
+            crate::secure_file::prepare_private_directory(&data.join("workspace"))?;
+            forget(&root)?;
+            share_sign_in(&root)?;
+            Ok::<_, io::Error>((root, lock))
         })
         .await
         .map_err(|error| error.to_string())?;
         match attempt {
-            Ok(lock) => break lock,
+            Ok(claimed) => break claimed,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
             Err(_) => return Err("Antigravity's probe directory could not be prepared".to_owned()),
         }
     };
+    let workspace = claimed.0.path().join("workspace");
     command.current_dir(&workspace);
     // Declared before the session, so it is dropped after the session's
     // process group is killed.
-    let mut claim = Claim(Some((data, lock)));
+    let mut claim = Claim(Some(claimed));
     let mut session = Session::spawn(command).await?;
     let result = open(&mut session, &workspace).await;
     let result = super::after_close(result, session.close()).await;
     if let Some(claimed) = claim.0.take() {
-        let _ = tokio::task::spawn_blocking(move || release(claimed)).await;
+        tokio::task::spawn_blocking(move || {
+            let unchanged = same_probe_directory(&claimed.0, &data);
+            unchanged.and(release(claimed))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|_| "Antigravity's probe directory could not be cleaned")?;
     }
     result
+}
+
+fn same_probe_directory(root: &Root, path: &Path) -> io::Result<()> {
+    let held = root.metadata()?;
+    let reached = Root::open_local(path)?.metadata()?;
+    if (held.dev(), held.ino()) != (reached.dev(), reached.ino()) {
+        return Err(io::Error::other("Antigravity's probe directory changed"));
+    }
+    Ok(())
 }
 
 /// Asks the same executable and file sign-in as the running actor to open a
@@ -218,13 +254,17 @@ const SESSION_STORES: [&str; 4] = ["conversations", "brain", "annotations", "imp
 /// Removes what the agent saved of any probe's session from the probe's own
 /// data directory: nothing anyone will open again. Only entries named after
 /// a session are touched, and a link is removed rather than followed.
-fn forget(data: &Path) {
+fn forget(data: &Root) -> io::Result<()> {
+    let mut stores = Vec::with_capacity(SESSION_STORES.len());
     for store in SESSION_STORES {
-        let Ok(entries) = std::fs::read_dir(data.join(store)) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
+        match fs_safety::open_directory_beneath(data, Path::new(store)) {
+            Ok(directory) => stores.push(directory),
+            Err(error) if error.is_not_found() => {}
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+    for store in stores {
+        for name in probe_entries(&store)? {
             let Some(stem) = name
                 .to_str()
                 .map(|name| name.split('.').next().unwrap_or(name))
@@ -234,23 +274,39 @@ fn forget(data: &Path) {
             if stem.len() != 36 || uuid::Uuid::parse_str(stem).is_err() {
                 continue;
             }
-            let path = entry.path();
-            let _ = match entry.file_type() {
-                Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path),
-                Ok(_) => std::fs::remove_file(&path),
-                Err(_) => continue,
-            };
+            remove_probe_entry(&store, &name, 64)?;
         }
     }
+    Ok(())
+}
+
+fn probe_entries(directory: &Root) -> io::Result<Vec<std::ffi::OsString>> {
+    fs_safety::directory_entries_beneath(directory, Path::new(""), 4096).map_err(io::Error::other)
+}
+
+fn remove_probe_entry(parent: &Root, name: &OsStr, depth: usize) -> io::Result<()> {
+    let Ok(directory) = fs_safety::open_directory_beneath(parent, Path::new(name)) else {
+        return fs_safety::unlink_within(parent, name).map_err(io::Error::other);
+    };
+    if depth == 0 {
+        return Err(io::Error::other(
+            "Antigravity's probe entry is nested too deeply",
+        ));
+    }
+    for entry in probe_entries(&directory)? {
+        remove_probe_entry(&directory, &entry, depth - 1)?;
+    }
+    fs_safety::remove_directory_within(parent, name).map_err(io::Error::other)
 }
 
 /// A probe's hold on its data directory: its sessions are forgotten, then
 /// the directory is left to the next probe.
-type Claimed = (PathBuf, crate::instance::OwnedLock);
+type Claimed = (Root, crate::instance::OwnedLock);
 
-fn release((data, lock): Claimed) {
-    forget(&data);
+fn release((data, lock): Claimed) -> io::Result<()> {
+    let result = forget(&data);
     drop(lock);
+    result
 }
 
 /// Releases a probe's data directory when the probe is dropped before it
@@ -264,7 +320,11 @@ impl Drop for Claim {
         if let Some(claimed) = self.0.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            runtime.spawn_blocking(move || release(claimed));
+            runtime.spawn_blocking(move || {
+                if let Err(error) = release(claimed) {
+                    tracing::debug!(%error, "Antigravity probe cleanup did not complete");
+                }
+            });
         }
     }
 }
@@ -403,7 +463,7 @@ async fn response(
 fn opened(result: &Value, observed_at: u64) -> Result<Opened, String> {
     let session = result["sessionId"]
         .as_str()
-        .filter(|id| !id.trim().is_empty() && id.len() <= 4096)
+        .filter(|id| !id.trim().is_empty() && crate::chat::valid_acp_session_id(id))
         .ok_or("The agent did not confirm a session for the sign-in check")?;
     let options = result["configOptions"].as_array();
     let select = |category: &str| {
@@ -591,6 +651,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let data = home.path().join(ANTIGRAVITY_PROBE_DATA);
         std::fs::create_dir_all(&data).unwrap();
+        let root = Root::open_local(&data).unwrap();
         let sign_in = super::super::inputs::antigravity_sign_in(home.path());
         let shared = data.join(super::super::inputs::ANTIGRAVITY_SIGN_IN);
         let reads = |expected: &[u8]| {
@@ -598,35 +659,41 @@ mod tests {
             assert_eq!(std::fs::read(&shared).unwrap(), expected);
         };
         // Before any sign-in, it is linked to where one will be.
-        share_sign_in(&data).unwrap();
+        share_sign_in(&root).unwrap();
         assert!(!shared.exists());
         std::fs::write(&sign_in, b"first").unwrap();
         reads(b"first");
         // A sign-in renewed later is the one it reads.
         std::fs::write(&sign_in, b"renewed").unwrap();
-        share_sign_in(&data).unwrap();
+        share_sign_in(&root).unwrap();
         reads(b"renewed");
         // One the agent saved over the link is replaced by the link again,
         // and the agents' own sign-in is left as it was.
         std::fs::remove_file(&shared).unwrap();
         std::fs::write(&shared, b"saved by the probe").unwrap();
-        share_sign_in(&data).unwrap();
+        share_sign_in(&root).unwrap();
         reads(b"renewed");
         // So is a link that leads elsewhere.
         std::fs::remove_file(&shared).unwrap();
         std::os::unix::fs::symlink(home.path().join("elsewhere"), &shared).unwrap();
-        share_sign_in(&data).unwrap();
+        share_sign_in(&root).unwrap();
         reads(b"renewed");
         // A directory in its place is not anyone's sign-in to remove.
         std::fs::remove_file(&shared).unwrap();
         std::fs::create_dir(&shared).unwrap();
-        assert!(share_sign_in(&data).is_err());
+        assert!(share_sign_in(&root).is_err());
         assert!(shared.is_dir());
     }
 
     #[test]
     fn a_session_reply_without_an_id_cannot_prove_sign_in() {
-        for result in [Value::Null, json!({}), json!({"sessionId": " "})] {
+        for result in [
+            Value::Null,
+            json!({}),
+            json!({"sessionId": " "}),
+            json!({"sessionId": "\n"}),
+            json!({"sessionId": "x".repeat(257)}),
+        ] {
             assert!(opened(&result, 0).is_err());
         }
     }
@@ -789,6 +856,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_probe_refuses_links_to_existing_conversation_stores() {
+        for link_at_root in [true, false] {
+            let agent = Agent::new();
+            let data = agent.data();
+            let live = data.parent().unwrap();
+            let conversations = live.join("conversations");
+            std::fs::create_dir_all(&conversations).unwrap();
+            let saved = conversations.join("ce4a61b6-2644-41e6-8061-de0593f49d89.db");
+            std::fs::write(&saved, b"existing conversation").unwrap();
+            if link_at_root {
+                std::os::unix::fs::symlink(live, &data).unwrap();
+            } else {
+                std::fs::create_dir(&data).unwrap();
+                std::os::unix::fs::symlink(&conversations, data.join("conversations")).unwrap();
+            }
+            assert!(probe_antigravity_in(data, agent.command()).await.is_err());
+            assert_eq!(std::fs::read(&saved).unwrap(), b"existing conversation");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_accepts_an_antigravity_home_with_a_linked_parent() {
+        let agent = Agent::new();
+        let data = agent.data();
+        let parent = data.parent().unwrap();
+        let target = agent.directory.path().join("antigravity-storage");
+        std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, parent).unwrap();
+        assert_eq!(
+            probe_antigravity_in(data, agent.command())
+                .await
+                .unwrap()
+                .snapshot
+                .status,
+            UsageStatus::Ok
+        );
+        assert!(agent.sessions().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_probe_reads_each_model_s_levels_and_leaves_no_session_behind() {
         let agent = Agent::new();
         // What an earlier probe, cut short, left.
@@ -797,6 +905,13 @@ mod tests {
             .join("conversations/16a9c3a8-8d41-4d2e-9a1c-8b8e2b0f7c11.db");
         std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
         std::fs::write(&stale, b"").unwrap();
+        let stale_brain = agent
+            .data()
+            .join("brain/16a9c3a8-8d41-4d2e-9a1c-8b8e2b0f7c11");
+        std::fs::create_dir_all(&stale_brain).unwrap();
+        let live_file = agent.directory.path().join("keep");
+        std::fs::write(&live_file, b"existing conversation").unwrap();
+        std::os::unix::fs::symlink(&live_file, stale_brain.join("reference")).unwrap();
         let probed = probe_antigravity_in(agent.data(), agent.command())
             .await
             .unwrap();
@@ -822,6 +937,7 @@ mod tests {
             ]
         );
         assert_eq!(agent.sessions(), Vec::<PathBuf>::new());
+        assert_eq!(std::fs::read(live_file).unwrap(), b"existing conversation");
 
         agent.mark("signed-out");
         let signed_out = probe_antigravity_in(agent.data(), agent.command())

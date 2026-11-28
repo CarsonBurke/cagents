@@ -4050,6 +4050,16 @@ fn a_turn_refused_for_its_sign_in_needs_external_proof_to_resume() {
         })
     };
     assert!(resume(&mut acp, "fixture: adapter crashed").is_err());
+    assert!(
+        acp.command(Command::ResumeAfterLogin {
+            failure: failure.clone(),
+            expected: Some(crate::account::Identity {
+                email: Some("reader@example.test".into()),
+                ..Default::default()
+            }),
+        })
+        .is_err()
+    );
     let resumed = resume(&mut acp, &failure).unwrap();
     assert!(resumed.writes.is_empty());
     assert!(resumed.events.is_empty());
