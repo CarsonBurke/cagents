@@ -211,13 +211,27 @@ ARCHIVE_RECEIPT=$CANDIDATE/.cagents-local-stage-archive-v1
 owned_directory() {
     [[ $(find "$1" -maxdepth 0 -type d -uid "$EUID" ! -perm /022 -print 2>/dev/null) == "$1" ]]
 }
+
+# Keep retry inputs while a stage is pending. The updater renames its owner
+# marker only after committing selection, so a transient current can't reap it.
+selected=$(readlink -f -- "$PREFIX/current" || :)
+selected_version=${selected##*/}
+if [[ $selected_version =~ ^[0-9][-0-9A-Za-z.+~]*[+]local[.][0-9a-f]{9,64}$ ]] &&
+    [[ ${selected%/*} == "$(readlink -f -- "$PREFIX/versions" || :)" ]] &&
+    owned_directory "$selected"; then
+    activated_source=$selected/.cagents-local-source-v1
+    selected_output=${OUTPUT%/*}/$selected_version
+    if [[ -f $activated_source && ! -L $activated_source && -O $activated_source ]] &&
+        owned_directory "$selected_output"; then
+        rm -f -- "$selected_output/cagents-$selected_version-x86_64-unknown-linux-gnu.tar.gz" \
+            "$selected_output/SHA256SUMS"
+        rmdir -- "$selected_output" 2>/dev/null || :
+    fi
+fi
+
 FRESH_INSTALL=0
 if [[ $PREFIX/current -ef $CANDIDATE ]]; then
     printf '%s is already current; skipping the build.\n' "$VERSION"
-    if owned_directory "$OUTPUT"; then
-        rm -f -- "$OUTPUT/$ARCHIVE" "$OUTPUT/SHA256SUMS"
-        rmdir -- "$OUTPUT" 2>/dev/null || :
-    fi
 else
     saved_digest=
     if [[ -e $ARCHIVE_RECEIPT || -L $ARCHIVE_RECEIPT ]]; then

@@ -1455,6 +1455,21 @@ esac
         self.assertEqual(sum(e['event'] == 'upgrade' for e in self.events()), 1)
         self.assertEqual(public.resolve(), previous / 'cagents')
 
+        # Model the upgrade committing selection before the next checkout
+        # revision is installed. That prior archive is no longer retry input.
+        shutil.copyfile(self.payload / 'bin/cagents', candidate / 'bin/cagents')
+        marker.rename(candidate / '.cagents-local-source-v1')
+        current = self.prefix / 'current'
+        current.unlink()
+        current.symlink_to(f'versions/{version}')
+        git('commit', '-q', '--allow-empty', '-m', 'next fixture build')
+        following = f'{VERSION}+local.{git("rev-parse", "--short=9", "HEAD")}'
+        self.package(version=following)
+        next_stage = run('--stage-only')
+        self.assertEqual(next_stage.returncode, 0, next_stage.stdout + next_stage.stderr)
+        self.assertFalse(output.exists())
+        self.assertEqual(current.readlink(), Path(f'versions/{version}'))
+
     def test_standalone_retry_can_resume_a_verified_prepared_candidate(self):
         candidate = self.prepare_candidate()
         inode = (candidate / 'bin/cagents').stat().st_ino
