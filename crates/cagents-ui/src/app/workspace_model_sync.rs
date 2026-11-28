@@ -1270,6 +1270,11 @@ impl Cagents {
         let fenced =
             super::shared_views::quarantined_managed_panes(&model, &model.views, &display_index);
         self.shared_views.quarantined.extend(fenced);
+        for project in &model.projects {
+            if self.project_ui.closed.remove(&project.repository) {
+                self.cancel_shared_project_close(&project.repository);
+            }
+        }
         self.workspace_model = model.into();
         self.channel_ui.strip_adoption_pending = true;
         true
@@ -2235,8 +2240,12 @@ impl Cagents {
             // revokes an automatic revival, unless the channel is live again.
             // A publisher receipt can instead confirm this window's own
             // no-op deletion after empty-channel retirement.
-            if observed
-                && let ModelEdit::DeleteChannel { id } = *edit
+            let tombstone = match *edit {
+                ModelEdit::DeleteChannel { id } if observed => Some(id),
+                ModelEdit::CreateChannel { id, .. } => Some(id),
+                _ => None,
+            };
+            if let Some(id) = tombstone
                 && changes.effects.removed_channels.contains(&id)
                 && self.workspace_model.channel(id).is_none()
                 && self
@@ -2246,6 +2255,22 @@ impl Cagents {
                     .all(|view| view.scope != crate::workspace_model::views::Scope::Channel(id))
             {
                 tasks.push(self.settle_removed_channel(edit, id));
+            }
+            if let ModelEdit::CloseProject { repository }
+            | ModelEdit::CloseConfirmedProject { repository, .. } = edit
+            {
+                let removed: Vec<_> = changes
+                    .effects
+                    .removed_channels
+                    .into_iter()
+                    .filter(|id| self.workspace_model.channel(*id).is_none())
+                    .collect();
+                if self.workspace_model.closed_projects.contains(repository) {
+                    tasks.push(self.close_shared_project(repository, &removed));
+                }
+                for id in removed {
+                    tasks.push(self.settle_removed_channel(edit, id));
+                }
             }
             return Some(Installed {
                 task: settled_tasks(tasks),
@@ -2403,7 +2428,7 @@ impl Cagents {
         }
         model.sequence = model.sequence.max(sequence);
         for repository in closed_projects {
-            tasks.push(self.close_shared_project(&repository));
+            tasks.push(self.close_shared_project(&repository, &removed_channels));
         }
         for id in removed_channels {
             tasks.push(self.settle_removed_channel(edit, id));
@@ -2425,16 +2450,27 @@ impl Cagents {
         if !matches!(edit, ModelEdit::RetireEmptyChannel { .. }) {
             self.forget_channel_revival(id);
         }
-        if matches!(edit, ModelEdit::DeleteChannel { .. })
+        let registered_close = matches!(
+            edit,
+            ModelEdit::CloseProject { .. }
+                | ModelEdit::CloseConfirmedProject { .. }
+                | ModelEdit::CreateChannel { .. }
+        );
+        if (registered_close || matches!(edit, ModelEdit::DeleteChannel { .. }))
             && let Some(index) = self
                 .durable
                 .channels
                 .iter()
                 .position(|channel| channel.id == id && !channel.shared)
         {
-            // Even an unacknowledged creation was shared if the registry
-            // deleted it. A failed local close must not publish it again.
+            // An unacknowledged creation was shared if the registry deleted it.
             Arc::make_mut(&mut self.durable).channels[index].shared = true;
+            if registered_close {
+                // A late close edge or the tombstone returned by a replayed
+                // creation can be the first proof that the registry removed
+                // this channel. Run its checked session cleanup.
+                return self.delete_project_channels(vec![id]);
+            }
         }
         Task::batch([
             self.retire_registry_removed_channel(id),
@@ -2589,7 +2625,7 @@ impl Cagents {
         Task::batch(
             closed
                 .into_iter()
-                .map(|repository| self.close_shared_project(&repository)),
+                .map(|repository| self.close_shared_project(&repository, &[])),
         )
     }
 
@@ -2735,6 +2771,10 @@ impl Cagents {
                 Adoption::Opening(task) => tasks.push(task),
                 Adoption::Retained => {}
             }
+        }
+        if let Some(restored) = self.restore_parked_project_channels(&model) {
+            changed = true;
+            tasks.push(restored);
         }
         phase.mark("reconcile_projects");
         // Written only where an order changed, so an unchanged sidebar keeps
@@ -2908,6 +2948,84 @@ impl Cagents {
             self.shared_views.reconciled_topology = self.view_topology_revision();
         }
         Task::batch(tasks)
+    }
+
+    fn restore_parked_project_channels(&mut self, model: &WorkspaceModel) -> Option<Task<Message>> {
+        if self.project_ui.parked_channels.is_empty() {
+            return None;
+        }
+        let registered: HashSet<_> = model
+            .projects
+            .iter()
+            .map(|project| project.repository.as_path())
+            .collect();
+        let reopened: HashMap<_, _> = self
+            .sidebar_model
+            .projects
+            .iter()
+            .filter(|project| registered.contains(project.repository.as_path()))
+            .map(|project| (project.repository.as_path(), project.id))
+            .collect();
+        let mut changed = false;
+        let mut remaining = HashSet::new();
+        let mut cards = Vec::new();
+        for channel in &mut Arc::make_mut(&mut self.durable).channels {
+            let previous = channel.project_id;
+            let Some(repository) = self.project_ui.parked_channels.get(&previous) else {
+                continue;
+            };
+            if let Some(&project) = reopened.get(repository.as_path())
+                && !self.channel_ui.is_deleting(channel.id)
+            {
+                channel.project_id = project;
+                changed = true;
+                cards.extend(channel.cards.iter().map(|&card| (card, previous, project)));
+            } else {
+                remaining.insert(previous);
+            }
+        }
+        self.project_ui
+            .parked_channels
+            .retain(|id, _| remaining.contains(id));
+        if !changed {
+            return None;
+        }
+        let mut tasks = Vec::new();
+        for (card, previous, project) in cards {
+            let Some(CardState {
+                kind: CardKind::Repository(view),
+                existence: Existence::Open,
+                ..
+            }) = self.card_state_mut(card)
+            else {
+                continue;
+            };
+            if view.project != previous {
+                continue;
+            }
+            view.project = project;
+            let view = view.clone();
+            if let Some(navigation) = Arc::make_mut(&mut self.durable)
+                .repository_navigation
+                .get_mut(&card)
+                && navigation.project == previous
+            {
+                navigation.project = project;
+            }
+            if let Some(navigation) = self.released_repository_navigation.get_mut(&card)
+                && navigation.project == previous
+            {
+                navigation.project = project;
+            }
+            if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                // Keep the editor already attached here, including its buffer.
+                runtime.descriptor.project = project;
+            } else {
+                tasks.push(self.attach_repository_pane(card, view));
+            }
+        }
+        tasks.push(self.save_snapshot_soon());
+        Some(Task::batch(tasks))
     }
 
     /// Adoption records the daemon's exact descriptor without launching a
@@ -3237,6 +3355,9 @@ impl Cagents {
     /// Takes the shared half of a channel this window already has.
     fn absorb_shared_channel(&mut self, index: usize, shared: &ModelChannel) -> bool {
         let local = &self.durable.channels[index];
+        if self.project_ui.channel_is_parked(local) {
+            return false;
+        }
         // The shared title wins even where this window's own derivation would
         // differ: one window deferring is better than two windows showing one
         // channel under two names.

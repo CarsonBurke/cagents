@@ -1607,7 +1607,15 @@ impl Cagents {
     /// registry clears a title its conversation suggested when that
     /// conversation leaves.
     fn channel_retires_unattended(&self, id: ChannelId) -> bool {
-        !self.channel_is_named(id) && self.channel_holds_nothing(id)
+        let parked = self.durable.channels.iter().any(|channel| {
+            channel.id == id
+                && (self.project_ui.closing.contains_key(&channel.project_id)
+                    || self
+                        .project_ui
+                        .parked_channels
+                        .contains_key(&channel.project_id))
+        });
+        !parked && !self.channel_is_named(id) && self.channel_holds_nothing(id)
     }
 
     /// Whether `id` carries a name given to it rather than one suggested by
@@ -2422,10 +2430,18 @@ impl Cagents {
         self.retire_channel(id, true)
     }
 
-    /// A closing project has already lost its registry channels. Keep a
-    /// failed local deletion available to retry while the project waits for it.
+    /// The registry already removed these identities. Keep any failed
+    /// checked cleanup reachable even after the project opens again.
+    pub(super) fn delete_project_channels(&mut self, ids: Vec<ChannelId>) -> Task<Message> {
+        self.channel_ui.deleted.extend(ids.iter().copied());
+        self.delete_channels(ids)
+    }
+
+    /// A closing project has already lost its registry channels. Keep local
+    /// cleanup available until it succeeds.
     pub(super) fn keeps_registry_removed_channel(&self, id: ChannelId) -> bool {
         self.channel_ui.is_deleting(id)
+            || self.channel_ui.was_deleted(id)
             || (self.channel_ui.failed.contains_key(&id)
                 && self.durable.channels.iter().any(|channel| {
                     channel.id == id && self.project_ui.closing.contains_key(&channel.project_id)
@@ -4430,6 +4446,11 @@ pub(in crate::app) mod tests {
                 });
             channels.push(id);
         }
+        for channel in &mut Arc::make_mut(&mut app.durable).channels {
+            if channel.project_id == project {
+                channel.shared = true;
+            }
+        }
         app.refresh_sidebar_channels();
         (app, channels, conversation)
     }
@@ -4493,7 +4514,7 @@ pub(in crate::app) mod tests {
                 .cards
                 .retain(|card| *card != conversation);
             let (saved, refreshed) = (persists(), sidebar_refreshes());
-            drop(app.close_shared_project(Path::new("/repo")));
+            drop(app.close_shared_project(Path::new("/repo"), &[]));
             let counts = (persists() - saved, sidebar_refreshes() - refreshed);
             assert!(channels.iter().all(|id| !channel_exists(&app, *id)));
             assert!(
@@ -4558,8 +4579,14 @@ pub(in crate::app) mod tests {
     #[test]
     fn a_timed_out_channel_survives_reconciliation_during_project_removal() {
         let (mut app, doomed, card) = channel_with_starting_terminal();
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == doomed)
+            .unwrap()
+            .shared = true;
         app.workspace_model.identity = uuid::Uuid::new_v4();
-        drop(app.close_shared_project(Path::new("/repo")));
+        drop(app.close_shared_project(Path::new("/repo"), &[]));
         let deadline = app.channel_ui.deleting[&doomed];
         drop(app.poll_channel_deletion(doomed, deadline, deadline));
         drop(app.reconcile_workspace_model());
@@ -4581,7 +4608,7 @@ pub(in crate::app) mod tests {
         let (mut app, channels, conversation) = project_of_channels(2);
         let doomed = channels[0];
         let project = app.sidebar_model.projects.last().unwrap().id;
-        drop(app.close_shared_project(Path::new("/repo")));
+        drop(app.close_shared_project(Path::new("/repo"), &[]));
         assert!(channel_exists(&app, doomed) && app.channel_ui.is_deleting(doomed));
         assert!(channels[1..].iter().all(|id| !channel_exists(&app, *id)));
         assert_eq!(app.active_workspace.as_deref(), Some(Path::new("/repo")));
@@ -4626,7 +4653,7 @@ pub(in crate::app) mod tests {
         let doomed = channels[0];
         let project = app.sidebar_model.projects.last().unwrap().id;
         let repository = PathBuf::from("/repo");
-        drop(app.close_shared_project(&repository));
+        drop(app.close_shared_project(&repository, &[]));
         assert!(app.channel_ui.closing_sessions(doomed));
         let operation = app.channel_ui.close_operation(doomed);
         let sequence = app.workspace_model.sequence + 1;
@@ -4661,6 +4688,51 @@ pub(in crate::app) mod tests {
             app.project_ui.close_in_flight.contains(&project),
             "the project's close goes on"
         );
+    }
+
+    #[test]
+    fn a_replayed_creation_of_a_closed_project_channel_closes_its_session() {
+        use super::super::workspace_model_sync::ModelUpdate;
+        use crate::workspace_model::delta::{EditEffects, EditReceipt};
+
+        let (mut app, id, _, card) = channel_with_a_conversation();
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        drop(app.apply_workspace_model_update(ModelUpdate::Committed {
+            receipt: EditReceipt {
+                identity: app.workspace_model.identity,
+                sequence: app.workspace_model.sequence + 1,
+                effects: EditEffects {
+                    removed_channels: vec![id],
+                    ..Default::default()
+                },
+            },
+            edit: ModelEdit::CreateChannel {
+                id,
+                repository: "/repo".into(),
+                title: String::new(),
+                title_source: Default::default(),
+                checkout: None,
+            },
+            views: Default::default(),
+        }));
+        assert!(app.channel_ui.closing_sessions(id));
+        assert!(app.card_state(card).unwrap().existence.is_open());
+        drop(app.handle_channel_ui(Action::SessionsClosed(
+            id,
+            app.channel_ui.close_operation(id),
+            Err("fixture refused the close".into()),
+        )));
+        drop(app.reconcile_workspace_model());
+        assert!(channel_exists(&app, id));
+        assert!(app.card_state(card).unwrap().existence.is_open());
+        drop(app.handle_channel_ui(Action::RetryFailed(id)));
+        drop(app.handle_channel_ui(Action::SessionsClosed(
+            id,
+            app.channel_ui.close_operation(id),
+            Ok(()),
+        )));
+        assert!(!channel_exists(&app, id));
+        assert!(!app.card_state(card).unwrap().existence.is_open());
     }
 
     /// Another window can delete a channel, or remove its project, while
@@ -4725,7 +4797,7 @@ pub(in crate::app) mod tests {
     fn a_channel_retired_while_its_sessions_close_is_not_refused_as_changed() {
         let (mut app, channels, _) = project_of_channels(0);
         let doomed = channels[0];
-        drop(app.close_shared_project(Path::new("/repo")));
+        drop(app.close_shared_project(Path::new("/repo"), &[]));
         let operation = app.channel_ui.close_operation(doomed);
         drop(app.retire_peer_channel(doomed));
         app.status = None;
@@ -4736,7 +4808,7 @@ pub(in crate::app) mod tests {
         // retry.
         let (mut app, channels, _) = project_of_channels(0);
         let doomed = channels[0];
-        drop(app.close_shared_project(Path::new("/repo")));
+        drop(app.close_shared_project(Path::new("/repo"), &[]));
         let operation = app.channel_ui.close_operation(doomed);
         drop(app.retire_peer_channel(doomed));
         drop(app.handle_channel_ui(Action::SessionsClosed(

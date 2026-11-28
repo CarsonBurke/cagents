@@ -75,6 +75,10 @@ pub struct State {
     /// A confirmed removal awaiting the daemon's shared-model answer.
     pub(super) removing: HashMap<PathBuf, Vec<PathBuf>>,
     remove_requests: HashMap<PathBuf, uuid::Uuid>,
+    confirmed_local_channels: HashMap<PathBuf, BTreeSet<ChannelId>>,
+    /// Unpublished channels keep their saved project ID until the repository
+    /// opens again under a fresh local ID.
+    pub(super) parked_channels: HashMap<ProjectId, PathBuf>,
     /// Projects closed by the shared model but still settling their channels.
     pub(super) closing: HashMap<ProjectId, PathBuf>,
     close_started: HashMap<ProjectId, Instant>,
@@ -83,6 +87,7 @@ pub struct State {
     pub(super) close_in_flight: HashSet<ProjectId>,
     close_failed: HashSet<ProjectId>,
     close_cancellations: HashMap<ProjectId, CancellationToken>,
+    close_registry_channels: HashMap<ProjectId, HashSet<ChannelId>>,
     pub(super) close_generation: HashMap<ProjectId, u64>,
     next_close_generation: u64,
     /// Prevents an older model read or repository load from reopening a close.
@@ -112,6 +117,29 @@ struct Deletion {
 }
 
 impl State {
+    pub(super) fn for_workspace(workspace: &WorkspaceState, projects: &[ProjectState]) -> Self {
+        let channel_projects: HashSet<_> = workspace
+            .channels
+            .iter()
+            .map(|channel| channel.project_id)
+            .collect();
+        Self {
+            parked_channels: projects
+                .iter()
+                .filter(|project| {
+                    !project.existence.is_open() && channel_projects.contains(&project.id)
+                })
+                .map(|project| (project.id, project.repository.clone()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn channel_is_parked(&self, channel: &crate::model::ProjectChannel) -> bool {
+        self.parked_channels.contains_key(&channel.project_id)
+            || (!channel.shared && self.closing.contains_key(&channel.project_id))
+    }
+
     pub(super) fn is_reopening(&self, repository: &Path) -> bool {
         self.reopening.values().any(|path| path == repository)
     }
@@ -610,15 +638,18 @@ impl Cagents {
     /// Apply a daemon-owned project close in every window. Channels use their
     /// existing checked close path; the project stays visible until those
     /// closes settle, so a refused close remains reachable and retryable.
-    pub(super) fn close_shared_project(&mut self, repository: &Path) -> Task<Message> {
+    pub(super) fn close_shared_project(
+        &mut self,
+        repository: &Path,
+        removed: &[ChannelId],
+    ) -> Task<Message> {
         if self.project_ui.is_reopening(repository) {
             return Task::none();
         }
         self.project_ui.removing.remove(repository);
         self.project_ui.remove_requests.remove(repository);
-        if !self.project_ui.closed.insert(repository.to_path_buf()) {
-            return self.complete_closed_projects();
-        }
+        let confirmed_here = self.project_ui.confirmed_local_channels.remove(repository);
+        let started = self.project_ui.closed.insert(repository.to_path_buf());
         let Some(project) = self
             .sidebar_model
             .projects
@@ -628,38 +659,72 @@ impl Cagents {
         else {
             return Task::none();
         };
-        self.project_ui
-            .closing
-            .insert(project, repository.to_path_buf());
-        self.project_ui
-            .close_started
-            .insert(project, Instant::now());
+        let removed: HashSet<_> = removed.iter().copied().collect();
+        if started {
+            self.project_ui
+                .closing
+                .insert(project, repository.to_path_buf());
+            self.project_ui
+                .close_started
+                .insert(project, Instant::now());
+            self.repository_generations.remove(&project);
+            if self.project_has_unsaved_editors(project) {
+                self.status = Some(self.closed_elsewhere_notice(project));
+            }
+        } else {
+            let Some(known) = self.project_ui.close_registry_channels.get(&project) else {
+                return Task::none();
+            };
+            if removed.is_subset(known) {
+                return self.complete_closed_projects();
+            }
+            // A reconnect snapshot can land before the close's exact edge.
+            // Invalidate a census taken with only the snapshot's evidence.
+            if let Some(cancellation) = self.project_ui.close_cancellations.remove(&project) {
+                cancellation.cancel();
+            }
+            self.project_ui.close_in_flight.remove(&project);
+        }
         self.project_ui.next_close_generation =
             self.project_ui.next_close_generation.wrapping_add(1);
         self.project_ui
             .close_generation
             .insert(project, self.project_ui.next_close_generation);
-        self.repository_generations.remove(&project);
-        if self.project_has_unsaved_editors(project) {
-            self.status = Some(self.closed_elsewhere_notice(project));
-        }
-        let channels = self
+        let channels = Arc::make_mut(&mut self.durable)
+            .channels
+            .iter_mut()
+            .filter(|channel| {
+                channel.project_id == project
+                    && ((started && channel.shared)
+                        || removed.contains(&channel.id)
+                        || confirmed_here
+                            .as_ref()
+                            .is_some_and(|ids| ids.contains(&channel.id)))
+            })
+            .map(|channel| {
+                // The close names this ID even if its creation receipt has
+                // yet to reach the window. A refused cleanup must stay
+                // fenced against publication.
+                channel.shared = true;
+                channel.id
+            })
+            .collect();
+        let parked: Vec<_> = self
             .durable
             .channels
             .iter()
-            .filter(|channel| channel.project_id == project)
+            .filter(|channel| channel.project_id == project && !channel.shared)
             .map(|channel| channel.id)
-            .collect::<Vec<_>>();
-        for channel in Arc::make_mut(&mut self.durable)
-            .channels
-            .iter_mut()
-            .filter(|channel| channel.project_id == project)
-        {
-            // Even an unacknowledged local channel is part of the explicit
-            // close. Registry silence must not publish it back.
-            channel.shared = true;
+            .collect();
+        for channel in parked {
+            self.forget_view_seed(&crate::workspace_model::views::Scope::Channel(channel));
         }
-        let close = self.delete_channels(channels);
+        self.project_ui
+            .close_registry_channels
+            .entry(project)
+            .or_default()
+            .extend(removed);
+        let close = self.delete_project_channels(channels);
         Task::batch([close, self.complete_closed_projects()])
     }
 
@@ -681,6 +746,7 @@ impl Cagents {
         self.project_ui.close_in_flight.remove(&project);
         self.project_ui.close_failed.remove(&project);
         self.project_ui.close_generation.remove(&project);
+        self.project_ui.close_registry_channels.remove(&project);
         self.project_ui.removing.remove(repository);
     }
 
@@ -699,7 +765,7 @@ impl Cagents {
                         .durable
                         .channels
                         .iter()
-                        .any(|channel| channel.project_id == *project)
+                        .any(|channel| channel.project_id == *project && channel.shared)
             })
             .collect::<Vec<_>>();
         Task::batch(ready.into_iter().map(|project| {
@@ -712,8 +778,10 @@ impl Cagents {
             let roots = project_worktree_roots(row);
             let scope = self.project_session_scope(project);
             let project_sessions = self.project_session_ownership(project);
+            let unpublished = self.unpublished_project_cards(project);
             let pending = self.durable.cards.iter().any(|card| {
                 card.existence.is_open()
+                    && !unpublished.contains(&card.id)
                     && self.project_owns_card(project, card, &scope)
                     && (self.pending_terminal_spawn(card.id) || self.chat_start_in_flight(card.id))
             });
@@ -734,13 +802,15 @@ impl Cagents {
             self.project_ui.close_in_flight.insert(project);
             let cancellation = CancellationToken::default();
             let registry = self.workspace_model.identity;
+            let removed = self.project_ui.close_registry_channels.get(&project)
+                .cloned().unwrap_or_default();
             self.project_ui
                 .close_cancellations
                 .insert(project, cancellation.clone());
             cosmic::task::future(async move {
                 let result = tokio::task::spawn_blocking(move || {
                     close_project_sessions(
-                        &repository, registry, kind, roots, &project_sessions, &cancellation,
+                        &repository, registry, kind, roots, &project_sessions, &removed, &cancellation,
                     )
                 })
                 .await
@@ -849,6 +919,15 @@ impl Cagents {
         }
     }
 
+    fn unpublished_project_cards(&self, project: ProjectId) -> HashSet<CardId> {
+        self.durable
+            .channels
+            .iter()
+            .filter(|channel| channel.project_id == project && !channel.shared)
+            .flat_map(|channel| channel.cards.iter().copied())
+            .collect()
+    }
+
     fn project_session_ownership(&self, project: ProjectId) -> ProjectSessionOwnership {
         let mut ownership = ProjectSessionOwnership {
             local_database: self
@@ -870,7 +949,7 @@ impl Cagents {
                 .find(|channel| channel.cards.contains(&card.id));
             let mut record = |id| {
                 if let Some(channel) = channel {
-                    if channel.project_id == project {
+                    if channel.project_id == project && channel.shared {
                         ownership.owned.insert(id);
                     } else {
                         ownership.protected.insert(id);
@@ -925,6 +1004,7 @@ impl Cagents {
         self.project_ui.close_failed.remove(&id);
         self.project_ui.close_cancellations.remove(&id);
         self.project_ui.close_generation.remove(&id);
+        self.project_ui.close_registry_channels.remove(&id);
         let Some(index) = self
             .sidebar_model
             .projects
@@ -940,6 +1020,17 @@ impl Cagents {
         let roots = project_worktree_roots(project);
         self.forget_project_view_seeds(&repository);
         let scope = &closure.scope;
+        let unpublished = self.unpublished_project_cards(id);
+        if self
+            .durable
+            .channels
+            .iter()
+            .any(|channel| channel.project_id == id && !channel.shared)
+        {
+            self.project_ui
+                .parked_channels
+                .insert(id, repository.clone());
+        }
         // The session sweep has finished. Retire this window's saved cards
         // now so reopening the project does not revive sessions the close ended.
         let cards = self
@@ -948,6 +1039,7 @@ impl Cagents {
             .iter()
             .filter(|card| {
                 card.existence.is_open()
+                    && !unpublished.contains(&card.id)
                     && match &card.kind {
                         CardKind::Terminal(session) => closure.ownership.contains(
                             session.id,
@@ -980,7 +1072,9 @@ impl Cagents {
         if kept {
             self.report_kept_chat_work();
         }
-        let active_here = self
+        let active_here = self.durable.channels.iter().any(|channel| {
+            channel.project_id == id && self.durable.active_channel == Some(channel.id)
+        }) || self
             .active_workspace
             .as_deref()
             .is_some_and(|active| scope.contains(active));
@@ -1545,6 +1639,9 @@ impl Cagents {
                 self.project_ui
                     .remove_requests
                     .insert(repository.clone(), request);
+                self.project_ui
+                    .confirmed_local_channels
+                    .insert(repository.clone(), removal.local_channels.clone());
                 let close = cosmic::task::future(async move {
                     let result =
                         tokio::task::spawn_blocking(move || remove_project_from_cagents(&removal))
@@ -1608,6 +1705,9 @@ impl Cagents {
                     {
                         self.project_ui.close_started.remove(&project);
                     }
+                    if current {
+                        self.project_ui.confirmed_local_channels.remove(&repository);
+                    }
                     return applied;
                 }
                 Err(error) => {
@@ -1615,6 +1715,7 @@ impl Cagents {
                         return Task::none();
                     }
                     self.project_ui.remove_requests.remove(&repository);
+                    self.project_ui.confirmed_local_channels.remove(&repository);
                     self.project_ui.removing.remove(&repository);
                     let project = self
                         .sidebar_model
@@ -2573,13 +2674,21 @@ fn close_worktree_sessions(target: &Target) -> Result<(), String> {
 }
 
 fn close_sessions_in_worktrees(worktrees: &[PathBuf]) -> Result<(), String> {
-    close_sessions_in_scope(worktrees, None, &ProjectSessionOwnership::default(), None).map(|_| ())
+    close_sessions_in_scope(
+        worktrees,
+        None,
+        &ProjectSessionOwnership::default(),
+        &HashSet::new(),
+        None,
+    )
+    .map(|_| ())
 }
 
 fn close_sessions_in_scope(
     worktrees: &[PathBuf],
     project: Option<(&Path, uuid::Uuid)>,
     project_sessions: &ProjectSessionOwnership,
+    removed: &HashSet<ChannelId>,
     cancellation: Option<&CancellationToken>,
 ) -> Result<ProjectSessionClosure, String> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -2625,6 +2734,7 @@ fn close_sessions_in_scope(
             &mut project_sessions,
             project,
             crate::instance::window_database_paths(),
+            |id| Ok(removed.contains(&id)),
         )?;
         scope
     } else {
@@ -2834,6 +2944,7 @@ fn close_project_sessions(
     kind: ProjectKind,
     roots: Vec<PathBuf>,
     ownership: &ProjectSessionOwnership,
+    removed: &HashSet<ChannelId>,
     cancellation: &CancellationToken,
 ) -> Result<ProjectSessionClosure, String> {
     if crate::device::is_remote() {
@@ -2857,6 +2968,7 @@ fn close_project_sessions(
         &roots,
         Some((repository, registry)),
         ownership,
+        removed,
         Some(cancellation),
     )
 }
@@ -3293,6 +3405,212 @@ pub(in crate::app) mod tests {
                 Some(&renamed),
                 "the close receipt must not be relabeled with an unrelated later snapshot sequence"
             );
+        });
+    }
+
+    #[test]
+    fn peer_project_close_preserves_work_whose_publication_is_held() {
+        removal_callback_test(|| {
+            use super::super::workspace_model_sync::{EdgeChanges, ModelUpdate};
+            use crate::workspace_model::{ModelChannel, ModelEdit, delta::EditEffects};
+
+            let (mut app, repository, identity, _) = removal_receipt_app();
+            let project = app.sidebar_model.projects.last().unwrap().id;
+            let reopened = app.workspace_model.project(&repository).unwrap().clone();
+            let checkout = repository.parent().unwrap();
+            let registered = ChannelId::new();
+            // The creator has not seen this channel's successful creation yet.
+            app.workspace_model.channels.push(ModelChannel {
+                id: registered,
+                repository: repository.clone(),
+                title: "Registered in the daemon".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                checkout: None,
+            });
+
+            let (queued, publisher) = async_channel::unbounded();
+            app.workspace_model_tx = queued;
+            let unpublished = app
+                .create_channel(project, "Unpublished work".into(), Default::default(), None)
+                .unwrap();
+            let publication = std::iter::from_fn(|| publisher.try_recv().ok())
+                .find(|request| matches!(request.edit, ModelEdit::CreateChannel { id, .. } if id == unpublished))
+                .expect("the creator queued publication, which the test holds");
+            drop(app.select_channel(unpublished));
+            drop(app.add_terminal(checkout.to_path_buf()));
+            let card = app.durable.cards.last().unwrap().id;
+            let state = app.card_state(card).unwrap().clone();
+            let CardKind::Terminal(session) = &state.kind else {
+                panic!("terminal");
+            };
+            let session = session.id;
+            let editor = CardId::new();
+            let mut file = state.clone();
+            file.id = editor;
+            file.kind = CardKind::Repository(RepositoryView {
+                project,
+                repository: checkout.to_path_buf(),
+                worktree: checkout.to_path_buf(),
+                selected_file: None,
+            });
+            let _ = app
+                .workspace
+                .add_card(
+                    WorkspaceCard::new(
+                        editor,
+                        file.title.clone(),
+                        CardWidth::Fraction(file.width_fraction),
+                    )
+                    .unwrap(),
+                    app.workspace.cards().len(),
+                    false,
+                )
+                .unwrap();
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.cards.push(file);
+            durable
+                .channels
+                .iter_mut()
+                .find(|row| row.id == unpublished)
+                .unwrap()
+                .cards
+                .push(editor);
+            Arc::make_mut(&mut app.durable)
+                .channels
+                .push(crate::model::ProjectChannel {
+                    id: registered,
+                    project_id: project,
+                    title: String::new(),
+                    title_source: Default::default(),
+                    ordinal: 1,
+                    shared: false,
+                    checkout: None,
+                    cards: Vec::new(),
+                    focused: None,
+                });
+
+            // Hold the view publication behind the original create as the
+            // publisher would. Subsequent requests came from the close.
+            std::iter::from_fn(|| publisher.try_recv().ok()).for_each(drop);
+
+            // The peer confirms precisely what the daemon has while the
+            // creator's CreateChannel is still held.
+            drop(app.apply_workspace_model_update(ModelUpdate::Changed {
+                sequence: 11,
+                edit: ModelEdit::CloseProject {
+                    repository: repository.clone(),
+                },
+                changes: EdgeChanges {
+                    identity: Some(identity),
+                    effects: EditEffects {
+                        removed_projects: vec![repository.clone()],
+                        removed_channels: vec![registered],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            }));
+            assert!(app.workspace_model.project(&repository).is_none());
+            assert!(app.workspace_model.channel(registered).is_none());
+            assert!(app.durable.channels.iter().all(|row| row.id != registered));
+            assert!(app.project_ui.close_in_flight.contains(&project));
+
+            let scope = ProjectSessionScope::new(vec![checkout.to_path_buf()], Vec::new());
+            let ownership = app.project_session_ownership(project);
+            assert!(!ownership.contains(session, checkout, &scope));
+            let generation = app.project_ui.close_generation[&project];
+            drop(app.handle_project_action(Action::ProjectSessionsClosed(
+                project,
+                generation,
+                Ok(ProjectSessionClosure { scope, ownership }),
+            )));
+            assert!(app.sidebar_model.project(project).is_none());
+            assert_ne!(app.durable.active_channel, Some(unpublished));
+            assert_eq!(app.card_state(card), Some(&state));
+
+            // Release the queued create against the closed project. A final
+            // refusal has no metadata effect. Closed snapshots also cannot
+            // republish the creation.
+            assert!(
+                matches!(publication.edit, ModelEdit::CreateChannel { id, .. } if id == unpublished)
+            );
+            let closed = app.workspace_model.clone();
+            drop(app.apply_workspace_model_update(ModelUpdate::Read(closed)));
+            assert!(std::iter::from_fn(|| publisher.try_recv().ok()).all(|request| {
+                !matches!(request.edit,
+                    ModelEdit::CreateChannel { id, .. }
+                    | ModelEdit::SeedView { scope: crate::workspace_model::views::Scope::Channel(id), .. }
+                        if id == unpublished)
+            }));
+            assert!(app.workspace_model.closed_projects.contains(&repository));
+            assert_eq!(app.card_state(card), Some(&state));
+            let channel_scope = crate::workspace_model::views::Scope::Channel(unpublished);
+            assert!(!app.local_view_scopes().contains(&channel_scope));
+
+            // Startup reconstructs the parked ownership from the closed
+            // catalog row and the channel still in the workspace snapshot.
+            let closed_project = ProjectState {
+                id: project,
+                repository: repository.clone(),
+                name: reopened.name.clone(),
+                kind: reopened.kind,
+                generation: 1,
+                existence: removed_existence("project removed by user"),
+            };
+            app.project_ui = State::for_workspace(&app.durable, &[closed_project]);
+            assert!(!app.local_view_scopes().contains(&channel_scope));
+
+            // A reopened repository gets a fresh local project ID. Recover
+            // against its authoritative row, with exactly the saved card.
+            let fresh = ProjectId::new();
+            app.sidebar_model.projects.push(SidebarProject::new(
+                fresh,
+                RepositoryId::new(),
+                reopened.name.clone(),
+                repository.clone(),
+                Vec::new(),
+                Vec::new(),
+            ));
+            drop(app.apply_workspace_model_update(ModelUpdate::Changed {
+                sequence: 12,
+                edit: ModelEdit::ReopenProject {
+                    repository: repository.clone(),
+                    name: reopened.name.clone(),
+                    kind: reopened.kind,
+                },
+                changes: EdgeChanges {
+                    identity: Some(identity),
+                    effects: EditEffects {
+                        projects: vec![reopened],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            }));
+            let recovered = app
+                .durable
+                .channels
+                .iter()
+                .find(|row| row.id == unpublished)
+                .unwrap();
+            assert_eq!(recovered.project_id, fresh);
+            assert!(recovered.cards.contains(&card));
+            assert!(recovered.cards.contains(&editor));
+            assert!(matches!(
+                &app.card_state(editor).unwrap().kind,
+                CardKind::Repository(view) if view.project == fresh
+            ));
+            assert!(matches!(
+                app.cards.get(&editor),
+                Some(CardRuntime::Repository(runtime)) if runtime.descriptor.project == fresh
+            ));
+            assert!(
+                std::iter::from_fn(|| publisher.try_recv().ok()).any(|request| {
+                    matches!(request.edit, ModelEdit::CreateChannel { id, .. } if id == unpublished)
+                })
+            );
+            assert!(app.durable.channels.iter().all(|row| row.id != registered));
         });
     }
 
@@ -4533,7 +4851,7 @@ pub(in crate::app) mod tests {
             Some("feature".into()),
         );
         let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
-        drop(app.close_shared_project(&repository));
+        drop(app.close_shared_project(&repository, &[]));
         let generation = app.project_ui.close_generation[&project];
         drop(app.handle_project_action(Action::ProjectSessionsClosed(
             project,
@@ -4594,7 +4912,7 @@ pub(in crate::app) mod tests {
             card,
             CardRuntime::Repository(Box::new(RepositoryRuntime::dirty_fixture(card))),
         );
-        drop(app.close_shared_project(&repository));
+        drop(app.close_shared_project(&repository, &[]));
         assert!(app.project_ui.closing.contains_key(&project));
         assert!(
             !app.project_ui.close_in_flight.contains(&project),
@@ -4639,7 +4957,7 @@ pub(in crate::app) mod tests {
             });
             drop(task);
             // Session closure may already have started before checkout acceptance.
-            drop(app.close_shared_project(&repository));
+            drop(app.close_shared_project(&repository, &[]));
             let generation = app.project_ui.close_generation[&project];
             let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
                 panic!("review");
