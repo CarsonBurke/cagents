@@ -5541,6 +5541,15 @@ mod tests {
             claude_configured_default_mode_in(recipe, Some(&homes), Some(&system))
         };
         assert_eq!(resolve(&recipe).as_deref(), Some("auto"));
+        for arguments in [
+            ["--setting-sources", ""],
+            ["--setting-sources", "project,local"],
+            ["--settings", "session-settings.json"],
+        ] {
+            let mut explicit = recipe.clone();
+            explicit.arguments = arguments.into_iter().map(str::to_owned).collect();
+            assert_eq!(resolve(&explicit), None, "{arguments:?}");
+        }
         for settings in [
             r#"{"theme":"dark"}"#,
             r#"{"permissions":{"defaultMode":"plan"}}"#,
@@ -6006,6 +6015,16 @@ fn claude_configured_default_mode_in(
 
     if claude_launch_variable(recipe, "CLAUDE_CODE_PERMISSION_MODE").is_some() {
         // An explicit environment choice outranks settings.
+        return None;
+    }
+    // Claude applies explicit settings and source selection itself. Pinning a
+    // permission mode would override them.
+    let options =
+        crate::agent_execution::permission::launched_options(Provider::Claude, &recipe.arguments)?;
+    if options
+        .iter()
+        .any(|(flag, _)| matches!(*flag, "--settings" | "--setting-sources"))
+    {
         return None;
     }
     let (user_home, root) = claude_launch_homes(recipe)?;
