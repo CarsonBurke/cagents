@@ -75,6 +75,7 @@ fn startup_failure(error: SetupError) -> ProtocolError {
         SetupError::Unavailable(message) => {
             ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, true)
         }
+        SetupError::Refused(error) => error,
     }
 }
 
