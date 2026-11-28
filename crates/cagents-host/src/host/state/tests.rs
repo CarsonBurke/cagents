@@ -76,17 +76,18 @@ fn startup_state_is_answered_while_startup_recovery_refuses_other_requests() {
             ServerResponse::StartupState(state) => state,
             response => panic!("unexpected startup state response: {response:?}"),
         };
-    let refused = || {
-        crate::host::client::process_request(&host, 0, ClientRequest::ChatCapacitySet { limit: 1 })
-            .unwrap_err()
-            .code
+    let assert_recovery_hold = || {
+        let request = ClientRequest::ChatCapacitySet { limit: 1 };
+        let refusal = crate::host::client::process_request(&host, 0, request).unwrap_err();
+        assert_eq!(refusal.code, ProtocolErrorCode::StartupRecoveryHeld);
+        assert!(!refusal.retryable);
     };
     assert_eq!(inspect(), StartupState::Ready);
 
     let custody = TerminalId::new();
     host.lock().unwrap().startup_custody.insert(custody);
     assert_eq!(inspect(), StartupState::Restoring { awaiting: 1 });
-    assert_eq!(refused(), ProtocolErrorCode::TerminalUnavailable);
+    assert_recovery_hold();
 
     let detail = "Upgrade restore retained original ownership: fixture restore failed";
     host.lock().unwrap().retain_startup_recovery(detail.into());
@@ -101,7 +102,7 @@ fn startup_state_is_answered_while_startup_recovery_refuses_other_requests() {
         .unwrap()
         .retain_startup_recovery("a later failure".into());
     assert_eq!(inspect(), retained);
-    assert_eq!(refused(), ProtocolErrorCode::TerminalUnavailable);
+    assert_recovery_hold();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
