@@ -632,14 +632,7 @@ fn select_repository_worktree(
             format!("Couldn't read the device checkout at {}: {error}", requested.display())
         }
     })?;
-    // Confirmed discard must stay in the checkout selected for the mutation
-    // lock, even if the user-facing link changes while the request waits.
-    // Preserve discard's validation of the original absolute path.
-    if let crate::repository::RepositoryRequest::Discard(discard) = request
-        && discard.worktree.is_absolute()
-    {
-        discard.worktree.clone_from(&worktree);
-    }
+    request.use_selected_worktree(&worktree);
     Ok(worktree)
 }
 
@@ -661,16 +654,28 @@ fn repository(mut request: crate::repository::RepositoryRequest) -> Result<Strin
             "The device's answer is too large to send. Run git in a terminal on the device instead."
         }
     };
-    let lock = request.mutates().then(|| mutation_lock(worktree));
+    let selected = request
+        .mutates()
+        .then(|| crate::fs_safety::Root::open(&worktree))
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let lock = selected.as_ref().map(|_| mutation_lock(worktree));
     let _guard = lock
         .as_ref()
         .map(|lock| lock.lock().unwrap_or_else(|poison| poison.into_inner()));
+    if let Some(selected) = &selected {
+        crate::repository::check_checkout_location(selected).map_err(|error| error.to_string())?;
+    }
     let cancellation = CancellationToken::new();
     let reply = if matches!(&request, crate::repository::RepositoryRequest::Push(_)) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
         let service =
             RepositoryService::new("git", std::sync::Arc::new(DevicePushExecutor { deadline }));
         request.run(&service, &cancellation)
+    } else if let crate::repository::RepositoryRequest::Discard(discard) = &request {
+        RepositoryService::system("git")
+            .discard_in(discard, selected.as_ref(), &cancellation)
+            .map(crate::repository::RepositoryReply::Mutation)
     } else {
         request.run(&RepositoryService::system("git"), &cancellation)
     }
@@ -1715,6 +1720,42 @@ mod tests {
         assert_eq!(outcome, MutationOutcome::Applied { paths: vec![path] });
         assert!(!original.join("draft.txt").exists());
         assert_eq!(fs::read(replacement.join("draft.txt")).unwrap(), b"draft\n");
+    }
+
+    #[test]
+    fn device_stage_keeps_the_checkout_selected_for_the_mutation_lock() {
+        use crate::repository::{PathSelection, RepoPath, RepositoryRequest, StageRequest};
+        use std::{fs, os::unix::fs::symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original");
+        let replacement = directory.path().join("replacement");
+        for checkout in [&original, &replacement] {
+            fs::create_dir(checkout).unwrap();
+            git_output(checkout, &["init", "-q"]);
+            fs::write(checkout.join("draft.txt"), b"draft\n").unwrap();
+        }
+        let alias = directory.path().join("checkout");
+        symlink("original", &alias).unwrap();
+        let mut request = RepositoryRequest::Stage(StageRequest {
+            worktree: alias.clone(),
+            selection: vec![PathSelection::new(RepoPath::parse("draft.txt").unwrap())],
+        });
+        let selected = select_repository_worktree(&mut request).unwrap();
+        assert_eq!(selected, original.canonicalize().unwrap());
+        fs::remove_file(&alias).unwrap();
+        symlink("replacement", &alias).unwrap();
+
+        request
+            .run(
+                &crate::repository::RepositoryService::system("git"),
+                &crate::repository::CancellationToken::new(),
+            )
+            .unwrap()
+            .into_mutation()
+            .unwrap();
+        assert_eq!(git_output(&original, &["ls-files"]), b"draft.txt\n");
+        assert!(git_output(&replacement, &["ls-files"]).is_empty());
     }
 
     #[test]

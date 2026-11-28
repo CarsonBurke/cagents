@@ -106,6 +106,30 @@ impl RepositoryRequest {
         )
     }
 
+    /// Use the physical checkout selected before waiting for the device lock.
+    #[cfg(feature = "host")]
+    pub(crate) fn use_selected_worktree(&mut self, selected: &Path) {
+        let worktree = match self {
+            Self::Stage(request) | Self::StageWithConflictMarkers(request) => &mut request.worktree,
+            Self::Unstage(request) => &mut request.worktree,
+            Self::ApplyIndexPatch(request) => &mut request.worktree,
+            // Preserve validation of the path the caller supplied.
+            Self::Discard(request) if request.worktree.is_absolute() => &mut request.worktree,
+            Self::Commit { request, .. } => &mut request.worktree,
+            Self::Push(request) => &mut request.worktree,
+            Self::Abort { worktree, .. }
+            | Self::Continue { worktree, .. }
+            | Self::Skip { worktree, .. } => worktree,
+            Self::Discard(_)
+            | Self::Snapshot { .. }
+            | Self::History(_)
+            | Self::CommitFiles { .. }
+            | Self::BranchComparison { .. }
+            | Self::Diff(_) => return,
+        };
+        *worktree = selected.to_path_buf();
+    }
+
     /// Answers the request with `service`, against the worktree it names.
     pub fn run<E: ProcessExecutor>(
         self,
