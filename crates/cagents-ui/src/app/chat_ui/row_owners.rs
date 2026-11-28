@@ -60,7 +60,10 @@ impl Owners {
                 continue;
             }
             let alias = self.aliases.remove(&old_address);
-            if known_timestamp_update(old, next) {
+            // A source-only publication can reuse the old allocation and
+            // be coalesced before this window sees it. Check installed
+            // endpoints as well as the reader's edge proof.
+            if same_copy_source(index) && known_timestamp_update(old, next) {
                 self.aliases.insert(
                     Arc::as_ptr(next) as usize,
                     Alias {

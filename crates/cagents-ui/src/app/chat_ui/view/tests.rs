@@ -10885,6 +10885,50 @@ fn retained_timestamp_action_is_scoped_to_its_unique_transcript_row() {
 }
 
 #[test]
+fn retained_timestamp_action_refuses_a_coalesced_copy_source_change() {
+    let item = chat::Item {
+        id: "source-change".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "One excerpt".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        started_at: Some(1_000),
+        at: Some(1_100),
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[item]);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.text_copy_sources.conversation = vec![Some(chat::TextCopySource {
+        cache: uuid::Uuid::new_v4(),
+        scope: chat::TextCopyScope::Conversation,
+        token: 1,
+        revision: 1,
+        bytes: 11,
+    })];
+    handle.publish_delta_snapshot_for_test(snapshot);
+    runtime.refresh();
+    let action = runtime.row_target(&runtime.snapshot.items[0]);
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.text_copy_sources.conversation[0]
+        .as_mut()
+        .unwrap()
+        .token = 2;
+    handle.publish_delta_snapshot_for_test(snapshot);
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    Arc::make_mut(&mut snapshot.items[0]).at = Some(1_200);
+    handle.publish_delta_snapshot_for_test(snapshot);
+    assert!(handle.known_timestamp_update(&runtime.snapshot.items[0], &handle.snapshot().items[0]));
+    runtime.refresh();
+    assert!(runtime.action_item(&action).is_none());
+}
+
+#[test]
 fn quiet_coordination_and_child_tool_rows_advance_only_on_elapsed_seconds() {
     let item = chat::Item {
         id: "quiet-call".into(),
