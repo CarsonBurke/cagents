@@ -793,7 +793,7 @@ fn an_edit_rebases_only_a_typed_precondition_refusal() {
         ),
     ] {
         let result = apply_delta_guarded::<()>(&mut registry, &edit, None, |_, _| Err(failure));
-        let refusal = result.err().expect("the edit was refused");
+        let refusal = result.expect_err("the edit was refused");
         assert_eq!(refusal.code, code);
         assert_eq!(refusal.message, Registry::VIEW_SOURCE_CONFLICT);
         assert_eq!(refusal.retryable, retryable);
