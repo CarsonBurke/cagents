@@ -103,6 +103,27 @@ struct SchemaVersion {
 /// A journal connection, with the notices it last decoded.
 pub(super) struct Journal(SqliteConnection, Option<Listed>);
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum OpenError {
+    #[error("{0}")]
+    Retryable(String),
+    #[error("{0}")]
+    Permanent(&'static str),
+}
+
+impl OpenError {
+    fn retryable(error: impl std::fmt::Display) -> Self {
+        Self::Retryable(error.to_string())
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Retryable(message) => message,
+            Self::Permanent(message) => message,
+        }
+    }
+}
+
 /// What `list` decoded at one revision of the database.
 struct Listed {
     revision: Revision,
@@ -129,33 +150,33 @@ pub(super) struct Admission {
 }
 
 impl Journal {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        drop(
-            crate::secure_file::open_private_append_file(path)
-                .map_err(|error| error.to_string())?,
-        );
+    pub fn open(path: &Path) -> Result<Self, OpenError> {
+        drop(crate::secure_file::open_private_append_file(path).map_err(OpenError::retryable)?);
         // A URI preserves non-UTF8 filesystem names and quotes SQLite's URI
         // metacharacters. A lossy display path could open a different database.
-        let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
-        let uri = url::Url::from_file_path(absolute)
-            .map_err(|()| "Notification journal path cannot be represented as a file URI")?;
+        let absolute = std::path::absolute(path).map_err(OpenError::retryable)?;
+        let uri = url::Url::from_file_path(absolute).map_err(|()| {
+            OpenError::Permanent("Notification journal path cannot be represented as a file URI")
+        })?;
         let mut connection =
-            SqliteConnection::establish(uri.as_str()).map_err(|error| error.to_string())?;
+            SqliteConnection::establish(uri.as_str()).map_err(OpenError::retryable)?;
         let version: SchemaVersion = diesel::sql_query("PRAGMA user_version")
             .get_result(&mut connection)
-            .map_err(|error| error.to_string())?;
+            .map_err(OpenError::retryable)?;
         if version.user_version > 3 {
-            return Err("Notification journal was created by a newer cagents version".into());
+            return Err(OpenError::Permanent(
+                "Notification journal was created by a newer cagents version",
+            ));
         }
         connection
             .batch_execute("PRAGMA busy_timeout=1000;")
-            .map_err(|error| error.to_string())?;
+            .map_err(OpenError::retryable)?;
         connection
             .batch_execute("PRAGMA journal_mode=WAL;")
-            .map_err(|error| error.to_string())?;
+            .map_err(OpenError::retryable)?;
         connection
             .batch_execute("PRAGMA synchronous=FULL;")
-            .map_err(|error| error.to_string())?;
+            .map_err(OpenError::retryable)?;
         connection.batch_execute("CREATE TABLE IF NOT EXISTS notices (
                 session TEXT PRIMARY KEY, id TEXT NOT NULL, event TEXT NOT NULL,
                 delivered INTEGER NOT NULL, acknowledged INTEGER NOT NULL,
@@ -179,7 +200,7 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS retained_attention_turns (
                 session TEXT PRIMARY KEY, actor TEXT NOT NULL, generation INTEGER NOT NULL,
                 outcome_through INTEGER NOT NULL);
-            PRAGMA user_version=3;").map_err(|error| error.to_string())?;
+            PRAGMA user_version=3;").map_err(OpenError::retryable)?;
         Ok(Self(connection, None))
     }
 
@@ -1027,7 +1048,7 @@ const LAST_REOPEN: Duration = Duration::from_secs(60);
 /// one replaced, or a full or briefly unavailable data directory.
 pub(super) struct Reopening {
     path: Option<PathBuf>,
-    journal: Result<Journal, String>,
+    journal: Result<Journal, OpenError>,
     next_attempt: Instant,
     delay: Duration,
 }
@@ -1038,7 +1059,9 @@ impl Reopening {
     pub(super) fn open(path: Option<PathBuf>, now: Instant) -> Self {
         let journal = path
             .as_deref()
-            .ok_or_else(|| "Notification data directory is unavailable".to_owned())
+            .ok_or(OpenError::Permanent(
+                "Notification data directory is unavailable",
+            ))
             .and_then(Journal::open);
         Self {
             path,
@@ -1048,13 +1071,17 @@ impl Reopening {
         }
     }
 
-    pub(super) fn journal(&mut self) -> Result<&mut Journal, &String> {
-        self.journal.as_mut().map_err(|error| &*error)
+    pub(super) fn journal(&mut self) -> Result<&mut Journal, &str> {
+        self.journal.as_mut().map_err(|error| error.message())
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.journal.is_ok()
     }
 
     /// Preserve work that reached an open journal but failed to write.
     pub(super) fn retry_failed_write(&mut self, error: String, now: Instant) -> Instant {
-        self.journal = Err(error);
+        self.journal = Err(OpenError::Retryable(error));
         self.delay = FIRST_REOPEN;
         self.next_attempt = now + self.delay;
         self.next_attempt
@@ -1062,14 +1089,14 @@ impl Reopening {
 
     /// Keep later broker writes fenced behind a failed ordered write.
     pub(super) fn suspend(&mut self, error: String, now: Instant) {
-        self.journal = Err(error);
+        self.journal = Err(OpenError::Retryable(error));
         self.next_attempt = now + self.delay;
         self.delay = (self.delay * 2).min(LAST_REOPEN);
     }
 
     /// Finish previously accepted settlement at shutdown, once.
-    pub(super) fn journal_for_shutdown(&mut self) -> Result<&mut Journal, &String> {
-        if self.journal.is_err()
+    pub(super) fn journal_for_shutdown(&mut self) -> Result<&mut Journal, &str> {
+        if self.retry_at().is_some()
             && let Some(path) = &self.path
         {
             self.journal = Journal::open(path);
@@ -1079,7 +1106,7 @@ impl Reopening {
 
     /// When a failed journal is next tried, if it can be.
     pub(super) fn retry_at(&self) -> Option<Instant> {
-        (self.journal.is_err() && self.path.is_some()).then_some(self.next_attempt)
+        matches!(self.journal, Err(OpenError::Retryable(_))).then_some(self.next_attempt)
     }
 
     /// Tries a failed journal again once its wait has passed, doubling the
@@ -1087,11 +1114,18 @@ impl Reopening {
     /// when this attempt opened it.
     pub(super) fn reopen_if_due(&mut self, now: Instant) -> Option<String> {
         let path = self.path.as_deref()?;
-        if self.journal.is_ok() || now < self.next_attempt {
+        if now < self.retry_at()? {
             return None;
         }
         match Journal::open(path) {
-            Ok(journal) => std::mem::replace(&mut self.journal, Ok(journal)).err(),
+            Ok(journal) => match std::mem::replace(&mut self.journal, Ok(journal)) {
+                Err(OpenError::Retryable(error)) => Some(error),
+                _ => unreachable!("a reopen deadline requires a retryable failure"),
+            },
+            Err(error @ OpenError::Permanent(_)) => {
+                self.journal = Err(error);
+                None
+            }
             // Keep the first error: it is the one the broker reported.
             Err(error) => {
                 tracing::debug!(%error, "the notification journal is still unavailable");
@@ -1268,6 +1302,37 @@ mod tests {
             None,
             "without a path nothing is retried"
         );
+    }
+
+    #[test]
+    fn an_incompatible_schema_disables_retries_even_at_shutdown() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("data");
+        let path = data.join("attention.sqlite3");
+        std::fs::write(&data, b"").unwrap();
+        let start = Instant::now();
+        let mut recovering = Reopening::open(Some(path.clone()), start);
+        let due = recovering.retry_at().unwrap();
+
+        std::fs::remove_file(&data).unwrap();
+        std::fs::create_dir(&data).unwrap();
+        let connection = Connection::open(&path).unwrap();
+        connection.pragma_update(None, "user_version", 4).unwrap();
+
+        let mut startup = Reopening::open(Some(path), start);
+        assert_eq!(recovering.reopen_if_due(due), None);
+        let diagnostic = "Notification journal was created by a newer cagents version";
+        for slot in [&mut startup, &mut recovering] {
+            assert_eq!(slot.journal().err(), Some(diagnostic));
+            assert_eq!(slot.retry_at(), None);
+        }
+
+        // If either path tries the file again, it can now open it.
+        connection.pragma_update(None, "user_version", 3).unwrap();
+        for slot in [&mut startup, &mut recovering] {
+            assert_eq!(slot.reopen_if_due(due + LAST_REOPEN), None);
+            assert_eq!(slot.journal_for_shutdown().err(), Some(diagnostic));
+        }
     }
 
     #[test]
@@ -2067,7 +2132,10 @@ mod tests {
             .execute_batch("PRAGMA user_version=4; CREATE TABLE future(value TEXT);")
             .unwrap();
         drop(connection);
-        assert!(Journal::open(&path).err().unwrap().contains("newer"));
+        assert!(matches!(
+            Journal::open(&path),
+            Err(OpenError::Permanent(message)) if message.contains("newer")
+        ));
         let connection = Connection::open(&path).unwrap();
         let version: u32 = connection
             .pragma_query_value(None, "user_version", |row| row.get(0))
