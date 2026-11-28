@@ -30,6 +30,22 @@ pub fn resolve(
     discover(&from)
 }
 
+/// Normalizes an absolute path whose final directory cannot be resolved.
+pub(crate) fn lexically_normal(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                normal.pop();
+            }
+            component => normal.push(component),
+        }
+    }
+    normal
+}
+
 /// Git projects use the common metadata directory; plain folders use their
 /// canonical directory. Only Git's specific no-repository answer permits the
 /// latter, and existing metadata must not be hidden by that fallback.

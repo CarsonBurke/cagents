@@ -8,7 +8,7 @@ use crate::{
     model::{ChannelId, WorktreeId},
     sidebar::ProjectCommand,
 };
-use std::cell::OnceCell;
+use std::{cell::OnceCell, collections::BTreeSet};
 
 #[derive(Debug, Clone)]
 struct AutomaticAttempt {
@@ -207,9 +207,19 @@ struct ProjectRemoval {
     repository: PathBuf,
     kind: ProjectKind,
     name: String,
-    worktrees: Vec<PathBuf>,
-    channels: usize,
-    project_sessions: ProjectSessionOwnership,
+    channels: BTreeSet<ChannelId>,
+    local_channels: BTreeSet<ChannelId>,
+    registry: uuid::Uuid,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProjectRemovalError {
+    ChannelsChanged {
+        registry: uuid::Uuid,
+        sequence: u64,
+        channels: Option<BTreeSet<ChannelId>>,
+    },
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -261,7 +271,7 @@ pub enum Action {
     RemovedProject {
         repository: PathBuf,
         request: uuid::Uuid,
-        result: Result<crate::workspace_model::delta::EditReceipt, String>,
+        result: Result<crate::workspace_model::delta::EditReceipt, ProjectRemovalError>,
     },
     AwaitClosedProject(ProjectId, u64),
     ProjectSessionsClosed(ProjectId, u64, Result<ProjectSessionClosure, String>),
@@ -559,7 +569,8 @@ impl Cagents {
             return Some("The project is no longer open.".into());
         };
         if self.project_ui.removing.contains_key(&row.repository)
-            || self.project_ui.closing.contains_key(&project)
+            || (self.project_ui.closing.contains_key(&project)
+                && !self.project_ui.close_failed.contains(&project))
         {
             return Some("Project removal is already in progress.".into());
         }
@@ -1376,23 +1387,12 @@ impl Cagents {
                             ));
                             return Task::none();
                         }
-                        let worktrees = project_worktree_roots(project);
-                        self.project_ui.remove_dialog = Some(ProjectRemoval {
-                            project: project_id,
-                            repository: project.repository.clone(),
-                            kind: project.kind,
-                            name: project.name.clone(),
-                            worktrees,
-                            channels: self
-                                .durable
-                                .channels
-                                .iter()
-                                .filter(|channel| channel.project_id == project_id)
-                                .count(),
-                            project_sessions: ProjectSessionOwnership::default(),
-                        });
-                        return iced::widget::operation::focus(self.project_ui.focus_target())
-                            .map(cosmic::Action::App);
+                        let channels = self
+                            .workspace_model
+                            .project_channels(&project.repository)
+                            .map(|channel| channel.id)
+                            .collect();
+                        return self.ask_project_removal(project_id, channels);
                     }
                     ProjectCommand::Reveal => {
                         self.project_ui.dialog = None;
@@ -1481,19 +1481,19 @@ impl Cagents {
                 return Task::none();
             }
             Action::ConfirmRemove => {
-                let Some(mut removal) = self.project_ui.remove_dialog.take() else {
+                let Some(removal) = self.project_ui.remove_dialog.take() else {
                     return Task::none();
                 };
-                if self
+                let Some(project) = self
                     .sidebar_model
                     .project(removal.project)
-                    .is_none_or(|project| project.repository != removal.repository)
-                {
+                    .filter(|project| project.repository == removal.repository)
+                else {
                     self.status = Some(TransientNotice::warning(
                         "The project changed. Try removing it again.",
                     ));
                     return self.project_dialog_closed();
-                }
+                };
                 if let Some(reason) = self.project_review_checkout_blocker(removal.project) {
                     self.status = Some(TransientNotice::warning(reason));
                     return self.project_dialog_closed();
@@ -1504,15 +1504,37 @@ impl Cagents {
                     ));
                     return self.project_dialog_closed();
                 }
+                if self.project_ui.closing.contains_key(&removal.project) {
+                    let retry = if self.project_ui.close_failed.remove(&removal.project) {
+                        self.project_ui
+                            .close_started
+                            .insert(removal.project, Instant::now());
+                        self.complete_closed_projects()
+                    } else {
+                        Task::none()
+                    };
+                    return Task::batch([retry, self.project_dialog_closed()]);
+                }
+                if self.workspace_model.identity != removal.registry
+                    || self.local_removal_channels(removal.project, &removal.channels)
+                        != removal.local_channels
+                {
+                    let channels = self
+                        .workspace_model
+                        .project_channels(&removal.repository)
+                        .map(|channel| channel.id)
+                        .collect();
+                    return self.ask_project_removal(removal.project, channels);
+                }
                 let repository = removal.repository.clone();
-                removal.project_sessions = self.project_session_ownership(removal.project);
+                let worktrees = project_worktree_roots(project);
                 self.project_ui.close_failed.remove(&removal.project);
                 self.project_ui
                     .close_started
                     .insert(removal.project, Instant::now());
                 self.project_ui
                     .removing
-                    .insert(repository.clone(), removal.worktrees.clone());
+                    .insert(repository.clone(), worktrees);
                 let request = uuid::Uuid::new_v4();
                 self.project_ui
                     .remove_requests
@@ -1521,7 +1543,7 @@ impl Cagents {
                     let result =
                         tokio::task::spawn_blocking(move || remove_project_from_cagents(&removal))
                             .await
-                            .map_err(|error| error.to_string())
+                            .map_err(|error| ProjectRemovalError::Failed(error.to_string()))
                             .and_then(|result| result);
                     Message::ProjectUi(Action::RemovedProject {
                         repository,
@@ -1588,18 +1610,50 @@ impl Cagents {
                     }
                     self.project_ui.remove_requests.remove(&repository);
                     self.project_ui.removing.remove(&repository);
-                    if let Some(project) = self
+                    let project = self
                         .sidebar_model
                         .projects
                         .iter()
                         .find(|project| project.repository == repository)
-                        .map(|project| project.id)
-                    {
+                        .map(|project| project.id);
+                    if let Some(project) = project {
                         self.project_ui.close_started.remove(&project);
                     }
-                    self.status = Some(TransientNotice::error(format!(
-                        "Could not remove project: {error}"
-                    )));
+                    match error {
+                        ProjectRemovalError::ChannelsChanged {
+                            registry,
+                            sequence,
+                            channels,
+                        } => {
+                            self.status = Some(TransientNotice::warning(
+                                "The project's channels changed. Review them before removing the project.",
+                            ));
+                            if let Some(project) = project
+                                && !self.modal_is_open()
+                                && (self.workspace_model.identity == registry
+                                    || self.workspace_model.identity.is_nil())
+                            {
+                                let channels = if self.workspace_model.sequence > sequence {
+                                    self.workspace_model.project(&repository).map(|_| {
+                                        self.workspace_model
+                                            .project_channels(&repository)
+                                            .map(|channel| channel.id)
+                                            .collect()
+                                    })
+                                } else {
+                                    channels
+                                };
+                                if let Some(channels) = channels {
+                                    return self.ask_project_removal(project, channels);
+                                }
+                            }
+                        }
+                        ProjectRemovalError::Failed(error) => {
+                            self.status = Some(TransientNotice::error(format!(
+                                "Could not remove project: {error}"
+                            )));
+                        }
+                    }
                 }
             },
             Action::DeviceRemovalChecked { check, answer } => {
@@ -2032,6 +2086,43 @@ impl Cagents {
             .then_some("That worktree is being deleted.")
     }
 
+    fn ask_project_removal(
+        &mut self,
+        id: ProjectId,
+        channels: BTreeSet<ChannelId>,
+    ) -> Task<Message> {
+        let Some(project) = self.sidebar_model.project(id) else {
+            return Task::none();
+        };
+        self.project_ui.remove_dialog = Some(ProjectRemoval {
+            project: id,
+            repository: project.repository.clone(),
+            kind: project.kind,
+            name: project.name.clone(),
+            local_channels: self.local_removal_channels(id, &channels),
+            channels,
+            registry: self.workspace_model.identity,
+        });
+        iced::widget::operation::focus(self.project_ui.focus_target()).map(cosmic::Action::App)
+    }
+
+    fn local_removal_channels(
+        &self,
+        project: ProjectId,
+        registered: &BTreeSet<ChannelId>,
+    ) -> BTreeSet<ChannelId> {
+        self.durable
+            .channels
+            .iter()
+            .filter(|channel| {
+                channel.project_id == project
+                    && !channel.shared
+                    && !registered.contains(&channel.id)
+            })
+            .map(|channel| channel.id)
+            .collect()
+    }
+
     /// Hands focus back to whatever the dialog covered.
     fn project_dialog_closed(&mut self) -> Task<Message> {
         let focus = self.nested_modal_focus_target().unwrap_or_else(|| {
@@ -2225,13 +2316,14 @@ impl Cagents {
 
     pub(super) fn project_dialog_view(&self) -> Option<Element<'_, Message>> {
         if let Some(removal) = &self.project_ui.remove_dialog {
-            let detail = if removal.channels == 0 {
+            let count = removal.channels.len() + removal.local_channels.len();
+            let detail = if count == 0 {
                 "No channels are attached to this project.".to_owned()
             } else {
                 format!(
                     "Its {} channel{} will be removed from every window.",
-                    removal.channels,
-                    if removal.channels == 1 { "" } else { "s" }
+                    count,
+                    if count == 1 { "" } else { "s" }
                 )
             };
             return Some(super::dialog_ui::confirmation_surface(
@@ -2743,26 +2835,45 @@ fn close_project_sessions(
     close_sessions_in_scope(&roots, Some(repository), ownership, cancellation)
 }
 
-/// The confirmation covers live and detached sessions in every listed
-/// worktree. Close those first; the shared project edit is the final step and
-/// leaves all Git files and worktree directories untouched.
+/// Admit the registry close before ending any sessions. The committed close
+/// drives the same checked teardown in every window, including this one.
 fn remove_project_from_cagents(
     removal: &ProjectRemoval,
-) -> Result<crate::workspace_model::delta::EditReceipt, String> {
-    close_project_sessions(
-        &removal.repository,
-        removal.kind,
-        removal.worktrees.clone(),
-        &removal.project_sessions,
-        None,
-    )?;
-    crate::terminal::connect_ready_daemon()
-        .map_err(|error| error.to_string())?
-        .client
-        .apply_workspace_edit(crate::workspace_model::ModelEdit::CloseProject {
-            repository: removal.repository.clone(),
-        })
-        .map_err(|error| error.to_string())
+) -> Result<crate::workspace_model::delta::EditReceipt, ProjectRemovalError> {
+    let failed =
+        |error: crate::control::ControlError| ProjectRemovalError::Failed(error.to_string());
+    let mut client = crate::terminal::connect_ready_daemon()
+        .map_err(|error| ProjectRemovalError::Failed(error.to_string()))?
+        .client;
+    if !removal.registry.is_nil()
+        && client.workspace_registry_identity().map_err(failed)? != removal.registry
+    {
+        return Err(ProjectRemovalError::Failed(
+            "The workspace registry changed. Try removing the project again.".into(),
+        ));
+    }
+    match client.apply_workspace_edit(crate::workspace_model::ModelEdit::CloseConfirmedProject {
+        repository: removal.repository.clone(),
+        channels: removal.channels.clone(),
+    }) {
+        Err(crate::control::ControlError::Remote {
+            code: crate::terminal::ipc::ProtocolErrorCode::ViewConflict,
+            ..
+        }) => {
+            let model = client.read_workspace_model().map_err(failed)?;
+            Err(ProjectRemovalError::ChannelsChanged {
+                registry: model.identity,
+                sequence: model.sequence,
+                channels: model.project(&removal.repository).map(|_| {
+                    model
+                        .project_channels(&removal.repository)
+                        .map(|channel| channel.id)
+                        .collect()
+                }),
+            })
+        }
+        result => result.map_err(failed),
+    }
 }
 
 /// Removes the worktree through Git once Git confirms it is the one the user
@@ -3191,6 +3302,68 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
+    fn project_removal_conflict_requires_a_fresh_confirmation_of_the_channel_ids() {
+        removal_callback_test(|| {
+            use crate::workspace_model::ModelChannel;
+
+            let (mut app, repository, identity, _) = removal_receipt_app();
+            let project = app.sidebar_model.projects.last().unwrap().id;
+            let confirmed = ChannelId::new();
+            let replacement = ChannelId::new();
+            let row = |id| ModelChannel {
+                id,
+                repository: repository.clone(),
+                title: "Review".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                checkout: None,
+            };
+            app.workspace_model.channels.push(row(confirmed));
+            drop(app.handle_project_action(Action::Command {
+                project_id: project,
+                worktree_id: None,
+                command: ProjectCommand::Remove,
+            }));
+            assert_eq!(
+                app.project_ui.remove_dialog.as_ref().unwrap().channels,
+                [confirmed].into()
+            );
+
+            // The count is unchanged, but the confirmation refers to the
+            // original channel. Do not update it from observation on confirm.
+            app.workspace_model.channels = vec![row(replacement)];
+            app.workspace_model.sequence += 1;
+            assert_eq!(
+                app.project_ui.remove_dialog.as_ref().unwrap().channels,
+                [confirmed].into()
+            );
+            drop(app.handle_project_action(Action::ConfirmRemove));
+            let request = app.project_ui.remove_requests[&repository];
+            assert!(app.project_ui.remove_dialog.is_none());
+
+            drop(app.handle_project_action(Action::RemovedProject {
+                repository: repository.clone(),
+                request,
+                result: Err(ProjectRemovalError::ChannelsChanged {
+                    registry: identity,
+                    sequence: app.workspace_model.sequence,
+                    channels: Some([replacement].into()),
+                }),
+            }));
+            assert_eq!(
+                app.project_ui.remove_dialog.as_ref().unwrap().channels,
+                [replacement].into()
+            );
+            assert!(app.workspace_model.project(&repository).is_some());
+            assert!(app.project_ui.closing.is_empty());
+            assert!(app.project_ui.removing.is_empty());
+            assert!(app.project_ui.remove_requests.is_empty());
+            drop(app.handle_project_action(Action::Dismiss));
+            assert!(app.project_ui.remove_dialog.is_none());
+        });
+    }
+
+    #[test]
     fn old_project_removal_callbacks_cannot_clear_a_newer_request() {
         removal_callback_test(|| {
             use crate::workspace_model::delta::{EditEffects, EditReceipt};
@@ -3218,7 +3391,7 @@ pub(in crate::app) mod tests {
             drop(app.handle_project_action(Action::RemovedProject {
                 repository: repository.clone(),
                 request: old,
-                result: Err("old refusal".into()),
+                result: Err(ProjectRemovalError::Failed("old refusal".into())),
             }));
             assert_eq!(
                 app.project_ui.remove_requests.get(&repository),
@@ -3229,7 +3402,7 @@ pub(in crate::app) mod tests {
             drop(app.handle_project_action(Action::RemovedProject {
                 repository: repository.clone(),
                 request: current,
-                result: Err("current refusal".into()),
+                result: Err(ProjectRemovalError::Failed("current refusal".into())),
             }));
             assert!(!app.project_ui.remove_requests.contains_key(&repository));
             assert!(!app.project_ui.removing.contains_key(&repository));
@@ -4374,9 +4547,9 @@ pub(in crate::app) mod tests {
                 repository: repository.clone(),
                 kind: Default::default(),
                 name: "repo".into(),
-                worktrees: vec![repository.clone(), linked.path.clone()],
-                channels: 0,
-                project_sessions: ProjectSessionOwnership::default(),
+                channels: BTreeSet::new(),
+                local_channels: BTreeSet::new(),
+                registry: app.workspace_model.identity,
             });
             drop(app.handle_project_action(Action::ConfirmRemove));
             assert!(!app.project_ui.removing.contains_key(&repository));

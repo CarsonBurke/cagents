@@ -301,7 +301,9 @@ fn dispatch(
 ) -> Result<CommandOutput, AppError> {
     match cli.command {
         TopCommand::Project { command } => execute_project_with(command, connect),
-        TopCommand::Channel { command } => execute_channel_with(command, connect),
+        TopCommand::Channel { command } => {
+            execute_channel_with(command, |mutation, _| connect(mutation))
+        }
         _ => panic!("not a legacy project/channel command"),
     }
 }
