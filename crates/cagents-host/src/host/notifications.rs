@@ -14,20 +14,23 @@ mod review_monitor;
 mod withdrawals;
 use journal::Journal;
 #[cfg(target_os = "macos")]
-use osascript::{Activation, PortalOwner, connect, remove, send, send_test};
+use osascript::{
+    Activation, PortalOwner, Poster as DesktopBackend, connect, remove, send, send_test,
+};
 #[cfg(target_os = "linux")]
-use portal::{Activation, PortalOwner, connect, remove, send, send_test};
+use portal::{Activation, Portal as DesktopBackend, PortalOwner, connect, remove, send, send_test};
 use review_monitor::ReviewMonitor;
 use withdrawals::Withdrawals;
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    path::PathBuf,
     sync::{Arc, Mutex, Weak},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc};
 use uuid::Uuid;
 
 use super::state::{ClientId, HostLock, SharedHost};
@@ -442,12 +445,15 @@ impl Handle {
         if pending.stopped || self.0.wake.is_closed() {
             return Err("Review reconciliation is unavailable".into());
         }
-        let slot = self
-            .0
-            .review_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "Review reconciliation is busy".to_owned())?;
+        let slot =
+            self.0
+                .review_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|error| match error {
+                    TryAcquireError::Closed => "Review reconciliation is unavailable".to_owned(),
+                    TryAcquireError::NoPermits => "Review reconciliation is busy".to_owned(),
+                })?;
         pending.review_updates.push_back(QueuedReviewUpdate {
             update,
             received_at: review_clock(),
@@ -859,6 +865,8 @@ impl Broker {
         }));
         let shared = Arc::downgrade(&handle.0);
         let host = Arc::downgrade(host);
+        let path = journal_path();
+        let broker_path = path.clone();
         let thread = thread::Builder::new()
             .name("cagentsd-notifications".into())
             .spawn(move || {
@@ -867,11 +875,19 @@ impl Broker {
                         .enable_all()
                         .build()
                         .map_err(|error| error.to_string())?;
-                    runtime.block_on(run(shared.clone(), host.clone(), receiver, application));
+                    runtime.block_on(run(
+                        shared.clone(),
+                        host.clone(),
+                        receiver,
+                        application,
+                        broker_path,
+                        preferences,
+                        connect,
+                    ));
                     Ok(())
                 });
             })?;
-        let mobile_relay = match (crate::mobile::notify::settings_path(), journal_path()) {
+        let mobile_relay = match (crate::mobile::notify::settings_path(), path) {
             (Some(settings), Some(journal)) => crate::mobile::pairing::AuthorizedKeys::of_user()
                 .and_then(|keys| mobile_relay::Worker::start(settings, journal, keys))
                 .map_err(|_| tracing::warn!("Mobile notification worker unavailable"))
@@ -1814,7 +1830,7 @@ impl JournalTestBridge {
             .any(|clear| clear.target == Target::Session(session) && clear.source_prefix.is_none())
     }
     pub(in crate::host) fn new(path: &std::path::Path) -> Result<(Handle, Self), String> {
-        let journal = Journal::open(path)?;
+        let journal = Journal::open(path).map_err(|error| error.to_string())?;
         let (wake, receiver) = mpsc::channel(1);
         let handle = Handle(Arc::new(Shared {
             pending: Mutex::default(),
@@ -1929,7 +1945,7 @@ impl JournalTestBridge {
     }
 }
 
-fn journal_path() -> Option<std::path::PathBuf> {
+fn journal_path() -> Option<PathBuf> {
     crate::instance::project_dirs().map(|dirs| dirs.data_dir().join("agent-attention.sqlite3"))
 }
 
@@ -1938,13 +1954,20 @@ async fn run(
     host: Weak<HostLock>,
     mut receiver: mpsc::Receiver<()>,
     application: crate::notifications::Application,
+    path: Option<PathBuf>,
+    load_settings: impl FnOnce() -> Result<Preferences, String>,
+    connect: impl AsyncFn(
+        Weak<Shared>,
+        crate::notifications::Application,
+        &mut Activation,
+    ) -> Result<DesktopBackend, String>,
 ) {
-    let mut store = journal::Reopening::open(journal_path(), Instant::now());
+    let mut store = journal::Reopening::open(path, Instant::now());
     // Work held while the journal is unavailable, applied before the next batch.
     let mut deferred = Pending::default();
     let mut predecessor_retry = None;
     let mut review_retry = None;
-    let settings = preferences();
+    let settings = load_settings();
     let settings_error = settings.as_ref().err().cloned();
     let mut policy = settings.unwrap_or_else(|_| Preferences {
         enabled: false,
@@ -1973,6 +1996,7 @@ async fn run(
         ..Default::default()
     };
     let mut review_monitor = ReviewMonitor::default();
+    let retrying = store.retry_at().is_some();
     match store.journal() {
         Ok(journal) => {
             if let Err(error) = restore(journal, &policy, &mut snapshot, &mut withdrawals) {
@@ -1995,12 +2019,22 @@ async fn run(
                 &mut withdrawals,
             );
         }
-        Err(error) => snapshot.diagnostic = Some(error.clone()),
+        Err(error) => {
+            if !retrying && let Some(shared) = shared.upgrade() {
+                shared.review_slots.close();
+            }
+            snapshot.diagnostic = Some(error.to_owned());
+        }
     }
     publish(&shared, &host, snapshot.clone());
     'broker: while wait_for_work(
         &mut receiver,
         store.retry_at().or_else(|| {
+            if !store.is_open() {
+                // Delivery and journal maintenance deadlines cannot advance
+                // while the journal is permanently unavailable.
+                return None;
+            }
             if proxy.is_none() {
                 if !withdrawals.is_empty() {
                     Some(next_attempt)
@@ -2096,13 +2130,26 @@ async fn run(
                 &mut automation_retry,
             );
         }
+        let retrying = store.retry_at().is_some();
         let journal = match store.journal() {
             Ok(journal) => journal,
             Err(error) => {
                 predecessor_retry = None;
-                let error = error.clone();
+                let error = error.to_owned();
+                if !retrying && let Some(shared) = shared.upgrade() {
+                    shared.review_slots.close();
+                }
+                if snapshot.diagnostic.as_deref() != Some(error.as_str()) {
+                    snapshot.diagnostic = Some(error.clone());
+                    publish(&shared, &host, snapshot.clone());
+                }
                 for (_, receipt) in pending.committed_events.drain(..) {
                     receipt.finish(Err(error.clone()));
+                }
+                if !retrying {
+                    for turn in pending.retained_turns.drain(..) {
+                        turn.receipt.finish(Err(error.clone()));
+                    }
                 }
                 // Without a journal there is no backlog to deliver, but the
                 // portal may be fine, so a test is still answered by the portal
@@ -2124,7 +2171,9 @@ async fn run(
                         answer_tests(&pending.tests, &outcome);
                     }
                 }
-                deferred = pending.deferred();
+                if retrying {
+                    deferred = pending.deferred();
+                }
                 continue;
             }
         };
@@ -2746,6 +2795,149 @@ mod tests {
                 kind: crate::notifications::Kind::Succeeded,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn broker_reopens_on_its_deadline_and_replays_deferred_work() {
+        check_broker_recovery(false).await;
+    }
+
+    #[tokio::test]
+    async fn broker_reapplies_preview_privacy_to_restored_notices() {
+        check_broker_recovery(true).await;
+    }
+
+    async fn check_broker_recovery(has_preview: bool) {
+        use std::{
+            future::{Future, poll_fn},
+            pin::pin,
+            task::Poll,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let recovered = root.path().join("recovered");
+        let data = root.path().join("data");
+        let path = data.join("attention.sqlite3");
+        let mut earlier = attention_event(TerminalId::new(), "earlier");
+        earlier.content = has_preview.then(|| crate::notifications::Content {
+            conversation: "Private conversation".into(),
+            preview: "Private response".into(),
+            request: None,
+        });
+        let restored = Journal::open(&recovered.join("attention.sqlite3"))
+            .unwrap()
+            .record(earlier, false)
+            .unwrap()
+            .unwrap();
+        std::fs::write(&data, b"").unwrap();
+
+        let (shared, receiver) = shared();
+        let handle = Handle(shared.clone());
+        let settings_error = "Fixture settings error";
+        let desktop_error = "Fixture desktop unavailable for preview withdrawal";
+        let settings = if has_preview {
+            Ok(Preferences {
+                enabled: false,
+                ..Default::default()
+            })
+        } else {
+            Err(settings_error.into())
+        };
+        let mut broker = pin!(run(
+            Arc::downgrade(&shared),
+            Weak::new(),
+            receiver,
+            Default::default(),
+            Some(path.clone()),
+            || settings,
+            async |_, _, _| Err(desktop_error.into()),
+        ));
+        assert!(futures_util::poll!(broker.as_mut()).is_pending());
+        let unavailable = handle.snapshot().diagnostic.unwrap();
+        assert_ne!(unavailable, settings_error);
+
+        let deferred = attention_event(TerminalId::new(), "deferred");
+        handle.record(deferred.clone());
+        let receipt = handle
+            .record_committed(attention_event(TerminalId::new(), "producer retries"))
+            .unwrap();
+        assert!(futures_util::poll!(broker.as_mut()).is_pending());
+        assert_eq!(receipt.try_recv().unwrap(), Err(unavailable));
+        assert!(handle.snapshot().notices.is_empty());
+
+        std::fs::remove_file(&data).unwrap();
+        std::fs::rename(recovered, data).unwrap();
+        // Only the broker's own timer can wake it after the directory recovers.
+        let snapshot = tokio::time::timeout(
+            Duration::from_secs(10),
+            poll_fn(|context| {
+                assert!(broker.as_mut().poll(context).is_pending());
+                let snapshot = handle.snapshot();
+                if snapshot.notices.is_empty() {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(snapshot)
+                }
+            }),
+        )
+        .await
+        .expect("journal recovery must wake the broker without a producer");
+        assert_eq!(snapshot.notices.len(), 2);
+        assert_eq!(snapshot.notices[0].event, deferred);
+        assert_eq!(snapshot.notices[1].id, restored.id);
+        assert_eq!(
+            snapshot.diagnostic.as_deref(),
+            Some(if has_preview {
+                desktop_error
+            } else {
+                settings_error
+            })
+        );
+        // The ordinary publication path also redacts previews in memory.
+        // Inspect the file to prove the reopen ran the durable privacy restore.
+        let notices = Journal::committed_notices(&path).unwrap();
+        assert!(notices.iter().all(|notice| notice.event.content.is_none()));
+
+        handle.change(|pending| pending.stopped = true);
+        assert!(futures_util::poll!(broker.as_mut()).is_ready());
+    }
+
+    #[tokio::test]
+    async fn broker_rejects_work_requiring_a_permanently_unavailable_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("attention.sqlite3");
+        let database = rusqlite::Connection::open(&path).unwrap();
+        database.pragma_update(None, "user_version", 4).unwrap();
+        drop(database);
+
+        let (shared, receiver) = shared();
+        let handle = Handle(shared.clone());
+        let review = || ReviewUpdate::Observed(VecDeque::new());
+        handle.enqueue_review_update(review()).unwrap();
+        let receipt = handle
+            .commit_retained_turn(TerminalId::new(), Uuid::new_v4(), 1, 1, BTreeSet::new())
+            .unwrap();
+        let mut broker = std::pin::pin!(run(
+            Arc::downgrade(&shared),
+            Weak::new(),
+            receiver,
+            Default::default(),
+            Some(path),
+            || Ok(Preferences::default()),
+            async |_, _, _| panic!("journal recovery must not access the desktop"),
+        ));
+        assert!(futures_util::poll!(broker.as_mut()).is_pending());
+        let error = handle.snapshot().diagnostic.unwrap();
+        assert!(error.contains("newer cagents version"));
+        assert_eq!(receipt.try_recv().unwrap(), Err(error));
+        assert_eq!(
+            handle.enqueue_review_update(review()),
+            Err("Review reconciliation is unavailable".into())
+        );
+        assert_eq!(shared.review_slots.available_permits(), MAX_REVIEW_UPDATES);
+
+        handle.change(|pending| pending.stopped = true);
+        assert!(futures_util::poll!(broker.as_mut()).is_ready());
     }
 
     #[test]
