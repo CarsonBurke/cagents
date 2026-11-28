@@ -776,11 +776,12 @@ impl TranscriptPruner {
                 ..TranscriptPruneReport::default()
             });
         }
-        let resident = resident().map_err(SessionError::ResidentTerminalsUnknown)?;
+        // Ask before reading the stores, but let their compatibility
+        // backfill finish even if the daemon cannot supply an inventory.
+        let resident = resident().map_err(SessionError::ResidentTerminalsUnknown);
         let mut owners = TranscriptOwners {
-            resident,
-            saved: HashSet::new(),
             every_window_read: true,
+            ..TranscriptOwners::default()
         };
         match window_databases() {
             Ok(paths) => {
@@ -788,7 +789,7 @@ impl TranscriptPruner {
                     if path == self.database_path {
                         continue;
                     }
-                    match crate::persistence::read_claimed_transcript_names(&path) {
+                    match crate::persistence::read_claimed_transcript_names_for_pruning(&path) {
                         Ok(claims) => owners.add_window(claims),
                         Err(error) => {
                             tracing::warn!(
@@ -810,6 +811,7 @@ impl TranscriptPruner {
                 owners.every_window_read = false;
             }
         }
+        owners.resident = resident?;
         Ok(self
             .store
             .prune_transcripts(listing, owners, TranscriptRetention::default())?)
