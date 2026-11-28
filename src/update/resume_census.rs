@@ -137,6 +137,12 @@ impl Capture {
         true
     }
 
+    pub(super) fn has_confirmed_text(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.details.exited_source.is_some() && !entry.details.queued_text.is_empty()
+        })
+    }
+
     pub(super) fn save(&self, state: &Path, job: &str) -> Result<(), UpdateError> {
         if !retention::canonical_id(job) {
             return Err(super::invalid("invalid update job identifier"));

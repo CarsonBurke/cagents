@@ -7,7 +7,7 @@ use crate::{
     account::scope::LaunchAccountScope,
     daemon::holder_registry::{OriginalRole, Record},
     host::model::{ArchivedHistory, NativeActorOwnership, NativeActorRetirement},
-    model::HostSessionProof,
+    model::{HostSessionProof, TerminalId},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
 
@@ -355,6 +355,25 @@ pub(super) fn inspect_resume_retirement_for_start(
     host: &SharedHost,
     source: &Session,
 ) -> Result<ResumeRetirement, SetupError> {
+    inspect_retirement(host, source, None)
+}
+
+/// Read only an attested final queue for this allocation. Keep the same
+/// retirement and ambiguity checks as ordinary Resume.
+pub(super) fn confirmed_retired_queue(
+    host: &SharedHost,
+    source: &Session,
+) -> Result<Option<crate::chat::ExitedQueue>, SetupError> {
+    Ok(inspect_retirement(host, source, Some(source.id))?
+        .verified()
+        .and_then(|retirement| retirement.confirmed_queue_for(source)))
+}
+
+fn inspect_retirement(
+    host: &SharedHost,
+    source: &Session,
+    pane: Option<TerminalId>,
+) -> Result<ResumeRetirement, SetupError> {
     if !matches!(
         source.native_continuity,
         crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
@@ -385,7 +404,7 @@ pub(super) fn inspect_resume_retirement_for_start(
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships_for_start(after, 128)?;
+            .native_actor_ownership_page(after, 128, pane)?;
         if page.is_empty() {
             // The census is keyed by actor, not pane. A historical retired
             // actor cannot hide a current owner of the same pane allocation.

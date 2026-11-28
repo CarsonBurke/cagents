@@ -586,13 +586,32 @@ impl Registry {
         after: Option<Uuid>,
         limit: usize,
     ) -> Result<Vec<NativeActorOwnership>, SetupError> {
+        self.native_actor_ownership_page(after, limit, None)
+    }
+
+    /// A text prefilter spares decoding other allocations' ownership rows.
+    /// The caller still checks the decoded allocation and exact receipt.
+    pub(in crate::host) fn native_actor_ownership_page(
+        &self,
+        after: Option<Uuid>,
+        limit: usize,
+        pane: Option<crate::model::TerminalId>,
+    ) -> Result<Vec<NativeActorOwnership>, SetupError> {
         if !(1..=128).contains(&limit) {
             return Err("Retained actor census page must contain between one and 128 rows".into());
         }
         let after = after.map(|id| id.to_string()).unwrap_or_default();
-        let mut statement=self.db.prepare("SELECT actor,ownership FROM native_actor_ownerships WHERE actor>?1 ORDER BY actor LIMIT ?2").map_err(read_error)?;
+        let pane = pane.map(|id| id.to_string());
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT actor,ownership FROM native_actor_ownerships
+             WHERE actor>?1 AND (?3 IS NULL OR instr(ownership, ?3) > 0)
+             ORDER BY actor LIMIT ?2",
+            )
+            .map_err(read_error)?;
         let rows = statement
-            .query_map(params![after, limit as i64], |row| {
+            .query_map(params![after, limit as i64, pane], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(read_error)?;

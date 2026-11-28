@@ -277,13 +277,9 @@ trait FloorSource {
         daemon: &impact::DaemonImpact,
         chat: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, UpdateError>;
-    fn retain_closed_queue(
-        &mut self,
-        _state: &Path,
-        _job: &UpdateJob,
-        _daemon: &impact::DaemonImpact,
-        _chat: &crate::chat::Session,
-    ) {
+    fn retain_closed_queue(&mut self, _chat: &crate::chat::Session) {}
+    fn final_queue_census(&self) -> Option<&super::resume_census::Capture> {
+        None
     }
     fn capture_record(
         &mut self,
@@ -353,6 +349,7 @@ struct NativeSource<'a, O> {
     preparation: Option<crate::upgrade::recovery::Preparation>,
     original_census: Option<crate::upgrade::recovery::Census>,
     resume_census: super::resume_census::Capture,
+    closed_queue_client: Option<(crate::chat::Session, source::Client)>,
 }
 
 impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSource
@@ -595,7 +592,8 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
         daemon: &impact::DaemonImpact,
         chat: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, UpdateError> {
-        let snapshot = source_client_for(daemon)?.close_chat(chat.clone())?;
+        let mut client = source_client_for(daemon)?;
+        let snapshot = client.close_chat(chat.clone())?;
         // Review can stay open across new turns. Use the transcript the
         // actual close acknowledged for this conversation.
         self.survivors.resume_points.remove(&chat.id);
@@ -603,24 +601,21 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
         {
             self.survivors.resume_points.insert(chat.id, point);
         }
+        if chat.launch.session_id.is_some() && self.resume_census.contains(chat.id) {
+            self.closed_queue_client = Some((chat, client));
+        }
         Ok(snapshot)
     }
-    fn retain_closed_queue(
-        &mut self,
-        state: &Path,
-        job: &UpdateJob,
-        daemon: &impact::DaemonImpact,
-        chat: &crate::chat::Session,
-    ) {
-        if chat.launch.session_id.is_some()
-            && self.resume_census.contains(chat.id)
-            && let Ok(mut client) = source_client_for(daemon)
-            && let Ok(Some(queue)) = client.read_exited_chat_queue(chat.clone())
-            && self.resume_census.confirm_exit(chat, &queue)
-            && let Err(error) = self.resume_census.save(state, &job.id)
+    fn retain_closed_queue(&mut self, chat: &crate::chat::Session) {
+        if let Some((closed, mut client)) = self.closed_queue_client.take()
+            && &closed == chat
+            && let Ok(Some(queue)) = client.read_exited_chat_queue(closed.clone())
         {
-            tracing::warn!(%error, "could not retain optional final update resume data");
+            self.resume_census.confirm_exit(&closed, &queue);
         }
+    }
+    fn final_queue_census(&self) -> Option<&super::resume_census::Capture> {
+        Some(&self.resume_census)
     }
     fn capture_record(
         &mut self,
@@ -782,6 +777,7 @@ pub(super) fn quiesce(
         preparation: None,
         original_census: None,
         resume_census: super::resume_census::Capture::new(),
+        closed_queue_client: None,
     };
     quiesce_source(state, job, confirmed, terminal, &mut source)
 }
@@ -874,6 +870,14 @@ fn quiesce_source(
         &mut service_stopped,
         &mut background_tasks,
     );
+    // Normal partial failures still publish the chats that already stopped.
+    // Finish their optional queue evidence before the worker records that result.
+    if let Some(census) = source.final_queue_census()
+        && census.has_confirmed_text()
+        && let Err(error) = census.save(state, &job.id)
+    {
+        tracing::warn!(%error, "could not retain optional final update resume data");
+    }
     result.map_err(|error| completed_error(error, &completed, service_stopped, background_tasks))
 }
 
@@ -1155,7 +1159,7 @@ fn quiesce_inner(
                 source.ended(completed, false, *background_tasks);
                 return Err(error);
             }
-            source.retain_closed_queue(state, job, daemon, &chat);
+            source.retain_closed_queue(&chat);
         }
         let current = source.observe()?;
         let daemon = current

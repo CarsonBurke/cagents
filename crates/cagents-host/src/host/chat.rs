@@ -4981,10 +4981,8 @@ fn completed_queue_page(
             Some((instance, handle)),
         )
     } else if retired_claude {
-        let bytes = retained_resume::inspect_resume_retirement(host, source)
-            .map_err(retryable_unavailable)?
-            .verified()
-            .and_then(|retirement| retirement.confirmed_queue_for(source))
+        let bytes = retained_resume::confirmed_retired_queue(host, source)
+            .map_err(|error| retryable_unavailable(error.to_string()))?
             .map(|queue| queue_transfer::encode(&queue))
             .transpose()?;
         (bytes, None)
