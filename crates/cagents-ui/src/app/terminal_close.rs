@@ -2758,7 +2758,10 @@ pub(in crate::app) mod tests {
             app.resume_ui.open = false;
             let before = crate::app::terminal_output_tests::projections();
             let message = if replaced {
-                Message::Frame(Instant::now())
+                Message::Viewport {
+                    generation: app.workspace_view_generation,
+                    event: WorkspaceViewportEvent::Resized(900.0),
+                }
             } else {
                 Message::ChatUi(chat_ui::Action::Tick)
             };
