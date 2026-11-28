@@ -72,7 +72,9 @@ fi
 mkdir -p "$out"
 printf 'archive\n' > "$out/cagents-0.2.4-x86_64-unknown-linux-gnu.tar.gz"
 if [[ -e $PREBUILD_FIXTURE/other-commit ]]; then ref=0000000000000000000000000000000000000000; fi
-printf '{"version": "0.2.4", "source_commit": "%s", "protocol": 9}\n' "$ref" > "$out/release-metadata.json"
+printf '{"version":"0.2.4","source_commit":"%s","protocol":9,"assets":{"cagents-0.2.4-x86_64-unknown-linux-gnu.tar.gz":{"size":8}}}\n' "$ref" > "$out/release-metadata.json"
+if [[ -e $PREBUILD_FIXTURE/missing-asset ]]; then rm "$out/cagents-0.2.4-x86_64-unknown-linux-gnu.tar.gz"; fi
+exit 0
 """
 
 
@@ -271,7 +273,7 @@ class Prebuild(unittest.TestCase):
         for sha in speculative:
             self.compiled(sha)
             self.assertEqual(self.run_once(keep=2), 0)
-        self.assertEqual([entry.name for entry in self.store.kept()], [speculative[-1], passing])
+        self.assertEqual([path.name for path, _ in self.store.kept()], [speculative[-1], passing])
         self.verdict(speculative[-1], False)
         self.assertEqual(self.run_once(keep=2), 0)
         self.assertEqual([build[0] for build in self.builds()], [passing, *speculative])
@@ -424,6 +426,69 @@ class Prebuild(unittest.TestCase):
         self.assertIn("does not name this commit", self.store.failure(self.first)["status"])
         self.assertFalse(self.store.bundle(self.first).exists())
         self.assertEqual(list(self.store.bundles.glob(".*.partial")), [])
+
+    def test_successful_builder_without_a_listed_asset_does_not_publish_a_bundle(self):
+        self.compiled(self.first)
+        (self.root / "missing-asset").touch()
+        self.assertEqual(self.run_once(), 0)
+        self.assertFalse(self.store.bundle(self.first).exists())
+        self.assertIn("missing release assets", self.store.failure(self.first)["status"])
+
+    def test_incomplete_cached_bundles_are_hidden_and_can_be_requested_again(self):
+        self.compiled(self.first)
+        self.assertEqual(self.run_once(), 0)
+        bundle = self.store.bundle(self.first)
+        archive = bundle / "dist/cagents-0.2.4-x86_64-unknown-linux-gnu.tar.gz"
+        receipt = bundle / "bundle.json"
+        arguments = [PROGRAM_PATH, "--repository", str(self.repository), "--store", str(self.store.root),
+                     "--sentinel-state", str(self.sentinel)]
+        for damage in ("missing", "truncated", "unreadable receipt"):
+            with self.subTest(damage=damage):
+                if damage == "missing":
+                    archive.unlink()
+                elif damage == "truncated":
+                    archive.write_bytes(b"short")
+                else:
+                    receipt.write_text("[")
+                with patch.object(sys, "argv", [*arguments, "status", "--json"]), \
+                        contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(prebuild.main(), 0)
+                self.assertEqual(json.loads(output.getvalue())["bundles"], [])
+                with patch.object(sys, "argv", [*arguments, "pin", self.first]):
+                    self.assertEqual(prebuild.main(), 1)
+                with patch.object(sys, "argv", [*arguments, "wait", self.first, "--timeout", "0"]):
+                    self.assertEqual(prebuild.main(), 124)
+                with patch.object(sys, "argv", [*arguments, "request", self.first]):
+                    self.assertEqual(prebuild.main(), 0)
+                self.assertEqual(self.store.requested(), [self.first])
+                self.assertEqual(self.run_once(), 0)
+                with patch.object(sys, "argv", [*arguments, "wait", self.first, "--timeout", "0"]):
+                    self.assertEqual(prebuild.main(), 0)
+                self.assertEqual(archive.read_bytes(), b"archive\n")
+        self.assertEqual([build[2] for build in self.builds()], ["1", "normal", "normal", "normal"])
+
+    def test_an_existing_pin_defers_repair_without_blocking_other_requests(self):
+        self.compiled(self.first)
+        self.assertEqual(self.run_once(), 0)
+        second = self.commit("another request")
+        bundle = self.store.bundle(self.first)
+        arguments = [PROGRAM_PATH, "--repository", str(self.repository), "--store", str(self.store.root),
+                     "--sentinel-state", str(self.sentinel)]
+        with patch.object(sys, "argv", [*arguments, "pin", self.first]):
+            self.assertEqual(prebuild.main(), 0)
+        (bundle / "dist/release-metadata.json").unlink()
+        for sha in (self.first, second):
+            with patch.object(sys, "argv", [*arguments, "request", sha]):
+                self.assertEqual(prebuild.main(), 0)
+        self.assertEqual(self.run_once(), 0)
+        self.assertTrue((bundle / "pinned").exists())
+        self.assertEqual(self.store.requested(), [self.first])
+        self.assertEqual([build[1] for build in self.builds()], [self.first, second])
+        with patch.object(sys, "argv", [*arguments, "unpin", self.first]):
+            self.assertEqual(prebuild.main(), 0)
+        self.assertEqual(self.run_once(), 0)
+        self.assertTrue(self.store.built(self.first))
+        self.assertEqual([build[1] for build in self.builds()], [self.first, second, self.first])
 
     def test_an_incomplete_bundle_a_crash_left_is_replaced_and_stale_cache_runs_cleared(self):
         self.compiled(self.first)
@@ -617,12 +682,11 @@ class Prebuild(unittest.TestCase):
     def test_only_a_bundle_of_the_targets_history_holds_off_starvation(self):
         old = self.old_commit("old", 3)
         side = self.commit("side")
+        self.compiled(side)
+        self.assertEqual(self.run_once(), 0)
+        self.assertTrue(self.store.built(side))
         self.git("reset", "-q", "--hard", old)
         self.compiled(old)
-        self.store.prepare()
-        (self.store.bundle(side)).mkdir()
-        (self.store.bundle(side) / "bundle.json").write_text(json.dumps(
-            {"sha": side, "version": "0.2.4", "protocol": 9, "built_at": time.time(), "bytes": 1}))
         self.assertEqual(self.run_once(), 0)
         self.assertEqual(self.builds()[-1][2:4], ["normal", "unbounded"])
 
@@ -728,13 +792,13 @@ class Prebuild(unittest.TestCase):
         pinned.touch()
         self.compiled(commits[-1])
         self.assertEqual(self.run_once(keep=2), 0)
-        self.assertEqual(sorted(path.name for path in self.store.kept()),
+        self.assertEqual(sorted(path.name for path, _ in self.store.kept()),
                          sorted([commits[0], commits[3], commits[4]]))
         # A pin lapses after a day.
         old = time.time() - prebuild.PIN_SECONDS - 1
         os.utime(pinned, (old, old))
         self.assertEqual(self.run_once(keep=2), 0)
-        self.assertEqual(sorted(path.name for path in self.store.kept()), sorted(commits[3:]))
+        self.assertEqual(sorted(path.name for path, _ in self.store.kept()), sorted(commits[3:]))
 
     def test_requests_build_in_order_and_one_already_bundled_is_not_requested(self):
         second = self.commit("second")
