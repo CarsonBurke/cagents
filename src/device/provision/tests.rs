@@ -402,7 +402,7 @@ fn the_device_shell_reports_its_installation() {
             .unwrap();
         write!(
             child.stdin.take().unwrap(),
-            "exe={}\nwanted={}\nmarker={STAGED_MARKER}\n{PROBE}",
+            "exe={}\nwanted={}\nmarker={STAGED_MARKER}\n{FIND_REMOTE_CLI}\n{PROBE}",
             quote(executable),
             quote(wanted)
         )
@@ -436,7 +436,11 @@ fn the_device_shell_reports_its_installation() {
             wanted_staged_beside: Some("0.2.4+local.old".into()),
         })
     );
-    // SSH commands often lack ~/.local/bin; the installer's tree is found anyway.
+    // The default executable can reach the same link with a restricted SSH PATH.
+    let installed = probe("cagents", system);
+    assert!(!installed.off_path);
+    assert_eq!(installed.installation, remote.installation);
+    fs::remove_file(bin.join("cagents")).unwrap();
     let off_path = probe("cagents", system);
     assert!(off_path.off_path);
     assert_eq!(off_path.installation, remote.installation);

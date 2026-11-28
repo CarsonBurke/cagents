@@ -30,8 +30,10 @@ pub struct Device {
     #[serde(default = "default_executable")]
     pub executable: String,
 }
+const DEFAULT_EXECUTABLE: &str = "cagents";
+
 fn default_executable() -> String {
-    "cagents".into()
+    DEFAULT_EXECUTABLE.into()
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -749,6 +751,32 @@ fn remote_executable(executable: &str) -> String {
         None => quote(executable),
     }
 }
+// Shared by the bridge and the install probe so they agree on whether the
+// selected executable can be reached over SSH.
+const FIND_REMOTE_CLI: &str = "find_cagents() { \
+    if executable=$(command -v \"$1\" 2>/dev/null); then \
+        printf '%s\\n' \"$executable\"; \
+    elif [ \"$1\" = cagents ] && [ -n \"$HOME\" ] && \
+        [ -f \"$HOME/.local/bin/cagents\" ] && [ -x \"$HOME/.local/bin/cagents\" ]; then \
+        printf '%s\\n' \"$HOME/.local/bin/cagents\"; \
+    else \
+        return 1; \
+    fi; \
+}";
+
+fn remote_cli_command(executable: &str, arguments: &str) -> String {
+    if executable == DEFAULT_EXECUTABLE {
+        // The remote user's shell may be fish or csh. Run the lookup in a
+        // non-interactive POSIX shell and keep the remote PATH precedence.
+        let script = format!(
+            "{FIND_REMOTE_CLI}; executable=$(find_cagents cagents) || executable=cagents; exec \"$executable\" \"$@\""
+        );
+        format!("/bin/sh -c {} cagents {arguments}", quote(&script))
+    } else {
+        format!("{} {arguments}", remote_executable(executable))
+    }
+}
+
 /// `ssh HOST EXECUTABLE ARGUMENTS` as a person would type it on this
 /// computer. The device's shell, not this one, must read `~/`, and this
 /// shell must not split or expand anything else, so those are quoted.
@@ -807,15 +835,12 @@ fn ssh(control: Option<&str>) -> Command {
 fn bridge_command(transport: &Transport, control: Option<&str>) -> Command {
     let mut command = ssh(control);
     command.args(["--", &transport.device.host]);
-    let policy = if transport.no_start {
-        " --no-start"
+    let arguments = if transport.no_start {
+        "--no-start daemon bridge"
     } else {
-        ""
+        "daemon bridge"
     };
-    command.arg(format!(
-        "{}{policy} daemon bridge",
-        remote_executable(&transport.device.executable)
-    ));
+    command.arg(remote_cli_command(&transport.device.executable, arguments));
     command
 }
 /// The control socket of one master, or `None` where SSH could not use it:
@@ -2190,7 +2215,7 @@ mod tests {
             Device {
                 name: "fixture".into(),
                 host: "fixture-host".into(),
-                executable: "cagents".into(),
+                executable: "/fixture/cagents".into(),
             },
             directory.path().to_path_buf(),
         );
@@ -2214,7 +2239,7 @@ mod tests {
         ready.unwrap();
         assert_eq!(
             command.last().unwrap(),
-            "'cagents' --no-start daemon bridge"
+            "'/fixture/cagents' --no-start daemon bridge"
         );
     }
 
@@ -2224,7 +2249,7 @@ mod tests {
         let context = ConnectionContext::new(Device {
             name: "fixture".into(),
             host: "must-not-connect".into(),
-            executable: "cagents".into(),
+            executable: "/fixture/cagents".into(),
         });
         let mut retained = Vec::new();
         for no_start in [false, true] {
@@ -2251,8 +2276,11 @@ mod tests {
                 .to_string_lossy()
                 .into_owned()
         };
-        assert_eq!(command(&retained[0]), "'cagents' daemon bridge");
-        assert_eq!(command(&retained[1]), "'cagents' --no-start daemon bridge");
+        assert_eq!(command(&retained[0]), "'/fixture/cagents' daemon bridge");
+        assert_eq!(
+            command(&retained[1]),
+            "'/fixture/cagents' --no-start daemon bridge"
+        );
         context.close();
         assert!(
             retained
@@ -2275,7 +2303,7 @@ mod tests {
             let context = ConnectionContext::new(Device {
                 name: "fixture".into(),
                 host: "must-not-connect".into(),
-                executable: "cagents".into(),
+                executable: "/fixture/cagents".into(),
             });
             let mut captured = Vec::new();
             for no_start in [false, true] {
@@ -2302,12 +2330,12 @@ mod tests {
             let command = bridge_command(&captured[1], None);
             assert_eq!(
                 command.get_args().last().unwrap(),
-                "'cagents' --no-start daemon bridge"
+                "'/fixture/cagents' --no-start daemon bridge"
             );
             let command = bridge_command(&captured[0], None);
             assert_eq!(
                 command.get_args().last().unwrap(),
-                "'cagents' daemon bridge"
+                "'/fixture/cagents' daemon bridge"
             );
             context.close();
             return;
@@ -3341,6 +3369,50 @@ mod tests {
         slots.pop();
         assert_eq!(Slot::acquire(&pool).0.index, 0);
     }
+    #[test]
+    fn default_remote_bridge_finds_the_installed_link_after_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("remote home");
+        let path = root.path().join("path");
+        let installed = home.join(".local/bin");
+        fs::create_dir(&path).unwrap();
+        fs::create_dir_all(&installed).unwrap();
+        let executable = |directory: &Path, body: &str| {
+            let target = directory.join("cagents");
+            fs::write(&target, body).unwrap();
+            fs::set_permissions(target, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        executable(&installed, "#!/bin/sh\nprintf 'installed %s\\n' \"$*\"\n");
+        let bridge = |configured: &str| {
+            Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &remote_cli_command(configured, "--no-start daemon bridge"),
+                ])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", &path)
+                .output()
+                .unwrap()
+        };
+        let found = bridge(DEFAULT_EXECUTABLE);
+        assert!(found.status.success(), "{found:?}");
+        assert_eq!(found.stdout, b"installed --no-start daemon bridge\n");
+        let missing = bridge("custom-cagents");
+        assert_eq!(missing.status.code(), Some(127));
+        assert!(missing.stdout.is_empty());
+
+        executable(
+            &path,
+            "#!/bin/sh\nprintf 'from PATH %s\\n' \"$*\"\nexit 127\n",
+        );
+        let selected = bridge(DEFAULT_EXECUTABLE);
+        assert_eq!(selected.status.code(), Some(127));
+        assert_eq!(selected.stdout, b"from PATH --no-start daemon bridge\n");
+    }
+
     #[test]
     fn remote_command_quotes_executable_and_rejects_options() {
         assert_eq!(quote("/home/a'b/cagents"), "'/home/a'\\''b/cagents'");
