@@ -1558,6 +1558,10 @@ const fn default_work_stale_after_days() -> u16 {
     crate::work::DEFAULT_STALE_AFTER_DAYS
 }
 
+const fn default_provider_cli_storage_limit_mib() -> u32 {
+    8192
+}
+
 const fn default_check_for_updates() -> bool {
     true
 }
@@ -1926,6 +1930,9 @@ pub struct AppSettings {
     /// Schedule updates for provider CLIs enrolled in this cagents instance.
     #[serde(default = "default_check_for_updates")]
     pub update_providers_automatically: bool,
+    /// Upper bound on published executables in a managed provider install.
+    #[serde(default = "default_provider_cli_storage_limit_mib")]
+    pub provider_cli_storage_limit_mib: u32,
     /// Days without activity after which a Work board card is stale. The
     /// daemon reads it from this file too; see `crate::work::stale_after_days`.
     #[serde(default = "default_work_stale_after_days")]
@@ -2055,6 +2062,7 @@ impl Default for AppSettings {
             resume_sessions_after_reboot: false,
             check_for_updates: default_check_for_updates(),
             update_providers_automatically: default_check_for_updates(),
+            provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
             work_stale_after_days: default_work_stale_after_days(),
             shortcut_defaults_revision: SHORTCUT_DEFAULTS_REVISION,
             preference_defaults_revision: PREFERENCE_DEFAULTS_REVISION,
@@ -3412,9 +3420,30 @@ fn save_unlocked(path: &Path, settings: &AppSettings) -> Result<(), SettingsErro
     Ok(())
 }
 
+/// Reads the storage limit from a single TOML snapshot. Legacy JSON predates
+/// this setting, so an absent TOML file supplies the default.
+pub(crate) fn provider_cli_storage_limit_mib(path: &Path) -> Result<u32, SettingsError> {
+    reject_symlink_components(path)?;
+    let read = validate_owned_directory(settings_parent(path)?)
+        .and_then(|()| crate::secure_file::open_owned_regular_file_readonly(path));
+    let mut file = match read {
+        Ok((file, _)) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(default_provider_cli_storage_limit_mib());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(parse_toml(&bytes)?.settings.provider_cli_storage_limit_mib)
+}
+
 fn load_toml(path: &Path) -> Result<Loaded, SettingsError> {
-    let bytes = read_private_file(path)?;
-    let document = std::str::from_utf8(&bytes)?;
+    parse_toml(&read_private_file(path)?)
+}
+
+fn parse_toml(bytes: &[u8]) -> Result<Loaded, SettingsError> {
+    let document = std::str::from_utf8(bytes)?;
     let settings = match toml::from_str::<SettingsHeader>(document)?.schema_version {
         LEGACY_SETTINGS_SCHEMA_VERSION => {
             AppSettings::from(toml::from_str::<V1TomlSettings>(document)?)

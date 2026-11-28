@@ -17,4 +17,13 @@ pub enum ProviderCommand {
         #[arg(value_parser = agents::parse_provider, value_name = "NAME")]
         provider: Provider,
     },
+    /// Show retained provider versions and private staging.
+    Storage {
+        /// Managed provider, such as claude.
+        #[arg(value_parser = agents::parse_provider, value_name = "NAME")]
+        provider: Provider,
+        /// Remove abandoned private staging.
+        #[arg(long)]
+        clean: bool,
+    },
 }

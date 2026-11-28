@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::Provider;
 
+pub mod claude_storage;
+
 #[cfg(feature = "host")]
 mod inspection;
 #[cfg(feature = "host")]
@@ -67,4 +69,23 @@ pub struct ProviderStatus {
     pub last_checked_at: Option<u64>,
     pub last_result: Option<ProviderUpdateResult>,
     pub error: Option<String>,
+}
+
+/// Storage for one provider installation. Each published version can have
+/// references that the daemon cannot enumerate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStorage {
+    #[serde(with = "crate::selected_file_path::required")]
+    pub root: PathBuf,
+    pub published: Vec<PublishedProviderVersion>,
+    pub limit_bytes: u64,
+    pub staging_directories: u64,
+    pub removed_staging_directories: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishedProviderVersion {
+    pub version: String,
+    pub bytes: u64,
+    pub selected: bool,
 }

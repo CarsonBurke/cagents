@@ -1,25 +1,107 @@
 use super::*;
-use cagents::account::provider_install::{ProviderStatus, ProviderUpdateResult};
+use cagents::{
+    account::provider_install::{
+        ProviderStatus, ProviderStorage, ProviderUpdateResult, claude_storage::Install,
+    },
+    agent::Provider,
+};
 
 pub(super) fn execute(command: ProviderCommand) -> Result<CommandOutput, AppError> {
-    let mut client = control_daemon_client()?;
-    client
-        .authenticate(Authority::from_environment())
-        .map_err(protocol_error)?;
+    let client = || -> Result<ControlClient, AppError> {
+        let mut client = control_daemon_client()?;
+        client
+            .authenticate(Authority::from_environment())
+            .map_err(protocol_error)?;
+        Ok(client)
+    };
     match command {
         ProviderCommand::Status => {
-            let providers = client.provider_status().map_err(protocol_error)?;
+            let providers = client()?.provider_status().map_err(protocol_error)?;
             output("provider.status", &providers)
         }
         ProviderCommand::Update { provider } => {
-            let providers = client.provider_update(provider).map_err(protocol_error)?;
+            let providers = client()?
+                .provider_update(provider)
+                .map_err(protocol_error)?;
             maintenance_output("provider.update", &providers)
         }
         ProviderCommand::Manage { provider } => {
-            let providers = client.provider_manage(provider).map_err(protocol_error)?;
+            let providers = client()?
+                .provider_manage(provider)
+                .map_err(protocol_error)?;
             maintenance_output("provider.manage", &providers)
         }
+        ProviderCommand::Storage { provider, clean } => storage(provider, clean),
     }
+}
+
+pub(super) fn storage(provider: Provider, clean: bool) -> Result<CommandOutput, AppError> {
+    let install = Install::discover()
+        .filter(|_| provider == Provider::Claude)
+        .ok_or_else(|| {
+            AppError::new(
+                "provider_storage",
+                "Managed storage is available for Claude Code",
+            )
+        })?;
+    let storage = install.inspect(clean).map_err(|error| {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            AppError::new(
+                "provider_storage_busy",
+                "A Claude Code update or cleanup is already running",
+            )
+        } else {
+            AppError::new("provider_storage", error)
+        }
+    })?;
+    storage_output(&storage)
+}
+
+fn storage_output(storage: &ProviderStorage) -> Result<CommandOutput, AppError> {
+    let bytes = storage
+        .published
+        .iter()
+        .fold(0_u64, |total, version| total.saturating_add(version.bytes));
+    let rows = storage
+        .published
+        .iter()
+        .map(|version| {
+            [
+                version.version.clone(),
+                version.bytes.to_string(),
+                if version.selected {
+                    "selected"
+                } else {
+                    "retained"
+                }
+                .into(),
+            ]
+        })
+        .collect();
+    let versions = format::table(
+        ["Version", "Bytes", "State"],
+        rows,
+        "No versions published.",
+    );
+    let mut human = format!(
+        "{}\n{bytes} published bytes of {} allowed\n{versions}\n{} abandoned staging directories\n",
+        storage.root.display(),
+        storage.limit_bytes,
+        storage.staging_directories,
+    );
+    if storage.removed_staging_directories != 0 {
+        human.push_str(&format!(
+            "Removed {} abandoned staging directories\n",
+            storage.removed_staging_directories,
+        ));
+    }
+    let data =
+        serde_json::to_value(storage).map_err(|error| AppError::new("provider_storage", error))?;
+    Ok(CommandOutput {
+        command: "provider.storage",
+        data,
+        human,
+    })
 }
 
 fn maintenance_output(
@@ -100,7 +182,7 @@ mod tests {
 
     #[test]
     fn maintenance_commands_require_a_provider() {
-        for command in ["manage", "update"] {
+        for command in ["manage", "update", "storage"] {
             assert!(Cli::try_parse_from(["cagents", "provider", command, "Claude"]).is_ok());
             assert!(Cli::try_parse_from(["cagents", "provider", command]).is_err());
             assert!(Cli::try_parse_from(["cagents", "provider", command, "unknown"]).is_err());

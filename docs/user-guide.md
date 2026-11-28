@@ -1346,8 +1346,19 @@ The daemon checks at startup and every four hours. Run
 `update_providers_automatically = false` in
 [`settings.toml`](configuration.md#settings-file) to turn off scheduled checks.
 Claude Code's channel, update opt-outs, and version limits also apply. Each
-new launch reads the selected version. Older versions stay on disk so that
-running sessions can keep opening their executable and resources.
+new launch reads the selected version. Published versions stay available to
+running sessions, saved launch recipes, and commands pinned to a version path.
+
+Run `cagents provider storage claude` on the device that holds the
+installation to see published versions and the storage limit. The command
+works with the daemon stopped. Add `--clean` to remove abandoned downloads
+and other private staging files. The daemon keeps every published path because launch recipes,
+shell scripts, and symlinks can refer to it outside this instance. Interrupted
+activation can leave a version published without making it the current one.
+
+A new version that would exceed the storage limit is deferred before the
+binary downloads. To allow more space, raise `provider_cli_storage_limit_mib`
+in [`settings.toml`](configuration.md#settings-file), then retry the update.
 
 Use the original installer or package manager for other provider installations,
 including your original Claude Code installation.

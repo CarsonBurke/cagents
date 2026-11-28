@@ -1,6 +1,5 @@
 //! Updates only installs enrolled into this instance's versioned storage.
 
-mod install;
 mod policy;
 mod release;
 
@@ -18,7 +17,11 @@ use crate::{
         cache::Cache,
         home::Homes,
         probe,
-        provider_install::{ProviderStatus, ProviderUpdateResult, read_version},
+        provider_install::{
+            ProviderStatus, ProviderUpdateResult,
+            claude_storage::{Candidate, Install, parse_version, storage_limit_bytes},
+            read_version,
+        },
         registry::Store,
     },
     agent::Provider,
@@ -26,9 +29,8 @@ use crate::{
 };
 
 use super::state::{HostLock, SharedHost};
-use install::{Install, Materialized};
 use policy::Policy;
-use release::{Source, parse_version};
+use release::Source;
 
 const INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 
@@ -121,9 +123,12 @@ async fn run(host: &SharedHost, provider: Provider, operation: Operation) -> Pro
         }
         Err(error) => return finish(status, failure(error)),
     };
-    let result = update(host, &install, path, operation, &mut status)
-        .await
-        .unwrap_or_else(failure);
+    let result = async {
+        install.clean_staging().map_err(detail)?;
+        update(host, &install, path, operation, &mut status).await
+    }
+    .await
+    .unwrap_or_else(failure);
     status = finish(status, result);
     if let Err(error) = install.save(&status) {
         tracing::warn!(%error, "could not record last Claude Code update check");
@@ -195,8 +200,21 @@ async fn update(
         ));
     }
 
-    let staged = source.stage(&version, stage.path()).await?;
-    let reported = read_version(Provider::Claude, &staged, path).await?;
+    let artifact = source.artifact(&version, stage.path()).await?;
+    let (executable, new_path) =
+        if let Some((binary, _)) = install.retained(&version).map_err(detail)? {
+            artifact.verify(&binary)?;
+            (binary, false)
+        } else {
+            if let Some(reason) = storage_pressure(install, artifact.size)? {
+                return Ok((Deferred, Some(reason)));
+            }
+            (
+                source.download(&version, stage.path(), &artifact).await?,
+                true,
+            )
+        };
+    let reported = read_version(Provider::Claude, &executable, path).await?;
     if reported != version.to_string() {
         return Err(format!("Claude Code {version} reported version {reported}"));
     }
@@ -216,10 +234,13 @@ async fn update(
             Some("The daemon's Claude Code launcher changed during the check".into()),
         ));
     }
-    let mut binary = install
-        .materialize(stage.path(), &staged, &version)
+    if new_path && let Some(reason) = storage_pressure(install, artifact.size)? {
+        return Ok((Deferred, Some(reason)));
+    }
+    let binary = install
+        .prepare_candidate(&version, new_path.then_some(executable))
         .map_err(detail)?;
-    activate(host, install, stage.path(), &mut binary, operation)?;
+    activate(host, install, stage.path(), &binary, operation)?;
 
     *status = install.status(binary.path.clone());
     let detail = ensure_catalog(host, install, path, &reported).await;
@@ -245,7 +266,7 @@ fn activate(
     host: &SharedHost,
     install: &Install,
     stage: &Path,
-    binary: &mut Materialized,
+    binary: &Candidate,
     operation: Operation,
 ) -> Result<(), String> {
     let gate = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate);
@@ -360,6 +381,20 @@ pub(super) async fn inspect_managed(
         tracing::warn!(%error, "could not read the last Claude Code update check");
     }
     Some(status)
+}
+
+fn storage_pressure(install: &Install, candidate_bytes: u64) -> Result<Option<String>, String> {
+    let limit = storage_limit_bytes().map_err(detail)?;
+    let retained = install
+        .published()
+        .map_err(detail)?
+        .iter()
+        .fold(0_u64, |total, version| total.saturating_add(version.bytes));
+    Ok((candidate_bytes > limit.saturating_sub(retained)).then(|| {
+        format!(
+            "Managed Claude Code has {retained} published bytes. This version needs {candidate_bytes} more and would exceed the {limit}-byte limit. Raise provider_cli_storage_limit_mib in settings.toml to allow more space"
+        )
+    }))
 }
 
 fn automatic_enabled() -> bool {

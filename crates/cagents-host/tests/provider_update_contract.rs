@@ -13,21 +13,34 @@ use cagents::{
     account::{
         cache::Cache,
         probe::login_path::ADOPTED_ENV,
-        provider_install::{ProviderInstallMethod, ProviderStatus, ProviderUpdateResult},
+        provider_install::{
+            ProviderInstallMethod, ProviderStatus, ProviderStorage, ProviderUpdateResult,
+        },
     },
     agent::Provider,
+    agent_execution::AUTHORITY_ENV,
     control::ControlClient,
     instance::{RUNTIME_SUBDIRECTORY, STORAGE_NAME},
-    process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
-    terminal_ipc::{SOCKET_FILE_NAME, StartupState},
+    model::{
+        CardId, CardKind, CardState, Existence, LaunchRecipe, TerminalId, WorkspaceState,
+        current_boot_id,
+    },
+    persistence::{SnapshotBase, StateStore},
+    process::{
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
+    },
+    settings::{self, AppSettings},
+    terminal::TerminalSpawnOptions,
+    terminal_ipc::{SOCKET_FILE_NAME, StartupState, TerminalDescriptor},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     fs,
     io::Write,
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -56,7 +69,9 @@ case "$request" in
         done
         test -f "$releases/proceed"
         request=2.0.0/claude ;;
-    */linux-*/claude) request=${request%%/*}/claude ;;
+    */linux-*/claude)
+        request=${request%%/*}/claude
+        : > "$releases/$request.downloaded" ;;
     *) exit 90 ;;
 esac
 /bin/cp -- "$releases/$request" "$output"
@@ -124,11 +139,7 @@ impl Fixture {
         }
         let config = fixture.path("config").join(STORAGE_NAME);
         fs::DirBuilder::new().mode(0o700).create(&config).unwrap();
-        fs::write(
-            config.join("settings.toml"),
-            "update_providers_automatically = false\n",
-        )
-        .unwrap();
+        fixture.settings(AppSettings::default().provider_cli_storage_limit_mib);
         executable(&fixture.path("bin/curl"), CURL);
         executable(
             &fixture.path("bin/gpgv"),
@@ -218,21 +229,41 @@ impl Fixture {
         ControlClient::connect(&self.socket()).unwrap()
     }
 
-    fn maintain(&self, operation: Operation) -> ProviderStatus {
-        let operation = match operation {
-            Operation::Manage => "manage",
-            Operation::Update => "update",
+    fn settings(&self, limit_mib: u32) {
+        let settings = AppSettings {
+            update_providers_automatically: false,
+            provider_cli_storage_limit_mib: limit_mib,
+            ..AppSettings::default()
         };
+        settings::save(
+            self.path("config").join(STORAGE_NAME).join("settings.toml"),
+            &settings,
+        )
+        .unwrap();
+    }
+
+    fn storage(&self, clean: bool) -> Result<ProviderStorage, Value> {
+        let mut args = vec!["storage", "claude"];
+        if clean {
+            args.push("--clean");
+        }
+        let output = self.cli(&args);
+        if output.exit_code != Some(0) {
+            let response: Value = serde_json::from_slice(&output.stderr).unwrap();
+            return Err(response["error"].clone());
+        }
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        Ok(serde_json::from_value(response["data"].clone()).unwrap())
+    }
+
+    fn cli(&self, args: &[&str]) -> ProcessOutput {
+        self.cli_as("local", None, args)
+    }
+
+    fn cli_as(&self, device: &str, authority_marker: Option<&str>, args: &[&str]) -> ProcessOutput {
         let mut command = CommandSpec::new(cli::cagents())
-            .args([
-                "--device",
-                "local",
-                "--no-start",
-                "--json",
-                "provider",
-                operation,
-                "claude",
-            ])
+            .args(["--device", device, "--no-start", "--json", "provider"])
+            .args(args.iter().copied())
             .cwd(self.0.path())
             .timeout(Duration::from_secs(35))
             .output_limits(64 * 1024, 64 * 1024);
@@ -242,9 +273,20 @@ impl Fixture {
         for (name, value) in self.environment() {
             command = command.env(name, value);
         }
-        let output = SystemProcessExecutor
+        if let Some(marker) = authority_marker {
+            command = command.env(marker, "fixture-hosted");
+        }
+        SystemProcessExecutor
             .execute(&command, &CancellationToken::new())
-            .unwrap();
+            .unwrap()
+    }
+
+    fn maintain(&self, operation: Operation) -> ProviderStatus {
+        let operation = match operation {
+            Operation::Manage => "manage",
+            Operation::Update => "update",
+        };
+        let output = self.cli(&[operation, "claude"]);
         let response: Value = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)));
         let status: ProviderStatus =
@@ -269,14 +311,23 @@ impl Fixture {
     }
 
     fn expose(&self, version: &str, reported_version: &str) {
+        self.expose_with_padding(version, reported_version, 0);
+    }
+
+    fn expose_with_padding(&self, version: &str, reported_version: &str, padding: usize) {
         let source = self.path("releases");
         let release = source.join(version);
         fs::create_dir(&release).unwrap();
-        let binary = CLAUDE.replacen(
+        let mut binary = CLAUDE.replacen(
             "set -eu\n",
             &format!("set -eu\nversion={reported_version}\n"),
             1,
         );
+        if padding != 0 {
+            binary.push('#');
+            binary.push_str(&"x".repeat(padding));
+            binary.push('\n');
+        }
         fs::write(release.join("claude"), &binary).unwrap();
         fs::write(release.join("manifest.json.sig"), "test signature\n").unwrap();
         let artifact = json!({"binary": "claude", "checksum": format!("{:x}", Sha256::digest(binary.as_bytes())), "size": binary.len()});
@@ -378,6 +429,12 @@ fn the_daemon_keeps_running_claude_versions_and_preserves_update_failures() {
             Some(Deferred)
         );
         assert_eq!(fixture.status(), managed);
+        for clean in [false, true] {
+            assert_eq!(
+                fixture.storage(clean).unwrap_err()["kind"],
+                "provider_storage_busy"
+            );
+        }
         let settings = fixture.path("home/.claude/settings.json");
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
         fs::write(&settings, r#"{"requiredMaximumVersion":"1.0.0"}"#).unwrap();
@@ -476,4 +533,246 @@ fn the_daemon_keeps_running_claude_versions_and_preserves_update_failures() {
     );
     assert_eq!(fixture.status().version.as_deref(), Some("5.0.0"));
     assert_eq!(fixture.catalog_id(), "fixture-5.0.0");
+}
+
+#[test]
+fn hosted_provider_storage_inspection_leaves_settings_and_installation_untouched() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let config = fixture.path("config").join(STORAGE_NAME);
+    let toml = config.join("settings.toml");
+    let config_lock = config.join("settings.toml.lock");
+    fs::remove_file(&toml).unwrap();
+    fs::remove_file(&config_lock).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o750)).unwrap();
+    let legacy = config.join("settings.json");
+    let legacy_contents = br#"{"terminal_font_size":18.0,"default_column_fraction":0.65}"#;
+    fs::write(&legacy, legacy_contents).unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let inspect = || {
+        let output = fixture.cli_as("local", Some(AUTHORITY_ENV), &["storage", "claude"]);
+        assert_eq!(
+            output.exit_code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        serde_json::from_value::<ProviderStorage>(response["data"].clone()).unwrap()
+    };
+    let stamp = |path: &Path| {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        (metadata.mode(), metadata.ctime(), metadata.ctime_nsec())
+    };
+    let config_before = stamp(&config);
+    let legacy_before = stamp(&legacy);
+    let storage = inspect();
+    assert!(storage.published.is_empty());
+    assert_eq!(
+        storage.limit_bytes,
+        u64::from(AppSettings::default().provider_cli_storage_limit_mib) * 1024 * 1024
+    );
+    assert!(!fixture.install().exists());
+    assert!(!fixture.socket().exists());
+    assert_eq!(fs::read(&legacy).unwrap(), legacy_contents);
+    assert_eq!(stamp(&legacy), legacy_before);
+    assert_eq!(stamp(&config), config_before);
+    assert!(!toml.exists() && !config_lock.exists());
+
+    let install = fixture.install();
+    let stage = install.join(".stage-Ab1cd2");
+    fs::create_dir_all(&stage).unwrap();
+    fs::set_permissions(&install, fs::Permissions::from_mode(0o750)).unwrap();
+    let install_before = stamp(&install);
+    let update_lock = install.join("update.lock");
+    assert_eq!(inspect().staging_directories, 1);
+    assert!(!update_lock.exists());
+    assert_eq!(stamp(&install), install_before);
+    assert_eq!(stamp(&legacy), legacy_before);
+    assert!(!toml.exists() && !config_lock.exists());
+
+    fixture.settings(3);
+    fs::remove_file(&config_lock).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(&toml, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::write(&update_lock, b"existing update lock").unwrap();
+    fs::set_permissions(&update_lock, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = [&config, &toml, &install, &update_lock].map(|path| stamp(path));
+    assert_eq!(inspect().limit_bytes, 3 * 1024 * 1024);
+    assert_eq!(
+        [&config, &toml, &install, &update_lock].map(|path| stamp(path)),
+        before
+    );
+    assert_eq!(fs::read(&update_lock).unwrap(), b"existing update lock");
+    assert!(!config_lock.exists() && !fixture.socket().exists());
+    assert!(stage.is_dir());
+}
+
+#[test]
+fn cleanup_keeps_saved_recipes_launches_and_external_pins_at_capacity() {
+    use ProviderUpdateResult::{Deferred, Updated};
+
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    assert!(fixture.storage(false).unwrap().published.is_empty());
+    assert!(!fixture.socket().exists());
+    fixture.expose("1.0.0", "1.0.0");
+    fs::write(fixture.path("use-managed-bin"), "").unwrap();
+    let daemon = fixture.start();
+    assert_eq!(
+        fixture.maintain(Operation::Manage).last_result,
+        Some(Updated)
+    );
+
+    let first = fixture.install().join("versions/1.0.0/claude");
+    let pin = fixture.path("user-supported-pin");
+    symlink(&first, &pin).unwrap();
+    // The launcher can resolve the old selector before cleanup and call exec
+    // afterward. Hold its resolved value across activation and restart.
+    let resolved = fs::read_link(fixture.install().join("bin/.claude-executable")).unwrap();
+    assert_eq!(resolved, first);
+
+    let saved_ready = fixture.path("saved-recipe-running");
+    let card = CardState {
+        id: CardId::new(),
+        generation: 0,
+        title: "Saved provider pin".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Terminal(
+            TerminalDescriptor::relaunchable(
+                TerminalId::new(),
+                LaunchRecipe {
+                    program: first.to_str().unwrap().into(),
+                    arguments: vec!["hold".into(), saved_ready.to_str().unwrap().into()],
+                    working_directory: fixture.0.path().into(),
+                    environment: [("DISABLE_UPDATES".into(), "1".into())].into(),
+                    unset_environment: Default::default(),
+                },
+                None,
+            )
+            .session,
+        ),
+    };
+    let mut workspace = WorkspaceState::default();
+    workspace.cards.push(card);
+    let database = fixture.path("state/window.sqlite3");
+    let boot = current_boot_id().unwrap();
+    let store = StateStore::open(&database, boot.clone()).unwrap();
+    store
+        .save_workspace(
+            &workspace,
+            SnapshotBase {
+                workspace: 0,
+                cards: &BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    fixture.expose_with_padding("3.0.0", "3.0.0", 600 * 1024);
+    assert_eq!(
+        fixture.maintain(Operation::Update).last_result,
+        Some(Updated)
+    );
+    let abandoned = fixture.install().join(".stage-Abcd12");
+    fs::DirBuilder::new()
+        .mode(0o755)
+        .create(&abandoned)
+        .unwrap();
+    fs::write(abandoned.join("claude"), "partial download").unwrap();
+    symlink(&first, abandoned.join("previous-selection")).unwrap();
+    let cleanup = ["storage", "claude", "--clean"];
+    for marker in [
+        AUTHORITY_ENV,
+        "CAGENTS_AGENT_TOKEN",
+        "CAGENTS_SESSION_TOKEN",
+    ] {
+        let output = fixture.cli_as("local", Some(marker), &cleanup);
+        let refusal: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(output.exit_code, Some(1));
+        assert_eq!(refusal["error"]["kind"], "permission_denied");
+        assert!(abandoned.join("claude").is_file());
+    }
+    let output = fixture.cli_as("fixture-remote-device", None, &cleanup);
+    let refusal: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(output.exit_code, Some(1));
+    assert_eq!(refusal["error"]["kind"], "daemon_local_only");
+    assert!(abandoned.join("claude").is_file());
+
+    let other = fixture.install().join(".stage-not-a-candidate");
+    fs::create_dir(&other).unwrap();
+    drop(daemon);
+
+    let _daemon = fixture.start();
+    let before = fixture.storage(false).unwrap();
+    assert_eq!(before.staging_directories, 1);
+    assert_eq!(before.removed_staging_directories, 0);
+    assert_eq!(
+        before
+            .published
+            .iter()
+            .map(|version| (version.version.as_str(), version.selected))
+            .collect::<Vec<_>>(),
+        [("1.0.0", false), ("3.0.0", true)]
+    );
+    let after = fixture.storage(true).unwrap();
+    assert_eq!(after.published, before.published);
+    assert_eq!(after.staging_directories, 0);
+    assert_eq!(after.removed_staging_directories, 1);
+    assert!(!abandoned.exists());
+    assert!(other.is_dir());
+
+    for executable in [pin, resolved] {
+        assert_eq!(
+            Command::new(executable)
+                .arg("--version")
+                .output()
+                .unwrap()
+                .stdout,
+            b"1.0.0 (Claude Code)\n"
+        );
+    }
+    let store = StateStore::open(&database, boot).unwrap();
+    let workspace = store.load_workspace(workspace.id, None).unwrap().unwrap();
+    let CardKind::Terminal(saved) = &workspace.cards[0].kind else {
+        panic!("saved fixture lost its recipe")
+    };
+    let mut client = fixture.observer();
+    client
+        .spawn(saved.clone(), TerminalSpawnOptions::default())
+        .unwrap();
+    until(
+        || saved_ready.is_file(),
+        "pinned terminal restored from disk",
+    );
+    client.write(saved.id, b"proceed\n".to_vec()).unwrap();
+
+    fixture.settings(1);
+    fixture.expose_with_padding("4.0.0", "4.0.0", 600 * 1024);
+    let deferred = fixture.maintain(Operation::Update);
+    assert_eq!(deferred.last_result, Some(Deferred));
+    assert_eq!(deferred.version.as_deref(), Some("3.0.0"));
+    assert!(
+        deferred
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("provider_cli_storage_limit_mib")
+    );
+    assert_eq!(fixture.status(), deferred);
+    assert!(!fixture.path("releases/4.0.0/claude.downloaded").exists());
+    assert!(first.is_file());
+
+    fixture.settings(2);
+    assert_eq!(
+        fixture.maintain(Operation::Update).last_result,
+        Some(Updated)
+    );
+    assert!(fixture.path("releases/4.0.0/claude.downloaded").exists());
 }
