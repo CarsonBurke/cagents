@@ -1,10 +1,11 @@
 //! A snapshot says what the registry holds, not what anyone closed. These
-//! regressions drive the whole first send through whole-model updates that
-//! say nothing about the new pane, in every shape they arrive in.
+//! regressions drive the first send through registry reads, scoped receipts,
+//! and deletion edges while the new pane's publication is still in flight.
 use super::*;
-use crate::app::workspace_model_sync::ModelUpdate;
+use crate::app::workspace_model_sync::{ModelUpdate, test_server};
 use crate::workspace_model::{
     ModelChannel, ModelEdit, WorkspaceModel,
+    delta::{EditEffects, EditReceipt, ViewRevision},
     views::{Change, Pane, Scope, View},
 };
 
@@ -315,38 +316,17 @@ fn unrelated_model_changes_never_close_a_first_send_that_is_not_published_yet() 
         let edits = std::iter::from_fn(|| world.published.try_recv().ok()).collect::<Vec<_>>();
         let inserts = edits
             .iter()
-            .filter_map(|edit| match edit {
-                ModelEdit::ChangeView {
-                    scope,
-                    operation,
-                    change: Change::Insert { pane, .. },
-                    ..
-                } if pane.id == card => Some((scope.clone(), *operation, pane.clone())),
-                _ => None,
-            })
+            .filter(|edit| publishes_pane(edit, card))
             .collect::<Vec<_>>();
         assert_eq!(inserts.len(), 1, "{shape:?}: {inserts:?}");
-        assert_eq!(inserts[0].0, Scope::Channel(world.channel), "{shape:?}");
+        assert!(
+            matches!(inserts[0], ModelEdit::ChangeView { scope, .. }
+            if *scope == Scope::Channel(world.channel)),
+            "{shape:?}"
+        );
 
         // Once the delayed Insert lands, later reads still hold the same card.
-        let mut acknowledged = world.app.workspace_model.clone();
-        acknowledged.sequence += 1;
-        let view = acknowledged
-            .views
-            .iter_mut()
-            .find(|view| view.scope == Scope::Channel(world.channel))
-            .unwrap();
-        view.revision += 1;
-        view.panes.push(inserts[0].2.clone());
-        drop(
-            world
-                .app
-                .apply_workspace_model_update(ModelUpdate::ViewApplied {
-                    scope: Scope::Channel(world.channel),
-                    operation: Some(inserts[0].1),
-                    model: acknowledged,
-                }),
-        );
+        acknowledge(&mut world, (*inserts[0]).clone(), true);
         let settled = unrelated_snapshot(&world, shape, 7);
         drop(
             world
@@ -428,40 +408,49 @@ fn accepted_first_send(world: &mut World) -> Arc<ClientHandle> {
     handle
 }
 
-fn first_insert(world: &World) -> (uuid::Uuid, Pane) {
+fn publishes_pane(edit: &ModelEdit, card: CardId) -> bool {
+    matches!(edit, ModelEdit::ChangeView { change: Change::Insert { pane, .. }, .. }
+        if pane.id == card)
+}
+
+fn first_insert(world: &World) -> ModelEdit {
     std::iter::from_fn(|| world.published.try_recv().ok())
-        .find_map(|edit| match edit {
-            ModelEdit::ChangeView {
-                operation,
-                change: Change::Insert { pane, .. },
-                ..
-            } if pane.id == world.card => Some((operation, pane)),
-            _ => None,
-        })
+        .find(|edit| publishes_pane(edit, world.card))
         .expect("the first send publishes its pane")
 }
 
-fn acknowledge(world: &mut World, operation: uuid::Uuid, pane: Option<Pane>) {
-    let mut model = world.app.workspace_model.clone();
-    model.sequence += 1;
-    if let Some(pane) = pane {
-        let view = model
-            .views
-            .iter_mut()
-            .find(|view| view.scope == Scope::Channel(world.channel))
-            .unwrap();
+fn acknowledge(world: &mut World, edit: ModelEdit, applied: bool) {
+    let ModelEdit::ChangeView { scope, change, .. } = &edit else {
+        panic!("expected a pane insertion");
+    };
+    let model = &world.app.workspace_model;
+    let mut view = model
+        .views
+        .iter()
+        .find(|view| view.scope == *scope)
+        .unwrap()
+        .clone();
+    let mut effects = EditEffects::default();
+    if applied {
+        let before = view.revision;
+        assert!(view.apply(change).unwrap());
         view.revision += 1;
-        view.panes.push(pane);
+        effects.views.push(ViewRevision {
+            scope: scope.clone(),
+            before: Some(before),
+            after: Some(view.revision),
+        });
     }
-    drop(
-        world
-            .app
-            .apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope: Scope::Channel(world.channel),
-                operation: Some(operation),
-                model,
-            }),
+    let receipt = test_server::published(
+        edit.into(),
+        EditReceipt {
+            identity: model.identity,
+            sequence: model.sequence + u64::from(applied),
+            effects,
+        },
+        vec![view],
     );
+    drop(world.app.apply_workspace_model_update(receipt));
 }
 
 /// The registry can answer an Insert without listing the pane, as it does when
@@ -471,8 +460,8 @@ fn acknowledge(world: &mut World, operation: uuid::Uuid, pane: Option<Pane>) {
 fn an_acknowledged_insert_the_view_does_not_list_keeps_the_running_card_until_retired() {
     let mut world = world();
     let handle = accepted_first_send(&mut world);
-    let (operation, _) = first_insert(&world);
-    acknowledge(&mut world, operation, None);
+    let edit = first_insert(&world);
+    acknowledge(&mut world, edit, false);
     for step in 0..3 {
         let next = unrelated_snapshot(&world, Unrelated::OtherViewEdit, step);
         drop(
@@ -527,16 +516,30 @@ fn a_peer_deleting_a_channel_only_closes_conversations_it_could_have_seen() {
     for observed in [false, true] {
         let mut world = world();
         accepted_first_send(&mut world);
-        let (operation, pane) = first_insert(&world);
+        let edit = first_insert(&world);
         if observed {
-            acknowledge(&mut world, operation, Some(pane));
+            acknowledge(&mut world, edit, true);
         }
-        let sequence = world.app.workspace_model.sequence + 1;
-        let channel = world.channel;
-        drop(world.app.apply_workspace_model_update(ModelUpdate::Edited {
-            sequence,
-            edit: ModelEdit::DeleteChannel { id: channel },
-        }));
+        let model = &world.app.workspace_model;
+        let id = world.channel;
+        let scope = Scope::Channel(id);
+        let view = model.views.iter().find(|view| view.scope == scope).unwrap();
+        let deletion = test_server::observed(
+            model,
+            model.sequence + 1,
+            ModelEdit::DeleteChannel { id },
+            EditEffects {
+                views: vec![ViewRevision {
+                    scope,
+                    before: Some(view.revision),
+                    after: None,
+                }],
+                closed: view.panes.iter().map(|pane| pane.id).collect(),
+                removed_channels: vec![id],
+                ..EditEffects::default()
+            },
+        );
+        drop(world.app.apply_workspace_model_update(deletion));
         let open = world
             .app
             .card_state(world.card)

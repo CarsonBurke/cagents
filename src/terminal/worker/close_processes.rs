@@ -568,6 +568,11 @@ fn reread_process(previous: &CloseProcess) -> io::Result<CloseProcess> {
 }
 
 fn census(deadline: Instant) -> Result<Vec<CloseProcess>, String> {
+    begin_census(deadline)?;
+    census_with(deadline, read_process)
+}
+
+fn begin_census(deadline: Instant) -> Result<(), String> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(finished) = DELAY_NEXT_CENSUS.take() {
         // Exercise capture's deadline without a real uninterruptible process.
@@ -579,23 +584,40 @@ fn census(deadline: Instant) -> Result<Vec<CloseProcess>, String> {
     if FAIL_NEXT_CENSUS.replace(false) {
         return Err("injected terminal process census failure".into());
     }
-    census_with(deadline, read_process)
+    check_deadline(deadline)
+}
+
+#[derive(Debug)]
+pub(super) enum SessionStatus {
+    Empty,
+    Live,
+    Changing,
 }
 
 /// After the pinned root exits, a numeric session can only refuse cleanup;
 /// it never grants authority to signal a process discovered after that exit.
-pub(super) fn session_is_empty(session: libc::pid_t, deadline: Instant) -> Result<bool, String> {
+pub(super) fn session_status(
+    session: libc::pid_t,
+    deadline: Instant,
+) -> Result<SessionStatus, String> {
     #[cfg(target_os = "linux")]
-    let processes = census(deadline)?;
+    let (pids, processes) = {
+        begin_census(deadline)?;
+        let pids = linux_process_ids(deadline)?;
+        let processes = linux_census_rows(&pids, deadline, read_process)?;
+        (pids, processes)
+    };
     #[cfg(target_os = "macos")]
-    let processes = session_members(session, deadline)?;
+    let Some(processes) = session_members(session, deadline)? else {
+        return Ok(SessionStatus::Changing);
+    };
     let daemon = daemon_subtree(this_daemon(), &processes);
     for process in &processes {
         if process.session != session || daemon.contains(&process.pid) {
             continue;
         }
         if !matches!(process.state, b'Z' | b'X') {
-            return Ok(false);
+            return Ok(SessionStatus::Live);
         }
         #[cfg(target_os = "linux")]
         {
@@ -603,20 +625,40 @@ pub(super) fn session_is_empty(session: libc::pid_t, deadline: Instant) -> Resul
             // readable only once the whole group exits.
             // If the identity disappears while being pinned, retry the census
             // instead of inferring that the thread group left no members.
-            let exited = open_target(process)
-                .and_then(|pin| pin.exited())
-                .map_err(|error| error.to_string())?;
-            if !exited {
-                return Ok(false);
+            match open_target(process).and_then(|pin| pin.exited()) {
+                Ok(true) => {}
+                Ok(false) => return Ok(SessionStatus::Live),
+                Err(error) if census_identity_changed(&error) => {
+                    return Ok(SessionStatus::Changing);
+                }
+                Err(error) => return Err(error.to_string()),
             }
             check_deadline(deadline)?;
         }
     }
-    Ok(true)
+    #[cfg(target_os = "linux")]
+    {
+        // A vanished row could have forked a successor after enumeration,
+        // possibly with a reused PID below the proc cursor. Require every row
+        // plus a matching PID list before using this scan as absence evidence.
+        if processes.len() != pids.len() || pids != linux_process_ids(deadline)? {
+            return Ok(SessionStatus::Changing);
+        }
+    }
+    check_deadline(deadline)?;
+    Ok(SessionStatus::Empty)
+}
+
+fn census_identity_changed(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::InvalidData
+        || matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
 }
 
 #[cfg(target_os = "macos")]
-fn session_members(session: libc::pid_t, deadline: Instant) -> Result<Vec<CloseProcess>, String> {
+fn session_members(
+    session: libc::pid_t,
+    deadline: Instant,
+) -> Result<Option<Vec<CloseProcess>>, String> {
     let mut members = Vec::new();
     // getsid observes active session membership even across UIDs. Unrelated
     // processes do not need the destructive census's stronger identity reads.
@@ -642,7 +684,8 @@ fn session_members(session: libc::pid_t, deadline: Instant) -> Result<Vec<CloseP
             }
             // A member that departed after the initial list might have
             // forked a successor. A fresh census must account for it.
-            Ok(_) => return Err(changed().to_string()),
+            Ok(_) => return Ok(None),
+            Err(error) if census_identity_changed(&error) => return Ok(None),
             Err(error) => return Err(error.to_string()),
         }
     }
@@ -652,10 +695,10 @@ fn session_members(session: libc::pid_t, deadline: Instant) -> Result<Vec<CloseP
     pids.sort_unstable();
     current.sort_unstable();
     if pids != current {
-        return Err(changed().to_string());
+        return Ok(None);
     }
     check_deadline(deadline)?;
-    Ok(members)
+    Ok(Some(members))
 }
 
 fn this_daemon() -> libc::pid_t {
@@ -697,11 +740,8 @@ fn daemon_subtree(
 }
 
 #[cfg(target_os = "linux")]
-fn census_with(
-    deadline: Instant,
-    mut read_process: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
-) -> Result<Vec<CloseProcess>, String> {
-    let mut processes = Vec::new();
+fn linux_process_ids(deadline: Instant) -> Result<Vec<libc::pid_t>, String> {
+    let mut pids = Vec::new();
     for entry in fs::read_dir("/proc").map_err(|error| error.to_string())? {
         check_deadline(deadline)?;
         let entry = entry.map_err(|error| error.to_string())?;
@@ -712,15 +752,38 @@ fn census_with(
         else {
             continue;
         };
+        pids.push(pid);
+        if pids.len() >= MAX_PROCESSES {
+            return Err("Process census exceeded its safety bound".into());
+        }
+    }
+    pids.sort_unstable();
+    Ok(pids)
+}
+
+#[cfg(target_os = "linux")]
+fn census_with(
+    deadline: Instant,
+    read_process: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+) -> Result<Vec<CloseProcess>, String> {
+    linux_census_rows(&linux_process_ids(deadline)?, deadline, read_process)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_census_rows(
+    pids: &[libc::pid_t],
+    deadline: Instant,
+    mut read_process: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+) -> Result<Vec<CloseProcess>, String> {
+    let mut processes = Vec::with_capacity(pids.len());
+    for &pid in pids {
+        check_deadline(deadline)?;
         match read_process(pid) {
             Ok(process) => processes.push(process),
             // A proc entry can disappear before open (ENOENT), or its task
             // can be reaped after open but before reading stat (ESRCH).
             Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {}
             Err(error) => return Err(format!("Cannot inspect terminal jobs: {error}")),
-        }
-        if processes.len() >= MAX_PROCESSES {
-            return Err("Process census exceeded its safety bound".into());
         }
     }
     Ok(processes)

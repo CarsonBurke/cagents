@@ -143,7 +143,9 @@ fn access(request: &ClientRequest) -> Access<'_> {
             ..
         }
         | R::ChatStartInPane { session, .. } => Access::StartChat(session),
-        R::ChatPrepareResume { source } | R::ChatPrepareResumeWithQueue { source } => {
+        R::ChatPrepareResume { source }
+        | R::ChatPrepareResumeWithQueue { source }
+        | R::ChatResumeDirect { source, .. } => {
             Access::PrepareResume(source.id)
         }
         R::ChatRecoverAccount {

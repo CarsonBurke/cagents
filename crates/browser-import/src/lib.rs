@@ -271,7 +271,20 @@ pub struct Batch {
 /// answer, such as a stale item beside the current one; decryption keeps
 /// the one that verifies.
 pub trait Keys {
+    /// Passwords that can be read without a desktop prompt.
     fn passwords(&mut self, keyring: Keyring) -> Result<Vec<Zeroizing<Vec<u8>>>, Error>;
+
+    /// Ordered fallback sources, some of which may prompt. A source is only
+    /// requested if the passwords already tried did not decrypt the value.
+    /// Indices start at zero and increase until a source returns `None`.
+    /// An empty answer or an error can still be followed by another source.
+    fn deferred_passwords(
+        &mut self,
+        _keyring: Keyring,
+        _source: usize,
+    ) -> Option<Result<Vec<Zeroizing<Vec<u8>>>, Error>> {
+        None
+    }
 }
 
 /// A scan reads host names and counts only; decryption happens only for sites

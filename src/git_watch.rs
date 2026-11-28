@@ -5,6 +5,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
+    io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, mpsc},
@@ -282,6 +283,7 @@ pub struct Worktree {
     pub id: WorktreeId,
     pub root: PathBuf,
     pub git_dir: PathBuf,
+    metadata: WorktreeMetadata,
     interest: Interest,
     census: Arc<Census>,
     /// The index `census` was read from, taken before reading it: a write
@@ -299,6 +301,7 @@ impl PartialEq for Worktree {
         self.id == other.id
             && self.root == other.root
             && self.git_dir == other.git_dir
+            && self.metadata == other.metadata
             && self.interest == other.interest
             && self.census == other.census
             && self.polling == other.polling
@@ -324,6 +327,7 @@ impl Worktree {
         };
         self.root != before.root
             || self.git_dir != before.git_dir
+            || self.metadata != before.metadata
             || (self.interest.watches_files()
                 && (!before.interest.watches_files()
                     || self.census != before.census
@@ -353,11 +357,90 @@ impl Worktree {
     }
 }
 
+const WORKTREE_METADATA_DIRECTORIES: &[&str] = &[
+    "refs",
+    "reftable",
+    "rebase-apply",
+    "rebase-merge",
+    "sequencer",
+];
+
+/// The directory identity distinguishes a recreated watch from the old name.
+fn directory_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some((metadata.dev(), metadata.ino()))),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct WorktreeMetadata {
+    root: Option<(u64, u64)>,
+    directories: BTreeMap<&'static str, (u64, u64)>,
+}
+
+impl WorktreeMetadata {
+    fn read(git_dir: &Path) -> io::Result<Self> {
+        let mut directories = BTreeMap::new();
+        for &name in WORKTREE_METADATA_DIRECTORIES {
+            if let Some(identity) = directory_identity(&git_dir.join(name))? {
+                directories.insert(name, identity);
+            }
+        }
+        Ok(Self {
+            root: directory_identity(git_dir)?,
+            directories,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkedAdministration {
+    root: (u64, u64),
+    /// A directory may appear before Git writes enough to list its checkout.
+    /// Its direct children include the completion files, but not its reflogs.
+    pending: BTreeMap<PathBuf, (u64, u64)>,
+}
+
+impl LinkedAdministration {
+    fn read(common_dir: &Path, worktrees: &[Worktree]) -> io::Result<Option<Self>> {
+        let path = common_dir.join("worktrees");
+        let Some(root) = directory_identity(&path)? else {
+            return Ok(None);
+        };
+        let entries = match std::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let known = worktrees
+            .iter()
+            .map(|tree| tree.git_dir.as_path())
+            .collect::<HashSet<_>>();
+        let mut pending = BTreeMap::new();
+        for (index, entry) in entries.enumerate() {
+            if index == MAX_DIRECTORIES {
+                return Err(io::Error::other(WATCH_LIMIT));
+            }
+            let entry = entry?.path();
+            if !known.contains(entry.as_path())
+                && let Some(identity) = directory_identity(&entry)?
+            {
+                pending.insert(entry, identity);
+            }
+        }
+        Ok(Some(Self { root, pending }))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
     pub id: ProjectId,
     pub common_dir: PathBuf,
     pub worktrees: Vec<Worktree>,
+    administration: Option<LinkedAdministration>,
     /// An owner that discarded its status asks for a new baseline even when
     /// removal and re-addition of its watch plan coalesce.
     baseline_generation: u64,
@@ -487,11 +570,13 @@ impl Project {
                     record.path.display()
                 ));
             }
+            let metadata = WorktreeMetadata::read(&git_dir).map_err(|error| error.to_string())?;
             if !interest.watches_files() {
                 worktrees.push(Worktree {
                     id: record.id,
                     root: record.path.clone(),
                     git_dir,
+                    metadata,
                     interest,
                     census: Arc::default(),
                     index: None,
@@ -548,16 +633,20 @@ impl Project {
                 id: record.id,
                 root: record.path.clone(),
                 git_dir,
+                metadata,
                 interest,
                 census,
                 index,
                 polling: worktree_polling,
             });
         }
+        let administration = LinkedAdministration::read(&common_dir, &worktrees)
+            .map_err(|error| error.to_string())?;
         Ok(Self {
             id,
             common_dir,
             worktrees,
+            administration,
             baseline_generation: previous.map_or(0, |project| project.baseline_generation),
             polling,
         })
@@ -571,8 +660,15 @@ impl Project {
         if let Some(parent) = self.common_dir.parent() {
             paths.insert(parent.to_owned(), RecursiveMode::NonRecursive);
         }
-        for name in ["refs", "worktrees"] {
-            paths.insert(self.common_dir.join(name), RecursiveMode::Recursive);
+        paths.insert(self.common_dir.join("refs"), RecursiveMode::Recursive);
+        paths.insert(
+            self.common_dir.join("worktrees"),
+            RecursiveMode::NonRecursive,
+        );
+        if let Some(administration) = &self.administration {
+            for path in administration.pending.keys() {
+                paths.insert(path.clone(), RecursiveMode::NonRecursive);
+            }
         }
         // A reftable repository keeps its refs here instead.
         let reftable = self.common_dir.join("reftable");
@@ -584,9 +680,38 @@ impl Project {
                 paths.insert(parent.to_owned(), RecursiveMode::NonRecursive);
             }
             paths.insert(worktree.git_dir.clone(), RecursiveMode::NonRecursive);
-            paths.insert(worktree.git_dir.join("refs"), RecursiveMode::Recursive);
+            for &name in worktree.metadata.directories.keys() {
+                let mode = if name == "reftable" {
+                    RecursiveMode::NonRecursive
+                } else {
+                    RecursiveMode::Recursive
+                };
+                paths.insert(worktree.git_dir.join(name), mode);
+            }
         }
         paths
+    }
+
+    fn catch_up_administrative_watches(
+        &self,
+        registered: &BTreeMap<PathBuf, RegisteredPath>,
+        change: &mut Change,
+    ) {
+        let acquired = |path: &Path| registered.get(path).is_some_and(|watch| watch.acquired);
+        let mut discovery = acquired(&self.common_dir.join("worktrees"))
+            || self.administration.as_ref().is_some_and(|administration| {
+                administration.pending.keys().any(|path| acquired(path))
+            });
+        for worktree in &self.worktrees {
+            if worktree.git_dir != self.common_dir && acquired(&worktree.git_dir) {
+                change.worktrees.insert(worktree.id);
+                discovery = true;
+            }
+        }
+        // Completion files or operation directories may have appeared after
+        // the scan and before their administrative directory was watched.
+        change.topology |= discovery;
+        change.membership |= discovery;
     }
 
     /// Checkouts with at least one installed content watch. A partially
@@ -704,7 +829,9 @@ impl Project {
                     // only index changes can change the tracked-path census.
                     change.membership |= topology
                         || relative == Path::new("index")
-                        || relative == Path::new("refs")
+                        || relative
+                            .to_str()
+                            .is_some_and(|name| WORKTREE_METADATA_DIRECTORIES.contains(&name))
                         || relative.as_os_str().as_bytes().starts_with(b"sharedindex.");
                 } else if let Some(tracked) = worktree.tracks(path) {
                     change.worktrees.insert(worktree.id);
@@ -1472,6 +1599,9 @@ impl Monitor {
                             // before these watches were installed.
                             change = Change::recovering(change.worktrees);
                         }
+                        if metadata_covered {
+                            project.catch_up_administrative_watches(&registered, &mut change);
+                        }
                         // Acknowledge coverage even when the paths did not change:
                         // this settles fallback after a successful retry.
                         change.coverage = Some(coverage);
@@ -1570,12 +1700,12 @@ fn reconcile(
         if registered.contains_key(path) {
             continue;
         }
-        let quota = |result: &notify::Result<()>| {
+        let quota = |result: &notify::Result<(u64, u64)>| {
             result
                 .as_ref()
                 .is_err_and(|error| matches!(error.kind, notify::ErrorKind::MaxFilesWatch))
         };
-        let mut result = watcher.watch(path, mode);
+        let mut result = watch_directory(watcher, path, mode);
         if metadata.contains(path) && !unadmitted.contains_key(path) && quota(&result) {
             // Existing content may occupy all native capacity when a new
             // project's metadata arrives. Only quota refusal can preempt it;
@@ -1591,31 +1721,22 @@ fn reconcile(
                     registered.remove(&path);
                 }
                 evicted = true;
-                result = watcher.watch(path, mode);
+                result = watch_directory(watcher, path, mode);
             }
             if evicted && quota(&result) {
                 unadmitted.insert(path.clone(), Instant::now());
             }
         }
-        let result = result.and_then(|()| {
-            let identity = std::fs::symlink_metadata(path).map_err(notify::Error::io)?;
-            if !identity.is_dir() {
-                return Err(notify::Error::generic(
-                    "watched directory changed during registration",
-                ));
-            }
-            registered.insert(
-                path.clone(),
-                RegisteredPath {
-                    mode,
-                    identity: (identity.dev(), identity.ino()),
-                    acquired: true,
-                },
-            );
-            Ok(())
-        });
         match result {
-            Ok(()) => {
+            Ok(identity) => {
+                registered.insert(
+                    path.clone(),
+                    RegisteredPath {
+                        mode,
+                        identity,
+                        acquired: true,
+                    },
+                );
                 unadmitted.remove(path);
             }
             Err(error) => {
@@ -1629,6 +1750,22 @@ fn reconcile(
             }
         }
     }
+}
+
+fn watch_directory(
+    watcher: &mut impl Watcher,
+    path: &Path,
+    mode: RecursiveMode,
+) -> notify::Result<(u64, u64)> {
+    let changed = || notify::Error::generic("watched directory changed during registration");
+    let identity = directory_identity(path)
+        .map_err(notify::Error::io)?
+        .ok_or_else(changed)?;
+    watcher.watch(path, mode)?;
+    if directory_identity(path).map_err(notify::Error::io)? != Some(identity) {
+        return Err(changed());
+    }
+    Ok(identity)
 }
 
 /// The worktrees `project`'s owner must read once a registration has put
@@ -1856,6 +1993,7 @@ mod tests {
         Project {
             id: ProjectId::new(),
             common_dir: common.clone(),
+            administration: None,
             baseline_generation: 0,
             polling: None,
             worktrees: vec![
@@ -1863,6 +2001,7 @@ mod tests {
                     id: WorktreeId::new(),
                     root: first,
                     git_dir: common.clone(),
+                    metadata: WorktreeMetadata::default(),
                     interest: Interest::default(),
                     census: census.clone(),
                     index: None,
@@ -1872,6 +2011,7 @@ mod tests {
                     id: WorktreeId::new(),
                     root: linked,
                     git_dir: common.join("worktrees/linked"),
+                    metadata: WorktreeMetadata::default(),
                     interest: Interest::default(),
                     census,
                     index: None,
@@ -1879,6 +2019,126 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn linked_administration_watches_checkout_state_without_reflogs() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut project = project(directory.path());
+        let linked = &mut project.worktrees[1];
+        let incomplete = project.common_dir.join("worktrees/unfinished");
+        for path in [
+            incomplete.join("logs"),
+            linked.git_dir.join("logs"),
+            linked.git_dir.join("refs/bisect"),
+            linked.git_dir.join("rebase-merge"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        linked.metadata = WorktreeMetadata::read(&linked.git_dir).unwrap();
+        let linked = linked.git_dir.clone();
+        project.administration =
+            LinkedAdministration::read(&project.common_dir, &project.worktrees).unwrap();
+        let paths = project.metadata_paths();
+
+        for path in [
+            project.common_dir.join("worktrees"),
+            linked.clone(),
+            incomplete,
+        ] {
+            assert_eq!(paths.get(&path), Some(&RecursiveMode::NonRecursive));
+        }
+        for name in ["refs", "rebase-merge"] {
+            assert_eq!(
+                paths.get(&linked.join(name)),
+                Some(&RecursiveMode::Recursive)
+            );
+        }
+        assert!(!paths.keys().any(|path| path.ends_with("logs")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn acquiring_an_admin_watch_catches_up_worktree_and_operation_discovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut project = project(directory.path());
+        let linked = project.common_dir.join("worktrees");
+        std::fs::create_dir_all(&linked).unwrap();
+        project.worktrees.truncate(1);
+        project.worktrees[0].interest = Interest::Metadata;
+        project.worktrees[0].census = Arc::default();
+        project.administration =
+            LinkedAdministration::read(&project.common_dir, &project.worktrees).unwrap();
+
+        let (wake, events) = mpsc::sync_channel(1);
+        let monitor = Monitor::start(move || {
+            let _ = wake.try_send(());
+        })
+        .unwrap();
+        let id = project.id;
+        let wait = |predicate: fn(&Change) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if monitor.drain().get(&id).is_some_and(predicate) {
+                    return;
+                }
+                events
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
+        };
+        monitor.configure(vec![Arc::new(project.clone())]);
+        wait(|change| change.coverage == Some(true));
+
+        let incomplete = linked.join("unfinished");
+        std::fs::create_dir(&incomplete).unwrap();
+        wait(|change| change.topology);
+        project.administration =
+            LinkedAdministration::read(&project.common_dir, &project.worktrees).unwrap();
+        // Both writes land before anyone watches inside the new directory.
+        std::fs::write(incomplete.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+        std::fs::write(incomplete.join("gitdir"), "/elsewhere/.git\n").unwrap();
+        monitor.configure(vec![Arc::new(project.clone())]);
+        wait(|change| change.coverage == Some(true) && change.topology);
+
+        // Later writes into an unfinished directory also trigger discovery.
+        std::fs::write(incomplete.join("gitdir"), "/another-checkout/.git\n").unwrap();
+        wait(|change| change.topology);
+
+        // Git can also finish an entry before the first scan. Treat it as
+        // known, then start an operation in the gap before registration.
+        let known = linked.join("completed");
+        std::fs::create_dir(&known).unwrap();
+        wait(|change| change.topology);
+        let known_id = WorktreeId::new();
+        project.worktrees.push(Worktree {
+            id: known_id,
+            root: directory.path().join("separate-checkout"),
+            metadata: WorktreeMetadata::read(&known).unwrap(),
+            git_dir: known.clone(),
+            ..project.worktrees[0].clone()
+        });
+        project.administration =
+            LinkedAdministration::read(&project.common_dir, &project.worktrees).unwrap();
+        std::fs::create_dir(known.join("rebase-merge")).unwrap();
+
+        // An acquired watch must request this worktree even when its status
+        // is otherwise current and the monitor has the same plan as before.
+        let mut catch_up = Change::default();
+        project.catch_up_administrative_watches(
+            &BTreeMap::from([(
+                known.clone(),
+                RegisteredPath {
+                    identity: directory_identity(&known).unwrap().unwrap(),
+                    acquired: true,
+                    mode: RecursiveMode::NonRecursive,
+                },
+            )]),
+            &mut catch_up,
+        );
+        assert_eq!(catch_up.worktrees, BTreeSet::from([known_id]));
+        monitor.configure(vec![Arc::new(project)]);
+        wait(|change| change.coverage == Some(true) && change.topology && change.membership);
     }
 
     #[test]
@@ -2670,7 +2930,7 @@ mod tests {
                 registrations
                     .desired
                     .get(&project.common_dir.join("worktrees")),
-                Some(&RecursiveMode::Recursive)
+                Some(&RecursiveMode::NonRecursive)
             );
             for worktree in &project.worktrees {
                 assert!(
@@ -2902,7 +3162,7 @@ mod tests {
         );
         assert_eq!(
             registrations.desired[&root.join(".git/worktrees")],
-            RecursiveMode::Recursive
+            RecursiveMode::NonRecursive
         );
     }
 
@@ -3071,6 +3331,7 @@ mod tests {
         removals: Vec<PathBuf>,
         fail: BTreeSet<PathBuf>,
         remove_after_watch: Option<PathBuf>,
+        replace_after_watch: Option<PathBuf>,
         /// The coordinator's memory of metadata eviction could not admit.
         unadmitted: BTreeMap<PathBuf, Instant>,
     }
@@ -3106,6 +3367,11 @@ mod tests {
             }
             if self.remove_after_watch.as_deref() == Some(path) {
                 std::fs::remove_dir(path).unwrap();
+            }
+            if self.replace_after_watch.as_deref() == Some(path) {
+                self.replace_after_watch.take();
+                std::fs::rename(path, path.with_extension("old")).unwrap();
+                std::fs::create_dir(path).unwrap();
             }
             Ok(())
         }
@@ -3145,6 +3411,48 @@ mod tests {
     }
 
     #[test]
+    fn registration_retries_a_directory_replaced_while_installing_its_watch() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pending-admin");
+        std::fs::create_dir(&path).unwrap();
+        let id = ProjectId::new();
+        let desired = BTreeMap::from([(path.clone(), RecursiveMode::NonRecursive)]);
+        let metadata = BTreeSet::from([path.clone()]);
+        let owners = BTreeMap::from([(path.clone(), BTreeSet::from([id]))]);
+        let mut pending = Pending::default();
+        let mut registered = BTreeMap::new();
+        let mut watcher = LimitedWatcher {
+            capacity: 1,
+            replace_after_watch: Some(path.clone()),
+            ..Default::default()
+        };
+
+        let failures = registered_transition(
+            &mut pending,
+            &mut watcher,
+            &mut registered,
+            &desired,
+            &metadata,
+            &owners,
+        );
+        assert!(failures.contains_key(&id));
+        assert!(!registered.contains_key(&path));
+        assert!(!watcher.active.contains_key(&path));
+
+        let failures = registered_transition(
+            &mut pending,
+            &mut watcher,
+            &mut registered,
+            &desired,
+            &metadata,
+            &owners,
+        );
+        assert!(failures.is_empty());
+        assert!(registered[&path].acquired);
+        assert_eq!(watcher.attempts, vec![path.clone(), path]);
+    }
+
+    #[test]
     fn registration_overflow_and_rearm_only_invalidate_affected_watches() {
         use notify::event::Flag;
 
@@ -3163,6 +3471,7 @@ mod tests {
             std::fs::create_dir_all(&worktree.git_dir).unwrap();
         }
         let primary = project.worktrees[0].id;
+        let metadata_only = project.worktrees[1].id;
         let expected = BTreeSet::from([primary, project.worktrees[2].id]);
         let (wake, woken) = mpsc::sync_channel(1);
         let (handler, incoming) = mpsc::channel();
@@ -3235,7 +3544,11 @@ mod tests {
         wait_for(&monitor, id, "full rearm", |change| {
             assert_eq!(change.coverage, Some(true));
             recovering(change);
-            assert_eq!(change.worktrees, expected);
+            // Operations may have started while its direct administrative
+            // watch was down, even for a checkout without content watches.
+            let mut rearmed = expected.clone();
+            rearmed.insert(metadata_only);
+            assert_eq!(change.worktrees, rearmed);
             true
         });
     }

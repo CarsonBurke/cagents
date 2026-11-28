@@ -118,10 +118,8 @@ fn kernel_pid(pid: u32) -> io::Result<libc::c_int> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"))
 }
 
-/// The working directory reported for a process. This is a kernel path
-/// observation, not a retained directory or proof it cannot change.
-#[cfg(feature = "host")]
-pub(crate) fn working_directory(pid: u32) -> io::Result<PathBuf> {
+#[cfg(any(feature = "host", feature = "ui"))]
+fn working_directory_record(pid: u32) -> io::Result<libc::proc_vnodepathinfo> {
     let pid = kernel_pid(pid)?;
     // PROC_FLAG_THCWD in <sys/proc_info.h>. A single process-wide path
     // cannot describe a process with a thread-specific working directory.
@@ -153,6 +151,20 @@ pub(crate) fn working_directory(pid: u32) -> io::Result<PathBuf> {
             "short working directory record",
         ));
     }
+    Ok(paths)
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+pub(super) fn working_directory_identity(pid: u32) -> io::Result<(u64, u64)> {
+    let status = working_directory_record(pid)?.pvi_cdir.vip_vi.vi_stat;
+    Ok((status.vst_dev as i32 as u64, status.vst_ino))
+}
+
+/// The working directory reported for a process. This is a kernel path
+/// observation, not a retained directory or proof it cannot change.
+#[cfg(feature = "host")]
+pub(crate) fn working_directory(pid: u32) -> io::Result<PathBuf> {
+    let paths = working_directory_record(pid)?;
     // SAFETY: vip_path contains only bytes and its bindings lay them out in
     // contiguous arrays. Inspect at most the size actually in the record.
     let bytes = unsafe {

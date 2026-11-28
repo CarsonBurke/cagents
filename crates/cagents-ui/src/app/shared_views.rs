@@ -802,23 +802,6 @@ impl Cagents {
         }
     }
 
-    pub(super) fn refuse_conflicting_view_update(
-        &mut self,
-        scope: Scope,
-        operation: uuid::Uuid,
-        change: Change,
-        model: crate::workspace_model::WorkspaceModel,
-        error: String,
-    ) -> Task<Message> {
-        if self.workspace_model.identity != crate::workspace_model::NO_REGISTRY
-            && model.identity != self.workspace_model.identity
-        {
-            return Task::none();
-        }
-        self.install_workspace_model_snapshot(model);
-        self.refuse_conflicting_view_change(scope, operation, change, error)
-    }
-
     pub(super) fn refuse_conflicting_view_change(
         &mut self,
         scope: Scope,
@@ -1598,7 +1581,9 @@ impl Cagents {
             .durable
             .channels
             .iter()
-            .filter(|channel| channels.insert(channel.id))
+            .filter(|channel| {
+                !self.project_ui.channel_is_parked(channel) && channels.insert(channel.id)
+            })
             .map(|channel| Cow::Owned(Scope::Channel(channel.id)))
             .collect::<Vec<_>>();
         // Worktree scopes are told apart by their repository and path, which

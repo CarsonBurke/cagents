@@ -2,15 +2,13 @@
 mod acp_settings;
 #[path = "support/cli.rs"]
 mod cli;
+#[path = "support/host_fixture.rs"]
+mod host_fixture;
 #[path = "support/hosted_agent_cleanup.rs"]
 mod hosted_agent_cleanup;
 
 #[path = "support/private_cli_capture.rs"]
 mod private_cli_capture;
-#[path = "support/private_daemon_readiness.rs"]
-mod private_daemon_readiness;
-#[path = "../../../tests/support/retained_fixture.rs"]
-mod retained_fixture;
 
 use cagents::{
     chat::Session,
@@ -20,47 +18,30 @@ use cagents::{
         ServerResponse, read_frame, write_frame,
     },
 };
+use host_fixture::{Options, PrivateHostFixture, retained_fixture};
+use private_cli_capture::{DEFAULT_CLI_ENVIRONMENT, PrivateEnvironment};
 use serde_json::Value;
 use std::{
     fs,
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::Path,
-    process::{Child, Command, Output, Stdio},
+    process::Output,
     thread,
     time::{Duration, Instant},
 };
 
 // Exercise the shipped CLI, daemon, actual PTY console and provider protocol
 // together. Every filesystem path and subprocess belongs to this fixture.
-struct Fixture {
-    root: tempfile::TempDir,
-    daemon: Child,
-    agents: hosted_agent_cleanup::Agents,
-}
+type Fixture = PrivateHostFixture;
 
-impl Fixture {
-    fn command(root: &Path, program: &Path) -> Command {
-        let mut command = Command::new(program);
-        command
-            .env_clear()
-            .env(cagents::account::probe::login_path::ADOPTED_ENV, "1")
-            .env("HOME", root.join("home"))
-            .env("CLAUDE_CONFIG_DIR", root.join("home/.claude"))
-            .env("XDG_RUNTIME_DIR", root.join("run"))
-            .env("XDG_DATA_HOME", root.join("data"))
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("XDG_CACHE_HOME", root.join("cache"))
-            .env("TMPDIR", root.join("tmp"))
-            .env("TERM", "xterm-256color")
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin", root.join("bin").display()),
-            )
-            .current_dir(root)
-            .stdin(Stdio::null());
-        command
-    }
+const DAEMON_ENVIRONMENT: PrivateEnvironment = PrivateEnvironment {
+    inherit_authority: false,
+    claude_config: true,
+    terminal: true,
+    adopted_path: true,
+};
 
+impl PrivateHostFixture {
     fn new() -> Self {
         Self::with_provider(include_str!(
             "../../../tests/fixtures/execution-console-claude.sh"
@@ -78,60 +59,21 @@ impl Fixture {
     }
 
     fn with_programs(install: impl FnOnce(&Path)) -> Self {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join(".cagents-fixture-root"), "").unwrap();
-        fs::create_dir_all(root.path().join("bin/lib")).unwrap();
-        fs::write(
-            root.path().join("bin/lib/fixture-home.sh"),
-            include_str!("../../../tests/fixtures/lib/fixture-home.sh"),
-        )
-        .unwrap();
-        for directory in [
-            "home/.claude",
-            "run",
-            "data",
-            "config",
-            "cache",
-            "tmp",
-            "bin",
-            "project",
-        ] {
-            fs::create_dir_all(root.path().join(directory)).unwrap();
-        }
-        fs::set_permissions(root.path().join("run"), fs::Permissions::from_mode(0o700)).unwrap();
-        // These console scenarios use a private checkout with a HEAD. Keep
-        // its Git identity, configuration and initial commit in this fixture.
-        for arguments in [
-            vec!["init", "--initial-branch=main", "--template="],
-            vec!["commit", "--allow-empty", "-m", "fixture"],
-        ] {
-            let output = Self::command(root.path(), Path::new("/usr/bin/git"))
-                .current_dir(root.path().join("project"))
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .args([
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                ])
-                .args(arguments)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "private Git setup: {output:?}");
-        }
-        install(root.path());
-        let daemon = Self::spawn_daemon(root.path());
-        let mut fixture = Self {
-            root,
-            daemon,
-            agents: Default::default(),
-        };
-        fixture.wait_for_daemon();
+        let mut fixture = Self::new_unstarted(Options {
+            daemon_environment: DAEMON_ENVIRONMENT,
+            cli_environment: PrivateEnvironment {
+                terminal: true,
+                ..DEFAULT_CLI_ENVIRONMENT
+            },
+            readiness_timeout: Duration::from_secs(10),
+            command_timeout: Duration::from_secs(20),
+            // Explicit close includes the provider's interrupt/teardown budget.
+            close_timeout: Duration::from_secs(80),
+        });
+        fs::create_dir(fixture.root.path().join("home/.claude")).unwrap();
+        fixture.init_project("main", true);
+        install(fixture.root.path());
+        fixture.start_daemon();
         fixture
     }
 
@@ -162,52 +104,9 @@ impl Fixture {
         state
     }
 
-    fn spawn_daemon(root: &Path) -> Child {
-        let log = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(root.join("daemon.log"))
-            .unwrap();
-        Self::command(root, Path::new(env!("CARGO_BIN_EXE_cagentsd")))
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap()
-    }
-
-    fn wait_for_daemon(&mut self) {
-        private_daemon_readiness::wait_for_daemon(self.root.path(), &mut self.daemon)
-            .unwrap_or_else(|failure| panic!("{failure}"));
-    }
-
     fn restart_daemon(&mut self) {
-        use std::os::unix::process::ExitStatusExt;
-
-        self.daemon.kill().unwrap();
-        assert_eq!(self.daemon.wait().unwrap().signal(), Some(libc::SIGKILL));
-        self.daemon = Self::spawn_daemon(self.root.path());
-        self.wait_for_daemon();
-    }
-
-    fn output(&self, arguments: &[&str]) -> Output {
-        // Explicit close includes the provider's bounded interrupt/teardown
-        // budget, which is deliberately longer than ordinary RPCs.
-        let timeout = if arguments.starts_with(&["agent", "close"]) {
-            80
-        } else {
-            20
-        };
-        self.output_until(arguments, Instant::now() + Duration::from_secs(timeout))
-    }
-
-    fn output_until(&self, arguments: &[&str], deadline: Instant) -> Output {
-        let spec = private_cli_capture::private_cli(self.root.path())
-            .env("TERM", "xterm-256color")
-            .args(arguments.iter().copied());
-        let output = private_cli_capture::capture(spec, deadline)
-            .unwrap_or_else(|failure| panic!("CLI failed: {arguments:?}: {failure:?}"));
-        self.agents.observe(&output);
-        output
+        self.kill_daemon();
+        self.start_daemon();
     }
 
     fn wait(&self, arguments: &[&str], expected_code: i32) -> Value {
@@ -235,7 +134,8 @@ impl Fixture {
         loop {
             // Thirty seconds per submit, its built-in retry and the 10 s wait
             // can together outlast output()'s whole 20 s, so allow more here.
-            let output = self.output_until(arguments, Instant::now() + Duration::from_secs(80));
+            let deadline = hang_guard.min(Instant::now() + Duration::from_secs(80));
+            let output = self.output_until(arguments, deadline);
             let unanswered = !output.status.success()
                 && serde_json::from_slice::<Value>(&output.stderr).is_ok_and(|error| {
                     error["error"]["details"]["idempotency_key"].is_string()
@@ -273,62 +173,13 @@ impl Fixture {
         let hang_guard = Instant::now() + Duration::from_secs(120);
         while timed_out {
             assert!(Instant::now() < hang_guard, "run never settled: {settled}");
-            let waited = self.output(&["agent", "wait", &run, "--timeout", "10"]);
+            let deadline = hang_guard.min(Instant::now() + Duration::from_secs(20));
+            let waited = self.output_until(&["agent", "wait", &run, "--timeout", "10"], deadline);
             settled = json(&waited)["results"][0].clone();
             timed_out = !waited.status.success();
         }
         receipt["settled"] = settled;
         receipt
-    }
-
-    fn cli(&self, arguments: &[&str]) -> Value {
-        let output = self.output(arguments);
-        assert!(output.status.success(), "{arguments:?}: {output:?}");
-        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(value["ok"], true, "{value}");
-        value["data"].clone()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let panicking = thread::panicking();
-        if panicking {
-            self.root.disable_cleanup(true);
-            hosted_agent_cleanup::diagnostics(self.root.path());
-        }
-        // Daemon stop deliberately preserves retained actors. Only after all
-        // assertions, explicitly retire exact agents this private CLI accepted.
-        let result = self
-            .agents
-            .close(self.root.path())
-            .and_then(|()| hosted_agent_cleanup::stop(self.root.path()));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while self.daemon.try_wait().ok().flatten().is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
-        let daemon_stopped = self.daemon.try_wait().ok().flatten().is_some();
-        if !daemon_stopped {
-            let _ = self.daemon.kill();
-        }
-        let _ = self.daemon.wait();
-        if let Err(error) = result.and_then(|()| {
-            if daemon_stopped {
-                Ok(())
-            } else {
-                Err("Private daemon did not exit after public cleanup".into())
-            }
-        }) {
-            self.root.disable_cleanup(true);
-            hosted_agent_cleanup::diagnostics(self.root.path());
-            eprintln!(
-                "Private cleanup evidence retained at {}: {error}",
-                self.root.path().display()
-            );
-            if !panicking {
-                panic!("private fixture cleanup failed: {error}");
-            }
-        }
     }
 }
 
@@ -542,11 +393,12 @@ fn acp_spawn_applies_settings_before_prompt_and_preserves_plan_for_followup() {
         Fixture::install_program(root, "agy", provider);
         Fixture::install_program(root, "muse-upstream", provider);
         Fixture::install_program(root, "muse", "#!/bin/sh\nexec muse-upstream \"$@\"\n");
-        let login = Fixture::command(root, &root.join("bin/muse-upstream"))
+        let login = DAEMON_ENVIRONMENT
+            .spec(root, &root.join("bin/muse-upstream"))
             .env("FAKE_ACP_LOGIN_SECONDS", "0")
-            .arg("login")
-            .output()
-            .unwrap();
+            .arg("login");
+        let login =
+            private_cli_capture::capture(login, Instant::now() + Duration::from_secs(20)).unwrap();
         assert!(login.status.success(), "Muse fixture login: {login:?}");
     });
 
@@ -1429,11 +1281,13 @@ fn cli_checkout_and_linked_worktree_share_project_and_keep_retry_receipts() {
             worktree.to_str().unwrap(),
         ],
     ] {
-        let output = Fixture::command(fixture.root.path(), Path::new("/usr/bin/git"))
-            .current_dir(&project)
-            .args(arguments)
-            .output()
-            .unwrap();
+        let command = DAEMON_ENVIRONMENT
+            .spec(fixture.root.path(), Path::new("/usr/bin/git"))
+            .cwd(&project)
+            .args(arguments);
+        let output =
+            private_cli_capture::capture(command, Instant::now() + Duration::from_secs(20))
+                .unwrap();
         assert!(output.status.success(), "{output:?}");
     }
     let opened = fixture.cli(&["project", "open", project.to_str().unwrap()]);

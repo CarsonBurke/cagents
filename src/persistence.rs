@@ -1500,6 +1500,22 @@ impl StateStore {
         expected_terminal_id: TerminalId,
         replacement: &TerminalSession,
     ) -> Result<()> {
+        self.replace_terminal_identity_with_prior_output(
+            card_id,
+            expected_terminal_id,
+            replacement,
+            &[],
+        )
+    }
+
+    /// Keep output from intermediate terminal identities that did not reach a snapshot.
+    pub fn replace_terminal_identity_with_prior_output(
+        &self,
+        card_id: CardId,
+        expected_terminal_id: TerminalId,
+        replacement: &TerminalSession,
+        previous_output: &[PriorTerminalTranscript],
+    ) -> Result<()> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
         let transaction = inner
@@ -1510,6 +1526,7 @@ impl StateStore {
             card_id,
             expected_terminal_id,
             replacement,
+            previous_output,
         )?;
         transaction.commit()?;
         Ok(())
@@ -2888,6 +2905,21 @@ fn checkpoint_wal(connection: &Connection) {
 /// Suffix of a terminal transcript file, as written by the terminal host.
 const TRANSCRIPT_SUFFIX: &str = ".log";
 
+const PRIOR_TERMINAL_OUTPUT_PREFIX: &str = "prior_terminal_output_v1:";
+
+/// An attempt that can own both its default log and a separately recorded path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PriorTerminalTranscript {
+    pub terminal_id: TerminalId,
+    pub path: Option<PathBuf>,
+}
+
+#[derive(serde::Deserialize, Serialize)]
+struct SavedPriorTerminalOutput {
+    terminal_id: TerminalId,
+    paths: BTreeSet<PathBuf>,
+}
+
 /// The name pruning knows a transcript by: `<name>` of its `<name>.log` file.
 ///
 /// A terminal's transcript is usually named for the terminal, but not always:
@@ -3021,6 +3053,7 @@ pub fn read_saved_chat_ids_with_budget(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SavedSessionOwner {
     Project(PathBuf),
+    UnpublishedChannel { id: ChannelId, repository: PathBuf },
     Directory(PathBuf),
 }
 
@@ -3554,18 +3587,21 @@ pub fn read_project_session_owners(path: &Path) -> Result<Vec<(TerminalId, Saved
                 .iter()
                 .filter(|channel| channel.cards.contains(&card.id))
             {
-                card_owners.push(SavedSessionOwner::Project(
-                    projects
-                        .get(&channel.project_id)
-                        .ok_or_else(|| {
-                            invalid_state!(
-                                "channel {} refers to missing project {}",
-                                channel.id,
-                                channel.project_id
-                            )
-                        })?
-                        .clone(),
-                ));
+                let repository = projects.get(&channel.project_id).ok_or_else(|| {
+                    invalid_state!(
+                        "channel {} refers to missing project {}",
+                        channel.id,
+                        channel.project_id
+                    )
+                })?;
+                card_owners.push(if channel.shared {
+                    SavedSessionOwner::Project(repository.clone())
+                } else {
+                    SavedSessionOwner::UnpublishedChannel {
+                        id: channel.id,
+                        repository: repository.clone(),
+                    }
+                });
             }
             if card_owners.is_empty()
                 && let Some(directory) = manifest.card_scopes.get(&card.id)
@@ -3641,9 +3677,11 @@ fn collect_claimed_transcript_names(
          SELECT 'metadata', terminal_id, path_json FROM transcript_metadata
          UNION ALL
          SELECT kind_tag, card_id, content_json FROM cards
-         WHERE kind_tag = 'chat' OR (kind_tag = 'terminal' AND content_json IS NOT NULL)",
+         WHERE kind_tag = 'chat' OR (kind_tag = 'terminal' AND content_json IS NOT NULL)
+         UNION ALL
+         SELECT 'prior_output', key, value FROM metadata WHERE key GLOB ?1",
     )?;
-    let mut rows = statement.query([])?;
+    let mut rows = statement.query([format!("{PRIOR_TERMINAL_OUTPUT_PREFIX}*")])?;
     while let Some(row) = rows.next()? {
         let kind: &str = row
             .get_ref(0)?
@@ -3702,6 +3740,18 @@ fn claim_transcript_row(
                 &column_bytes(row, 2)?,
             )?))
         }
+        "prior_output" => {
+            let prior: SavedPriorTerminalOutput =
+                from_json_bytes("prior terminal output", &column_bytes(row, 2)?)?;
+            claimed.insert(prior.terminal_id.to_string());
+            claimed.extend(
+                prior
+                    .paths
+                    .iter()
+                    .filter_map(|path| transcript_name(path).map(str::to_owned)),
+            );
+            Ok(None)
+        }
         "terminal" => {
             let terminal: ArchivedTerminal =
                 from_json_bytes("archived terminal", &column_bytes(row, 2)?)?;
@@ -3715,7 +3765,7 @@ fn claim_transcript_row(
                 .terminal
                 .and_then(|terminal| terminal.transcript_path))
         }
-        _ => unreachable!("the transcript claim query selects only these four kinds"),
+        _ => unreachable!("the transcript claim query selects only known kinds"),
     }
 }
 
@@ -6292,11 +6342,32 @@ fn adopt_chat_identity_transaction(
     Ok(())
 }
 
+fn save_prior_terminal_output(
+    transaction: &Transaction<'_>,
+    card: CardId,
+    source: &PriorTerminalTranscript,
+) -> Result<()> {
+    let key = format!(
+        "{PRIOR_TERMINAL_OUTPUT_PREFIX}{card}:{}",
+        source.terminal_id
+    );
+    let mut saved = metadata(transaction, &key)?
+        .map(|value| from_json::<SavedPriorTerminalOutput>("prior terminal output", &value))
+        .transpose()?
+        .unwrap_or_else(|| SavedPriorTerminalOutput {
+            terminal_id: source.terminal_id,
+            paths: BTreeSet::new(),
+        });
+    saved.paths.extend(source.path.iter().cloned());
+    set_metadata(transaction, &key, &to_json(&saved)?)
+}
+
 fn replace_terminal_identity_transaction(
     transaction: &Transaction<'_>,
     card_id: CardId,
     expected_terminal_id: TerminalId,
     replacement: &TerminalSession,
+    previous_output: &[PriorTerminalTranscript],
 ) -> Result<()> {
     if replacement.id == expected_terminal_id {
         return Err(invalid_state!(
@@ -6352,19 +6423,25 @@ fn replace_terminal_identity_transaction(
             ));
         }
         // A terminal can exit before its first debounced workspace snapshot.
-        // The ordered snapshot following this operation establishes the fresh
-        // identity without ever persisting the superseded one.
+        // The following snapshot establishes the fresh identity. This write
+        // can still preserve the outputs from attempts that preceded it.
+        for source in previous_output {
+            save_prior_terminal_output(transaction, card_id, source)?;
+        }
         return Ok(());
     };
     if kind != PersistedCardKind::Terminal.as_str() {
         return Err(invalid_state!("card {card_id} is not a terminal card"));
     }
 
-    let (actual_terminal_id, generation) = transaction
+    let (actual_terminal_id, generation, saved_output) = transaction
         .query_row(
-            "SELECT terminal_id, generation FROM terminal_recipes WHERE card_id = ?1",
+            "SELECT recipe.terminal_id, recipe.generation, transcript.path_json
+             FROM terminal_recipes AS recipe
+             LEFT JOIN transcript_metadata AS transcript ON recipe.terminal_id = transcript.terminal_id
+             WHERE recipe.card_id = ?1",
             [card_id.to_string()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
         )
         .optional()?
         .ok_or_else(|| {
@@ -6391,6 +6468,20 @@ fn replace_terminal_identity_transaction(
              WHERE card_id = ?3",
             params![to_json(&archived)?, timestamp, owner.to_string()],
         )?;
+    }
+    save_prior_terminal_output(
+        transaction,
+        card_id,
+        &PriorTerminalTranscript {
+            terminal_id: expected_terminal_id,
+            path: saved_output
+                .as_deref()
+                .map(|path| from_json("transcript path", path))
+                .transpose()?,
+        },
+    )?;
+    for source in previous_output {
+        save_prior_terminal_output(transaction, card_id, source)?;
     }
     transaction.execute(
         "DELETE FROM transcript_metadata WHERE terminal_id = ?1",
@@ -10718,7 +10809,7 @@ mod tests {
             project_id: project.id,
             title: "Owned outside cwd".into(),
             ordinal: 0,
-            shared: false,
+            shared: true,
             cards: vec![card],
             focused: Some(card),
             checkout: None,
@@ -10744,6 +10835,38 @@ mod tests {
                 .generation,
             before.generation
         );
+        let channel = workspace.channels[0].id;
+        workspace.channels[0].shared = false;
+        lane.save(&store, &workspace).unwrap();
+        assert_eq!(
+            read_project_session_owners(&path).unwrap(),
+            vec![(
+                terminal_id,
+                SavedSessionOwner::UnpublishedChannel {
+                    id: channel,
+                    repository: project.repository.clone(),
+                }
+            )]
+        );
+        for registered in [false, true] {
+            let mut ownership = crate::project_sessions::ProjectSessionOwnership::default();
+            crate::project_sessions::add_saved_owners(
+                &mut ownership,
+                &project.repository,
+                Ok(vec![path.clone()]),
+                |id| Ok(registered && id == channel),
+            )
+            .unwrap();
+            let scope = crate::project_sessions::ProjectSessionScope::new(
+                vec![project.repository.clone()],
+                Vec::new(),
+            );
+            assert_eq!(
+                ownership.contains(terminal_id, &project.repository, &scope),
+                registered
+            );
+        }
+        workspace.channels[0].shared = true;
         let mut channels = workspace.channels.clone();
         workspace.channels.clear();
         workspace
@@ -15772,6 +15895,76 @@ mod tests {
         assert_eq!(report.retained_bytes, 512);
         assert!(!directory.join(format!("{older}.log")).exists());
         assert!(directory.join(format!("{newer}.log")).is_file());
+    }
+
+    #[test]
+    fn repeated_terminal_relaunch_keeps_saved_output_through_startup_pruning() {
+        let (root, directory) = transcript_directory();
+        let database = root.path().join("state.sqlite3");
+        let boot_id = boot("boot-a");
+        let store = StateStore::open(&database, boot_id.clone()).unwrap();
+        let mut workspace = workspace_with_terminal(&boot_id);
+        let card = &mut workspace.cards[0];
+        let card_id = card.id;
+        let CardKind::Terminal(original) = &mut card.kind else {
+            panic!("expected terminal card");
+        };
+        let original_output = directory.join(format!("{}.log", original.id));
+        let resumed_output = directory.join(format!("{}.log", TerminalId::new()));
+        let current_output = directory.join(format!("{}.log", TerminalId::new()));
+        let orphan = directory.join(format!("{}.log", TerminalId::new()));
+        for (path, bytes) in [
+            (&original_output, "before the first retry"),
+            (&resumed_output, "before the second retry"),
+            (&current_output, "after the second retry"),
+            (&orphan, "unclaimed output"),
+        ] {
+            fs::write(path, bytes).unwrap();
+        }
+        original.transcript_path = None;
+        let mut terminal = original.clone();
+        let mut lane = SaveLane::default();
+        lane.save(&store, &workspace).unwrap();
+
+        for path in [&resumed_output, &current_output] {
+            let mut replacement = terminal.clone();
+            replacement.id = TerminalId::new();
+            replacement.predecessor = Some(terminal.id);
+            replacement.recovery_origin = Some(terminal.recovery_origin.unwrap_or(terminal.id));
+            replacement.transcript_path = Some(path.clone());
+            replacement.continuity = TerminalContinuity::RelaunchAvailable {
+                recipe: replacement.launch.clone(),
+                last_exit: None,
+            };
+            store
+                .replace_terminal_identity(card_id, terminal.id, &replacement)
+                .unwrap();
+            terminal = replacement;
+        }
+        let saved = store.load_workspace(workspace.id, None).unwrap().unwrap();
+        lane.save(&store, &saved).unwrap();
+        store.shutdown().unwrap();
+        drop(store);
+
+        let claims = read_claimed_transcript_names(&database).unwrap();
+        assert!(claims.complete);
+        let mut owners = saved_by_every_window([]);
+        owners.add_window(claims);
+        let report = prune_directory(&directory, owners, TranscriptRetention::default());
+        assert_eq!(report.removed_orphaned, 1);
+        assert!(!orphan.exists());
+        assert_eq!(
+            fs::read_to_string(original_output).unwrap(),
+            "before the first retry"
+        );
+        assert_eq!(
+            fs::read_to_string(resumed_output).unwrap(),
+            "before the second retry"
+        );
+        assert_eq!(
+            fs::read_to_string(current_output).unwrap(),
+            "after the second retry"
+        );
     }
 
     #[test]

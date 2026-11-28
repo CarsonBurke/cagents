@@ -1,4 +1,6 @@
 //! Ownership rules for closing project sessions on the daemon's machine.
+#[cfg(any(feature = "ui", feature = "host"))]
+use crate::model::ChannelId;
 use crate::model::{ProjectKind, TerminalId};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -49,7 +51,8 @@ impl ProjectSessionOwnership {
                 crate::persistence::SavedSessionOwner::Project(path) if path == project => {
                     self.owned.insert(id);
                 }
-                crate::persistence::SavedSessionOwner::Project(_) => {
+                crate::persistence::SavedSessionOwner::Project(_)
+                | crate::persistence::SavedSessionOwner::UnpublishedChannel { .. } => {
                     self.protected.insert(id);
                 }
                 crate::persistence::SavedSessionOwner::Directory(path) => {
@@ -156,6 +159,7 @@ pub fn add_saved_owners(
     ownership: &mut ProjectSessionOwnership,
     repository: &Path,
     paths: std::io::Result<Vec<PathBuf>>,
+    mut was_removed: impl FnMut(ChannelId) -> Result<bool, String>,
 ) -> Result<(), String> {
     let paths = paths.map_err(|error| {
         format!("Could not locate other windows before closing sessions: {error}")
@@ -174,9 +178,24 @@ pub fn add_saved_owners(
             }
             Ok(_) => {}
         }
-        let owners = crate::persistence::read_project_session_owners(&path).map_err(|error| {
-            format!("Could not verify ownership in {}: {error}", path.display())
-        })?;
+        let mut owners =
+            crate::persistence::read_project_session_owners(&path).map_err(|error| {
+                format!("Could not verify ownership in {}: {error}", path.display())
+            })?;
+        for (_, owner) in &mut owners {
+            use crate::persistence::SavedSessionOwner;
+            if let SavedSessionOwner::UnpublishedChannel {
+                id,
+                repository: path,
+            } = owner
+                && path == repository
+                && was_removed(*id)?
+            {
+                // The registry committed creation before this close, but the
+                // saved flag can still be from before the creation reply.
+                *owner = SavedSessionOwner::Project(path.clone());
+            }
+        }
         ownership.extend_saved(owners, repository);
     }
     Ok(())

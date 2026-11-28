@@ -111,7 +111,13 @@ fn project_closure(
     }
     let scope =
         shared_project_session_scope(&roots, repository, &projects, worktrees).map_err(refusal)?;
-    add_saved_owners(&mut ownership, repository, saved_windows()).map_err(refusal)?;
+    add_saved_owners(&mut ownership, repository, saved_windows(), |id| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .channel_was_deleted(id)
+    })
+    .map_err(refusal)?;
     Ok(ProjectSessionClosure { scope, ownership })
 }
 

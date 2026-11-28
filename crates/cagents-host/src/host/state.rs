@@ -483,6 +483,8 @@ pub(crate) struct HostState {
     pub(super) held_followups: BTreeMap<TerminalId, BTreeSet<ClientId>>,
     pub(super) background_chat_closes: Option<Arc<super::chat::background_close::Journal>>,
     pub(super) chat_handoffs: BTreeMap<TerminalId, super::chat::TerminalHandoff>,
+    /// The exact stopped account-switch source and the execution that may resume it.
+    pub(super) account_switch_resumes: BTreeMap<TerminalId, super::chat::AccountSwitchResume>,
     pub(super) chat_spawning: BTreeMap<TerminalId, crate::chat::Session>,
     /// Resident releases fence an allocation without advertising a new owner.
     pub(super) chat_releases: BTreeSet<TerminalId>,
@@ -699,6 +701,7 @@ impl HostState {
             held_followups: BTreeMap::new(),
             background_chat_closes: None,
             chat_handoffs: BTreeMap::new(),
+            account_switch_resumes: BTreeMap::new(),
             chat_spawning: BTreeMap::new(),
             chat_releases: BTreeSet::new(),
             chat_close_reservations: BTreeMap::new(),
@@ -1083,6 +1086,7 @@ impl HostState {
 
     pub(super) fn remove_chat(&mut self, id: TerminalId) -> Option<super::chat::Record> {
         let record = self.chats.remove(&id)?;
+        self.account_switch_resumes.remove(&id);
         self.exited_queue_archive
             .forget_resident(record.execution_instance);
         self.mobile_chat_ended(id);
@@ -3299,7 +3303,7 @@ fn prepare_upgrade_with_carry_policy(
     };
     #[cfg(target_os = "macos")]
     let mut native_releases = Vec::new();
-    let (proof, terminals, carried, chats, paired_codex) = {
+    let (proof, terminals, carried, mut chats, paired_codex) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         state
             .validate_upgrade_capability(&capability, Instant::now())
@@ -3530,7 +3534,9 @@ fn prepare_upgrade_with_carry_policy(
             store.path.display()
         )));
     }
-    store.preflight_recovered(&chats).map_err(upgrade_error)?;
+    store
+        .preflight_recovered(&mut chats)
+        .map_err(upgrade_error)?;
     let mut frozen = Vec::with_capacity(terminals.len());
     let mut saved = Vec::with_capacity(terminals.len());
     // Every terminal that would refuse the upgrade is reported at once, so the
@@ -4128,8 +4134,12 @@ fn restore_terminal_execution_authority(
 /// refused rather than delivered to an unproved process. It does not fail the
 /// restore: the conversation itself was relaunched and confirmed, and windows
 /// still resolve it through the upgrade aliases.
-fn restore_relaunched_execution_authority(host: &SharedHost, id: TerminalId) {
-    let (registry, successor, sources) = {
+fn restore_relaunched_execution_authority(
+    host: &SharedHost,
+    recovered: Option<&crate::upgrade::handoff::RecoveredChats>,
+    id: TerminalId,
+) {
+    let (registry, successor, mut sources) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let (Some(registry), Some(record), Some(sources)) = (
             state.execution_registry.clone(),
@@ -4141,7 +4151,24 @@ fn restore_relaunched_execution_authority(host: &SharedHost, id: TerminalId) {
         (registry, record.session.clone(), sources.clone())
     };
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    if let Err(reason) = adopt_relaunched_agent(&mut registry, &sources, successor) {
+    let adopted = (|| {
+        if let Some(recovered) = recovered.filter(|_| successor.terminal.is_none()) {
+            use crate::agent_execution::HostedSession;
+            let mut saved = registry.retained_agent_sources(id)?;
+            if !saved.is_empty()
+                && let Some(pane) = registry.chat_pane_descriptor(id)?
+            {
+                saved.push(HostedSession::Chat(pane));
+            }
+            for saved in saved {
+                if let HostedSession::Chat(source) = saved {
+                    sources.extend(recovered.sources_for_agent(&source, &successor)?);
+                }
+            }
+        }
+        adopt_relaunched_agent(&mut registry, &sources, successor)
+    })();
+    if let Err(reason) = adopted {
         tracing::warn!(session = %id, %reason,
             "relaunched conversation was restored, but its agent could not be moved to the new provider; the agent keeps its previous descriptor and refuses new prompts");
     }
@@ -5147,9 +5174,16 @@ fn restore_upgrade_checkpoint(
     // Only now is every relaunched provider kept. Moving an agent earlier
     // would leave it on a descriptor that a failed restore then closes, which
     // a replay of this checkpoint could no longer recognize.
+    let recovered = match store.recovered_chats() {
+        Ok(recovered) => Some(recovered),
+        Err(reason) => {
+            tracing::warn!(%reason, "cannot read published lineage for agent adoption");
+            None
+        }
+    };
     for chat in &checkpoint.chats {
         if ChatRestore::of(chat) != ChatRestore::Retained {
-            restore_relaunched_execution_authority(host, chat.source.id);
+            restore_relaunched_execution_authority(host, recovered.as_ref(), chat.source.id);
         }
     }
     publish();

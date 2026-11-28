@@ -19,55 +19,9 @@ fn receipt_response(model: WorkspaceModel) -> ServerResponse {
     })
 }
 
-fn publisher_reply(
-    peer: &mut std::os::unix::net::UnixStream,
-    proof: &crate::model::HostSessionProof,
-    request_id: u64,
-    message: ServerMessage,
-) {
-    write_frame(
-        peer,
-        &ServerEnvelope {
-            version: PROTOCOL_VERSION,
-            request_id: Some(request_id),
-            proof: proof.clone(),
-            message,
-        },
-    )
-    .unwrap();
-}
-
-fn publisher_connection(
-    serve: impl FnOnce(&mut std::os::unix::net::UnixStream, &crate::model::HostSessionProof)
-    + Send
-    + 'static,
-) -> (ControlClient, std::thread::JoinHandle<()>) {
-    let (stream, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    peer.set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let server = std::thread::spawn(move || {
-        let proof = crate::model::HostSessionProof {
-            host_session_id: "publisher-refusal".into(),
-            boot_id: "boot".into(),
-            host_incarnation: "owner".into(),
-        };
-        let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
-        publisher_reply(
-            &mut peer,
-            &proof,
-            hello.request_id,
-            ServerMessage::Response {
-                response: ServerResponse::Connected {
-                    proof: proof.clone(),
-                    resumed: vec![],
-                },
-            },
-        );
-        serve(&mut peer, &proof);
-    });
-    (ControlClient::from_stream(stream).unwrap(), server)
-}
+use super::test_server::{
+    connected, connected_with_closed, observed, published, publisher_connection, publisher_reply,
+};
 
 #[test]
 fn refused_seed_is_reported_to_the_window() {
@@ -1458,7 +1412,7 @@ fn a_source_conflict_drains_the_stale_request_without_an_applied_receipt() {
     );
     assert!(
         rx.try_recv().is_err(),
-        "a refused source edit has no ViewApplied receipt"
+        "a refused source edit has no commit receipt"
     );
     send_with_mirror(&mut client, next_edit, None, &tx, &mut mirror).unwrap();
     assert!(matches!(rx.try_recv().unwrap(), ModelUpdate::Committed {
@@ -2146,6 +2100,7 @@ fn model_read_publishes_new_managed_chat_before_initialized_view_projection() {
             model.agents.push(primary);
             id
         });
+        Arc::make_mut(&mut app.durable).workspace_model_identity = Some(model.identity);
         app.workspace_model = model.clone().into();
         let (tx, rx) = test_model_channel();
         app.workspace_model_tx = tx;
@@ -2322,31 +2277,69 @@ fn model_read_publishes_new_managed_chat_before_initialized_view_projection() {
             _ => unreachable!(),
         });
         if let Some(edit) = &edge {
-            // The observer and publisher use distinct connections. A
-            // metadata edge may arrive before this Insert's own reply.
-            if matches!(edit, ModelEdit::SuggestConversationTitle { .. }) {
-                // The real observer reads this proof-dependent edge as a
-                // complete snapshot, not a fold against its stale view17.
-                let mut observed = model.clone();
-                observed.fold(model.sequence + 1, edit);
-                drop(app.apply_workspace_model_update(ModelUpdate::Read(observed)));
-            } else {
-                drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-                    sequence: model.sequence + 1,
-                    edit: edit.clone(),
-                }));
-            }
+            // The observer receives canonical metadata on its own connection,
+            // before the publisher receives its pending Insert receipt.
+            let sequence = model.sequence + 1;
+            let effects = match edit {
+                ModelEdit::AgentsChanged => EditEffects {
+                    agents: vec![agent.clone()],
+                    ..Default::default()
+                },
+                ModelEdit::RetitleChannel { .. }
+                | ModelEdit::SuggestChannelTitle { .. }
+                | ModelEdit::SuggestConversationTitle { .. } => {
+                    let mut host = model.clone();
+                    host.fold(sequence, edit);
+                    EditEffects {
+                        channels: vec![host.channel(target).unwrap().clone()],
+                        ..Default::default()
+                    }
+                }
+                ModelEdit::CreateChannel {
+                    id,
+                    repository,
+                    title,
+                    ..
+                } => channel_effect(shared(*id, repository, title, 100)),
+                ModelEdit::OpenProject {
+                    repository,
+                    name,
+                    kind,
+                }
+                | ModelEdit::ReopenProject {
+                    repository,
+                    name,
+                    kind,
+                } => EditEffects {
+                    projects: vec![ModelProject {
+                        repository: repository.clone(),
+                        name: name.clone(),
+                        kind: *kind,
+                        ordinal: 1,
+                    }],
+                    ..Default::default()
+                },
+                _ => unreachable!(),
+            };
+            let update = observed(&app.workspace_model, sequence, edit.clone(), effects);
+            drop(app.apply_workspace_model_update(update));
         }
         let newer_metadata = (
             app.workspace_model.channels.clone(),
             app.workspace_model.projects.clone(),
         );
-        let accepted_snapshot = model.clone();
-        drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-            scope: scope.clone(),
-            operation: Some(*operation),
-            model: model.clone(),
-        }));
+        let receipt = view_receipt(
+            ModelEdit::ChangeView {
+                scope: scope.clone(),
+                operation: *operation,
+                expected_revision: *revision,
+                change,
+            }
+            .into(),
+            &model,
+            Some(*revision),
+        );
+        drop(app.apply_workspace_model_update(receipt.clone()));
         if let Some(primary) = primary {
             assert_eq!(
                 app.workspace.order().collect::<Vec<_>>(),
@@ -2373,9 +2366,8 @@ fn model_read_publishes_new_managed_chat_before_initialized_view_projection() {
                     title
                 );
             }
-            let next_sequence = model.sequence + 1;
-            model.fold(next_sequence, edge.as_ref().unwrap());
-            drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+            let current = app.workspace_model.clone();
+            drop(app.apply_workspace_model_update(connected(current)));
             assert_eq!(
                 app.workspace.order().collect::<Vec<_>>(),
                 vec![primary, card]
@@ -2399,6 +2391,9 @@ fn model_read_publishes_new_managed_chat_before_initialized_view_projection() {
             // when the original Insert receipt is delivered again.
             let mut removed = app.workspace_model.clone();
             removed.sequence += 1;
+            // The agent's close commits both its removal and the pane
+            // tombstone, which the observer reads on reconnect.
+            removed.agents.retain(|entry| entry.id != agent.id);
             let view = removed
                 .views
                 .iter_mut()
@@ -2406,12 +2401,14 @@ fn model_read_publishes_new_managed_chat_before_initialized_view_projection() {
                 .unwrap();
             view.apply(&Change::Remove { id: card }).unwrap();
             view.revision += 1;
-            drop(app.apply_workspace_model_update(ModelUpdate::Read(removed.clone())));
-            drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope: scope.clone(),
-                operation: Some(*operation),
-                model: accepted_snapshot,
-            }));
+            drop(
+                app.apply_workspace_model_update(connected_with_closed(
+                    removed.clone(),
+                    vec![card],
+                )),
+            );
+            assert!(!app.card_state(card).unwrap().existence.is_open());
+            drop(app.apply_workspace_model_update(receipt));
             assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![primary]);
             assert!(!app.card_state(card).unwrap().existence.is_open());
             assert_eq!(app.workspace_model.views, removed.views);
@@ -2436,10 +2433,26 @@ fn late_view_snapshot_preserves_observed_channel_and_project_removal() {
             ModelEdit::DeleteChannel { id: channel }
         };
         let next_sequence = original.sequence + 2;
-        drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-            sequence: next_sequence,
+        let removed_projects = close_project
+            .then(|| repository.clone())
+            .into_iter()
+            .collect();
+        let update = observed(
+            &original,
+            next_sequence,
             edit,
-        }));
+            EditEffects {
+                views: vec![crate::workspace_model::delta::ViewRevision {
+                    scope: Scope::Channel(channel),
+                    before: Some(original.views[0].revision),
+                    after: None,
+                }],
+                removed_channels: vec![channel],
+                removed_projects,
+                ..Default::default()
+            },
+        );
+        drop(app.apply_workspace_model_update(update));
         let metadata = app.workspace_model.clone();
         original.sequence += 1;
         original.views[0].revision += 1;
@@ -2451,7 +2464,10 @@ fn late_view_snapshot_preserves_observed_channel_and_project_removal() {
             app.workspace_model.closed_projects,
             metadata.closed_projects
         );
-        assert_eq!(app.workspace_model.views, original.views);
+        assert!(
+            app.workspace_model.views.is_empty(),
+            "the older snapshot cannot restore the deleted scope"
+        );
     }
 }
 
@@ -4051,10 +4067,14 @@ fn stale_managed_pane_is_fenced_alone_while_its_scope_seeds_and_projects() {
         });
         model.agents.push(agent.clone());
         let published = intercept_publishes(&mut app);
-        drop(app.apply_workspace_model_update(ModelUpdate::Connected(model.clone())));
+        drop(app.apply_workspace_model_update(connected(model.clone())));
         assert!(app.shared_views.quarantined.contains(&managed));
         assert!(app.shared_views.blocked.is_empty());
-        let edits = drain(&published);
+        let requests: Vec<_> = std::iter::from_fn(|| published.try_recv_request().ok()).collect();
+        let edits: Vec<_> = requests
+            .iter()
+            .map(|request| request.edit.clone())
+            .collect();
         let seeds = edits
             .iter()
             .filter_map(|edit| match edit {
@@ -4086,13 +4106,28 @@ fn stale_managed_pane_is_fenced_alone_while_its_scope_seeds_and_projects() {
             model.views[0].panes.push(sibling_pane);
             model.views[0].revision += 1;
         }
-        for seeded in [&scope, &Scope::Channel(other)] {
+        for request in requests {
+            let ModelEdit::SeedView { scope: seeded, .. } = &request.edit else {
+                continue;
+            };
+            if seeded != &scope && seeded != &Scope::Channel(other) {
+                continue;
+            }
+            // An empty seed creates a view if this scope had no stored row.
+            if !model.views.iter().any(|view| &view.scope == seeded) {
+                let mut view = View::empty(seeded.clone());
+                view.revision = model
+                    .views
+                    .iter()
+                    .map(|view| view.revision)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                model.views.push(view);
+            }
             model.sequence += 1;
-            drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope: seeded.clone(),
-                operation: None,
-                model: model.clone(),
-            }));
+            let update = seed_receipt(&app, request, &model);
+            drop(app.apply_workspace_model_update(update));
         }
         let members = &app
             .durable
@@ -4312,7 +4347,7 @@ fn fenced_terminal_whose_attachment_failed_cannot_be_retried() {
     });
     model.agents.push(agent);
     let _published = intercept_publishes(&mut app);
-    drop(app.apply_workspace_model_update(ModelUpdate::Connected(model)));
+    drop(app.apply_workspace_model_update(connected(model)));
     assert!(app.shared_views.quarantined.contains(&managed));
 
     app.cards
@@ -4688,7 +4723,7 @@ fn attention_first_model_sync_adopts_current_managed_membership_before_stale_pla
             };
         }
         let incoming = std::mem::take(&mut app.workspace_model).into_model();
-        drop(app.apply_workspace_model_update(ModelUpdate::Connected(incoming)));
+        drop(app.apply_workspace_model_update(connected(incoming)));
         let target = app
             .card_state(pane.id)
             .expect("first incoming snapshot adopted its exact managed pane");
@@ -4916,16 +4951,18 @@ fn observed_managed_terminal_exit_projects_without_live_adoption_or_relaunch() {
             "an ended terminal grants no live adoption authority"
         );
         let incoming = std::mem::take(&mut app.workspace_model).into_model();
-        drop(app.apply_workspace_model_update(ModelUpdate::Connected(incoming.clone())));
-        // An ended pane cannot use the eager live-agent adoption path.
-        // Its passive shared projection waits for the publisher's seed
-        // acknowledgements, just as an ordinary saved terminal does.
-        for view in &incoming.views {
-            drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope: view.scope.clone(),
-                operation: None,
-                model: incoming.clone(),
-            }));
+        let published = intercept_publishes(&mut app);
+        drop(app.apply_workspace_model_update(connected(incoming.clone())));
+        // An ended pane cannot use eager live-agent adoption. If a scope
+        // requires local migration, settle its actual seed request.
+        let requests: Vec<_> = std::iter::from_fn(|| published.try_recv_request().ok()).collect();
+        for request in requests {
+            if matches!(&request.edit, ModelEdit::SeedView { scope, .. }
+                if incoming.views.iter().any(|view| &view.scope == scope))
+            {
+                let update = seed_receipt(&app, request, &incoming);
+                drop(app.apply_workspace_model_update(update));
+            }
         }
         assert!(
             app.shared_views.quarantined.is_empty() && app.shared_views.blocked.is_empty(),
@@ -4972,7 +5009,7 @@ fn ended_managed_terminal_cannot_substitute_another_launch_recipe() {
             }),
         };
         let incoming = std::mem::take(&mut app.workspace_model).into_model();
-        drop(app.apply_workspace_model_update(ModelUpdate::Connected(incoming)));
+        drop(app.apply_workspace_model_update(connected(incoming)));
         assert!(!app.shared_views.quarantined.is_empty());
         assert!(
             app.durable
@@ -5004,7 +5041,7 @@ fn attention_model_sync_never_recreates_removed_replaced_or_ambiguous_managed_pa
             }
         }
         let incoming = std::mem::take(&mut app.workspace_model).into_model();
-        drop(app.apply_workspace_model_update(ModelUpdate::Connected(incoming)));
+        drop(app.apply_workspace_model_update(connected(incoming)));
         assert!(
             app.card_state(pane.id).is_none(),
             "{state} canonical evidence cannot fall back to the original placement"
@@ -5090,6 +5127,23 @@ fn registry(channels: Vec<ModelChannel>) -> WorkspaceModel {
     }
 }
 
+fn create_channel_edit(channel: &ModelChannel) -> ModelEdit {
+    ModelEdit::CreateChannel {
+        id: channel.id,
+        repository: channel.repository.clone(),
+        title: channel.title.clone(),
+        title_source: channel.title_source,
+        checkout: channel.checkout.clone(),
+    }
+}
+
+fn channel_effect(channel: ModelChannel) -> EditEffects {
+    EditEffects {
+        channels: vec![channel],
+        ..Default::default()
+    }
+}
+
 fn rank_receipt(app: &Cagents, id: ChannelId, ordinal: u32, sequence: u64) -> ModelUpdate {
     let local = app
         .durable
@@ -5102,26 +5156,99 @@ fn rank_receipt(app: &Cagents, id: ChannelId, ordinal: u32, sequence: u64) -> Mo
         .project(local.project_id)
         .unwrap()
         .repository;
-    let mut model = app.workspace_model.clone();
-    model.sequence = sequence;
-    // A server snapshot contains assigned project/channel ranks, not the
-    // pending placeholders a client folds from observer edges.
-    for project in &mut model.projects {
-        if project.ordinal == PENDING_ORDINAL {
-            project.ordinal = 1;
-        }
-    }
-    model
-        .channels
-        .retain(|channel| channel.id != id && channel.ordinal != PENDING_ORDINAL);
-    model
-        .channels
-        .push(shared(id, repository, &local.title, ordinal));
-    ModelUpdate::Ranked { channel: id, model }
+    let mut row = shared(id, repository, &local.title, ordinal);
+    row.title_source = local.title_source;
+    row.checkout = local.checkout.clone();
+    published(
+        create_channel_edit(&row).into(),
+        EditReceipt {
+            identity: app.workspace_model.identity,
+            sequence,
+            effects: channel_effect(row),
+        },
+        vec![],
+    )
 }
 
-/// The real observer and publisher deliver canonical effects, rather
-/// than the legacy Edited message used by metadata-only unit fixtures.
+fn view_receipt(request: ModelRequest, model: &WorkspaceModel, before: Option<u64>) -> ModelUpdate {
+    use crate::workspace_model::delta::ViewRevision;
+    let scope = match &request.edit {
+        ModelEdit::ChangeView { scope, .. } | ModelEdit::SeedView { scope, .. } => scope.clone(),
+        _ => panic!("the publisher sent a view edit"),
+    };
+    let view = model.views.iter().find(|view| view.scope == scope).unwrap();
+    let effects = if Some(view.revision) == before {
+        EditEffects::default()
+    } else {
+        EditEffects {
+            views: vec![ViewRevision {
+                scope,
+                before,
+                after: Some(view.revision),
+            }],
+            ..Default::default()
+        }
+    };
+    published(
+        request,
+        EditReceipt {
+            identity: model.identity,
+            sequence: model.sequence,
+            effects,
+        },
+        vec![view.clone()],
+    )
+}
+
+fn seed_receipt(app: &Cagents, request: ModelRequest, model: &WorkspaceModel) -> ModelUpdate {
+    let ModelEdit::SeedView { scope, .. } = &request.edit else {
+        panic!("the publisher sent a view seed");
+    };
+    let before = app
+        .workspace_model
+        .views
+        .iter()
+        .find(|view| &view.scope == scope);
+    view_receipt(request, model, before.map(|view| view.revision))
+}
+
+fn observed_project(
+    model: &WorkspaceModel,
+    sequence: u64,
+    repository: &Path,
+    name: &str,
+    kind: ProjectKind,
+    reopen: bool,
+) -> ModelUpdate {
+    let edit = if reopen {
+        ModelEdit::ReopenProject {
+            repository: repository.into(),
+            name: name.into(),
+            kind,
+        }
+    } else {
+        ModelEdit::OpenProject {
+            repository: repository.into(),
+            name: name.into(),
+            kind,
+        }
+    };
+    observed(
+        model,
+        sequence,
+        edit,
+        EditEffects {
+            projects: vec![ModelProject {
+                repository: repository.into(),
+                name: name.into(),
+                kind,
+                ordinal: 1,
+            }],
+            ..Default::default()
+        },
+    )
+}
+
 #[test]
 fn delta_channel_titles_save_once_per_burst_and_keep_canonical_names() {
     use crate::workspace_model::views::View;
@@ -5253,7 +5380,7 @@ fn a_reconnecting_window_applies_a_missed_project_close() {
     let (mut app, project, repository) = app_with_project();
     let mut model = registry(Vec::new());
     model.closed_projects.push(repository.clone());
-    drop(app.apply_workspace_model_update(ModelUpdate::Connected(model)));
+    drop(app.apply_workspace_model_update(connected(model)));
     assert!(app.project_ui.closing.contains_key(&project));
     let generation = app.project_ui.close_generation[&project];
     drop(
@@ -5275,24 +5402,31 @@ fn a_late_close_callback_cannot_override_a_reopen() {
     let mut model = registry(Vec::new());
     model.sequence = 1;
     model.closed_projects.push(repository.clone());
-    drop(app.apply_workspace_model_update(ModelUpdate::Connected(model)));
+    drop(app.apply_workspace_model_update(connected(model)));
     assert!(app.project_ui.closing.contains_key(&project));
     let generation = app.project_ui.close_generation[&project];
 
-    drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-        sequence: 2,
-        edit: ModelEdit::ReopenProject {
-            kind: Default::default(),
+    let reopened = observed_project(
+        &app.workspace_model,
+        2,
+        &repository,
+        "repo",
+        ProjectKind::Git,
+        true,
+    );
+    drop(app.apply_workspace_model_update(reopened));
+    let closed = observed(
+        &app.workspace_model,
+        1,
+        ModelEdit::CloseProject {
             repository: repository.clone(),
-            name: "repo".into(),
         },
-    }));
-    drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-        sequence: 1,
-        edit: ModelEdit::CloseProject {
-            repository: repository.clone(),
+        EditEffects {
+            removed_projects: vec![repository.clone()],
+            ..Default::default()
         },
-    }));
+    );
+    drop(app.apply_workspace_model_update(closed));
     drop(
         app.handle_project_action(super::super::project_ui::Action::ProjectSessionsClosed(
             project,
@@ -5309,7 +5443,6 @@ fn a_late_close_callback_cannot_override_a_reopen() {
 #[test]
 fn an_unchanged_explicit_open_acknowledges_the_pending_reopen() {
     let (mut app, project, repository) = app_with_project();
-    app.project_ui.reopening.insert(project, repository.clone());
     let mut model = registry(Vec::new());
     model.projects.push(ModelProject {
         kind: Default::default(),
@@ -5317,10 +5450,25 @@ fn an_unchanged_explicit_open_acknowledges_the_pending_reopen() {
         name: "repo".into(),
         ordinal: 1,
     });
-    drop(app.apply_workspace_model_update(ModelUpdate::Reopened {
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+    app.project_ui.reopening.insert(project, repository.clone());
+    let edit = ModelEdit::ReopenProject {
         repository: repository.clone(),
-        model,
-    }));
+        name: "repo".into(),
+        kind: ProjectKind::Git,
+    };
+    drop(app.apply_workspace_model_update(published(
+        edit.into(),
+        EditReceipt {
+            identity: model.identity,
+            sequence: model.sequence,
+            effects: EditEffects {
+                projects: model.projects,
+                ..Default::default()
+            },
+        },
+        vec![],
+    )));
     assert!(!app.project_ui.is_reopening(&repository));
     assert!(app.sidebar_model.project(project).is_some());
 }
@@ -5456,14 +5604,16 @@ fn shared_folder_reopen_loads_new_rows_and_preserves_acknowledged_terminal_membe
     }
 
     fn reopen(app: &mut Cagents, path: &Path, sequence: u64) {
-        let task = app.update(Message::WorkspaceModelObserved(ModelUpdate::Edited {
+        let name = path.file_name().unwrap().to_string_lossy();
+        let update = observed_project(
+            &app.workspace_model,
             sequence,
-            edit: ModelEdit::ReopenProject {
-                repository: path.to_path_buf(),
-                name: path.file_name().unwrap().to_string_lossy().into_owned(),
-                kind: ProjectKind::Folder,
-            },
-        }));
+            path,
+            &name,
+            ProjectKind::Folder,
+            true,
+        );
+        let task = app.update(Message::WorkspaceModelObserved(update));
         let loaded = first_message(task).expect("the actual model edit schedules its loader");
         assert!(matches!(&loaded, Message::RepositoryLoaded {
             open_cards: false,
@@ -5471,6 +5621,9 @@ fn shared_folder_reopen_loads_new_rows_and_preserves_acknowledged_terminal_membe
             ..
         } if loaded.project.repository == path && loaded.project.kind == ProjectKind::Folder));
         drop(app.update(loaded));
+        // The background loader queues this reconciliation before the
+        // publisher can offer the freshly discovered worktree scope.
+        drop(app.update(Message::RepositoryReconciliationDue));
     }
 
     for explicitly_filed in [false, true] {
@@ -5500,9 +5653,9 @@ fn shared_folder_reopen_loads_new_rows_and_preserves_acknowledged_terminal_membe
         let strip = app.workspace.order().collect::<Vec<_>>();
         let published = intercept_publishes(&mut app);
         drop(
-            app.update(Message::WorkspaceModelObserved(ModelUpdate::Connected(
-                registry(Vec::new()),
-            ))),
+            app.update(Message::WorkspaceModelObserved(connected(registry(
+                Vec::new(),
+            )))),
         );
         reopen(&mut app, &parent, 1);
         assert!(app.known_worktree_roots.contains(&parent));
@@ -5516,14 +5669,14 @@ fn shared_folder_reopen_loads_new_rows_and_preserves_acknowledged_terminal_membe
         // canonical projection therefore both run through the App reducer.
         let mut model = app.workspace_model.clone();
         model.sequence = 2;
-        model.views.push(View::empty(scope.clone()));
-        drop(
-            app.update(Message::WorkspaceModelObserved(ModelUpdate::ViewApplied {
-                scope: scope.clone(),
-                operation: None,
-                model,
-            })),
-        );
+        let mut view = View::empty(scope.clone());
+        view.revision = 1;
+        model.views.push(view);
+        let seed = std::iter::from_fn(|| published.try_recv_request().ok())
+            .find(|request| matches!(&request.edit, ModelEdit::SeedView { scope: seeded, .. } if *seeded == scope))
+            .expect("the new folder offers its scope");
+        let update = seed_receipt(&app, seed, &model);
+        drop(app.update(Message::WorkspaceModelObserved(update)));
         drain(&published);
         session.id = TerminalId::new();
         session.launch.working_directory = nested.clone();
@@ -5611,13 +5764,18 @@ fn shared_folder_reopen_loads_new_rows_and_preserves_acknowledged_terminal_membe
         );
         assert!(view.apply(&change).unwrap());
         view.revision += 1;
-        drop(
-            app.update(Message::WorkspaceModelObserved(ModelUpdate::ViewApplied {
+        let update = view_receipt(
+            ModelEdit::ChangeView {
                 scope,
-                operation: Some(operation),
-                model: acknowledged,
-            })),
+                operation,
+                expected_revision,
+                change,
+            }
+            .into(),
+            &acknowledged,
+            Some(expected_revision),
         );
+        drop(app.update(Message::WorkspaceModelObserved(update)));
         assert_eq!(
             app.durable.card_scopes.get(&card),
             Some(&parent),
@@ -5926,10 +6084,17 @@ fn a_deleted_channel_detaches_its_cards_without_a_second_host_close() {
     app.workspace_model = registry(vec![shared(id, &repository, "doomed", 4)]).into();
     let published = intercept_publishes(&mut app);
 
-    let _ = app.apply_workspace_model_update(ModelUpdate::Edited {
-        sequence: 5,
-        edit: ModelEdit::DeleteChannel { id },
-    });
+    let update = observed(
+        &app.workspace_model,
+        5,
+        ModelEdit::DeleteChannel { id },
+        EditEffects {
+            removed_channels: vec![id],
+            closed: vec![conversation],
+            ..Default::default()
+        },
+    );
+    drop(app.apply_workspace_model_update(update));
     assert!(app.channel_ui.was_deleted(id));
     assert!(!app.channel_ui.is_deleting(id));
     assert!(
@@ -6285,7 +6450,7 @@ fn joining_a_replacement_registry_reopens_projects_it_lacks() {
     let mut reconnected = first.clone();
     reconnected.projects.clear();
     reconnected.sequence += 1;
-    drop(app.apply_workspace_model_update(ModelUpdate::Connected(reconnected)));
+    drop(app.apply_workspace_model_update(connected(reconnected)));
     assert_eq!(
         opens(drain(&published)),
         0,
@@ -6324,7 +6489,7 @@ fn joining_a_replacement_registry_reopens_projects_it_lacks() {
     });
     let mut successor = registry(Vec::new());
     successor.closed_projects.push(others[3].clone());
-    drop(app.apply_workspace_model_update(ModelUpdate::Connected(successor)));
+    drop(app.apply_workspace_model_update(connected(successor)));
     let edits = drain(&published);
     assert!(
         !edits.iter().any(|edit| matches!(edit,
@@ -6335,7 +6500,7 @@ fn joining_a_replacement_registry_reopens_projects_it_lacks() {
 
     let mut holding = registry(Vec::new());
     holding.projects.push(held_project(&repository));
-    drop(app.apply_workspace_model_update(ModelUpdate::Connected(holding)));
+    drop(app.apply_workspace_model_update(connected(holding)));
     assert_eq!(opens(drain(&published)), 0);
 
     // Only a complete pass introduces: a repository pass leaves it owed.
@@ -6366,7 +6531,7 @@ fn a_window_joining_with_an_unshared_channel_keeps_and_publishes_it() {
     Arc::make_mut(&mut app.durable).channels.push(channel);
     let published = intercept_publishes(&mut app);
 
-    let _ = app.apply_workspace_model_update(ModelUpdate::Connected(registry(Vec::new())));
+    let _ = app.apply_workspace_model_update(connected(registry(Vec::new())));
 
     let kept = app
         .durable
@@ -6433,7 +6598,7 @@ fn an_unshared_channel_keeps_its_removed_checkout_when_published() {
         .extend([gone, plain]);
     let published = intercept_publishes(&mut app);
 
-    let _ = app.apply_workspace_model_update(ModelUpdate::Connected(registry(Vec::new())));
+    let _ = app.apply_workspace_model_update(connected(registry(Vec::new())));
 
     let created = drain(&published)
         .into_iter()
@@ -6464,7 +6629,7 @@ fn a_window_joining_after_a_shared_channel_was_deleted_elsewhere_retires_it() {
     durable.workspace_model_identity = Some(identity);
     let published = intercept_publishes(&mut app);
 
-    let _ = app.apply_workspace_model_update(ModelUpdate::Connected(WorkspaceModel {
+    let _ = app.apply_workspace_model_update(connected(WorkspaceModel {
         identity,
         ..registry(Vec::new())
     }));
@@ -6518,7 +6683,7 @@ fn a_replaced_registry_retires_nothing_and_is_told_what_this_window_has() {
 
     let replacement = registry(Vec::new());
     let identity = replacement.identity;
-    let _ = app.apply_workspace_model_update(ModelUpdate::Connected(replacement));
+    let _ = app.apply_workspace_model_update(connected(replacement));
 
     let kept = app
         .durable
@@ -6564,7 +6729,7 @@ fn startup_republication_keeps_ranked_channels_stable_when_create_echoes_arrive_
     assert_eq!(app.workspace_model.identity, NO_REGISTRY);
     let published = intercept_publishes(&mut app);
     let replacement = registry(Vec::new());
-    drop(app.apply_workspace_model_update(ModelUpdate::Connected(replacement)));
+    drop(app.apply_workspace_model_update(connected(replacement)));
     let edits = drain(&published);
     let creates = edits
         .iter()
@@ -6581,40 +6746,31 @@ fn startup_republication_keeps_ranked_channels_stable_when_create_echoes_arrive_
         app.workspace_model.channels.is_empty(),
         "publication is not an observer acknowledgement"
     );
-    drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-        sequence: 1,
-        edit: ModelEdit::OpenProject {
-            repository: repository.clone(),
-            name: "repo".into(),
-            kind: ProjectKind::Git,
-        },
-    }));
-    // The reply wins the race against the originating create's observer
-    // echo, precisely the interleaving possible during startup republishing.
+    let opened = observed_project(
+        &app.workspace_model,
+        1,
+        &repository,
+        "repo",
+        ProjectKind::Git,
+        false,
+    );
+    drop(app.apply_workspace_model_update(opened));
+
+    // The publisher reply may beat the equivalent observer delta.
     let first_reply = rank_receipt(&app, first, 1, 2);
-    let ModelUpdate::Ranked {
-        model: first_snapshot,
-        ..
-    } = first_reply.clone()
-    else {
-        unreachable!()
-    };
     drop(app.apply_workspace_model_update(first_reply));
     assert_eq!(ranks(&app), [(second, 2), (first, 1)]);
-    drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-        sequence: 2,
-        edit: creates[0].1.clone(),
-    }));
-    assert_eq!(ranks(&app), [(second, 2), (first, 1)]);
-    drop(app.apply_workspace_model_update(rank_receipt(&app, second, 2, 4)));
+    let first_snapshot = app.workspace_model.clone();
+    let second_reply = rank_receipt(&app, second, 2, 4);
+    drop(app.apply_workspace_model_update(second_reply));
     assert_eq!(
         ranks(&app),
         [(second, 2), (first, 1)],
-        "a late echo cannot turn the first authoritative rank back into a newer provisional rank"
+        "a late echo cannot overwrite the first authoritative rank"
     );
-    // The observer took this A-only read before B's publisher committed,
-    // but delivered it after the B reply. It must not retire selected B.
-    drop(app.apply_workspace_model_update(ModelUpdate::Read(first_snapshot)));
+    // The observer took this A-only read before B's publisher committed.
+    // The later B receipt fences B's row without advancing the snapshot floor.
+    drop(app.apply_workspace_model_update(connected(first_snapshot)));
     assert_eq!(ranks(&app), [(second, 2), (first, 1)]);
     assert_eq!(app.durable.active_channel, Some(second));
     assert!(
@@ -6623,11 +6779,24 @@ fn startup_republication_keeps_ranked_channels_stable_when_create_echoes_arrive_
             .iter()
             .any(|channel| channel.id == second)
     );
-    assert_eq!(app.shared_views.snapshot_sequence, 4);
-    drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-        sequence: 4,
-        edit: creates[1].1.clone(),
-    }));
+    assert_eq!(app.shared_views.snapshot_sequence, 2);
+    assert_eq!(app.workspace_model.sequence, 4);
+    // Both observer deltas were delayed behind the publisher's replies.
+    let first_echo = observed(
+        &app.workspace_model,
+        2,
+        creates[0].1.clone(),
+        channel_effect(shared(first, &repository, "Saved first", 1)),
+    );
+    drop(app.apply_workspace_model_update(first_echo));
+    assert_eq!(ranks(&app), [(second, 2), (first, 1)]);
+    let second_echo = observed(
+        &app.workspace_model,
+        4,
+        creates[1].1.clone(),
+        channel_effect(shared(second, &repository, "Saved second", 2)),
+    );
+    drop(app.apply_workspace_model_update(second_echo));
     assert_eq!(ranks(&app), [(second, 2), (first, 1)]);
     let mut settled = app.workspace_model.clone();
     settled.sequence = 5;
@@ -6649,33 +6818,29 @@ fn delayed_rank_receipts_preserve_newer_metadata_and_do_not_revive_deleted_chann
         .channels
         .push(local(id, project, "Original", 1));
     let receipt = rank_receipt(&app, id, 7, 2);
-    drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-        sequence: 2,
-        edit: ModelEdit::CreateChannel {
-            id,
-            repository: repository.clone(),
-            title: "Original".into(),
-            title_source: Default::default(),
-            checkout: None,
-        },
-    }));
-    drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-        sequence: 3,
-        edit: ModelEdit::RetitleChannel {
-            id,
-            title: "Newer user title".into(),
-        },
-    }));
-    assert_eq!(
-        app.workspace_model.channel(id).unwrap().ordinal,
-        PENDING_ORDINAL
+    let created = shared(id, &repository, "Original", 7);
+    let echo = observed(
+        &app.workspace_model,
+        2,
+        create_channel_edit(&created),
+        channel_effect(created),
     );
+    drop(app.apply_workspace_model_update(echo));
+    let edit = ModelEdit::RetitleChannel {
+        id,
+        title: "Newer user title".into(),
+    };
+    let mut row = shared(id, &repository, "Newer user title", 7);
+    row.title_source = crate::model::ChannelTitleSource::Manual;
+    let changed = observed(&app.workspace_model, 3, edit, channel_effect(row));
+    drop(app.apply_workspace_model_update(changed));
+    assert_eq!(app.workspace_model.channel(id).unwrap().ordinal, 7);
     drop(app.apply_workspace_model_update(receipt.clone()));
     let canonical = app.workspace_model.channel(id).unwrap();
     assert_eq!(canonical.ordinal, 7);
     assert_eq!(canonical.title, "Newer user title");
     assert_eq!(app.workspace_model.sequence, 3);
-    assert_eq!(app.shared_views.snapshot_sequence, 2);
+    assert_eq!(app.shared_views.snapshot_sequence, 0);
     let local = app
         .durable
         .channels
@@ -6685,25 +6850,21 @@ fn delayed_rank_receipts_preserve_newer_metadata_and_do_not_revive_deleted_chann
     assert_eq!(local.ordinal, 7);
     assert_eq!(local.title, "Newer user title");
     assert!(local.shared);
-    // Ordinary remote pending channels still take a newer provisional rank.
+    // A distinct remote creation brings its own assigned rank. Replaying
+    // the older receipt changes neither this row nor the newer title.
     let remote = ChannelId::new();
-    drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-        sequence: 4,
-        edit: ModelEdit::CreateChannel {
-            id: remote,
-            repository,
-            title: "Still pending".into(),
-            title_source: Default::default(),
-            checkout: None,
-        },
-    }));
+    let row = shared(remote, &repository, "Remote channel", 8);
+    let created = observed(
+        &app.workspace_model,
+        4,
+        create_channel_edit(&row),
+        channel_effect(row),
+    );
+    drop(app.apply_workspace_model_update(created));
     let before_duplicate = app.durable.channels.clone();
     drop(app.apply_workspace_model_update(receipt.clone()));
     assert_eq!(app.durable.channels, before_duplicate);
-    assert_eq!(
-        app.workspace_model.channel(remote).unwrap().ordinal,
-        PENDING_ORDINAL
-    );
+    assert_eq!(app.workspace_model.channel(remote).unwrap().ordinal, 8);
     assert_eq!(
         app.durable
             .channels
@@ -6740,10 +6901,16 @@ fn delayed_rank_receipts_preserve_newer_metadata_and_do_not_revive_deleted_chann
         9
     );
     // A real newer delete goes through the application's retirement path.
-    drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-        sequence: 6,
-        edit: ModelEdit::DeleteChannel { id },
-    }));
+    let deleted = observed(
+        &app.workspace_model,
+        6,
+        ModelEdit::DeleteChannel { id },
+        EditEffects {
+            removed_channels: vec![id],
+            ..Default::default()
+        },
+    );
+    drop(app.apply_workspace_model_update(deleted));
     assert!(app.workspace_model.channel(id).is_none());
     let durable = Arc::clone(&app.durable);
     let model = app.workspace_model.clone();
@@ -6754,52 +6921,63 @@ fn delayed_rank_receipts_preserve_newer_metadata_and_do_not_revive_deleted_chann
 }
 
 #[test]
-fn rank_receipts_repair_duplicate_proof_and_reject_unknown_foreign_or_stale_sources() {
-    for invalid in [
-        "unknown",
-        "foreign",
-        "stale",
-        "pending",
-        "absent",
-        "newer-delete",
-    ] {
-        let (mut app, project, _) = app_with_project();
+fn rank_receipts_repair_duplicate_proof_and_respect_registry_and_row_fences() {
+    for invalid in ["unknown", "foreign", "stale", "newer-delete"] {
+        let (mut app, project, repository) = app_with_project();
         let id = ChannelId::new();
-        app.workspace_model = registry(Vec::new()).into();
-        app.workspace_model.sequence = 10;
-        app.shared_views.snapshot_sequence = 5;
-        let mut local = local(id, project, "Retained", 7);
-        local.shared = true;
-        Arc::make_mut(&mut app.durable).channels.push(local);
-        let ModelUpdate::Ranked { mut model, .. } = rank_receipt(&app, id, 7, 10) else {
-            unreachable!()
+        let row = shared(id, &repository, "Retained", 7);
+        let mut initial = registry(vec![row.clone()]);
+        initial.sequence = 5;
+        let _initial_requests = intercept_publishes(&mut app);
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(local(id, project, &row.title, 7));
+        drop(app.apply_workspace_model_update(connected(initial)));
+        let mut stale = row;
+        stale.title = "Older canonical title".into();
+        let edit = create_channel_edit(&stale);
+        let mut receipt = EditReceipt {
+            identity: app.workspace_model.identity,
+            sequence: 10,
+            effects: channel_effect(stale),
         };
         match invalid {
-            "unknown" => model.identity = NO_REGISTRY,
-            "foreign" => model.identity = uuid::Uuid::new_v4(),
-            "stale" => model.sequence = 4,
-            "pending" => model.channels[0].ordinal = PENDING_ORDINAL,
-            "absent" => Arc::make_mut(&mut app.durable).channels.clear(),
-            "newer-delete" => model.sequence = 9,
+            "unknown" => receipt.identity = NO_REGISTRY,
+            "foreign" => receipt.identity = uuid::Uuid::new_v4(),
+            "stale" => receipt.sequence = 4,
+            "newer-delete" => {
+                let deleted = observed(
+                    &app.workspace_model,
+                    10,
+                    ModelEdit::DeleteChannel { id },
+                    EditEffects {
+                        removed_channels: vec![id],
+                        ..Default::default()
+                    },
+                );
+                drop(app.apply_workspace_model_update(deleted));
+                assert!(app.workspace_model.channel(id).is_none());
+                receipt.sequence = 9;
+            }
             _ => unreachable!(),
         }
         let durable = Arc::clone(&app.durable);
         let current = app.workspace_model.clone();
         let before_snapshot = app.shared_views.snapshot_sequence;
-        let published = intercept_publishes(&mut app);
-        drop(app.apply_workspace_model_update(ModelUpdate::Ranked { channel: id, model }));
+        let requests = intercept_publishes(&mut app);
+        let update = published(edit.into(), receipt, vec![]);
+        drop(app.apply_workspace_model_update(update));
         assert_eq!(app.durable, durable, "{invalid}");
         assert_eq!(app.workspace_model, current, "{invalid}");
         assert_eq!(
             app.shared_views.snapshot_sequence, before_snapshot,
             "{invalid}"
         );
-        assert!(drain(&published).is_empty(), "{invalid}");
+        assert!(drain(&requests).is_empty(), "{invalid}");
     }
-    // A duplicate real acknowledgement must repair a missing canonical
-    // cache even when local rank/shared already match. Only complete proof
-    // may advance this sequence and fence older observer snapshots.
-    let (mut app, project, _) = app_with_project();
+    // A real acknowledgement repairs a missing canonical row even when the
+    // local rank matches, but only a full snapshot can advance its floor.
+    let (mut app, project, repository) = app_with_project();
     let id = ChannelId::new();
     app.workspace_model = registry(Vec::new()).into();
     app.workspace_model.sequence = 10;
@@ -6810,9 +6988,43 @@ fn rank_receipts_repair_duplicate_proof_and_reject_unknown_foreign_or_stale_sour
     assert!(app.workspace_model.channel(id).is_none());
     drop(app.apply_workspace_model_update(rank_receipt(&app, id, 7, 10)));
     assert_eq!(app.workspace_model.channel(id).unwrap().ordinal, 7);
-    assert_eq!(app.shared_views.snapshot_sequence, 10);
+    assert_eq!(app.shared_views.snapshot_sequence, 0);
     assert_eq!(app.durable.channels[0].ordinal, 7);
     assert!(app.durable.channels[0].shared);
+
+    // A canonical receipt also establishes a channel never held by the
+    // window, for example when a previously removed local row is recreated.
+    let newly_seen = shared(ChannelId::new(), &repository, "Newly seen", 8);
+    let _requests = intercept_publishes(&mut app);
+    let update = published(
+        create_channel_edit(&newly_seen).into(),
+        EditReceipt {
+            identity: app.workspace_model.identity,
+            sequence: 11,
+            effects: channel_effect(newly_seen.clone()),
+        },
+        vec![],
+    );
+    assert!(
+        !app.durable
+            .channels
+            .iter()
+            .any(|entry| entry.id == newly_seen.id)
+    );
+    drop(app.apply_workspace_model_update(update));
+    assert_eq!(
+        app.workspace_model.channel(newly_seen.id),
+        Some(&newly_seen)
+    );
+    let adopted = app
+        .durable
+        .channels
+        .iter()
+        .find(|entry| entry.id == newly_seen.id)
+        .unwrap();
+    assert!(adopted.shared);
+    assert_eq!(adopted.ordinal, 8);
+    assert_eq!(adopted.title, "Newly seen");
 }
 
 /// The rank the registry assigns replaces the provisional one a local
@@ -6820,7 +7032,7 @@ fn rank_receipts_repair_duplicate_proof_and_reject_unknown_foreign_or_stale_sour
 /// window that adopted it agree on where it sorts. The same answer is the
 /// proof the registry holds it.
 #[test]
-fn six_creations_stay_above_saved_mixed_rows_through_pending_echoes_rank_leap_and_reopen() {
+fn six_creations_stay_above_saved_mixed_rows_through_rank_leap_echoes_and_reopen() {
     use crate::sidebar::{SelectionRow, SidebarAction};
     use crate::workspace_model::{NavigationItem, NavigationOrder};
     fn channel_rows(app: &Cagents) -> Vec<ChannelId> {
@@ -6955,25 +7167,8 @@ fn six_creations_stay_above_saved_mixed_rows_through_pending_echoes_rank_leap_an
         )),
         "creation must not rewrite the user's saved relative order"
     );
-    // Folded creates prove existence but still carry the pending sentinel.
-    // They must neither poison max+1 nor turn their source order into ties.
-    for (index, id) in created.iter().enumerate() {
-        drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-            sequence: 100 + index as u64,
-            edit: ModelEdit::CreateChannel {
-                id: *id,
-                repository: repository.clone(),
-                title: String::new(),
-                title_source: Default::default(),
-                checkout: None,
-            },
-        }));
-        assert_eq!(
-            &channel_rows(&app)[..6],
-            created.iter().rev().copied().collect::<Vec<_>>()
-        );
-        assert_ne!(app.next_provisional_ordinal(), PENDING_ORDINAL);
-    }
+    // The first receipt can jump the registry's rank far beyond the
+    // window's provisional ranks. Pending local creations stay above it.
     drop(app.apply_workspace_model_update(rank_receipt(&app, created[0], 600, 100)));
     assert_eq!(
         &channel_rows(&app)[..6],
@@ -6988,12 +7183,19 @@ fn six_creations_stay_above_saved_mixed_rows_through_pending_echoes_rank_leap_an
             .ordinal,
         601
     );
-    assert_eq!(
-        app.workspace_model.channel(created[1]).unwrap().ordinal,
-        PENDING_ORDINAL,
+    assert!(
+        app.workspace_model.channel(created[1]).is_none(),
         "a provisional UI rank never claims a registry assignment"
     );
     for (index, id) in created.iter().enumerate().skip(1) {
+        let row = shared(*id, &repository, "", 600 + index as u32);
+        let echo = observed(
+            &app.workspace_model,
+            100 + index as u64,
+            create_channel_edit(&row),
+            channel_effect(row),
+        );
+        drop(app.apply_workspace_model_update(echo));
         drop(app.apply_workspace_model_update(rank_receipt(
             &app,
             *id,
@@ -7005,28 +7207,19 @@ fn six_creations_stay_above_saved_mixed_rows_through_pending_echoes_rank_leap_an
             created.iter().rev().copied().collect::<Vec<_>>(),
             "each acknowledgement preserves the still newer pending creations"
         );
+        assert_ne!(app.next_provisional_ordinal(), PENDING_ORDINAL);
     }
     let mut settled = app.workspace_model.clone();
     settled.sequence = 200;
-    for (index, id) in created.iter().enumerate() {
-        settled
-            .channels
-            .iter_mut()
-            .find(|channel| channel.id == *id)
-            .unwrap()
-            .ordinal = 600 + index as u32;
-    }
-    drop(app.apply_workspace_model_update(ModelUpdate::Read(settled.clone())));
-    drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-        sequence: 101,
-        edit: ModelEdit::CreateChannel {
-            id: created[0],
-            repository: repository.clone(),
-            title: "stale echo".into(),
-            title_source: Default::default(),
-            checkout: None,
-        },
-    }));
+    drop(app.apply_workspace_model_update(connected(settled.clone())));
+    let row = shared(created[0], &repository, "", 600);
+    let echo = observed(
+        &app.workspace_model,
+        100,
+        create_channel_edit(&row),
+        channel_effect(row),
+    );
+    drop(app.apply_workspace_model_update(echo));
     assert_eq!(
         &channel_rows(&app)[..6],
         created.iter().rev().copied().collect::<Vec<_>>()
@@ -7116,55 +7309,57 @@ fn six_creations_stay_above_saved_mixed_rows_through_pending_echoes_rank_leap_an
 }
 
 #[test]
-fn folded_remote_creations_and_pending_rank_ceiling_keep_newest_first_without_wrap() {
+fn canonical_remote_creations_and_pending_rank_ceiling_keep_newest_first_without_wrap() {
     let (mut app, project, repository) = app_with_project();
     app.workspace_model = registry(Vec::new()).into();
+    let old = ChannelId::new();
+    let mut high = local(old, project, "Last authoritative rank", PENDING_ORDINAL - 7);
+    high.shared = true;
+    Arc::make_mut(&mut app.durable).channels.push(high);
+    app.workspace_model.channels.push(shared(
+        old,
+        &repository,
+        "Last authoritative rank",
+        PENDING_ORDINAL - 7,
+    ));
     let ids: Vec<_> = (0..6).map(|_| ChannelId::new()).collect();
     for (index, id) in ids.iter().enumerate() {
-        drop(app.apply_workspace_model_update(ModelUpdate::Edited {
-            sequence: index as u64 + 1,
-            edit: ModelEdit::CreateChannel {
-                id: *id,
-                repository: repository.clone(),
-                title: format!("Remote {index}"),
-                title_source: Default::default(),
-                checkout: None,
-            },
-        }));
+        let row = shared(
+            *id,
+            &repository,
+            &format!("Remote {index}"),
+            PENDING_ORDINAL - 6 + index as u32,
+        );
+        let edge = observed(
+            &app.workspace_model,
+            index as u64 + 1,
+            create_channel_edit(&row),
+            channel_effect(row),
+        );
+        drop(app.apply_workspace_model_update(edge));
         let rows =
             crate::sidebar::channels_in_display_order(&app.sidebar_model.projects[0].channels);
         assert_eq!(
             rows.iter().map(|row| row.id).collect::<Vec<_>>(),
-            ids[..=index].iter().rev().copied().collect::<Vec<_>>()
+            ids[..=index]
+                .iter()
+                .rev()
+                .copied()
+                .chain([old])
+                .collect::<Vec<_>>()
         );
     }
-    let old = ChannelId::new();
-    let mut high = local(old, project, "Last authoritative rank", PENDING_ORDINAL - 1);
-    high.shared = true;
-    Arc::make_mut(&mut app.durable).channels.insert(0, high);
-    app.workspace_model.channels.insert(
-        0,
-        shared(
-            old,
-            &repository,
-            "Last authoritative rank",
-            PENDING_ORDINAL - 1,
-        ),
-    );
-    app.sort_durable_channels();
-    app.refresh_sidebar_channels();
-    let rows = crate::sidebar::channels_in_display_order(&app.sidebar_model.projects[0].channels);
-    assert_eq!(
-        rows.iter().map(|row| row.id).collect::<Vec<_>>(),
-        ids.iter().rev().copied().chain([old]).collect::<Vec<_>>()
-    );
-    assert!(
-        app.durable
-            .channels
-            .iter()
-            .filter(|channel| channel.id != old)
-            .all(|channel| channel.ordinal == PENDING_ORDINAL)
-    );
+    for (index, id) in ids.iter().enumerate() {
+        assert_eq!(
+            app.durable
+                .channels
+                .iter()
+                .find(|channel| channel.id == *id)
+                .unwrap()
+                .ordinal,
+            PENDING_ORDINAL - 6 + index as u32
+        );
+    }
     assert_eq!(
         app.next_provisional_ordinal(),
         PENDING_ORDINAL,

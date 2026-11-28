@@ -124,6 +124,7 @@ pub(in crate::host) fn restore(host: &SharedHost, source: &Session) -> Result<bo
         None,
         None,
         Some(&reconnect),
+        None,
     );
     match response {
         Ok(_) => {

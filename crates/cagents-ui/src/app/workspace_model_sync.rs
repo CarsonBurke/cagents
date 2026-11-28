@@ -122,7 +122,6 @@ pub enum ModelUpdate {
     /// why it is distinct from [`ModelUpdate::Read`]: it is where the window
     /// compares the registry's identity against the one it recorded and decides
     /// whether anything it holds has ever been shared with this registry.
-    Connected(WorkspaceModel),
     ConnectedClosed {
         model: WorkspaceModel,
         closed: Vec<CardId>,
@@ -139,7 +138,8 @@ pub enum ModelUpdate {
         edit: ModelEdit,
         views: ViewChanges,
     },
-    /// Refresh only the scope whose immutable source fields conflicted.
+    /// Refresh only the scope whose immutable source fields conflicted. A
+    /// revision retry cannot make the captured intent authoritative.
     ScopeConflicted {
         identity: Option<uuid::Uuid>,
         scope: crate::workspace_model::views::Scope,
@@ -152,19 +152,11 @@ pub enum ModelUpdate {
     /// The daemon answered but has no shared model to give, so this window's
     /// shared panes have no registry to wait for.
     Unavailable(String),
-    /// A fresh read, taken because an edge does not carry the ranks it changed.
+    /// An explicit read of authoritative state outside the observer stream.
     Read(WorkspaceModel),
-    Reopened {
-        repository: PathBuf,
-        model: WorkspaceModel,
-    },
     ReopenFailed {
         repository: PathBuf,
         error: String,
-    },
-    Edited {
-        sequence: u64,
-        edit: ModelEdit,
     },
     /// An edge that changed views, or channel or agent rows beyond what its
     /// edit says, with what it changed: complete views for the scopes it
@@ -174,29 +166,12 @@ pub enum ModelUpdate {
         edit: ModelEdit,
         changes: EdgeChanges,
     },
-    /// The rank the registry gave a channel this window created.
-    ///
-    /// It is also the proof that the registry holds the channel, which is what
-    /// marks it shared: from here on, the registry's silence about that channel
-    /// means it was deleted somewhere rather than never known.
-    ViewApplied {
-        scope: crate::workspace_model::views::Scope,
-        operation: Option<uuid::Uuid>,
-        model: WorkspaceModel,
-    },
     NavigationFailed(String),
     /// The registry answered, or refused, one of this window's project moves.
     /// It arrives after the receipt, or before the model read that restores the
     /// registry's order after a refusal.
     ProjectMoveAnswered {
         refused: bool,
-    },
-    /// The registry's answer to this window's request to retire an emptied
-    /// channel: the model after it decided, either way. A channel still in it
-    /// was kept.
-    RetirementAnswered {
-        channel: ChannelId,
-        model: WorkspaceModel,
     },
     /// A definitive refusal of the edit itself, rather than an unknown
     /// transport outcome that the publisher will retry.
@@ -227,11 +202,6 @@ pub enum ModelUpdate {
         edit: ModelEdit,
         views: ViewChanges,
     },
-    SeedApplied {
-        scope: crate::workspace_model::views::Scope,
-        attempt: uuid::Uuid,
-        model: WorkspaceModel,
-    },
     SeedRefused {
         scope: crate::workspace_model::views::Scope,
         attempt: uuid::Uuid,
@@ -241,19 +211,6 @@ pub enum ModelUpdate {
         scope: crate::workspace_model::views::Scope,
         operation: uuid::Uuid,
         error: String,
-    },
-    /// The host did not apply any part of this edit. Its source basis changed;
-    /// ordinary revision retries cannot make that captured intent authoritative.
-    ViewConflicted {
-        scope: crate::workspace_model::views::Scope,
-        operation: uuid::Uuid,
-        change: crate::workspace_model::views::Change,
-        model: WorkspaceModel,
-        error: String,
-    },
-    Ranked {
-        channel: ChannelId,
-        model: WorkspaceModel,
     },
 }
 
@@ -1313,6 +1270,11 @@ impl Cagents {
         let fenced =
             super::shared_views::quarantined_managed_panes(&model, &model.views, &display_index);
         self.shared_views.quarantined.extend(fenced);
+        for project in &model.projects {
+            if self.project_ui.closed.remove(&project.repository) {
+                self.cancel_shared_project_close(&project.repository);
+            }
+        }
         self.workspace_model = model.into();
         self.channel_ui.strip_adoption_pending = true;
         true
@@ -1829,28 +1791,6 @@ impl Cagents {
         &mut self,
         update: ModelUpdate,
     ) -> (Task<Message>, bool) {
-        if let ModelUpdate::RetirementAnswered { channel, model } = update {
-            // The registry never echoes this window's own retirement, so the
-            // answer's model is the evidence of it: a channel absent there
-            // retired, even when metadata folded since keeps an older channel
-            // list. It retires here while the retirement still reads as this
-            // window's own, which keeps its cards reopenable.
-            let retired =
-                model.channel(channel).is_none() && model.identity == self.workspace_model.identity;
-            let (mut task, applied) =
-                self.apply_workspace_model_update_effect(ModelUpdate::Read(model));
-            if retired {
-                self.workspace_model
-                    .channels
-                    .retain(|shared| shared.id != channel);
-                task = Task::batch([task, self.retire_peer_channel(channel)]);
-            }
-            self.channel_ui.retiring.remove(&channel);
-            return (
-                Task::batch([task, self.finish_channel_reopen(channel)]),
-                applied || retired,
-            );
-        }
         if let ModelUpdate::Read(model) = &update
             && model.identity == self.workspace_model.identity
             && model.sequence < self.shared_views.snapshot_sequence
@@ -2015,30 +1955,9 @@ impl Cagents {
                 self.defer_channel_title_suggestion(&edit);
                 Task::none()
             }
-            ModelUpdate::ViewConflicted {
-                scope,
-                operation,
-                change,
-                model,
-                error,
-            } => self.refuse_conflicting_view_update(scope, operation, change, model, error),
             ModelUpdate::PaneTransferFailed { operation, error } => {
                 self.reject_pane_transfer(operation, error);
                 self.reconcile_shared_views()
-            }
-            ModelUpdate::SeedApplied {
-                scope,
-                attempt,
-                model,
-            } => {
-                if self.shared_views.seed_attempts.get(&scope) != Some(&attempt) {
-                    return Task::none();
-                }
-                self.apply_workspace_model_update_inner(ModelUpdate::ViewApplied {
-                    scope,
-                    operation: None,
-                    model,
-                })
             }
             ModelUpdate::SeedRefused {
                 scope,
@@ -2124,24 +2043,6 @@ impl Cagents {
                 )));
                 Task::none()
             }
-            ModelUpdate::ViewApplied {
-                scope,
-                operation,
-                model,
-            } => {
-                if self.workspace_model.identity != crate::workspace_model::NO_REGISTRY
-                    && model.identity != self.workspace_model.identity
-                {
-                    return Task::none();
-                }
-                let transferred = operation
-                    .and_then(|operation| self.shared_views.requested_transfer_card(operation));
-                self.install_workspace_model_snapshot(model);
-                self.acknowledge_view_edit(scope, operation);
-                self.retire_settled_empty_channels();
-                self.retarget_transferred_pane_updates(transferred);
-                self.reconcile_workspace_model()
-            }
             ModelUpdate::Unavailable(error) => {
                 tracing::debug!(%error, "this daemon has no shared workspace model");
                 self.shared_views.registry_unavailable = true;
@@ -2160,48 +2061,10 @@ impl Cagents {
                     default,
                 ])
             }
-            ModelUpdate::Connected(model) => {
-                if model.identity == self.workspace_model.identity
-                    && model.sequence < self.shared_views.snapshot_sequence
-                {
-                    return Task::none();
-                }
-                self.shared_views.registry_unavailable = false;
-                self.join_workspace_model(model.identity);
-                self.install_workspace_model_snapshot(model);
-                let closed = self.apply_closed_project_tombstones();
-                let reconciled = self.reconcile_workspace_model();
-                self.sweep_empty_channels();
-                Task::batch([closed, reconciled])
-            }
-            ModelUpdate::RetirementAnswered { .. } => {
-                unreachable!("a retirement answer is applied as the snapshot it carries")
-            }
             ModelUpdate::Read(model) => {
                 if !self.install_workspace_model_snapshot(model) {
                     return Task::none();
                 }
-                let closed = self.apply_closed_project_tombstones();
-                Task::batch([closed, self.reconcile_workspace_model()])
-            }
-            ModelUpdate::Reopened { repository, model } => {
-                if model.identity == self.workspace_model.identity
-                    && model.sequence < self.workspace_model.sequence
-                {
-                    self.project_ui
-                        .reopening
-                        .retain(|_, path| path != &repository);
-                    return self.apply_closed_project_tombstones();
-                }
-                self.join_workspace_model(model.identity);
-                if model.project(&repository).is_some() {
-                    self.cancel_shared_project_close(&repository);
-                    self.project_ui.closed.remove(&repository);
-                    self.project_ui
-                        .reopening
-                        .retain(|_, path| path != &repository);
-                }
-                self.install_workspace_model_snapshot(model);
                 let closed = self.apply_closed_project_tombstones();
                 Task::batch([closed, self.reconcile_workspace_model()])
             }
@@ -2214,163 +2077,10 @@ impl Cagents {
                 )));
                 self.apply_closed_project_tombstones()
             }
-            ModelUpdate::Edited { sequence, edit } => self.apply_model_edge(sequence, edit),
             ModelUpdate::Changed { .. } => {
                 unreachable!("a changed edge is applied with its own projection")
             }
-            ModelUpdate::Ranked { channel, model } => {
-                // The publisher and observer use separate connections. Keep the
-                // complete response: a rank alone cannot fence an older observer
-                // read, and a late create echo must not erase this rank proof.
-                if model.identity == NO_REGISTRY
-                    || model.identity != self.workspace_model.identity
-                    || model.sequence < self.shared_views.snapshot_sequence
-                    || self.channel_ui.is_deleting(channel)
-                    || self.channel_ui.was_deleted(channel)
-                    || !self
-                        .durable
-                        .channels
-                        .iter()
-                        .any(|local| local.id == channel)
-                {
-                    return Task::none();
-                }
-                let Some(receipt) = model
-                    .channel(channel)
-                    .filter(|entry| entry.ordinal != PENDING_ORDINAL)
-                    .cloned()
-                else {
-                    return Task::none();
-                };
-                if model.sequence < self.workspace_model.sequence
-                    && self.workspace_model.channel(channel).is_none()
-                {
-                    // Newer folded metadata removed this identity. The older
-                    // publisher response cannot introduce it again.
-                    return Task::none();
-                }
-                if !self.install_workspace_model_snapshot(model) {
-                    return Task::none();
-                }
-                if let Some(current) = self
-                    .workspace_model
-                    .channels
-                    .iter_mut()
-                    .find(|entry| entry.id == channel)
-                    && current.repository == receipt.repository
-                    && current.ordinal == PENDING_ORDINAL
-                {
-                    // A newer unrelated echo can precede an older full reply.
-                    // Preserve that newer metadata while completing this exact
-                    // channel's still-pending rank from its canonical receipt.
-                    current.ordinal = receipt.ordinal;
-                }
-                let closed = self.apply_closed_project_tombstones();
-                Task::batch([closed, self.reconcile_workspace_model()])
-            }
         }
-    }
-
-    /// Folds one observed edge that carries no change set.
-    fn apply_model_edge(&mut self, sequence: u64, edit: ModelEdit) -> Task<Message> {
-        if sequence <= self.workspace_model.sequence {
-            // A snapshot overtook this edge, so its channel and agent rows are
-            // older than the window's.
-            if let ModelEdit::DeleteChannel { id } = edit {
-                // A snapshot can overtake this explicit instruction.
-                // It must still revoke automatic revival, even when
-                // absence already removed the local channel.
-                self.forget_channel_revival(id);
-                self.workspace_model
-                    .channels
-                    .retain(|channel| channel.id != id);
-                let retired = self.retire_peer_channel(id);
-                return Task::batch([retired, self.finish_channel_reopen(id)]);
-            }
-            return Task::none();
-        }
-        // An explicit delete is an instruction rather than an absence,
-        // so folding it in retires the channel whether or not this
-        // window had recorded the channel as shared - which is exactly
-        // the case absence may not be trusted in.
-        let deleted = match &edit {
-            ModelEdit::DeleteChannel { id } => Some(*id),
-            _ => None,
-        };
-        let closing = match &edit {
-            ModelEdit::CloseProject { repository } => Some(repository.clone()),
-            ModelEdit::ReopenProject { repository, .. } => {
-                self.cancel_shared_project_close(repository);
-                self.project_ui.closed.remove(repository);
-                // The observer can see a reopen from another window
-                // before this window's own publish reply. Only that
-                // reply completes this window's pending intent.
-                None
-            }
-            ModelEdit::OpenProject { .. } => None,
-            _ => None,
-        };
-        let keys: Vec<_> = match &edit {
-            ModelEdit::OpenProject { repository, .. }
-            | ModelEdit::ReopenProject { repository, .. } => {
-                vec![MetadataKey::Project(repository.clone())]
-            }
-            ModelEdit::CloseProject { repository } => {
-                std::iter::once(MetadataKey::Project(repository.clone()))
-                    .chain(
-                        self.workspace_model
-                            .channels
-                            .iter()
-                            .filter(|channel| &channel.repository == repository)
-                            .map(|channel| MetadataKey::Channel(channel.id)),
-                    )
-                    .collect()
-            }
-            ModelEdit::CreateChannel { id, .. }
-            | ModelEdit::DeleteChannel { id }
-            | ModelEdit::RetitleChannel { id, .. }
-            | ModelEdit::SuggestChannelTitle { id, .. }
-            | ModelEdit::SuggestConversationTitle { id, .. } => vec![MetadataKey::Channel(*id)],
-            ModelEdit::ResetNavigation { repository }
-            | ModelEdit::ReorderNavigation { repository, .. } => {
-                vec![MetadataKey::Navigation(repository.clone())]
-            }
-            ModelEdit::ReorderProjects { .. } | ModelEdit::SeedProjectOrder { .. } => {
-                vec![MetadataKey::ProjectOrder]
-            }
-            _ => Vec::new(),
-        };
-        for key in keys {
-            self.shared_views.metadata_revisions.insert(key, sequence);
-        }
-        self.workspace_model.fold(sequence, &edit);
-        if let ModelEdit::RetitleChannel { id, .. } | ModelEdit::SuggestChannelTitle { id, .. } =
-            &edit
-            && let Some(task) = self.absorb_channel_title(*id)
-        {
-            return task;
-        }
-        let removed = closing.map_or_else(Task::none, |repository| {
-            self.close_shared_project(&repository)
-        });
-        let retired = deleted.map_or_else(Task::none, |id| {
-            // An explicit deletion is final even if an automatic
-            // retirement of this identity was already in flight.
-            self.forget_channel_revival(id);
-            // The registry has authoritatively removed this identity,
-            // even if its creation acknowledgment never reached us.
-            // A failed session close must not make it publishable again.
-            if let Some(channel) = Arc::make_mut(&mut self.durable)
-                .channels
-                .iter_mut()
-                .find(|channel| channel.id == id)
-            {
-                channel.shared = true;
-            }
-            let retired = self.retire_registry_removed_channel(id);
-            Task::batch([retired, self.finish_channel_reopen(id)])
-        });
-        Task::batch([removed, retired, self.reconcile_workspace_model()])
     }
 
     /// Installs one observed change and projects it once. A publishing window
@@ -2392,7 +2102,7 @@ impl Cagents {
         let Some(Installed {
             task: installed,
             changed,
-        }) = self.install_edge(sequence, edit, changes)
+        }) = self.install_edge(sequence, edit, changes, true)
         else {
             return (Task::none(), Projection::Unchanged);
         };
@@ -2472,7 +2182,7 @@ impl Cagents {
         edit: &ModelEdit,
         changes: EdgeChanges,
     ) -> Option<Task<Message>> {
-        self.install_edge(sequence, edit, changes)
+        self.install_edge(sequence, edit, changes, false)
             .map(|installed| installed.task)
     }
 
@@ -2487,6 +2197,7 @@ impl Cagents {
         sequence: u64,
         edit: &ModelEdit,
         changes: EdgeChanges,
+        observed: bool,
     ) -> Option<Installed> {
         if changes
             .identity
@@ -2524,6 +2235,43 @@ impl Cagents {
         ) | (self.shared_views.closed.len() != closed)
             | settles_lifecycle;
         if sequence < self.shared_views.snapshot_sequence {
+            // A later snapshot can show the absence without telling us that
+            // another window explicitly deleted this channel. That proof
+            // revokes an automatic revival, unless the channel is live again.
+            // A publisher receipt can instead confirm this window's own
+            // no-op deletion after empty-channel retirement.
+            let tombstone = match *edit {
+                ModelEdit::DeleteChannel { id } if observed => Some(id),
+                ModelEdit::CreateChannel { id, .. } => Some(id),
+                _ => None,
+            };
+            if let Some(id) = tombstone
+                && changes.effects.removed_channels.contains(&id)
+                && self.workspace_model.channel(id).is_none()
+                && self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .all(|view| view.scope != crate::workspace_model::views::Scope::Channel(id))
+            {
+                tasks.push(self.settle_removed_channel(edit, id));
+            }
+            if let ModelEdit::CloseProject { repository }
+            | ModelEdit::CloseConfirmedProject { repository, .. } = edit
+            {
+                let removed: Vec<_> = changes
+                    .effects
+                    .removed_channels
+                    .into_iter()
+                    .filter(|id| self.workspace_model.channel(*id).is_none())
+                    .collect();
+                if self.workspace_model.closed_projects.contains(repository) {
+                    tasks.push(self.close_shared_project(repository, &removed));
+                }
+                for id in removed {
+                    tasks.push(self.settle_removed_channel(edit, id));
+                }
+            }
             return Some(Installed {
                 task: settled_tasks(tasks),
                 changed,
@@ -2680,14 +2428,10 @@ impl Cagents {
         }
         model.sequence = model.sequence.max(sequence);
         for repository in closed_projects {
-            tasks.push(self.close_shared_project(&repository));
+            tasks.push(self.close_shared_project(&repository, &removed_channels));
         }
         for id in removed_channels {
-            if !matches!(edit, ModelEdit::RetireEmptyChannel { .. }) {
-                self.forget_channel_revival(id);
-            }
-            tasks.push(self.retire_registry_removed_channel(id));
-            tasks.push(self.finish_channel_reopen(id));
+            tasks.push(self.settle_removed_channel(edit, id));
         }
         if let ModelEdit::ReopenProject { repository, .. } = edit
             && self.workspace_model.project(repository).is_some()
@@ -2700,6 +2444,38 @@ impl Cagents {
             task: Task::batch(tasks),
             changed,
         })
+    }
+
+    fn settle_removed_channel(&mut self, edit: &ModelEdit, id: ChannelId) -> Task<Message> {
+        if !matches!(edit, ModelEdit::RetireEmptyChannel { .. }) {
+            self.forget_channel_revival(id);
+        }
+        let registered_close = matches!(
+            edit,
+            ModelEdit::CloseProject { .. }
+                | ModelEdit::CloseConfirmedProject { .. }
+                | ModelEdit::CreateChannel { .. }
+        );
+        if (registered_close || matches!(edit, ModelEdit::DeleteChannel { .. }))
+            && let Some(index) = self
+                .durable
+                .channels
+                .iter()
+                .position(|channel| channel.id == id && !channel.shared)
+        {
+            // An unacknowledged creation was shared if the registry deleted it.
+            Arc::make_mut(&mut self.durable).channels[index].shared = true;
+            if registered_close {
+                // A late close edge or the tombstone returned by a replayed
+                // creation can be the first proof that the registry removed
+                // this channel. Run its checked session cleanup.
+                return self.delete_project_channels(vec![id]);
+            }
+        }
+        Task::batch([
+            self.retire_registry_removed_channel(id),
+            self.finish_channel_reopen(id),
+        ])
     }
 
     /// Installs complete views by revision, adding a scope the window lacks
@@ -2849,7 +2625,7 @@ impl Cagents {
         Task::batch(
             closed
                 .into_iter()
-                .map(|repository| self.close_shared_project(&repository)),
+                .map(|repository| self.close_shared_project(&repository, &[])),
         )
     }
 
@@ -2995,6 +2771,10 @@ impl Cagents {
                 Adoption::Opening(task) => tasks.push(task),
                 Adoption::Retained => {}
             }
+        }
+        if let Some(restored) = self.restore_parked_project_channels(&model) {
+            changed = true;
+            tasks.push(restored);
         }
         phase.mark("reconcile_projects");
         // Written only where an order changed, so an unchanged sidebar keeps
@@ -3168,6 +2948,84 @@ impl Cagents {
             self.shared_views.reconciled_topology = self.view_topology_revision();
         }
         Task::batch(tasks)
+    }
+
+    fn restore_parked_project_channels(&mut self, model: &WorkspaceModel) -> Option<Task<Message>> {
+        if self.project_ui.parked_channels.is_empty() {
+            return None;
+        }
+        let registered: HashSet<_> = model
+            .projects
+            .iter()
+            .map(|project| project.repository.as_path())
+            .collect();
+        let reopened: HashMap<_, _> = self
+            .sidebar_model
+            .projects
+            .iter()
+            .filter(|project| registered.contains(project.repository.as_path()))
+            .map(|project| (project.repository.as_path(), project.id))
+            .collect();
+        let mut changed = false;
+        let mut remaining = HashSet::new();
+        let mut cards = Vec::new();
+        for channel in &mut Arc::make_mut(&mut self.durable).channels {
+            let previous = channel.project_id;
+            let Some(repository) = self.project_ui.parked_channels.get(&previous) else {
+                continue;
+            };
+            if let Some(&project) = reopened.get(repository.as_path())
+                && !self.channel_ui.is_deleting(channel.id)
+            {
+                channel.project_id = project;
+                changed = true;
+                cards.extend(channel.cards.iter().map(|&card| (card, previous, project)));
+            } else {
+                remaining.insert(previous);
+            }
+        }
+        self.project_ui
+            .parked_channels
+            .retain(|id, _| remaining.contains(id));
+        if !changed {
+            return None;
+        }
+        let mut tasks = Vec::new();
+        for (card, previous, project) in cards {
+            let Some(CardState {
+                kind: CardKind::Repository(view),
+                existence: Existence::Open,
+                ..
+            }) = self.card_state_mut(card)
+            else {
+                continue;
+            };
+            if view.project != previous {
+                continue;
+            }
+            view.project = project;
+            let view = view.clone();
+            if let Some(navigation) = Arc::make_mut(&mut self.durable)
+                .repository_navigation
+                .get_mut(&card)
+                && navigation.project == previous
+            {
+                navigation.project = project;
+            }
+            if let Some(navigation) = self.released_repository_navigation.get_mut(&card)
+                && navigation.project == previous
+            {
+                navigation.project = project;
+            }
+            if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                // Keep the editor already attached here, including its buffer.
+                runtime.descriptor.project = project;
+            } else {
+                tasks.push(self.attach_repository_pane(card, view));
+            }
+        }
+        tasks.push(self.save_snapshot_soon());
+        Some(Task::batch(tasks))
     }
 
     /// Adoption records the daemon's exact descriptor without launching a
@@ -3497,6 +3355,9 @@ impl Cagents {
     /// Takes the shared half of a channel this window already has.
     fn absorb_shared_channel(&mut self, index: usize, shared: &ModelChannel) -> bool {
         let local = &self.durable.channels[index];
+        if self.project_ui.channel_is_parked(local) {
+            return false;
+        }
         // The shared title wins even where this window's own derivation would
         // differ: one window deferring is better than two windows showing one
         // channel under two names.
@@ -4196,7 +4057,13 @@ pub(in crate::app) struct TestModelRequests(async_channel::Receiver<ModelRequest
 #[cfg(test)]
 impl TestModelRequests {
     pub(in crate::app) fn try_recv(&self) -> Result<ModelEdit, async_channel::TryRecvError> {
-        self.0.try_recv().map(|request| request.edit)
+        self.try_recv_request().map(|request| request.edit)
+    }
+
+    pub(in crate::app) fn try_recv_request(
+        &self,
+    ) -> Result<ModelRequest, async_channel::TryRecvError> {
+        self.0.try_recv()
     }
 }
 
@@ -4207,5 +4074,7 @@ pub(in crate::app) fn test_model_channel()
     (sender, TestModelRequests(requests))
 }
 
+#[cfg(test)]
+pub(super) mod test_server;
 #[cfg(test)]
 mod tests;

@@ -249,7 +249,10 @@ class ReleaseMetadata(unittest.TestCase):
         cases = (
             (("--version", "v1.2.3"), "stable semantic version"),
             (("--version", "1.2.3-rc.1"), "stable semantic version"),
+            (("--version", "1.2.3\n"), "stable semantic version"),
+            (("--version", "18446744073709551616.2.3"), "stable semantic version"),
             (("--source-commit", "abc"), "full lowercase SHA-1"),
+            (("--source-commit", COMMIT + "\n"), "full lowercase SHA-1"),
             (("--protocol", "0"), "protocol"),
         )
         for override, message in cases:
@@ -264,6 +267,35 @@ class ReleaseMetadata(unittest.TestCase):
         result = self.write(check=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("release file is empty: empty", result.stderr)
+
+    def test_write_refuses_newlines_in_payload_and_metadata_names(self):
+        for name in ("payload\n", "release-metadata-2.json\n"):
+            with self.subTest(name=name):
+                path = self.release / name
+                path.write_bytes(b"fixture payload")
+                result = self.write(check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("release file is not a plainly named regular file", result.stderr)
+                self.assertFalse((self.release / "release-metadata.json").exists())
+                path.unlink()
+
+    def test_write_and_check_use_the_updaters_stable_version_range(self):
+        version = "18446744073709551615.18446744073709551615.18446744073709551615"
+        (self.release / ARCHIVE).rename(self.release / ARCHIVE.replace(VERSION, version))
+        self.write("--version", version)
+        result = run("check", "--dir", str(self.release), "--version", version)
+        self.assertEqual(result.returncode, 0)
+
+        path = self.release / "release-metadata.json"
+        written = json.loads(path.read_bytes())
+        for invalid in ("18446744073709551616.2.3", version + "\n", 123):
+            with self.subTest(version=invalid):
+                written["version"] = invalid
+                path.write_text(json.dumps(written))
+                result = run("check", "--dir", str(self.release), check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("stable semantic version", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_write_never_replaces_metadata(self):
         self.write()
@@ -295,6 +327,7 @@ class ReleaseMetadata(unittest.TestCase):
         self.write()
         (self.release / "release-metadata.json.sig").write_text("signature")
         feed = self.root / "feed"
+        (feed / "download/v18446744073709551616.0.0").mkdir(parents=True)
         self.assertIn("now offers 1.2.3", run("feed", "--dir", str(self.release), "--feed", str(feed)).stdout)
         latest = feed / "latest/download"
         for name in ("release-metadata.json", "release-metadata-2.json"):
@@ -340,6 +373,18 @@ class ReleaseMetadata(unittest.TestCase):
         result = run("feed", "--dir", str(bridge), "--feed", str(self.root / "other"),
                      "--bridge", str(self.release), check=False)
         self.assertIn("not older than", result.stderr)
+
+        # An invalid minor component would sort below the release by major version.
+        bridge_metadata = bridge / "release-metadata.json"
+        value = json.loads(bridge_metadata.read_bytes())
+        value["version"] = "0.18446744073709551616.0"
+        bridge_metadata.write_text(json.dumps(value))
+        destination = self.root / "invalid-bridge-feed"
+        refused = run("feed", "--dir", str(self.release), "--feed", str(destination),
+                      "--bridge", str(bridge), check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("not a supported stable version", refused.stderr)
+        self.assertFalse(destination.exists())
 
     def test_feed_retry_advances_latest_without_replacing_the_tagged_release(self):
         older = self.root / "older"

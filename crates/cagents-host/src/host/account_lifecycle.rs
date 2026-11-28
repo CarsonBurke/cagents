@@ -1590,7 +1590,8 @@ pub(super) fn admit(
         | ClientRequest::ChatReleaseInspect { .. }
         | ClientRequest::ChatRelease { .. }
         | ClientRequest::ChatReturnTerminal { .. }
-        | ClientRequest::ChatRecoverAccount { .. } => ensure_idle(host)?,
+        | ClientRequest::ChatRecoverAccount { .. }
+        | ClientRequest::ChatResumeDirect { .. } => ensure_idle(host)?,
         ClientRequest::PrepareUpgrade { .. }
         | ClientRequest::PrepareConfirmedUpgrade { .. }
         | ClientRequest::Shutdown

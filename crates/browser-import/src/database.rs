@@ -281,8 +281,12 @@ pub(super) fn extract(
         skipped: 0,
         undecryptable: 0,
     };
-    let mut decryptor = profile.browser.keyring().map(Decryptor::new);
+    let mut decryptor = profile
+        .browser
+        .keyring()
+        .map(|keyring| Decryptor::new(keyring, cancel));
     let mut unsupported = 0;
+    let mut keyring_error = None;
     let mut count = 0;
     let mut imported_bytes = 0usize;
     while let Some(row) = rows.next().map_err(sql)? {
@@ -337,8 +341,13 @@ pub(super) fn extract(
             };
             match decryptor.decrypt(&encrypted, &raw_host, version, keys) {
                 Ok(value) => value,
-                // One value written under an older key, or in a scheme this
-                // importer can't read, must not cost the rest of the profile.
+                // A later cookie may still be readable with an available key
+                // or without the keyring, even after a denied lookup.
+                Err(error @ (Error::KeyringDenied | Error::KeyMissing)) => {
+                    batch.undecryptable += 1;
+                    keyring_error.get_or_insert(error);
+                    continue;
+                }
                 Err(error @ (Error::Decryption | Error::UnsupportedEncryption)) => {
                     batch.undecryptable += 1;
                     unsupported += usize::from(error == Error::UnsupportedEncryption);
@@ -381,14 +390,15 @@ pub(super) fn extract(
             expires_unix,
         });
     }
-    // If nothing selected could be decrypted, the key is wrong for the whole
-    // profile: say so instead of reporting an empty import.
+    // If nothing can be imported, report the most actionable failure.
     if batch.cookies.is_empty() && batch.undecryptable > 0 {
-        return Err(if unsupported == batch.undecryptable {
-            Error::UnsupportedEncryption
-        } else {
-            Error::Decryption
-        });
+        return Err(
+            keyring_error.unwrap_or(if unsupported == batch.undecryptable {
+                Error::UnsupportedEncryption
+            } else {
+                Error::Decryption
+            }),
+        );
     }
     Ok(batch)
 }
@@ -693,7 +703,14 @@ mod tests {
             database: directory.path().join("Cookies"),
         };
         let source = Connection::open(&profile.database).unwrap();
-        source.execute_batch("CREATE TABLE meta(key TEXT,value TEXT); INSERT INTO meta VALUES('version','24'); CREATE TABLE cookies(host_key TEXT,path TEXT,name TEXT,value TEXT,encrypted_value BLOB,is_secure INTEGER,is_httponly INTEGER,samesite INTEGER,expires_utc INTEGER,top_frame_site_key TEXT); INSERT INTO cookies VALUES('example.test','/','session','',X'763131010203',1,1,0,0,'');").unwrap();
+        source.execute_batch("CREATE TABLE meta(key TEXT,value TEXT); INSERT INTO meta VALUES('version','24'); CREATE TABLE cookies(host_key TEXT,path TEXT,name TEXT,value TEXT,encrypted_value BLOB,is_secure INTEGER,is_httponly INTEGER,samesite INTEGER,expires_utc INTEGER,top_frame_site_key TEXT);").unwrap();
+        let encrypted = crate::chromium::tests::encrypt(b"v11", b"denied", "example.test", 24);
+        source
+            .execute(
+                "INSERT INTO cookies VALUES('example.test','/','session','',?1,1,1,0,0,'')",
+                [encrypted],
+            )
+            .unwrap();
         let cancel = AtomicBool::new(false);
         assert_eq!(scan(&profile, &cancel).unwrap().len(), 1);
         assert!(
@@ -779,5 +796,84 @@ mod tests {
             extract(&profile, &selected, &mut keys, &cancel, 0).err(),
             Some(Error::UnsupportedEncryption)
         );
+    }
+
+    #[test]
+    fn chromium_import_continues_after_stale_and_denied_keyring_sources() {
+        struct StagedKeys {
+            current: bool,
+            available: usize,
+            deferred: Vec<usize>,
+        }
+        impl StagedKeys {
+            fn new(current: bool) -> Self {
+                Self {
+                    current,
+                    available: 0,
+                    deferred: Vec::new(),
+                }
+            }
+        }
+        impl Keys for StagedKeys {
+            fn passwords(&mut self, keyring: Keyring) -> Result<Vec<Zeroizing<Vec<u8>>>, Error> {
+                assert_eq!(keyring, Keyring::Chromium);
+                self.available += 1;
+                Ok(vec![Zeroizing::new(b"available-but-stale".to_vec())])
+            }
+
+            fn deferred_passwords(
+                &mut self,
+                keyring: Keyring,
+                source: usize,
+            ) -> Option<Result<Vec<Zeroizing<Vec<u8>>>, Error>> {
+                assert_eq!(keyring, Keyring::Chromium);
+                self.deferred.push(source);
+                match source {
+                    0 => Some(Err(Error::KeyringDenied)),
+                    1 if self.current => Some(Ok(vec![Zeroizing::new(b"current".to_vec())])),
+                    1 => None,
+                    _ => panic!("queried another source after a password verified"),
+                }
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            browser: Browser::Chromium,
+            install: Install::System,
+            name: "Fixture".into(),
+            database: directory.path().join("Cookies"),
+        };
+        let source = Connection::open(&profile.database).unwrap();
+        source.execute_batch("CREATE TABLE meta(key TEXT,value TEXT); INSERT INTO meta VALUES('version','24'); CREATE TABLE cookies(host_key TEXT,path TEXT,name TEXT,value TEXT,encrypted_value BLOB,is_secure INTEGER,is_httponly INTEGER,samesite INTEGER,expires_utc INTEGER);").unwrap();
+        let insert = |name, password: &[u8]| {
+            let encrypted = crate::chromium::tests::encrypt(b"v11", password, "example.test", 24);
+            source
+                .execute(
+                    "INSERT INTO cookies VALUES('example.test','/',?1,'',?2,1,1,0,0)",
+                    rusqlite::params![name, encrypted],
+                )
+                .unwrap();
+        };
+        insert("first", b"current");
+        insert("second", b"current");
+        let selected = BTreeSet::from(["example.test".into()]);
+        let cancel = AtomicBool::new(false);
+        let mut keys = StagedKeys::new(true);
+        let batch = extract(&profile, &selected, &mut keys, &cancel, 0).unwrap();
+        assert_eq!(batch.cookies.len(), 2);
+        assert_eq!(batch.undecryptable, 0);
+        assert_eq!(keys.available, 1);
+        assert_eq!(keys.deferred, [0, 1]);
+
+        assert_eq!(
+            extract(&profile, &selected, &mut StagedKeys::new(false), &cancel, 0).err(),
+            Some(Error::KeyringDenied)
+        );
+        insert("empty-fallback", b"");
+        let mut keys = StagedKeys::new(false);
+        let batch = extract(&profile, &selected, &mut keys, &cancel, 0).unwrap();
+        assert_eq!(batch.cookies.len(), 1);
+        assert_eq!(batch.undecryptable, 2);
+        assert_eq!(keys.deferred, [0, 1]);
     }
 }

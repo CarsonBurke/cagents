@@ -515,16 +515,16 @@ fn admit(
     hidden: ChannelId,
     model: crate::workspace_model::WorkspaceModel,
 ) {
-    use crate::app::workspace_model_sync::ModelUpdate;
-    let connected = app.apply_workspace_model_update(ModelUpdate::Connected(model.clone()));
+    let (tx, requests) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let connected = app.apply_workspace_model_update(test_server::connected(model.clone()));
     settle(app, connected);
+    let mut seeds = queued_seed_requests(&requests);
     for channel in [active, hidden] {
-        let applied = app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-            scope: Scope::Channel(channel),
-            operation: None,
-            model: model.clone(),
-        });
-        settle(app, applied);
+        if let Some(request) = seeds.remove(&Scope::Channel(channel)) {
+            let applied = app.apply_workspace_model_update(seeded_view(request, &model, &model));
+            settle(app, applied);
+        }
     }
 }
 
@@ -1202,7 +1202,6 @@ fn startup_gate_waits_for_shared_authority_and_requires_offscreen_attachment() {
     if isolated("startup_gate_waits_for_shared_authority_and_requires_offscreen_attachment") {
         return;
     }
-    use crate::app::workspace_model_sync::ModelUpdate;
     let (mut app, active, hidden, pane, identity) = cached_chat();
     let CardKind::Chat(expected) = &pane.kind else {
         unreachable!()
@@ -1226,7 +1225,7 @@ fn startup_gate_waits_for_shared_authority_and_requires_offscreen_attachment() {
     let mut view = View::empty(hidden);
     view.panes.push(pane.clone());
     let authoritative = model(identity, active, hidden, view);
-    let connected = app.apply_workspace_model_update(ModelUpdate::Connected(authoritative.clone()));
+    let connected = app.apply_workspace_model_update(test_server::connected(authoritative.clone()));
     settle(&mut app, connected);
     // Exact saved panes already have full authority in Connected. The
     // authenticated resolution/attachment is still required, and its refusal
@@ -1317,7 +1316,6 @@ fn exact_retained_saved_text_is_data_after_scope_admission_not_a_hosted_waiver()
 }
 
 fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
-    use crate::app::workspace_model_sync::ModelUpdate;
     let (mut app, active, hidden, mut pane, identity) = cached_chat();
     let CardKind::Chat(source) = &pane.kind else {
         unreachable!()
@@ -1371,19 +1369,22 @@ fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
     let mut view = View::empty(hidden);
     view.panes.push(pane.clone());
     let authoritative = model(identity, active, hidden, view);
-    let connected = app.apply_workspace_model_update(ModelUpdate::Connected(authoritative.clone()));
+    let (tx, requests) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let connected = app.apply_workspace_model_update(test_server::connected(authoritative.clone()));
     settle(&mut app, connected);
-    let first = app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-        scope: Scope::Channel(active),
-        operation: None,
-        model: authoritative.clone(),
-    });
-    settle(&mut app, first);
-    let admission = app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-        scope: Scope::Channel(hidden),
-        operation: None,
-        model: authoritative,
-    });
+    let mut seeds = queued_seed_requests(&requests);
+    if let Some(request) = seeds.remove(&Scope::Channel(active)) {
+        let receipt = seeded_view(request, &authoritative, &authoritative);
+        let first = app.apply_workspace_model_update(receipt);
+        settle(&mut app, first);
+    }
+    let hidden_scope = Scope::Channel(hidden);
+    let request = seeds
+        .remove(&hidden_scope)
+        .expect("restoring unmatched ownership needs a seed receipt");
+    let receipt = seeded_view(request, &authoritative, &authoritative);
+    let admission = app.apply_workspace_model_update(receipt);
     if !refuse_lineage && !retire_before_ready {
         let before = app.persistent_workspace();
         assert_eq!(
@@ -1402,15 +1403,25 @@ fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
         );
     }
     if retire_before_ready {
-        let mut retired = View::empty(hidden);
-        retired.retired.push(pane.id);
-        let mut newer = model(identity, active, hidden, retired);
-        newer.sequence = 2;
-        let projection = app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-            scope: Scope::Channel(hidden),
-            operation: None,
-            model: newer,
-        });
+        let before = app.workspace_model.clone();
+        let mut newer = before.clone();
+        let view = newer
+            .views
+            .iter_mut()
+            .find(|view| view.scope == hidden_scope)
+            .unwrap();
+        let change = Change::Remove { id: pane.id };
+        let edit = change_view(
+            hidden_scope.clone(),
+            view.revision,
+            uuid::Uuid::new_v4(),
+            change.clone(),
+        );
+        assert!(view.apply(&change).unwrap());
+        let scopes = std::slice::from_ref(&hidden_scope);
+        advance_views(&mut newer, scopes);
+        let update = observe_views(&before, &newer, edit, view_effects(&before, &newer, scopes));
+        let projection = app.apply_workspace_model_update(update);
         settle(&mut app, projection);
         assert!(!app.chat_start_pending(pane.id));
         assert!(!app.card_state(pane.id).unwrap().existence.is_open());
@@ -1899,7 +1910,6 @@ fn reload(saved: &crate::model::WorkspaceState) -> Cagents {
 /// pane, nothing is copied, and the channel's other pane is admitted, through
 /// later reconciliations and a reload.
 fn exercise_proof_only_relaunch(draft: &str) {
-    use crate::app::workspace_model_sync::ModelUpdate;
     let (mut app, active, hidden, mut lead, sibling, identity) = channel_with_sibling();
     let saved_lead = chat_session(&lead);
     let canonical_lead = current_owner(&mut lead);
@@ -2049,7 +2059,6 @@ fn add_saved_copy(
 /// can never be admitted. Opening it again repairs the copy without holding
 /// back the channel.
 fn exercise_retained_copy(copy_draft: &'static str, lead_draft: &'static str, healed: Healed) {
-    use crate::app::workspace_model_sync::ModelUpdate;
     let (mut app, active, hidden, mut lead, sibling, identity) = channel_with_sibling();
     let old = chat_session(&lead);
     let canonical_lead = current_owner(&mut lead);

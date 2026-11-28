@@ -2173,7 +2173,7 @@ fn shared_channel_edges_leave_every_channel_id_naming_one_node() {
             // One adopted row.
             0 => {
                 let _ =
-                    app.apply_workspace_model_update(workspace_model_sync::ModelUpdate::Connected(
+                    app.apply_workspace_model_update(workspace_model_sync::test_server::connected(
                         model(vec![shared(older, "older", 1)]),
                     ));
             }

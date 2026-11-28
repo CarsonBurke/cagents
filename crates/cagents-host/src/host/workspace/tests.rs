@@ -774,6 +774,57 @@ fn a_confirmed_project_close_cannot_take_a_channel_created_after_confirmation() 
 }
 
 #[test]
+fn project_close_distinguishes_late_publication_from_replayed_creation() {
+    let (directory, host, _) = fixture();
+    let repository = directory.path().canonicalize().unwrap().join("project");
+    let open = open_project(&repository);
+    let apply =
+        |client, edit| process_request(&host, client, ClientRequest::ApplyWorkspaceEdit { edit });
+    apply(1, open.clone()).unwrap();
+    let registered = crate::model::ChannelId::new();
+    let unpublished = crate::model::ChannelId::new();
+    let create = |id| ModelEdit::CreateChannel {
+        id,
+        repository: repository.clone(),
+        title: "Work".into(),
+        title_source: Default::default(),
+        checkout: None,
+    };
+    apply(2, create(registered)).unwrap();
+    let held_publication = create(unpublished);
+
+    apply(
+        1,
+        ModelEdit::CloseConfirmedProject {
+            repository: repository.clone(),
+            channels: [registered].into(),
+        },
+    )
+    .unwrap();
+    assert!(apply(2, held_publication.clone()).is_err());
+    apply(2, open).unwrap();
+    let closed = snapshot(&host, None).unwrap();
+    assert!(closed.project(&repository).is_none());
+    assert!(closed.channels.is_empty());
+    assert!(closed.closed_projects.contains(&repository));
+
+    apply(
+        1,
+        ModelEdit::ReopenProject {
+            repository: repository.clone(),
+            name: "Reopened".into(),
+            kind: crate::model::ProjectKind::Git,
+        },
+    )
+    .unwrap();
+    apply(2, create(registered)).unwrap();
+    apply(2, held_publication).unwrap();
+    let reopened = snapshot(&host, None).unwrap();
+    assert!(reopened.channel(registered).is_none());
+    assert!(reopened.channel(unpublished).is_some());
+}
+
+#[test]
 fn an_edit_rebases_only_a_typed_precondition_refusal() {
     let (directory, host, _) = fixture();
     let writer = writer(&host).unwrap();

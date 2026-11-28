@@ -4,7 +4,9 @@ use crate::{
         Command, Event,
         protocol::{Adapter, ProcessSpec, Step},
     },
+    host::fixture_test,
     model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe},
+    process::CommandSpec,
 };
 use serde_json::{Value, json};
 
@@ -21,12 +23,12 @@ fn isolated_completion_wake_case(marker: &str) -> bool {
         );
         return false;
     }
-    let directory = tempfile::Builder::new().prefix("cw-").tempdir().unwrap();
-    let stdout_path = directory.path().join("stdout.log");
-    let stderr_path = directory.path().join("stderr.log");
-    let name = thread::current().name().unwrap().to_owned();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+    let directory = fixture_test::root("cw-", &std::env::temp_dir());
+    let root = directory.path();
+    let thread = thread::current();
+    let name = thread.name().unwrap();
+    let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
+    let command = fixture_test::private_paths(command, root, root)
         .env(marker, "1")
         .env(
             AUTH_PRESENT,
@@ -34,38 +36,17 @@ fn isolated_completion_wake_case(marker: &str) -> bool {
                 .is_some()
                 .to_string(),
         )
-        .env("XDG_RUNTIME_DIR", directory.path())
-        .env("XDG_DATA_HOME", directory.path().join("data"))
-        .env("XDG_CONFIG_HOME", directory.path().join("config"))
-        .env("XDG_CACHE_HOME", directory.path().join("cache"))
-        .env("HOME", directory.path().join("home"))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::fs::File::create(&stdout_path).unwrap())
-        .stderr(std::fs::File::create(&stderr_path).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            break child.wait().unwrap();
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let stdout = std::fs::read_to_string(&stdout_path).unwrap();
-    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
-    print!("{stdout}");
-    eprint!("{stderr}");
-    if !status.success() {
+        .timeout(Duration::from_secs(60));
+    let output = fixture_test::run_logged(&command, root, "stdout.log", "stderr.log");
+    if !output.passed() {
         eprintln!(
             "saved completion-wake child logs: {}",
             directory.keep().display()
         );
     }
-    assert!(status.success(), "completion wake child failed");
+    output.assert_passed(&command);
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
     true
 }
 
@@ -2547,16 +2528,28 @@ fn upgrade_resolution_checks_durable_older_aliases_when_ram_has_only_newer_sourc
     restore_upgrade(&host, &saved).unwrap();
     let restored = resolve_upgrade(&host, &saved.source).unwrap();
     let evidence = Arc::new(crate::upgrade::handoff::Store::open(directory.path()).unwrap());
+    let mut intermediate = restored.clone();
+    intermediate.proof.as_mut().unwrap().host_incarnation =
+        HostIncarnation::new("intermediate-daemon");
     evidence
         .record_recovered(&[crate::upgrade::handoff::RecoveredChat {
             evidence: saved.clone(),
+            replacement: intermediate.clone(),
+            aliases: Vec::new(),
+        }])
+        .unwrap();
+    let newer = crate::upgrade::handoff::Chat {
+        source: intermediate,
+        launch: saved.launch.clone(),
+        previous_sources: Vec::new(),
+    };
+    evidence
+        .record_recovered(&[crate::upgrade::handoff::RecoveredChat {
+            evidence: newer.clone(),
             replacement: restored.clone(),
             aliases: Vec::new(),
         }])
         .unwrap();
-    let mut newer = saved.clone();
-    newer.source.proof.as_mut().unwrap().host_incarnation =
-        HostIncarnation::new("intermediate-daemon");
     {
         let mut state = host.lock().unwrap();
         state.upgrade_evidence = Some(evidence);
@@ -2814,21 +2807,23 @@ fn automatic_handoff_keeps_the_original_history_after_a_late_publication_failure
     automatic_handoff(true);
 }
 
-fn automatic_handoff(grow_on_close: bool) {
+fn automatic_handoff(fail_publication: bool) {
     use std::os::unix::fs::PermissionsExt;
-    struct Idle(Option<std::path::PathBuf>);
+    struct Idle(Option<(std::path::PathBuf, std::path::PathBuf)>);
 
     impl Drop for Idle {
         fn drop(&mut self) {
-            if let Some(path) = &self.0 {
-                // Simulate a provider's last write during shutdown. Use a
-                // sparse file so the test needs no transcript-sized allocation.
-                std::fs::File::options()
-                    .write(true)
-                    .open(path)
-                    .unwrap()
-                    .set_len(256 * 1024 * 1024 + 1)
-                    .unwrap();
+            if let Some((transcript, destination)) = &self.0 {
+                use std::io::Write;
+                writeln!(
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(transcript)
+                        .unwrap(),
+                    "{{\"shutdown\":true}}"
+                )
+                .unwrap();
+                std::fs::write(destination, "{\"conflict\":true}\n").unwrap();
             }
         }
     }
@@ -2890,6 +2885,10 @@ done
         .join(format!("{conversation}.jsonl"));
     std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
     std::fs::write(&transcript, "{}\n").unwrap();
+    let divergent = alternate_home
+        .join("projects")
+        .join(&project)
+        .join(format!("{conversation}.jsonl"));
     let proof = HostSessionProof {
         host_session_id: "account-handoff".into(),
         boot_id: "boot".into(),
@@ -2941,12 +2940,16 @@ done
         ],
     };
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-    let handle = Handle::start(
+    let handle = Handle::start_owned(
         spec,
-        Box::new(Idle(grow_on_close.then(|| transcript.clone()))),
+        Box::new(Idle(
+            fail_publication.then(|| (transcript.clone(), divergent.clone())),
+        )),
         initial,
         store,
-        Some(conversation.into()),
+        source.clone(),
+        Default::default(),
+        None,
         |_| {},
     )
     .unwrap();
@@ -2982,6 +2985,11 @@ done
         thread::sleep(Duration::from_millis(10));
     }
     let generation = handle.snapshot(None).unwrap().generation;
+    let resume = ClientRequest::ChatResumeDirect {
+        source: source.clone(),
+        execution_environment: Default::default(),
+    };
+    assert!(process(&host, 1, resume.clone()).is_err());
     let mut pinned = source.clone();
     pinned
         .launch
@@ -3032,10 +3040,6 @@ done
     host.lock().unwrap().chat_spawning.remove(&source.id);
     // The other account already holds a different copy of this
     // conversation, so its history can't be prepared there.
-    let divergent = alternate_home
-        .join("projects")
-        .join(&project)
-        .join(format!("{conversation}.jsonl"));
     std::fs::create_dir_all(divergent.parent().unwrap()).unwrap();
     std::fs::write(&divergent, "{\"other\":true}\n").unwrap();
     let diverged = recover_account(
@@ -3110,31 +3114,123 @@ done
         Some(generation),
         Default::default(),
     );
-    if grow_on_close {
+    if fail_publication {
         let failure = response.unwrap_err();
-        assert_eq!(failure.code, ProtocolErrorCode::TerminalUnavailable);
+        assert_eq!(failure.code, ProtocolErrorCode::AccountSwitchSourceClosed);
         assert!(failure.retryable);
-        assert!(
-            failure
-                .message
-                .contains("Resume the conversation on its original account")
-        );
         assert!(handle.is_completed());
-        let state = host.lock().unwrap();
-        assert!(state.chat_spawning.is_empty());
-        assert!(state.chats[&source.id].handle.same_actor(&handle));
-        assert!(!state.chats.contains_key(&replacement.id));
-        assert!(!divergent.exists());
+        {
+            let state = host.lock().unwrap();
+            assert!(state.chat_spawning.is_empty());
+            assert!(state.chats[&source.id].handle.same_actor(&handle));
+            assert!(!state.chats.contains_key(&replacement.id));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&divergent).unwrap(),
+            "{\"conflict\":true}\n"
+        );
         assert_eq!(
             std::fs::read_dir(divergent.parent().unwrap())
                 .unwrap()
                 .count(),
-            0
+            1
         );
-        let mut history = std::fs::File::open(transcript).unwrap();
-        let mut prefix = [0; 3];
-        std::io::Read::read_exact(&mut history, &mut prefix).unwrap();
-        assert_eq!(&prefix, b"{}\n");
+        assert_eq!(
+            std::fs::read_to_string(&transcript).unwrap(),
+            "{}\n{\"shutdown\":true}\n"
+        );
+        let parked = original_home.with_extension("parked");
+        std::fs::rename(&original_home, &parked).unwrap();
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::copy(
+            parked.join(transcript.strip_prefix(&original_home).unwrap()),
+            &transcript,
+        )
+        .unwrap();
+        let refused = process(&host, 1, resume.clone()).unwrap_err();
+        assert!(
+            refused.message.contains("original account home changed"),
+            "{refused:?}"
+        );
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .same_actor(&handle)
+        );
+        std::fs::remove_dir_all(&original_home).unwrap();
+        std::fs::rename(&parked, &original_home).unwrap();
+        let response = process(&host, 1, resume.clone()).unwrap();
+        let ServerResponse::ChatAttached { session, snapshot } = response else {
+            panic!("Expected the original conversation to reopen");
+        };
+        assert_eq!(session.id, source.id);
+        assert_eq!(session.launch, source.launch);
+        assert!(snapshot.ready);
+        let state = host.lock().unwrap();
+        let reopened = &state.chats[&source.id].handle;
+        assert!(!reopened.same_actor(&handle));
+        assert_eq!(
+            reopened.confirmed_session_id().as_deref(),
+            Some(conversation)
+        );
+        assert!(!state.chats.contains_key(&replacement.id));
+        let reopened = reopened.clone();
+        drop(state);
+        assert!(matches!(
+            process(&host, 1, resume.clone()).unwrap(),
+            ServerResponse::ChatAttached { session: retry, .. } if retry == session
+        ));
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .same_actor(&reopened)
+        );
+        // A normal start can replace the ended actor with the same saved
+        // descriptor. That new execution is not a reply to this recovery.
+        reopened.close_for_resume().unwrap();
+        assert!(process(&host, 1, resume.clone()).is_err());
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .same_actor(&reopened)
+        );
+        std::fs::rename(&original_home, &parked).unwrap();
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::copy(
+            parked.join(transcript.strip_prefix(&original_home).unwrap()),
+            &transcript,
+        )
+        .unwrap();
+        start(
+            &host,
+            2,
+            source.clone(),
+            None,
+            false,
+            None,
+            Default::default(),
+        )
+        .unwrap();
+        let different = host.lock().unwrap().chats[&source.id].handle.clone();
+        confirm_saved_conversation(
+            &different,
+            conversation,
+            true,
+            Instant::now() + Duration::from_secs(5),
+            || false,
+        )
+        .unwrap();
+        let refused = process(&host, 1, resume).unwrap_err();
+        assert!(
+            refused.message.contains("original conversation changed"),
+            "{refused:?}"
+        );
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .same_actor(&different)
+        );
+        process(&host, 2, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
         return;
     }
     let response = response.unwrap();

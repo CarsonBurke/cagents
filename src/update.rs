@@ -2838,9 +2838,8 @@ fn perform_update(
         archive,
         checksums,
     } = assets;
-    let archive_hash = release.archive.sha256;
-    let daemon_digest = archive_daemon_digest(&release, &archive, &cancellation)?;
-    let staged = candidate::Staged::from_archive(&release, &archive, &archive_hash, &cancellation)?;
+    let (staged, daemon_digest) =
+        candidate::Staged::from_archive(&release, &archive, &cancellation)?;
     let (source_protocol, _) = source::inspect_identity(None)?;
     if staged.identity.protocol == source_protocol {
         staged.verify_compatible_handshake(&cancellation)?;
@@ -3861,24 +3860,6 @@ fn report_recovery_failure<T>(
     Err(error)
 }
 
-fn archive_daemon_digest(
-    release: &Release,
-    archive: &File,
-    cancellation: &CancellationToken,
-) -> Result<String, UpdateError> {
-    let mut daemon = candidate::archive_binary(release, archive, "cagentsd", cancellation)?;
-    let mut hash = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let count = daemon.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hash.update(&buffer[..count]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-
 fn preflight_recovery_shell(shell: &Path) -> Result<(), UpdateError> {
     let mut command = Command::new(shell);
     crate::install_guard::sanitize_child_environment(&mut command);
@@ -4778,41 +4759,6 @@ mod tests {
             floor::terminal_confirmation(directory.path(), &job).unwrap(),
             "Stopping live work needs confirmation in a terminal. Run `cagents daemon upgrade --version 9.8.7` from a system terminal outside cagents."
         );
-    }
-
-    #[test]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "self-update is Linux-only: it relies on memfd seals and /proc"
-    )]
-    fn recovery_daemon_digest_uses_the_exact_verified_archive_member() {
-        let directory = tempfile::tempdir().unwrap();
-        let release = release("9.8.7");
-        let package = format!("cagents-{}", release.version);
-        let bin = directory.path().join(&package).join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        fs::write(bin.join("cagentsd"), b"verified candidate daemon").unwrap();
-        fs::write(bin.join("cagents"), b"different CLI bytes").unwrap();
-        let archive = directory.path().join("release.tar.gz");
-        assert!(
-            Command::new("tar")
-                .args(["-czf"])
-                .arg(&archive)
-                .arg("-C")
-                .arg(directory.path())
-                .arg(&package)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let archive = File::open(archive).unwrap();
-        assert_eq!(
-            archive_daemon_digest(&release, &archive, &CancellationToken::new()).unwrap(),
-            format!("{:x}", Sha256::digest(b"verified candidate daemon"))
-        );
-        let mut absent = release;
-        absent.version = "9.8.8".into();
-        assert!(archive_daemon_digest(&absent, &archive, &CancellationToken::new()).is_err());
     }
 
     #[test]

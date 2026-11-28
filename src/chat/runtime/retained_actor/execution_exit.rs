@@ -47,17 +47,37 @@ pub fn abandoned(holder: &Process, root: &Process) -> Result<bool, String> {
 
 #[cfg(any(target_os = "linux", test))]
 fn abandoned_in(proc: &std::path::Path, holder: &Process, root: &Process) -> Result<bool, String> {
-    abandoned_with_policy(proc, holder, root, false)
+    abandoned_with_policy(proc, [holder, root], false)
 }
 
 /// Codex execution needs a positive survivor tied to the pane. A reused PID
 /// proves its original group/session also ended: Linux cannot reuse the PID
 /// while that numeric group/session still has members.
 pub fn codex_abandoned(holder: &Process, root: &Process) -> Result<bool, String> {
+    codex_owner_abandoned(holder, root, None)
+}
+
+pub(in crate::chat) fn codex_owner_abandoned(
+    holder: &Process,
+    root: &Process,
+    server: Option<&Process>,
+) -> Result<bool, String> {
+    let server = server.filter(|&server| server != root);
     #[cfg(target_os = "linux")]
-    return abandoned_with_policy(std::path::Path::new("/proc"), holder, root, true);
+    return abandoned_with_policy(
+        std::path::Path::new("/proc"),
+        [holder, root].into_iter().chain(server),
+        true,
+    );
     #[cfg(target_os = "macos")]
-    return observable_survivors(holder, root);
+    {
+        if let Some(server) = server
+            && !identity_absent(server)?
+        {
+            return Ok(false);
+        }
+        observable_survivors(holder, root)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -77,14 +97,13 @@ fn observable_survivors(holder: &Process, root: &Process) -> Result<bool, String
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn abandoned_with_policy(
+fn abandoned_with_policy<'a>(
     proc: &std::path::Path,
-    holder: &Process,
-    root: &Process,
+    processes: impl IntoIterator<Item = &'a Process>,
     exclude_reused: bool,
 ) -> Result<bool, String> {
-    let mut groups = Vec::with_capacity(2);
-    for expected in [holder, root] {
+    let mut groups = Vec::with_capacity(3);
+    for expected in processes {
         if expected.pid <= 0 || expected.start == 0 {
             return Err("Invalid retained process absence identity".into());
         }
@@ -328,13 +347,13 @@ mod abandonment_tests {
         };
         let root = tempfile::tempdir_in("/var/tmp").unwrap();
         stat(root.path(), 10, reused.pid, reused.pid);
-        assert!(abandoned_with_policy(root.path(), &reused, &gone, true).unwrap());
+        assert!(abandoned_with_policy(root.path(), [&reused, &gone], true).unwrap());
         // Retained Claude keeps its existing conservative policy.
         assert!(!abandoned_in(root.path(), &reused, &gone).unwrap());
-        assert!(!abandoned_with_policy(root.path(), &me, &gone, true).unwrap());
+        assert!(!abandoned_with_policy(root.path(), [&me, &gone], true).unwrap());
         // The old leader is absent, yet a child still holds its numeric group.
         stat(root.path(), 10, gone.pid, 10);
-        assert!(!abandoned_with_policy(root.path(), &reused, &gone, true).unwrap());
+        assert!(!abandoned_with_policy(root.path(), [&reused, &gone], true).unwrap());
     }
 
     #[test]

@@ -231,6 +231,25 @@ def write_rollout(codex_home, thread, cwd):
     path.chmod(0o600)
 
 
+def fail_handoff_on_close(codex_home, thread):
+    """Append the final rollout entry and race the staged alternate copy."""
+    home = Path(codex_home)
+    marker = home / "fixture-fail-handoff-on-close"
+    if not marker.is_file():
+        return
+    path = rollout(home, thread)
+    if path is None:
+        return
+    alternate = require_fixture_home("alternate Codex home", home.parent / "alt-codex")
+    destination = alternate / path.relative_to(home)
+    if not destination.parent.is_dir():
+        return
+    marker.unlink()
+    with path.open("a") as history:
+        history.write('{"type":"fixture_shutdown"}\n')
+    destination.write_text('{"fixture_conflict":true}\n')
+
+
 def saved_state_path(codex_home, thread):
     path = rollout(codex_home, thread)
     return path and path.with_name(f"turn-{thread}.json")
@@ -712,6 +731,10 @@ class Scenario:
                       "initialTurnsPage": {"data": [latest] if latest else [], "nextCursor": None}}
             if (Path(codex_home) / "fixture-unconfirmed-model").is_file():
                 del result["model"]
+            resume_audit = Path(codex_home) / "fixture-resume-audit"
+            if method == "thread/resume" and resume_audit.is_file():
+                with resume_audit.open("a") as audit:
+                    audit.write(thread + "\n")
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
         elif method == "thread/read":
@@ -926,6 +949,7 @@ def serve(connection, codex_home, scenario, request_lock, notifications=None):
             try:
                 request = transport.receive(connection, lambda payload: send_response(payload, opcode=10))
             except EOFError:
+                fail_handoff_on_close(codex_home, scenario.thread)
                 if scenario.never_confirm_close:
                     # A Close frame leaves the transport connected. Withhold its
                     # handshake until the peer disconnects; EOF returns immediately.

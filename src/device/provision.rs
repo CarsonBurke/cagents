@@ -17,7 +17,9 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use super::{Device, control_path, quote, remote_executable, ssh};
+use super::{
+    DEFAULT_EXECUTABLE, Device, FIND_REMOTE_CLI, control_path, quote, remote_executable, ssh,
+};
 use crate::{
     control::{ControlClient, ControlError},
     terminal_ipc::PROTOCOL_VERSION,
@@ -459,7 +461,7 @@ case $os in
         ;;
 esac
 field default_prefix "$prefix"
-path=$(command -v "$exe" 2>/dev/null) || path=
+path=$(find_cagents "$exe") || path=
 if [ -z "$path" ] && [ -x "$prefix/current/bin/cagents" ]; then
     path=$prefix/current/bin/cagents
     field off_path 1
@@ -496,14 +498,17 @@ if [ -n "$resolved" ]; then
 fi
 "#;
 
+fn probe_script(executable: &str, wanted: &str) -> String {
+    format!(
+        "exe={}\nwanted={}\nmarker={STAGED_MARKER}\n{FIND_REMOTE_CLI}\n{PROBE}",
+        remote_executable(executable),
+        quote(wanted)
+    )
+}
+
 impl Remote {
     fn probe(session: &Session, device: &Device, wanted: &str) -> io::Result<Self> {
-        let script = format!(
-            "exe={}\nwanted={}\nmarker={STAGED_MARKER}\n{PROBE}",
-            remote_executable(&device.executable),
-            quote(wanted)
-        );
-        let output = session.script(&script)?;
+        let output = session.script(&probe_script(&device.executable, wanted))?;
         if !output.status.success() {
             return Err(session.failure("inspect", &output));
         }
@@ -756,10 +761,13 @@ fn plan(device: &Device, local: &dyn Build, remote: &Remote, daemon: &Daemon) ->
     })
 }
 
-/// Whether the device's configured executable is the installer's link,
-/// written out or as `~/.local/bin/cagents`.
+/// Whether a first install will be reachable through this profile.
 fn leads_to(device: &Device, installed_link: &str) -> bool {
-    device.executable == installed_link || device.executable == "~/.local/bin/cagents"
+    device.executable == installed_link
+        || matches!(
+            device.executable.as_str(),
+            DEFAULT_EXECUTABLE | "~/.local/bin/cagents"
+        )
 }
 
 /// What to do when the device's configured executable does not lead to the

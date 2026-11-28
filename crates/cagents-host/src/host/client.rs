@@ -629,6 +629,7 @@ fn chat_startup_request(request: &ClientRequest) -> bool {
     matches!(
         request,
         ClientRequest::ChatStart { .. }
+            | ClientRequest::ChatResumeDirect { .. }
             | ClientRequest::ChatStartSelected { .. }
             | ClientRequest::ChatAttach { .. }
             | ClientRequest::ChatList
@@ -2380,6 +2381,7 @@ fn process_admitted_request(
         }
         request @ (ClientRequest::ChatStart { .. }
         | ClientRequest::ChatStartInPane { .. }
+        | ClientRequest::ChatResumeDirect { .. }
         | ClientRequest::ChatPrepareResume { .. }
         | ClientRequest::ChatPrepareResumeWithQueue { .. }
         | ClientRequest::ChatQueueRecipientScope { .. }
@@ -3003,7 +3005,8 @@ fn process_admitted_request(
                     }
                     Some(record)
                         if record.session.launch == session.launch
-                            && record.handle.is_completed() =>
+                            && (record.handle.awaiting_natural_cleanup()
+                                || record.handle.is_completed()) =>
                     {
                         record.handle.clone()
                     }
@@ -3052,6 +3055,18 @@ fn process_admitted_request(
                 pin,
                 cleanup_capture.as_ref(),
             )?;
+            // A pane can record its root's exit before terminal cleanup is
+            // confirmed. Recheck that exact result before touching its actor.
+            if let Err(detail) = handle.confirm_retained_cleanup(close.deadline) {
+                return Ok((
+                    ServerResponse::TerminalCloseChecked {
+                        terminal_id: session.id,
+                        outcome: crate::terminal_ipc::TerminalCloseResult::Unknown(detail),
+                    },
+                    Vec::new(),
+                    false,
+                ));
+            }
             if let Some(paired) = paired {
                 super::chat::close_terminal_actor(host, session.id, &paired)?;
             }

@@ -236,7 +236,9 @@ fn admit(window: &mut Window) -> crate::workspace_model::WorkspaceModel {
     let pane = |card: &CardState| Pane::from_card(card, None).unwrap();
     let mut view = View::empty(Scope::Channel(window.hidden));
     view.panes = window.terminals().iter().map(pane).collect();
-    let model = crate::workspace_model::WorkspaceModel {
+    let (publisher, requests) = test_model_channel();
+    window.app.workspace_model_tx = publisher;
+    let mut model = WorkspaceModel {
         identity: window.app.durable.workspace_model_identity.unwrap(),
         sequence: 1,
         channels: [window.active, window.hidden]
@@ -256,18 +258,15 @@ fn admit(window: &mut Window) -> crate::workspace_model::WorkspaceModel {
     drop(
         window
             .app
-            .apply_workspace_model_update(ModelUpdate::Connected(model.clone())),
+            .apply_workspace_model_update(test_server::connected(model.clone())),
     );
+    let mut seeds = queued_seed_requests(&requests);
     for channel in [window.active, window.hidden] {
-        drop(
-            window
-                .app
-                .apply_workspace_model_update(ModelUpdate::ViewApplied {
-                    scope: Scope::Channel(channel),
-                    operation: None,
-                    model: model.clone(),
-                }),
-        );
+        let scope = Scope::Channel(channel);
+        if seeds.contains_key(&scope) {
+            let receipt = seed_reply(&mut model, &mut seeds, scope);
+            drop(window.app.apply_workspace_model_update(receipt));
+        }
     }
     assert!(window.app.shared_views_ready_for_startup());
     model
@@ -849,40 +848,44 @@ fn observed_window_model(window: &Window) -> crate::workspace_model::WorkspaceMo
     }
 }
 
-fn emitted_seeds(requests: &TestModelRequests) -> HashMap<Scope, ModelEdit> {
+fn emitted_seeds(requests: &TestModelRequests) -> HashMap<Scope, ModelRequest> {
     let mut seeds = HashMap::new();
-    while let Ok(edit) = requests.try_recv() {
-        let ModelEdit::SeedView { scope, .. } = &edit else {
-            panic!("unexpected model edit before the fixture SeedView ACK: {edit:?}");
+    while let Ok(request) = requests.try_recv_request() {
+        let ModelEdit::SeedView { scope, .. } = &request.edit else {
+            panic!(
+                "unexpected model edit before the fixture SeedView ACK: {:?}",
+                request.edit
+            );
         };
-        assert!(seeds.insert(scope.clone(), edit).is_none());
+        assert!(seeds.insert(scope.clone(), request).is_none());
     }
     seeds
 }
 
 /// The isolated UI lane cannot use the Host's SQL registry. For these ordinary
 /// unmanaged panes, use its public View reducer in the same closed-before-insert
-/// order as host::model::views::apply, then return that model in the real UI ACK.
+/// order as host::model::views::apply.
 fn apply_emitted_seed(
-    model: &mut crate::workspace_model::WorkspaceModel,
-    seeds: &mut HashMap<Scope, ModelEdit>,
+    model: &mut WorkspaceModel,
+    seeds: &mut HashMap<Scope, ModelRequest>,
     scope: Scope,
-) -> crate::workspace_model::WorkspaceModel {
+) -> (ModelRequest, WorkspaceModel) {
     assert!(
         model.agents.is_empty(),
         "this fixture has no managed issuers"
     );
+    let request = seeds
+        .remove(&scope)
+        .expect("ACK requires an emitted SeedView");
     let ModelEdit::SeedView {
         scope: issued_scope,
         panes,
         closed,
-    } = seeds
-        .remove(&scope)
-        .expect("ACK requires an emitted SeedView")
+    } = &request.edit
     else {
         unreachable!()
     };
-    assert_eq!(issued_scope, scope);
+    assert_eq!(issued_scope, &scope);
     let index = model
         .views
         .iter()
@@ -899,7 +902,9 @@ fn apply_emitted_seed(
     // A revision-zero view is the fixture's not-yet-registered migration view.
     let mut changed = model.views[index].revision == 0;
     for id in closed {
-        changed |= model.views[index].apply(&Change::Remove { id }).unwrap();
+        changed |= model.views[index]
+            .apply(&Change::Remove { id: *id })
+            .unwrap();
     }
     for pane in panes {
         let another_owner = model.views.iter().any(|view| {
@@ -911,15 +916,27 @@ fn apply_emitted_seed(
         });
         if !another_owner {
             changed |= model.views[index]
-                .apply(&Change::Insert { pane, before: None })
+                .apply(&Change::Insert {
+                    pane: pane.clone(),
+                    before: None,
+                })
                 .unwrap();
         }
     }
     if changed {
-        model.views[index].revision = model.views[index].revision.checked_add(1).unwrap();
-        model.sequence = model.sequence.checked_add(1).unwrap();
+        advance_views(model, std::slice::from_ref(&scope));
     }
-    model.clone()
+    (request, model.clone())
+}
+
+fn seed_reply(
+    model: &mut WorkspaceModel,
+    seeds: &mut HashMap<Scope, ModelRequest>,
+    scope: Scope,
+) -> ModelUpdate {
+    let before = model.clone();
+    let (request, after) = apply_emitted_seed(model, seeds, scope);
+    seeded_view(request, &before, &after)
 }
 
 #[test]
@@ -946,7 +963,7 @@ fn emitted_seed_replies_are_additive_and_apply_closed_before_panes() {
     let (publisher, requests) = test_model_channel();
     publisher.try_send(edit.clone().into()).unwrap();
     let mut seeds = emitted_seeds(&requests);
-    let reply = apply_emitted_seed(&mut model, &mut seeds, scope.clone());
+    let (_, reply) = apply_emitted_seed(&mut model, &mut seeds, scope.clone());
     assert!(seeds.is_empty());
     assert_eq!(reply, model);
     assert_eq!(model.views[0].panes, [existing, added]);
@@ -956,7 +973,10 @@ fn emitted_seed_replies_are_additive_and_apply_closed_before_panes() {
 
     publisher.try_send(edit.into()).unwrap();
     let mut duplicate = emitted_seeds(&requests);
-    assert_eq!(apply_emitted_seed(&mut model, &mut duplicate, scope), reply);
+    assert_eq!(
+        apply_emitted_seed(&mut model, &mut duplicate, scope).1,
+        reply
+    );
     assert!(duplicate.is_empty());
 }
 
@@ -981,26 +1001,19 @@ fn restored_observed_row_waits_for_its_own_seed_ack_after_connected() {
     drop(
         window
             .app
-            .apply_workspace_model_update(ModelUpdate::Connected(model.clone())),
+            .apply_workspace_model_update(test_server::connected(model.clone())),
     );
     let mut seeds = emitted_seeds(&requests);
     assert!(seeds.contains_key(&Scope::Channel(window.active)));
     assert!(seeds.contains_key(&Scope::Channel(window.hidden)));
     assert!(
-        matches!(&seeds[&Scope::Channel(window.active)], ModelEdit::SeedView { panes, .. }
+        matches!(&seeds[&Scope::Channel(window.active)].edit, ModelEdit::SeedView { panes, .. }
         if panes.iter().map(|pane| pane.id).collect::<Vec<_>>() == order)
     );
     assert_eq!(window.app.terminal_starts_in_flight(), 0);
     assert_eq!(window.app.restored_agent_attaches, [window.cached.id]);
-    drop(
-        window
-            .app
-            .apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope: Scope::Channel(window.active),
-                operation: None,
-                model: apply_emitted_seed(&mut model, &mut seeds, Scope::Channel(window.active)),
-            }),
-    );
+    let receipt = seed_reply(&mut model, &mut seeds, Scope::Channel(window.active));
+    drop(window.app.apply_workspace_model_update(receipt));
     assert_eq!(
         window.app.terminal_starts_in_flight(),
         0,
@@ -1009,15 +1022,8 @@ fn restored_observed_row_waits_for_its_own_seed_ack_after_connected() {
     assert_eq!(window.app.restored_agent_attaches, [window.cached.id]);
     assert_eq!(window.app.workspace.focused(), focused);
     assert_eq!(window.app.workspace.order().collect::<Vec<_>>(), order);
-    drop(
-        window
-            .app
-            .apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope: Scope::Channel(window.hidden),
-                operation: None,
-                model: apply_emitted_seed(&mut model, &mut seeds, Scope::Channel(window.hidden)),
-            }),
-    );
+    let receipt = seed_reply(&mut model, &mut seeds, Scope::Channel(window.hidden));
+    drop(window.app.apply_workspace_model_update(receipt));
     assert!(window.app.terminal_start_in_flight(window.cached.id));
     assert!(seeds.is_empty());
     let saved = session(&window.cached);
@@ -1048,20 +1054,13 @@ fn a_queued_transfer_waits_for_target_ack_without_blocking_an_admitted_row() {
         drop(
             window
                 .app
-                .apply_workspace_model_update(ModelUpdate::Connected(model.clone())),
+                .apply_workspace_model_update(test_server::connected(model.clone())),
         );
         let mut seeds = emitted_seeds(&requests);
         for channel in [window.active, window.hidden] {
             assert!(seeds.contains_key(&Scope::Channel(channel)));
-            drop(
-                window
-                    .app
-                    .apply_workspace_model_update(ModelUpdate::ViewApplied {
-                        scope: Scope::Channel(channel),
-                        operation: None,
-                        model: apply_emitted_seed(&mut model, &mut seeds, Scope::Channel(channel)),
-                    }),
-            );
+            let receipt = seed_reply(&mut model, &mut seeds, Scope::Channel(channel));
+            drop(window.app.apply_workspace_model_update(receipt));
         }
         assert!(window.app.terminal_start_in_flight(window.cached.id));
         let other = offscreen(&live_terminal());
@@ -1129,17 +1128,13 @@ fn a_queued_transfer_waits_for_target_ack_without_blocking_an_admitted_row() {
         assert!(destination_seeds.contains_key(&Scope::Channel(unready)));
         assert!(!window.app.shared_views_ready_for_startup());
         assert_eq!(window.app.restored_agent_attaches, [target, other.id]);
-        let target_model = apply_emitted_seed(
+        let receipt = seed_reply(
             &mut model,
             &mut destination_seeds,
             Scope::Channel(destination),
         );
         let target_ack = |app: &mut Cagents| {
-            drop(app.apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope: Scope::Channel(destination),
-                operation: None,
-                model: target_model.clone(),
-            }));
+            drop(app.apply_workspace_model_update(receipt.clone()));
         };
         if ack_before_release {
             target_ack(&mut window.app);
@@ -1273,26 +1268,25 @@ fn a_lost_connection_waits_for_its_reconnect_and_a_stopped_one_is_reported() {
 fn attach_cached_publishing(
     window: &mut Window,
     directory: &Path,
-) -> (std::os::unix::net::UnixStream, Scope, uuid::Uuid, Change) {
+) -> (std::os::unix::net::UnixStream, ModelRequest) {
     let (publisher, requests) = test_model_channel();
     window.app.workspace_model_tx = publisher;
     let connection = attach_cached(window, directory);
     assert!(window.app.shared_views.has_pending_update(window.cached.id));
     let mut update = None;
-    while let Ok(edit) = requests.try_recv() {
-        if let ModelEdit::ChangeView {
-            scope,
-            operation,
-            change: change @ (Change::Update { .. } | Change::UpdateTerminalSource { .. }),
+    while let Ok(request) = requests.try_recv_request() {
+        if matches!(&request.edit, ModelEdit::ChangeView {
+            change: Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. },
             ..
-        } = edit
-            && matches!(&change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. } if pane.id == window.cached.id)
+        } if pane.id == window.cached.id)
         {
-            update = Some((scope, operation, change));
+            update = Some(request);
         }
     }
-    let (scope, operation, change) = update.expect("the attachment's edit was published");
-    (connection, scope, operation, change)
+    (
+        connection,
+        update.expect("the attachment's edit was published"),
+    )
 }
 
 /// The registry as it stands once another window's `edit` to the cached pane
@@ -1332,8 +1326,10 @@ fn an_acknowledged_attachment_edit_qualifies_the_pane() {
     let directory = tempfile::tempdir().unwrap();
     let mut window = reopened_window(false);
     admit(&mut window);
-    let (_connection, scope, operation, change) =
-        attach_cached_publishing(&mut window, directory.path());
+    let (_connection, request) = attach_cached_publishing(&mut window, directory.path());
+    let ModelEdit::ChangeView { scope, change, .. } = &request.edit else {
+        unreachable!()
+    };
     // A read from before the edit landed does not take the attachment back.
     let stale = registry_after(&window, |_| {});
     drop(
@@ -1343,24 +1339,17 @@ fn an_acknowledged_attachment_edit_qualifies_the_pane() {
     );
     assert_eq!(window.app.startup_pane_check(), Ok(true));
 
-    let mut model = window.app.workspace_model.clone();
-    model.sequence += 1;
+    let before = window.app.workspace_model.clone();
+    let mut model = before.clone();
     let view = model
         .views
         .iter_mut()
-        .find(|view| view.scope == scope)
+        .find(|view| &view.scope == scope)
         .unwrap();
-    assert!(view.apply(&change).unwrap());
-    view.revision += 1;
-    drop(
-        window
-            .app
-            .apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope,
-                operation: Some(operation),
-                model,
-            }),
-    );
+    assert!(view.apply(change).unwrap());
+    advance_views(&mut model, std::slice::from_ref(scope));
+    let receipt = commit_view_edit(&before, &model, request, EditEffects::default());
+    drop(window.app.apply_workspace_model_update(receipt));
     assert!(!window.app.shared_views.has_pending_update(window.cached.id));
     assert_eq!(
         session(window.app.card_state(window.cached.id).unwrap())
@@ -1372,19 +1361,16 @@ fn an_acknowledged_attachment_edit_qualifies_the_pane() {
     assert_eq!(window.app.startup_pane_check(), Ok(true));
 }
 
-/// Two windows attached the same pane after the update. The other window's
-/// edit landed first, so the registry refuses this one through
-/// `refuse_conflicting_view_update`. When the record it settles on names the
-/// same attachment the pane qualifies; when it names another service, the
-/// pane waits through its window and is then reported with that reason.
+/// Two windows attached the same pane after the update. A revision conflict
+/// settles on the record that won. The same attachment qualifies after a
+/// retry. A different service waits through its window and is then reported.
 #[test]
-fn a_refused_attachment_edit_settles_on_the_record_that_won() {
+fn an_attachment_edit_conflict_settles_on_the_record_that_won() {
     for (other, qualifies) in [(None, true), (Some("another-host"), false)] {
         let directory = tempfile::tempdir().unwrap();
         let mut window = reopened_window(false);
         admit(&mut window);
-        let (_connection, scope, operation, change) =
-            attach_cached_publishing(&mut window, directory.path());
+        let (_connection, request) = attach_cached_publishing(&mut window, directory.path());
         let mut won = rehosted(&session(&window.cached));
         if let Some(host) = other {
             won.continuity = TerminalContinuity::Live {
@@ -1394,15 +1380,9 @@ fn a_refused_attachment_edit_settles_on_the_record_that_won() {
             };
         }
         let model = registry_after(&window, |pane| pane.kind = CardKind::Terminal(won.clone()));
-        drop(window.app.update(Message::WorkspaceModelObserved(
-            ModelUpdate::ViewConflicted {
-                scope,
-                operation,
-                change,
-                model,
-                error: "the pane's source changed".into(),
-            },
-        )));
+        let update =
+            test_server::publish_view_conflict(request.edit, &model, "the pane's source changed");
+        drop(window.app.update(Message::WorkspaceModelObserved(update)));
         assert!(!window.app.shared_views.has_pending_update(window.cached.id));
         assert_eq!(
             window.app.card_state(window.cached.id).unwrap().kind,
@@ -1598,7 +1578,7 @@ fn window_seeding_a_saved_terminal() -> (
     drop(
         window
             .app
-            .apply_workspace_model_update(ModelUpdate::Connected(model.clone())),
+            .apply_workspace_model_update(test_server::connected(model.clone())),
     );
     (window, model, rx)
 }
@@ -1608,16 +1588,15 @@ fn acknowledge_seed(
     model: &crate::workspace_model::WorkspaceModel,
     rx: &TestModelRequests,
 ) -> Vec<(Pane, Pane)> {
-    while rx.try_recv().is_ok() {}
-    drop(
-        window
-            .app
-            .apply_workspace_model_update(ModelUpdate::ViewApplied {
-                scope: Scope::Channel(window.hidden),
-                operation: None,
-                model: model.clone(),
-            }),
-    );
+    let scope = Scope::Channel(window.hidden);
+    let request = std::iter::from_fn(|| rx.try_recv_request().ok())
+        .filter(|request| matches!(&request.edit, ModelEdit::SeedView { scope: offered, .. } if offered == &scope))
+        .last()
+        .expect("restoring the pane queued a seed");
+    // The negotiation may be a no-op when the registry already holds the
+    // pane. The publisher settles it against the current scoped read.
+    let receipt = seeded_view(request, model, model);
+    drop(window.app.apply_workspace_model_update(receipt));
     std::iter::from_fn(|| rx.try_recv().ok())
         .filter_map(|edit| match edit {
             ModelEdit::ChangeView {
@@ -1692,8 +1671,9 @@ fn an_attachment_is_not_rebased_over_an_ended_registry_record() {
             occurred_at_unix_ms: 1,
         },
     };
-    model.sequence += 1;
+    let scope = model.views[1].scope.clone();
     model.views[1].panes[0].kind = CardKind::Terminal(ended);
+    advance_views(&mut model, &[scope]);
 
     let updates = acknowledge_seed(&mut window, &model, &rx);
 

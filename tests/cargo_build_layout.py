@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from cargo_build_layout import ArtifactUnit, BuildProfile, CargoDirectories
+from cargo_build_layout import ArtifactUnit, BuildProfile, CargoDirectories, copied_profiles
 
 
 class CargoBuildLayout(unittest.TestCase):
@@ -212,6 +212,13 @@ class CargoBuildLayout(unittest.TestCase):
         self.write(self.build / "debug/build/unfingerprinted/fedcba9876543210/out/loose.rlib")
         self.assert_unknown(self.directories.profile("debug"))
 
+    def test_evicted_and_unfinished_units_do_not_hide_active_fingerprints(self):
+        fingerprint, _, _, _ = self.modern()
+        self.build.joinpath("debug/build/evicted").mkdir()
+        self.write(self.build / "debug/build/unfinished/fedcba9876543210/out/loose.rlib")
+        profile = self.directories.profile("debug", allow_unfingerprinted=True)
+        self.assertEqual([unit.fingerprint for unit in profile.units], [fingerprint])
+
     def test_legacy_out_dir_cannot_supply_a_modern_fingerprint_or_cargo_record(self):
         _, _, dependencies, output = self.legacy(unit_hash="0123456789abcdef")
         out = output.parent / "out"
@@ -243,6 +250,21 @@ class CargoBuildLayout(unittest.TestCase):
     def test_misleading_legacy_out_dir_without_a_real_fingerprint_is_unknown(self):
         self.write(self.build / "debug/build/older-0123456789abcdef/out/fingerprint/generated")
         self.assert_unknown(self.directories.profile("debug"))
+
+    def test_copied_profiles_include_nested_targets_but_never_generated_trees(self):
+        legacy, *_ = self.legacy(profile="dev-runtime")
+        modern, *_ = self.modern(profile="nested/target/aarch64-unknown-linux-gnu/release")
+        generated = self.build / "dev-runtime/build/some-crate-0a1b/out"
+        self.write(generated / "debug/.fingerprint/some-crate-0a1b/lib-fake")
+        profiles = copied_profiles(self.build)
+        self.assertCountEqual([unit.fingerprint for profile in profiles for unit in profile.units],
+                              [legacy, modern])
+
+    def test_an_unfinished_profile_does_not_expose_a_generated_fingerprint(self):
+        generated = self.build / "debug/build/probe/0123456789abcdef/out"
+        self.write(generated / "debug/.fingerprint/probe-1234/lib-fake")
+        with self.assertRaisesRegex(ValueError, "unknown Cargo layout"):
+            copied_profiles(self.build)
 
     def test_symlinked_structural_directories_and_records_are_unknown(self):
         for relative in (".fingerprint", ".fingerprint/some-crate-0a1b", "deps", "deps/some_crate-0a1b.d",

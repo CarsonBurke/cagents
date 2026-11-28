@@ -180,7 +180,7 @@ class TestLib(unittest.TestCase):
         self.root = Path(temporary.name)
         scripts = self.root / "scripts"
         scripts.mkdir()
-        for name in ("test-lib", "cargo-gate", "cargo-gate-command.py", "build-host"):
+        for name in ("test-lib", "cargo-gate", "cargo-gate-command.py", "cargo_build_layout.py", "build-host"):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
         for name in ("seed-build-dir", "build-disk-guard"):
             if (ROOT / "scripts" / name).exists():

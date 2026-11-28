@@ -193,8 +193,9 @@ without changing the device.
 
 A compatible device stays as it is. If the device runs a newer protocol,
 update the desktop before reconnecting. Use an installed desktop build and
-the release installer on the device. For a first Linux install, the device
-needs an executable path that finds `~/.local/bin/cagents` over SSH.
+the release installer on the device. A profile using the default `cagents`
+command looks on the device's SSH PATH first, then tries
+`~/.local/bin/cagents`. Set an explicit path to use a particular installation.
 
 The first device-window implementation uses Device files for remote filesystem
 and essential Git operations. The existing rich repository editor, language

@@ -489,6 +489,15 @@ class SeedBuildDir(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("no fingerprints this understands", result.stderr)
 
+    def test_an_unknown_destination_is_left_for_cargo(self):
+        artifact = self.destination / "debug/unknown-units/compilation.rlib"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_bytes(b"existing artifact")
+        result = self.seed()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(self.destination.iterdir()), [self.destination / "debug"])
+        self.assertEqual(artifact.read_bytes(), b"existing artifact")
+
     def test_every_way_of_writing_a_lock_file_names_its_own_crates(self):
         if not reflinks(self.root):
             self.skipTest("this file system cannot reflink")

@@ -1,7 +1,8 @@
 //! One-shot terminal publication outcomes for the private native evidence UI.
 
 use super::*;
-use crate::workspace_model::views::{Change, Pane, Scope};
+use crate::agent_execution::Agent;
+use crate::workspace_model::views::{Change, Pane, Scope, View};
 
 pub(super) const UNQUEUED: &str = ".cagents-fixture-terminal-insert-unqueued";
 const REFUSED: &str = ".cagents-fixture-terminal-insert-refused";
@@ -75,32 +76,53 @@ pub(super) fn update(
         let (mut model, _) = client
             .read_workspace_state()
             .map_err(|error| error.to_string())?;
-        if !install_fenced_terminal(&mut model, scope, pane) {
+        let Some((agent, view)) = fenced_terminal(&mut model, scope, pane) else {
             return Err("native fixture needs an admitted workspace view".into());
-        }
+        };
+        let sequence = model.sequence;
         tracing::info!(target: "cagents::workspace_projection", "Native fixture fenced a terminal Insert");
-        return Ok(Some(ModelUpdate::ViewApplied {
-            scope: scope.clone(),
-            operation: Some(operation),
-            model,
+        return Ok(Some(ModelUpdate::Committed {
+            receipt: EditReceipt {
+                identity: model.identity,
+                sequence,
+                effects: EditEffects {
+                    views: vec![crate::workspace_model::delta::ViewRevision {
+                        scope: scope.clone(),
+                        before: Some(view.revision - 1),
+                        after: Some(view.revision),
+                    }],
+                    agents: vec![agent],
+                    ..Default::default()
+                },
+            },
+            edit: request.edit.clone(),
+            views: ViewChanges {
+                sequence,
+                views: vec![view],
+                ..Default::default()
+            },
         }));
     }
     Ok(None)
 }
 
-fn install_fenced_terminal(model: &mut WorkspaceModel, scope: &Scope, pane: &Pane) -> bool {
-    use crate::agent_execution::{Agent, HostedSession, Origin, Spec, Surface, Target};
+fn fenced_terminal(
+    model: &mut WorkspaceModel,
+    scope: &Scope,
+    pane: &Pane,
+) -> Option<(Agent, View)> {
+    use crate::agent_execution::{HostedSession, Origin, Spec, Surface, Target};
 
     let (Some(view), CardKind::Terminal(saved)) = (
         model.views.iter_mut().find(|view| &view.scope == scope),
         &pane.kind,
     ) else {
-        return false;
+        return None;
     };
     // An admitted agent with the pane's identity owns a different terminal
     // session. The window must keep this pane from starting a duplicate.
     let running = fresh_terminal_session(saved.launch.clone());
-    model.agents.push(Agent {
+    let agent = Agent {
         id: crate::model::AgentId::from_uuid(pane.id.as_uuid()),
         name: None,
         origin: Origin::User,
@@ -122,11 +144,11 @@ fn install_fenced_terminal(model: &mut WorkspaceModel, scope: &Scope, pane: &Pan
         console: Some(running),
         created_ms: 0,
         closed: false,
-    });
+    };
     view.panes.push(pane.clone());
     view.revision += 1;
     model.sequence += 1;
-    true
+    Some((agent, view.clone()))
 }
 
 #[cfg(test)]

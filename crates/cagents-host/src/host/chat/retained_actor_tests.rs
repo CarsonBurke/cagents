@@ -1529,7 +1529,7 @@ fn wait_until_before_with_diagnostic(
 
 pub(super) fn install_provider(path: &Path) {
     fs::write(path, r#"#!/usr/bin/python3
-import json, os, pathlib, sys, time
+import json, os, pathlib, signal, sys, time
 scriptroot=pathlib.Path(__file__).resolve().parent.parent
 tracepath=scriptroot/'provider-trace.jsonl'
 def trace(value):
@@ -1553,12 +1553,32 @@ if (root/'persist-history').exists():
     history=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])/'projects'/project/(session+'.jsonl')
     history.parent.mkdir(parents=True,exist_ok=True)
 records=[json.loads(line) for line in history.read_text().splitlines()] if history is not None and history.exists() else []
+def record_history(value):
+    record=dict(value,uuid=f'history-{len(records)}',sessionId=session,parentUuid=records[-1]['uuid'] if records else None)
+    records.append(record)
+    with history.open('a') as log: log.write(json.dumps(record)+'\n')
 def send(value):
     print(json.dumps(value),flush=True)
     if history is not None and value.get('type') in ('user','assistant','result'):
-        record=dict(value,uuid=f'history-{len(records)}',sessionId=session,parentUuid=records[-1]['uuid'] if records else None)
-        records.append(record)
-        with history.open('a') as log: log.write(json.dumps(record)+'\n')
+        record_history(value)
+def finish_history_on_close():
+    marker=root/'fail-handoff-on-shutdown'
+    if not marker.is_file():
+        return False
+    # The actor closes stdin and signals the process group. Either can arrive first.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    marker.unlink()
+    original=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
+    destination=root/'home'/'alternate-claude'/history.relative_to(original)
+    record_history({'type':'system','subtype':'fixture_shutdown'})
+    destination.write_text('{"fixture_conflict":true}\n')
+    return True
+def on_shutdown(_signal, _frame):
+    if finish_history_on_close():
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGTERM)
+signal.signal(signal.SIGTERM, on_shutdown)
 for line in sys.stdin:
     frame=json.loads(line)
     request=frame.get('request')
@@ -1600,6 +1620,7 @@ for line in sys.stdin:
             level.unlink()
         send({'type':'result','uuid':'final','subtype':'success','is_error':False,'session_id':session,'usage':{'input_tokens':7,'output_tokens':40}})
         (root/'provider-done').write_text('done')
+finish_history_on_close()
 "#).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
@@ -5175,6 +5196,20 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
 #[cfg(target_os = "linux")]
 #[test]
 fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
+    resume_exited_claude(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_late_switch_failure_can_resume_the_exact_retained_claude_conversation() {
+    resume_exited_claude(true);
+}
+
+#[cfg(target_os = "linux")]
+fn resume_exited_claude(late_switch: bool) {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
     let _helper_executable = retained_helper_executable();
     const MODE: &str = "CAGENTS_EXITED_CLAUDE_RESUME_TEST";
     if std::env::var_os(MODE).is_none() {
@@ -5197,6 +5232,7 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &test, "--nocapture"])
             .env_clear()
+            .envs(crate::retained_fixture::owner_env())
             .env(
                 "CAGENTS_TEST_RETAINED_ACTOR_HELPER",
                 retained_helper_executable(),
@@ -5274,13 +5310,23 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
             })
             .unwrap();
     };
-    let launch = chat::fresh_session(
+    let mut launch = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
         root.join("project"),
         &crate::account::Account::system(Provider::Claude),
     )
     .unwrap();
+    let original_home = root.join("home/.claude");
+    if late_switch {
+        launch.launch.recipe.environment.extend([
+            (crate::account::routing::AUTOMATIC_MARKER.into(), "1".into()),
+            (
+                "CLAUDE_CONFIG_DIR".into(),
+                original_home.to_str().unwrap().into(),
+            ),
+        ]);
+    }
     let id = launch.id;
     start_execution(
         &host,
@@ -5323,15 +5369,75 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
     )
     .unwrap();
 
-    // The provider dies mid-turn; its helper and the daemon keep running.
-    fs::remove_file(root.join("provider-done")).unwrap();
-    fs::write(root.join("stop-on-prompt"), "").unwrap();
-    prompt(&handle, "A turn the provider dies during");
-    wait_until(
-        || handle.is_completed() && handle.attachment_snapshot().exited,
-        "the provider's death never reached the card",
-    );
-    assert!(!root.join("stop-on-prompt").exists());
+    let original_sends = if late_switch {
+        let alternate_home = root.join("home/alternate-claude");
+        fs::create_dir(&alternate_home).unwrap();
+        let mut replacement = card.clone();
+        replacement.id = TerminalId::new();
+        replacement.proof = None;
+        replacement.native_continuity = Default::default();
+        replacement.launch.recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            alternate_home.to_str().unwrap().into(),
+        );
+        wait_until(
+            || {
+                matches!(
+                    handle.check_update_readiness(),
+                    Ok(chat::runtime::UpdateReadiness::Idle)
+                )
+            },
+            "the first turn never settled",
+        );
+        let generation = handle.attachment_snapshot().generation;
+        fs::write(root.join("fail-handoff-on-shutdown"), "").unwrap();
+        let Err(refusal) = process(
+            &host,
+            1,
+            ClientRequest::ChatRecoverAccount {
+                source: card.clone(),
+                replacement: replacement.clone(),
+                idle_generation: Some(generation),
+                execution_environment: Default::default(),
+            },
+        ) else {
+            panic!("the fixture must make publication fail after the source closes");
+        };
+        assert_eq!(
+            refusal.code,
+            crate::terminal_ipc::ProtocolErrorCode::AccountSwitchSourceClosed,
+            "{refusal:?}"
+        );
+        assert!(!host.lock().unwrap().chats.contains_key(&replacement.id));
+        let path = crate::agent::claude_transcript(
+            &original_home,
+            &card.launch.recipe.working_directory,
+            conversation.as_deref().unwrap(),
+        )
+        .unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("fixture_shutdown")
+        );
+        let divergent = alternate_home.join(path.strip_prefix(&original_home).unwrap());
+        assert_eq!(
+            fs::read_to_string(divergent).unwrap(),
+            "{\"fixture_conflict\":true}\n"
+        );
+        1
+    } else {
+        // The provider dies mid-turn; its helper and the daemon keep running.
+        fs::remove_file(root.join("provider-done")).unwrap();
+        fs::write(root.join("stop-on-prompt"), "").unwrap();
+        prompt(&handle, "A turn the provider dies during");
+        wait_until(
+            || handle.is_completed() && handle.attachment_snapshot().exited,
+            "the provider's death never reached the card",
+        );
+        assert!(!root.join("stop-on-prompt").exists());
+        2
+    };
     assert!(
         identity.record.holder.is_current(),
         "the helper outlives its provider"
@@ -5444,7 +5550,7 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
     );
     assert_eq!(
         lines("prompts").len(),
-        2,
+        original_sends,
         "nothing the stopped actor held is sent again"
     );
     // The successor shows the conversation read back from its history.
@@ -5461,12 +5567,15 @@ fn exited_claude_card_resumes_its_conversation_once_in_the_same_daemon() {
         "the resumed conversation lost its transcript",
     );
     // The conversation continues in the successor.
+    if late_switch {
+        fs::remove_file(root.join("provider-done")).unwrap();
+    }
     prompt(&resumed, "A follow-up after resuming");
     wait_until(
         || root.join("provider-done").exists() && resumed.confirmed_session_id() == conversation,
         "the resumed conversation never answered",
     );
-    assert_eq!(lines("prompts").len(), 3);
+    assert_eq!(lines("prompts").len(), original_sends + 1);
     process(
         &host,
         2,

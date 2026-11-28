@@ -938,14 +938,13 @@ pub struct Store {
 
 #[derive(Debug)]
 pub enum LaunchAccountError {
-    /// The registry does not name the selected managed home. `home_kept`
-    /// says its directory is still on this device: the registry lost the
-    /// row, not the account, and restoring it keeps the conversation on the
-    /// home that holds its history.
+    /// The registry does not name the selected managed home. `restorable_home`
+    /// says the directory still holds a sign-in that can be checked for
+    /// restoration under the same account key.
     Removed {
         provider: Provider,
         key: Uuid,
-        home_kept: bool,
+        restorable_home: bool,
     },
     Archived {
         provider: Provider,
@@ -958,7 +957,7 @@ impl std::fmt::Display for LaunchAccountError {
         match self {
             Self::Removed {
                 provider,
-                home_kept: true,
+                restorable_home: true,
                 ..
             } => write!(
                 formatter,
@@ -1163,7 +1162,7 @@ impl Store {
                 return Err(LaunchAccountError::Removed {
                     provider,
                     key,
-                    home_kept: homes.is_unregistered(&registry, provider, key),
+                    restorable_home: homes.is_restorable(&registry, provider, key),
                 });
             }
         }
@@ -1403,7 +1402,7 @@ impl Store {
                         "Another account in the list already uses this account's key",
                     ));
                 }
-                if homes.is_released(provider, key) || registry.is_released(key) {
+                if homes.sign_in_was_released(registry, provider, key) {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "This home is from a sign-in that was not kept, so it is not restored",
@@ -3130,6 +3129,32 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_home_with_a_released_sign_in_is_not_restorable() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::at(directory.path().join("config"));
+        let homes = Homes::at(directory.path().join("accounts"));
+        let provider = Provider::Claude;
+        let (listed_release, listed_home) = homes.create(provider, None).unwrap();
+        let (marked_release, marked_home) = homes.create(provider, None).unwrap();
+        store
+            .update(|registry| registry.release(listed_release, &homes))
+            .unwrap();
+        homes.mark_released(provider, marked_release).unwrap();
+
+        let registry = store.load().unwrap();
+        assert!(!homes.is_released(provider, listed_release));
+        assert!(!registry.is_released(marked_release));
+        for (key, home) in [(listed_release, listed_home), (marked_release, marked_home)] {
+            assert!(homes.is_unregistered(&registry, provider, key));
+            assert!(matches!(
+                store.authorize_launch(&homes, &account_recipe(&home), Some(provider)),
+                Err(LaunchAccountError::Removed { key: refused, restorable_home: false, .. })
+                    if refused == key
+            ));
+        }
+    }
+
+    #[test]
     fn a_launch_on_a_kept_unregistered_home_says_it_can_be_restored() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::at(directory.path().join("config"));
@@ -3148,14 +3173,14 @@ mod tests {
         let kept_error = refused(&kept_home);
         assert!(matches!(
             kept_error,
-            LaunchAccountError::Removed { key, home_kept: true, .. } if key == kept
+            LaunchAccountError::Removed { key, restorable_home: true, .. } if key == kept
         ));
         let message = kept_error.to_string();
         assert!(message.contains("isn't in the account list") && !message.contains("removed"));
         let gone_error = refused(&gone_home);
         assert!(matches!(
             gone_error,
-            LaunchAccountError::Removed { key, home_kept: false, .. } if key == gone
+            LaunchAccountError::Removed { key, restorable_home: false, .. } if key == gone
         ));
         assert!(gone_error.to_string().contains("was removed"));
         // Only while its restoration asks the provider is the home launchable.

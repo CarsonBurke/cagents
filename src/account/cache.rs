@@ -28,7 +28,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{Identity, UsageSnapshot, schedule::CLOCK_SLACK};
+use super::{Identity, UsageSnapshot, codex, resets::may_act_for, schedule::CLOCK_SLACK};
 use crate::{agent::Provider, chat::Model};
 
 const FILE_NAME: &str = "account-usage.json";
@@ -48,6 +48,29 @@ pub struct Entry {
     pub snapshot: UsageSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory_observed_at: Option<u64>,
+}
+
+impl Entry {
+    fn retain_newer_codex_plan(&mut self, other: &Self, now: u64) -> bool {
+        if !may_act_for(self.identity.as_ref(), other.identity.as_ref())
+            || !may_act_for(other.identity.as_ref(), self.identity.as_ref())
+        {
+            return false;
+        }
+        let conflicts = self
+            .snapshot
+            .plan
+            .as_ref()
+            .or_else(|| self.identity.as_ref()?.plan.as_ref())
+            .is_some_and(|plan| other.snapshot.plan.as_ref() != Some(plan));
+        let retained = codex::retain_newer_plan(&mut self.snapshot, &other.snapshot, now);
+        if retained && (conflicts || other.inventory_observed_at.is_none()) {
+            // Another window may still be verifying a plan change even when
+            // the older probe already named the same plan.
+            self.inventory_observed_at = None;
+        }
+        retained
+    }
 }
 
 /// The models a provider last listed.
@@ -273,18 +296,19 @@ impl Document {
     fn record_entry(
         &mut self,
         key: &str,
-        entry: Entry,
+        mut entry: Entry,
         fingerprint: Option<String>,
         now: u64,
     ) -> bool {
-        if self.entries.get(key).is_some_and(|existing| {
-            supersedes(
+        if let Some(existing) = self.entries.get_mut(key) {
+            if supersedes(
                 existing.snapshot.observed_at,
                 entry.snapshot.observed_at,
                 now,
-            )
-        }) {
-            return false;
+            ) {
+                return existing.retain_newer_codex_plan(&entry, now);
+            }
+            entry.retain_newer_codex_plan(existing, now);
         }
         match fingerprint {
             Some(fingerprint) => {
@@ -910,6 +934,56 @@ mod tests {
     use super::*;
     use crate::account::{UsageSource, UsageStatus};
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn cache_orders_codex_plan_and_quota_independently_within_one_login() {
+        let entry = |plan, plan_at, usage_at, organization: &str| Entry {
+            identity: Some(Identity {
+                email: Some("fixture@example.test".into()),
+                organization: Some(organization.into()),
+                ..Identity::default()
+            }),
+            snapshot: UsageSnapshot {
+                plan: Some(String::from(plan)),
+                codex_plan_observed_at: Some(plan_at),
+                ..UsageSnapshot::state(UsageStatus::Ok, "", usage_at)
+            },
+            inventory_observed_at: Some(usage_at),
+        };
+        let key = "codex/test";
+        for (plan, organization, live_inventory, saved_inventory) in [
+            ("team", "personal", Some(10), None),
+            ("pro", "personal", None, None),
+            ("pro", "personal", Some(10), Some(20)),
+            ("team", "work", None, Some(20)),
+        ] {
+            for live_first in [true, false] {
+                let probe = entry("pro", 20, 20, "personal");
+                let mut live = entry(plan, 30, 10, organization);
+                live.inventory_observed_at = live_inventory;
+                let (first, second) = if live_first {
+                    (live, probe)
+                } else {
+                    (probe, live)
+                };
+                let mut document = Document::default();
+                assert!(document.record_entry(key, first, None, 40));
+                document.record_entry(key, second, None, 40);
+                let saved = &document.entries[key];
+                let same_org = organization == "personal";
+                assert_eq!(saved.snapshot.observed_at, 20);
+                assert_eq!(
+                    saved.snapshot.plan.as_deref(),
+                    Some(if same_org { plan } else { "pro" })
+                );
+                assert_eq!(
+                    saved.snapshot.codex_plan_observed_at,
+                    Some(if same_org { 30 } else { 20 })
+                );
+                assert_eq!(saved.inventory_observed_at, saved_inventory);
+            }
+        }
+    }
 
     fn entry(observed_at: u64, detail: &str) -> Entry {
         let mut snapshot = UsageSnapshot::state(UsageStatus::NeedsLogin, detail, observed_at);

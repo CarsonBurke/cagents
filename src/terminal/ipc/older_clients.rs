@@ -60,7 +60,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 237,
+    proven_at: 240,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -443,6 +443,11 @@ const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
         "cagents::terminal::ipc::ProtocolErrorCode",
         "daemon_shutdown_committed",
         super::failure::TYPED_REFUSALS,
+    ),
+    (
+        "cagents::terminal::ipc::ProtocolErrorCode",
+        "account_switch_source_closed",
+        super::failure::ACCOUNT_SWITCH_SOURCE_CLOSED,
     ),
 ];
 
@@ -903,6 +908,24 @@ mod tests {
                     (NOT_ADMITTED_ERROR - 1, ProtocolErrorCode::InvalidRequest),
                     (NOT_ADMITTED_ERROR, ProtocolErrorCode::NotAdmitted),
                     (PROTOCOL_VERSION, ProtocolErrorCode::NotAdmitted),
+                ],
+            ),
+            (
+                ProtocolError::new(
+                    ProtocolErrorCode::AccountSwitchSourceClosed,
+                    "Resume the conversation on its original account.",
+                    true,
+                ),
+                "account_switch_source_closed",
+                vec![
+                    (
+                        super::super::failure::ACCOUNT_SWITCH_SOURCE_CLOSED - 1,
+                        ProtocolErrorCode::TerminalUnavailable,
+                    ),
+                    (
+                        PROTOCOL_VERSION,
+                        ProtocolErrorCode::AccountSwitchSourceClosed,
+                    ),
                 ],
             ),
         ];
