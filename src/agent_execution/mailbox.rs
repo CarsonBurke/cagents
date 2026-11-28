@@ -29,8 +29,8 @@ const TITLE_CHARS: usize = 80;
 /// Whom a message is for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum To {
-    /// A live session, by its ID, its lineage, its delegated agent, or a
-    /// unique prefix of any of them.
+    /// A session, lineage or agent ID (or a unique prefix), or an open
+    /// agent's name.
     Session(String),
     /// The session that started the caller as its agent.
     Parent,
@@ -67,13 +67,15 @@ impl Outgoing {
                 MAX_WAIT_MS / 60_000
             ));
         }
+        let invalid_handle = |handle: &str| {
+            handle.is_empty() || handle.len() > 64 || handle.chars().any(char::is_control)
+        };
         match &self.to {
-            To::Session(handle) | To::Sender(handle)
-                if handle.is_empty()
-                    || handle.len() > 64
-                    || handle.chars().any(char::is_control) =>
-            {
-                Err("Name the recipient by an ID or a prefix of one".into())
+            To::Session(handle) if invalid_handle(handle) => {
+                Err("Use an agent name, an ID, or a prefix of an ID for the recipient".into())
+            }
+            To::Sender(handle) if invalid_handle(handle) => {
+                Err("Use a message ID or a prefix of one to identify the sender".into())
             }
             _ => Ok(()),
         }

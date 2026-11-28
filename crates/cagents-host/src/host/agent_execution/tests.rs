@@ -6230,6 +6230,80 @@ fn sessions_message_their_parent_peers_and_the_user_and_replies_find_their_asker
 }
 
 #[test]
+fn mailbox_names_prefer_the_callers_open_agent_and_refuse_an_unowned_tie() {
+    use crate::agent_execution::{
+        Lineage,
+        mailbox::{Outgoing, Reach, To},
+    };
+    if isolated("mailbox_names_prefer_the_callers_open_agent_and_refuse_an_unowned_tie").is_some() {
+        return;
+    }
+    let (host, mut request, _) = fixture();
+    let user = Authority::default();
+    let start = |owner: &Authority, request: Submit| {
+        let accepted = submit(&host, owner, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let registry = registry(&host).unwrap();
+        let store = registry.lock().unwrap();
+        let agent = store.agent(accepted.agent.id).unwrap();
+        let session = agent.session.unwrap().id();
+        (
+            agent.id,
+            session,
+            store.retained_agent_authority(session).unwrap(),
+        )
+    };
+    // Two characters are enough for an exact name.
+    request.name = Some("qa".into());
+    let (parent, parent_session, parent_authority) = start(&user, request.clone());
+    request.idempotency_key = "child".into();
+    let (child, child_session, child_authority) = start(&parent_authority, request);
+
+    let send = |authority: &Authority, handle: &str| {
+        process(
+            &host,
+            authority.clone(),
+            Operation::Send(Outgoing {
+                to: To::Session(handle.into()),
+                body: "Check the result".into(),
+                wait_ms: None,
+            }),
+        )
+    };
+    for (sender, session) in [(&user, parent_session), (&parent_authority, child_session)] {
+        let Reply::Delivered(delivery) = send(sender, " QA ").unwrap() else {
+            panic!("expected a delivery");
+        };
+        assert_eq!(delivery.sent.reach, Reach::Conversation);
+        let store = registry(&host).unwrap();
+        let message = store
+            .lock()
+            .unwrap()
+            .message(delivery.sent.message.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.to.lineage, Some(Lineage(session)));
+        assert_eq!(message.body, "Check the result");
+    }
+
+    let error = send(&child_authority, "qa").unwrap_err();
+    assert!(error.contains("ambiguous"), "{error}");
+    for id in [parent, child] {
+        assert!(error.contains(&id.to_string()), "{error}");
+    }
+    let Reply::Delivered(delivery) = send(&child_authority, &parent.to_string()).unwrap() else {
+        panic!("expected a delivery by the listed ID");
+    };
+    assert_eq!(
+        delivery.sent.message.to.lineage,
+        Some(Lineage(parent_session))
+    );
+
+    close(&host, &parent_authority, child).unwrap();
+    close(&host, &user, parent).unwrap();
+}
+
+#[test]
 fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
     use crate::{
         agent_execution::Lineage,
@@ -7293,18 +7367,25 @@ fn busy_agent(host: &SharedHost, mut request: Submit, root: &Path) -> Accepted {
 #[test]
 fn a_message_to_a_settled_agent_starts_a_run_with_it() {
     use crate::agent_execution::{
-        Start,
+        Lineage, Start,
         mailbox::{Handoff, State as Delivery},
     };
     if isolated("a_message_to_a_settled_agent_starts_a_run_with_it").is_some() {
         return;
     }
-    let (host, request, path) = fixture();
+    let (host, mut request, path) = fixture();
     let root = path.parent().unwrap();
+    request.name = Some("reviewer".into());
     let first = submit(&host, &Authority::default(), request).unwrap();
     assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let (bound, _) = status(&host, &Authority::default(), first.agent.id).unwrap();
+    let session = bound.session.unwrap().id();
 
-    let handed = deliver(&host, first.agent.id.to_string(), "Review the result");
+    let handed = deliver(&host, "reviewer".into(), "Review the result");
+    assert_eq!(
+        handed.delivery.sent.message.to.lineage,
+        Some(Lineage(session))
+    );
     let Some(Handoff::Run {
         agent,
         run,
