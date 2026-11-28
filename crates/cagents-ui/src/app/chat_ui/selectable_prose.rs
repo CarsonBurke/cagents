@@ -440,7 +440,17 @@ pub(super) fn logical_text(
     find: Option<&str>,
     logical: Logical,
 ) -> Element<'static, Message> {
-    build_text(spans, None, size, font, target, find, Some(logical), None)
+    build_text(
+        spans,
+        None,
+        size,
+        font,
+        target,
+        find,
+        Some(logical),
+        None,
+        None,
+    )
 }
 
 /// Rich text whose pull request links draw their state glyphs, from a
@@ -455,7 +465,9 @@ pub(super) fn labelled_text(
     logical: Option<Logical>,
     cache: Option<ParagraphCache>,
 ) -> Element<'static, Message> {
-    build_text(spans, inlines, size, font, target, find, logical, cache)
+    build_text(
+        spans, inlines, size, font, target, find, logical, None, cache,
+    )
 }
 
 pub(super) fn text(
@@ -465,7 +477,7 @@ pub(super) fn text(
     target: Target,
     find: Option<&str>,
 ) -> Element<'static, Message> {
-    build_text(spans, None, size, font, target, find, None, None)
+    build_text(spans, None, size, font, target, find, None, None, None)
 }
 pub(super) fn flow_source(
     size: iced::Pixels,
@@ -787,6 +799,7 @@ pub(super) fn flow_text(
         find,
         Some(logical),
         Some(flow),
+        None,
     )
 }
 
@@ -798,6 +811,7 @@ fn build_text(
     target: Target,
     find: Option<&str>,
     logical: Option<Logical>,
+    flow: Option<flow_layout::Handle>,
     paragraph_cache: Option<ParagraphCache>,
 ) -> Element<'static, Message> {
     let plain: Arc<str> = spans
@@ -811,9 +825,10 @@ fn build_text(
         super::find_navigation::Marks::default()
     };
     let truncated = highlights.truncated();
+    let flow_ready = flow.as_ref().and_then(|flow| flow.borrow().prepared());
     let body = Element::new(Selectable {
         find_enabled: find.is_some(),
-        _flow_ready: None,
+        _flow_ready: flow_ready,
         inlines,
         spans,
         plain,
@@ -821,7 +836,7 @@ fn build_text(
         font,
         target,
         logical,
-        flow: None,
+        flow,
         paragraph_cache,
         matches: highlights,
     });
