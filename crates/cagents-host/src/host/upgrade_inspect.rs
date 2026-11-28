@@ -258,7 +258,7 @@ fn inspect(request: Request) -> Result<SourceInspection, String> {
                 let missing = !initial_inventory.iter().any(|live| live.id == source.id);
                 if missing
                     && matches!(
-                        evidence.classify(source),
+                        evidence.classify_for_resume(source),
                         SavedExecution::Ended | SavedExecution::Unrecorded
                     )
                 {
@@ -517,7 +517,7 @@ fn record_ended_panes(
     for (_, kind) in saved {
         if let CardKind::Chat(source) = kind
             && !source.is_unstarted()
-            && evidence.classify(source) == SavedExecution::Ended
+            && evidence.classify_for_resume(source) == SavedExecution::Ended
             && let Some(pane) = inspection.details.panes.get_mut(&source.id)
         {
             pane.outcome = SavedOutcome::Unchanged;
@@ -645,8 +645,8 @@ struct ExecutionEvidence {
     boot: crate::model::BootId,
     native_holders: Result<std::path::PathBuf, String>,
     census: Result<Census, String>,
-    /// The census owners whose retirement is recorded, with what it confirmed.
-    retired: Result<Vec<crate::daemon::holder_registry::Record>, String>,
+    /// The census owners whose retirement is recorded.
+    retired: Result<Vec<RetirementEvidence>, String>,
     /// Where process and socket tables are read; `/proc` outside tests.
     processes: std::path::PathBuf,
     /// How long a process that may still run can show no arguments before
@@ -658,11 +658,23 @@ struct ExecutionEvidence {
     deadline: Option<Instant>,
 }
 
-/// Every retained helper the durable census registered, by pane.
+/// Every retained helper the durable census registered, by its issued source pane.
 type Census = Vec<(
     crate::model::TerminalId,
     crate::daemon::holder_registry::Record,
 )>;
+
+#[derive(Debug, Eq, PartialEq)]
+struct RetirementEvidence {
+    owner: crate::daemon::holder_registry::Record,
+    installed: bool,
+}
+
+impl RetirementEvidence {
+    fn allows_resume(&self, owner: &crate::daemon::holder_registry::Record) -> bool {
+        self.installed && self.owner == *owner
+    }
+}
 
 /// The census is a bounded roster, not a log; a larger one is not inspected.
 const MAX_CENSUS_ROWS: usize = 16 * 1024;
@@ -675,7 +687,9 @@ impl ExecutionEvidence {
             .ok()
             .into_iter()
             .flatten()
-            .filter(|(pane, _)| *pane == source.id)
+            .filter(|(pane, owner)| {
+                (*pane == source.id || owner.terminal == source.id) && owner.boot == self.boot
+            })
             .map(|(_, owner)| owner)
             .collect::<Vec<_>>();
         #[cfg(target_os = "macos")]
@@ -847,7 +861,6 @@ impl ExecutionEvidence {
     /// restart still before its record is invisible here; `inspect` looks
     /// twice, before resolution and against the final roster, to narrow it.
     fn classify(&self, source: &Session) -> SavedExecution {
-        use crate::daemon::holder_registry::{self, Kind};
         if source.launch.provider == crate::agent::Provider::Codex {
             return self.classify_codex(source);
         }
@@ -860,6 +873,12 @@ impl ExecutionEvidence {
         if proof.boot_id != self.boot {
             return SavedExecution::Ended;
         }
+        self.classify_current_owners(source, false)
+    }
+
+    fn classify_current_owners(&self, source: &Session, reviewing_resume: bool) -> SavedExecution {
+        use crate::daemon::holder_registry::{self, Kind};
+
         // A paired console runs outside the actor; this roster cannot see it.
         if !matches!(
             source.native_continuity,
@@ -874,7 +893,7 @@ impl ExecutionEvidence {
         };
         let mut owners = census
             .iter()
-            .filter(|(pane, _)| *pane == source.id)
+            .filter(|(pane, owner)| *pane == source.id || owner.terminal == source.id)
             .map(|(_, owner)| owner)
             .collect::<Vec<_>>();
         // No registered owner is no evidence that one ended.
@@ -889,12 +908,7 @@ impl ExecutionEvidence {
             Err(_) => return SavedExecution::Unchecked,
         };
         owners.extend(&discovered);
-        // A pane that never learned its conversation resumes only the one a
-        // recorded retirement says its actor confirmed; without that record
-        // its ended actor leaves it nothing to reopen.
-        let unnamed = source.has_unnamed_retained_claude_actor();
         let mut execution = SavedExecution::Ended;
-        let mut unrecorded = false;
         for owner in owners.into_iter().filter(|owner| owner.boot == self.boot) {
             if self
                 .deadline
@@ -914,16 +928,67 @@ impl ExecutionEvidence {
                     }
                 }
             }
-            match &self.retired {
-                Ok(retired) => unrecorded |= unnamed && !retired.contains(owner),
-                Err(_) if unnamed => return SavedExecution::Unchecked,
-                Err(_) => {}
-            }
         }
-        if execution == SavedExecution::Ended && unrecorded {
+        // Discovery can publish before the registry census sees the actor.
+        if execution == SavedExecution::Ended
+            && reviewing_resume
+            && let Some(owner) = discovered.as_ref().filter(|owner| owner.boot == self.boot)
+        {
+            return self.classify_retirements(std::iter::once(owner));
+        }
+        execution
+    }
+
+    /// Reboot ends old execution. Reopening an unnamed pane still requires
+    /// retirement records for its exact issued actors, including earlier boots.
+    fn classify_for_resume(&self, source: &Session) -> SavedExecution {
+        let Some(proof) = source.proof.as_ref().filter(|proof| proof.is_complete()) else {
+            return self.classify(source);
+        };
+        if !source.has_unnamed_retained_claude_actor() {
+            return self.classify(source);
+        }
+        let Ok(census) = &self.census else {
+            return SavedExecution::Unchecked;
+        };
+        let previous_boot = proof.boot_id != self.boot;
+        let mut owners = census
+            .iter()
+            .filter(|(pane, _)| *pane == source.id)
+            .map(|(_, owner)| owner)
+            .peekable();
+        let execution = if previous_boot
+            && !census.iter().any(|(pane, owner)| {
+                (*pane == source.id || owner.terminal == source.id) && owner.boot == self.boot
+            }) {
+            SavedExecution::Ended
+        } else {
+            self.classify_current_owners(source, true)
+        };
+        if execution != SavedExecution::Ended {
+            return execution;
+        }
+        if owners.peek().is_none() {
+            return if previous_boot {
+                SavedExecution::Ended
+            } else {
+                SavedExecution::Unproved
+            };
+        }
+        self.classify_retirements(owners)
+    }
+
+    fn classify_retirements<'a>(
+        &self,
+        mut owners: impl Iterator<Item = &'a crate::daemon::holder_registry::Record>,
+    ) -> SavedExecution {
+        let Ok(retired) = &self.retired else {
+            return SavedExecution::Unchecked;
+        };
+        if owners.any(|owner| !retired.iter().any(|item| item.allows_resume(owner))) {
             SavedExecution::Unrecorded
         } else {
-            execution
+            SavedExecution::Ended
         }
     }
 
@@ -951,7 +1016,7 @@ impl ExecutionEvidence {
         };
         let mut owners = census
             .iter()
-            .filter(|(pane, _)| *pane == source.id)
+            .filter(|(pane, owner)| *pane == source.id || owner.terminal == source.id)
             .map(|(_, owner)| owner)
             .collect::<Vec<_>>();
         if owners.is_empty() {
@@ -975,7 +1040,7 @@ impl ExecutionEvidence {
             {
                 return SavedExecution::Unchecked;
             }
-            if !retired.contains(owner) {
+            if !retired.iter().any(|item| item.owner == *owner) {
                 #[cfg(target_os = "linux")]
                 return SavedExecution::Unproved;
                 #[cfg(target_os = "macos")]
@@ -1287,7 +1352,12 @@ pub(super) fn execution_end(
     let retired = owners.map(|owners| {
         owners
             .into_iter()
-            .filter_map(|(owner, retired)| retired.then_some(owner))
+            .filter_map(|(owner, retired)| {
+                retired.then_some(RetirementEvidence {
+                    owner,
+                    installed: false,
+                })
+            })
             .collect()
     });
     let evidence = ExecutionEvidence {
@@ -2123,7 +2193,7 @@ const EXEC_SETTLE: Duration = Duration::from_millis(100);
 const PF_EXITING: u64 = 0x4;
 
 /// The census owners whose retirement the store records, read like the census.
-fn read_retired_owners(path: &Path) -> Result<Vec<crate::daemon::holder_registry::Record>, String> {
+fn read_retired_owners(path: &Path) -> Result<Vec<RetirementEvidence>, String> {
     use rusqlite::{Connection, OpenFlags, config::DbConfig};
     let db = Connection::open_with_flags(
         crate::secure_file::sqlite_path(path),
@@ -2138,22 +2208,39 @@ fn read_retired_owners(path: &Path) -> Result<Vec<crate::daemon::holder_registry
         .map_err(|error| error.to_string())?;
     let mut statement = db
         .prepare(
-            "SELECT o.ownership FROM native_actor_ownerships o \
+            "SELECT o.actor, o.ownership, r.receipt FROM native_actor_ownerships o \
              JOIN native_actor_retirements r ON r.actor = o.actor ORDER BY o.actor LIMIT ?1",
         )
         .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([MAX_CENSUS_ROWS as i64 + 1], |row| row.get::<_, String>(0))
+    let mut rows = statement
+        .query([MAX_CENSUS_ROWS as i64 + 1])
         .map_err(|error| error.to_string())?;
     let mut retired = Vec::new();
-    for (index, row) in rows.enumerate() {
-        if index >= MAX_CENSUS_ROWS {
+    while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+        if retired.len() >= MAX_CENSUS_ROWS {
             return Err("The retained actor census exceeds its inspection bound".into());
         }
+        let actor: String = row.get(0).map_err(|error| error.to_string())?;
+        let ownership: String = row.get(1).map_err(|error| error.to_string())?;
         let ownership: crate::host::model::NativeActorOwnership =
-            serde_json::from_str(&row.map_err(|error| error.to_string())?)
-                .map_err(|error| error.to_string())?;
-        retired.push(ownership.owner().clone());
+            serde_json::from_str(&ownership).map_err(|error| error.to_string())?;
+        let installed = !ownership.is_pending()
+            && actor == ownership.actor().to_string()
+            && row
+                .get_ref(2)
+                .ok()
+                .and_then(|receipt| receipt.as_str().ok())
+                .and_then(|receipt| {
+                    crate::host::model::NativeActorRetirement::decode(ownership.actor(), receipt)
+                        .ok()
+                })
+                .is_some_and(|receipt| {
+                    !receipt.is_pending() && receipt.owner() == ownership.owner()
+                });
+        retired.push(RetirementEvidence {
+            owner: ownership.owner().clone(),
+            installed,
+        });
     }
     Ok(retired)
 }
@@ -2187,11 +2274,7 @@ fn read_census(path: &Path) -> Result<Census, String> {
         let ownership: crate::host::model::NativeActorOwnership =
             serde_json::from_str(&row.map_err(|error| error.to_string())?)
                 .map_err(|error| error.to_string())?;
-        let owner = ownership.owner().clone();
-        if ownership.source().id != owner.terminal {
-            census.push((ownership.source().id, owner.clone()));
-        }
-        census.push((owner.terminal, owner));
+        census.push((ownership.source().id, ownership.owner().clone()));
     }
     Ok(census)
 }
@@ -2251,8 +2334,8 @@ fn saved_chat_problem(
     evidence: &ExecutionEvidence,
     qualify: impl FnOnce() -> Result<(), String>,
 ) -> Option<(String, &'static str)> {
-    let execution =
-        (!inventory.iter().any(|live| live.id == source.id)).then(|| evidence.classify(source));
+    let execution = (!inventory.iter().any(|live| live.id == source.id))
+        .then(|| evidence.classify_for_resume(source));
     if execution == Some(SavedExecution::Ended) {
         return None;
     }
@@ -3008,6 +3091,13 @@ mod tests {
         }
     }
 
+    fn installed_retirement(owner: crate::daemon::holder_registry::Record) -> RetirementEvidence {
+        RetirementEvidence {
+            owner,
+            installed: true,
+        }
+    }
+
     /// The proc parser's fixture, scoped to this test's explicitly owned
     /// Linux processes and sockets, or an empty synthetic table on Darwin.
     struct LiveProcesses(tempfile::TempDir);
@@ -3121,7 +3211,7 @@ mod tests {
         let mut evidence = evidence(holders.path(), census);
         assert_eq!(evidence.classify(&card), ABSENT_WITHOUT_RECEIPT);
         assert_eq!(
-            evidence.classify(&issued),
+            evidence.classify_for_resume(&issued),
             if cfg!(target_os = "macos") {
                 SavedExecution::Unchecked
             } else {
@@ -3130,12 +3220,45 @@ mod tests {
             "a pre-ID card reopens only what a recorded retirement confirmed"
         );
         evidence.retired = read_retired_owners(&path);
-        assert_eq!(evidence.retired, Ok(vec![retired.clone()]));
         assert_eq!(
-            evidence.classify(&issued),
+            evidence.retired,
+            Ok(vec![installed_retirement(retired.clone())])
+        );
+        assert_eq!(
+            evidence.classify_for_resume(&issued),
             ABSENT_WITHOUT_RECEIPT,
             "a registry row alone cannot confirm Darwin detached cleanup"
         );
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let receipt: String = db
+            .query_row(
+                "SELECT receipt FROM native_actor_retirements WHERE actor = ?1",
+                [actor.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+        db.execute(
+            "UPDATE native_actor_retirements SET receipt = ?1 WHERE actor = ?2",
+            [
+                serde_json::json!({ "pending": receipt }).to_string(),
+                actor.to_string(),
+            ],
+        )
+        .unwrap();
+        let cleanup_only = Ok(vec![RetirementEvidence {
+            owner: retired,
+            installed: false,
+        }]);
+        assert_eq!(read_retired_owners(&path), cleanup_only);
+        let mut invalid = receipt;
+        invalid["confirmed_session"] = serde_json::json!("not a conversation UUID");
+        db.execute(
+            "UPDATE native_actor_retirements SET receipt = ?1 WHERE actor = ?2",
+            [invalid.to_string(), actor.to_string()],
+        )
+        .unwrap();
+        assert_eq!(read_retired_owners(&path), cleanup_only);
         drop(registry);
         assert!(read_census(&root.path().join("absent.sqlite3")).is_err());
         assert!(
@@ -4646,19 +4769,31 @@ mod tests {
             ),
         ];
         let mut evidence = evidence(holders.path(), census);
-        assert_eq!(evidence.classify(&running), SavedExecution::Running);
+        assert_eq!(
+            evidence.classify_for_resume(&running),
+            SavedExecution::Running
+        );
         #[cfg(target_os = "macos")]
         {
-            assert_eq!(evidence.classify(&unrecorded), SavedExecution::Unchecked);
+            assert_eq!(
+                evidence.classify_for_resume(&unrecorded),
+                SavedExecution::Unchecked
+            );
             let problem =
                 saved_chat_problem(&unrecorded, &[], &evidence, || Err("unqualified".into()));
             assert_eq!(problem, Some((UNCHECKED.into(), CHAT_RECOVERY)));
-            evidence.retired = Ok(vec![ended]);
-            assert_eq!(evidence.classify(&unrecorded), SavedExecution::Unchecked);
+            evidence.retired = Ok(vec![installed_retirement(ended)]);
+            assert_eq!(
+                evidence.classify_for_resume(&unrecorded),
+                SavedExecution::Unchecked
+            );
         }
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(evidence.classify(&unrecorded), SavedExecution::Unrecorded);
+            assert_eq!(
+                evidence.classify_for_resume(&unrecorded),
+                SavedExecution::Unrecorded
+            );
             let (reason, recovery) = saved_chat_problem(&unrecorded, &[], &evidence, || {
                 panic!("an ended unrecorded pane needs no qualification")
             })
@@ -4688,11 +4823,119 @@ mod tests {
                 .0,
                 "its conversation could not be confirmed"
             );
-            evidence.retired = Ok(vec![ended]);
-            assert_eq!(evidence.classify(&unrecorded), SavedExecution::Ended);
+            evidence.retired = Ok(vec![installed_retirement(ended)]);
+            assert_eq!(
+                evidence.classify_for_resume(&unrecorded),
+                SavedExecution::Ended
+            );
             evidence.retired = Err("unreadable".into());
-            assert_eq!(evidence.classify(&unrecorded), SavedExecution::Unchecked);
+            assert_eq!(
+                evidence.classify_for_resume(&unrecorded),
+                SavedExecution::Unchecked
+            );
         }
+    }
+
+    #[test]
+    fn an_unnamed_pane_from_an_earlier_boot_needs_its_actors_retirement() {
+        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let previous = BootId::new("previous-boot");
+        let mut pane = retained_card(previous.clone());
+        pane.launch.session_id = None;
+        let process = crate::daemon::holder_registry::Process { pid: 42, start: 17 };
+        let mut actor = owner(&pane, process.clone(), process);
+        actor.boot = previous;
+        let mut evidence = evidence(holders.path(), vec![(pane.id, actor.clone())]);
+
+        assert_eq!(evidence.classify(&pane), SavedExecution::Ended);
+        assert_eq!(
+            evidence.classify_for_resume(&pane),
+            SavedExecution::Unrecorded
+        );
+        let (reason, _) = saved_chat_problem(&pane, &[], &evidence, || {
+            panic!("an unrecorded past actor should be reported before qualification")
+        })
+        .unwrap();
+        assert_eq!(reason, "ended before it recorded its conversation");
+
+        evidence.retired = Ok(vec![RetirementEvidence {
+            owner: actor.clone(),
+            installed: false,
+        }]);
+        assert_eq!(
+            evidence.classify_for_resume(&pane),
+            SavedExecution::Unrecorded
+        );
+        evidence.retired = Ok(vec![installed_retirement(actor.clone())]);
+        assert_eq!(evidence.classify_for_resume(&pane), SavedExecution::Ended);
+        let kind = CardKind::Chat(pane.clone());
+        let saved = [(crate::model::CardId::new(), kind)];
+        let mut inspection = SourceInspection::default();
+        record_saved_pane(&mut inspection, &saved[0].1, false, &current_boot(), true);
+        evidence.retired = Ok(Vec::new());
+        record_ended_panes(&mut inspection, &saved, &evidence);
+        assert_ne!(
+            inspection.details.panes[&pane.id].outcome,
+            SavedOutcome::Unchanged
+        );
+        // Reopen authority belongs to the exact pane issued to the actor.
+        evidence.census = Ok(vec![(TerminalId::new(), actor)]);
+        evidence.retired = Ok(Vec::new());
+        assert_eq!(evidence.classify_for_resume(&pane), SavedExecution::Ended);
+        evidence.census = Ok(Vec::new());
+        assert_eq!(evidence.classify_for_resume(&pane), SavedExecution::Ended);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_unnamed_pane_with_mixed_boot_owners_needs_their_retirements() {
+        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let mut pane = retained_card(current_boot());
+        pane.launch.session_id = None;
+        let current = owner(&pane, ended_process(), ended_process());
+        let mut earlier = current.clone();
+        earlier.boot = BootId::new("previous-boot");
+        let mut scope = evidence(
+            holders.path(),
+            vec![(pane.id, current.clone()), (pane.id, earlier.clone())],
+        );
+        scope.retired = Ok(vec![installed_retirement(current.clone())]);
+        assert_eq!(scope.classify(&pane), SavedExecution::Ended);
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Unrecorded);
+        scope.retired = Ok(vec![
+            installed_retirement(current),
+            installed_retirement(earlier.clone()),
+        ]);
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Ended);
+        let alias = owner(&pane, ended_process(), ended_process());
+        scope
+            .census
+            .as_mut()
+            .unwrap()
+            .push((TerminalId::new(), alias));
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Ended);
+
+        let running = owner(&pane, running_process(), running_process());
+        scope.census = Ok(vec![(pane.id, running), (pane.id, earlier.clone())]);
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Running);
+        pane.proof.as_mut().unwrap().boot_id = earlier.boot;
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Running);
+        scope.census.as_mut().unwrap()[0].0 = TerminalId::new();
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Running);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_unnamed_pane_checks_an_actor_visible_before_census_registration() {
+        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let mut pane = retained_card(current_boot());
+        pane.launch.session_id = None;
+        let registered = owner(&pane, ended_process(), ended_process());
+        let discovered = owner(&pane, ended_process(), ended_process());
+        discovered.create(holders.path()).unwrap();
+        let mut scope = evidence(holders.path(), vec![(pane.id, registered.clone())]);
+        scope.retired = Ok(vec![installed_retirement(registered)]);
+        assert_eq!(scope.classify_for_resume(&pane), SavedExecution::Unrecorded);
     }
 
     #[test]
@@ -5010,7 +5253,10 @@ mod tests {
             holders.path(),
             vec![(card.id, ended.clone()), (card.id, earlier.clone())],
         );
-        retired.retired = Ok(vec![ended.clone(), earlier.clone()]);
+        retired.retired = Ok(vec![
+            installed_retirement(ended.clone()),
+            installed_retirement(earlier.clone()),
+        ]);
         assert_eq!(retired.classify(&card), ABSENT_WITHOUT_RECEIPT);
 
         // A recorded retirement is required for every owner, in any boot.
@@ -5018,7 +5264,7 @@ mod tests {
             holders.path(),
             vec![(card.id, ended.clone()), (card.id, earlier.clone())],
         );
-        unrecorded.retired = Ok(vec![ended.clone()]);
+        unrecorded.retired = Ok(vec![installed_retirement(ended.clone())]);
         assert_eq!(unrecorded.classify(&card), SavedExecution::Unproved);
 
         // A retirement record does not outweigh a process that remains.
@@ -5026,12 +5272,15 @@ mod tests {
             holders.path(),
             vec![(card.id, ended.clone()), (card.id, running.clone())],
         );
-        alive.retired = Ok(vec![ended.clone(), running]);
+        alive.retired = Ok(vec![
+            installed_retirement(ended.clone()),
+            installed_retirement(running),
+        ]);
         assert_eq!(alive.classify(&card), SavedExecution::Running);
 
         // No census owner is no evidence of what ran the pane.
         let mut unknown = evidence(holders.path(), Vec::new());
-        unknown.retired = Ok(vec![ended.clone()]);
+        unknown.retired = Ok(vec![installed_retirement(ended.clone())]);
         assert_eq!(unknown.classify(&card), SavedExecution::Unproved);
 
         // An unreadable retirement table proves nothing.

@@ -235,6 +235,19 @@ impl NativeActorRetirement {
         self.confirmed_session.as_deref()
     }
 
+    pub(in crate::host) fn decode(actor: Uuid, encoded: &str) -> Result<Self, SetupError> {
+        if encoded.len() > MAX_RECEIPT_BYTES {
+            return Err("Stored actor retirement exceeds its metadata bound".into());
+        }
+        let receipt: Self = serde_json::from_str(encoded)
+            .map_err(|error| SetupError::Invalid(error.to_string()))?;
+        receipt.validate().map_err(SetupError::Invalid)?;
+        if receipt.actor != actor {
+            return Err("Stored actor retirement belongs to another actor".into());
+        }
+        Ok(receipt)
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.actor.is_nil()
             || self.owner.kind != crate::daemon::holder_registry::Kind::Native
@@ -804,18 +817,7 @@ impl Registry {
             .optional()
             .map_err(read_error)?;
         encoded
-            .map(|encoded| {
-                if encoded.len() > MAX_RECEIPT_BYTES {
-                    return Err("Stored actor retirement exceeds its metadata bound".into());
-                }
-                let receipt: NativeActorRetirement = serde_json::from_str(&encoded)
-                    .map_err(|error| SetupError::Invalid(error.to_string()))?;
-                receipt.validate().map_err(SetupError::Invalid)?;
-                if receipt.actor != actor {
-                    return Err("Stored actor retirement belongs to another actor".into());
-                }
-                Ok(receipt)
-            })
+            .map(|encoded| NativeActorRetirement::decode(actor, &encoded))
             .transpose()
     }
 }
