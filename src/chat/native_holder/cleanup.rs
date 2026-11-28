@@ -1,7 +1,12 @@
 //! Exact cleanup evidence outlives a lost Release acknowledgment. It contains
 //! process/lease identities only, never provider configuration or messages.
 
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::PathBuf,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,7 +24,6 @@ pub struct Detached {
     pub source: super::super::Session,
     pub proof: HostSessionProof,
     pub(crate) original_role: Option<registry::OriginalRole>,
-    #[cfg(target_os = "linux")]
     pub(super) server_process: Option<Process>,
     /// The receipt keeps its publishing lease; current cleanup authority is separate.
     pub(super) receipt_proof: HostSessionProof,
@@ -170,7 +174,6 @@ impl Detached {
             source,
             proof,
             original_role,
-            #[cfg(target_os = "linux")]
             server_process: None,
             receipt_proof: receipt.proof,
         })
@@ -191,7 +194,7 @@ impl Detached {
 
     pub(crate) fn close_with(&self, retain: bool, detached: DetachedWork) -> Result<(), String> {
         self.require_cleanup_lease()?;
-        if self.receipt(retain, detached)? || self.retire_exited() {
+        if self.receipt(retain, detached)? || self.retire_exited()? {
             return Ok(());
         }
         let (recovery, _) = super::transport::inspect(&self.record, &self.proof)?;
@@ -236,15 +239,31 @@ impl Detached {
         Ok(exit)
     }
 
-    /// Settles cleanup of an owner that ended without its receipt - killed,
-    /// crashed, or taken down with its provider - and so can neither be
-    /// adopted nor release anything. It has ended only when its holder and
-    /// provider are gone with everything in their process group and session,
-    /// the evidence an abandoned retained actor gives. Its record is then
-    /// retired as discovery would. Refusing instead would refuse the
-    /// conversation's Close for good, with nothing left a retry could stop.
-    pub(super) fn retire_exited(&self) -> bool {
-        retire_abandoned(&self.record).unwrap_or(false)
+    /// Retire this authenticated Codex owner after its holder, launcher and
+    /// known server have exited. A paired terminal needs its own close proof.
+    pub fn retire_exited(&self) -> Result<bool, String> {
+        let record = &self.record;
+        if record.kind != Kind::Native
+            || record.terminal != self.source.id
+            || record.boot != self.proof.boot_id
+            || (record.application != crate::instance::APPLICATION_ID
+                && !self
+                    .original_role
+                    .as_ref()
+                    .is_some_and(|role| role.matches(record, &self.proof)))
+        {
+            return Err("Native cleanup lacks authority over this exact holder".into());
+        }
+        if !crate::chat::runtime::codex_owner_abandoned(
+            &record.holder,
+            &record.root,
+            self.server_process.as_ref(),
+        )? {
+            return Ok(false);
+        }
+        self.require_cleanup_lease()?;
+        retire_stopped_discovery(record)?;
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -508,6 +527,50 @@ pub fn retire_abandoned(record: &Record) -> Result<bool, String> {
     Ok(true)
 }
 
+fn retire_stopped_discovery(record: &Record) -> Result<(), String> {
+    let directory = registry::directory(Kind::Native)?;
+    let socket = registry::socket(&directory, record.terminal);
+    let owns_record =
+        || registry::execution_record(&socket).map(|current| current.as_ref() == Some(record));
+    if !owns_record().map_err(|error| error.to_string())? {
+        return Ok(());
+    }
+    // A successor binds before publishing its record. Check the endpoint
+    // before unlinking it, and retire the record only after the socket.
+    match fs::symlink_metadata(&socket) {
+        Ok(entry) => {
+            let stopped = registry::with_socket_address(&socket, |address| {
+                match crate::agent::observe::socket::connect(address, entry.dev(), entry.ino()) {
+                    Ok(_) => Ok(false),
+                    Err(error) if error.not_listening => Ok(true),
+                    Err(error) => Err(std::io::Error::other(String::from(error))),
+                }
+            })
+            .map_err(|error| error.to_string())?;
+            if !stopped {
+                return Err(
+                    "A native holder still serves this endpoint; discovery was retained".into(),
+                );
+            }
+            if fs::symlink_metadata(&socket)
+                .is_ok_and(|current| current.dev() == entry.dev() && current.ino() == entry.ino())
+                && owns_record().map_err(|error| error.to_string())?
+            {
+                match fs::remove_file(&socket) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    record
+        .remove_record(&directory)
+        .map_err(|error| error.to_string())
+}
+
 pub fn closed_pair_holder(
     source: &crate::chat::Session,
     proof: &HostSessionProof,
@@ -688,6 +751,128 @@ mod tests {
         assert!(!inspect(&source));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn receiptless_retirement_uses_original_role_and_preserves_same_id_successor() {
+        use std::os::unix::process::CommandExt;
+
+        const STAGE: &str = "CAGENTS_NATIVE_RECEIPTLESS_RETIREMENT_TEST";
+        if std::env::var_os(STAGE).is_none() {
+            let directory = crate::test_fixture::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "chat::native_holder::cleanup::tests::receiptless_retirement_uses_original_role_and_preserves_same_id_successor",
+                    "--nocapture",
+                ])
+                .env(STAGE, "1")
+                .env("XDG_RUNTIME_DIR", directory.path())
+                .process_group(0)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let current = Process::read(std::process::id() as i32).unwrap();
+        assert_eq!(unsafe { libc::getpgrp() }, current.pid);
+        let mut source = super::super::tests::recovery().source;
+        let issued = source.proof.as_mut().unwrap();
+        issued.boot_id = crate::daemon::read_boot_id().unwrap();
+        let proof = HostSessionProof {
+            host_incarnation: crate::model::HostIncarnation::new("new-package-owner"),
+            ..issued.clone()
+        };
+        let application = match crate::instance::APPLICATION_ID {
+            "dev.cagents.Cagents" => "dev.cagents.Cagents.Browserless",
+            "dev.cagents.Cagents.Browserless" => "dev.cagents.Cagents",
+            development => development,
+        };
+        let old = Record {
+            version: 4,
+            build: None,
+            kind: Kind::Native,
+            application: application.into(),
+            boot: proof.boot_id.clone(),
+            terminal: source.id,
+            holder: Process {
+                pid: current.pid,
+                start: current.start - 1,
+            },
+            root: Process {
+                pid: i32::MAX - 1,
+                start: 1,
+            },
+        };
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        // Recreate the capability retained after adoption, with no live
+        // original to inspect and no receipt to read.
+        let original_role = registry::OriginalRole::authenticated(&old, issued, &proof).unwrap();
+        assert_eq!(original_role.is_some(), !crate::instance::IS_DEVELOPMENT);
+
+        let directory = registry::directory(Kind::Native).unwrap();
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        let socket = registry::socket(&directory, source.id);
+        drop(registry::bind(&socket).unwrap());
+        old.create(&directory).unwrap();
+
+        let mut owner = Detached {
+            record: old.clone(),
+            source,
+            proof: proof.clone(),
+            original_role: None,
+            server_process: None,
+            receipt_proof: proof,
+        };
+        assert!(!retire_abandoned(&old).unwrap());
+        if original_role.is_some() {
+            assert!(owner.retire_exited().is_err());
+            assert_eq!(
+                registry::execution_record(&socket).unwrap(),
+                Some(old.clone())
+            );
+            assert!(socket.exists());
+        }
+        owner.original_role = original_role;
+        fs::remove_file(&socket).unwrap();
+        let starting = registry::bind(&socket).unwrap();
+        assert!(
+            owner.retire_exited().is_err(),
+            "a successor can bind before publishing"
+        );
+        assert_eq!(
+            registry::execution_record(&socket).unwrap(),
+            Some(old.clone())
+        );
+        assert!(socket.exists());
+        drop(starting);
+
+        assert!(owner.retire_exited().unwrap());
+        assert!(registry::execution_record(&socket).unwrap().is_none());
+        assert!(!socket.exists());
+
+        let listener = registry::bind(&socket).unwrap();
+        let successor = Record {
+            application: crate::instance::APPLICATION_ID.into(),
+            holder: current.clone(),
+            root: current,
+            ..old
+        };
+        successor.create(&directory).unwrap();
+        assert!(owner.retire_exited().unwrap());
+        assert_eq!(
+            registry::execution_record(&socket).unwrap(),
+            Some(successor)
+        );
+        let _peer = registry::connect(&socket).unwrap();
+        listener.accept().unwrap();
+    }
+
     #[test]
     fn detached_receipt_keeps_publishing_proof_separate_from_successor_authority() {
         // Pure receipt matcher: actual construction still requires find_source's
@@ -718,7 +903,6 @@ mod tests {
             source,
             proof: successor.clone(),
             original_role: None,
-            #[cfg(target_os = "linux")]
             server_process: None,
             receipt_proof: original,
         };

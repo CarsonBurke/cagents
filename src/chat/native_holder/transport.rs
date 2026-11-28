@@ -535,10 +535,10 @@ impl Holder {
                     super::NativeExit::Exited
                 )
             } else {
-                self.identity.retire_exited()
+                self.identity.retire_exited()?
             };
             #[cfg(target_os = "macos")]
-            let abandoned = self.identity.retire_exited();
+            let abandoned = self.identity.retire_exited()?;
             if !abandoned {
                 return Err(unanswered);
             }
@@ -807,7 +807,6 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
                 proof: source_proof.clone(),
                 source: retained_source,
                 original_role: None,
-                #[cfg(target_os = "linux")]
                 server_process: None,
                 receipt_proof: source_proof.clone(),
             },
@@ -947,7 +946,6 @@ pub fn adopt(
                         source: recovery.source.clone(),
                         proof: proof.clone(),
                         original_role,
-                        #[cfg(target_os = "linux")]
                         server_process: recovery.server_process.clone(),
                         receipt_proof: proof.clone(),
                     },

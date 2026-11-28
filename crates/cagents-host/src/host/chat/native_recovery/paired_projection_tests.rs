@@ -991,10 +991,61 @@ fn pending_paired_close_settles_after_native_holder_exits_without_receipt() {
         crate::chat::native_holder::closed_source_for_stop(&source, &fixture.proof).unwrap(),
         None
     );
-    fs::remove_dir_all(registry::directory(Kind::Native).unwrap()).unwrap();
+    let directory = registry::directory(Kind::Native).unwrap();
+    let socket = registry::socket(&directory, source.id);
+    assert_eq!(
+        registry::execution_record(&socket).unwrap().as_ref(),
+        Some(&fixture.native)
+    );
 
+    // Same-ID publication can win before the old Close is retried. Neither
+    // its native endpoint nor the original terminal may be touched then.
+    let original_socket = socket.with_extension("original");
+    fs::rename(&socket, &original_socket).unwrap();
+    fixture.native.remove_record(&directory).unwrap();
+    let listener = registry::bind(&socket).unwrap();
+    let current = registry::Process::read(std::process::id() as i32).unwrap();
+    let successor = registry::Record {
+        holder: current.clone(),
+        root: current,
+        ..fixture.native.clone()
+    };
+    successor.create(&directory).unwrap();
+    assert!(
+        close()
+            .unwrap_err()
+            .message
+            .contains("A native holder still claims this conversation")
+    );
+    assert!(pair.root.is_current());
+    assert!(
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .native_closing
+            .contains_key(&source.id)
+    );
+    assert_eq!(
+        registry::execution_record(&socket).unwrap(),
+        Some(successor.clone())
+    );
+    let peer = registry::with_socket_address(&socket, |address| {
+        std::os::unix::net::UnixStream::connect(address)
+    })
+    .unwrap();
+    drop(listener.accept().unwrap());
+    drop(peer);
+    drop(listener);
+
+    fs::remove_file(&socket).unwrap();
+    successor.remove_record(&directory).unwrap();
+    fs::rename(original_socket, &socket).unwrap();
+    fixture.native.create(&directory).unwrap();
     let (response, _, _) = close().unwrap();
     assert!(matches!(response, ServerResponse::Accepted));
+    assert!(registry::execution_record(&socket).unwrap().is_none());
+    assert!(!socket.exists());
     assert!(!pair.root.is_current());
     assert!(
         crate::terminal::holder::cleanup::confirmed_with_role(

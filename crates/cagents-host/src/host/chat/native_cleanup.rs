@@ -12,7 +12,6 @@ pub(in crate::host) struct NativeClose {
     /// pane may name instead.
     named: Session,
     owner: chat::native_holder::Detached,
-    server: Option<registry::Process>,
     closed: bool,
     paired: Option<RetainedPair>,
 }
@@ -38,7 +37,6 @@ impl NativeClose {
             named: source.clone(),
             source,
             owner,
-            server: None,
             closed,
             paired: None,
         }
@@ -57,7 +55,6 @@ impl NativeClose {
         host: &SharedHost,
         recovery: &chat::native_holder::Recovery,
     ) -> Self {
-        self.server = recovery.server_process.clone();
         self.paired = retained_pair(
             host,
             &recovery.source,
@@ -68,29 +65,6 @@ impl NativeClose {
         .unwrap();
         assert!(self.paired.is_some());
         self
-    }
-
-    fn retire_abandoned(&self) -> Result<bool, String> {
-        // An authenticated server may have started a separate session from
-        // its launcher, where the holder's process group scan cannot see it.
-        if let Some(server) = &self.server
-            && *server != self.owner.record.root
-        {
-            match registry::Process::read(server.pid) {
-                Ok(current) if current == *server => {
-                    return Err(super::lost_execution_refusal(
-                        &self.source,
-                        super::Holds::Running,
-                    ));
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(format!("Cannot establish native server absence: {error}"));
-                }
-            }
-        }
-        chat::native_holder::retire_abandoned(&self.owner.record)
     }
 
     pub(in crate::host) fn working_directory(&self) -> &std::path::Path {
@@ -301,7 +275,10 @@ fn close_retained_inner(
             && receipt.is_none()
             && !owner.holder.is_current()
         {
-            pending.retire_abandoned()?
+            if !pending.owner.retire_exited()? {
+                return Err(super::lost_execution_refusal(source, super::Holds::Running));
+            }
+            true
         } else {
             false
         };
@@ -340,7 +317,6 @@ fn close_retained_inner(
                     owner: chat::native_holder::Detached::from_receipt(
                         record.clone(), source.clone(), proof.clone(), require_exact,
                     )?,
-                    server: None,
                     closed: true,
                     paired: retained_pair(
                         host,
@@ -370,12 +346,11 @@ fn close_retained_inner(
                     recovery.paired_holder.as_ref(),
                     &proof,
                 )?;
-                let (holder, recovery) = chat::native_holder::adopt(&owner, source, &proof)?;
+                let (holder, _) = chat::native_holder::adopt(&owner, source, &proof)?;
                 let pending = NativeClose {
                     source: source.clone(),
                     named: named.clone(),
                     owner: holder.preserve(),
-                    server: recovery.server_process,
                     closed: false,
                     paired,
                 };
@@ -425,7 +400,7 @@ fn close_retained_inner(
         }
         let mut has_receipt = (!abandoned || receipt.is_some()) && read_owned_receipt()?.is_some();
         if !has_receipt && !abandoned {
-            if !pending.retire_abandoned()? {
+            if !pending.owner.retire_exited()? {
                 return Err("The native cleanup receipt is unavailable and the original holder's exit is unconfirmed".into());
             }
             has_receipt = read_owned_receipt()?.is_some();
