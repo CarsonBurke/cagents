@@ -553,23 +553,31 @@ fn the_installer_accepts_the_archive() {
     pack(root.path(), top, &mut packed, &mut |_| ()).unwrap();
     fs::write(&archive, packed).unwrap();
 
-    let between = |start: &str, end: &str| {
-        let from = INSTALLER.find(start).expect(start);
-        let to = from + INSTALLER[from..].find(end).expect(end) + end.len();
-        &INSTALLER[from..to]
+    let installer_function = |name: &str| {
+        let start = format!("\n{name}() {{\n");
+        let (_, contents) = INSTALLER.split_once(&start).expect(name);
+        let (body, _) = contents.split_once("\n}\n").expect(name);
+        format!("{name}() {{\n{body}\n}}")
     };
-    let entry_types = between(
-        "awk '\n    {\n        type = substr($1, 1, 1)",
-        "' \"$ARCHIVE_VERBOSE\"",
-    );
-    let members = between("validate_version_members() {\n", "\n}\n");
+    let inventory = installer_function("write_archive_inventory");
+    let members = installer_function("validate_version_members");
     let check = format!(
-        "set -e\nARCHIVE_VERBOSE=/dev/stdin\nPREPARED_MARKER=p LOCAL_CANDIDATE_MARKER={STAGED_MARKER} LOCAL_SOURCE_MARKER=s RETAINED_MARKER=r\n{members}\nLC_ALL=C tar -tvzf \"$1\" | {entry_types}\nLC_ALL=C tar -tzf \"$1\" | validate_version_members {top} 0\n",
-        entry_types = entry_types.trim_end_matches(" \"$ARCHIVE_VERBOSE\"")
+        r#"set -eu
+unset TAR_OPTIONS
+fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
+PREPARED_MARKER=p LOCAL_CANDIDATE_MARKER={STAGED_MARKER} LOCAL_SOURCE_MARKER=s RETAINED_MARKER=r
+{inventory}
+{members}
+write_archive_inventory "$1" "$2" "$3"
+validate_version_members "$4" 0 < "$2"
+"#
     );
     let output = Command::new("sh")
         .args(["-c", &check, "sh"])
         .arg(&archive)
+        .arg(root.path().join("archive.list"))
+        .arg(root.path().join("archive.verbose"))
+        .arg(top)
         .output()
         .unwrap();
     assert!(
