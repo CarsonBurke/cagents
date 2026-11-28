@@ -410,6 +410,9 @@ where
         | TopCommand::RestartWindows { .. } => {
             Some("Installation and window restart commands require your own terminal".into())
         }
+        TopCommand::Provider {
+            command: ProviderCommand::Storage { clean: true, .. },
+        } => Some("Provider storage cleanup requires your own terminal".into()),
         TopCommand::Mobile { .. } => {
             Some("Mobile notification settings require your own terminal".into())
         }
@@ -463,6 +466,9 @@ where
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. },
             } | TopCommand::Mobile { .. }
+                | TopCommand::Provider {
+                    command: ProviderCommand::Storage { .. },
+                }
                 | TopCommand::CoordinateInstall { .. }
                 | TopCommand::SelectInstall { .. }
                 | TopCommand::SettleEditorInstall { .. }
@@ -477,6 +483,24 @@ where
             ),
         );
         return ExitCode::FAILURE;
+    }
+
+    // Maintenance shares the updater's on-disk lock and stays available
+    // when the daemon cannot start. It never prepares a device or recovery.
+    if let TopCommand::Provider {
+        command: ProviderCommand::Storage { provider, clean },
+    } = &cli.command
+    {
+        return match providers::storage(*provider, *clean) {
+            Ok(output) => {
+                emit_success(cli.global.json, output);
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                emit_error(cli.global.json, &error);
+                ExitCode::FAILURE
+            }
+        };
     }
 
     // Physical-device image receipts are user-managed local files. Refuse

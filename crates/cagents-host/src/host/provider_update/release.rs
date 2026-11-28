@@ -12,7 +12,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
-use crate::account::probe::{find_executable, run_provider_command};
+use crate::account::{
+    probe::{find_executable, run_provider_command},
+    provider_install::claude_storage::parse_version,
+};
 
 const RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
 // Anthropic's published Claude Code release key, fingerprint
@@ -53,7 +56,11 @@ impl Source {
         parse_version(text.trim())
     }
 
-    pub(super) async fn stage(&self, version: &Version, stage: &Path) -> Result<PathBuf, String> {
+    pub(super) async fn artifact(
+        &self,
+        version: &Version,
+        stage: &Path,
+    ) -> Result<Artifact, String> {
         let manifest = stage.join("manifest.json");
         let signature = stage.join("manifest.json.sig");
         let key = stage.join("claude-code.gpg");
@@ -86,7 +93,15 @@ impl Source {
                 "Claude Code {version} has an invalid release signature"
             ));
         }
-        let artifact = artifact(&manifest, version, self.target)?;
+        artifact(&manifest, version, self.target)
+    }
+
+    pub(super) async fn download(
+        &self,
+        version: &Version,
+        stage: &Path,
+        artifact: &Artifact,
+    ) -> Result<PathBuf, String> {
         let binary = stage.join("claude");
         self.fetch(
             &format!("{version}/{}/claude", self.target),
@@ -144,14 +159,6 @@ impl Source {
     }
 }
 
-pub(super) fn parse_version(value: &str) -> Result<Version, String> {
-    let version = Version::parse(value).map_err(|_| "Invalid Claude Code release version")?;
-    if value.len() > 64 || !version.pre.is_empty() || !version.build.is_empty() {
-        return Err("Expected a numbered, stable Claude Code release".into());
-    }
-    Ok(version)
-}
-
 #[derive(Deserialize)]
 struct Manifest {
     version: String,
@@ -159,10 +166,10 @@ struct Manifest {
 }
 
 #[derive(Deserialize)]
-struct Artifact {
+pub(super) struct Artifact {
     binary: String,
     checksum: String,
-    size: u64,
+    pub(super) size: u64,
 }
 
 fn artifact(path: &Path, version: &Version, target: &str) -> Result<Artifact, String> {
@@ -189,15 +196,20 @@ fn artifact(path: &Path, version: &Version, target: &str) -> Result<Artifact, St
 }
 
 impl Artifact {
-    fn verify(&self, binary: &Path) -> Result<(), String> {
-        let check = || {
+    pub(super) fn verify(&self, binary: &Path) -> Result<(), String> {
+        let check = || -> io::Result<_> {
             let mut file = File::open(binary)?;
+            if file.metadata()?.len() != self.size {
+                return Ok(None);
+            }
             let mut digest = Sha256::new();
             let size = io::copy(&mut file, &mut digest)?;
-            Ok::<_, io::Error>((size, format!("{:x}", digest.finalize())))
+            Ok(Some((size, format!("{:x}", digest.finalize()))))
         };
-        let (size, checksum) = check().map_err(|error| error.to_string())?;
-        if size != self.size || !checksum.eq_ignore_ascii_case(&self.checksum) {
+        let found = check().map_err(|error| error.to_string())?;
+        if !found.is_some_and(|(size, checksum)| {
+            size == self.size && checksum.eq_ignore_ascii_case(&self.checksum)
+        }) {
             return Err("Claude Code download does not match its signed manifest".into());
         }
         Ok(())

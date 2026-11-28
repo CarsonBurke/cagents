@@ -110,6 +110,7 @@ relaunch_agents_on_upgrade = true
 resume_sessions_after_reboot = false
 check_for_updates = true
 update_providers_automatically = true
+provider_cli_storage_limit_mib = 8192
 work_stale_after_days = 7
 shortcut_defaults_revision = 8
 preference_defaults_revision = 4
@@ -200,6 +201,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `work_stale_after_days` | integer | `7` | Days without a commit, file change or agent activity after which a [Work board](user-guide.md#work-board) card moves to **Stale**. Between 1 and 365; set it under **Settings → General → Work board**. The daemon reads it from this file too |
 | `check_for_updates` | boolean | `true` | Looks for a new release at startup and every six hours. A background check that cannot reach the release server is logged and retried with backoff rather than reported; **Settings → About → Check for updates** always runs and reports its result |
 | `update_providers_automatically` | boolean | `true` | Lets the daemon check enrolled provider CLIs at startup and every four hours. Run `cagents provider status` for the last result |
+| `provider_cli_storage_limit_mib` | integer | `8192` | Capacity in MiB for published managed provider executables. An update that would exceed the limit is deferred. Lowering the limit preserves existing versions |
 | `lsp_idle_timeout_seconds` | integer | `600` | Idle language-server lifetime after its final document closes (1 second to 7 days) |
 | `lsp_max_sessions` | integer | `8` | Global language-server limit (1–64); idle servers are evicted in least recently used order, active documents are preserved |
 | `language_servers` | array of tables | built-in list | See [Language servers](#language-servers). An empty list turns off language servers |
