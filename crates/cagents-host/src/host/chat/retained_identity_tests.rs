@@ -192,6 +192,12 @@ for line in sys.stdin:
     let mut state = HostState::new(proof);
     state.install_model(super::super::model::Registry::at(&root.join("registry.sqlite3")).unwrap());
     let host = Arc::new(HostLock::new(state));
+    let notifications = super::super::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.lock().unwrap().notifications = Some(notifications.handle());
     let working = root.join("project");
     fn wait(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
