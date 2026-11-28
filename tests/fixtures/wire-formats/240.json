@@ -4676,6 +4676,10 @@
         [
           "queue_holds",
           "Bool"
+        ],
+        [
+          "side_questions",
+          "Bool"
         ]
       ]
     },
@@ -5028,6 +5032,14 @@
                 "U64"
               ]
             ]
+          }
+        ],
+        [
+          "SideQuestion",
+          {
+            "Newtype": {
+              "Container": "cagents::chat::SideQuestion"
+            }
           }
         ]
       ]
@@ -6220,6 +6232,68 @@
           "native_continuity",
           {
             "Container": "cagents::chat::NativeContinuity"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::SideAnswer": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "outcome",
+          {
+            "Container": "cagents::chat::SideOutcome"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::SideExchange": {
+      "Struct": [
+        [
+          "question",
+          "Str"
+        ],
+        [
+          "answer",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::SideOutcome": {
+      "Enum": [
+        [
+          "Answered",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "Failed",
+          {
+            "Newtype": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::SideQuestion": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "question",
+          "Str"
+        ],
+        [
+          "history",
+          {
+            "Seq": {
+              "Container": "cagents::chat::SideExchange"
+            }
           }
         ]
       ]
@@ -11453,6 +11527,23 @@
                 "stats",
                 {
                   "Container": "cagents::device_stats::DeviceStats"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "chat_side_answer",
+          {
+            "Struct": [
+              [
+                "chat_id",
+                "Bytes"
+              ],
+              [
+                "answer",
+                {
+                  "Container": "cagents::chat::SideAnswer"
                 }
               ]
             ]
