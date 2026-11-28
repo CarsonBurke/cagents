@@ -3,13 +3,13 @@ use super::*;
 use crate::{
     agent::Provider,
     chat::{Launch, NativeContinuity, Session},
+    host::fixture_test,
     model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe},
     repository::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     terminal_ipc::{ClientRequest, ServerResponse},
     upgrade::handoff::Store,
 };
 use std::{
-    os::unix::fs::PermissionsExt,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -31,25 +31,14 @@ fn isolated_in(parent: &Path, environment: &[(&str, &str)]) -> bool {
     if std::env::var(CHILD).as_deref() == Ok(exact.as_str()) {
         return false;
     }
-    let root = tempfile::Builder::new()
-        .prefix("cagents-paired-upgrade-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(parent)
-        .unwrap()
-        .keep();
+    let root = fixture_test::root("cagents-paired-upgrade-", parent).keep();
     eprintln!("paired upgrade fixture evidence at {}", root.display());
-    for name in ["home", "run", "data", "config", "cache", "state", "tmp"] {
-        fs::create_dir(root.join(name)).unwrap();
-        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+    for name in ["state", "tmp"] {
+        crate::secure_file::prepare_private_directory(&root.join(name)).unwrap();
     }
-    let mut command = CommandSpec::new(std::env::current_exe().unwrap())
-        .args(["--exact", &exact, "--nocapture", "--test-threads=1"])
+    let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), &exact);
+    let mut command = fixture_test::private_paths(command, &root, &root.join("run"))
         .env(CHILD, &exact)
-        .env("HOME", root.join("home"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .env("XDG_STATE_HOME", root.join("state"))
         .env("TMPDIR", root.join("tmp"))
         .env("PATH", "/usr/bin:/bin")

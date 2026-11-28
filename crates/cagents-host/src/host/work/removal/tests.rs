@@ -10,8 +10,6 @@ use crate::{
     workspace_model::{delta::ViewRevision, views},
     worktree_content::Verdict,
 };
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::PermissionsExt;
 use std::{process::Command, sync::Arc};
 
 fn git(directory: &Path, arguments: &[&str]) -> String {
@@ -175,62 +173,44 @@ const CHILD: &str = "CAGENTS_WORK_REMOVAL_TEST";
 /// fixture's.
 #[cfg(target_os = "linux")]
 fn isolated(name: &str) -> Option<PathBuf> {
+    use crate::{host::fixture_test, process::CommandSpec};
     if std::env::var(CHILD).as_deref() == Ok(name) {
         return Some(PathBuf::from(
             std::env::var_os("CAGENTS_WORK_REMOVAL_ROOT").unwrap(),
         ));
     }
-    let directory = tempfile::tempdir().unwrap();
+    let directory = fixture_test::root(".tmp", &std::env::temp_dir());
     let root = directory.path();
-    for path in ["home", "data", "config", "cache", "tmp", "run"] {
-        std::fs::create_dir_all(root.join(path)).unwrap();
-    }
-    std::fs::set_permissions(root.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir(root.join("tmp")).unwrap();
+    let namespace = [
+        "--user",
+        "--map-root-user",
+        "--pid",
+        "--fork",
+        "--mount-proc",
+    ];
     let namespaced = Command::new("unshare")
-        .args([
-            "--user",
-            "--map-root-user",
-            "--pid",
-            "--fork",
-            "--mount-proc",
-            "true",
-        ])
+        .args(namespace)
+        .arg("true")
         .output()
         .is_ok_and(|output| output.status.success());
-    let mut command = if namespaced {
-        let mut command = Command::new("unshare");
-        command
-            .args([
-                "--user",
-                "--map-root-user",
-                "--pid",
-                "--fork",
-                "--mount-proc",
-            ])
-            .arg(std::env::current_exe().unwrap());
-        command
+    let executable = std::env::current_exe().unwrap();
+    let command = if namespaced {
+        CommandSpec::new("unshare").args(namespace).arg(executable)
     } else {
-        Command::new(std::env::current_exe().unwrap())
+        CommandSpec::new(executable)
     };
-    let status = command
-        .args([
-            "--exact",
-            &format!("host::work::removal::tests::{name}"),
-            "--nocapture",
-        ])
-        .env_clear()
+    let name_in_libtest = format!("host::work::removal::tests::{name}");
+    let command = fixture_test::retain_env(fixture_test::exact(command, &name_in_libtest), &[]);
+    let command = fixture_test::private_paths(command, root, &root.join("run"))
         .env(CHILD, name)
         .env("CAGENTS_WORK_REMOVAL_ROOT", root)
-        .env("HOME", root.join("home"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .env("TMPDIR", root.join("tmp"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
         .env("PATH", "/usr/bin:/bin")
-        .status()
-        .unwrap();
-    assert!(status.success(), "the isolated removal fixture failed");
+        .timeout(std::time::Duration::from_secs(60));
+    let output = fixture_test::run(&command);
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
     None
 }
 

@@ -8,7 +8,7 @@ use crate::{
     upgrade::handoff::{Phase, Store},
 };
 use serde_json::{Value, json};
-use std::{os::unix::fs::PermissionsExt, process::Command, time::Duration};
+use std::{os::unix::fs::PermissionsExt, time::Duration};
 
 const TEST: &str = "host::state::native_upgrade_tests::committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fails";
 const MODE: &str = "CAGENTS_UPGRADE_NATIVE_TEST";
@@ -17,18 +17,16 @@ const ROLLOUT_MISSING: &str = "no rollout found for thread id";
 
 #[cfg(target_os = "macos")]
 fn run_darwin_native_fixture(test: &str, mode: &str) {
-    let fixture = tempfile::Builder::new()
-        .prefix("cp.")
-        .tempdir_in("/private/tmp")
-        .unwrap();
+    use crate::{host::fixture_test, process::CommandSpec};
+
+    let fixture = fixture_test::root("cp.", std::path::Path::new("/private/tmp"));
     let root = fixture.path();
     for path in ["home/.codex", "project", "run", "bin"] {
         fs::create_dir_all(root.join(path)).unwrap();
     }
     fs::set_permissions(root.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
     let executable = std::env::current_exe().unwrap();
-    let output = Command::new(&executable)
-        .args(["--exact", test, "--nocapture"])
+    let command = fixture_test::exact(CommandSpec::new(&executable), test)
         .env(MODE, mode)
         .env("CAGENTS_UPGRADE_ROOT", root)
         .env("CAGENTS_UPGRADE_EXE", &executable)
@@ -36,14 +34,8 @@ fn run_darwin_native_fixture(test: &str, mode: &str) {
         .env("CODEX_HOME", root.join("home/.codex"))
         .env("XDG_RUNTIME_DIR", root.join("run"))
         .env(crate::instance::DEVELOPMENT_INSTANCE_ENV, "pair")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "Darwin native fixture failed ({mode}):\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .timeout(Duration::from_secs(180));
+    fixture_test::run(&command);
 }
 
 struct CloseFixtureChat<'a>(&'a SharedHost, ClientId, Option<TerminalId>);
@@ -2463,40 +2455,24 @@ fn verify_agent_run_warning(
 
 /// Runs `test` again in a private runtime, data and provider home, in `mode`.
 fn run_isolated(test: &str, mode: &str) {
-    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    use crate::{host::fixture_test, process::CommandSpec};
+
+    let directory = fixture_test::root(".tmp", std::path::Path::new("/var/tmp"));
     let root = directory.path();
-    for path in [
-        "home/.codex",
-        "project",
-        "run",
-        "data",
-        "config",
-        "cache",
-        "bin",
-    ] {
+    for path in ["home/.codex", "project", "bin"] {
         fs::create_dir_all(root.join(path)).unwrap();
     }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .env_clear()
+    let executable = std::env::current_exe().unwrap();
+    let command = fixture_test::retain_env(CommandSpec::new(&executable), &[]);
+    let command = fixture_test::private_paths(command, root, &root.join("run"));
+    let command = fixture_test::exact(command, test)
         .env(MODE, mode)
         .env("CAGENTS_UPGRADE_ROOT", root)
-        .env("CAGENTS_UPGRADE_EXE", std::env::current_exe().unwrap())
-        .env("HOME", root.join("home"))
+        .env("CAGENTS_UPGRADE_EXE", &executable)
         .env("CODEX_HOME", root.join("home/.codex"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .env("PATH", "/usr/bin:/bin")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "isolated native upgrade failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .timeout(Duration::from_secs(180));
+    fixture_test::run(&command);
 }
 
 /// Installs the fixture Codex executable, whose server is [`provider`].

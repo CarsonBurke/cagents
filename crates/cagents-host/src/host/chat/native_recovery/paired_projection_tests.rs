@@ -1982,60 +1982,32 @@ fn isolated(name: &str) -> bool {
         Ok("fixture") => return false,
         _ => {}
     }
-    use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
-    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    use crate::{
+        host::fixture_test,
+        process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
+    };
+
+    let directory = fixture_test::root(".tmp", Path::new("/var/tmp"));
     let root = directory.path();
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-    for path in [
-        "home/.codex",
-        "project",
-        "run",
-        "data",
-        "config",
-        "cache",
-        "bin",
-        "tmp",
-    ] {
+    for path in ["home/.codex", "project", "bin", "tmp"] {
         fs::create_dir_all(root.join(path)).unwrap();
     }
     let exe = std::env::current_exe().unwrap();
-    fs::write(
-        root.join("test-name"),
-        format!("host::chat::native_recovery::paired_projection_tests::{name}"),
-    )
-    .unwrap();
-    let mut command = CommandSpec::new(&exe);
-    // Retain opaque inherited delegation and the actual same-head helper.
-    // Neither value enters the provider recipe, logs, or a replacement token.
-    for (key, _) in std::env::vars_os() {
-        if key != std::ffi::OsStr::new(crate::agent_execution::AUTHORITY_ENV)
-            && key != std::ffi::OsStr::new(crate::retained_fixture::OWNER_ENV)
-            && key != std::ffi::OsStr::new("CAGENTS_TEST_RETAINED_ACTOR_HELPER")
-        {
-            command = command.env_remove(key);
-        }
-    }
-    let command = command
-        .args([
-            "--exact",
-            &format!("host::chat::native_recovery::paired_projection_tests::{name}"),
-            "--nocapture",
-            "--test-threads=1",
-        ])
+    let test = format!("host::chat::native_recovery::paired_projection_tests::{name}");
+    fs::write(root.join("test-name"), &test).unwrap();
+    let command = fixture_test::retain_env(CommandSpec::new(&exe), fixture_test::RETAINED_ENV);
+    let command = fixture_test::private_paths(command, root, &root.join("run"));
+    let command = fixture_test::exact(command, &test)
         .cwd(root)
         .env(MODE, "fixture")
         .env(ROOT, root)
         .env(EXE, &exe)
-        .env("HOME", root.join("home"))
         .env("CODEX_HOME", root.join("home/.codex"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .env("TMPDIR", root.join("tmp"))
         .env("PATH", "/usr/bin:/bin")
         .timeout(Duration::from_secs(90))
         .output_limits(1024 * 1024, 1024 * 1024);
+
     let result = SystemProcessExecutor.execute(&command, &CancellationToken::new());
     let (out, err) = match &result {
         Ok(output) => (&output.stdout, &output.stderr),
@@ -2044,15 +2016,16 @@ fn isolated(name: &str) -> bool {
     fs::write(root.join("child-stdout"), out).unwrap();
     fs::write(root.join("child-stderr"), err).unwrap();
     let retained = directory.keep();
-    let output = result.expect("bounded original fixture child must settle");
-    assert!(
-        output.success,
-        "paired projection child failed at {}:\n{}\n{}",
-        retained.display(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+    let output = result.unwrap_or_else(|error| {
+        panic!(
+            "bounded paired projection child failed at {}: {error}",
+            retained.display()
+        )
+    });
+    if !output.success {
+        eprintln!("paired projection evidence at {}", retained.display());
+    }
+    fixture_test::assert_passed(&command, output.success, &output.stdout, &output.stderr);
     true
 }
 

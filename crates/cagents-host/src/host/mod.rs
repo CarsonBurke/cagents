@@ -25,6 +25,8 @@ mod fixture_close_refusal;
 mod fixture_hold;
 #[cfg(debug_assertions)]
 mod fixture_startup_recovery;
+#[cfg(test)]
+mod fixture_test;
 mod lifecycle;
 mod lock;
 mod model;

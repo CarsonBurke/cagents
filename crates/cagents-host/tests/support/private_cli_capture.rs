@@ -4,41 +4,95 @@ use cagents::process::{
     SystemProcessExecutor,
 };
 use std::{
+    ffi::{OsStr, OsString},
     os::unix::process::ExitStatusExt,
     path::Path,
-    process::{ExitStatus, Output},
+    process::{Command, ExitStatus, Output, Stdio},
     time::Instant,
 };
 
 const STREAM_LIMIT: usize = 4 * 1024 * 1024;
 
-pub fn private_cli(root: &Path) -> CommandSpec {
-    let mut spec = CommandSpec::new(crate::cli::cagents())
-        .arg("--json")
-        .cwd(root);
-    // Match the fixture's env_clear Command without inheriting the invoking
-    // provider session, account overrides, or application profile. Retain the
-    // caller's delegated authority across the fixture invocation.
-    for (name, _) in std::env::vars_os() {
-        if name != cagents::agent_execution::AUTHORITY_ENV {
-            spec = spec.env_remove(name);
+#[derive(Clone, Copy)]
+pub(super) struct PrivateEnvironment {
+    pub inherit_authority: bool,
+    pub claude_config: bool,
+    pub terminal: bool,
+    pub adopted_path: bool,
+}
+
+pub(super) const DEFAULT_CLI_ENVIRONMENT: PrivateEnvironment = PrivateEnvironment {
+    inherit_authority: true,
+    claude_config: true,
+    terminal: false,
+    adopted_path: false,
+};
+
+impl PrivateEnvironment {
+    fn variables(self, root: &Path) -> Vec<(&'static str, OsString)> {
+        let mut vars: Vec<_> = [
+            ("HOME", "home"),
+            ("XDG_RUNTIME_DIR", "run"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("TMPDIR", "tmp"),
+        ]
+        .map(|(name, leaf)| (name, root.join(leaf).into_os_string()))
+        .into();
+        vars.push((
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.join("bin").display()).into(),
+        ));
+        if self.claude_config {
+            vars.push((
+                "CLAUDE_CONFIG_DIR",
+                root.join("home/.claude").into_os_string(),
+            ));
         }
+        if self.terminal {
+            vars.push(("TERM", "xterm-256color".into()));
+        }
+        if self.adopted_path {
+            vars.push((cagents::account::probe::login_path::ADOPTED_ENV, "1".into()));
+        }
+        vars
     }
-    for (name, leaf) in [
-        ("HOME", "home"),
-        ("CLAUDE_CONFIG_DIR", "home/.claude"),
-        ("XDG_RUNTIME_DIR", "run"),
-        ("XDG_DATA_HOME", "data"),
-        ("XDG_CONFIG_HOME", "config"),
-        ("XDG_CACHE_HOME", "cache"),
-        ("TMPDIR", "tmp"),
-    ] {
-        spec = spec.env(name, root.join(leaf));
+
+    pub fn command(self, root: &Path, program: impl AsRef<OsStr>) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .envs(self.variables(root))
+            .current_dir(root)
+            .stdin(Stdio::null());
+        let name = cagents::agent_execution::AUTHORITY_ENV;
+        if self.inherit_authority
+            && let Some(authority) = std::env::var_os(name)
+        {
+            command.env(name, authority);
+        }
+        command
     }
-    spec.env(
-        "PATH",
-        format!("{}:/usr/bin:/bin", root.join("bin").display()),
-    )
+
+    pub fn spec(self, root: &Path, program: &Path) -> CommandSpec {
+        let mut spec = CommandSpec::new(program).cwd(root);
+        for (name, _) in std::env::vars_os() {
+            if !self.inherit_authority || name != cagents::agent_execution::AUTHORITY_ENV {
+                spec = spec.env_remove(name);
+            }
+        }
+        for (name, value) in self.variables(root) {
+            spec = spec.env(name, value);
+        }
+        spec
+    }
+}
+
+pub fn private_cli(root: &Path) -> CommandSpec {
+    DEFAULT_CLI_ENVIRONMENT
+        .spec(root, crate::cli::cagents())
+        .arg("--json")
 }
 
 pub fn capture(spec: CommandSpec, deadline: Instant) -> Result<Output, ProcessFailure> {
