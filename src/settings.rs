@@ -3424,7 +3424,9 @@ fn save_unlocked(path: &Path, settings: &AppSettings) -> Result<(), SettingsErro
 /// this setting, so an absent TOML file supplies the default.
 pub(crate) fn provider_cli_storage_limit_mib(path: &Path) -> Result<u32, SettingsError> {
     reject_symlink_components(path)?;
-    let mut file = match crate::secure_file::open_owned_regular_file_readonly(path) {
+    let read = validate_owned_directory(settings_parent(path)?)
+        .and_then(|()| crate::secure_file::open_owned_regular_file_readonly(path));
+    let mut file = match read {
         Ok((file, _)) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(default_provider_cli_storage_limit_mib());
