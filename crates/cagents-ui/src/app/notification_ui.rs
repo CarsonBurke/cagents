@@ -3699,7 +3699,7 @@ mod tests {
                         };
                     }
                     let update = if connected {
-                        ModelUpdate::Connected(model)
+                        crate::app::workspace_model_sync::test_server::connected(model)
                     } else {
                         ModelUpdate::Read(model)
                     };

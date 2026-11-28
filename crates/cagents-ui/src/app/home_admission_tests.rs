@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    app::workspace_model_sync::ModelUpdate,
+    app::workspace_model_sync::test_server::connected,
     model::{ChannelId, ProjectChannel, WorktreeId},
     workspace_model::{
         ModelChannel, ModelProject, WorkspaceModel,
@@ -132,7 +132,7 @@ fn home_admits_retained_worktree_and_channel_views_without_navigation() {
     assert!(app.workspace.cards().is_empty());
     let (publisher, requests) = async_channel::unbounded();
     app.workspace_model_tx = publisher;
-    drop(app.apply_workspace_model_update(ModelUpdate::Connected(model)));
+    drop(app.apply_workspace_model_update(connected(model)));
 
     // Home still discovers every retained view, including scopes this window
     // never opened. The registry already holds the same canonical panes, so

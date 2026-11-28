@@ -69,19 +69,14 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
         }
         return None;
     }
-    let directory = tempfile::tempdir().unwrap();
-    // Ordinary fixture paths must agree with canonical project keys even when
-    // the caller's temporary directory has a symlinked parent.
-    let root = directory.path().canonicalize().unwrap();
+    use crate::{host::fixture_test, process::CommandSpec};
+    let directory = fixture_test::root(".tmp", &std::env::temp_dir());
+    let root = directory.path();
     for path in [
         "bin",
         "home/.claude",
         "home/.codex",
-        "data",
-        "config",
-        "cache",
         "tmp",
-        "run",
         "project",
         "console",
     ] {
@@ -89,12 +84,11 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
     }
     install_claude(&root.join("bin/claude"));
     let executable = std::env::current_exe().unwrap();
-    let mut command = if private_proc {
+    let command = if private_proc {
         // This fixture runs the real upgrade restore's process census. Keep
         // other host tests and the developer's processes outside its procfs;
         // an unreadable peer must still block recovery in the product.
-        let mut command = std::process::Command::new("/usr/bin/unshare");
-        command
+        CommandSpec::new("/usr/bin/unshare")
             .args([
                 "--user",
                 "--map-root-user",
@@ -102,40 +96,29 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
                 "--fork",
                 "--mount-proc",
             ])
-            .arg(executable);
-        command
+            .arg(executable)
+            .env(
+                OUTER_PID_NAMESPACE,
+                std::fs::read_link("/proc/self/ns/pid").unwrap(),
+            )
     } else {
-        std::process::Command::new(executable)
+        CommandSpec::new(executable)
     };
-    // Keep the caller's delegation and optional matched helper inherited
-    // unchanged. Retained mode still requires its separate explicit opt-in;
-    // ordinary service fixtures continue using the local transport.
-    for (name, _) in std::env::vars_os() {
-        if name != std::ffi::OsStr::new(crate::agent_execution::AUTHORITY_ENV)
-            && name != std::ffi::OsStr::new("CAGENTS_TEST_RETAINED_ACTOR_HELPER")
-        {
-            command.env_remove(name);
-        }
-    }
-    if private_proc {
-        command.env(
-            OUTER_PID_NAMESPACE,
-            std::fs::read_link("/proc/self/ns/pid").unwrap(),
-        );
-    }
-    if console_cli {
-        command.env("CAGENTS_TEST_CONSOLE_CLI", root.join("console/cagents"));
-    }
-    let result = command
-        .args([
-            "--exact",
-            &if name.contains("::") {
-                name.to_owned()
-            } else {
-                format!("host::agent_execution::tests::{name}")
-            },
-            "--nocapture",
-        ])
+    let command = if console_cli {
+        command.env("CAGENTS_TEST_CONSOLE_CLI", root.join("console/cagents"))
+    } else {
+        command
+    };
+    // Retained mode still requires its separate explicit opt-in. Ordinary
+    // service fixtures continue using the local transport.
+    let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+    let selector = if name.contains("::") {
+        name.to_owned()
+    } else {
+        format!("host::agent_execution::tests::{name}")
+    };
+    let command = fixture_test::exact(command, &selector);
+    let command = fixture_test::private_paths(command, root, &root.join("run"))
         .env(CHILD, name)
         .env(
             INHERITED_SCOPE,
@@ -145,20 +128,16 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
                 "absent"
             },
         )
-        .env("CAGENTS_EXECUTION_FIXTURE", &root)
-        .env("HOME", root.join("home"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("CAGENTS_EXECUTION_FIXTURE", root)
         .env("TMPDIR", root.join("tmp"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
         .env(
             "PATH",
             format!("{}:/usr/bin:/bin", root.join("bin").display()),
         )
-        .status()
-        .unwrap();
-    assert!(result.success(), "isolated service fixture failed");
+        .timeout(std::time::Duration::from_secs(120));
+    let output = fixture_test::run(&command);
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
     Some(directory)
 }
 

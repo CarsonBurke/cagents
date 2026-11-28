@@ -58,6 +58,7 @@ CLIENT_PARENT = os.getppid()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
 import offload_client
+from cargo_build_layout import CargoDirectories
 
 # The gate builds here: CAGENTS_BUILD_REMOTE is `local` or names this host.
 FALL_BACK = 75
@@ -663,8 +664,17 @@ def sources_sealed(slot, generation, operation):
 '''
 
 
-# The lease checks Git ancestry before the remote slot receives any files.
-REMOTE_AGENT = Path(__file__).resolve().with_name("git_ancestry.py").read_text(encoding="utf-8") + r'''
+# Leases trim slots before any checkout or build tools arrive. Send their
+# read-only layout adapter with the agent, as with the Git ancestry check.
+_companion = Path(__file__).resolve().with_name
+_layout_source = _companion("cargo_build_layout.py").read_text(encoding="utf-8")
+REMOTE_AGENT = _companion("git_ancestry.py").read_text(encoding="utf-8") + f'''
+import sys, types
+from pathlib import Path
+layout = types.ModuleType("cargo_build_layout")
+sys.modules[layout.__name__] = layout
+exec(compile({_layout_source!r}, "cargo_build_layout.py", "exec"), layout.__dict__)
+''' + r'''
 import base64, fcntl, glob, hashlib, json, os, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
 DIRECTORIES_MARKER = "cargo-offload-directories "
@@ -794,19 +804,6 @@ def pressure_floor(path, floor):
     return 2 * max(floor, min(64 * GIB, space.f_blocks * space.f_frsize // 20))
 
 
-def target_directories(slot, pattern):
-    build = os.path.join(os.path.realpath(slot), "src", "target")
-    return [path for path in profile_directories(build, pattern) if os.path.realpath(path) == path]
-
-
-def profile_directories(build, pattern):
-    """Each profile's `pattern` directory, with or without a target triple."""
-    build = glob.escape(build)
-    return sorted(path for depth in ("*", "*/*")
-                  for path in glob.glob(os.path.join(build, depth, pattern))
-                  if os.path.isdir(path))
-
-
 def tree_size(path, seen):
     """The bytes the files under `path` hold on disk, counting each inode
     in `seen` once: rustc hard-links a session's files into the next."""
@@ -926,10 +923,11 @@ def repair_incremental(slot, build, epoch):
     except FileNotFoundError:
         verified = False
     moved, safe = False, True
-    for incremental in profile_directories(build, "incremental"):
-        if os.path.realpath(incremental) != incremental:
-            safe = False
-            continue
+    try:
+        directories = layout.incremental_directories(build)
+    except (OSError, ValueError):
+        return False
+    for incremental in directories:
         for crate in os.scandir(incremental):
             if not crate.is_dir(follow_symlinks=False):
                 continue
@@ -976,7 +974,12 @@ def trim(slot, budget, pressed):
         known = {}
     measured, crates = {}, []
     moved = 0
-    for incremental in target_directories(slot, "incremental"):
+    build = Path(slot).resolve() / "src/target"
+    try:
+        incremental_directories = layout.incremental_directories(build)
+    except (OSError, ValueError):
+        incremental_directories = ()
+    for incremental in incremental_directories:
         for crate in os.scandir(incremental):
             if not crate.is_dir(follow_symlinks=False):
                 continue
@@ -1082,91 +1085,41 @@ def sweep_dependencies(slot, cutoff):
     built again, and judged by itself would look unused in a lane that
     builds daily. Cargo builds again whatever a build needs of what goes.
 
-    Cargo up to 1.99 keeps a unit's fingerprint in
-    `.fingerprint/<package>-<hash>`, beside the `deps/<crate>-<hash>` files
-    and `build/<package>-<hash>` directory sharing its hash. A stale unit
-    goes with its fingerprint first, so one moved out only in part is built
-    again, then with those. From 1.100 each unit is a directory of its own,
-    `build/<package>/<hash>`, holding its `fingerprint`, its `out`puts and a
-    build script's `run`, and goes whole, in one rename."""
+    An otherwise stale unit stays if any of its outputs were used more
+    recently. Evict the invalidation path first so Cargo will rebuild even
+    if a later rename fails. In the per-unit layout that rename moves the
+    entire unit.
+    """
     moved = 0
-    for fingerprints in target_directories(slot, ".fingerprint"):
-        profile = os.path.dirname(fingerprints)
-        outputs = {}
-        for kind in ("deps", "build"):
-            try:
-                entries = list(os.scandir(os.path.join(profile, kind)))
-            except OSError:
-                continue
-            for entry in entries:
-                unit = entry.name.split(".", 1)[0].rpartition("-")[2]
-                outputs.setdefault(unit, []).append(entry)
-        for entry in os.scandir(fingerprints):
-            if not entry.is_dir(follow_symlinks=False):
-                continue
-            unit = entry.name.rpartition("-")[2]
-            newest, size = newest_file(entry.path)
-            parts = [(entry.path, size)]
-            for output in outputs.get(unit, ()):
-                if output.is_dir(follow_symlinks=False):
-                    used, held = newest_file(output.path)
-                else:
-                    try:
-                        status = output.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
+    build = Path(slot).resolve() / "src/target"
+    for profile in layout.CargoDirectories(build, build).profiles(allow_unfingerprinted=True):
+        for unit in profile.units:
+            parts = []
+            newest = 0.0
+            for path in unit.parts:
+                try:
+                    status = path.lstat()
+                except OSError:
+                    break
+                if stat.S_ISDIR(status.st_mode):
+                    used, held = newest_file(path)
+                elif stat.S_ISREG(status.st_mode):
                     used, held = max(status.st_atime, status.st_mtime), status.st_blocks * 512
+                else:
+                    break
                 newest = max(newest, used)
-                parts.append((output.path, held))
-            if newest >= cutoff:
+                parts.append((path, held))
+            if len(parts) != len(unit.parts) or newest >= cutoff:
                 continue
             for path, held in parts:
                 try:
                     evict(slot, path)
                 except OSError:
-                    if path == entry.path:
+                    if path == unit.invalidation_path:
                         break
                     continue
                 moved += held
-    for packages in target_directories(slot, "build"):
-        for unit in cargo_units(packages):
-            fingerprint = os.path.join(unit, "fingerprint")
-            if os.path.islink(fingerprint) or not os.path.isdir(fingerprint):
-                continue
-            newest, size = newest_file(unit)
-            if newest >= cutoff:
-                continue
-            try:
-                evict(slot, unit)
-            except OSError:
-                continue
-            moved += size
     return moved
-
-
-# The hash naming a unit's directory in Cargo's layout from 1.100.
-UNIT_HASH = re.compile(r"[0-9a-f]{16}")
-
-
-def cargo_units(packages):
-    """The unit directories, `<package>/<hash>`, in a profile's `build`
-    directory as Cargo lays it out from 1.100. Up to 1.99 that directory
-    holds `<package>-<hash>` directories of build-script output, none of
-    whose entries is named by a hash alone."""
-    try:
-        listed = list(os.scandir(packages))
-    except OSError:
-        return []
-    units = []
-    for package in listed:
-        if not package.is_dir(follow_symlinks=False):
-            continue
-        try:
-            units.extend(unit.path for unit in os.scandir(package.path)
-                         if UNIT_HASH.fullmatch(unit.name) and unit.is_dir(follow_symlinks=False))
-        except OSError:
-            continue
-    return sorted(units)
 
 
 # Removes what trim moved out of each slot named after its first argument
@@ -1855,12 +1808,15 @@ elif command in ("run", "run-client"):
         with launch_gate:
             metadata_child.wait()
             child = None
-        try:
-            described = json.loads(metadata_output)
-            directories = {"target": described["target_directory"],
-                           "build": described.get("build_directory") or described["target_directory"]}
-        except (ValueError, KeyError, TypeError):
-            described = {}
+        if metadata_child.returncode == 0:
+            try:
+                described = json.loads(metadata_output)
+            except ValueError:
+                described = {}
+            reported = layout.CargoDirectories.from_metadata(described)
+            if reported is not None:
+                directories = {"target": str(reported.target_directory),
+                               "build": str(reported.build_directory)}
         build_dir = os.path.realpath(directories["build"]) if directories else None
         if (build_dir and os.path.commonpath([os.path.realpath(base), build_dir])
                 == os.path.realpath(base)
@@ -2223,7 +2179,8 @@ class Offload:
         try:
             metadata = json.loads(metadata.stdout)
             workspace = os.path.realpath(metadata["workspace_root"])
-            metadata["target_directory"]
+            if CargoDirectories.from_metadata(metadata) is None:
+                raise ValueError("invalid Cargo directories")
         except (ValueError, KeyError, TypeError):
             raise Refusal(f"{cargo} metadata did not describe this workspace") from None
         top = os.path.realpath(top.stdout.strip())
@@ -2655,8 +2612,9 @@ class Offload:
     def build(self, slot, top, workspace, cwd, metadata):
         plan = self.plan
         source = f"{slot}/src"
-        local_target = os.path.realpath(metadata["target_directory"])
-        local_build = os.path.realpath(metadata.get("build_directory") or local_target)
+        configured = CargoDirectories.from_metadata(metadata)
+        local_target = os.path.realpath(configured.target_directory)
+        local_build = os.path.realpath(configured.build_directory)
         remote_target = os.path.normpath(os.path.join(source, os.path.relpath(workspace, top), "target"))
         directories = {}
 

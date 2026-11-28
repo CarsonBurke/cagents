@@ -2,6 +2,7 @@
 //! message has to end up attached to that conversation, not left on a draft
 //! that offers to start it again.
 use super::*;
+use crate::app::workspace_model_sync::{ModelUpdate, test_server};
 use crate::workspace_model::views::{Change, Pane, Scope, View};
 
 struct Peer {
@@ -380,13 +381,16 @@ fn a_start_given_up_before_the_update_lands_returns_the_window_to_the_draft() {
     view.panes[0].kind = CardKind::Chat(peer.draft.clone());
     model.sequence += 1;
 
-    drop(peer.app.refuse_conflicting_view_update(
-        Scope::Channel(peer.channel),
-        operation,
-        change,
-        model,
-        "The workspace view changed".into(),
-    ));
+    drop(
+        peer.app
+            .apply_workspace_model_update(test_server::conflicted_view(
+                Scope::Channel(peer.channel),
+                operation,
+                change,
+                &model,
+                "The workspace view changed",
+            )),
+    );
 
     assert_back_on_the_draft(&peer);
 }
@@ -640,18 +644,26 @@ fn session_update_under_title(
         .find(|view| view.scope == scope)
         .unwrap();
     view.revision += 1;
+    let matches_session = matches!(&change, Change::Update { pane, .. }
+        if pane.kind == CardKind::Chat(current.clone()));
     view.panes = vec![Pane {
         title: current_title.into(),
         ..pane(CardKind::Chat(current))
     }];
     model.sequence += 1;
-    drop(peer.app.refuse_conflicting_view_update(
+    let update = test_server::conflicted_view(
         scope,
         operation,
         change,
-        model,
-        "The workspace view changed".into(),
-    ));
+        &model,
+        "The workspace view changed",
+    );
+    if matches_session {
+        assert!(matches!(update, ModelUpdate::Committed { .. }));
+    } else {
+        assert!(matches!(update, ModelUpdate::ScopeConflicted { .. }));
+    }
+    drop(peer.app.apply_workspace_model_update(update));
     operation
 }
 
@@ -736,12 +748,36 @@ fn losing_a_race_after_the_conversation_was_named_stays_quiet() {
 /// A refused edit that changed no session can be a lost name or width, so it
 /// is not mistaken for a session update another window already made.
 #[test]
-fn losing_a_race_with_no_session_change_still_warns() {
+fn a_refusal_with_no_session_change_still_warns() {
     let mut peer = peer();
-    let unchanged = peer.draft.clone();
+    let scope = Scope::Channel(peer.channel);
+    let pane = peer
+        .app
+        .workspace_model
+        .views
+        .iter()
+        .find(|view| view.scope == scope)
+        .unwrap()
+        .panes[0]
+        .clone();
+    let change = Change::Update {
+        before: pane.clone(),
+        pane,
+    };
+    let operation = uuid::Uuid::new_v4();
+    peer.app
+        .shared_views
+        .pending
+        .push((operation, scope.clone(), change.clone()));
 
-    session_update(&mut peer, unchanged.clone(), unchanged);
-
+    // Exercise the reducer's defensive classification. The publisher retries
+    // a revision conflict when the edit itself changes no source.
+    drop(peer.app.refuse_conflicting_view_change(
+        scope,
+        operation,
+        change,
+        "The workspace view changed".into(),
+    ));
     assert!(warned_of_refused_update(&peer));
 }
 
@@ -1639,13 +1675,16 @@ fn a_refused_first_start_catches_up_after_the_winner_is_proven() {
             .find(|pane| pane.id == peer.card)
             .unwrap()
             .kind = CardKind::Chat(winner.clone());
-        drop(peer.app.refuse_conflicting_view_update(
-            scope,
-            operation,
-            change,
-            model,
-            "The workspace view changed".into(),
-        ));
+        drop(
+            peer.app
+                .apply_workspace_model_update(test_server::conflicted_view(
+                    scope,
+                    operation,
+                    change,
+                    &model,
+                    "The workspace view changed",
+                )),
+        );
         assert!(
             !peer
                 .app

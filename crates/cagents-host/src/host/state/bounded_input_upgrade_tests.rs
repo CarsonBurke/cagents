@@ -3,25 +3,17 @@
 use super::*;
 use crate::{
     daemon::holder_registry::Record,
+    host::fixture_test,
     model::{HostIncarnation, HostSessionId},
+    process::CommandSpec,
     terminal::PasteOrigin,
     terminal_ipc::{ClientRequest, ServerResponse, TerminalCloseResult},
     upgrade::handoff::{Phase, Store},
 };
-use std::{fs::File, os::unix::fs::PermissionsExt};
 
 const FIXTURE: &str = "CAGENTS_INPUT_UPGRADE_FIXTURE";
 const FIXTURE_TEST: &str = "CAGENTS_INPUT_UPGRADE_TEST";
 const FIXTURE_SCOPE: &str = "CAGENTS_INPUT_UPGRADE_SCOPE";
-struct PrivateChild(std::process::Child);
-impl Drop for PrivateChild {
-    fn drop(&mut self) {
-        if self.0.try_wait().ok().flatten().is_none() {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-}
 struct EvidenceDirectory(Option<tempfile::TempDir>);
 impl Drop for EvidenceDirectory {
     fn drop(&mut self) {
@@ -49,26 +41,18 @@ fn isolated(name: &str) -> bool {
         );
         return false;
     }
-    let directory = tempfile::Builder::new().prefix("ic-").tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
+    let directory = fixture_test::root("ic-", &std::env::temp_dir());
+    let root = directory.path().to_owned();
     let _evidence = EvidenceDirectory(Some(directory));
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    for name in ["home", "run", "data", "config", "cache", "tmp"] {
-        fs::create_dir(root.join(name)).unwrap();
-        fs::set_permissions(root.join(name), fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    crate::secure_file::prepare_private_directory(&root.join("tmp")).unwrap();
     let selector = format!("host::state::bounded_input_upgrade_tests::{name}");
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    for (key, _) in std::env::vars_os() {
-        if key != std::ffi::OsStr::new(crate::agent_execution::AUTHORITY_ENV)
-            && key != std::ffi::OsStr::new("CAGENTS_TEST_RETAINED_ACTOR_HELPER")
-        {
-            command.env_remove(key);
-        }
-    }
-    command
-        .args(["--exact", &selector, "--nocapture", "--test-threads=1"])
-        .current_dir(&root)
+    let command = fixture_test::exact(
+        CommandSpec::new(std::env::current_exe().unwrap()),
+        &selector,
+    );
+    let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+    let command = fixture_test::private_paths(command, &root, &root.join("run"))
+        .cwd(&root)
         .env(FIXTURE, &root)
         .env(FIXTURE_TEST, name)
         .env(
@@ -81,47 +65,14 @@ fn isolated(name: &str) -> bool {
                 "absent"
             },
         )
-        .env("HOME", root.join("home"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .env("TMPDIR", root.join("tmp"))
         .env("PATH", "/usr/bin:/bin")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::from(
-            File::create(root.join("test.stdout")).unwrap(),
-        ))
-        .stderr(std::process::Stdio::from(
-            File::create(root.join("test.stderr")).unwrap(),
-        ));
-    let mut child = PrivateChild(command.spawn().unwrap());
-    let deadline = Instant::now() + Duration::from_secs(120);
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "private HOST input child timeout: {}",
-            root.display()
-        );
-        thread::sleep(Duration::from_millis(10));
-    };
-    let output = fs::read_to_string(root.join("test.stdout")).unwrap();
-    let error = fs::read_to_string(root.join("test.stderr")).unwrap();
-    assert!(
-        status.success(),
-        "private HOST input child failed: {output}\n{error}"
-    );
-    assert!(
-        output.contains(&format!("test {selector} ... ok")),
-        "{output}"
-    );
-    assert!(
-        output.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
-        "{output}"
-    );
+        .timeout(Duration::from_secs(120));
+    let output = fixture_test::run_logged(&command, &root, "test.stdout", "test.stderr");
+    if !output.passed() {
+        eprintln!("private HOST input child evidence: {}", root.display());
+    }
+    output.assert_passed(&command);
     true
 }
 

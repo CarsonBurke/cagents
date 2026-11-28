@@ -42,7 +42,7 @@ os.environ.pop("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", None)
 # Bounds only a hang: every wait it guards returns as soon as what it waits for happens.
 HANG_GUARD = 60
 # What a checkout's gate runs beside it to build here.
-GATE_FILES = ("cargo-gate", "cargo-gate-command.py", "build-host")
+GATE_FILES = ("cargo-gate", "cargo-gate-command.py", "cargo_build_layout.py", "build-host")
 
 
 def copy_gate(directory):
@@ -347,7 +347,7 @@ class InstalledGateSync(unittest.TestCase):
     """A gate change merged into main is installed by the next gate run."""
 
     files = ("cargo-gate", "build-host", "cargo-gate-command.py", "cargo-gate-sync.py",
-             "cargo-host-test-helper.py", "cargo_artifacts.py",
+             "cargo-host-test-helper.py", "cargo_artifacts.py", "cargo_build_layout.py",
              "cargo-gate-rustc-guard", "cargo-incremental-retry.py", "cargo-offload", "git_ancestry.py", "memory-capped",
              "offload_client.py", "native_slots.py",
              "seed-build-dir", "build-disk-guard", "prune-build-dirs", "install-cargo-gate")
@@ -1544,8 +1544,15 @@ if config.get("hold") == phase:
 if phase == "metadata":
     if config.get("metadata_exit"):
         raise SystemExit(config["metadata_exit"])
+    if config.get("empty_metadata"):
+        raise SystemExit(0)
     metadata = (dict(target_directory=config["target_directory"]) if "target_directory" in config else
-                dict(build_directory=config.get("build_directory", str(root / "owned-build"))))
+                dict(target_directory=str(root / "owned-target"),
+                     build_directory=config.get("build_directory", str(root / "owned-build"))))
+    if config.get("invalid_metadata"):
+        metadata = dict(workspace_root=str(root))
+    elif "build_only" in config:
+        metadata = dict(build_directory=config["build_only"])
     print(json.dumps(metadata, separators=(",", ":")))
     sys.stdout.flush()
     if config.get("metadata_exit_after_output"):
@@ -1753,11 +1760,21 @@ class PreflightCancellation(unittest.TestCase):
         self.assertEqual([event["phase"] for event in calls], ["metadata", "guard"])
         self.assertEqual(calls[1]["arguments"], [target])
 
+    def test_a_cargo_reporting_only_a_build_directory_is_guarded(self):
+        build = str(self.root / "owned-build")
+        self.configure(guard_exit=2, build_only=build)
+        process = self.start()
+        _stdout, stderr = process.communicate("", timeout=HANG_GUARD)
+        self.assertEqual(process.returncode, 2, stderr)
+        calls = self.calls()
+        self.assertEqual([event["phase"] for event in calls], ["metadata", "guard"])
+        self.assertEqual(calls[1]["arguments"], [build])
+
     def test_a_named_cargo_is_the_one_asked_for_the_directory(self):
         (self.root / "named").mkdir()
         named = self.root / "named/cargo"
         (self.root / "bin/cargo").rename(named)
-        target = str(self.root / "owned-target")
+        target = str(self.root / 'owned target "with quotes"')
         self.configure(guard_exit=2, target_directory=target)
         process = self.start(environment=self.env | {"CAGENTS_BUILD_CARGO": str(named)})
         _stdout, stderr = process.communicate("", timeout=HANG_GUARD)
@@ -1767,7 +1784,8 @@ class PreflightCancellation(unittest.TestCase):
         self.assertEqual(calls[1]["arguments"], [target])
 
     def test_failed_or_empty_metadata_still_skips_helpers_and_builds(self):
-        for config in ({"metadata_exit": 37}, {"metadata_exit_after_output": 37}, {"build_directory": ""}):
+        for config in ({"metadata_exit": 37}, {"metadata_exit_after_output": 37},
+                       {"empty_metadata": True}, {"invalid_metadata": True}):
             with self.subTest(config=config):
                 self.clear()
                 self.configure(guard_exit=2, **config)
@@ -1779,9 +1797,25 @@ class PreflightCancellation(unittest.TestCase):
                 self.assert_preflight_unslotted(self.calls())
                 self.assertTrue(self.slot_is_free())
 
+    def test_a_broken_metadata_helper_cannot_bypass_the_disk_guard(self):
+        helper = self.root / "cargo_build_layout.py"
+        helper.unlink()
+        for source in (None, "raise RuntimeError('broken helper')\n", ""):
+            with self.subTest(source=source):
+                self.clear()
+                if source is not None:
+                    helper.write_text(source)
+                process = self.start()
+                stdout, stderr = process.communicate("", timeout=HANG_GUARD)
+                self.assertEqual(process.returncode, 2, stderr)
+                self.assertIn("cannot read the Cargo build directory", stderr)
+                self.assertEqual(stdout, "")
+                self.assertEqual([event["phase"] for event in self.calls()], ["metadata"])
+                self.assertTrue(self.slot_is_free())
+
     def install_offload(self):
         # The real router, with the helper it reads beside itself.
-        for name in ("cargo-offload", "git_ancestry.py", "offload_client.py", "native_slots.py"):
+        for name in ("cargo-offload", "git_ancestry.py", "offload_client.py", "native_slots.py", "cargo_build_layout.py"):
             shutil.copy2(ROOT / "scripts" / name, self.root / name)
 
     def test_read_only_cargo_queries_skip_build_preflight_and_admission(self):

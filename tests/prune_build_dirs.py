@@ -267,6 +267,17 @@ class PruneBuildDirs(unittest.TestCase):
         self.assertTrue(evidence.exists())
         self.assertTrue(cache.exists())
 
+    def test_a_tagged_cache_does_not_own_all_files_beside_a_nested_cargo_target(self):
+        cache = self.roots / "state/generic-cache"
+        self.target(cache / "saved-workspace", marker="fingerprint")
+        (cache / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+        unrelated = cache / "other-output"
+        unrelated.write_text("different cache")
+        self.settle()
+        self.prune()
+        self.assertFalse((cache / "saved-workspace").exists())
+        self.assertEqual(unrelated.read_text(), "different cache")
+
     def evidence_task(self, path):
         """A native-evidence task whose after side was built in a shared slot:
         its target holds only the executables that came back."""

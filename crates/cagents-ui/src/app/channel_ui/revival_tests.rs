@@ -2,9 +2,11 @@
 //! one that retired when its last card closed.
 
 use super::*;
+use crate::app::workspace_model_sync::{ModelUpdate, test_server};
 use crate::persistence::SavedConversation;
 use crate::workspace_model::{
     ModelChannel,
+    delta::{EditEffects, EditReceipt, ViewRevision},
     views::{Change, Pane, Scope, View},
 };
 use workspace_widget::GlobalShortcut as Command;
@@ -18,6 +20,7 @@ struct Fixture {
     channel: ChannelId,
     card: CardId,
     home: crate::workspace_model::ChannelIncarnation,
+    sent_retirement: Option<ModelEdit>,
     /// A conversation opened beside it and never sent, which no shared view
     /// lists until its first send.
     unsent: Option<CardId>,
@@ -143,6 +146,7 @@ fn fixture_with(unsent: bool) -> Fixture {
         channel,
         card,
         home,
+        sent_retirement: None,
         unsent,
     }
 }
@@ -170,42 +174,95 @@ impl Fixture {
         view.retired.push(self.card);
         view.revision = 8;
         self.app.retire_settled_empty_channels();
+        let edit = received.try_recv().unwrap();
         assert_eq!(
-            received.try_recv().unwrap(),
+            edit,
             ModelEdit::RetireEmptyChannel {
                 home: self.home,
                 expected_view_revision: 8,
             }
         );
+        self.sent_retirement = Some(edit);
         received
     }
 
-    /// The registry answers this window's request with the model after it
-    /// decided: without the channel if it retired it, unchanged if it kept it.
+    /// The registry's receipt names either the removed channel or the
+    /// canonical row it decided to keep.
     fn answer_retirement(&mut self, retired: bool) {
         let sequence = self
             .app
             .workspace_model
             .sequence
-            .max(self.app.shared_views.snapshot_sequence)
-            + 1;
-        self.answer_retirement_at(retired, sequence);
+            .max(self.app.shared_views.snapshot_sequence);
+        let changed = retired && self.app.workspace_model.channel(self.channel).is_some();
+        self.answer_retirement_at(retired, sequence + u64::from(changed));
     }
 
     fn answer_retirement_at(&mut self, retired: bool, sequence: u64) {
         let channel = self.channel;
-        let mut model = self.app.workspace_model.clone();
-        if retired {
-            model.channels.retain(|shared| shared.id != channel);
-            model
-                .views
-                .retain(|view| view.scope != Scope::Channel(channel));
-        }
-        model.sequence = sequence;
-        drop(self.app.apply_workspace_model_update(
-            super::super::workspace_model_sync::ModelUpdate::RetirementAnswered { channel, model },
-        ));
+        let model = &self.app.workspace_model;
+        let edit = self.sent_retirement.take().unwrap_or_else(|| {
+            let (expected_view_revision, _) = self.app.channel_ui.retiring[&channel];
+            ModelEdit::RetireEmptyChannel {
+                home: self.home,
+                expected_view_revision,
+            }
+        });
+        let effects = if retired {
+            self.channel_removal_effects()
+        } else {
+            EditEffects {
+                channels: vec![model.channel(channel).unwrap().clone()],
+                ..EditEffects::default()
+            }
+        };
+        let receipt = test_server::published(
+            edit.into(),
+            EditReceipt {
+                identity: model.identity,
+                sequence,
+                effects,
+            },
+            vec![],
+        );
+        drop(self.app.apply_workspace_model_update(receipt));
         assert!(!self.app.channel_ui.retiring.contains_key(&channel));
+    }
+
+    fn channel_removal_effects(&self) -> EditEffects {
+        let scope = Scope::Channel(self.channel);
+        let view = self
+            .app
+            .workspace_model
+            .views
+            .iter()
+            .find(|view| view.scope == scope);
+        EditEffects {
+            views: view
+                .map(|view| ViewRevision {
+                    scope,
+                    before: Some(view.revision),
+                    after: None,
+                })
+                .into_iter()
+                .collect(),
+            closed: view
+                .into_iter()
+                .flat_map(|view| &view.panes)
+                .map(|pane| pane.id)
+                .collect(),
+            removed_channels: vec![self.channel],
+            ..EditEffects::default()
+        }
+    }
+
+    fn peer_deletion(&self, sequence: u64) -> ModelUpdate {
+        test_server::observed(
+            &self.app.workspace_model,
+            sequence,
+            ModelEdit::DeleteChannel { id: self.channel },
+            self.channel_removal_effects(),
+        )
     }
 
     /// The registry retires the channel, and the window learns it.
@@ -1081,14 +1138,8 @@ fn an_explicit_peer_deletion_during_retirement_is_final() {
             drop(fixture.app.resume_saved_conversation(saved));
         }
         let sequence = fixture.app.workspace_model.sequence + 1;
-        drop(fixture.app.apply_workspace_model_update(
-            super::super::workspace_model_sync::ModelUpdate::Edited {
-                sequence,
-                edit: ModelEdit::DeleteChannel {
-                    id: fixture.channel,
-                },
-            },
-        ));
+        let deletion = fixture.peer_deletion(sequence);
+        drop(fixture.app.apply_workspace_model_update(deletion));
         let cards = fixture.app.durable.cards.len();
         fixture.reopen_pane();
         assert!(fixture.app.channel_ui.emptied.is_empty());
@@ -1122,6 +1173,7 @@ fn an_explicit_peer_deletion_overtaken_by_its_snapshot_stays_final() {
     fixture.close_card();
     let _published = fixture.send_retirement();
     let sequence = fixture.app.workspace_model.sequence + 1;
+    let deletion = fixture.peer_deletion(sequence);
     let mut model = fixture.app.workspace_model.clone();
     model.channels.clear();
     model.views.clear();
@@ -1129,14 +1181,7 @@ fn an_explicit_peer_deletion_overtaken_by_its_snapshot_stays_final() {
     drop(fixture.app.apply_workspace_model_update(
         super::super::workspace_model_sync::ModelUpdate::Read(model),
     ));
-    drop(fixture.app.apply_workspace_model_update(
-        super::super::workspace_model_sync::ModelUpdate::Edited {
-            sequence,
-            edit: ModelEdit::DeleteChannel {
-                id: fixture.channel,
-            },
-        },
-    ));
+    drop(fixture.app.apply_workspace_model_update(deletion));
 
     fixture.reopen_pane();
     assert!(fixture.app.durable.channels.is_empty());
@@ -1163,6 +1208,7 @@ fn an_explicit_peer_deletion_severs_a_revival_created_before_its_edge() {
     ));
     let _published = fixture.send_retirement();
     let sequence = fixture.app.workspace_model.sequence + 1;
+    let deletion = fixture.peer_deletion(sequence);
     let mut model = fixture.app.workspace_model.clone();
     model.channels.clear();
     model.views.clear();
@@ -1174,14 +1220,33 @@ fn an_explicit_peer_deletion_severs_a_revival_created_before_its_edge() {
     let revived = fixture.active_channel().clone();
     assert_ne!(revived.id, fixture.channel);
 
-    drop(fixture.app.apply_workspace_model_update(
-        super::super::workspace_model_sync::ModelUpdate::Edited {
+    // A no-op response to our own retirement cleanup can arrive first.
+    let own_receipt = test_server::published(
+        ModelEdit::DeleteChannel {
+            id: fixture.channel,
+        }
+        .into(),
+        EditReceipt {
+            identity: fixture.app.workspace_model.identity,
             sequence,
-            edit: ModelEdit::DeleteChannel {
-                id: fixture.channel,
+            effects: EditEffects {
+                removed_channels: vec![fixture.channel],
+                ..Default::default()
             },
         },
-    ));
+        vec![],
+    );
+    drop(fixture.app.apply_workspace_model_update(own_receipt));
+    assert!(
+        fixture
+            .app
+            .channel_ui
+            .revived
+            .contains_key(&fixture.channel),
+        "our own stale deletion receipt must leave the revival intact"
+    );
+
+    drop(fixture.app.apply_workspace_model_update(deletion));
     // Another channel in the same checkout is where the user is, so the
     // conversation opens there unless the severed revival still claims it.
     let boundary = fixture
@@ -1445,7 +1510,7 @@ fn a_pane_reopened_outside_the_window_does_not_leave_an_empty_channel() {
 }
 
 /// Another window's edit can reach this one before the registry's answer,
-/// so the answer's model is older than the channels the window folded since.
+/// so the answer can carry an older model sequence than the window holds.
 /// The answer still settles the retirement, and the card reopens into a
 /// revival rather than into the channel the registry already deleted.
 #[test]
@@ -1459,7 +1524,26 @@ fn a_retirement_answered_behind_newer_metadata_still_retires_the_channel() {
         .sequence
         .max(fixture.app.shared_views.snapshot_sequence)
         + 1;
-    fixture.app.workspace_model.sequence = answered + 1;
+    let project = crate::workspace_model::ModelProject {
+        repository: fixture.directory.path().join("another/.git"),
+        name: "Another project".into(),
+        kind: Default::default(),
+        ordinal: 2,
+    };
+    let edge = test_server::observed(
+        &fixture.app.workspace_model,
+        answered + 1,
+        ModelEdit::OpenProject {
+            repository: project.repository.clone(),
+            name: project.name.clone(),
+            kind: project.kind,
+        },
+        EditEffects {
+            projects: vec![project],
+            ..EditEffects::default()
+        },
+    );
+    drop(fixture.app.apply_workspace_model_update(edge));
 
     fixture.answer_retirement_at(true, answered);
 

@@ -1,5 +1,4 @@
 use super::*;
-use crate::app::workspace_model_sync::ModelUpdate;
 
 fn seeding_window() -> (Cagents, Scope, Pane, TestModelRequests) {
     let (mut app, channel, _, pane) = channel_move_fixture();
@@ -30,17 +29,15 @@ fn refuse(app: &mut Cagents, scope: &Scope, reason: &str) {
 }
 
 fn succeed(app: &mut Cagents, scope: &Scope, pane: Pane) {
-    let mut model = app.workspace_model.clone();
-    model.sequence += 1;
+    let before = app.workspace_model.clone();
+    let mut model = before.clone();
     let mut view = View::empty(scope.clone());
-    view.revision = 1;
     view.panes.push(pane);
     model.views.push(view);
-    drop(app.apply_workspace_model_update(ModelUpdate::SeedApplied {
-        scope: scope.clone(),
-        attempt: app.shared_views.seed_attempts[scope],
-        model,
-    }));
+    advance_views(&mut model, std::slice::from_ref(scope));
+    let request = seed_request(app, scope, app.shared_views.seed_attempts[scope]);
+    let receipt = seeded_view(request, &before, &model);
+    drop(app.apply_workspace_model_update(receipt));
 }
 
 #[test]
@@ -106,11 +103,11 @@ fn only_a_new_registry_retries_a_refused_seed_once() {
     let (mut app, scope, pane, rx) = seeding_window();
     let old_attempt = app.shared_views.seed_attempts[&scope];
     refuse(&mut app, &scope, "Old registry refusal");
-    drop(app.apply_workspace_model_update(ModelUpdate::Connected(app.workspace_model.clone())));
+    drop(app.apply_workspace_model_update(test_server::connected(app.workspace_model.clone())));
     assert_eq!(seeds_for(&rx, &scope), 0);
     let mut replacement = app.workspace_model.clone();
     replacement.identity = uuid::Uuid::new_v4();
-    drop(app.apply_workspace_model_update(ModelUpdate::Connected(replacement.clone())));
+    drop(app.apply_workspace_model_update(test_server::connected(replacement.clone())));
     assert_eq!(seeds_for(&rx, &scope), 1);
     assert!(app.refused_view_seeds_notice().is_some());
     assert!(!app.can_retry_view_seeds());
@@ -121,7 +118,7 @@ fn only_a_new_registry_retries_a_refused_seed_once() {
         error: "Late old refusal".into(),
     }));
     assert!(app.shared_views.seeding.contains(&scope));
-    drop(app.apply_workspace_model_update(ModelUpdate::Connected(replacement)));
+    drop(app.apply_workspace_model_update(test_server::connected(replacement)));
     assert_eq!(seeds_for(&rx, &scope), 0);
     succeed(&mut app, &scope, pane);
     assert!(app.refused_view_seeds_notice().is_none());
@@ -257,7 +254,9 @@ fn late_seed_receipts_cannot_settle_a_new_worktree_cleanup_seed() {
     app.workspace_model_tx = tx;
     app.publish_view_changes();
     let old_attempt = app.shared_views.seed_attempts[&scope];
-    assert_eq!(seeds_for(&rx, &scope), 1);
+    let request = std::iter::from_fn(|| rx.try_recv_request().ok())
+        .find(|request| request.seed_attempt == Some(old_attempt))
+        .expect("the old offer was queued");
     // Successful removal invalidates the old offer; a historical empty view
     // can still require a cleanup seed on the following persistence pass.
     app.forget_view_seed(&scope);
@@ -270,11 +269,8 @@ fn late_seed_receipts_cannot_settle_a_new_worktree_cleanup_seed() {
         attempt: old_attempt,
         error: "Late pre-deletion refusal".into(),
     }));
-    drop(app.apply_workspace_model_update(ModelUpdate::SeedApplied {
-        scope: scope.clone(),
-        attempt: old_attempt,
-        model: app.workspace_model.clone(),
-    }));
+    let receipt = seeded_view(request, &app.workspace_model, &app.workspace_model);
+    drop(app.apply_workspace_model_update(receipt));
     assert_eq!(app.shared_views.seed_attempts[&scope], current);
     assert!(app.shared_views.seeding.contains(&scope));
     assert!(!app.has_refused_view_seeds());

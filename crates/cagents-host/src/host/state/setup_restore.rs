@@ -65,47 +65,22 @@ mod tests {
     };
 
     fn isolated_fixture(name: &str) -> bool {
-        use crate::process::ProcessExecutor;
-        // Libtest omits the crate prefix included by module_path!.
-        let name = name
-            .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
-            .unwrap_or(name);
+        use crate::{host::fixture_test, process::CommandSpec};
+        let name = fixture_test::libtest_name(name);
         const MARKER: &str = "CAGENTS_SETUP_RESTORE_FIXTURE";
-        if std::env::var_os(MARKER).as_deref() == Some(std::ffi::OsStr::new(name)) {
+        if std::env::var(MARKER).as_deref() == Ok(name) {
             return false;
         }
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        for directory in ["home", "run", "config", "data", "cache"] {
-            crate::secure_file::prepare_private_directory(&root.path().join(directory)).unwrap();
-        }
-        let mut command = crate::process::CommandSpec::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"]);
-        for (key, _) in std::env::vars_os() {
-            command = command.env_remove(key);
-        }
-        command = command
+        let directory = fixture_test::root(".tmp", std::path::Path::new("/var/tmp"));
+        let root = directory.path();
+        let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
+        let command = fixture_test::retain_env(command, &[]);
+        let command = fixture_test::private_paths(command, root, &root.join("run"))
             .env(MARKER, name)
             .env("PATH", "/usr/bin:/bin")
             .env("SHELL", "/bin/sh")
-            .env("HOME", root.path().join("home"))
-            .env("XDG_RUNTIME_DIR", root.path().join("run"))
-            .env("XDG_CONFIG_HOME", root.path().join("config"))
-            .env("XDG_DATA_HOME", root.path().join("data"))
-            .env("XDG_CACHE_HOME", root.path().join("cache"));
-        command.timeout = Some(Duration::from_secs(45));
-        let output = crate::process::SystemProcessExecutor
-            .execute(&command, &crate::repository::CancellationToken::new())
-            .unwrap();
-        assert!(
-            output.success,
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed; 0 failed"),
-            "the isolated contract must actually execute: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+            .timeout(Duration::from_secs(45));
+        let output = fixture_test::run(&command);
         println!("{}", String::from_utf8_lossy(&output.stdout));
         true
     }

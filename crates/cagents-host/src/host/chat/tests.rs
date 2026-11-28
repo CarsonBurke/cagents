@@ -4,7 +4,9 @@ use crate::{
         Command, Event,
         protocol::{Adapter, ProcessSpec, Step},
     },
+    host::fixture_test,
     model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe},
+    process::CommandSpec,
 };
 use serde_json::{Value, json};
 
@@ -21,12 +23,12 @@ fn isolated_completion_wake_case(marker: &str) -> bool {
         );
         return false;
     }
-    let directory = tempfile::Builder::new().prefix("cw-").tempdir().unwrap();
-    let stdout_path = directory.path().join("stdout.log");
-    let stderr_path = directory.path().join("stderr.log");
-    let name = thread::current().name().unwrap().to_owned();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+    let directory = fixture_test::root("cw-", &std::env::temp_dir());
+    let root = directory.path();
+    let thread = thread::current();
+    let name = thread.name().unwrap();
+    let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
+    let command = fixture_test::private_paths(command, root, root)
         .env(marker, "1")
         .env(
             AUTH_PRESENT,
@@ -34,38 +36,17 @@ fn isolated_completion_wake_case(marker: &str) -> bool {
                 .is_some()
                 .to_string(),
         )
-        .env("XDG_RUNTIME_DIR", directory.path())
-        .env("XDG_DATA_HOME", directory.path().join("data"))
-        .env("XDG_CONFIG_HOME", directory.path().join("config"))
-        .env("XDG_CACHE_HOME", directory.path().join("cache"))
-        .env("HOME", directory.path().join("home"))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::fs::File::create(&stdout_path).unwrap())
-        .stderr(std::fs::File::create(&stderr_path).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            child.kill().unwrap();
-            break child.wait().unwrap();
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let stdout = std::fs::read_to_string(&stdout_path).unwrap();
-    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
-    print!("{stdout}");
-    eprint!("{stderr}");
-    if !status.success() {
+        .timeout(Duration::from_secs(60));
+    let output = fixture_test::run_logged(&command, root, "stdout.log", "stderr.log");
+    if !output.passed() {
         eprintln!(
             "saved completion-wake child logs: {}",
             directory.keep().display()
         );
     }
-    assert!(status.success(), "completion wake child failed");
+    output.assert_passed(&command);
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    eprint!("{}", String::from_utf8_lossy(&output.stderr));
     true
 }
 

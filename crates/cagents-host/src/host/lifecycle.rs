@@ -547,7 +547,7 @@ mod tests {
     };
     use std::{
         collections::BTreeMap,
-        fs::{self, File},
+        fs,
         io::Write,
         os::unix::fs::{MetadataExt, PermissionsExt, symlink},
         process::{Child, Command, Stdio},
@@ -560,44 +560,23 @@ mod tests {
         if std::env::var(CHILD).as_deref() == Ok(name.as_str()) {
             return false;
         }
-        let private = tempfile::Builder::new().prefix("lc-").tempdir().unwrap();
-        fs::set_permissions(private.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let output = private.path().join("child.log");
-        let log = File::create(&output).unwrap();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
-            .env(CHILD, &name)
-            .env("XDG_RUNTIME_DIR", private.path())
-            .env("TMPDIR", private.path())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap();
+        use crate::{host::fixture_test, process::CommandSpec};
+        let private = fixture_test::root("lc-", &std::env::temp_dir());
+        let command =
+            fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), &name)
+                .env(CHILD, &name)
+                .env("XDG_RUNTIME_DIR", private.path())
+                .env("TMPDIR", private.path())
+                .timeout(Duration::from_secs(40));
         // HOME and opaque caller authority remain inherited; only fixture paths
         // and this exact self-child selector change.
-        let deadline = Instant::now() + Duration::from_secs(40);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "lifecycle child timed out; evidence: {}",
-                    private.keep().display()
-                );
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
-        let output = fs::read_to_string(output).unwrap();
-        print!("{output}");
-        assert!(
-            status.success(),
-            "lifecycle child failed ({status}); evidence: {}",
-            private.keep().display()
-        );
-        assert!(output.contains(&name) && output.contains("1 passed; 0 failed"));
+        let output = fixture_test::run_logged(&command, private.path(), "stdout.log", "stderr.log");
+        if !output.passed() {
+            eprintln!("lifecycle child evidence: {}", private.keep().display());
+        }
+        output.assert_passed(&command);
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
         true
     }
 

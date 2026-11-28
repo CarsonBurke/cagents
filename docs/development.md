@@ -29,6 +29,14 @@ check Cargo's exit status before selecting an executable. The module is shipped
 beside the HOST test helper in gate installations and remote slots; isolated
 Python entry points explicitly import their own companion directory.
 
+The build gate, seeder, pruner, and development runner share
+`scripts/cargo_build_layout.py` for Cargo metadata and private build layouts.
+It reads legacy and per-unit layouts, including intermediates in a separate
+build directory. The gate installs it beside its other helpers and sends it
+with the remote agent so an idle slot can be trimmed before a checkout arrives.
+An unfamiliar layout leaves build freshness and seeding to Cargo. Retention
+callers still own their locks, age checks, and atomic renames.
+
 ## Tasks
 
 [mise](https://mise.jdx.dev/) tasks are the supported way to set up, run, check,

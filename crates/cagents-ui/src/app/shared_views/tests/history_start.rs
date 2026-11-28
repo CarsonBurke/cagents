@@ -459,20 +459,33 @@ fn echo(app: &mut Cagents, scope: &Scope, change: impl FnOnce(&mut Pane)) -> Tas
         .unwrap();
     let mut pane = Pane::from_card(card, None).unwrap();
     change(&mut pane);
-    let mut model = app.workspace_model.clone();
-    model.sequence += 1;
-    let view = model
+    let before = app.workspace_model.clone();
+    let mut model = before.clone();
+    let original = view_in(&before, scope).unwrap();
+    let mutation = match original.panes.iter().find(|current| current.id == pane.id) {
+        Some(before) => Change::Update {
+            before: before.clone(),
+            pane,
+        },
+        None => Change::Insert { pane, before: None },
+    };
+    let edit = change_view(
+        scope.clone(),
+        original.revision,
+        uuid::Uuid::new_v4(),
+        mutation.clone(),
+    );
+    model
         .views
         .iter_mut()
         .find(|view| &view.scope == scope)
+        .unwrap()
+        .apply(&mutation)
         .unwrap();
-    view.revision += 1;
-    view.panes = vec![pane];
-    app.apply_workspace_model_update(crate::app::workspace_model_sync::ModelUpdate::ViewApplied {
-        scope: scope.clone(),
-        operation: None,
-        model,
-    })
+    let scopes = std::slice::from_ref(scope);
+    advance_views(&mut model, scopes);
+    let update = observe_views(&before, &model, edit, view_effects(&before, &model, scopes));
+    app.apply_workspace_model_update(update)
 }
 
 #[test]

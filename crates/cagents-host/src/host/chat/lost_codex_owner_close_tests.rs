@@ -3,7 +3,11 @@
 //! it, and only then.
 use super::*;
 use crate::daemon::holder_registry::{self as registry, Kind, Record};
-use crate::model::{HostIncarnation, HostSessionId};
+use crate::{
+    host::fixture_test,
+    model::{HostIncarnation, HostSessionId},
+    process::CommandSpec,
+};
 use std::os::unix::fs::PermissionsExt;
 
 const MODE: &str = "CAGENTS_TEST_LOST_CODEX_OWNER_ROOT";
@@ -22,55 +26,19 @@ fn isolated(test: &str) -> Option<std::path::PathBuf> {
         crate::host::upgrade_inspect::wait_out_starting_processes_for_test();
         return Some(root);
     }
-    let directory = tempfile::tempdir().unwrap();
-    let runtime = directory.path().join("run");
-    crate::secure_file::prepare_private_directory(&runtime).unwrap();
-    let stdout = directory.path().join("child.stdout");
-    let stderr = directory.path().join("child.stderr");
-    struct OriginalChild(std::process::Child);
-    impl Drop for OriginalChild {
-        fn drop(&mut self) {
-            if let Ok(None) = self.0.try_wait() {
-                let _ = self.0.kill();
-            }
-            let _ = self.0.wait();
-        }
-    }
-    let mut child = OriginalChild(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                &format!("host::chat::lost_codex_owner_close_tests::{test}"),
-                "--color=never",
-            ])
-            .env(MODE, directory.path())
-            .env("HOME", directory.path())
-            .env("XDG_RUNTIME_DIR", &runtime)
-            .env("XDG_DATA_HOME", directory.path().join("data"))
-            .env("XDG_CONFIG_HOME", directory.path().join("config"))
-            .env("XDG_CACHE_HOME", directory.path().join("cache"))
-            .stdout(std::fs::File::create(&stdout).unwrap())
-            .stderr(std::fs::File::create(&stderr).unwrap())
-            .spawn()
-            .unwrap(),
+    let directory = fixture_test::root(".tmp", &std::env::temp_dir());
+    let root = directory.path();
+    let selector = format!("host::chat::lost_codex_owner_close_tests::{test}");
+    let command = fixture_test::exact(
+        CommandSpec::new(std::env::current_exe().unwrap()),
+        &selector,
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "lost owner fixture did not settle"
-        );
-        thread::sleep(Duration::from_millis(5));
-    };
-    let stdout = std::fs::read_to_string(stdout).unwrap();
-    assert!(
-        status.success() && stdout.contains("1 passed"),
-        "private lost owner fixture failed:\n{stdout}\n{}",
-        std::fs::read_to_string(stderr).unwrap()
-    );
+    let command = fixture_test::private_paths(command, root, &root.join("run"))
+        .env(MODE, root)
+        .env("HOME", root)
+        .timeout(Duration::from_secs(30));
+    fixture_test::run_logged(&command, root, "child.stdout", "child.stderr")
+        .assert_passed(&command);
     None
 }
 

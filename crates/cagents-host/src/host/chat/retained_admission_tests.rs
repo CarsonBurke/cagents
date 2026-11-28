@@ -1,7 +1,11 @@
 //! Admission regressions through the public host startup path. Every helper,
 //! provider and discovery endpoint belongs to this test's isolated subprocess.
 use super::*;
-use crate::daemon::holder_registry::{self as holders, Kind};
+use crate::{
+    daemon::holder_registry::{self as holders, Kind},
+    host::fixture_test,
+    process::CommandSpec,
+};
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
@@ -16,19 +20,8 @@ fn isolated(name: &str) -> Option<PathBuf> {
         ));
     }
     let named_resume = name.starts_with("named_claude_resume_");
-    let directory = if named_resume {
-        tempfile::Builder::new()
-            .prefix("updater1513-")
-            .tempdir_in("/var/tmp")
-            .unwrap()
-    } else {
-        tempfile::tempdir_in("/var/tmp").unwrap()
-    };
-    #[cfg(target_os = "macos")]
-    let canonical = directory.path().canonicalize().unwrap();
-    #[cfg(target_os = "macos")]
-    let root = canonical.as_path();
-    #[cfg(target_os = "linux")]
+    let prefix = if named_resume { "updater1513-" } else { ".tmp" };
+    let directory = fixture_test::root(prefix, Path::new("/var/tmp"));
     let root = directory.path();
     fs::write(root.join(".cagents-fixture-root"), "").unwrap();
     fs::create_dir(root.join("scripts")).unwrap();
@@ -37,18 +30,7 @@ fn isolated(name: &str) -> Option<PathBuf> {
         include_str!("../../../../../scripts/fixture_home.py"),
     )
     .unwrap();
-    // SDK fixtures and private helper authority require a private root;
-    // tempfile's directory mode can inherit a broader caller policy.
-    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
-    for child in [
-        "home/.claude",
-        "run",
-        "data",
-        "config",
-        "cache",
-        "bin",
-        "project",
-    ] {
+    for child in ["home/.claude", "bin", "project"] {
         fs::create_dir_all(root.join(child)).unwrap();
     }
     let claude_home = if named_resume {
@@ -61,63 +43,26 @@ fn isolated(name: &str) -> Option<PathBuf> {
     } else {
         root.join("home/.claude")
     };
-    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-    command
-        .args([
-            "--exact",
-            &format!("host::chat::retained_admission_tests::{name}"),
-            "--nocapture",
-        ])
-        .env_clear()
-        .envs(crate::retained_fixture::owner_env())
-        .envs(
-            std::env::var_os(crate::agent_execution::AUTHORITY_ENV)
-                .map(|authority| (crate::agent_execution::AUTHORITY_ENV, authority)),
-        )
+    let selector = format!("host::chat::retained_admission_tests::{name}");
+    let command = fixture_test::exact(
+        CommandSpec::new(std::env::current_exe().unwrap()),
+        &selector,
+    );
+    let command = fixture_test::retain_env(command, fixture_test::RETAINED_ENV);
+    let command = fixture_test::private_paths(command, root, &root.join("run"))
         .env(MODE, name)
         .env("CAGENTS_RETAINED_ACTOR_FIXTURE", "1")
         .env("CAGENTS_HOLDER_ROOT", root)
-        .env("HOME", root.join("home"))
         .env("CLAUDE_CONFIG_DIR", claude_home)
-        .env("XDG_RUNTIME_DIR", root.join("run"))
-        .env("XDG_DATA_HOME", root.join("data"))
-        .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .env(
             "PATH",
             format!("{}:/usr/bin:/bin", root.join("bin").display()),
-        );
-    if let Some(helper) = std::env::var_os("CAGENTS_TEST_RETAINED_ACTOR_HELPER") {
-        command.env("CAGENTS_TEST_RETAINED_ACTOR_HELPER", helper);
-    }
-    let stdout = root.join("test.stdout");
-    let stderr = root.join("test.stderr");
-    command
-        .stdout(fs::File::create(&stdout).unwrap())
-        .stderr(fs::File::create(&stderr).unwrap());
-    let mut child = command.spawn().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break Some(status);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            break None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
+        )
+        .timeout(Duration::from_secs(90));
+    let output = fixture_test::run_logged(&command, root, "test.stdout", "test.stderr");
     // Failed assertions or a hung child must not retain these private helpers.
     cleanup_discoveries(&root.join("run"));
-    let output = fs::read_to_string(stdout).unwrap();
-    assert!(
-        status.is_some_and(|status| status.success())
-            && output.contains("test result: ok. 1 passed"),
-        "isolated admission fixture failed, selected no test, or exceeded 90 seconds:\n{}\n{}",
-        output,
-        fs::read_to_string(stderr).unwrap()
-    );
+    output.assert_passed(&command);
     None
 }
 

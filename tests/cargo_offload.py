@@ -473,10 +473,14 @@ class Transport(unittest.TestCase):
             prefix = Path(scope.name, "sync.lock")
             transfer = textwrap.dedent("""
                 import os, signal
-                signal.signal(signal.SIGTERM, lambda *_: print("draining", flush=True))
+                # TERM can arrive as soon as the PID becomes readable. Wait
+                # synchronously so the drain receipt cannot interrupt its write.
+                termination = {signal.SIGTERM}
+                signal.pthread_sigmask(signal.SIG_BLOCK, termination)
                 print(os.getpid(), flush=True)
                 while True:
-                    signal.pause()
+                    signal.sigwait(termination)
+                    print("draining", flush=True)
             """)
             client = textwrap.dedent("""
                 import runpy, sys
@@ -941,7 +945,7 @@ class StandInHost(unittest.TestCase):
         (python_tools / "python3").symlink_to(Path(sys.executable).resolve())
         for name in ("build-host", "cargo-gate", "cargo-gate-command.py", "cargo-gate-rustc-guard",
                      "cargo-incremental-retry.py", "cargo-offload", "offload_client.py", "native_slots.py",
-                     "git_ancestry.py", "memory-capped"):
+                     "git_ancestry.py", "memory-capped", "cargo_build_layout.py"):
             shutil.copy2(ROOT / "scripts" / name, tools / name)
         (tools / "ssh").write_text(STAND_IN_SSH)
         (tools / "ssh").chmod(0o755)
@@ -3214,6 +3218,29 @@ class Trim(unittest.TestCase):
                          ["1a1a1a1a1a1a1a1a", "2b2b2b2b2b2b2b2b"])
         self.assertTrue(all((path / "fingerprint").is_dir() for path in evicted))
         self.assertGreater(moved, 0)
+
+    def test_unknown_profile_and_failed_fingerprint_rename_keep_outputs(self):
+        sweep = self.agent["sweep_dependencies"]
+        profile = self.slot / "src/target/debug"
+        fingerprint = profile / ".fingerprint/old-1a"
+        fingerprint.mkdir(parents=True)
+        output = profile / "deps/libold-1a.rlib"
+        output.parent.mkdir()
+        output.write_text("old")
+        os.utime(output, (100, 100))
+
+        unsupported = profile / "unknown-units"
+        unsupported.mkdir()
+        self.assertEqual(sweep(str(self.slot), 200), 0)
+        self.assertTrue(fingerprint.is_dir())
+        self.assertTrue(output.is_file())
+        unsupported.rmdir()
+
+        with patch.dict(sweep.__globals__, {"evict": unittest.mock.Mock(side_effect=OSError)}):
+            self.assertEqual(sweep(str(self.slot), 200), 0)
+            sweep.__globals__["evict"].assert_called_once_with(str(self.slot), fingerprint)
+        self.assertTrue(fingerprint.is_dir())
+        self.assertTrue(output.is_file())
 
     def test_a_removal_a_build_waits_for_does_not_wait_behind_an_idle_one(self):
         evicted = self.slot / "evicted"
