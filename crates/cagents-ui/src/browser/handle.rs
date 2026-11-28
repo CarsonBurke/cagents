@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::{Receiver, Sender};
 use url::Url;
 
 use super::{
@@ -18,6 +18,11 @@ use super::{
 };
 
 const COMMAND_CAPACITY: usize = 64;
+// Count dispatches, so mixed input cannot queue more engine work than a burst
+// of keys. Keep navigation and replies on their own budget.
+const INPUT_COMMAND_CAPACITY: usize = 64;
+// Give other cards and Servo wakeups a turn between batches.
+const KEY_BATCH_SIZE: usize = 32;
 const EVENT_CAPACITY: usize = 128;
 const CRITICAL_EVENT_RESERVE: usize = 8;
 static EVENT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -33,6 +38,7 @@ pub(crate) enum Command {
     Hibernate,
     Restore,
     Input(BrowserInput),
+    Keys(Vec<BrowserInput>),
     ClipboardText {
         id: DelegateRequestId,
         result: Result<String, String>,
@@ -41,7 +47,6 @@ pub(crate) enum Command {
         id: DelegateRequestId,
         paths: Option<Vec<PathBuf>>,
     },
-    Shutdown,
     WakeCoalesced,
 }
 
@@ -64,15 +69,9 @@ pub(crate) struct CoalescedCommands {
 
 #[derive(Debug)]
 pub(crate) struct CommandMailbox {
-    tx: Sender<Command>,
-    rx: Receiver<Command>,
-    coalesced: Mutex<CoalescedCommands>,
-    /// A [`Command::WakeCoalesced`] is queued or owed for the values in
-    /// `coalesced`, so a producer need not send another.
-    wake_pending: AtomicBool,
-    /// The wake `wake_pending` promises could not be queued because the queue
-    /// was full. [`Self::try_recv`] delivers it in place of a queued command.
-    wake_owed: AtomicBool,
+    ready_tx: Sender<()>,
+    ready_rx: Receiver<()>,
+    pending: Mutex<PendingCommands>,
     shutdown_requested: AtomicBool,
     /// Set by the engine once this card can never be serviced again: it was
     /// closed, or the engine thread unwound out from under it. Commands then
@@ -80,37 +79,84 @@ pub(crate) struct CommandMailbox {
     engine_gone: AtomicBool,
 }
 
+#[derive(Debug, Default)]
+struct PendingCommands {
+    // One FIFO keeps discrete input in order with clicks, navigation and the
+    // wake for coalesced state, even though they have separate capacity limits.
+    queue: VecDeque<Command>,
+    commands: usize,
+    inputs: usize,
+    coalesced: Option<CoalescedCommands>,
+}
+
 impl CommandMailbox {
     pub(crate) fn new() -> Arc<Self> {
-        let (tx, rx) = crossbeam_channel::bounded(COMMAND_CAPACITY);
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded(1);
         Arc::new(Self {
-            tx,
-            rx,
-            coalesced: Mutex::new(CoalescedCommands::default()),
-            wake_pending: AtomicBool::new(false),
-            wake_owed: AtomicBool::new(false),
+            ready_tx,
+            ready_rx,
+            pending: Mutex::new(PendingCommands::default()),
             shutdown_requested: AtomicBool::new(false),
             engine_gone: AtomicBool::new(false),
         })
     }
 
     /// What the engine selects on to learn that this card has work.
-    pub(crate) fn receiver(&self) -> &Receiver<Command> {
-        &self.rx
+    pub(crate) fn receiver(&self) -> &Receiver<()> {
+        &self.ready_rx
     }
 
-    /// The engine's next command for this card: an owed coalesced wake first,
-    /// then the queue.
     pub(crate) fn try_recv(&self) -> Option<Command> {
-        if self.wake_owed.swap(false, Ordering::AcqRel) {
-            return Some(Command::WakeCoalesced);
+        let mut pending = self.pending();
+        let command = pending.queue.pop_front();
+        match &command {
+            Some(Command::Keys(_) | Command::Input(_)) => pending.inputs -= 1,
+            Some(Command::WakeCoalesced) | None => {}
+            Some(_) => pending.commands -= 1,
         }
-        self.rx.try_recv().ok()
+        if pending.queue.is_empty() {
+            // Keep the receiver ready until the last command has been taken.
+            // Clearing and publishing readiness use the same queue lock.
+            let _ = self.ready_rx.try_recv();
+        }
+        command
     }
 
     pub(crate) fn send(&self, command: Command) -> Result<(), BrowserError> {
         self.check_live()?;
-        self.tx.try_send(command).map_err(map_send_error)
+        let mut pending = self.pending();
+        if pending.commands == COMMAND_CAPACITY {
+            return Err(BrowserError::CommandQueueFull);
+        }
+        pending.commands += 1;
+        self.enqueue(&mut pending, command);
+        Ok(())
+    }
+
+    fn send_input(&self, input: BrowserInput) -> Result<(), BrowserError> {
+        self.check_live()?;
+        let mut pending = self.pending();
+        let is_key = matches!(input, BrowserInput::Key { .. });
+        if is_key
+            && let Some(Command::Keys(keys)) = pending.queue.back_mut()
+            && keys.len() < KEY_BATCH_SIZE
+        {
+            keys.push(input);
+            return Ok(());
+        }
+        if pending.inputs == INPUT_COMMAND_CAPACITY {
+            drop(pending);
+            tracing::debug!("browser input queue is full; dropped an input event");
+            return Ok(());
+        }
+        pending.inputs += 1;
+        let command = if is_key {
+            Command::Keys(vec![input])
+        } else {
+            Command::Input(input)
+        };
+        self.enqueue(&mut pending, command);
+        Ok(())
     }
 
     pub(crate) fn update_coalesced(
@@ -118,75 +164,35 @@ impl CommandMailbox {
         update: impl FnOnce(&mut CoalescedCommands),
     ) -> Result<(), BrowserError> {
         self.check_live()?;
-        update(&mut self.coalesced());
-        if !self.wake_pending.swap(true, Ordering::AcqRel)
-            && let Err(error) = self.queue_wake()
-        {
-            self.wake_pending.store(false, Ordering::Release);
-            return Err(error);
+        let mut pending = self.pending();
+        if pending.coalesced.is_none() {
+            self.enqueue(&mut pending, Command::WakeCoalesced);
         }
+        update(
+            pending
+                .coalesced
+                .get_or_insert_with(CoalescedCommands::default),
+        );
         Ok(())
     }
 
     pub(crate) fn drain_coalesced(&self) -> CoalescedCommands {
-        let drained = std::mem::take(&mut *self.coalesced());
-        self.wake_pending.store(false, Ordering::Release);
-        self.wake_for_late_deposits();
-        drained
+        self.pending().coalesced.take().unwrap_or_default()
     }
 
-    /// A producer can race between the take and clearing `wake_pending`: it saw
-    /// the flag still set and sent nothing. Its values need another wake.
-    fn wake_for_late_deposits(&self) {
-        let has_more = {
-            let state = self.coalesced();
-            state.viewport.is_some()
-                || state.placement.is_some()
-                || state.scale_factor.is_some()
-                || state.residency.is_some()
-                || state.presented.is_some()
-                || state.focused.is_some()
-                || state.pointer_motion.is_some()
-                || state.wheel.is_some()
-                || state.touch_motion.is_some()
-        };
-        if has_more && !self.wake_pending.swap(true, Ordering::AcqRel) {
-            // Only disconnection fails, and then nothing is left to wake.
-            let _ = self.queue_wake();
-        }
-    }
-
-    /// Delivers the wake the caller just claimed through `wake_pending`.
-    ///
-    /// A full queue does not lose it: the wake is owed instead, and the engine
-    /// collects it through [`Self::try_recv`] while it works through the queued
-    /// commands. Dropping it would leave `wake_pending` set with nothing to
-    /// clear it, so every later update would skip its wake and the coalesced
-    /// pointer, focus, viewport and placement state would never be applied.
-    fn queue_wake(&self) -> Result<(), BrowserError> {
-        match self.tx.try_send(Command::WakeCoalesced) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => {
-                self.wake_owed.store(true, Ordering::Release);
-                // The engine may have emptied the queue between the failed send
-                // and that store, leaving no queued command to make it read
-                // the owed wake. Sending again settles it: success queues a
-                // wake (a duplicate drains nothing), and a full queue proves
-                // commands remain after the store for the engine to receive.
-                match self.tx.try_send(Command::WakeCoalesced) {
-                    Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
-                    Err(TrySendError::Disconnected(_)) => Err(BrowserError::ThreadStopped),
-                }
-            }
-            Err(TrySendError::Disconnected(_)) => Err(BrowserError::ThreadStopped),
+    fn enqueue(&self, pending: &mut PendingCommands, command: Command) {
+        let was_empty = pending.queue.is_empty();
+        pending.queue.push_back(command);
+        if was_empty {
+            let _ = self.ready_tx.try_send(());
         }
     }
 
     pub(crate) fn request_shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::Release);
-        // The flag is authoritative. This packet only shortens the engine's
-        // bounded select timeout when there is room in the command queue.
-        let _ = self.tx.try_send(Command::Shutdown);
+        // The engine checks the flag after every dispatch, including a wake
+        // with an empty queue.
+        let _ = self.ready_tx.try_send(());
     }
 
     pub(crate) fn shutdown_requested(&self) -> bool {
@@ -208,23 +214,12 @@ impl CommandMailbox {
         Ok(())
     }
 
-    /// Locks the coalescing slot, ignoring poisoning.
-    ///
-    /// The slot is a set of `Option`s that no panic can leave half-updated, and
-    /// one shared engine thread now services every card: treating a poisoned
-    /// lock as fatal would let one panicking producer escalate into a panic on
-    /// the engine thread, which would take every other card down with it.
-    fn coalesced(&self) -> std::sync::MutexGuard<'_, CoalescedCommands> {
-        self.coalesced
+    // Do not escalate a panicking producer into a failure of the engine that
+    // serves every card.
+    fn pending(&self) -> std::sync::MutexGuard<'_, PendingCommands> {
+        self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-fn map_send_error<T>(error: TrySendError<T>) -> BrowserError {
-    match error {
-        TrySendError::Full(_) => BrowserError::CommandQueueFull,
-        TrySendError::Disconnected(_) => BrowserError::ThreadStopped,
     }
 }
 
@@ -620,7 +615,7 @@ impl BrowserHandle {
             } => self
                 .mailbox
                 .update_coalesced(|commands| commands.touch_motion = Some(input)),
-            _ => self.mailbox.send(Command::Input(input)),
+            _ => self.mailbox.send_input(input),
         }
     }
 
@@ -724,11 +719,8 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert!(matches!(
-            mailbox.receiver().try_recv(),
-            Ok(Command::WakeCoalesced)
-        ));
-        assert!(mailbox.receiver().try_recv().is_err());
+        assert!(matches!(mailbox.try_recv(), Some(Command::WakeCoalesced)));
+        assert!(mailbox.try_recv().is_none());
         let commands = mailbox.drain_coalesced();
         assert_eq!(commands.viewport, Some(PhysicalViewport::new(1000, 1001)));
         assert!(matches!(
@@ -755,30 +747,26 @@ mod tests {
     }
 
     #[test]
-    fn a_replacement_wake_refused_by_a_full_queue_is_still_delivered() {
+    fn coalesced_updates_around_the_take_are_never_stranded() {
         let mailbox = CommandMailbox::new();
-        fill_queue(&mailbox);
-        // A producer deposited focus after the engine took the previous batch
-        // but before it cleared `wake_pending`, so the producer sent nothing
-        // and the engine's replacement wake is the only one. The queue is full.
-        mailbox.coalesced().focused = Some(true);
-        mailbox.wake_for_late_deposits();
-
-        let drained = engine_drain(&mailbox);
-        assert!(
-            drained
-                .iter()
-                .any(|commands| commands.focused == Some(true)),
-            "the deposited focus was never applied"
-        );
-
-        // Nothing is left claiming a wake, so the next update queues its own.
+        mailbox
+            .update_coalesced(|commands| commands.focused = Some(true))
+            .unwrap();
+        assert!(matches!(mailbox.try_recv(), Some(Command::WakeCoalesced)));
+        assert!(mailbox.receiver().is_empty());
+        // The engine has removed the wake but will still take its values.
         mailbox
             .update_coalesced(|commands| commands.focused = Some(false))
             .unwrap();
+        assert!(mailbox.receiver().is_empty());
+        assert_eq!(mailbox.drain_coalesced().focused, Some(false));
+        mailbox
+            .update_coalesced(|commands| commands.focused = Some(true))
+            .unwrap();
+        assert!(!mailbox.receiver().is_empty());
         let drained = engine_drain(&mailbox);
         assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].focused, Some(false));
+        assert_eq!(drained[0].focused, Some(true));
     }
 
     #[test]
@@ -787,7 +775,7 @@ mod tests {
         fill_queue(&mailbox);
         mailbox
             .update_coalesced(|commands| commands.viewport = Some(PhysicalViewport::new(640, 480)))
-            .expect("a full queue owes the wake instead of rejecting the update");
+            .unwrap();
 
         let drained = engine_drain(&mailbox);
         assert!(
@@ -796,6 +784,107 @@ mod tests {
                 .any(|commands| commands.viewport == Some(PhysicalViewport::new(640, 480))),
             "the viewport waited for a producer that never came"
         );
+    }
+
+    fn key_event(index: usize) -> BrowserInput {
+        BrowserInput::Key {
+            state: if index.is_multiple_of(2) {
+                super::super::ButtonState::Pressed
+            } else {
+                super::super::ButtonState::Released
+            },
+            key: (index / 2).to_string(),
+            code: "Unidentified".into(),
+            location: super::super::BrowserKeyLocation::Standard,
+            modifiers: super::super::BrowserModifiers::default(),
+            repeat: false,
+            composing: false,
+        }
+    }
+
+    #[test]
+    fn typing_burst_preserves_key_edges_and_command_order_with_a_full_command_queue() {
+        let handle = BrowserHandle::fixture();
+        fill_queue(&handle.mailbox);
+        let keys: Vec<_> = (0..COMMAND_CAPACITY * 3).map(key_event).collect();
+        let split = KEY_BATCH_SIZE + 2;
+        for key in &keys[..split] {
+            handle.input(key.clone()).unwrap();
+        }
+        handle.set_focused(false).unwrap();
+        handle.input(BrowserInput::MouseLeave).unwrap();
+        for key in &keys[split..] {
+            handle.input(key.clone()).unwrap();
+        }
+
+        for _ in 0..COMMAND_CAPACITY {
+            assert!(!handle.mailbox.receiver().is_empty());
+            assert!(matches!(handle.mailbox.try_recv(), Some(Command::Reload)));
+        }
+        let Some(Command::Keys(first)) = handle.mailbox.try_recv() else {
+            panic!("expected the first batch of keys");
+        };
+        assert_eq!(first, keys[..KEY_BATCH_SIZE]);
+        let Some(Command::Keys(second)) = handle.mailbox.try_recv() else {
+            panic!("expected the remaining keys before the focus update");
+        };
+        assert_eq!(second, keys[KEY_BATCH_SIZE..split]);
+        assert!(matches!(
+            handle.mailbox.try_recv(),
+            Some(Command::WakeCoalesced)
+        ));
+        assert_eq!(handle.mailbox.drain_coalesced().focused, Some(false));
+        assert!(matches!(
+            handle.mailbox.try_recv(),
+            Some(Command::Input(BrowserInput::MouseLeave))
+        ));
+
+        let mut tail = Vec::new();
+        while !handle.mailbox.receiver().is_empty() {
+            let Some(Command::Keys(batch)) = handle.mailbox.try_recv() else {
+                panic!("expected a batch of keys after the focus update and mouse event");
+            };
+            assert!(batch.len() <= KEY_BATCH_SIZE);
+            tail.extend(batch);
+        }
+        assert_eq!(tail, keys[split..]);
+    }
+
+    #[test]
+    fn excess_input_does_not_use_control_capacity_and_recovers_after_drain() {
+        let handle = BrowserHandle::fixture();
+        let key_capacity = INPUT_COMMAND_CAPACITY * KEY_BATCH_SIZE;
+        for index in 0..=key_capacity {
+            handle.input(key_event(index)).unwrap();
+        }
+        handle.back().unwrap();
+
+        let Some(Command::Keys(first)) = handle.mailbox.try_recv() else {
+            panic!("expected the first batch of keys");
+        };
+        let next = key_event(key_capacity + 1);
+        handle.input(next.clone()).unwrap();
+
+        let mut accepted = first;
+        loop {
+            match handle.mailbox.try_recv() {
+                Some(Command::Keys(keys)) => accepted.extend(keys),
+                Some(Command::Back) => break,
+                other => panic!("expected keys or Back, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            accepted,
+            (0..key_capacity).map(key_event).collect::<Vec<_>>()
+        );
+        let Some(Command::Keys(keys)) = handle.mailbox.try_recv() else {
+            panic!("expected the key queued after Back");
+        };
+        assert_eq!(keys, [next]);
+        assert!(handle.mailbox.receiver().is_empty());
+
+        handle.mailbox.mark_engine_gone();
+        assert_eq!(handle.input(key_event(0)), Err(BrowserError::ThreadStopped));
     }
 
     #[test]
@@ -816,10 +905,10 @@ mod tests {
                 .unwrap();
         }
         assert!(matches!(
-            handle.mailbox.receiver().try_recv(),
-            Ok(Command::WakeCoalesced)
+            handle.mailbox.try_recv(),
+            Some(Command::WakeCoalesced)
         ));
-        assert!(handle.mailbox.receiver().try_recv().is_err());
+        assert!(handle.mailbox.try_recv().is_none());
         assert_eq!(
             handle.mailbox.drain_coalesced().wheel,
             Some(BrowserInput::Wheel {
@@ -852,6 +941,7 @@ mod tests {
                 })
                 .unwrap();
         }
+        assert!(matches!(mailbox.try_recv(), Some(Command::WakeCoalesced)));
         let commands = mailbox.drain_coalesced();
         assert!(matches!(
             commands.wheel,
@@ -870,6 +960,16 @@ mod tests {
             mailbox.send(Command::Reload).unwrap();
         }
         mailbox.request_shutdown();
+        assert!(mailbox.shutdown_requested());
+    }
+
+    #[test]
+    fn shutdown_wakes_an_idle_engine() {
+        let mailbox = CommandMailbox::new();
+        assert!(mailbox.receiver().is_empty());
+        mailbox.request_shutdown();
+        assert!(!mailbox.receiver().is_empty());
+        assert!(mailbox.try_recv().is_none());
         assert!(mailbox.shutdown_requested());
     }
 
