@@ -2529,6 +2529,7 @@ impl Cagents {
             self.channel_ui.emptied.retain(|emptied| emptied.id != id);
         }
         let mut freed_utility = false;
+        let mut kept = false;
         for card in channel.cards {
             // A utility pane outlives the channel it was visiting: it leaves
             // with no channel, which every worktree strip shows, and opening
@@ -2584,6 +2585,12 @@ impl Cagents {
                 // finds nothing to start.
                 self.forget_reopening(card);
             } else {
+                if self
+                    .card_state(card)
+                    .is_some_and(|state| state.existence.is_open())
+                {
+                    kept |= self.keep_unsent_on_close(card);
+                }
                 self.chat_discard(card);
             }
             self.cards.remove(&card);
@@ -2591,6 +2598,9 @@ impl Cagents {
             if let Some(state) = self.card_state_mut(card) {
                 state.existence = super::project_ui::removed_existence("channel deleted by user");
             }
+        }
+        if kept {
+            self.report_kept_chat_work();
         }
         if retained_scope.is_some() {
             self.status = Some(TransientNotice::warning(
@@ -4851,6 +4861,10 @@ pub(in crate::app) mod tests {
     fn deleting_the_active_channel_retires_its_chats_and_lands_on_a_survivor() {
         let (mut app, doomed, survivor, conversation) = channel_with_a_conversation();
         assert_eq!(app.sidebar_model.projects[0].channels.len(), 2);
+        app.chat_ui = super::super::chat_ui::State::with_drafts(HashMap::from([(
+            conversation,
+            "Channel draft".to_owned(),
+        )]));
 
         // Asking is not doing: a channel holding a live conversation says what
         // it is about to close before it closes anything.
@@ -4887,6 +4901,10 @@ pub(in crate::app) mod tests {
         assert!(
             !chat.existence.is_open(),
             "a conversation that lived only in the channel goes with it"
+        );
+        assert_eq!(
+            app.persistent_workspace().kept_chat_drafts[&conversation].text,
+            "Channel draft"
         );
         assert_eq!(app.sidebar_model.projects[0].channels.len(), 1);
         assert_eq!(

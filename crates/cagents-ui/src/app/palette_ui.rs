@@ -1375,10 +1375,18 @@ impl Cagents {
             .iter()
             .position(|(card, _)| card.id == id)
         else {
-            return Task::none();
+            return self
+                .kept_chat_entry(id)
+                .map_or_else(Task::none, |entry| self.reopen_kept_chat(entry));
         };
         let scope = self.active_workspace_destination();
         let (card, saved_scope) = self.recently_closed[index].clone();
+        if let Some(entry) = self.kept_chat_entry(id)
+            && !crate::device::is_remote()
+            && !entry.session.launch.recipe.working_directory.is_dir()
+        {
+            return self.reopen_kept_chat(entry);
+        }
         // A conversation still stopping, or whose stop was refused, reopens
         // through its stop even before its provider named it.
         if let CardKind::Chat(session) = &card.kind
@@ -1438,6 +1446,40 @@ impl Cagents {
             self.abandon_empty_revival(retired, previous)
         });
         Task::batch([scope, reopened, abandoned])
+    }
+
+    fn can_reopen_kept_chat_here(
+        &self,
+        entry: &crate::persistence::SavedConversation,
+        scope: Option<WorkspaceDestination>,
+    ) -> bool {
+        if let Some(returned) = self.durable.kept_chat_drafts[&entry.card].returned_terminal
+            && self.durable.cards.iter().any(|card| {
+                card.existence.is_open()
+                    && matches!(&card.kind, CardKind::Terminal(terminal) if terminal.id == returned)
+            })
+        {
+            return false;
+        }
+        let directory = &entry.session.launch.recipe.working_directory;
+        if !crate::device::is_remote() && !directory.is_dir() {
+            return true;
+        }
+        use channel_ui::ClosedCardHome;
+        match self.closed_card_home(entry.card) {
+            Some(ClosedCardHome::Channel(id) | ClosedCardHome::Pending(id)) => {
+                scope == Some(WorkspaceDestination::Channel(id))
+            }
+            Some(ClosedCardHome::Retired(id)) => self.closed_channel_reopens_from(id, scope),
+            Some(ClosedCardHome::Strip) | None => {
+                self.active_workspace.as_deref().is_none_or(|path| {
+                    path == self
+                        .worktree_scope_for(directory)
+                        .as_deref()
+                        .unwrap_or(directory)
+                })
+            }
+        }
     }
 
     pub(super) fn run_workspace_command(
@@ -1522,14 +1564,29 @@ impl Cagents {
                 let scope = self.active_workspace_destination();
                 // The latest pane closed here, or in a channel that retired
                 // when it closed, which reopening brings back.
-                let Some(index) = self.recently_closed.iter().rposition(|(_, saved_scope)| {
+                let recent = self.recently_closed.iter().rfind(|(_, saved_scope)| {
                     *saved_scope == scope
                         || matches!(saved_scope, Some(WorkspaceDestination::Channel(id))
                             if self.closed_channel_reopens_from(*id, scope))
-                }) else {
-                    return Task::none();
-                };
-                self.reopen_closed_pane(self.recently_closed[index].0.id)
+                });
+                let candidate = recent
+                    .map(|(card, _)| match &card.kind {
+                        CardKind::Terminal(terminal) => self
+                            .terminal_return_draft(terminal.id, None)
+                            .filter(|origin| self.kept_chat_entry(*origin).is_some())
+                            .unwrap_or(card.id),
+                        _ => card.id,
+                    })
+                    .or_else(|| {
+                        self.durable
+                            .kept_chat_drafts
+                            .keys()
+                            .filter_map(|id| self.kept_chat_entry(*id))
+                            .filter(|entry| self.can_reopen_kept_chat_here(entry, scope))
+                            .max_by_key(|entry| (entry.updated_at_unix_ms, entry.card))
+                            .map(|entry| entry.card)
+                    });
+                candidate.map_or_else(Task::none, |card| self.reopen_closed_pane(card))
             }
             Command::FocusPane1
             | Command::FocusPane2

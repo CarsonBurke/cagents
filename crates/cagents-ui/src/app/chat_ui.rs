@@ -11425,15 +11425,7 @@ impl Cagents {
         if self.refuse_in_deleting_worktree(&working_directory) {
             return Task::none();
         }
-        let account = self.default_account_for_directory(provider, &working_directory);
-        let automatic = self.automatic_accounts_for_directory(provider, &working_directory);
-        let session = match fresh_chat_session(
-            provider,
-            TerminalId::new(),
-            working_directory.clone(),
-            &account,
-            automatic,
-        ) {
+        let session = match self.new_draft_session(provider, working_directory.clone()) {
             Ok(session) => session,
             Err(error) => {
                 self.status = Some(TransientNotice::error(error));
@@ -11451,6 +11443,22 @@ impl Cagents {
             scope,
             self.insert_chat_card_with_lifetime(session, None, ephemeral, None, None),
         ])
+    }
+
+    pub(super) fn new_draft_session(
+        &self,
+        provider: Provider,
+        working_directory: PathBuf,
+    ) -> Result<chat::Session, String> {
+        let account = self.default_account_for_directory(provider, &working_directory);
+        let automatic = self.automatic_accounts_for_directory(provider, &working_directory);
+        fresh_chat_session(
+            provider,
+            TerminalId::new(),
+            working_directory,
+            &account,
+            automatic,
+        )
     }
 
     /// Opens a card for the new conversation `session`, as a draft whose first
@@ -11877,9 +11885,11 @@ impl Cagents {
             }
         }
         saved.messages.truncate(chat::QueuedMessage::LIMIT);
-        let source = self.card_state(card).and_then(|card| match &card.kind {
-            CardKind::Chat(session) => Some(session.id),
-            _ => None,
+        let source = runtime.map(|runtime| runtime.session.id).or_else(|| {
+            self.card_state(card).and_then(|card| match &card.kind {
+                CardKind::Chat(session) => Some(session.id),
+                _ => None,
+            })
         });
         saved.restored = runtime
             .and_then(|runtime| runtime.restored_queue.as_ref())
@@ -12670,6 +12680,9 @@ impl Cagents {
     /// confirmed since the card was saved.
     fn chat_return_session(&self, card: CardId) -> Option<chat::Session> {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
+            return Some(runtime.return_session());
+        }
+        if let Some(runtime) = self.chat_ui.parked.get(&card) {
             return Some(runtime.return_session());
         }
         match self.card_state(card).map(|state| &state.kind) {
@@ -15588,6 +15601,14 @@ impl Cagents {
                     return Task::none();
                 }
                 if let Some(mut runtime) = self.chat_ui.parked.remove(&card) {
+                    if let Some(terminal) = runtime.session.terminal.as_ref()
+                        && let Some(origin) =
+                            self.terminal_return_draft(terminal.id, Some(&runtime.session))
+                    {
+                        Arc::make_mut(&mut self.durable)
+                            .kept_chat_drafts
+                            .remove(&origin);
+                    }
                     runtime.show(true);
                     runtime.refresh();
                     // Its labels missed whatever changed while it was parked.
@@ -15646,6 +15667,9 @@ impl Cagents {
                                 ));
                                 return Task::none();
                             }
+                            let terminal = terminal.id;
+                            let draft_from =
+                                self.reclaim_stopped_terminal_draft(card, terminal, &session);
                             let unrestricted = bypasses_approvals(&recipe);
                             let fresh = chat::Session {
                                 native_continuity: Default::default(),
@@ -15664,7 +15688,7 @@ impl Cagents {
                             } else {
                                 "This terminal's agent is not running, so a new conversation was opened beside it."
                             }));
-                            return self.insert_chat_card(fresh, Some(card), Some(card));
+                            return self.insert_chat_card(fresh, Some(card), draft_from);
                         }
                         // The daemon reattaches its exact managed thread automatically.
                         // Unmanaged terminals are never matched by directory or recency.
@@ -16158,6 +16182,7 @@ impl Cagents {
                         let completed = self.take_completed_chat_queues(target, &session);
                         let completed_here = completed.iter().any(|receipt| receipt.current);
                         let snapshot = handle.snapshot();
+                        self.reclaim_terminal_return_draft(target.card, &attempt.session, &session);
                         // A saved proof names the daemon that hosted the
                         // conversation. Another daemon started its provider
                         // afresh, with none of the queue the last one held.
@@ -16917,6 +16942,11 @@ impl Cagents {
                         self.publish_observed_channel_name(target, name, source);
                     }
                     if queue_changed {
+                        if let Some(CardKind::Terminal(terminal)) =
+                            self.card_state(target.card).map(|state| &state.kind)
+                        {
+                            self.keep_chat_on_terminal_return(target.card, terminal.id, None);
+                        }
                         self.persist();
                     }
                     return self.observe_update_resume_advance(target.card);
@@ -19917,6 +19947,10 @@ impl Cagents {
                 }
                 let session = runtime.session.clone();
                 self.commit_chat_session(target.card, session);
+                let kept = self.keep_chat_on_terminal_return(target.card, terminal.id, None);
+                if !preserve {
+                    self.stash_unsent_chat(target.card);
+                }
                 if preserve
                     && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card)
                 {
@@ -19933,6 +19967,11 @@ impl Cagents {
                 // the transition receipt independently of this UI attachment.
                 let task = self.finish_chat_terminal_handoff(target.card, terminal);
                 self.chat_forget(target.card);
+                if kept && !close {
+                    self.report_notice(TransientNotice::success(
+                        "Unsent chat work kept. Switch back to chat or use Resume conversation after closing the terminal.",
+                    ));
+                }
                 return if close {
                     // Called rather than sent: a message could be dropped by a
                     // modal opened meanwhile, losing the close the user asked for.
@@ -20015,7 +20054,11 @@ impl Cagents {
                     // A chat parked behind its source terminal: the actor is
                     // closed or unreachable either way, and the card is that
                     // terminal now, so its own close takes over from here.
+                    self.keep_unsent_on_close(target.card);
                     self.chat_ui.parked.remove(&target.card);
+                    // The terminal's close can still be refused. The chat
+                    // that just stopped already has its own saved draft.
+                    self.persist();
                     self.observe_agent_activity_for_card(target.card, None);
                     if let Err(error) = result {
                         self.status = Some(TransientNotice::warning(format!(

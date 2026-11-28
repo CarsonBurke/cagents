@@ -9054,7 +9054,24 @@ mod tests {
             StateStore::open(directory.path().join("closed.sqlite3"), boot_id.clone()).unwrap();
         let mut workspace = workspace_with_terminal(&boot_id);
         let closed = CardId::new();
+        let CardKind::Terminal(terminal) = &workspace.cards[0].kind else {
+            unreachable!();
+        };
+        let returned_terminal = terminal.id;
+        let (_, source) = agent_workspace(crate::agent::Provider::Claude);
         let now = now_unix_ms();
+        workspace.cards.push(CardState {
+            id: closed,
+            kind: CardKind::Chat(source.clone()),
+            existence: Existence::Closed {
+                tombstone: crate::model::Tombstone {
+                    closed_at_unix_ms: now,
+                    operation_id: None,
+                    reason: None,
+                },
+            },
+            ..workspace.cards[0].clone()
+        });
         let draft = |text: &str, at: i64| KeptChatDraft {
             text: text.into(),
             attachments: Vec::new(),
@@ -9070,10 +9087,13 @@ mod tests {
             sending: true,
             sent_after: SentAfter::Same("user-1".into()),
             closed_at_unix_ms: at,
+            returned_terminal: None,
         };
-        workspace
-            .kept_chat_drafts
-            .insert(closed, draft("unsent", now));
+        let returned = KeptChatDraft {
+            returned_terminal: Some(returned_terminal),
+            ..draft("unsent", now)
+        };
+        workspace.kept_chat_drafts.insert(closed, returned.clone());
         for index in 0..KeptChatDraft::LIMIT {
             workspace
                 .kept_chat_drafts
@@ -9088,7 +9108,11 @@ mod tests {
         lane.save(&store, &workspace).unwrap();
         let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
         assert_eq!(restored.kept_chat_drafts.len(), KeptChatDraft::LIMIT);
-        assert_eq!(restored.kept_chat_drafts[&closed], draft("unsent", now));
+        assert_eq!(restored.kept_chat_drafts[&closed], returned);
+        let saved = store.saved_conversations().unwrap();
+        assert_eq!(saved[0].card, closed);
+        assert_eq!(saved[0].session, source);
+        assert!(!saved[0].open);
         assert!(
             !restored.kept_chat_drafts.contains_key(&expired),
             "a draft past its retention is not kept"
