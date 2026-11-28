@@ -285,8 +285,11 @@ class InstallerCoordinator(unittest.TestCase):
         self.executable(self.tools / "cagentsd", '#!/bin/sh\nexit 96\n')
         # The real user manager must never see a fixture's boot unit.
         self.systemctl_calls = self.directory / "systemctl-calls"
-        self.executable(self.tools / "systemctl",
-                        f'#!/bin/sh\nprintf "%s\\n" "$*" >> \'{self.systemctl_calls}\'\n')
+        self.executable(
+            self.tools / "systemctl",
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> \'{self.systemctl_calls}\'\n'
+            'if [ "$2" = show ]; then printf "%s\\n" "${FIXTURE_SYSTEMD_FRAGMENT-}"; fi\n',
+        )
         self.payload = self.directory / TOP
         self.python(self.payload / "bin/cagents", COORDINATOR)
         self.python(self.payload / "bin/cagentsd", "SOURCE = 'candidate'\n" + INSPECTOR)
@@ -1842,14 +1845,48 @@ exec /usr/bin/rm "$@"
             with self.subTest(uninstaller=uninstaller):
                 self.install_serving()
                 unit, wants = self.boot_unit(self.BOOT_UNIT_HEADER)
-                result = self.uninstall(uninstaller)
+                result = self.uninstall(uninstaller, environment=dict(
+                    self.environment, FIXTURE_SYSTEMD_FRAGMENT=str(unit)))
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse(unit.exists())
                 self.assertFalse(wants.is_symlink())
                 self.assertEqual(self.systemctl_calls.read_text().splitlines(),
-                                 [f"--user disable {self.BOOT_UNIT}", "--user daemon-reload"])
+                                 [f"--user show --property=FragmentPath --value {self.BOOT_UNIT}",
+                                  "--user daemon-reload"])
                 self.systemctl_calls.unlink()
                 self.calls.unlink()
+
+    def test_uninstall_keeps_a_managers_unit_from_a_different_config_root(self):
+        foreign = self.directory / "manager config/systemd/user" / self.BOOT_UNIT
+        self.write(foreign, "# Foreign\n[Service]\nType=oneshot\n")
+        for uninstaller in self.UNINSTALLERS:
+            for link_kind in ("owned", "foreign", "trailing newline"):
+                with self.subTest(uninstaller=uninstaller, link_kind=link_kind):
+                    self.install_serving()
+                    unit, wants = self.boot_unit(self.BOOT_UNIT_HEADER)
+                    wants.unlink()
+                    if link_kind == "owned":
+                        target = Path("..") / self.BOOT_UNIT
+                    elif link_kind == "trailing newline":
+                        target = unit.with_name(unit.name + "\n")
+                        self.write(target, "# Other unit\n")
+                    else:
+                        target = foreign
+                    wants.symlink_to(target)
+                    result = self.uninstall(uninstaller, environment=dict(
+                        self.environment, FIXTURE_SYSTEMD_FRAGMENT=str(foreign)))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertTrue(foreign.is_file())
+                    self.assertFalse(unit.exists())
+                    if link_kind == "owned":
+                        self.assertFalse(wants.is_symlink())
+                    else:
+                        self.assertEqual(wants.readlink(), target)
+                        wants.unlink()
+                    self.assertEqual(self.systemctl_calls.read_text().splitlines(),
+                                     [f"--user show --property=FragmentPath --value {self.BOOT_UNIT}"])
+                    self.systemctl_calls.unlink()
+                    self.calls.unlink()
 
     def test_uninstall_keeps_a_boot_unit_someone_else_wrote(self):
         for uninstaller in self.UNINSTALLERS:

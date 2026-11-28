@@ -340,11 +340,30 @@ remove_boot_unit() {
     [ -f "$unit" ] && [ ! -L "$unit" ] || return 0
     [ "$(sed -n '1{p;q;}' "$unit")" = '# Installed by `cagents daemon boot enable`; `cagents daemon boot disable` removes it.' ] \
         || return 0
-    if command -v systemctl >/dev/null 2>&1; then
-        systemctl --user disable dev.cagents.Cagents.Daemon.service >/dev/null 2>&1 || :
+    unit_name=${unit##*/}
+    # Keep trailing newlines in paths during command substitution.
+    local_fragment=$(readlink -f -- "$unit" && printf .) || return 0
+    reload_user_manager=false
+    if fragment=$(systemctl --user show --property=FragmentPath --value "$unit_name" 2>/dev/null && printf .); then
+        newline='
+'
+        fragment=${fragment%"$newline."}
+        case $fragment in
+            /*)
+                if [ "$(readlink -f -- "$fragment" && printf .)" = "$local_fragment" ]; then
+                    reload_user_manager=true
+                fi
+                ;;
+        esac
     fi
-    rm -f "$unit" "$CONFIG_HOME/systemd/user/default.target.wants/dev.cagents.Cagents.Daemon.service"
-    if command -v systemctl >/dev/null 2>&1; then
+    # A name-only disable can remove unrelated links with the same name.
+    # The generated unit owns only its link from default.target.
+    wants=$CONFIG_HOME/systemd/user/default.target.wants/$unit_name
+    if [ -L "$wants" ] && [ "$(readlink -f -- "$wants" && printf .)" = "$local_fragment" ]; then
+        rm -f "$wants"
+    fi
+    rm -f "$unit"
+    if [ "$reload_user_manager" = true ]; then
         systemctl --user daemon-reload >/dev/null 2>&1 || :
     fi
 }
