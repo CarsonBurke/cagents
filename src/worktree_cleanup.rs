@@ -486,13 +486,15 @@ fn lock_path(runtime: &Path, directory: &Path) -> io::Result<PathBuf> {
 }
 
 fn acquire(runtime: &Path, directory: &Path, exclusive: bool) -> io::Result<Protection> {
+    acquire_with_directory_pin(runtime, directory, exclusive, pin_directory)
+}
+
+fn pin_directory(path: &Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    acquire_with_directory_pin(runtime, directory, exclusive, |path| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-    })
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
 }
 
 fn worktree_ancestors(directory: &Path) -> impl Iterator<Item = io::Result<&Path>> {
@@ -509,7 +511,7 @@ fn acquire_with_directory_pin(
     runtime: &Path,
     directory: &Path,
     exclusive: bool,
-    pin: impl Fn(&Path) -> io::Result<std::fs::File>,
+    mut pin: impl FnMut(&Path) -> io::Result<std::fs::File>,
 ) -> io::Result<Protection> {
     use std::os::unix::fs::MetadataExt;
     // A removal names the checkout by the physical path Git registered, and
@@ -714,30 +716,67 @@ pub struct WindowProtections {
 #[cfg(feature = "ui")]
 #[derive(Debug)]
 pub struct InitialWindowProtection {
-    leases: BTreeMap<PathBuf, Protection>,
+    leases: BTreeMap<PathBuf, PreparedWindowLease>,
+}
+
+#[cfg(feature = "ui")]
+#[derive(Debug)]
+struct PreparedWindowLease {
+    lease: Protection,
+    roots: Vec<PathBuf>,
+}
+
+#[cfg(feature = "ui")]
+impl PreparedWindowLease {
+    fn covers_current_roots(&self, root: &crate::fs_safety::Root) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let directory = self.lease.directory();
+        let mut required = std::iter::once(Ok(directory)).chain(worktree_ancestors(directory));
+        // Capture used the same order as acquisition, one descriptor per root.
+        for (expected, pinned) in self.roots.iter().zip(&self.lease._directories) {
+            if required.next().transpose()? != Some(expected.as_path()) {
+                return Ok(false);
+            }
+            let Ok(relative) = expected.strip_prefix("/") else {
+                return Ok(false);
+            };
+            let Ok(named) = crate::fs_safety::open_directory_beneath(root, relative) else {
+                return Ok(false);
+            };
+            let pinned = pinned.metadata()?;
+            let named = named.metadata()?;
+            if (pinned.dev(), pinned.ino()) != (named.dev(), named.ino()) {
+                return Ok(false);
+            }
+        }
+        Ok(required.next().transpose()?.is_none())
+    }
 }
 
 #[cfg(feature = "ui")]
 impl InitialWindowProtection {
     pub fn read(paths: BTreeSet<PathBuf>) -> Option<Self> {
-        Self::read_with(paths, |path| {
-            protect(path)?.ok_or_else(|| io::Error::other("window protection unavailable"))
-        })
+        if crate::device::selected().is_some() {
+            return None;
+        }
+        Self::read_in_runtime(paths, &crate::instance::runtime_directory().ok()?)
     }
 
-    fn read_with(
-        paths: BTreeSet<PathBuf>,
-        mut protect: impl FnMut(&Path) -> io::Result<Protection>,
-    ) -> Option<Self> {
+    fn read_in_runtime(paths: BTreeSet<PathBuf>, runtime: &Path) -> Option<Self> {
         let mut leases = BTreeMap::new();
         for path in paths {
-            let lease = protect(&path).ok()?;
-            // The handoff covers physical scopes without Git ancestors.
-            // The ordinary pass resolves aliases and nested checkouts anew.
-            if lease.directory() != path || lease._directories.len() != 1 {
+            let mut roots = Vec::new();
+            let lease = acquire_with_directory_pin(runtime, &path, false, |root| {
+                roots.push(root.to_owned());
+                pin_directory(root)
+            })
+            .ok()?;
+            // Aliases need the ordinary synchronous pass because their
+            // spelling is not covered by the physical pathname lease.
+            if lease.directory() != path {
                 return None;
             }
-            leases.insert(path, lease);
+            leases.insert(path, PreparedWindowLease { lease, roots });
         }
         Some(Self { leases })
     }
@@ -812,27 +851,14 @@ impl WindowProtections {
         InitialWindowProtection { mut leases }: InitialWindowProtection,
         ready: impl FnOnce() -> io::Result<crate::instance::OwnedLock>,
     ) -> io::Result<bool> {
-        use std::os::unix::fs::MetadataExt;
         // Explicit admission may have added its own guards while the worker
         // ran. Let the ordinary sync reconcile that state.
         if !self.directories.is_empty() {
             return Ok(false);
         }
         let root = crate::fs_safety::Root::open_local(Path::new("/"))?;
-        for (path, lease) in &leases {
-            let Ok(relative) = path.strip_prefix("/") else {
-                return Ok(false);
-            };
-            let Ok(named) = crate::fs_safety::open_directory_beneath(&root, relative) else {
-                return Ok(false);
-            };
-            let pinned = lease._directories[0].metadata()?;
-            let named = named.metadata()?;
-            // A new Git marker can require a parent lease even when the
-            // original directory is unchanged.
-            if (pinned.dev(), pinned.ino()) != (named.dev(), named.ino())
-                || worktree_ancestors(path).next().transpose()?.is_some()
-            {
+        for lease in leases.values() {
+            if !lease.covers_current_roots(&root)? {
                 return Ok(false);
             }
         }
@@ -844,6 +870,7 @@ impl WindowProtections {
             |path| {
                 leases
                     .remove(path)
+                    .map(|prepared| prepared.lease)
                     .ok_or_else(|| io::Error::other("directory lease was not prepared"))
             },
             ready,
@@ -987,11 +1014,13 @@ mod tests {
         std::fs::create_dir(&runtime).unwrap();
         std::fs::create_dir(&worktree).unwrap();
         let worktree = worktree.canonicalize().unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../metadata\n").unwrap();
+        let nested = worktree.join("nested");
+        std::fs::create_dir(&nested).unwrap();
         let marker = runtime.join("window-ready.lock");
-        let read = InitialWindowProtection::read_with(BTreeSet::from([worktree.clone()]), |path| {
-            acquire(&runtime, path, false)
-        })
-        .unwrap();
+        let read =
+            InitialWindowProtection::read_in_runtime(BTreeSet::from([nested.clone()]), &runtime)
+                .unwrap();
         assert!(!marker.exists());
         assert!(
             acquire(&runtime, &worktree, true)
@@ -1001,7 +1030,7 @@ mod tests {
         let ready = || crate::instance::owned_lock(&marker, libc::LOCK_EX | libc::LOCK_NB);
         let mut protection = WindowProtections::default();
         assert!(protection.install_initial_sync_with(read, ready).unwrap());
-        assert!(protection.protects_path(&worktree, &worktree));
+        assert!(protection.protects_path(&nested, &nested));
         assert!(ready().is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock));
         assert!(
             acquire(&runtime, &worktree, true)
@@ -1019,9 +1048,8 @@ mod tests {
         let alias = fixture.path().join("alias");
         std::fs::create_dir(&worktree).unwrap();
         std::os::unix::fs::symlink(&worktree, &alias).unwrap();
-        let read = InitialWindowProtection::read_with(BTreeSet::from([alias]), |path| {
-            acquire(fixture.path(), path, false)
-        });
+        let read =
+            InitialWindowProtection::read_in_runtime(BTreeSet::from([alias]), fixture.path());
         assert!(read.is_none());
     }
 
@@ -1035,11 +1063,11 @@ mod tests {
             let renamed = runtime.join("renamed");
             let worktree = parent.join("worktree");
             std::fs::create_dir_all(&worktree).unwrap();
-            let read =
-                InitialWindowProtection::read_with(BTreeSet::from([worktree.clone()]), |path| {
-                    acquire(&runtime, path, false)
-                })
-                .unwrap();
+            let read = InitialWindowProtection::read_in_runtime(
+                BTreeSet::from([worktree.clone()]),
+                &runtime,
+            )
+            .unwrap();
             std::fs::rename(&parent, &renamed).unwrap();
             if redirect {
                 // The endpoint still has the same inode. The physical
@@ -1069,10 +1097,9 @@ mod tests {
         let worktree = runtime.join("worktree");
         let nested = worktree.join("nested");
         std::fs::create_dir_all(&nested).unwrap();
-        let read = InitialWindowProtection::read_with(BTreeSet::from([nested.clone()]), |path| {
-            acquire(&runtime, path, false)
-        })
-        .unwrap();
+        let read =
+            InitialWindowProtection::read_in_runtime(BTreeSet::from([nested.clone()]), &runtime)
+                .unwrap();
         std::fs::write(worktree.join(".git"), "gitdir: ../metadata\n").unwrap();
 
         let mut protection = WindowProtections::default();
