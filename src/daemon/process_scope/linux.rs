@@ -7,7 +7,7 @@ use std::{
         unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     },
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -520,24 +520,44 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+fn wait_for_scope_reply(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    // The caller owns the wait status until reaping, so the pidfd can pin
+    // even a busctl that exited before we got here.
+    if let Ok(true) =
+        crate::pinned_process::PinnedProcess::open_unreaped(child.id()).and_then(|process| {
+            process.wait_for_exit(deadline.saturating_duration_since(Instant::now()))
+        })
+    {
+        return child.wait().map(Some);
+    }
+    // At the deadline, still take a reply that already arrived. Keep the
+    // bounded fallback for a kernel or sandbox that cannot wait on a pidfd.
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        thread::sleep(POLL.min(remaining));
+    }
+}
+
 fn enroll_with(
     mut command: Command,
     unit: &str,
     timeout: Duration,
     mut membership: impl FnMut() -> io::Result<String>,
 ) -> io::Result<String> {
-    let started = Instant::now();
+    let deadline = Instant::now() + timeout;
     // Held until this function's final wait. A retained actor's orphan sweep
     // must not consume the status this scope request is waiting for.
     let (mut child, _registration) = crate::daemon::adopted_orphans::spawn_owned(&mut command)?;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                return Err(io::Error::other(Refused(status)));
-            }
-            break;
-        }
-        if started.elapsed() >= timeout {
+    match wait_for_scope_reply(&mut child, deadline)? {
+        Some(status) if status.success() => {}
+        Some(status) => return Err(io::Error::other(Refused(status))),
+        None => {
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::Error::new(
@@ -545,7 +565,6 @@ fn enroll_with(
                 "user scope request timed out",
             ));
         }
-        thread::sleep(POLL.min(timeout.saturating_sub(started.elapsed())));
     }
     // StartTransientUnit acknowledges a queued job, not completed migration.
     // Verify the exact unique unit before any provider can inherit this scope.
@@ -554,13 +573,14 @@ fn enroll_with(
         if current.rsplit('/').next() == Some(unit) {
             return Ok(current);
         }
-        if started.elapsed() >= timeout {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "user scope membership was not confirmed",
             ));
         }
-        thread::sleep(POLL.min(timeout.saturating_sub(started.elapsed())));
+        thread::sleep(POLL.min(remaining));
     }
 }
 
@@ -1074,6 +1094,19 @@ pub(crate) mod tests {
         )
         .map(drop)
     }
+
+    #[test]
+    fn scope_reply_already_waiting_at_the_deadline_keeps_its_status() {
+        let (mut child, _registration) =
+            crate::daemon::adopted_orphans::spawn_owned(&mut Command::new("/bin/false")).unwrap();
+        let process = crate::pinned_process::PinnedProcess::open_unreaped(child.id()).unwrap();
+        assert!(process.wait_for_exit(Duration::from_secs(3)).unwrap());
+        let status = wait_for_scope_reply(&mut child, Instant::now())
+            .unwrap()
+            .expect("the exited child already has a reply");
+        assert_eq!(status.code(), Some(1));
+    }
+
     #[test]
     fn successful_request_requires_exact_confirmed_membership() {
         let error = enroll_with(

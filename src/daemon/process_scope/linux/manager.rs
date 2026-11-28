@@ -15,7 +15,7 @@ use std::{
 
 use serde_json::Value;
 
-use super::{POLL, Refused, manager_runtime, workload::cgroup_path};
+use super::{POLL, Refused, manager_runtime, wait_for_scope_reply, workload::cgroup_path};
 
 /// Bounds each per-unit call of a collection, and settling a request given
 /// up on.
@@ -51,11 +51,9 @@ fn busctl(arguments: &[&str], deadline: Instant) -> io::Result<Vec<Value>> {
         let mut output = String::new();
         stdout.read_to_string(&mut output).map(|_| output)
     });
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
+    let status = match wait_for_scope_reply(&mut child, deadline)? {
+        Some(status) => status,
+        None => {
             let _ = child.kill();
             let _ = child.wait();
             let _ = reader.join();
@@ -64,7 +62,6 @@ fn busctl(arguments: &[&str], deadline: Instant) -> io::Result<Vec<Value>> {
                 "user manager call timed out",
             ));
         }
-        thread::sleep(POLL);
     };
     let output = reader
         .join()
