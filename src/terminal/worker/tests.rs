@@ -4315,7 +4315,12 @@ fn transcript_writer_continues_after_a_literal_marker_below_the_cap() {
     let terminal = TerminalId::new();
     let writer = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
     writer.send(b"before\n".to_vec()).unwrap();
-    writer.send(TRANSCRIPT_TRUNCATED_MARKER.to_vec()).unwrap();
+    let (first, last) = TRANSCRIPT_TRUNCATED_MARKER.split_at(12);
+    writer.send(first.to_vec()).unwrap();
+    writer.finish();
+
+    let writer = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
+    writer.send(last.to_vec()).unwrap();
     writer.finish();
 
     let reopened = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
@@ -4349,7 +4354,7 @@ fn transcript_writer_persists_an_early_cap_on_reopen() {
 }
 
 #[test]
-fn transcript_writer_migrates_an_early_legacy_cap() {
+fn transcript_writer_preserves_an_early_legacy_cap() {
     let root = tempdir().unwrap();
     let path = root.path().join("terminal.log");
     let capped = [b"before\n", TRANSCRIPT_TRUNCATED_MARKER].concat();
@@ -4360,15 +4365,80 @@ fn transcript_writer_migrates_an_early_legacy_cap() {
     writer.send(b"discarded".to_vec()).unwrap();
     writer.finish();
     assert_eq!(fs::read(&path).unwrap(), capped);
+}
+
+#[test]
+fn transcript_writer_keeps_a_fallback_cap_after_a_literal_marker() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("terminal.log");
+    let terminal = TerminalId::new();
+    let (saving, cap_save_started) = crossbeam_channel::bounded(1);
+    let (release, resume_save) = crossbeam_channel::bounded(1);
+    let writer = TranscriptWriter::start_with_cap_save(path.clone(), terminal, 8, 256, move |_| {
+        saving.send(()).unwrap();
+        resume_save.recv_timeout(Duration::from_secs(5)).unwrap();
+        Err(std::io::Error::from_raw_os_error(libc::ENOSPC))
+    })
+    .unwrap();
+    writer.send(TRANSCRIPT_TRUNCATED_MARKER.to_vec()).unwrap();
+    writer.send(vec![b'x'; 256]).unwrap();
+    cap_save_started
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+
+    // A different terminal ID cannot take over the inode while the cap
+    // is being persisted and the log still ends in the literal marker.
+    assert!(TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 256).is_err());
+    release.send(()).unwrap();
+    writer.finish();
+
+    let saved = TRANSCRIPT_TRUNCATED_MARKER.repeat(2);
+    assert_eq!(fs::read(&path).unwrap(), saved);
     assert_eq!(
         crate::fs_safety::read_attribute_with_limit(
-            &File::open(path).unwrap(),
+            &File::open(&path).unwrap(),
             TRANSCRIPT_CAP_ATTRIBUTE,
-            1
+            8
         )
         .unwrap()
         .as_deref(),
-        Some(TRANSCRIPT_CAPPED)
+        Some((TRANSCRIPT_MARKER_LEN as u64).to_le_bytes().as_slice())
+    );
+    let reopened = TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 256).unwrap();
+    assert!(!reopened.accepts());
+    reopened.send(b"discarded".to_vec()).unwrap();
+    reopened.finish();
+    assert_eq!(fs::read(&path).unwrap(), saved);
+}
+
+#[test]
+fn transcript_writer_uses_the_marker_when_attributes_are_unsupported() {
+    for errno in [libc::ENOTSUP, libc::EOPNOTSUPP] {
+        assert!(transcript_attributes_unsupported(
+            &std::io::Error::from_raw_os_error(errno)
+        ));
+    }
+    assert!(!transcript_attributes_unsupported(
+        &std::io::Error::from_raw_os_error(libc::ENOSPC)
+    ));
+
+    let root = tempdir().unwrap();
+    let path = root.path().join("terminal.log");
+    let terminal = TerminalId::new();
+    let writer = TranscriptWriter::start_with_cap_save(path.clone(), terminal, 8, 128, |_| {
+        Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
+    })
+    .unwrap();
+    writer.send(b"accepted\n".to_vec()).unwrap();
+    writer.send(vec![b'x'; 128]).unwrap();
+    writer.finish();
+
+    let reopened = TranscriptWriter::start(path.clone(), terminal, 8, 128).unwrap();
+    assert!(!reopened.accepts());
+    reopened.finish();
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        [b"accepted\n", TRANSCRIPT_TRUNCATED_MARKER].concat()
     );
 }
 
@@ -4379,7 +4449,7 @@ fn transcript_writer_keeps_a_persisted_cap_without_a_marker() {
     fs::write(&path, b"saved before the cap\n").unwrap();
     let file = open_private_read_append_file(&path).unwrap();
     // The host stopped after committing the metadata but before the marker.
-    assert!(set_transcript_cap(&file, true));
+    save_transcript_cap_attribute(&file, TRANSCRIPT_CAPPED).unwrap();
     drop(file);
 
     let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 8, 128).unwrap();
