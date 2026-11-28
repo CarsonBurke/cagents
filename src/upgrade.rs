@@ -1965,6 +1965,17 @@ pub mod handoff {
     }
 
     impl RecoveredChat {
+        fn issued(&self) -> impl Iterator<Item = (&chat::Session, &chat::Launch)> {
+            let launch = &self.evidence.launch;
+            self.evidence
+                .previous_sources
+                .iter()
+                .map(|previous| (&previous.source, &previous.launch))
+                .chain(self.aliases.iter().map(|source| (source, launch)))
+                .chain([(&self.evidence.source, launch), (&self.replacement, launch)])
+        }
+
+        #[cfg(any(feature = "host", test, target_os = "macos"))]
         fn issued_sources(self) -> Vec<ChatSource> {
             let mut sources = self.evidence.previous_sources;
             sources.extend(self.aliases.into_iter().map(|source| ChatSource {
@@ -2063,18 +2074,29 @@ pub mod handoff {
             {
                 return false;
             }
+            // Compare a confirmed presentation alias against its immutable
+            // issued descriptor by adjusting the query's thread ID alone.
+            let mut unconfirmed = None;
             self.entries.iter().any(|entry| {
                 // The live Resolve path may authenticate a later actor before
                 // adopting it. A read-only verifier cannot use that shape-only
                 // fallback: it needs the exact durably issued replacement.
                 entry.replacement == *current
-                    && entry.clone().issued_sources().iter().any(|issued| {
-                        if issued.source == *source {
+                    && entry.issued().any(|(issued, effective)| {
+                        if issued == source {
                             return true;
                         }
-                        let mut confirmed = issued.source.clone();
-                        confirmed.launch.session_id = issued.launch.session_id.clone();
-                        confirmed == *source
+                        if issued.launch.session_id == source.launch.session_id
+                            || effective.session_id != source.launch.session_id
+                        {
+                            return false;
+                        }
+                        let query = unconfirmed.get_or_insert_with(|| source.clone());
+                        query
+                            .launch
+                            .session_id
+                            .clone_from(&issued.launch.session_id);
+                        issued == &*query
                     })
             })
         }
@@ -3240,6 +3262,92 @@ pub mod handoff {
                 replacement,
                 aliases: vec![],
             }
+        }
+
+        #[test]
+        fn recovered_lookup_keeps_exact_old_origins_for_a_fixed_large_roster() {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::open(directory.path()).unwrap();
+            let mut entries: Vec<_> = (0..150)
+                .map(|_| {
+                    let mut entry = recovered_fixture(crate::agent::Provider::Claude);
+                    entry
+                        .evidence
+                        .source
+                        .launch
+                        .recipe
+                        .environment
+                        .insert("SYNTHETIC_ENVIRONMENT".into(), "x".repeat(4096));
+                    entry.evidence.launch = entry.evidence.source.launch.clone();
+                    entry.replacement.launch = entry.evidence.source.launch.clone();
+                    entry
+                })
+                .collect();
+            let oldest: Vec<_> = entries
+                .iter()
+                .map(|entry| entry.evidence.source.clone())
+                .collect();
+            for generation in 1..=10 {
+                for entry in &mut entries {
+                    entry.replacement.proof.as_mut().unwrap().host_incarnation =
+                        format!("generation-{generation:02}").into();
+                }
+                store.record_recovered(&entries).unwrap();
+                if generation < 10 {
+                    for entry in &mut entries {
+                        entry.evidence.source = entry.replacement.clone();
+                    }
+                }
+            }
+            let bytes = std::fs::metadata(directory.path().join(RECOVERED_FILE))
+                .unwrap()
+                .len();
+            let recovered = store.recovered_chats().unwrap();
+            let requests: Vec<_> = oldest
+                .iter()
+                .zip(&entries)
+                .flat_map(|(source, entry)| {
+                    let mut forged = source.clone();
+                    forged
+                        .launch
+                        .recipe
+                        .environment
+                        .insert("ACCOUNT".into(), "different".into());
+                    [
+                        (source.clone(), &entry.replacement, true),
+                        (forged, &entry.replacement, false),
+                    ]
+                })
+                .collect();
+
+            let start = std::time::Instant::now();
+            for (source, current, expected) in &requests {
+                // The previous verifier cloned every historical launch before
+                // testing membership. Keep it as the reference for this fixture.
+                let cloned = recovered.entries.iter().any(|entry| {
+                    entry.replacement == **current
+                        && entry.clone().issued_sources().iter().any(|issued| {
+                            if issued.source == *source {
+                                return true;
+                            }
+                            let mut confirmed = issued.source.clone();
+                            confirmed.launch.session_id = issued.launch.session_id.clone();
+                            confirmed == *source
+                        })
+                });
+                assert_eq!(cloned, *expected);
+            }
+            let legacy = start.elapsed();
+            let start = std::time::Instant::now();
+            for (source, current, expected) in &requests {
+                let serving = current.proof.as_ref().unwrap();
+                assert_eq!(recovered.proves(source, current, serving), *expected);
+            }
+            eprintln!(
+                "{bytes} bytes, {} exact queries: cloning {legacy:?}, borrowed {:?}",
+                requests.len(),
+                start.elapsed()
+            );
         }
 
         #[cfg(all(target_os = "macos", feature = "host"))]
