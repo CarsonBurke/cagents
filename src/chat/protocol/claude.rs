@@ -556,6 +556,7 @@ fn arguments(launch: &Launch) -> Result<Vec<String>, String> {
         validate_id(id)?;
     }
     let mut result = Vec::new();
+    let mut chooses_permissions = false;
     let mut args = launch.recipe.arguments.iter().peekable();
     while let Some(arg) = args.next() {
         let (flag, inline) = arg
@@ -611,6 +612,10 @@ fn arguments(launch: &Launch) -> Result<Vec<String>, String> {
             {
                 return Err(format!("Unknown Claude launch permission mode {value}"));
             }
+            chooses_permissions |= matches!(
+                flag,
+                "--permission-mode" | "--settings" | "--setting-sources"
+            );
             result.extend([flag.into(), value.into()]);
         } else if crate::chat::fresh::claude_arity(flag)
             == Some(crate::chat::fresh::ArgumentArity::Values)
@@ -632,6 +637,7 @@ fn arguments(launch: &Launch) -> Result<Vec<String>, String> {
             == Some(crate::chat::fresh::ArgumentArity::Switch)
             && inline.is_none()
         {
+            chooses_permissions |= flag == "--dangerously-skip-permissions";
             result.push(arg.clone());
         } else if !flag.starts_with('-') {
             // Original one-shot prompt, intentionally not resubmitted.
@@ -642,17 +648,17 @@ fn arguments(launch: &Launch) -> Result<Vec<String>, String> {
         }
     }
     // Older stored chats and terminal conversions may predate native launch
-    // defaults. Apply the account choice at the final transport boundary too.
-    if !result.iter().any(|argument| {
-        argument == "--permission-mode" || argument == "--dangerously-skip-permissions"
-    }) && (!launch
-        .recipe
-        .environment
-        .contains_key("CLAUDE_CODE_PERMISSION_MODE")
-        || launch
+    // defaults. Apply the account choice only when the parsed options leave
+    // permission mode to that account.
+    if !chooses_permissions
+        && (!launch
             .recipe
-            .unset_environment
-            .contains("CLAUDE_CODE_PERMISSION_MODE"))
+            .environment
+            .contains_key("CLAUDE_CODE_PERMISSION_MODE")
+            || launch
+                .recipe
+                .unset_environment
+                .contains("CLAUDE_CODE_PERMISSION_MODE"))
         && let Some(mode) = crate::chat::claude_configured_default_mode(&launch.recipe)
     {
         result.extend(["--permission-mode".into(), mode]);

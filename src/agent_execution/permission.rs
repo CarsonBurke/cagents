@@ -681,11 +681,8 @@ fn launched_mode(
 /// a subcommand, is skipped, and everything after `--` is the prompt's. An
 /// option this does not know leaves unknown whether the next argument is its
 /// value or an option of its own, so the whole command line is unknown.
-#[cfg(any(feature = "host", feature = "ui"))]
-pub(crate) fn launched_options(
-    provider: Provider,
-    arguments: &[String],
-) -> Option<Vec<(&str, Option<&str>)>> {
+#[cfg(feature = "host")]
+fn launched_options(provider: Provider, arguments: &[String]) -> Option<Vec<(&str, Option<&str>)>> {
     use crate::chat::fresh::{ArgumentArity, claude_arity};
     let arity = |flag: &str| {
         let acp = provider.acp();

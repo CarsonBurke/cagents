@@ -12711,8 +12711,17 @@ fn converted_chat_applies_configured_auto_before_its_first_prompt() {
     }
 
     for supplied in [
-        ["--system-prompt", "--settings"],
-        ["--permission-prompt-tool", "stdio"],
+        vec!["--system-prompt", "--settings"],
+        vec!["--system-prompt", "--permission-mode"],
+        vec!["--system-prompt", "--dangerously-skip-permissions"],
+        vec![
+            "--permission-prompt-tool",
+            "stdio",
+            "--include-partial-messages",
+            "--replay-user-messages",
+            "--system-prompt",
+            "--settings",
+        ],
     ] {
         launch.recipe.arguments = supplied.into_iter().map(str::to_owned).collect();
         assert!(
