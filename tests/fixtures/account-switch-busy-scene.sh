@@ -33,7 +33,10 @@ ne=${CAGENTS_EVIDENCE_COMMAND:-$here/../../scripts/native-evidence}
 alternate=alt-codex
 
 limits() { # HOME-relative Codex home, allowed true|false
-    "$ne" env sh -c 'printf "{\"ordinaryUsageAllowed\": %s}\n" "$2" >"$HOME/$1/fixture-rate-limits.json"' sh "$1" "$2"
+    "$ne" env sh -c 'used=5
+        if [ "$2" = false ]; then used=100; fi
+        printf "{\"ordinaryUsageAllowed\":%s,\"rateLimits\":{\"limitId\":\"codex\",\"planType\":\"free\",\"primary\":{\"usedPercent\":%s,\"windowDurationMins\":300,\"resetsAt\":%s}}}\n" \
+            "$2" "$used" "$(($(date +%s) + 3600))" >"$HOME/$1/fixture-rate-limits.json"' sh "$1" "$2"
 }
 
 if [ "$scene" = prepare ]; then
@@ -101,17 +104,23 @@ release() {
 trap release EXIT
 refresh() { # Ask the app to check the system Codex account again now.
     local at
+    "$ne" cli account info --account codex/system --refresh | rg 'Limited'
     at=$(locate '\+1')
     [ -n "$at" ] || { echo 'Could not locate the Codex account status.' >&2; return 1; }
     "$ne" drive click "$at" >/dev/null
     "$ne" drive wait 'Linked account' --timeout 10 >/dev/null
+    step refresh-open
     # The check button sits just right of the account's plan chip.
     at=$("$ne" drive observe 2>/dev/null |
         sed -nE '/ Free$/s/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/p' |
         head -1 | awk '{printf "%d,%d", $1 + $3 + 21, $2 + $4 / 2}')
     [ -n "$at" ] || { echo 'Could not locate the account check button.' >&2; return 1; }
     "$ne" drive click "$at" >/dev/null
-    "$ne" drive wait 'Limited' --timeout 20 >/dev/null
+    if ! "$ne" drive wait 'Limited' --timeout 12 >/dev/null 2>&1 &&
+        ! "$ne" drive wait '0% left' --timeout 5 >/dev/null; then
+        step refresh-failed
+        return 1
+    fi
     sleep 1
     step limited
     "$ne" drive key Escape >/dev/null
@@ -135,14 +144,15 @@ peer_exits() { # End the conversation's own Codex process on the first account.
     done; :'
 }
 
-"$ne" cli project open "$CAGENTS_EVIDENCE_TASK/fixture/project" >/dev/null
-"$ne" drive wait main --timeout 30 >/dev/null
-"$ne" drive click main >/dev/null
+project=$CAGENTS_EVIDENCE_TASK/fixture/project
+"$ne" cli project open "$project" >/dev/null
+"$ne" cli channel spawn --repository "$project" --title 'Account switching fixture' >/dev/null
+"$ne" drive wait switching --timeout 30 >/dev/null
+"$ne" drive click switching >/dev/null
 "$ne" drive key ctrl+m >/dev/null
-"$ne" drive wait models --timeout 20 >/dev/null
-"$ne" drive type codex >/dev/null
-"$ne" drive key Return >/dev/null
-"$ne" drive wait models --gone --timeout 20 >/dev/null
+"$ne" drive wait 'Offline fixture' --timeout 20 >/dev/null
+"$ne" drive click 'Offline fixture' >/dev/null
+"$ne" drive wait 'Whichever its settings choose' --gone --timeout 20 >/dev/null
 if "$ne" drive observe 2>/dev/null | rg -F 'Source control' >/dev/null; then
     "$ne" drive key alt+i >/dev/null
 fi
@@ -200,13 +210,25 @@ if [ "${VARIANT:-}" = late ]; then
         for account in .codex "$1"; do
             test "$(cat "$HOME/$account/fixture-turn-audit.json")" = "[]"
         done' sh "$alternate"
-    if [ "${SIDE:-after}" != before ]; then
-        "$ne" env sh -c 'set -e
-            test "$(wc -l <"$HOME/.codex/fixture-resume-audit")" -eq 1
-            thread="$(cat "$HOME/.codex/fixture-resume-audit")"
-            find "$HOME/.codex/sessions" -name "*-$thread.jsonl" | grep . >/dev/null'
+    if [ "${SIDE:-after}" = before ]; then
+        "$ne" env sh -c 'test ! -s "$HOME/.codex/fixture-resume-audit"'
+        "$ne" drive wait Reconnect --timeout 5 >/dev/null
+    else
+        "$ne" env python3 -c '
+import json
+from pathlib import Path
+
+home = Path.home() / ".codex"
+history, = (home / "sessions").rglob("turn-*.json")
+saved = json.loads(history.read_text())
+resumed = (home / "fixture-resume-audit").read_text().splitlines()
+assert resumed.count(saved["thread"]) == 1, resumed
+# Reading the restored transcript can also load its child conversation.
+assert set(resumed) <= {saved["thread"], saved["child"]}, resumed
+'
+        "$ne" drive wait Reconnect --gone --timeout 5 >/dev/null
     fi
-    "$ne" drive wait 'open questions' --timeout 5 >/dev/null
+    "$ne" drive wait questions --timeout 5 >/dev/null
     exit 0
 fi
 if [ "${VARIANT:-}" = diverged ]; then
