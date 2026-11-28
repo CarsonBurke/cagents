@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 type Call = (u64, u64, usize, usize);
+/// Result block indices in provider order, followed by any skill dependency.
 pub(super) type ResultCalls = HashMap<u64, Vec<(usize, Call)>>;
 pub(super) type ToolIdentities = HashMap<(u64, usize), String>;
 
@@ -293,18 +294,40 @@ pub(super) struct AgentCall {
     label: super::AgentLabel,
     background: bool,
 }
+
+impl AgentCall {
+    pub(super) fn is_background(agents: &[Self], block: usize) -> bool {
+        agents
+            .binary_search_by_key(&block, |agent| agent.block)
+            .is_ok_and(|index| agents[index].background)
+    }
+}
 #[derive(Default)]
 pub(super) struct ResultDetails {
     launched: bool,
     agent: Option<String>,
     tasks: Vec<String>,
-    errors: HashSet<usize>,
+    errors: HashMap<usize, bool>,
+}
+
+impl ResultDetails {
+    pub(super) fn denied(&self, block: usize) -> bool {
+        self.errors.get(&block) == Some(&true)
+    }
+
+    pub(super) fn denials(&self) -> impl Iterator<Item = usize> + '_ {
+        self.errors
+            .iter()
+            .filter_map(|(&block, &denied)| denied.then_some(block))
+    }
 }
 
 /// Retain identity/status metadata, never result bodies or patches. A frame's
 /// structured result belongs to a tool only when it carries one result block.
 pub(super) fn details(frame: &super::Value) -> (Vec<AgentCall>, ResultDetails) {
-    use super::{agent_address, async_launch, string, structured_result};
+    use super::{
+        ToolStatus, agent_address, async_launch, content_text, refusal, string, structured_result,
+    };
     let Some(blocks) = frame["message"]["content"].as_array() else {
         return Default::default();
     };
@@ -327,9 +350,16 @@ pub(super) fn details(frame: &super::Value) -> (Vec<AgentCall>, ResultDetails) {
             .iter()
             .enumerate()
             .filter_map(|(block, value)| {
-                (string(value, "type") == "tool_result"
-                    && value["is_error"].as_bool() == Some(true))
-                .then_some(block)
+                if string(value, "type") != "tool_result" || value["is_error"] != true {
+                    return None;
+                }
+                let content = &value["content"];
+                let denied = if let Some(text) = content.as_str() {
+                    refusal(text, &super::Value::Null)
+                } else {
+                    refusal(&content_text(content), &super::Value::Null)
+                } == Some(ToolStatus::Denied);
+                Some((block, denied))
             })
             .collect(),
         ..Default::default()
@@ -392,10 +422,12 @@ pub(super) fn index_activity(
     notices: &[(u64, u64, usize)],
 ) -> Result<(), crate::chat::protocol::SetupError> {
     use super::{ToolStatus, string};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     let mut identities = HashMap::new();
     let mut raw_calls = HashSet::new();
     let mut agent_order = BTreeMap::new();
+    let mut agent_stops = BTreeMap::<u64, Vec<String>>::new();
+    let mut starts_pending_at_stop = HashMap::new();
     for node in nodes.values().filter(|node| node.visible) {
         let mut agents = node.agents.iter().peekable();
         for (raw, block, result) in &node.tool_refs {
@@ -426,6 +458,15 @@ pub(super) fn index_activity(
                 }
                 if agent.background {
                     history.background_agent_tools.insert(identity);
+                } else if let Some(&offset) = history
+                    .stopped_tools
+                    .get(&node.range.0)
+                    .and_then(|blocks| blocks.get(block))
+                {
+                    if offset == node.range.0 {
+                        starts_pending_at_stop.insert(identity.clone(), offset);
+                    }
+                    agent_stops.entry(offset).or_default().push(identity);
                 }
             }
         }
@@ -470,6 +511,34 @@ pub(super) fn index_activity(
     for &(offset, len, base) in notices {
         updates.insert(offset, Some((len, base)));
     }
+    for &offset in agent_stops.keys() {
+        updates.entry(offset).or_insert(None);
+    }
+    let mut turn_boundaries = BTreeSet::new();
+    if !starts_pending_at_stop.is_empty() {
+        turn_boundaries.extend(
+            nodes
+                .values()
+                .filter(|node| node.top_level && node.turn_boundary)
+                .map(|node| node.range.0),
+        );
+    }
+    let follows_call_in_turn = |frame: &serde_json::Value, call, offset| {
+        let Some(parent) = frame["parentUuid"].as_str().and_then(|id| nodes.get(id)) else {
+            return turn_boundaries.range(call..offset).next().is_none();
+        };
+        let mut cursor = Some(parent);
+        while let Some(node) = cursor.filter(|node| !node.turn_boundary) {
+            if node.range.0 == call {
+                return true;
+            }
+            cursor = node
+                .original_parent()
+                .and_then(|id| nodes.get(id))
+                .filter(|parent| parent.first_order < node.first_order);
+        }
+        false
+    };
     let mut ended = HashMap::new();
     let mut warned = HashSet::new();
     for (offset, notice) in updates {
@@ -500,7 +569,13 @@ pub(super) fn index_activity(
                     stopped.filter(|status| node.result.launched || *status == ToolStatus::Stopped)
                 {
                     stopped
-                } else if node.result.errors.contains(block) {
+                } else if history
+                    .stopped_tools
+                    .get(&offset)
+                    .is_some_and(|blocks| blocks.contains_key(block))
+                {
+                    ToolStatus::Stopped
+                } else if node.result.errors.contains_key(block) {
                     ToolStatus::Failed
                 } else if history.background_agent_tools.contains(identity) {
                     ToolStatus::Running
@@ -515,6 +590,18 @@ pub(super) fn index_activity(
                     status
                 };
                 history.agent_status.insert(identity.clone(), status);
+            }
+        }
+        if let Some(agents) = agent_stops.remove(&offset) {
+            for identity in agents {
+                if history
+                    .agent_status
+                    .get(&identity)
+                    .is_none_or(|status| status.is_live() || *status == ToolStatus::Stopped)
+                {
+                    ended.insert(identity.clone(), ToolStatus::Stopped);
+                    history.agent_status.insert(identity, ToolStatus::Stopped);
+                }
             }
         }
         let Some((len, base)) = notice else {
@@ -584,6 +671,15 @@ pub(super) fn index_activity(
                     continue;
                 }
                 if started {
+                    // A receipt anchored to the Agent call precedes the
+                    // original task_started when it arrives in the same turn.
+                    if let Some(call) = starts_pending_at_stop.remove(&identity)
+                        && call < offset
+                        && ended.get(&identity) == Some(&ToolStatus::Stopped)
+                        && follows_call_in_turn(&frame, call, offset)
+                    {
+                        continue;
+                    }
                     ended.remove(&identity);
                 } else if status == Some(ToolStatus::Waiting) {
                     // A waiting agent hasn't ended, but a stop still has: a

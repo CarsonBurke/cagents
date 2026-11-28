@@ -2543,14 +2543,14 @@ impl Claude {
         self.skills.contains(name) || self.authored.contains(name)
     }
     fn message(&mut self, frame: &Value, step: &mut Step) -> Result<(), String> {
-        self.message_with_tools(frame, step, &HashMap::new(), false)
+        self.message_with_tools(frame, step, None, false)
     }
     fn history_message(&mut self, record: &HistoryRecord, step: &mut Step) -> Result<(), String> {
         if let Some(gap) = record.gap {
             step.events.push(Event::Item(gap_item(gap)));
             return Ok(());
         }
-        self.message_with_tools(&record.frame, step, &record.tool_calls, true)?;
+        self.message_with_tools(&record.frame, step, Some(record), true)?;
         step.events.extend(
             record
                 .stop_markers
@@ -2563,7 +2563,7 @@ impl Claude {
         &mut self,
         frame: &Value,
         step: &mut Step,
-        history_calls: &HistoryCalls,
+        indexed: Option<&HistoryRecord>,
         history: bool,
     ) -> Result<(), String> {
         let carrier = required(frame, "uuid")?;
@@ -2577,6 +2577,9 @@ impl Claude {
         let child = frame["parent_tool_use_id"]
             .as_str()
             .filter(|id| !id.is_empty());
+        // Indexed main history carries its own stop evidence, even when it is
+        // replayed while a new turn is accumulating live refusals.
+        let track_refusals = !history || child.is_some();
         let event_start = step.events.len();
         let mut global_task_removals = Vec::new();
         let role = if string(frame, "type") == "user" {
@@ -2588,7 +2591,9 @@ impl Claude {
             let id = frame["message"]["id"].as_str().unwrap_or(carrier);
             let marker = chat::stopped_notice(format!("{id}:0"));
             self.track_carrier(carrier, vec![marker.id.clone()], child);
-            self.settle_stopped_calls(child, step);
+            if track_refusals {
+                self.settle_stopped_calls(child, step);
+            }
             step.events.push(Event::Item(marker));
             match child {
                 // A subagent's own stop is drawn in its transcript.
@@ -2603,14 +2608,15 @@ impl Claude {
         // up to its record; anything else in between, in the same
         // conversation, means they were not. A subagent's frames interleave
         // with the lead's and say nothing of its refusals.
-        if role == Role::Assistant
-            || !frame["message"]["content"]
-                .as_array()
-                .is_some_and(|blocks| {
-                    blocks
-                        .iter()
-                        .all(|block| string(block, "type") == "tool_result")
-                })
+        if track_refusals
+            && (role == Role::Assistant
+                || !frame["message"]["content"]
+                    .as_array()
+                    .is_some_and(|blocks| {
+                        blocks
+                            .iter()
+                            .all(|block| string(block, "type") == "tool_result")
+                    }))
         {
             self.refused_calls
                 .retain(|key| key.parent.as_deref() != child);
@@ -2833,7 +2839,8 @@ impl Claude {
                 }
                 let reference = references.get(&index).cloned();
                 let unavailable = unverified.get(&index);
-                let correlated_call = history_calls.get(&index);
+                let correlated_call = indexed.and_then(|record| record.tool_calls.get(&index));
+                let stopped = indexed.is_some_and(|record| record.stopped_tools.contains(&index));
                 let position = index;
                 let index = self
                     .blocks
@@ -2942,6 +2949,11 @@ impl Claude {
                         {
                             outcome.settle(&mut item.content);
                         }
+                        if stopped
+                            && let Some(status @ ToolStatus::Running) = item.content.status_mut()
+                        {
+                            *status = ToolStatus::Stopped;
+                        }
                         // Replayed assistant envelopes must not reset a completed tool result.
                         if !self.completed_tool(child, &item.id) {
                             self.remember_tool_input(child, &tool_id, &block["input"])?;
@@ -2970,7 +2982,7 @@ impl Claude {
                                     id: tool_id.clone(),
                                     kind: kind.into(),
                                     description: string(&block["input"], "description").into(),
-                                    status: Some(ToolStatus::Running),
+                                    status: item.content.status(),
                                     background,
                                 });
                             }
@@ -3120,6 +3132,11 @@ impl Claude {
                                 .map(String::as_str),
                             structured,
                         );
+                        if stopped
+                            && let Some(status @ ToolStatus::Denied) = item.content.status_mut()
+                        {
+                            *status = ToolStatus::Stopped;
+                        }
                         if let (
                             Some(instructions),
                             ItemContent::Tool {
@@ -3249,7 +3266,7 @@ impl Claude {
                                 }));
                             }
                         }
-                        if item.content.status() == Some(ToolStatus::Denied) {
+                        if track_refusals && item.content.status() == Some(ToolStatus::Denied) {
                             self.refused_calls.push(ScopedId::new(child, &item.id));
                         }
                         if patch_only {
@@ -4622,7 +4639,7 @@ impl Adapter for Claude {
                     self.observe_nested(&frame);
                     let mut child_step = Step::default();
                     if self
-                        .message_with_tools(&frame, &mut child_step, &HashMap::new(), true)
+                        .message_with_tools(&frame, &mut child_step, None, true)
                         .is_ok()
                     {
                         history_step.events.extend(child_step.events);
@@ -9297,6 +9314,7 @@ struct History {
     /// metadata only; no input or patch bodies are retained.
     result_calls: history_branches::ResultCalls,
     stop_markers: HashMap<u64, Vec<String>>,
+    stopped_tools: HashMap<u64, HashMap<usize, u64>>,
     tool_identities: history_branches::ToolIdentities,
     /// Messages in this conversation that were skipped because they were
     /// damaged, such as cut short by a crash.
@@ -9531,6 +9549,7 @@ type HistoryCalls = HashMap<usize, std::sync::Arc<Value>>;
 struct HistoryRecord {
     frame: Value,
     stop_markers: Vec<String>,
+    stopped_tools: HashSet<usize>,
     tool_calls: HistoryCalls,
     /// Messages that could not be shown at this point, in place of a record.
     gap: Option<Gap>,
@@ -9561,6 +9580,9 @@ struct HistoryNode {
     compact_record: Option<CompactRecord>,
     visible: bool,
     message: bool,
+    top_level: bool,
+    turn_boundary: bool,
+    tool_result_carrier: bool,
     range: (u64, u64, usize),
     order: usize,
     tool_refs: Vec<(String, usize, bool)>,
@@ -9635,6 +9657,120 @@ fn index_stop_markers(
         }
     }
     markers
+}
+
+/// Project a stop onto the calls of its saved turn. Walking the original
+/// ancestry keeps sibling resumes out of the stop, and indexing exact blocks
+/// lets a call, its result and the marker be read on different pages.
+fn index_stopped_tools(
+    nodes: &HashMap<String, HistoryNode>,
+    markers: &HashMap<u64, Vec<String>>,
+    provider_stops: &HashMap<u64, String>,
+    result_calls: &history_branches::ResultCalls,
+) -> HashMap<u64, HashMap<usize, u64>> {
+    let mut stopped = HashMap::<u64, HashMap<usize, u64>>::new();
+    if markers.is_empty() && provider_stops.is_empty() {
+        return stopped;
+    }
+    let parent = |node: &HistoryNode| node.original_parent().and_then(|id| nodes.get(id));
+    let mut children = HashMap::new();
+    if !markers.is_empty() {
+        for (id, node) in nodes.iter().filter(|(_, node)| node.top_level) {
+            if let Some(parent) = node.original_parent() {
+                children
+                    .entry(parent)
+                    .and_modify(|child| *child = None)
+                    .or_insert(Some((id.as_str(), node)));
+            }
+        }
+    }
+    for (id, anchor) in nodes
+        .iter()
+        .filter(|(_, node)| node.visible && node.top_level)
+    {
+        let mut cursor = if provider_stops.contains_key(&anchor.range.0) {
+            parent(anchor)
+        } else if markers.contains_key(&anchor.range.0) {
+            // The carrier UUID seen live need not survive in the transcript.
+            // Follow only consecutive results on an unbranched continuation.
+            let mut id = id.as_str();
+            let mut tail = anchor;
+            while let Some(Some((next_id, next))) = children.get(id)
+                && next.tool_result_carrier
+                && !next.turn_boundary
+                && next.first_order > tail.first_order
+            {
+                id = next_id;
+                tail = next;
+            }
+            Some(tail)
+        } else {
+            continue;
+        };
+        let stop_offset = cursor.map_or(anchor.range.0, |tail| tail.range.0.max(anchor.range.0));
+        let mut stop_tool = |offset, block| {
+            stopped
+                .entry(offset)
+                .or_default()
+                .entry(block)
+                .and_modify(|latest| *latest = (*latest).max(stop_offset))
+                .or_insert(stop_offset);
+        };
+        let mut results = HashMap::new();
+        let mut refusal_suffix = true;
+        while let Some(node) = cursor.filter(|node| node.main && !node.turn_boundary) {
+            if node.range.0 != anchor.range.0 && markers.contains_key(&node.range.0) {
+                break;
+            }
+            if node.top_level {
+                let offset = node.range.0;
+                let calls = result_calls.get(&offset).map_or(&[][..], Vec::as_slice);
+                for &(block, (call, _, _, call_block)) in calls {
+                    if block != SKILL_INSTRUCTIONS {
+                        results.entry((call, call_block)).or_insert(
+                            (refusal_suffix && node.result.denied(block))
+                                .then_some((offset, block)),
+                        );
+                    }
+                }
+                if refusal_suffix && node.visible {
+                    for block in node.result.denials() {
+                        if calls
+                            .binary_search_by_key(&block, |(known, _)| *known)
+                            .is_err()
+                        {
+                            stop_tool(offset, block);
+                        }
+                    }
+                }
+                if node.visible {
+                    for (_, block, result) in &node.tool_refs {
+                        if !*result {
+                            match results.get(&(offset, *block)) {
+                                None if !history_branches::AgentCall::is_background(
+                                    &node.agents,
+                                    *block,
+                                ) =>
+                                {
+                                    stop_tool(offset, *block);
+                                }
+                                Some(Some((result, result_block))) => {
+                                    stop_tool(offset, *block);
+                                    stop_tool(*result, *result_block);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if node.visible && node.message && !node.tool_result_carrier {
+                    refusal_suffix = false;
+                }
+            }
+            cursor = parent(node);
+        }
+    }
+    stopped
 }
 
 impl History {
@@ -9858,13 +9994,15 @@ impl History {
             }
             let main = value["isSidechain"].as_bool() != Some(true)
                 && value["teamName"].as_str().is_none_or(str::is_empty);
+            let top_level = main && string(&value, "parent_tool_use_id").is_empty();
             let task_notice = recorded_notification(&value).is_some()
                 || (string(&value, "type") == "system"
                     && matches!(
                         string(&value, "subtype"),
                         "task_started" | "task_progress" | "task_notification" | "task_updated"
                     ));
-            if main && !task_notice && actual_user_prompt(&value) {
+            let user_prompt = main && !task_notice && actual_user_prompt(&value);
+            if user_prompt {
                 user_prompts.insert(record_offset);
             }
             if main && task_notice {
@@ -9889,24 +10027,24 @@ impl History {
             let Some(uuid) = value["uuid"].as_str() else {
                 continue;
             };
-            if !stops.is_empty()
-                && main
-                && value["type"] == "user"
-                && string(&value, "parent_tool_use_id").is_empty()
-            {
+            let mut tool_result_carrier = false;
+            let mut turn_boundary = top_level && user_prompt;
+            if top_level && value["type"] == "user" {
+                let content = &value["message"]["content"];
+                let results = content.as_array().filter(|blocks| {
+                    !blocks.is_empty() && blocks.iter().all(|block| block["type"] == "tool_result")
+                });
+                tool_result_carrier = results.is_some();
                 if stop_record(&value["message"]) {
                     provider_stops.insert(record_offset, uuid.to_owned());
-                } else if value["message"]["content"]
-                    .as_array()
-                    .is_some_and(|blocks| {
-                        !blocks.is_empty()
-                            && blocks.iter().all(|block| {
-                                block["type"] == "tool_result" && block["is_error"] == true
-                            })
-                    })
+                    turn_boundary = true;
+                } else if !stops.is_empty()
+                    && results
+                        .is_some_and(|blocks| blocks.iter().all(|block| block["is_error"] == true))
                 {
                     refused_results.insert(record_offset);
                 }
+                turn_boundary |= value["turnOrigin"] == "scheduled";
             }
             if nodes.len() >= 200_000 {
                 return Err("Claude transcript exceeds the history index limit".into());
@@ -10065,6 +10203,9 @@ impl History {
                     compact_record,
                     visible,
                     message,
+                    top_level,
+                    turn_boundary,
+                    tool_result_carrier,
                     range,
                     order,
                     tool_refs,
@@ -10323,6 +10464,8 @@ impl History {
             .max();
         let stop_markers =
             index_stop_markers(stops, &nodes, &chain, &provider_stops, &refused_results);
+        let stopped_tools =
+            index_stopped_tools(&nodes, &stop_markers, &provider_stops, &result_calls);
         let offset = chain.len();
         let mut history = Self {
             file,
@@ -10342,6 +10485,7 @@ impl History {
             call_outcomes: HashMap::new(),
             result_calls,
             stop_markers,
+            stopped_tools,
             tool_identities,
             damaged,
             oversized,
@@ -10688,6 +10832,10 @@ impl History {
                     HistoryRecord {
                         frame: self.read_record_for_start(offset, len, base)?,
                         stop_markers: self.stop_markers.get(&offset).cloned().unwrap_or_default(),
+                        stopped_tools: self
+                            .stopped_tools
+                            .get(&offset)
+                            .map_or_else(HashSet::new, |blocks| blocks.keys().copied().collect()),
                         tool_calls: HashMap::new(),
                         gap: None,
                     }
@@ -10695,6 +10843,7 @@ impl History {
                 Link::Gap(gap) => HistoryRecord {
                     frame: Value::Null,
                     stop_markers: Vec::new(),
+                    stopped_tools: HashSet::new(),
                     tool_calls: HashMap::new(),
                     gap: Some(gap),
                 },
