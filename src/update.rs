@@ -1711,12 +1711,7 @@ fn start_job(
         in_flight: Vec::new(),
         recorded_by: Some(crate::version().into()),
     };
-    let log = private_create(&job.log_path)?;
-    confirmation::initialize(&state, &id)?;
-    write_new_job(&state, &job)?;
-    let request_file = private_create(&state.join(format!("{id}.request")))?;
-    serde_json::to_writer(&request_file, request)?;
-    request_file.sync_all()?;
+    let log = publish_worker_job(&state, &job, request)?;
     let executable = installation
         .prefix
         .join("versions")
@@ -1740,6 +1735,30 @@ fn start_job(
             Err(error.into())
         }
     }
+}
+
+/// The caller holds the worker lease from preparation through spawn.
+fn publish_worker_job(
+    state: &Path,
+    job: &UpdateJob,
+    request: &UpdateRequest,
+) -> Result<File, UpdateError> {
+    let bytes = serde_json::to_vec(request)?;
+    let request_path = state.join(format!("{}.request", job.id));
+    let mut request_file = private_create(&request_path)?;
+    if let Err(error) = request_file
+        .write_all(&bytes)
+        .and_then(|()| request_file.sync_all())
+    {
+        let _ = fs::remove_file(&request_path);
+        return Err(error.into());
+    }
+    let log = private_create(&job.log_path)?;
+    // Initializing cancellation also syncs the directory entries, so the
+    // request is durable before status can point to it or retire prior data.
+    confirmation::initialize(state, &job.id)?;
+    write_new_job(state, job)?;
+    Ok(log)
 }
 
 fn spawn_update_worker(

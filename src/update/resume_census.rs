@@ -170,7 +170,7 @@ mod tests {
     use super::*;
     use crate::agent::Provider;
     use crate::update::in_flight::{Fate, Outcome};
-    use crate::update::{UpdateJob, UpdatePhase};
+    use crate::update::{UpdateJob, UpdatePhase, UpdateRequest};
     use crate::upgrade::recovery::Census;
     use sha2::{Digest, Sha256};
     use std::ffi::OsString;
@@ -312,6 +312,87 @@ mod tests {
                 superseding.id
             );
         }
+    }
+
+    #[test]
+    fn a_failed_worker_request_preserves_the_previous_job_until_a_retry_is_published() {
+        use super::super::{acquire_lock, private_create, publish_worker_job, read_job, write_job};
+        use std::io::Write;
+
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let state = directory.path();
+        let snapshot = Snapshot {
+            queued_messages: vec![QueuedMessage::new("q".into(), "keep my request".into())],
+            ..Snapshot::default()
+        };
+        let work = InFlight::observe(TerminalId::new(), Provider::Claude, &snapshot);
+        let mut failed = job(work.clone());
+        failed.phase = UpdatePhase::Failed;
+        failed.log_path = state.join(format!("{}.log", failed.id));
+        private_create(&failed.log_path)
+            .unwrap()
+            .write_all(b"previous worker failed")
+            .unwrap();
+        write_job(state, &failed).unwrap();
+        let previous = fs::read(state.join("status.json")).unwrap();
+        let mut capture = Capture::new();
+        capture.observe(&work, &snapshot);
+        capture.save(state, &failed.id).unwrap();
+
+        let mut next = job(work);
+        next.phase = UpdatePhase::Starting;
+        next.in_flight.clear();
+        next.log_path = state.join(format!("{}.log", next.id));
+        let request = UpdateRequest::Installed {
+            root: state.join("candidate"),
+        };
+        let request_path = state.join(format!("{}.request", next.id));
+        let nonce = state.join(format!("{}.cancel-nonce", next.id));
+        {
+            let _lease = acquire_lock(state).unwrap();
+            let unserializable = UpdateRequest::Installed {
+                root: OsString::from_vec(vec![0xff]).into(),
+            };
+            let error = publish_worker_job(state, &next, &unserializable).unwrap_err();
+            assert!(matches!(error, UpdateError::Json(_)));
+            assert!(!request_path.exists());
+
+            fs::write(&request_path, b"existing file").unwrap();
+            let error = publish_worker_job(state, &next, &request).unwrap_err();
+            assert!(
+                matches!(error, UpdateError::Io(error) if error.kind() == io::ErrorKind::AlreadyExists)
+            );
+        }
+        assert_eq!(fs::read(state.join("status.json")).unwrap(), previous);
+        assert_eq!(
+            fs::read(&failed.log_path).unwrap(),
+            b"previous worker failed"
+        );
+        assert_eq!(fs::read(&request_path).unwrap(), b"existing file");
+        assert!(!next.log_path.exists());
+        assert!(!nonce.exists());
+        let mut current = read_job(state).unwrap().unwrap();
+        enrich(state, &mut current);
+        assert_eq!(
+            current.in_flight[0].resume.queued_text[0].text,
+            "keep my request"
+        );
+
+        let _lease = acquire_lock(state).unwrap();
+        fs::remove_file(&request_path).unwrap();
+        let log = publish_worker_job(state, &next, &request).unwrap();
+        assert_eq!(log.metadata().unwrap().len(), 0);
+        assert_eq!(read_job(state).unwrap().unwrap().id, next.id);
+        assert_eq!(
+            fs::read(request_path).unwrap(),
+            serde_json::to_vec(&request).unwrap()
+        );
+        assert!(nonce.is_file());
+        assert!(!state.join(FILE).exists());
+        assert_eq!(
+            fs::read(&failed.log_path).unwrap(),
+            b"previous worker failed"
+        );
     }
 
     #[test]
