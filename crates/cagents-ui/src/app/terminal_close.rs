@@ -137,8 +137,10 @@ impl Cagents {
     /// a retained chat's close can fail, or a pane can be refused at commit, with
     /// nothing left to tell the queue. Without this the workspace's only removal
     /// stays taken and the panes behind it stay disabled on "Checking…" until
-    /// the next launch.
-    pub(super) fn settle_close_queue(&mut self) -> Task<Message> {
+    /// the next launch. Records whether that work can change the projection
+    /// owed by the update that just called it.
+    pub(super) fn settle_close_queue(&mut self) -> (Task<Message>, bool) {
+        let mut advanced = false;
         if let Some(card) = self
             .workspace
             .pending_close()
@@ -147,6 +149,7 @@ impl Cagents {
             && !self.removal_owner_running(card)
         {
             self.abandon_removal(card);
+            advanced = true;
         }
         // A pane hidden for a close that ended some other way, or was
         // dropped, comes back.
@@ -158,6 +161,7 @@ impl Cagents {
                 !self.removal_owner_running(*card) && !self.closed_terminal_cards.contains(card)
             })
             .collect();
+        advanced |= !stranded.is_empty();
         for card in stranded {
             self.bring_back_closing_pane(card);
         }
@@ -167,6 +171,7 @@ impl Cagents {
         } else {
             self.held_close_answer.take()
         };
+        advanced |= held.is_some();
         let held = held.map_or_else(Task::none, |answer| {
             self.terminal_close_finished(
                 answer.card,
@@ -189,13 +194,20 @@ impl Cagents {
                     .find(|card| self.closed_terminal_cards.contains(card))
             })
             .flatten();
+        advanced |= waiting.is_some();
         let removal = waiting.map_or_else(Task::none, |card| self.request_card_removal(card));
-        let returns = self.take_away_returns_after_removal();
+        let (returns, removed_returns) = self.take_away_returns_after_removal();
+        advanced |= removed_returns || !self.kept_panes.is_empty();
         let kept = Task::batch([held, self.return_kept_panes(), removal, returns]);
-        if self.queued_card_closes.is_empty() {
-            kept
+        let queued = self.queued_card_closes.len();
+        if queued == 0 {
+            (kept, advanced)
         } else {
-            Task::batch([kept, self.next_queued_card_close()])
+            let next = self.next_queued_card_close();
+            (
+                Task::batch([kept, next]),
+                advanced || queued != self.queued_card_closes.len(),
+            )
         }
     }
 
@@ -2736,8 +2748,25 @@ pub(in crate::app) mod tests {
             );
             assert!(!app.terminal_close_dialog_visible(), "replaced={replaced}");
 
+            let while_blocked = crate::app::terminal_output_tests::projections();
+            drop(app.update(Message::ChatUi(chat_ui::Action::Tick)));
+            assert_eq!(
+                crate::app::terminal_output_tests::projections(),
+                while_blocked
+            );
+
             app.resume_ui.open = false;
-            drop(app.settle_close_queue());
+            let before = crate::app::terminal_output_tests::projections();
+            let message = if replaced {
+                Message::Viewport {
+                    generation: app.workspace_view_generation,
+                    event: WorkspaceViewportEvent::Resized(900.0),
+                }
+            } else {
+                Message::ChatUi(chat_ui::Action::Tick)
+            };
+            drop(app.update(message));
+            assert_eq!(crate::app::terminal_output_tests::projections(), before + 1);
             assert!(
                 !app.workspace.is_hidden(card),
                 "replaced={replaced}: it is back"

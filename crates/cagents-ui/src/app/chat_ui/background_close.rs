@@ -681,12 +681,12 @@ impl Cagents {
     }
 
     /// Removes returned panes that were waiting for the strip to be free.
-    pub(in crate::app) fn take_away_returns_after_removal(&mut self) -> Task<Message> {
+    pub(in crate::app) fn take_away_returns_after_removal(&mut self) -> (Task<Message>, bool) {
         if !self.chat_ui.returns_await_removal || self.workspace.pending_close().is_some() {
-            return Task::none();
+            return (Task::none(), false);
         }
         self.chat_ui.returns_await_removal = false;
-        self.remove_returned_chats()
+        (self.remove_returned_chats(), true)
     }
 
     /// Takes away again a closed pane a shared view brought back after its
