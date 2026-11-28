@@ -1804,17 +1804,31 @@ mod tests {
             generation: 0,
         };
         let renderer = crate::app::tests::headless_renderer();
+        let identity = 7;
+        let link_byte = "A settled paragraph with ".len();
         let mount = |width, settings| {
-            let mut element = paragraph(settings, text, target, None, None, Some(&cache));
+            let mut element = paragraph(
+                settings,
+                text,
+                target,
+                None,
+                Some(selectable_prose::Logical { identity, start: 0 }),
+                Some(&cache),
+            );
             let mut tree = Tree::new(&element);
-            element
-                .as_widget_mut()
-                .layout(
-                    &mut tree,
-                    &renderer,
-                    &layout::Limits::new(Size::ZERO, Size::new(width, f32::INFINITY)),
-                )
-                .size()
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, f32::INFINITY)),
+            );
+            let state = tree.state.downcast_ref::<selectable_prose::State>();
+            let bounds = state.logical_byte_bounds(identity, link_byte).unwrap();
+            let point = iced::Point::new(
+                bounds.x + bounds.width / 2.0,
+                bounds.y + bounds.height / 2.0,
+            );
+            let link = state.link(point).expect("mounted link");
+            (node.size(), bounds, state.hit(point), link)
         };
         let shapes = || selectable_prose::SHAPES.with(std::cell::Cell::get);
         let before = shapes();
@@ -1829,7 +1843,7 @@ mod tests {
         assert_eq!(shapes() - before, 1);
 
         let narrow = mount(220.0, dark);
-        assert!(narrow.height > wide.height);
+        assert!(narrow.0.height > wide.0.height);
         assert_eq!(shapes() - before, 2);
         assert_eq!(mount(220.0, dark), narrow);
         assert_eq!(shapes() - before, 2);
