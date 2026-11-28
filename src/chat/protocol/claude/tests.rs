@@ -5197,7 +5197,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
         .unwrap();
     assert!(loaded.events.is_empty(), "{loaded:?}");
     assert!(
-        matches!(&adapter.tools[&ScopedId::new(None, "toolu_skill")].content, ItemContent::Tool { output, .. } if output.is_empty())
+        matches!(&adapter.tool_item(&ScopedId::new(None, "toolu_skill")).unwrap().content, ItemContent::Tool { output, .. } if output.is_empty())
     );
 }
 
@@ -7360,7 +7360,9 @@ fn correlated_task_lifecycle_updates_the_agent_without_a_duplicate_tool_row() {
         }
     }
     assert_eq!(
-        adapter.tools[&ScopedId::new(None, "claude-task:task-one")]
+        adapter
+            .tool_item(&ScopedId::new(None, "claude-task:task-one"))
+            .unwrap()
             .content
             .status(),
         Some(ToolStatus::Succeeded)
@@ -7436,7 +7438,7 @@ fn uncorrelated_agent_command_and_workflow_tasks_keep_their_fallback_rows() {
     assert_eq!(adapter.visible_task_rows.len(), 3);
     // A command nothing else shows is the command its description names.
     assert!(matches!(
-        &adapter.tools[&ScopedId::new(None, "claude-task:local_bash")].content,
+        &adapter.tool_item(&ScopedId::new(None, "claude-task:local_bash")).unwrap().content,
         ItemContent::Command { label, command, action: CommandAction::Run, .. }
             if label == "Uncorrelated work" && command.is_empty()
     ));
@@ -7658,7 +7660,7 @@ fn a_resumed_agents_notification_leaves_the_message_that_resumed_it() {
             )),
             "{step:?}"
         );
-        let message = adapter.tools.get(&ScopedId::new(None, "resume")).unwrap();
+        let message = adapter.tool_item(&ScopedId::new(None, "resume")).unwrap();
         assert!(matches!(
             message.content,
             ItemContent::Tool {
@@ -7952,12 +7954,18 @@ fn replayed_background_commands_settle_from_any_recorded_notification() {
 #[test]
 fn a_long_background_command_settles_after_many_later_calls() {
     let mut adapter = Claude::default();
-    adapter.receive(json!({"type":"assistant","uuid":"call","message":{"id":"m","content":[{"type":"tool_use","id":"bash","name":"Bash","input":{"command":"cargo test","description":"Run tests","run_in_background":true}}]}})).unwrap();
+    let command = format!("cargo test # {}", "x".repeat(tool_bodies::RESIDENT_BYTES));
+    adapter.receive(json!({"type":"assistant","uuid":"call","message":{"id":"m","content":[{"type":"tool_use","id":"bash","name":"Bash","input":{"command":command,"description":"Run tests","run_in_background":true}}]}})).unwrap();
     adapter.receive(json!({"type":"user","uuid":"launch","tool_use_result":{"backgroundTaskId":"b1"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"bash","content":"Command running in background with ID: b1."}]}})).unwrap();
     for n in 0..MAX_TOOLS + 8 {
         adapter.receive(json!({"type":"assistant","uuid":format!("read-{n}"),"message":{"id":format!("read-message-{n}"),"content":[{"type":"tool_use","id":format!("read-{n}"),"name":"Read","input":{"file_path":"/x"}}]}})).unwrap();
     }
-    assert!(!adapter.tools.contains_key(&ScopedId::new(None, "bash")));
+    let launched = ScopedId::new(None, "bash");
+    assert!(!adapter.tools.contains_key(&launched));
+    assert!(matches!(
+        adapter.evicted_launches[&launched].body,
+        Body::Spilled(_)
+    ));
     let started = adapter.receive(json!({"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"bash","task_type":"local_bash","description":"Run tests"})).unwrap();
     assert!(task_rows(&started).is_empty());
     let notified = adapter.receive(json!({"type":"system","subtype":"task_notification","task_id":"b1","tool_use_id":"bash","status":"failed","summary":"Background command \"Run tests\" failed with exit code 101","uuid":"n"})).unwrap();
@@ -7970,9 +7978,10 @@ fn a_long_background_command_settles_after_many_later_calls() {
                 ItemContent::Command {
                     status: ToolStatus::Failed,
                     exit_code: Some(101),
+                    command: ref settled,
                     ..
                 }
-            ))
+            )) if settled == &command
         ),
         "{:?}",
         shown_command(&notified, "bash")
@@ -8040,7 +8049,7 @@ fn an_unforwarded_command_named_by_a_script_keeps_the_whole_script() {
     let script = "mkdir -p /var/tmp/audit && cat > /var/tmp/audit/run.py <<'EOF'\nprint('hi')\nEOF";
     adapter.receive(json!({"type":"system","subtype":"task_started","task_id":"b3","tool_use_id":"unseen","owned_by_subagent":true,"task_type":"local_bash","description":script})).unwrap();
     assert!(matches!(
-        &adapter.tools[&ScopedId::new(None, "claude-task:b3")].content,
+        &adapter.tool_item(&ScopedId::new(None, "claude-task:b3")).unwrap().content,
         ItemContent::Command { label, command, .. } if label.is_empty() && command == script
     ));
 }
@@ -8149,7 +8158,9 @@ fn live_recorded_notifications_settle_the_bound_agent_without_a_second_delivery(
             assert!(adapter.background_agents.contains("tool-two"));
             assert_eq!(adapter.ended_agent("tool-one"), Some(expected));
             assert_eq!(
-                adapter.tools[&ScopedId::new(None, "claude-task:task-one")]
+                adapter
+                    .tool_item(&ScopedId::new(None, "claude-task:task-one"))
+                    .unwrap()
                     .content
                     .status(),
                 Some(expected)
@@ -8390,7 +8401,9 @@ fn notification_settlement_ignores_partial_human_unmatched_and_conflicting_ident
         assert_eq!(adapter.background_agents.len(), 2);
         assert!(adapter.ended_agents.is_empty());
         assert_eq!(
-            adapter.tools[&ScopedId::new(None, "claude-task:task-one")]
+            adapter
+                .tool_item(&ScopedId::new(None, "claude-task:task-one"))
+                .unwrap()
                 .content
                 .status(),
             Some(ToolStatus::Running)
@@ -8553,7 +8566,9 @@ fn a_monitors_final_event_settles_its_row_and_later_notices_still_count() {
     adapter.receive(json!({"type":"user","uuid":"batch","origin":{"kind":"task-notification"},"message":{"content":format!("{advisory}\n{agent}")}})).unwrap();
     assert!(adapter.background_agents.is_empty());
     let row = |adapter: &Claude| {
-        adapter.tools[&ScopedId::new(None, "claude-task:mon")]
+        adapter
+            .tool_item(&ScopedId::new(None, "claude-task:mon"))
+            .unwrap()
             .content
             .status()
     };
@@ -8573,7 +8588,9 @@ fn a_notice_without_a_status_leaves_running_work_running() {
     adapter.receive(json!({"type":"user","uuid":"check-in","origin":{"kind":"task-notification"},"message":{"content":check_in}})).unwrap();
     let step = adapter.receive(json!({"type":"user","uuid":"resumed","origin":{"kind":"task-notification"},"message":{"content":resumed}})).unwrap();
     assert_eq!(
-        adapter.tools[&ScopedId::new(None, "claude-task:cmd")]
+        adapter
+            .tool_item(&ScopedId::new(None, "claude-task:cmd"))
+            .unwrap()
             .content
             .status(),
         Some(ToolStatus::Running)
@@ -9311,7 +9328,9 @@ fn a_workflow_row_settles_from_a_text_notice_but_not_from_an_event() {
     let mut adapter = Claude::default();
     adapter.receive(json!({"type":"system","subtype":"task_started","task_id":"wf","tool_use_id":"call-wf","task_type":"local_workflow"})).unwrap();
     let row = |adapter: &Claude| {
-        adapter.tools[&ScopedId::new(None, "claude-task:wf")]
+        adapter
+            .tool_item(&ScopedId::new(None, "claude-task:wf"))
+            .unwrap()
             .content
             .status()
     };
@@ -9412,7 +9431,9 @@ fn live_monitor_events_leave_their_running_task_row_running() {
             .iter()
             .any(|event| matches!(event, Event::Item(item) if item.id == "claude-task:b1"))
     );
-    let row = &adapter.tools[&ScopedId::new(None, "claude-task:b1")];
+    let row = &adapter
+        .tool_item(&ScopedId::new(None, "claude-task:b1"))
+        .unwrap();
     assert_eq!(row.content.status(), Some(ToolStatus::Running));
 }
 
@@ -13908,18 +13929,7 @@ fn claude_history_recovers_more_parallel_results_than_the_tool_cache_can_hold() 
     for record in history.page().unwrap() {
         adapter.history_message(&record, &mut step).unwrap();
     }
-    let items = settled(
-        step.events
-            .into_iter()
-            .filter_map(|event| {
-                if let Event::Item(item) = event {
-                    Some(item)
-                } else {
-                    None
-                }
-            })
-            .collect(),
-    );
+    let items = settled(step.events);
     assert_eq!(items.len(), count);
     for (index, item) in items.iter().enumerate() {
         if index % 17 == 0 {
@@ -13972,7 +13982,9 @@ fn claude_history_context_selects_only_the_matching_call_and_preserves_completio
         }
     }
     assert_eq!(
-        adapter.tools[&ScopedId::new(None, "wanted")]
+        adapter
+            .tool_item(&ScopedId::new(None, "wanted"))
+            .unwrap()
             .content
             .status(),
         Some(ToolStatus::Succeeded)
@@ -14007,7 +14019,7 @@ fn claude_history_context_separates_branches_and_excludes_retracted_and_future_c
     let mut step = Step::default();
     adapter.message(&json!({"type":"user","uuid":"live","_cagents_history_tool_call":correlation_call("unlogged","/wrong/spoof.rs"),"message":{"content":[correlation_result("unlogged",false)]}}),&mut step).unwrap();
     assert!(
-        matches!(&adapter.tools[&ScopedId::new(None, "unlogged")].content,ItemContent::Tool{name,status:ToolStatus::Succeeded,..} if name=="Tool")
+        matches!(&adapter.tool_item(&ScopedId::new(None, "unlogged")).unwrap().content,ItemContent::Tool{name,status:ToolStatus::Succeeded,..} if name=="Tool")
     );
 }
 #[test]
@@ -14052,7 +14064,7 @@ fn claude_history_large_dependency_pairs_stay_bounded_and_errors_keep_the_cursor
     };
     adapter.tool(
         None,
-        Item {
+        &Item {
             id: "confirmed".into(),
             role: Role::Assistant,
             started_at: None,
@@ -14066,7 +14078,9 @@ fn claude_history_large_dependency_pairs_stay_bounded_and_errors_keep_the_cursor
     assert!(adapter.command(Command::LoadEarlier).is_err());
     assert_eq!(adapter.history.as_ref().unwrap().offset, prior);
     assert_eq!(
-        adapter.tools[&ScopedId::new(None, "confirmed")]
+        adapter
+            .tool_item(&ScopedId::new(None, "confirmed"))
+            .unwrap()
             .content
             .status(),
         Some(ToolStatus::Succeeded)
@@ -16717,5 +16731,327 @@ fn tracked_compaction_requires_a_manual_boundary_in_its_root_result() {
                 Some(CompactionOutcome::Unconfirmed(_))
             ));
         }
+    }
+}
+
+#[test]
+fn cached_tool_bodies_stay_bounded_and_late_updates_keep_their_scope() {
+    use tool_bodies::RESIDENT_BYTES;
+
+    let mut adapter = Claude::default();
+    let read = |parent: Option<&str>, id: &str, path: &str| {
+        json!({
+            "type":"assistant", "uuid":format!("call-{parent:?}-{id}"), "parent_tool_use_id":parent,
+            "message":{"content":[{"type":"tool_use","id":id,"name":"Read","input":{"file_path":path}}]}
+        })
+    };
+    let result = |parent: Option<&str>, id: &str, output: &str| {
+        json!({
+            "type":"user", "uuid":format!("result-{parent:?}-{id}"), "parent_tool_use_id":parent,
+            "message":{"content":[{"type":"tool_result","tool_use_id":id,"content":output}]}
+        })
+    };
+    let output = "source line\n".repeat(65536);
+    for index in 0..4 {
+        let id = format!("read-{index}");
+        adapter.receive(read(None, &id, "/repo/source.rs")).unwrap();
+        adapter.receive(result(None, &id, &output)).unwrap();
+        assert!(adapter.tool_bodies.resident_bytes <= RESIDENT_BYTES);
+    }
+
+    let root = ScopedId::new(None, "same");
+    let child = ScopedId::new(Some("worker"), "same");
+    adapter.receive(read(None, &root.id, "/root.txt")).unwrap();
+    let child_path = format!("/{}", "p".repeat(MAX_TEXT / 2));
+    adapter
+        .receive(read(Some("worker"), &child.id, &child_path))
+        .unwrap();
+    assert!(matches!(adapter.tools[&child].body, Body::Spilled(_)));
+    assert!(adapter.task_call("same").is_none());
+
+    let step = adapter
+        .receive(result(Some("worker"), &child.id, "contents"))
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(
+        event,
+        Event::SubagentItem { id, item: Item { content: ItemContent::Command { command, output, status: ToolStatus::Succeeded, .. }, .. } }
+            if id == "worker" && command == &child_path && output == "contents"
+    )));
+    assert_eq!(adapter.tools[&root].status, Some(ToolStatus::Running));
+    assert_eq!(adapter.tools[&child].status, Some(ToolStatus::Succeeded));
+
+    adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert!(adapter.tools.is_empty());
+    assert_eq!(adapter.tool_bodies.resident_bytes, 0);
+}
+
+#[test]
+fn spilled_skill_instructions_survive_launch_acknowledgement() {
+    let mut adapter = Claude::default();
+    let filler = Item {
+        id: "filler".to_owned(),
+        role: Role::Assistant,
+        started_at: None,
+        at: None,
+        content: ItemContent::Tool {
+            name: "Read".into(),
+            input: String::new(),
+            output: "x".repeat(tool_bodies::RESIDENT_BYTES - 1024),
+            status: ToolStatus::Succeeded,
+        },
+    };
+    adapter.tool(None, &filler);
+    let instructions = format!("{SKILL_BODY}\n{}", "More instructions.\n".repeat(100));
+    adapter.receive(json!({"type":"assistant","uuid":"call","message":{"id":"msg-call","content":[{"type":"tool_use","id":"skill","name":"Skill","input":{"skill":"release-notes"}}]}})).unwrap();
+    adapter.receive(json!({"type":"user","uuid":"instructions","isSynthetic":true,"message":{"content":[{"type":"text","text":instructions}]}})).unwrap();
+    assert!(matches!(
+        adapter.tools[&ScopedId::new(None, "skill")].body,
+        Body::Spilled(_)
+    ));
+
+    let step = adapter.receive(json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"skill","content":"Launching skill: release-notes"}]}})).unwrap();
+    assert!(step.events.iter().any(|event| matches!(
+        event,
+        Event::Item(Item { id, content: ItemContent::Tool { output, status: ToolStatus::Succeeded, .. }, .. })
+            if id == "skill" && output == &instructions
+    )));
+}
+
+#[test]
+fn a_full_spill_still_publishes_current_tool_results() {
+    let mut adapter = Claude::default();
+    adapter.tool_bodies.exhaust_spill();
+    let output = "source line\n".repeat(65536);
+    for index in 0..4 {
+        let id = format!("read-{index}");
+        adapter.receive(json!({
+            "type":"assistant", "uuid":format!("call-{index}"),
+            "message":{"content":[{"type":"tool_use","id":id,"name":"Read","input":{"file_path":"/example.txt"}}]}
+        })).unwrap();
+        let step = adapter
+            .receive(json!({
+                "type":"user", "uuid":format!("result-{index}"),
+                "message":{"content":[{"type":"tool_result","tool_use_id":id,"content":output}]}
+            }))
+            .unwrap();
+        assert!(step.events.iter().any(|event| matches!(
+            event,
+            Event::Item(Item { id: shown, content: ItemContent::Command { command, output: text, status: ToolStatus::Succeeded, .. }, .. })
+                if shown == &id && command == "/example.txt" && text == &output
+        )));
+        assert!(adapter.completed_tool(None, &id));
+    }
+    assert!(matches!(
+        adapter.tools[&ScopedId::new(None, "read-3")].body,
+        Body::Unavailable
+    ));
+    let replay = adapter
+        .receive(json!({
+            "type":"user", "uuid":"result-3",
+            "message":{"content":[{"type":"tool_result","tool_use_id":"read-3","content":output}]}
+        }))
+        .unwrap();
+    assert!(
+        !replay
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Item(item) if item.id == "read-3"))
+    );
+    assert!(replay.events.iter().any(|event| matches!(
+        event,
+        Event::ToolSettlement { parent: None, id, status: ToolStatus::Succeeded, .. }
+            if id == "read-3"
+    )));
+    let retracted = adapter
+        .receive(json!({
+            "type":"assistant","uuid":"replacement","supersedes":["result-3"],
+            "message":{"content":[{"type":"text","text":"Replaced the old result."}]}
+        }))
+        .unwrap();
+    assert!(retracted.events.iter().any(|event| matches!(event,
+        Event::ItemsRemoved { ids } if ids.iter().any(|id| id == "read-3")
+    )));
+    assert!(adapter.tool_bodies.resident_bytes <= tool_bodies::RESIDENT_BYTES);
+}
+
+#[test]
+fn a_full_spill_settles_a_task_without_replacing_its_command() {
+    let mut adapter = Claude::default();
+    adapter.tool_bodies.exhaust_spill();
+    let command = format!("cargo test\n# {}", "x".repeat(tool_bodies::RESIDENT_BYTES));
+    let started = adapter
+        .receive(json!({
+            "type":"system", "subtype":"task_started", "task_id":"task", "task_type":"local_bash",
+            "description":command,
+        }))
+        .unwrap();
+    assert!(matches!(shown_command(&started, "claude-task:task"),
+        Some((None, ItemContent::Command { command: shown, status: ToolStatus::Running, .. }))
+            if shown == command));
+    assert!(matches!(
+        adapter.tools[&ScopedId::new(None, "claude-task:task")].body,
+        Body::Unavailable
+    ));
+
+    let ended = adapter
+        .receive(json!({
+            "type":"system", "subtype":"task_notification", "task_id":"task",
+            "status":"failed", "summary":"Background command failed with exit code 7", "uuid":"end"
+        }))
+        .unwrap();
+    assert!(shown_command(&ended, "claude-task:task").is_none());
+    assert!(ended.events.iter().any(|event| matches!(
+        event,
+        Event::ToolSettlement { parent: None, id, status: ToolStatus::Failed, exit_code: Some(7), .. }
+            if id == "claude-task:task"
+    )));
+}
+
+#[test]
+fn a_full_spill_keeps_skill_instructions_through_replayed_call_and_ack() {
+    let mut adapter = Claude::default();
+    adapter.tool_bodies.exhaust_spill();
+    adapter.tool(
+        None,
+        &Item {
+            id: "filler".into(),
+            role: Role::Assistant,
+            started_at: None,
+            at: None,
+            content: ItemContent::Tool {
+                name: "Read".into(),
+                input: String::new(),
+                output: "x".repeat(tool_bodies::RESIDENT_BYTES - 1024),
+                status: ToolStatus::Succeeded,
+            },
+        },
+    );
+    let instructions = format!("{SKILL_BODY}\n{}", "More instructions.\n".repeat(100));
+    let call = json!({"type":"assistant","uuid":"call","message":{"id":"msg","content":[{"type":"tool_use","id":"skill","name":"Skill","input":{"skill":"release-notes"}}]}});
+    adapter.receive(call.clone()).unwrap();
+    adapter.receive(json!({"type":"user","uuid":"instructions","isSynthetic":true,"message":{"content":[{"type":"text","text":instructions}]}})).unwrap();
+    assert!(matches!(
+        adapter.tools[&ScopedId::new(None, "skill")].body,
+        Body::Unavailable
+    ));
+
+    let replay = adapter.receive(call).unwrap();
+    assert!(
+        !replay
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Item(item) if item.id == "skill"))
+    );
+    let ack = adapter.receive(json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"skill","content":"Launching skill: release-notes"}]}})).unwrap();
+    assert!(ack.events.iter().any(|event| matches!(
+        event,
+        Event::ToolSettlement { parent: None, id, status: ToolStatus::Succeeded, .. } if id == "skill"
+    )));
+    assert!(
+        !ack.events
+            .iter()
+            .any(|event| matches!(event, Event::Item(item) if item.id == "skill"))
+    );
+}
+
+#[test]
+fn a_full_spill_preserves_fresh_output_and_agent_launch_receipts() {
+    let mut adapter = Claude::default();
+    adapter.tool_bodies.exhaust_spill();
+    let large = "x".repeat(tool_bodies::RESIDENT_BYTES);
+    adapter
+        .receive(json!({
+            "type":"assistant", "uuid":"call",
+            "message":{"content":[
+                {"type":"tool_use","id":"bash","name":"Bash","input":{"command":large}},
+                {"type":"tool_use","id":"worker","name":"Agent","input":{"prompt":large}},
+            ]}
+        }))
+        .unwrap();
+    for id in ["bash", "worker"] {
+        assert!(matches!(
+            adapter.tools[&ScopedId::new(None, id)].body,
+            Body::Unavailable
+        ));
+    }
+
+    let result = adapter.receive(json!({
+        "type":"user","uuid":"bash-result",
+        "message":{"content":[{"type":"tool_result","tool_use_id":"bash","content":[
+            {"type":"text","text":"Done"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1hZ2U="}}
+        ]}]}
+    })).unwrap();
+    assert!(result.events.iter().any(|event| matches!(
+        event,
+        Event::ToolSettlement { id, output: Some(output), status: ToolStatus::Succeeded, .. }
+            if id == "bash" && output == "Done\n[image attachment]"
+    )));
+    assert!(result.events.iter().any(|event| matches!(
+        event,
+        Event::Item(Item { id, content: ItemContent::Image { .. }, .. }) if id == "bash:image:1"
+    )));
+
+    let launched = adapter.receive(json!({
+        "type":"user","uuid":"launch","tool_use_result":{"status":"async_launched","agentId":"native-worker"},
+        "message":{"content":[{"type":"tool_result","tool_use_id":"worker","content":"Launched"}]}
+    })).unwrap();
+    assert!(adapter.background_agents.contains("worker"));
+    assert!(launched.events.iter().any(|event| matches!(
+        event,
+        Event::AgentAddress(AgentAddress { address, subagent })
+            if address == "native-worker" && subagent == "worker"
+    )));
+}
+
+#[test]
+fn a_full_spill_replays_skill_output_and_status_in_saved_pages() {
+    for initialize in [false, true] {
+        let instructions = format!("{SKILL_BODY}\n{}", "More instructions.\n".repeat(100));
+        let mut adapter = Claude {
+            history: Some(correlation_history(vec![
+                json!({"type":"assistant","uuid":"call","message":{"content":[{"type":"tool_use","id":"skill","name":"Skill","input":{"skill":"release-notes"}}]}}),
+                json!({"type":"user","uuid":"instructions","isMeta":true,"turnCompanion":true,"sourceToolUseID":"skill","message":{"content":[{"type":"text","text":instructions}]}}),
+                json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"skill","content":"Launching skill: release-notes"}]}}),
+            ])),
+            ..Claude::default()
+        };
+        adapter.tool_bodies.exhaust_spill();
+        adapter.tool(
+            None,
+            &Item {
+                id: "filler".into(),
+                role: Role::Assistant,
+                started_at: None,
+                at: None,
+                content: ItemContent::Tool {
+                    name: "Read".into(),
+                    input: String::new(),
+                    output: "x".repeat(tool_bodies::RESIDENT_BYTES - 1024),
+                    status: ToolStatus::Succeeded,
+                },
+            },
+        );
+        let step = if initialize {
+            adapter.initialize()
+        } else {
+            adapter.command(Command::LoadEarlier)
+        }
+        .unwrap();
+        let items = step
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::History { items, .. } => Some(items),
+                _ => None,
+            })
+            .unwrap();
+        assert!(items.iter().any(|item| matches!(
+            &item.content,
+            ItemContent::Tool { name, output, status: ToolStatus::Succeeded, .. }
+                if name == "Skill" && output == &instructions
+        )));
     }
 }

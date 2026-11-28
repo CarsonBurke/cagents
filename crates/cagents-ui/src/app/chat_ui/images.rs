@@ -3,6 +3,7 @@
 use super::*;
 mod canvas;
 pub(super) mod clipboard;
+mod decode;
 pub(super) mod figure;
 pub(super) mod preview;
 pub(super) mod tiles;
@@ -87,6 +88,14 @@ impl std::hash::Hash for Pressure {
 }
 #[cfg(test)]
 impl Pressure {
+    pub(super) fn for_test(resource: Arc<tokio::sync::Semaphore>, permits: u32) -> Self {
+        Self {
+            resource,
+            permits,
+            retained: false,
+        }
+    }
+
     /// A read deferred for `permits` bytes of pixels, none of them free.
     pub(in crate::app) fn on_pixels(permits: u32) -> Self {
         Self {
@@ -131,7 +140,13 @@ fn bounded_handle_size(bytes: Vec<u8>, budget: &Budget, edge: Option<u32>) -> Lo
     bounded_handle_within(bytes, budget, edge.map(|edge| (edge, edge)))
 }
 fn bounded_handle_within(bytes: Vec<u8>, budget: &Budget, bound: Option<(u32, u32)>) -> Loaded {
-    decode_handle(&bytes, budget, bound, chat::MAX_INLINE_IMAGE_BYTES)
+    decode_handle(
+        &bytes,
+        budget,
+        bound,
+        chat::MAX_INLINE_IMAGE_BYTES,
+        DecodeAdmission::Defer,
+    )
 }
 
 /// How large a transcript image is decoded: as large as the place it is drawn
@@ -166,76 +181,75 @@ impl Fit {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DecodeAdmission {
+    Defer,
+    Wait,
+}
+impl DecodeAdmission {
+    /// All blocking callers already own an image worker. Acquire transient
+    /// memory inside the worker for encoding too, so no job can hold one
+    /// resource while waiting on a worker that needs it.
+    fn reserve(
+        self,
+        resource: &Arc<tokio::sync::Semaphore>,
+        bytes: u32,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, Loaded> {
+        match self {
+            Self::Defer => reserve(resource, bytes, false),
+            Self::Wait => {
+                iced::futures::executor::block_on(resource.clone().acquire_many_owned(bytes))
+                    .map_err(|_| Loaded::Unavailable)
+            }
+        }
+    }
+}
+
 fn decode_handle(
     bytes: &[u8],
     budget: &Budget,
     bound: Option<(u32, u32)>,
     max_bytes: usize,
+    admission: DecodeAdmission,
 ) -> Loaded {
     if bytes.len() > max_bytes {
         return Loaded::Unavailable;
     }
-    let Some((width, height)) = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .ok()
-        .and_then(|reader| reader.into_dimensions().ok())
-    else {
+    let _encoded = match admission.reserve(&budget.encoded, bytes.len() as u32) {
+        Ok(permit) => permit,
+        Err(loaded) => return loaded,
+    };
+    // A codec may allocate before revealing its dimensions. Admit its full
+    // working set up front so two decoders cannot both hold metadata while
+    // waiting to reserve more memory. Previews retry outside the worker.
+    let _decode = match admission.reserve(&budget.decode, DECODE_BUDGET as u32) {
+        Ok(permit) => permit,
+        Err(loaded) => return loaded,
+    };
+    use image::ImageDecoder;
+    let Some((mut decoder, orientation)) = decode::decoder(bytes) else {
         return Loaded::Unavailable;
     };
-    let pixels = u64::from(width) * u64::from(height);
-    if width == 0 || height == 0 || pixels > MAX_PIXELS {
+    let (width, height) = decoder.dimensions();
+    let pixel_count = u64::from(width) * u64::from(height);
+    if !decode::fits(width, height) || decoder.total_bytes() > MAX_DECODE_BYTES {
         return Loaded::Unavailable;
     }
-    let encoded = match reserve(&budget.encoded, bytes.len() as u32, false) {
-        Ok(permit) => permit,
-        Err(deferred) => return deferred,
-    };
-    // Reserve before decode so temporary budget pressure can retry without
-    // repeatedly spending the two workers on full-size pixel conversion. The
-    // thumbnail never upscales and fits inside the bound's area, even after
-    // orientation.
-    let retained_pixels = bound.map_or(pixels, |(bound_width, bound_height)| {
-        pixels.min(u64::from(bound_width) * u64::from(bound_height))
+    // Codec work and decoded pixels fit in the transient reservation. The
+    // decoder is gone before conversion, rotation and thumbnailing, which
+    // can each use up to one more full-size RGBA buffer.
+    let retained_pixels = bound.map_or(pixel_count, |(bound_width, bound_height)| {
+        pixel_count.min(u64::from(bound_width) * u64::from(bound_height))
     });
     let mut pixels = match reserve(&budget.pixels, (retained_pixels * 4) as u32, true) {
         Ok(permit) => permit,
         Err(deferred) => return deferred,
     };
-    use image::ImageDecoder;
-    let mut reader =
-        match image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format() {
-            Ok(reader) => reader,
-            Err(_) => return Loaded::Unavailable,
-        };
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(width);
-    limits.max_image_height = Some(height);
-    limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits);
-    let Ok(mut decoder) = reader.into_decoder() else {
-        return Loaded::Unavailable;
-    };
-    let decoded_bytes = decoder.total_bytes();
-    if decoder.dimensions() != (width, height) || decoded_bytes > MAX_DECODE_BYTES {
-        return Loaded::Unavailable;
-    }
-    // Account for the decoder's output and simultaneous RGBA conversion/rotation
-    // buffers. This bounds known pixel buffers across both workers, rather than
-    // assuming a four-byte pixel for 16-bit or floating-point source formats.
-    let rgba_bytes = u64::from(width) * u64::from(height) * 4;
-    let Some(decode_bytes) = decoded_bytes
-        .checked_add(rgba_bytes * 2)
-        .and_then(|total| u32::try_from(total).ok())
-    else {
-        return Loaded::Unavailable;
-    };
-    let _decode = match reserve(&budget.decode, decode_bytes, false) {
-        Ok(permit) => permit,
-        Err(deferred) => return deferred,
-    };
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let orientation = orientation.unwrap_or_else(|| {
+        decoder
+            .orientation()
+            .unwrap_or(image::metadata::Orientation::NoTransforms)
+    });
     let Ok(decoded) = image::DynamicImage::from_decoder(decoder) else {
         return Loaded::Unavailable;
     };
@@ -257,8 +271,6 @@ fn decode_handle(
     // Renderer clones retain exactly the actual thumbnail allocation, rather
     // than its conservative square admission reservation.
     drop(pixels.split(excess));
-    let _ = bytes;
-    drop(encoded);
     let bytes = iced::advanced::graphics::core::Bytes::from_owner(Pixels {
         bytes: rgba.into_raw().into_boxed_slice(),
         _pixels: pixels,
@@ -333,8 +345,8 @@ impl Origin {
         }
     }
 }
-fn load(item: &chat::Item, origin: &Origin, fit: Fit) -> Loaded {
-    load_fit_with_request(item, origin, fit, crate::device_service::request)
+fn load(item: &chat::Item, origin: &Origin, fit: Fit, admission: DecodeAdmission) -> Loaded {
+    load_fit_with_request(item, origin, fit, admission, crate::device_service::request)
 }
 #[cfg(test)]
 fn load_with_request(
@@ -344,12 +356,13 @@ fn load_with_request(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, String>,
 ) -> Loaded {
-    load_fit_with_request(item, origin, Fit::Full, request)
+    load_fit_with_request(item, origin, Fit::Full, DecodeAdmission::Defer, request)
 }
 fn load_fit_with_request(
     item: &chat::Item,
     origin: &Origin,
     fit: Fit,
+    admission: DecodeAdmission,
     request: impl FnOnce(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, String>,
@@ -361,7 +374,13 @@ fn load_fit_with_request(
         return Loaded::Unavailable;
     };
     if let Some(reference) = reference {
-        return managed_with_request(reference, origin.device.is_some(), fit.bound(), request);
+        return managed_with_request(
+            reference,
+            origin.device.is_some(),
+            fit.bound(),
+            admission,
+            request,
+        );
     }
     if path.starts_with("data:image/") {
         let bytes = (path.len() <= chat::MAX_INLINE_IMAGE_URL_BYTES)
@@ -373,21 +392,34 @@ fn load_fit_with_request(
                     .ok()
             });
         return bytes.map_or(Loaded::Unavailable, |bytes| {
-            bounded_handle_within(bytes, budget(), fit.bound())
+            decode_handle(
+                &bytes,
+                budget(),
+                fit.bound(),
+                chat::MAX_INLINE_IMAGE_BYTES,
+                admission,
+            )
         });
     }
-    load_file_with_request(Path::new(path), origin, fit, request)
+    load_file_with_request(Path::new(path), origin, fit, admission, request)
 }
 fn load_file_with_request(
     path: &Path,
     origin: &Origin,
     fit: Fit,
+    admission: DecodeAdmission,
     request: impl FnOnce(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, String>,
 ) -> Loaded {
     match file_bytes_with_request(path, origin, request) {
-        Ok(bytes) => match bounded_handle_within(bytes, budget(), fit.bound()) {
+        Ok(bytes) => match decode_handle(
+            &bytes,
+            budget(),
+            fit.bound(),
+            chat::MAX_INLINE_IMAGE_BYTES,
+            admission,
+        ) {
             Loaded::Unavailable => Loaded::Failed(format!(
                 "Cannot preview {path:?} on {}: unsupported, damaged or oversized image.",
                 origin.device.as_deref().unwrap_or("this device")
@@ -482,7 +514,13 @@ pub(in crate::app) async fn file_preview(
         ));
     }
     match worker(move || {
-        load_file_with_request(&path, &origin, Fit::Full, crate::device_service::request)
+        load_file_with_request(
+            &path,
+            &origin,
+            Fit::Full,
+            DecodeAdmission::Wait,
+            crate::device_service::request,
+        )
     })
     .await
     {
@@ -502,6 +540,7 @@ fn managed_with_request(
     reference: &chat::ImageReference,
     remote: bool,
     bound: Option<(u32, u32)>,
+    admission: DecodeAdmission,
     request: impl FnOnce(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, String>,
@@ -519,7 +558,13 @@ fn managed_with_request(
         chat::attachment_assets::read(reference, crate::device_service::MAX_DEVICE_IMAGE_BYTES)
     };
     match bytes {
-        Ok(bytes) => match bounded_handle_within(bytes, budget(), bound) {
+        Ok(bytes) => match decode_handle(
+            &bytes,
+            budget(),
+            bound,
+            chat::MAX_INLINE_IMAGE_BYTES,
+            admission,
+        ) {
             Loaded::Unavailable => Loaded::Failed(format!(
                 "Cannot preview {}: unsupported, damaged, or larger than the 16 MiB preview limit.",
                 reference.label()
@@ -542,6 +587,7 @@ pub(super) fn attachment_preview(attachment: &chat::Attachment) -> Loaded {
             reference,
             crate::device::is_remote(),
             None,
+            DecodeAdmission::Wait,
             crate::device_service::request,
         );
     }
@@ -554,7 +600,13 @@ pub(super) fn attachment_preview(attachment: &chat::Attachment) -> Loaded {
         return Loaded::Failed(error);
     }
     read_file(&attachment.path).map_or(Loaded::Unavailable, |bytes| {
-        bounded_handle_size(bytes, budget(), None)
+        decode_handle(
+            &bytes,
+            budget(),
+            None,
+            chat::MAX_INLINE_IMAGE_BYTES,
+            DecodeAdmission::Wait,
+        )
     })
 }
 pub(super) fn managed_thumbnail(reference: &chat::ImageReference) -> Loaded {
@@ -562,6 +614,7 @@ pub(super) fn managed_thumbnail(reference: &chat::ImageReference) -> Loaded {
         reference,
         crate::device::is_remote(),
         Some((128, 128)),
+        DecodeAdmission::Defer,
         crate::device_service::request,
     )
 }
@@ -612,7 +665,8 @@ fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = Message> 
             pressure.available().await;
         }
         let item = source.item.clone();
-        let loaded = worker(move || load(&item, &source.origin, source.fit)).await;
+        let loaded =
+            worker(move || load(&item, &source.origin, source.fit, DecodeAdmission::Defer)).await;
         action(Action::ImageLoaded(
             source.target,
             source.item,
@@ -673,6 +727,7 @@ pub(super) fn validate_attachment(
         budget(),
         Some((1, 1)),
         chat::attachment_assets::MAX_IMAGE_BYTES as usize,
+        DecodeAdmission::Wait,
     ) {
         Loaded::Ready(_) => Ok(format),
         Loaded::Deferred(_) => Err("Image memory is busy. Try attaching the image again.".into()),
@@ -1163,11 +1218,15 @@ enum ViewerSource {
 impl ViewerSource {
     fn read(&self) -> Loaded {
         match self {
-            Self::Transcript(item, origin) => load(item, origin, Fit::Full),
+            Self::Transcript(item, origin) => load(item, origin, Fit::Full, DecodeAdmission::Wait),
             Self::Attachment(attachment) => attachment_preview(attachment),
-            Self::File(path, origin) => {
-                load_file_with_request(path, origin, Fit::Full, crate::device_service::request)
-            }
+            Self::File(path, origin) => load_file_with_request(
+                path,
+                origin,
+                Fit::Full,
+                DecodeAdmission::Wait,
+                crate::device_service::request,
+            ),
         }
     }
 }
@@ -2344,6 +2403,7 @@ mod tests {
             &path,
             &origin,
             Fit::Full,
+            DecodeAdmission::Defer,
             |operation| {
                 assert!(
                     matches!(operation, crate::device_service::Operation::ReadImage { root, path: sent }
@@ -2411,12 +2471,22 @@ mod tests {
             Loaded::Failed(error) if error.contains("child conversation's working directory"))
         );
         assert!(matches!(
-            load(&image_item("../image.png".into()), &origin, Fit::Full),
+            load(
+                &image_item("../image.png".into()),
+                &origin,
+                Fit::Full,
+                DecodeAdmission::Defer
+            ),
             Loaded::Ready(_)
         ));
         for path in ["docs/image-*.png", "docs/image-{a,b}.png"] {
             assert!(matches!(
-                load(&image_item(path.into()), &origin, Fit::Full),
+                load(
+                    &image_item(path.into()),
+                    &origin,
+                    Fit::Full,
+                    DecodeAdmission::Defer
+                ),
                 Loaded::Failed(_)
             ));
         }
@@ -2831,6 +2901,106 @@ mod tests {
         assert_eq!(budget.pixels.available_permits(), 4);
         assert_eq!(budget.decode.available_permits(), DECODE_BUDGET);
     }
+    #[test]
+    fn preview_admits_both_budgets_before_parsing_an_image() {
+        let bytes = b"invalid image";
+        let no_encoded = Budget::new(0, 4);
+        let loaded = bounded_handle(bytes.to_vec(), &no_encoded);
+        assert!(matches!(loaded, Loaded::Deferred(pressure)
+            if Arc::ptr_eq(&pressure.resource, &no_encoded.encoded)));
+
+        let busy = Budget::new(bytes.len(), 4);
+        let permit = busy.block_decoder();
+        let loaded = bounded_handle(bytes.to_vec(), &busy);
+        assert!(matches!(loaded, Loaded::Deferred(pressure)
+            if Arc::ptr_eq(&pressure.resource, &busy.decode)));
+        assert_eq!(busy.encoded.available_permits(), bytes.len());
+        drop(permit);
+        assert!(matches!(
+            bounded_handle(bytes.to_vec(), &busy),
+            Loaded::Unavailable
+        ));
+    }
+
+    #[test]
+    fn explicit_decode_waits_for_transient_work_but_not_retained_pixels() {
+        let bytes = png();
+        for capacity in [0, 4] {
+            let budget = Budget::new(bytes.len(), capacity);
+            let permit = budget.block_decoder();
+            let (started, start) = std::sync::mpsc::channel();
+            let (finished, finish) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    started.send(()).unwrap();
+                    let loaded =
+                        decode_handle(&bytes, &budget, None, bytes.len(), DecodeAdmission::Wait);
+                    finished.send(loaded).unwrap();
+                });
+                start.recv().unwrap();
+                assert!(matches!(
+                    finish.recv_timeout(std::time::Duration::from_millis(50)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ));
+                drop(permit);
+                let loaded = finish
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+                match capacity {
+                    0 => assert!(matches!(loaded, Loaded::Deferred(pressure) if pressure.retained)),
+                    _ => assert!(matches!(loaded, Loaded::Ready(_))),
+                }
+            });
+            assert_eq!(budget.encoded.available_permits(), bytes.len());
+            assert_eq!(budget.decode.available_permits(), DECODE_BUDGET);
+        }
+    }
+
+    #[test]
+    fn png_pixel_product_is_checked_before_metadata() {
+        let mut bytes = png();
+        // 4096 × 4097 RGBA8 IHDR and its CRC. The pinned decoder can read
+        // the header without reading any of the existing pixel data.
+        bytes[16..33].copy_from_slice(&[
+            0, 0, 16, 0, 0, 0, 16, 1, 8, 6, 0, 0, 0, 0x39, 0xff, 0xf7, 0xb2,
+        ]);
+        assert_eq!(
+            image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png)
+                .into_dimensions()
+                .unwrap(),
+            (4096, 4097)
+        );
+        assert!(decode::decoder(&bytes).is_none());
+    }
+
+    #[test]
+    fn ico_png_decodes_only_the_selected_entry_bytes() {
+        let mut bytes = Vec::new();
+        image::write_buffer_with_format(
+            &mut std::io::Cursor::new(&mut bytes),
+            &[1, 2, 3, 255],
+            1,
+            1,
+            image::ExtendedColorType::Rgba8,
+            image::ImageFormat::Ico,
+        )
+        .unwrap();
+        assert!(matches!(
+            bounded_handle(bytes.clone(), &Budget::new(1024, 4)),
+            Loaded::Ready(_)
+        ));
+        // The same PNG signature is present but its image is outside the
+        // entry's declared range.
+        for length in [7u32, 8] {
+            bytes[14..18].copy_from_slice(&length.to_le_bytes());
+            assert!(decode::decoder(&bytes).is_none());
+            assert!(matches!(
+                bounded_handle(bytes.clone(), &Budget::new(1024, 4)),
+                Loaded::Unavailable
+            ));
+        }
+    }
+
     #[test]
     fn file_preview_rejects_compressed_bytes_over_the_bound() {
         let directory = tempfile::tempdir().unwrap();

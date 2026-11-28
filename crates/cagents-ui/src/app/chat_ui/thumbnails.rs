@@ -64,48 +64,34 @@ impl Cache {
         if let Some(entry) = self.0.get_mut(path.as_path())
             && Arc::ptr_eq(&entry.source, path)
         {
+            if matches!(loaded, images::Loaded::Deferred(_)) {
+                // A second deferral needs its own subscription even when it
+                // waits for the same resource as the first one.
+                entry.source = Arc::new(path.as_ref().clone());
+            }
             entry.loaded = Some(loaded);
         }
     }
-    pub(super) fn retry_deferred(&mut self) {
-        for (path, entry) in &mut self.0 {
-            if matches!(entry.loaded, Some(images::Loaded::Deferred(_))) {
-                entry.source = Arc::new(path.clone());
-                entry.loaded = None;
-            }
-        }
-    }
     pub(super) fn subscriptions(&self, target: Target) -> Vec<Subscription<Message>> {
-        let mut subscriptions: Vec<_> = self
-            .0
+        self.0
             .values()
-            .filter(|entry| entry.loaded.is_none())
-            .map(|entry| {
-                Subscription::run_with(
+            .filter_map(|entry| {
+                let wait = match &entry.loaded {
+                    None => None,
+                    Some(images::Loaded::Deferred(pressure)) => Some(pressure.clone()),
+                    Some(_) => return None,
+                };
+                Some(Subscription::run_with(
                     Source {
                         target,
                         path: entry.source.clone(),
                         attachment: entry.attachment.clone(),
+                        wait,
                     },
                     stream,
-                )
+                ))
             })
-            .collect();
-        // Temporary shared-budget pressure should not suppress a thumbnail for
-        // its entire attachment lifetime. Visible composers retry slowly;
-        // invalid/special files remain failed and never enter this timer.
-        if self
-            .0
-            .values()
-            .any(|entry| matches!(entry.loaded, Some(images::Loaded::Deferred(_))))
-        {
-            subscriptions.push(
-                iced::time::every(Duration::from_secs(2))
-                    .with(target)
-                    .map(|(target, _)| action(Action::RetryThumbnails(target))),
-            );
-        }
-        subscriptions
+            .collect()
     }
 }
 #[derive(Clone)]
@@ -113,6 +99,7 @@ struct Source {
     target: Target,
     path: Arc<PathBuf>,
     attachment: Attachment,
+    wait: Option<images::Pressure>,
 }
 impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool {
@@ -130,6 +117,9 @@ impl std::hash::Hash for Source {
 fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = Message> + Send>> {
     let source = source.clone();
     Box::pin(iced::futures::stream::once(async move {
+        if let Some(pressure) = source.wait {
+            pressure.available().await;
+        }
         let path = source.path.clone();
         let attachment = source.attachment;
         let loaded = images::worker(move || {
@@ -220,10 +210,12 @@ mod tests {
             .clone();
         cache.complete(&deferred, images::deferred_for_test());
         cache.complete(&invalid, images::Loaded::Unavailable);
-        cache.retry_deferred();
         let retry = &cache.0.get(deferred.as_path()).unwrap().source;
         assert!(!Arc::ptr_eq(&deferred, retry));
-        assert!(cache.0.get(deferred.as_path()).unwrap().loaded.is_none());
+        assert!(matches!(
+            cache.0.get(deferred.as_path()).unwrap().loaded,
+            Some(images::Loaded::Deferred(_))
+        ));
         assert!(Arc::ptr_eq(
             &invalid,
             &cache.0.get(invalid.as_path()).unwrap().source
@@ -233,7 +225,32 @@ mod tests {
             Some(images::Loaded::Unavailable)
         ));
         cache.complete(&deferred, images::Loaded::Unavailable);
-        assert!(cache.0.get(deferred.as_path()).unwrap().loaded.is_none());
+        assert!(matches!(
+            cache.0.get(deferred.as_path()).unwrap().loaded,
+            Some(images::Loaded::Deferred(_))
+        ));
+    }
+    #[tokio::test]
+    async fn deferred_thumbnail_waits_outside_the_worker_for_its_permit() {
+        use iced::futures::{FutureExt, StreamExt};
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = semaphore.clone().try_acquire_owned().unwrap();
+        let pressure = images::Pressure::for_test(semaphore, 1);
+        let target = Target {
+            card: CardId::new(),
+            generation: 1,
+        };
+        let attachment = attachment("/fixture/missing-image.png");
+        let source = Source {
+            target,
+            path: Arc::new(attachment.path.clone()),
+            attachment,
+            wait: Some(pressure),
+        };
+        let mut subscription = stream(&source);
+        assert!(subscription.next().now_or_never().is_none());
+        drop(held);
+        assert!(subscription.next().await.is_some());
     }
     #[test]
     fn cache_keeps_only_recent_images_and_does_not_restart_failed_loads() {

@@ -127,6 +127,8 @@ pub(super) fn stop_running_edits(
     )? > 0)
 }
 
+type FileEditTotals = (String, Vec<u8>, bool, Option<u64>, Option<u64>);
+
 impl Store {
     /// Apply signed deltas instead of regrouping every old patch on each streamed
     /// replacement. Removing an item's old rows exactly reverses its contribution.
@@ -230,21 +232,48 @@ impl Store {
         }
         Ok(())
     }
+    fn file_item_totals(&self, source: &str, id: &str) -> Result<Vec<FileEditTotals>, StoreError> {
+        let mut statement = self.db.prepare_cached("SELECT path,status,imported,additions,deletions FROM file_edits WHERE source=?1 AND item_id=?2")?;
+        let rows = statement.query_map(params![source, id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub(super) fn settle_file_item(
+        &mut self,
+        source: &str,
+        id: &str,
+        status: ToolStatus,
+    ) -> Result<(), StoreError> {
+        let mut changed = false;
+        for (path, previous, imported, added, deleted) in self.file_item_totals(source, id)? {
+            let previous = postcard::from_bytes(&previous)?;
+            if previous != status {
+                let counts = added.zip(deleted);
+                self.adjust_file_total(source, &path, previous, imported, counts, -1)?;
+                self.adjust_file_total(source, &path, status, imported, counts, 1)?;
+                changed = true;
+            }
+        }
+        if changed {
+            self.db.execute(
+                "UPDATE file_edits SET status=?3 WHERE source=?1 AND item_id=?2",
+                params![source, id, postcard::to_stdvec(&status)?],
+            )?;
+            self.file_revision = self.file_revision.saturating_add(1);
+        }
+        Ok(())
+    }
+
     fn remove_file_item(&mut self, source: &str, id: &str) -> Result<bool, StoreError> {
-        let rows = {
-            let mut statement = self.db.prepare_cached("SELECT path,status,imported,additions,deletions FROM file_edits WHERE source=?1 AND item_id=?2")?;
-            statement
-                .query_map(params![source, id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, bool>(2)?,
-                        row.get::<_, Option<u64>>(3)?,
-                        row.get::<_, Option<u64>>(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        let rows = self.file_item_totals(source, id)?;
         for (path, status, imported, added, deleted) in &rows {
             let status = postcard::from_bytes(status)?;
             self.adjust_file_total(source, path, status, *imported, added.zip(*deleted), -1)?;
