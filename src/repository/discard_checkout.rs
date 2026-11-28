@@ -1,6 +1,9 @@
 use super::*;
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 
+#[cfg(target_os = "macos")]
+mod darwin;
+
 pub(crate) fn check_checkout_location(root: &fs_safety::Root) -> Result<(), ValidationError> {
     let held = root.metadata().map_err(discard_io)?;
     if fs::symlink_metadata(root.path())
@@ -181,21 +184,28 @@ impl DiscardCheckout {
         check_checkout_location(&self.common)
     }
 
-    pub(super) fn git<E: ProcessExecutor>(
+    fn git_with_index<E: ProcessExecutor>(
         &self,
         service: &RepositoryService<E>,
         index: &Path,
     ) -> Result<CommandSpec, ValidationError> {
-        let command = Self::in_worktree(service, &self.root)?
+        Ok(Self::in_worktree(service, &self.root)?
             .args(["-c", "checkout.workers=1", "-c", "core.splitIndex=false"])
             .env("GIT_WORK_TREE", ".")
-            .env("GIT_INDEX_FILE", index);
+            .env("GIT_INDEX_FILE", index))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn git<E: ProcessExecutor>(
+        &self,
+        service: &RepositoryService<E>,
+        index: &Path,
+        _tracked: bool,
+        _cancellation: &CancellationToken,
+    ) -> Result<CommandSpec, RepositoryError> {
+        let command = self.git_with_index(service, index)?;
         let command = Self::with_directory(command, "GIT_DIR", &self.admin)?;
         let command = Self::with_directory(command, "GIT_COMMON_DIR", &self.common)?;
-        #[cfg(target_os = "macos")]
-        let command = command
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .args(["-c", "core.hooksPath=/dev/null"]);
         Ok(command)
     }
 
@@ -210,18 +220,6 @@ impl DiscardCheckout {
             .env(variable, format!("/proc/self/fd/{}", directory.as_raw_fd()))
             .inherit_file(directory)
             .map_err(discard_io)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn with_directory(
-        command: CommandSpec,
-        variable: &str,
-        root: &fs_safety::Root,
-    ) -> Result<CommandSpec, ValidationError> {
-        // Darwin cannot traverse a directory through /dev/fd. Git uses its
-        // checked name, and the private index receives restore's index update.
-        check_checkout_location(root)?;
-        Ok(command.env(variable, root.path()))
     }
 
     /// Git opens its NUL-delimited pathspec after it has entered the worktree.
@@ -250,8 +248,6 @@ impl DiscardCheckout {
         };
         let input = crate::process::CheckoutInput::new(fifo.clone(), &self.root, move || {
             selected.check_locators().map_err(io::Error::other)?;
-            #[cfg(target_os = "macos")]
-            selected.check_admin_locations().map_err(io::Error::other)?;
             Ok(())
         })
         .map_err(discard_io)?;
