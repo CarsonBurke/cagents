@@ -1,8 +1,7 @@
 //! Private test directories whose ancestors cannot discover a developer's Git
 //! checkout or provider configuration. This module never changes the process
 //! environment or repairs an unsafe temporary directory.
-mod isolated_case;
-pub use isolated_case::isolated_fixture_case;
+pub(crate) mod isolated_case;
 
 use std::{
     ffi::{CStr, OsStr},
