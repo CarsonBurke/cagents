@@ -1,6 +1,5 @@
-//! Native checkout fixtures run before any application state is captured and
-//! outside the parallel libtest process. FD_CLOEXEC cannot stop an unrelated
-//! fork from briefly inheriting a live operation lease before that child execs.
+//! Run exact fixture cases outside the parallel libtest process. FD_CLOEXEC
+//! cannot stop an unrelated fork from briefly inheriting a live descriptor.
 use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
 use std::{
     fs,

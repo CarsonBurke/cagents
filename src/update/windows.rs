@@ -352,7 +352,7 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
-    use crate::repository::test_fixture::isolated_fixture_case;
+    use crate::test_fixture::isolated_fixture_case;
 
     fn candidate(script: &str) -> File {
         let mut file = tempfile::tempfile().unwrap();
