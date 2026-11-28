@@ -21564,7 +21564,7 @@ fn load_project(
     path: &Path,
     project_id: Option<ProjectId>,
     cancellation: CancellationToken,
-    kind: Option<ProjectKind>,
+    kind_at: impl FnOnce(&Path) -> Option<ProjectKind>,
 ) -> Result<LoadedRepository, String> {
     if crate::device::is_remote() {
         return Err("Use Device files for remote browsing and Git operations".into());
@@ -21572,7 +21572,7 @@ fn load_project(
     let directory = path
         .canonicalize()
         .map_err(|error| format!("could not resolve project {}: {error}", path.display()))?;
-    let folder = match kind {
+    let folder = match kind_at(&directory) {
         Some(ProjectKind::Folder) => true,
         Some(ProjectKind::Git) => false,
         None => {
