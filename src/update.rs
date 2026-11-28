@@ -829,7 +829,8 @@ fn apply_installed_from(window_candidate: Option<&Path>) -> Result<UpdateJob, Up
     } else {
         locate(&served.join("bin/cagents-ui"))?
     };
-    installation.version = installed_entry_worker(&source_layout, &candidate)?;
+    installation.version =
+        installed_entry_worker(&source_layout, &candidate, window_candidate.is_none())?;
     start_job(
         &installation,
         &installation.version,
@@ -841,7 +842,11 @@ fn apply_installed_from(window_candidate: Option<&Path>) -> Result<UpdateJob, Up
     )
 }
 
-fn installed_entry_worker(window: &InstallLayout, served: &Path) -> Result<String, UpdateError> {
+fn installed_entry_worker(
+    window: &InstallLayout,
+    served: &Path,
+    terminal: bool,
+) -> Result<String, UpdateError> {
     installed::validated_programs(served)?;
     let source = source::inspect_installed_identity()?;
     let owner = installed_daemon_owner(window)?;
@@ -851,8 +856,26 @@ fn installed_entry_worker(window: &InstallLayout, served: &Path) -> Result<Strin
         .as_ref()
         .map(|owner| owner.version_root.join("bin/cagentsd"));
     source.verify_owner(executable.as_deref())?;
+    let window_owner = if terminal && source.proof.is_none() && window.version_root == served {
+        // Staging can select the target before replacing the windows. Only an
+        // authenticated window of this installation can supply that source.
+        let _launch = crate::instance::LaunchFence::recovery()?;
+        let windows = crate::instance::verified_running_windows()?;
+        let window_owner = crate::install_guard::window_owner_bin(&window.prefix, &windows)?;
+        if served_version_root(window)? != served {
+            return Err(invalid(
+                "the installed candidate changed; inspect the installation again",
+            ));
+        }
+        source.verify_owner(None)?;
+        window_owner
+            .map(|bin| locate(&bin.join("cagents-ui")))
+            .transpose()?
+    } else {
+        None
+    };
     installed_candidate_version(
-        window,
+        window_owner.as_ref().unwrap_or(window),
         served,
         owner.as_ref(),
         source.protocol,
@@ -5583,7 +5606,23 @@ sys.exit(7)
     )]
     fn installed_entry_admits_supported_sources_and_uses_the_candidate_worker() {
         const CASE: &str = "CAGENTS_TEST_INSTALLED_ENTRY_OWNER";
+        const WINDOW_SLOT: &str = "CAGENTS_TEST_INSTALLED_ENTRY_WINDOW_SLOT";
+        const WINDOW_READY: &str = "CAGENTS_TEST_INSTALLED_ENTRY_WINDOW_READY";
+        const WINDOW_RELEASE: &str = "CAGENTS_TEST_INSTALLED_ENTRY_WINDOW_RELEASE";
         let selector = thread::current().name().unwrap().to_owned();
+        if std::env::var(CASE).as_deref() == Ok("window") {
+            let slot = std::env::var(WINDOW_SLOT).unwrap();
+            let ready = PathBuf::from(std::env::var_os(WINDOW_READY).unwrap());
+            let release = PathBuf::from(std::env::var_os(WINDOW_RELEASE).unwrap());
+            let _lease = crate::instance::WindowLease::acquire(false, Some(&slot)).unwrap();
+            fs::write(ready, b"ready").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !release.exists() {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            return;
+        }
         if std::env::var_os(CASE).is_none() {
             let directory = tempfile::Builder::new().prefix("u").tempdir().unwrap();
             let mut child = Command::new(std::env::current_exe().unwrap());
@@ -5654,6 +5693,49 @@ sys.exit(7)
         let window = locate(&prefix.join("versions/new/bin/cagents-ui")).unwrap();
         let old_window = locate(&prefix.join("versions/old/bin/cagents-ui")).unwrap();
         let served = window.version_root.clone();
+        let start_window = |layout: &InstallLayout, slot: &str| {
+            let executable = layout.version_root.join("bin/cagents-ui");
+            fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+            let ready = root.join(format!("window-ready-{slot}"));
+            let release = root.join(format!("window-release-{slot}"));
+            let child = Command::new(executable)
+                .args(["--exact", &selector, "--nocapture", "--test-threads=1"])
+                .env(CASE, "window")
+                .env(WINDOW_SLOT, slot)
+                .env(WINDOW_READY, &ready)
+                .env(WINDOW_RELEASE, &release)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut fixture = Fixture { child, release };
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready.exists() {
+                assert!(fixture.child.try_wait().unwrap().is_none());
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            }
+            fixture
+        };
+        // The candidate is already selected while the stopped daemon's old
+        // window still holds its lease. The CLI can admit the candidate's
+        // worker. Mixed ownership and a window already on target stay fenced.
+        let mut old = start_window(&old_window, "primary");
+        assert_eq!(
+            installed_entry_worker(&window, &served, true).unwrap(),
+            "new"
+        );
+        assert!(installed_entry_worker(&window, &served, false).is_err());
+        let mut new = start_window(&window, "second");
+        let mixed = installed_entry_worker(&window, &served, true).unwrap_err();
+        assert!(
+            mixed
+                .to_string()
+                .contains("live windows belong to different")
+        );
+        old.finish();
+        assert!(installed_entry_worker(&window, &served, true).is_err());
+        new.finish();
+        assert!(installed_entry_worker(&window, &served, true).is_err());
         let proof = crate::model::HostSessionProof {
             host_session_id: crate::model::HostSessionId::new("private-installed-entry"),
             boot_id: crate::daemon::read_boot_id().unwrap(),
@@ -5775,7 +5857,7 @@ finally:
         // Unknown source protocols are refused without decoding their DTOs
         // or asking any older worker to perform the update.
         let mut fixture = start(&executable, false, true, 1, None);
-        let error = installed_entry_worker(&window, &served)
+        let error = installed_entry_worker(&window, &served, true)
             .unwrap_err()
             .to_string();
         assert!(
@@ -5789,10 +5871,13 @@ finally:
         // is from the staged CLI (#2431); entry sends no impact or
         // preparation request and never probes an older worker.
         let mut fixture = start(&executable, true, true, 2, None);
-        assert_eq!(installed_entry_worker(&old_window, &served).unwrap(), "new");
+        assert_eq!(
+            installed_entry_worker(&old_window, &served, true).unwrap(),
+            "new"
+        );
         fixture.finish();
         let mut fixture = start(&executable, true, false, 2, None);
-        assert!(installed_entry_worker(&window, &served).is_err());
+        assert!(installed_entry_worker(&window, &served, true).is_err());
         fixture.finish();
         // Unknown service at the served candidate must not fall back to the
         // old window's CLI merely to replace that window's UI.
@@ -5804,7 +5889,7 @@ finally:
             1,
             None,
         );
-        assert!(installed_entry_worker(&old_window, &served).is_err());
+        assert!(installed_entry_worker(&old_window, &served, true).is_err());
         fixture.finish();
         let foreign = root.join("foreign");
         fs::DirBuilder::new().mode(0o700).create(&foreign).unwrap();
@@ -5821,7 +5906,7 @@ finally:
             2,
             None,
         );
-        assert!(installed_entry_worker(&window, &served).is_err());
+        assert!(installed_entry_worker(&window, &served, true).is_err());
         fixture.finish();
         fs::remove_file(foreign.join(".cagents-install-root")).unwrap();
         let mut fixture = start(
@@ -5831,7 +5916,7 @@ finally:
             2,
             None,
         );
-        assert!(installed_entry_worker(&window, &served).is_err());
+        assert!(installed_entry_worker(&window, &served, true).is_err());
         fixture.finish();
         // An older installed executable at the CURRENT protocol still owns
         // real sessions. Exercise the production installed-preview path, not
