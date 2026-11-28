@@ -163,7 +163,7 @@ struct Omp {
     call_order: VecDeque<String>,
     usage: chat::Usage,
     execution: Option<Execution>,
-    children: HashMap<String, Box<Omp>>,
+    children: HashMap<String, Child>,
     child_requests: HashMap<String, String>,
     subscribed: bool,
     subscription_request: Option<String>,
@@ -172,7 +172,7 @@ struct Omp {
     /// Children a description has named. OMP's progress frames may carry
     /// only the agent's type, which must not rename one back to it.
     child_described: std::collections::HashSet<String>,
-    child_buffer: HashMap<String, Vec<Value>>,
+    child_buffer: HashMap<String, ChildBuffer>,
     child_finished: VecDeque<String>,
     branch_draft: Option<String>,
     branch_request: Option<String>,
@@ -356,7 +356,7 @@ impl Omp {
         }
         step
     }
-    fn child(&mut self, id: &str) -> Option<&mut Omp> {
+    fn child(&mut self, id: &str) -> Option<&mut Child> {
         if !self.children.contains_key(id)
             && self.children.len() >= 32
             && let Some(old) = self.child_finished.pop_front()
@@ -376,40 +376,36 @@ impl Omp {
         Some(self.children.entry(id.into()).or_default())
     }
     fn read_child(&mut self, id: &str, step: &mut Step) {
-        if self.child(id).is_none()
-            || self.child_loaded.contains(id)
-            || self.child_requests.values().any(|child| child == id)
-        {
+        if self.child_loaded.contains(id) || self.child_requests.values().any(|child| child == id) {
             return;
         }
         let mut request = self.request("get_subagent_messages");
         request["subagentId"] = id.into();
         self.child_requests
             .insert(text(&request, "id").into(), id.into());
-        self.child_buffer.insert(id.into(), Vec::new());
+        self.child_buffer.insert(id.into(), ChildBuffer::default());
         step.writes.push(request);
     }
-    fn child_metadata(&mut self, payload: &Value, step: &mut Step) {
+    fn child_metadata(&mut self, payload: &Value, step: &mut Step) -> Result<(), String> {
         let progress = if payload["progress"].is_object() {
             &payload["progress"]
         } else {
             payload
         };
         let id = text(progress, "id");
-        if self.child(id).is_none() {
-            return;
-        }
         let status = match text(progress, "status") {
             "completed" => ToolStatus::Succeeded,
             "failed" => ToolStatus::Failed,
             "aborted" => ToolStatus::Stopped,
             _ => ToolStatus::Running,
         };
+        if self.child(id).is_none() {
+            return Ok(());
+        }
+        let was_finished = self.child_finished.iter().any(|finished| finished == id);
         if status == ToolStatus::Running {
             self.child_finished.retain(|finished| finished != id);
-        } else if status != ToolStatus::Running
-            && !self.child_finished.iter().any(|finished| finished == id)
-        {
+        } else if !was_finished {
             self.child_finished.push_back(id.into());
         }
         // What it goes by: its short description, which tells apart agents
@@ -444,76 +440,83 @@ impl Omp {
             background: payload["detached"].as_bool(),
         });
         self.read_child(id, step);
-    }
-    fn child_content(&mut self, frame: Value) -> Result<Step, String> {
-        if text(&frame, "type") == "message_end" && text(&frame["message"], "role") == "user" {
-            self.turn_error.reply = None;
+        if status != ToolStatus::Running || was_finished {
+            self.child_frame(id, ChildFrame::Status(status), step)?;
         }
-        // The subscription includes the authoritative partial message. Reapply
-        // that full item after history hydration instead of appending a delta
-        // that may already be included in the snapshot.
-        if text(&frame, "type") == "message_update"
-            && frame["assistantMessageEvent"]["partial"].is_object()
-        {
-            return Ok(Step {
-                events: self
-                    .message_items(&frame["assistantMessageEvent"]["partial"])
-                    .into_iter()
-                    .map(Event::Item)
-                    .collect(),
-                ..Step::default()
-            });
-        }
-        // A terminal frame may be the first live event after hydration and
-        // may omit messages. Keep the reply's identity from either source so
-        // the child transcript can upsert an overlapping history notice.
-        let error = if text(&frame, "type") == "agent_end" && !agent_continues(&frame) {
-            let observed = self.turn_error.reply.take();
-            frame["messages"]
-                .as_array()
-                .and_then(|messages| {
-                    messages
-                        .iter()
-                        .rev()
-                        .find(|message| is_exchange_message(message))
-                })
-                .map_or(observed, assistant_error)
-        } else {
-            None
-        };
-        let mut step = self.receive(frame)?;
-        step.events
-            .extend(error.map(|error| Event::Item(error.into_item())));
-        Ok(step)
+        Ok(())
     }
-    fn child_history(&mut self, messages: &[Value], finished: bool) -> Vec<Event> {
-        let mut events = Vec::new();
-        let mut last_reply = None;
-        for message in messages {
-            match text(message, "role") {
-                "user" => events.extend(
-                    last_reply
-                        .take()
-                        .and_then(assistant_error)
-                        .map(|error| Event::Item(error.into_item())),
-                ),
-                "assistant" => last_reply = Some(message),
-                _ => {}
+    fn child_frame(&mut self, id: &str, frame: ChildFrame, step: &mut Step) -> Result<(), String> {
+        if let Some(buffer) = self.child_buffer.get_mut(id) {
+            let bytes = match &frame {
+                ChildFrame::Content(event) => event.to_string().len(),
+                ChildFrame::Status(_) => 0,
+            };
+            if buffer.frames.len() < 128 && buffer.bytes + bytes <= 512 * 1024 {
+                buffer.bytes += bytes;
+                buffer.frames.push(frame);
+                return Ok(());
             }
-            events.extend(self.message_items(message).into_iter().map(Event::Item));
+            // Keep live content if a snapshot is too slow. Its reply
+            // will be discarded rather than overwrite newer text.
+            self.child_requests.retain(|_, child| child != id);
+            self.child_loaded.insert(id.into());
+            self.finish_child_history(id, &[], Some(frame), step)?;
+        } else if let Some(child) = self.child(id) {
+            match frame {
+                ChildFrame::Content(event) => child.receive(id, event, false, step)?,
+                ChildFrame::Status(status) => child.settle(id, status, None, step),
+            }
         }
-        // A running child's latest reply might still be retried. Hold its
-        // reason until settlement or until a live reply supersedes it.
-        self.turn_error.reply = last_reply.and_then(assistant_error);
-        if finished {
-            events.extend(
-                self.turn_error
-                    .reply
-                    .take()
-                    .map(|error| Event::Item(error.into_item())),
-            );
+        Ok(())
+    }
+    fn finish_child_history(
+        &mut self,
+        id: &str,
+        messages: &[Value],
+        next: Option<ChildFrame>,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        let Some(child) = self.children.get_mut(id) else {
+            return Ok(());
+        };
+        let history_tail = child.history(id, messages, step);
+        let history_timestamp = history_tail.and_then(|message| message["timestamp"].as_u64());
+        let saved_error = history_tail
+            .and(child.pending_error.as_ref())
+            .map(|error| error.key.clone());
+        let buffered = self.child_buffer.remove(id).unwrap_or_default();
+        let mut live_timestamp = None;
+        let mut latest_status = ToolStatus::Running;
+        for frame in buffered.frames.into_iter().chain(next) {
+            match frame {
+                ChildFrame::Content(event) => {
+                    if let Some(message) = child_exchange(&event) {
+                        live_timestamp = message["timestamp"].as_u64();
+                    }
+                    // The snapshot may already include a successful retry.
+                    // Replay content without restoring an older diagnostic.
+                    let older_than_history = live_timestamp
+                        .zip(history_timestamp)
+                        .is_some_and(|(live, history)| live < history);
+                    child.receive(id, event, older_than_history, step)?;
+                }
+                ChildFrame::Status(status) => {
+                    latest_status = status;
+                    // Settle a buffered run in stream order, so a restarted
+                    // child can retain its earlier failure. Defer a snapshot
+                    // reply if it could belong to the newer run instead.
+                    if history_timestamp.is_none()
+                        || live_timestamp
+                            .zip(history_timestamp)
+                            .is_some_and(|(live, history)| live >= history)
+                    {
+                        child.settle(id, status, saved_error.as_deref(), step);
+                    }
+                }
+            }
         }
-        events
+        child.settle(id, latest_status, saved_error.as_deref(), step);
+        Ok(())
     }
     fn history_page(&mut self, cursor: Option<&str>) -> Value {
         if cursor.is_none() {
@@ -1117,13 +1120,7 @@ impl Adapter for Omp {
                             self.dropped_chunks.insert(id, (count, 1));
                         }
                         self.child_loaded.insert(child_id.clone());
-                        for event in self.child_buffer.remove(&child_id).unwrap_or_default() {
-                            if let Some(child) = self.children.get_mut(&child_id) {
-                                let content = child.child_content(event)?;
-                                step.events
-                                    .extend(chat::child_events(&child_id, content.events));
-                            }
-                        }
+                        self.finish_child_history(&child_id, &[], None, &mut step)?;
                         step.events.push(Event::Subagent {
                             model: None, waiting: None, detail: None,
                             id: child_id, kind: String::new(),
@@ -1166,22 +1163,16 @@ impl Adapter for Omp {
                     let Some(id) = self.child_requests.remove(text(&frame, "id")) else {
                         return Ok(step);
                     };
-                    if frame["success"] == true {
+                    let messages = if frame["success"] == true {
                         self.child_loaded.insert(id.clone());
-                    }
-                    if let Some(child) = self.children.get_mut(&id) {
-                        if frame["success"] == true
-                            && let Some(messages) = frame["data"]["messages"].as_array()
-                        {
-                            let history =
-                                child.child_history(messages, self.child_finished.contains(&id));
-                            step.events.extend(chat::child_events(&id, history));
-                        }
-                        for event in self.child_buffer.remove(&id).unwrap_or_default() {
-                            let content = child.child_content(event)?;
-                            step.events.extend(chat::child_events(&id, content.events));
-                        }
-                    }
+                        frame["data"]["messages"]
+                            .as_array()
+                            .map(Vec::as_slice)
+                            .unwrap_or_default()
+                    } else {
+                        &[]
+                    };
+                    self.finish_child_history(&id, messages, None, &mut step)?;
                     return Ok(step);
                 }
                 // Replies may arrive after a local extension has switched sessions.
@@ -1443,7 +1434,7 @@ impl Adapter for Omp {
                             .flatten()
                             .take(32)
                         {
-                            self.child_metadata(agent, &mut step);
+                            self.child_metadata(agent, &mut step)?;
                         }
                     }
                     "set_subagent_subscription" => {
@@ -1667,39 +1658,14 @@ impl Adapter for Omp {
                 }));
             }
             "subagent_lifecycle" | "subagent_progress" => {
-                self.child_metadata(&frame["payload"], &mut step)
+                self.child_metadata(&frame["payload"], &mut step)?;
             }
             "subagent_event" => {
-                let id = text(&frame["payload"], "id");
-                if let Some(buffer) = self.child_buffer.get_mut(id) {
-                    if buffer.len() < 128
-                        && buffer
-                            .iter()
-                            .map(|event| event.to_string().len())
-                            .sum::<usize>()
-                            + frame.to_string().len()
-                            <= 512 * 1024
-                    {
-                        buffer.push(frame["payload"]["event"].clone());
-                        return Ok(step);
-                    }
-                    // Keep live content if a snapshot is too slow. Its reply
-                    // will be discarded rather than overwrite newer text.
-                    self.child_requests.retain(|_, child| child != id);
-                    self.child_loaded.insert(id.into());
-                    let buffered = self.child_buffer.remove(id).unwrap_or_default();
-                    if let Some(child) = self.children.get_mut(id) {
-                        for event in buffered {
-                            let content = child.child_content(event)?;
-                            step.events.extend(chat::child_events(id, content.events));
-                        }
-                    }
-                }
-                if let Some(child) = self.child(id) {
-                    let child_step = child.child_content(frame["payload"]["event"].clone())?;
-                    step.events
-                        .extend(chat::child_events(id, child_step.events));
-                }
+                self.child_frame(
+                    text(&frame["payload"], "id"),
+                    ChildFrame::Content(frame["payload"]["event"].clone()),
+                    &mut step,
+                )?;
             }
             "thinking_level_changed" => {
                 self.configured_reasoning = frame["configured"]
@@ -1949,6 +1915,133 @@ fn agent_continues(frame: &Value) -> bool {
 
 fn is_exchange_message(message: &Value) -> bool {
     matches!(text(message, "role"), "assistant" | "user")
+}
+
+#[derive(Default)]
+struct ChildBuffer {
+    frames: Vec<ChildFrame>,
+    bytes: usize,
+}
+
+enum ChildFrame {
+    Content(Value),
+    Status(ToolStatus),
+}
+
+#[derive(Default)]
+struct Child {
+    adapter: Omp,
+    pending_error: Option<AssistantError>,
+}
+
+impl Child {
+    fn receive(
+        &mut self,
+        id: &str,
+        frame: Value,
+        older_than_history: bool,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        if !older_than_history {
+            if let Some(message) = child_exchange(&frame) {
+                self.pending_error = assistant_error(message);
+            }
+            if text(&frame, "type") == "agent_end" && !agent_continues(&frame) {
+                self.report_error(id, step);
+            }
+        }
+        let partial = &frame["assistantMessageEvent"]["partial"];
+        let message = match text(&frame, "type") {
+            "message_end" => &frame["message"],
+            // Replace the item with the authoritative partial. The snapshot
+            // may already include the delta this frame describes.
+            "message_update" if partial.is_object() => partial,
+            // The child transcript uses these boundaries to settle errors.
+            // Parent turn status and refresh requests have no child equivalent.
+            "agent_start" | "agent_end" => return Ok(()),
+            _ => {
+                let content = self.adapter.receive(frame)?;
+                step.events.extend(chat::child_events(id, content.events));
+                return Ok(());
+            }
+        };
+        self.append_message(id, message, step);
+        Ok(())
+    }
+
+    fn history<'a>(
+        &mut self,
+        id: &str,
+        messages: &'a [Value],
+        step: &mut Step,
+    ) -> Option<&'a Value> {
+        let mut last_exchange = None;
+        for message in messages {
+            if text(message, "role") == "user" {
+                let error = last_exchange.and_then(assistant_error);
+                step.events.extend(error.map(|error| Event::SubagentItem {
+                    id: id.into(),
+                    item: error.into_item(),
+                }));
+            }
+            if is_exchange_message(message) {
+                last_exchange = Some(message);
+            }
+            self.append_message(id, message, step);
+        }
+        let last_exchange = last_exchange?;
+        self.pending_error = assistant_error(last_exchange);
+        Some(last_exchange)
+    }
+
+    fn append_message(&mut self, id: &str, message: &Value, step: &mut Step) {
+        step.events
+            .extend(self.adapter.message_items(message).into_iter().map(|item| {
+                Event::SubagentItem {
+                    id: id.into(),
+                    item,
+                }
+            }));
+    }
+
+    fn settle(&mut self, id: &str, status: ToolStatus, saved_error: Option<&str>, step: &mut Step) {
+        if status == ToolStatus::Running {
+            return;
+        }
+        // Finished histories already rendered provider failures, including
+        // replies saved before a child was stopped.
+        if status == ToolStatus::Failed
+            || self
+                .pending_error
+                .as_ref()
+                .is_some_and(|error| saved_error == Some(error.key.as_str()))
+        {
+            self.report_error(id, step);
+        } else {
+            self.pending_error = None;
+        }
+    }
+
+    fn report_error(&mut self, id: &str, step: &mut Step) {
+        if let Some(error) = self.pending_error.take() {
+            step.events.push(Event::SubagentItem {
+                id: id.into(),
+                item: error.into_item(),
+            });
+        }
+    }
+}
+
+fn child_exchange(frame: &Value) -> Option<&Value> {
+    match text(frame, "type") {
+        "message_end" => Some(&frame["message"]).filter(|message| is_exchange_message(message)),
+        "agent_end" if !agent_continues(frame) => frame["messages"]
+            .as_array()?
+            .iter()
+            .rev()
+            .find(|message| is_exchange_message(message)),
+        _ => None,
+    }
 }
 
 struct AssistantError {
@@ -2818,6 +2911,145 @@ mod tests {
         );
         let repeated = child_frame(&mut adapter, json!({"type":"agent_end","messages":[]}));
         assert!(child_failure_notices(&repeated).is_empty());
+    }
+
+    fn child_progress(adapter: &mut Omp, status: &str) -> Step {
+        adapter
+            .receive(json!({"type":"subagent_progress","payload":{
+                "progress":{"id":"child","status":status}
+            }}))
+            .unwrap()
+    }
+
+    fn child_failed(adapter: &mut Omp) -> Step {
+        adapter
+            .receive(
+                json!({"type":"subagent_lifecycle","payload":{"id":"child","status":"failed"}}),
+            )
+            .unwrap()
+    }
+
+    fn child_history_response(
+        adapter: &mut Omp,
+        request: &Step,
+        messages: &[Value],
+        success: bool,
+    ) -> Step {
+        adapter
+            .receive(json!({
+                "type":"response","id":request.writes[0]["id"],"command":"get_subagent_messages",
+                "success":success,"data":{"messages":messages}
+            }))
+            .unwrap()
+    }
+
+    fn child_retry_cannot_start(adapter: &mut Omp, failed: &Value) {
+        for event in [
+            json!({"type":"agent_start"}),
+            json!({"type":"message_end","message":failed}),
+            json!({"type":"agent_end","isTerminal":false,"messages":[failed]}),
+            json!({"type":"auto_retry_end","success":false,"attempt":1,"finalError":"Retry continuation failed locally"}),
+        ] {
+            assert!(child_failure_notices(&child_frame(adapter, event)).is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_child_settles_a_retry_without_a_second_agent_end() {
+        let mut adapter = Omp::default();
+        let requested = child_progress(&mut adapter, "running");
+        child_history_response(&mut adapter, &requested, &[], true);
+        let failed = child_reply(1, "error", "API quota exhausted");
+        child_retry_cannot_start(&mut adapter, &failed);
+        assert_eq!(
+            child_failure_notices(&child_progress(&mut adapter, "failed")),
+            [("assistant:1:provider-error", "API quota exhausted")]
+        );
+        assert!(child_failure_notices(&child_failed(&mut adapter)).is_empty());
+    }
+
+    #[test]
+    fn failed_child_settles_once_after_history_and_buffered_events() {
+        let failed = child_reply(1, "error", "API quota exhausted");
+        for messages in [None, Some(&[][..]), Some(std::slice::from_ref(&failed))] {
+            let mut adapter = Omp::default();
+            let requested = child_progress(&mut adapter, "running");
+            child_retry_cannot_start(&mut adapter, &failed);
+            assert!(child_failure_notices(&child_failed(&mut adapter)).is_empty());
+            let hydrated = child_history_response(
+                &mut adapter,
+                &requested,
+                messages.unwrap_or_default(),
+                messages.is_some(),
+            );
+            assert_eq!(
+                child_failure_notices(&hydrated),
+                [("assistant:1:provider-error", "API quota exhausted")]
+            );
+        }
+    }
+
+    #[test]
+    fn child_retry_success_supersedes_a_failure_from_history_or_buffered_events() {
+        let failed = child_reply(1, "error", "Transient failure");
+        let succeeded = child_reply(2, "stop", "");
+        for success_in_history in [true, false] {
+            let mut adapter = Omp::default();
+            let requested = child_progress(&mut adapter, "running");
+            child_retry_cannot_start(&mut adapter, &failed);
+            if !success_in_history {
+                child_frame(&mut adapter, json!({"type":"agent_start"}));
+                child_frame(
+                    &mut adapter,
+                    json!({"type":"message_end","message":succeeded}),
+                );
+            }
+            // A failed child status can also follow a successful reply, for
+            // example if the worker exits without the required result.
+            assert!(child_failure_notices(&child_failed(&mut adapter)).is_empty());
+            let mut messages = vec![failed.clone()];
+            if success_in_history {
+                messages.push(succeeded.clone());
+            }
+            let hydrated = child_history_response(&mut adapter, &requested, &messages, true);
+            assert!(child_failure_notices(&hydrated).is_empty());
+        }
+    }
+
+    #[test]
+    fn child_restart_during_hydration_keeps_the_preceding_runs_failure() {
+        let mut adapter = Omp::default();
+        let requested = child_progress(&mut adapter, "running");
+        let first_prompt = json!({"role":"user","timestamp":1,"content":"First request"});
+        let failed = child_reply(2, "error", "API quota exhausted");
+        child_retry_cannot_start(&mut adapter, &failed);
+        assert!(child_failure_notices(&child_failed(&mut adapter)).is_empty());
+        child_progress(&mut adapter, "running");
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_end","message":{"role":"user","timestamp":3,"content":"Continue"}}),
+        );
+        child_frame(
+            &mut adapter,
+            json!({"type":"message_end","message":child_reply(4,"stop","")}),
+        );
+        let hydrated = child_history_response(&mut adapter, &requested, &[first_prompt], true);
+        assert_eq!(
+            child_failure_notices(&hydrated),
+            [("assistant:2:provider-error", "API quota exhausted")]
+        );
+    }
+
+    #[test]
+    fn stopped_child_history_keeps_its_saved_failure() {
+        let mut adapter = Omp::default();
+        let requested = child_progress(&mut adapter, "aborted");
+        let failed = child_reply(1, "error", "API quota exhausted");
+        let hydrated = child_history_response(&mut adapter, &requested, &[failed], true);
+        assert_eq!(
+            child_failure_notices(&hydrated),
+            [("assistant:1:provider-error", "API quota exhausted")]
+        );
     }
 
     // Reduced from a real OMP 18.2.9 rpc-ui Muse capture. This build ACKs
