@@ -63,14 +63,21 @@ COMMIT = re.compile(r"^[0-9a-f]{40}$")
 NAME = re.compile(r"^[-A-Za-z0-9_.]+$")
 # The newest release notes an installed build shows; GitHub's own page keeps more.
 NOTES_LIMIT = 64 * 1024
+MAX_VERSION_COMPONENT = (1 << 64) - 1
 
 
 class Refused(Exception):
     pass
 
 
-def version_key(version: str) -> tuple[int, int, int]:
-    return tuple(int(part) for part in version.split("."))
+def version_key(version: object) -> tuple[int, int, int] | None:
+    """The canonical stable version parsed by the installed updater."""
+    match = VERSION.fullmatch(version) if isinstance(version, str) else None
+    if match is None or any(len(part) > 20 for part in match.groups()):
+        return None
+    major, minor, patch = map(int, match.groups())
+    key = (major, minor, patch)
+    return key if max(key) <= MAX_VERSION_COMPONENT else None
 
 
 def digest(path: Path) -> str:
@@ -85,9 +92,9 @@ def payloads(directory: Path) -> list[Path]:
     """Every file of the release other than its metadata and signature."""
     found = []
     for path in sorted(directory.iterdir()):
-        if PUBLISHED_METADATA.match(path.name):
+        if PUBLISHED_METADATA.fullmatch(path.name):
             continue
-        if path.is_symlink() or not path.is_file() or not NAME.match(path.name):
+        if path.is_symlink() or not path.is_file() or not NAME.fullmatch(path.name):
             raise Refused(f"release file is not a plainly named regular file: {path.name}")
         if path.stat().st_size == 0:
             raise Refused(f"release file is empty: {path.name}")
@@ -157,9 +164,9 @@ def check_android(directory: Path, version: str, assets: dict):
 
 
 def build(directory: Path, version: str, source_commit: str, protocol: int, notes: str) -> dict:
-    if not VERSION.match(version):
+    if version_key(version) is None:
         raise Refused("version must be a stable semantic version without a leading v")
-    if not COMMIT.match(source_commit):
+    if not isinstance(source_commit, str) or not COMMIT.fullmatch(source_commit):
         raise Refused("source commit must be a full lowercase SHA-1")
     if not 0 < protocol < 65536:
         raise Refused("protocol must be a daemon protocol number")
@@ -309,6 +316,9 @@ def feed(directory: Path, destination: Path, generation: int, bridge: Path | Non
     if not (directory / SIGNATURE).is_file():
         raise Refused(f"{SIGNATURE} is missing; sign the metadata first")
     version = metadata["version"]
+    release_key = version_key(version)
+    if release_key is None:
+        raise Refused("version must be a stable semantic version without a leading v")
     if generation < 1:
         raise Refused("a trust generation is a positive number")
     # Each generation's names: this release's own metadata, or for an older
@@ -321,7 +331,10 @@ def feed(directory: Path, destination: Path, generation: int, bridge: Path | Non
             if not (bridge / f"{name}.sig").is_file():
                 raise Refused(f"the bridge has no {name}.sig")
             bridged = json.loads((bridge / name).read_bytes())["version"]
-            if version_key(bridged) >= version_key(version):
+            bridge_key = version_key(bridged)
+            if bridge_key is None:
+                raise Refused(f"the bridge release {bridged!r} is not a supported stable version")
+            if bridge_key >= release_key:
                 raise Refused(f"the bridge release {bridged} is not older than {version}")
             source = bridge / name, bridge / f"{name}.sig"
         published_names[name], published_names[f"{name}.sig"] = source
@@ -335,17 +348,18 @@ def feed(directory: Path, destination: Path, generation: int, bridge: Path | Non
         fcntl.flock(lock_file, fcntl.LOCK_EX)
         target = Path(os.path.relpath(downloads.resolve() / release.name, latest.parent.resolve()))
         newest = max(
-            (path.name[1:] for path in downloads.iterdir() if path.name.startswith("v")
-             and VERSION.fullmatch(path.name[1:]) and not path.is_symlink() and path.is_dir()),
-            key=version_key, default=version,
+            (key for path in downloads.iterdir() if path.name.startswith("v")
+             and not path.is_symlink() and path.is_dir()
+             and (key := version_key(path.name[1:])) is not None),
+            default=release_key,
         )
-        newest = max(newest, version, key=version_key)
+        newest = max(newest, release_key)
         if release.exists() or release.is_symlink():
             # A failed latest update may already have published the tag.
             # Resume only the selector change and keep the tagged bytes.
             selected = (latest.is_symlink() and latest.readlink() == target
                         or files_match(latest, published_names))
-            if newest != version or selected or not files_match(release, files):
+            if newest != release_key or selected or not files_match(release, files):
                 raise Refused(f"{release} already exists; a feed never replaces a release")
         else:
             with tempfile.TemporaryDirectory(prefix=".staging-", dir=downloads) as directory:
@@ -354,9 +368,9 @@ def feed(directory: Path, destination: Path, generation: int, bridge: Path | Non
                     shutil.copyfile(source, staging / name)
                 staging.chmod(0o755)
                 staging.rename(release)
-        if newest == version:
+        if newest == release_key:
             select_latest(latest, target)
-    print(f"Feed {destination} now offers {newest}")
+    print(f"Feed {destination} now offers {'.'.join(map(str, newest))}")
 
 
 def main() -> int:
