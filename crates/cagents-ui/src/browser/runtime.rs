@@ -20,6 +20,7 @@ use super::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput, BrowserLifecycle,
     BrowserRestoreState, DelegateRequest, DelegateRequestId, InputMethodState, PhysicalViewport,
     SurfacePlacement,
+    content::CookieRequest,
     fallback::{FallbackSurface, WaylandSubsurfaceFactory},
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus},
     history::{HistoryStep, NavigationState},
@@ -226,6 +227,10 @@ struct Engine {
     wake_tx: Sender<()>,
     wake_rx: Receiver<()>,
     wake_queued: Arc<AtomicBool>,
+    // Downloads can outlive the card's webview when it hibernates. Query the
+    // shared cookie store while it is still owned by this engine.
+    cookie_tx: Sender<CookieRequest>,
+    cookie_rx: Receiver<CookieRequest>,
 }
 
 /// Turns an engine thread that unwound into a visible per-card failure.
@@ -265,6 +270,7 @@ impl Engine {
     fn run(generation: u64, registrations: Receiver<Registration>) {
         crate::runtime_state::enter_browser_engine_thread();
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+        let (cookie_tx, cookie_rx) = crossbeam_channel::bounded(32);
         let mut engine = Engine {
             generation,
             cards: Vec::new(),
@@ -274,6 +280,8 @@ impl Engine {
             wake_tx,
             wake_rx,
             wake_queued: Arc::new(AtomicBool::new(false)),
+            cookie_tx,
+            cookie_rx,
         };
         engine.event_loop();
         // Cards go first. The runtime drops only because this thread is
@@ -294,10 +302,11 @@ impl Engine {
     fn event_loop(&mut self) {
         loop {
             let timeout = self.timeout();
-            let (ready, registration_op, card_base) = {
+            let (ready, registration_op, wake_op, cookie_op) = {
                 let mut select = Select::new();
                 let registration_op = self.registrations.as_ref().map(|rx| select.recv(rx));
                 let wake_op = select.recv(&self.wake_rx);
+                let cookie_op = select.recv(&self.cookie_rx);
                 for card in &self.cards {
                     select.recv(card.mailbox.receiver());
                 }
@@ -305,7 +314,7 @@ impl Engine {
                     Some(timeout) => select.ready_timeout(timeout).ok(),
                     None => Some(select.ready()),
                 };
-                (ready, registration_op, wake_op + 1)
+                (ready, registration_op, wake_op, cookie_op)
             };
 
             match ready {
@@ -317,12 +326,19 @@ impl Engine {
                     }
                 }
                 Some(op) if Some(op) == registration_op => self.accept_registrations(),
-                Some(op) if op + 1 == card_base => {
+                Some(op) if op == wake_op => {
                     let _ = self.wake_rx.try_recv();
                     self.wake_queued.store(false, Ordering::Release);
                     self.tick();
                 }
-                Some(op) => self.dispatch_command(op - card_base),
+                Some(op) if op == cookie_op => {
+                    if let Ok(request) = self.cookie_rx.try_recv()
+                        && let Some(servo) = &self.servo
+                    {
+                        read_document_cookies(servo, request);
+                    }
+                }
+                Some(op) => self.dispatch_command(op - (cookie_op + 1)),
             }
 
             if let (Some(import), Some(servo)) = (&mut self.import, &self.servo)
@@ -533,11 +549,8 @@ impl Engine {
             }
             return;
         }
-        let Some(servo) = self.servo.as_ref() else {
-            return;
-        };
         for card in &mut self.cards {
-            card.after_spin(servo);
+            card.after_spin(&self.cookie_tx);
         }
     }
 
@@ -959,7 +972,7 @@ impl Card {
 
     /// Follows one shared `spin_event_loop`. Only Servo's new-frame callback
     /// authorizes a paint, so an idle animation cannot present every 16 ms.
-    fn after_spin(&mut self, servo: &servo::Servo) {
+    fn after_spin(&mut self, cookies: &Sender<CookieRequest>) {
         let Some(session) = &mut self.session else {
             return;
         };
@@ -969,18 +982,8 @@ impl Card {
         if let Some(unrenderable) = session.unrenderable.take()
             && session.webview.url().as_ref() == Some(&unrenderable.url)
         {
-            // Reading the cookie jar calls into the engine outside the spin's
-            // guard. A panic there costs only the offer, not the thread.
-            let _recovered = crate::instance::recovered_panic_scope();
-            match std::panic::catch_unwind(AssertUnwindSafe(|| unrenderable.into_document(servo))) {
-                Ok(document) => {
-                    self.events.semantic(BrowserEvent::Unrenderable(document));
-                }
-                Err(payload) => tracing::error!(
-                    "the browser engine panicked reading a document's cookies: {}",
-                    panic_detail(payload.as_ref())
-                ),
-            }
+            let document = unrenderable.into_document(cookies.clone());
+            self.events.semantic(BrowserEvent::Unrenderable(document));
         }
         if session.restore_scroll_ready.replace(false) {
             let x = self.restore.scroll_x;
@@ -992,6 +995,27 @@ impl Card {
         if self.visible && session.frame_ready.replace(false) {
             session.paint(&self.events);
         }
+    }
+}
+
+fn read_document_cookies(servo: &servo::Servo, request: CookieRequest) {
+    if request.reply.is_closed() {
+        return;
+    }
+    let _recovered = crate::instance::recovered_panic_scope();
+    match std::panic::catch_unwind(AssertUnwindSafe(|| {
+        servo
+            .site_data_manager()
+            .cookies_for_url(request.url, net_traits::CookieSource::HTTP)
+            .iter()
+            .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    })) {
+        Ok(header) => {
+            let _ = request.reply.send((!header.is_empty()).then_some(header));
+        }
+        Err(_) => tracing::error!("the browser engine panicked reading a document's cookies"),
     }
 }
 
@@ -1050,7 +1074,7 @@ struct CardSession {
     pending_file_pickers: Rc<RefCell<HashMap<DelegateRequestId, servo::FilePicker>>>,
     navigation: Rc<RefCell<NavigationState>>,
     /// A page Servo could not render, found by the load probe and reported
-    /// after the spin, where the runtime's cookie store can be read.
+    /// after the spin, once it is known the reader is still on that page.
     unrenderable: Rc<super::content::Slot>,
 }
 
@@ -1768,6 +1792,7 @@ mod tests {
             .unwrap();
 
         let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+        let (cookie_tx, cookie_rx) = crossbeam_channel::bounded(1);
         drop(Engine {
             generation: 0,
             cards: vec![card],
@@ -1777,6 +1802,8 @@ mod tests {
             wake_tx,
             wake_rx,
             wake_queued: Arc::new(AtomicBool::new(false)),
+            cookie_tx,
+            cookie_rx,
         });
 
         for (bus, barrier) in [(&events, &teardown_done), (&pending_events, &pending_done)] {
@@ -2330,5 +2357,29 @@ mod tests {
                 content_type: "application/pdf".to_owned(),
             })
         );
+
+        // The downloader asks Servo itself, including for HTTP-only cookies
+        // and for the path-component boundary at the end of a cookie's Path.
+        servo.site_data_manager().set_cookie_for_url(
+            site.clone(),
+            cookie::Cookie::build(("session", "files"))
+                .path("/files")
+                .http_only(true)
+                .build(),
+        );
+        for (path, expected) in [
+            ("files/paper.pdf", Some("session=files")),
+            ("files-old/paper.pdf", None),
+        ] {
+            let (reply, mut result) = tokio::sync::oneshot::channel();
+            read_document_cookies(
+                &servo,
+                CookieRequest {
+                    url: site.join(path).unwrap(),
+                    reply,
+                },
+            );
+            assert_eq!(result.try_recv().unwrap().as_deref(), expected);
+        }
     }
 }

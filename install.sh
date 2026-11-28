@@ -395,19 +395,30 @@ is_managed_editor_launcher() {
 remove_editor_launchers() {
     editor_link=$HOME/.local/bin/ceditor
     editor_launcher=$PREFIX/.ceditor-launcher
-    if is_managed_editor_launcher "$editor_launcher" && [ -L "$editor_link" ] \
-        && [ "$(readlink "$editor_link")" = "$editor_launcher" ]; then
-        legacy_bin=$HOME/.local/lib/ceditor/current/bin
-        if [ -x "$legacy_bin/ceditor" ] \
-            && [ "$(cat "$legacy_bin/.ceditor-companions" 2>/dev/null)" = 'ceditor companions v1' ]; then
-            ln -sTf ../lib/ceditor/current/bin/ceditor "$editor_link"
-        else
-            rm -f "$editor_link"
-        fi
+    # The installed updater publishes from its physical installation layout.
+    editor_prefix=$(readlink -f -- "$PREFIX") || editor_prefix=$PREFIX
+    if is_managed_editor_launcher "$editor_launcher" && [ -L "$editor_link" ]; then
+        case $(readlink "$editor_link") in
+            "$editor_launcher"|"$editor_prefix/.ceditor-launcher")
+                legacy_bin=$HOME/.local/lib/ceditor/current/bin
+                if [ -x "$legacy_bin/ceditor" ] \
+                    && [ "$(cat "$legacy_bin/.ceditor-companions" 2>/dev/null)" = 'ceditor companions v1' ]; then
+                    ln -sTf ../lib/ceditor/current/bin/ceditor "$editor_link"
+                else
+                    rm -f "$editor_link"
+                fi
+                ;;
+        esac
     fi
     if is_managed_editor_launcher "$editor_launcher"; then rm -f "$editor_launcher"; fi
-    remove_owned_link "$DATA_HOME/applications/io.github.cagents.ceditor.desktop"
-    remove_owned_link "$DATA_HOME/icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg"
+    for editor_asset in applications/io.github.cagents.ceditor.desktop \
+        icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg; do
+        remove_owned_link "$DATA_HOME/$editor_asset"
+        if [ -L "$DATA_HOME/$editor_asset" ] \
+            && [ "$(readlink "$DATA_HOME/$editor_asset")" = "$editor_prefix/current/share/$editor_asset" ]; then
+            rm -f "$DATA_HOME/$editor_asset"
+        fi
+    done
 }
 
 # Interpret one `cagents --json daemon status` reply. A daemon process that is
@@ -1707,9 +1718,10 @@ publish_editor_launchers() {
         EDITOR_LAUNCHER_TEMP=$(mktemp "$PREFIX/.ceditor-launcher.XXXXXX")
         # Keep this indirection across current switches, including a rollback
         # to a release from before the editor was bundled.
-        {
-            printf '#!/bin/sh\n# cagents managed ceditor launcher v1\n# cagents ceditor launcher revision %s\n' "$EDITOR_LAUNCHER_VERSION"
-            cat <<'EOF'
+        cat > "$EDITOR_LAUNCHER_TEMP" <<'CAGENTS_CEDITOR_LAUNCHER'
+#!/bin/sh
+# cagents managed ceditor launcher v1
+# cagents ceditor launcher revision 2
 launcher=$(readlink -f -- "$0") || exit 1
 editor=${launcher%/*}/current/bin/ceditor
 source_build=$HOME/.local/lib/ceditor/current
@@ -1721,8 +1733,7 @@ fi
 if [ -x "$editor" ]; then exec "$editor" "$@"; fi
 printf '%s\n' 'ceditor is unavailable in the selected cagents release' >&2
 exit 1
-EOF
-        } > "$EDITOR_LAUNCHER_TEMP"
+CAGENTS_CEDITOR_LAUNCHER
         chmod 0755 "$EDITOR_LAUNCHER_TEMP"
         if [ "$editor_launcher_installed" -eq 0 ]; then
             EDITOR_LAUNCHER_CREATED=1
@@ -2223,7 +2234,12 @@ ensure_link() {
     ln -sT "$link_target" "$link_path" || fail "cannot create link $link_path"
 }
 
-[ ! -x "$NEW_VERSION_DIR/bin/ceditor" ] || prepare_editor_launchers
+PUBLISH_EDITOR=0
+if [ -x "$NEW_VERSION_DIR/bin/ceditor" ] \
+    && { [ "$STAGE_FOR_UPGRADE" -eq 0 ] || [ "$HAD_CURRENT" -eq 0 ]; }; then
+    prepare_editor_launchers
+    PUBLISH_EDITOR=1
+fi
 
 # A reviewed worker supplies its pre-shutdown census. A standalone installer
 # captures the authenticated source before it can prepare or stop that source.
@@ -2375,7 +2391,7 @@ ensure_link "$ICON_MEMBER" "$ICON_LINK" icon
 ensure_link "$RASTER_ICON_MEMBER" "$RASTER_ICON_LINK" raster_icon
 ensure_link "$METAINFO_MEMBER" "$METAINFO_LINK" metainfo
 ensure_link "$AUTOSTART_MEMBER" "$AUTOSTART_LINK" autostart
-[ ! -x "$NEW_VERSION_DIR/bin/ceditor" ] || publish_editor_launchers
+[ "$PUBLISH_EDITOR" -eq 0 ] || publish_editor_launchers
 # Startup exit status alone says nothing about retained terminals. Commit only
 # after the candidate proves serving readiness and the captured census matches.
 # The sole file-only exception is a proven absent source on an ordinary install.

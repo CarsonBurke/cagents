@@ -1463,6 +1463,15 @@ mod tests {
     }
     #[test]
     fn saved_executable_runs_while_cleanup_authority_is_still_pending() {
+        // A parallel test's fork can inherit the staging file's writable FD
+        // before exec, even with CLOEXEC, and make direct execution fail with
+        // ETXTBSY. Stage and execute in the same isolated test process.
+        if crate::repository::test_fixture::isolated_fixture_case(concat!(
+            module_path!(),
+            "::saved_executable_runs_while_cleanup_authority_is_still_pending"
+        )) {
+            return;
+        }
         use crate::process::{
             CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor,
         };

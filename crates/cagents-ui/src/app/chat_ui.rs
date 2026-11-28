@@ -143,6 +143,7 @@ pub(in crate::app) use update_recovery::UpdateWait;
 mod scroll;
 mod selectable_prose;
 mod selection;
+mod side_question;
 mod status;
 mod step;
 mod stopped;
@@ -650,6 +651,11 @@ pub enum Action {
     DismissRestoredWaiting(Target),
     /// Puts away the composer's note of something that didn't happen.
     DismissComposerNote(Target),
+    /// The provider took a side question, by its identifier, or refused it.
+    SideQuestionSent(Target, String, Result<(), String>),
+    SideQuestionExpired(Target, String),
+    DismissSideQuestion(Target),
+    CopySideAnswer(Target),
     /// Moves a draft just opened on a provider Accounts finds missing, if it
     /// is still untouched.
     MoveDraftOffMissingProvider(Target),
@@ -1178,6 +1184,10 @@ impl Action {
             Self::SendQueuedNow(..) => "SendQueuedNow",
             Self::DismissRestoredWaiting(..) => "DismissRestoredWaiting",
             Self::DismissComposerNote(..) => "DismissComposerNote",
+            Self::SideQuestionSent(..) => "SideQuestionSent",
+            Self::SideQuestionExpired(..) => "SideQuestionExpired",
+            Self::DismissSideQuestion(..) => "DismissSideQuestion",
+            Self::CopySideAnswer(..) => "CopySideAnswer",
             Self::MoveDraftOffMissingProvider(..) => "MoveDraftOffMissingProvider",
             Self::ComposerActions(..) => "ComposerActions",
             Self::ComposerActionsQuery(..) => "ComposerActionsQuery",
@@ -4070,6 +4080,8 @@ pub(super) struct Runtime {
     /// changes or goes, the model or launch it answered changes, or a real
     /// failure of the same attachment replaces it on the error card.
     composer_note: Option<String>,
+    /// The `/btw` card docked on the composer, while it is open.
+    side_question: Option<side_question::Thread>,
     /// What dictation shows in this composer, and the download's progress
     /// when that is what it shows.
     dictation: Option<dictation::Pane>,
@@ -5872,6 +5884,7 @@ impl Runtime {
             warm: None,
             error: None,
             composer_note: None,
+            side_question: None,
             dictation: None,
             dictation_progress: None,
             capacity_refusal: None,
@@ -6904,7 +6917,7 @@ impl Runtime {
                         && expanded.contains(&item.id)
                 })
         };
-        if resume.is_none()
+        let context_changed = resume.is_none()
             && self.preparation.sync_context(
                 self.target,
                 snapshot.session_id.as_deref(),
@@ -6913,30 +6926,25 @@ impl Runtime {
                     .iter()
                     .map(|item| row_cache_key(aliases, item))
                     .collect(),
-            )
-        {
+            );
+        let aliases_changed = resume.is_none() && (had_aliases || !aliases.is_empty());
+        if (context_changed || aliases_changed) && !cache.is_empty() {
             // The same opaque item ID may exist in two different transcripts.
             // Never display another actor/child's old prose while loading it.
-            cache.retain(|_, cached| {
-                cached.reader_context == context
-                    && cached
-                        .item
-                        .as_ref()
-                        .is_some_and(|item| items.iter().any(|current| Arc::ptr_eq(current, item)))
-            });
-            presentation_changed = true;
-        }
-        if resume.is_none() && (had_aliases || !aliases.is_empty()) {
+            let current: HashSet<_> = items.iter().map(Arc::as_ptr).collect();
             cache.retain(|key, cached| {
-                cached.item.as_deref().is_some_and(|item| {
-                    key == row_cache_key(aliases, item)
-                        && (key == &item.id
-                            || items
-                                .iter()
-                                .any(|current| std::ptr::eq(current.as_ref(), item)))
-                })
+                let Some(item) = cached.item.as_ref() else {
+                    return false;
+                };
+                let listed = current.contains(&Arc::as_ptr(item));
+                if context_changed && (cached.reader_context != context || !listed) {
+                    return false;
+                }
+                !aliases_changed
+                    || (key == row_cache_key(aliases, item) && (key == &item.id || listed))
             });
         }
+        presentation_changed |= context_changed;
         let newest = items.len().wrapping_sub(1);
         let start = resume.unwrap_or(0).min(items.len());
         let end = resume.map_or(items.len(), |_| start.saturating_add(128).min(items.len()));
@@ -7691,20 +7699,25 @@ impl Runtime {
             selected.map_or(&[], |agent| agent.items.as_slice()),
         );
         if !same_parent || !same_child {
-            self.cache.retain(|id, _| {
-                snapshot
-                    .items
-                    .iter()
-                    .any(|item| row_cache_key(&self.parent_cache_keys, item) == id)
-            });
-            self.child_cache.retain(|id, _| {
-                selected.is_some_and(|agent| {
-                    agent
-                        .items
+            // Index each transcript's presentation keys once per window
+            // change. Distinct rows can share a provider item ID.
+            let retain_listed = |cache: &mut HashMap<String, CachedItem>,
+                                 aliases: &HashMap<usize, String>,
+                                 items: &[Arc<chat::Item>]| {
+                if !cache.is_empty() {
+                    let listed: HashSet<_> = items
                         .iter()
-                        .any(|item| row_cache_key(&self.child_cache_keys, item) == id)
-                })
-            });
+                        .map(|item| row_cache_key(aliases, item))
+                        .collect();
+                    cache.retain(|id, _| listed.contains(id.as_str()));
+                }
+            };
+            retain_listed(&mut self.cache, &self.parent_cache_keys, &snapshot.items);
+            retain_listed(
+                &mut self.child_cache,
+                &self.child_cache_keys,
+                selected.map_or(&[], |agent| agent.items.as_slice()),
+            );
             self.presentation_revision = self.presentation_revision.wrapping_add(1);
             self.find_navigation.changed_document();
         }
@@ -16878,6 +16891,10 @@ impl Cagents {
                         }
                         return Task::none();
                     }
+                    Wake::SideAnswer(answer) => {
+                        self.side_answered(target, answer);
+                        return Task::none();
+                    }
                     wake => wake,
                 };
                 // Ready refreshes the new handle. An early disconnect
@@ -16931,6 +16948,7 @@ impl Cagents {
                     if let Wake::Disconnected(error) = wake {
                         runtime.disconnected = true;
                         runtime.error = Some(error);
+                        runtime.side_question_lost();
                     }
                     if let Some((name, source)) = current
                         .filter(|_| needs_name)
@@ -16986,6 +17004,9 @@ impl Cagents {
                                 .is_some_and(chat::failure::answers_one_send)
                         {
                             runtime.error = None;
+                        }
+                        if runtime.snapshot.exited {
+                            runtime.side_question_stopped();
                         }
                         let settled = runtime.settle_streaming_answer();
                         // First hydration can load historical provider errors
@@ -17129,7 +17150,9 @@ impl Cagents {
                         }
                         runtime.disconnected = true;
                         runtime.error = Some(error);
+                        runtime.side_question_lost();
                     }
+                    Wake::SideAnswer(_) => return Task::none(),
                 }
                 let session = runtime.session.clone();
                 self.commit_chat_session(target.card, session);
@@ -17606,6 +17629,13 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                // A side question goes beside whatever the conversation is
+                // doing: no account routing, queue or wait for the turn. It
+                // says itself why it can't be asked, where Send would only
+                // stay disabled.
+                if side_question::invocation(&runtime.composer.text()).is_some() {
+                    return self.ask_side_question(target);
+                }
                 // Match the disabled Send control before account routing,
                 // paste deferral or queue mutation can consume the draft.
                 // Nothing goes past a first message still on its way; the
@@ -19185,6 +19215,12 @@ impl Cagents {
                     runtime.composer_note = None;
                 }
             }
+            Action::SideQuestionSent(target, id, result) => {
+                return self.side_question_sent(target, id, result);
+            }
+            Action::SideQuestionExpired(target, id) => self.side_question_expired(target, &id),
+            Action::DismissSideQuestion(target) => return self.dismiss_side_question(target),
+            Action::CopySideAnswer(target) => return self.copy_side_answer(target),
             Action::MoveDraftOffMissingProvider(target) => {
                 if matches!(self.cards.get(&target.card),
                     Some(CardRuntime::Chat(runtime)) if runtime.target == target)

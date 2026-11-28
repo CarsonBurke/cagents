@@ -176,19 +176,30 @@ is_managed_editor_launcher() {
 remove_editor_launchers() {
     editor_link=$HOME/.local/bin/ceditor
     editor_launcher=$PREFIX/.ceditor-launcher
-    if is_managed_editor_launcher "$editor_launcher" && [ -L "$editor_link" ] \
-        && [ "$(readlink "$editor_link")" = "$editor_launcher" ]; then
-        legacy_bin=$HOME/.local/lib/ceditor/current/bin
-        if [ -x "$legacy_bin/ceditor" ] \
-            && [ "$(cat "$legacy_bin/.ceditor-companions" 2>/dev/null)" = 'ceditor companions v1' ]; then
-            ln -sTf ../lib/ceditor/current/bin/ceditor "$editor_link"
-        else
-            rm -f "$editor_link"
-        fi
+    # The installed updater publishes from its physical installation layout.
+    editor_prefix=$(readlink -f -- "$PREFIX") || editor_prefix=$PREFIX
+    if is_managed_editor_launcher "$editor_launcher" && [ -L "$editor_link" ]; then
+        case $(readlink "$editor_link") in
+            "$editor_launcher"|"$editor_prefix/.ceditor-launcher")
+                legacy_bin=$HOME/.local/lib/ceditor/current/bin
+                if [ -x "$legacy_bin/ceditor" ] \
+                    && [ "$(cat "$legacy_bin/.ceditor-companions" 2>/dev/null)" = 'ceditor companions v1' ]; then
+                    ln -sTf ../lib/ceditor/current/bin/ceditor "$editor_link"
+                else
+                    rm -f "$editor_link"
+                fi
+                ;;
+        esac
     fi
     if is_managed_editor_launcher "$editor_launcher"; then rm -f "$editor_launcher"; fi
-    remove_owned_link "$DATA_HOME/applications/io.github.cagents.ceditor.desktop"
-    remove_owned_link "$DATA_HOME/icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg"
+    for editor_asset in applications/io.github.cagents.ceditor.desktop \
+        icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg; do
+        remove_owned_link "$DATA_HOME/$editor_asset"
+        if [ -L "$DATA_HOME/$editor_asset" ] \
+            && [ "$(readlink "$DATA_HOME/$editor_asset")" = "$editor_prefix/current/share/$editor_asset" ]; then
+            rm -f "$DATA_HOME/$editor_asset"
+        fi
+    done
 }
 
 # Interpret one `cagents --json daemon status` reply. A daemon process that is

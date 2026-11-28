@@ -97,15 +97,35 @@ const CURSOR_DIGITS: usize = 10;
 /// A short, stable name for the entry `id`, accepted as `before` like the ID
 /// itself: the first [`CURSOR_DIGITS`] hexadecimal digits of its SHA-256.
 pub fn cursor(id: &str) -> String {
+    cursor_digits(id).into_iter().map(char::from).collect()
+}
+
+fn cursor_digits(id: &str) -> [u8; CURSOR_DIGITS] {
     use sha2::{Digest, Sha256};
-    let mut digits = format!("{:x}", Sha256::digest(id.as_bytes()));
-    digits.truncate(CURSOR_DIGITS);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let mut digits = [0; CURSOR_DIGITS];
+    for (pair, byte) in digits
+        .chunks_exact_mut(2)
+        .zip(Sha256::digest(id.as_bytes()))
+    {
+        pair[0] = HEX[usize::from(byte >> 4)];
+        pair[1] = HEX[usize::from(byte & 0xf)];
+    }
     digits
 }
 
 /// Whether `before`, an entry ID or its [`cursor`], names the entry `id`.
 pub fn matches_cursor(before: &str, id: &str) -> bool {
-    id == before || (before.len() == CURSOR_DIGITS && cursor(id) == before)
+    id == before || (is_short_cursor(before) && cursor_digits(id) == before.as_bytes())
+}
+
+/// Whether an opaque cursor could be one of the displayed short names.
+fn is_short_cursor(before: &str) -> bool {
+    before.len() == CURSOR_DIGITS
+        && before
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Text, possibly clipped.
@@ -767,9 +787,10 @@ mod tests {
         assert_eq!(one.len(), CURSOR_DIGITS);
         assert!(one.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(one, other);
-        assert_eq!(one, cursor("msg_011Ch5wPqUWsnCetdsGqDMp3:0"), "stable");
+        assert_eq!(one, "299b5f3b90", "stable wire cursor");
         assert!(matches_cursor(&one, "msg_011Ch5wPqUWsnCetdsGqDMp3:0"));
         assert!(!matches_cursor(&one[..8], "msg_011Ch5wPqUWsnCetdsGqDMp3:0"));
+        assert!(matches_cursor("not-hex-id", "not-hex-id"));
     }
 
     #[test]

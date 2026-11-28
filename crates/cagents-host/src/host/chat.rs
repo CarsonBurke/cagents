@@ -802,6 +802,12 @@ fn changed_for_instance(
                 revision: *revision,
                 model: model.clone(),
             }),
+            // Only the window that asked knows the question's identifier;
+            // the rest set the answer aside.
+            Update::SideAnswer(answer) => Some(ServerMessage::ChatSideAnswer {
+                chat_id: id,
+                answer: answer.clone(),
+            }),
             _ => None,
         };
         if let Some(message) = message {
@@ -4636,7 +4642,7 @@ fn prepare_resume(
     source: Session,
     queue: Option<&mut Option<chat::ExitedQueue>>,
 ) -> Result<Session, ProtocolError> {
-    if let Some(session) = floor_history::prepare_resume(host, &source).map_err(unavailable)? {
+    if let Some(session) = floor_history::prepare_resume(host, &source)? {
         return Ok(session);
     }
     let proof = host
