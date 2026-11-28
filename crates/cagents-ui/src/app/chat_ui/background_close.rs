@@ -984,13 +984,10 @@ impl Cagents {
         } else if placed {
             self.remove_returned_pane(card)
         } else if self.shared_views.quarantined.contains(&card) {
-            self.keep_unsent_on_close(card);
             self.shared_views.fenced_closes.insert(card);
             let task = self.retire_offstrip_card(card);
             if open(self) {
                 self.shared_views.fenced_closes.remove(&card);
-            } else {
-                self.chat_discard(card);
             }
             Some(task)
         } else {

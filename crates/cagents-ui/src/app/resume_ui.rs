@@ -592,7 +592,7 @@ fn missing_directory(session: &chat::Session) -> String {
     )
 }
 
-fn same_conversation(a: &chat::Session, b: &chat::Session) -> bool {
+pub(super) fn same_conversation(a: &chat::Session, b: &chat::Session) -> bool {
     a.launch.provider == b.launch.provider
         && a.launch.session_id == b.launch.session_id
         && a.launch.recipe.working_directory == b.launch.recipe.working_directory
@@ -1157,26 +1157,28 @@ impl Cagents {
             .kept_chat_drafts
             .iter()
             .filter_map(|(id, draft)| {
-                let proof = draft.confirmed_waiting.as_ref()?;
-                let key = proof.receipt_key();
-                if draft.waiting.is_empty()
-                    || key.is_some_and(|key| self.returned_chat_queue(*id, key))
-                {
-                    return None;
+                if let Some(proof) = draft.confirmed_waiting.as_ref() {
+                    let key = proof.receipt_key();
+                    if !draft.waiting.is_empty()
+                        && !key.is_some_and(|key| self.returned_chat_queue(*id, key))
+                    {
+                        let entry = SavedConversation {
+                            card: *id,
+                            title: self.card_state(*id).map_or_else(
+                                || "Recovered queued messages".into(),
+                                |card| format!("Queued draft · {}", card.title),
+                            ),
+                            session: proof.source.clone(),
+                            open: false,
+                            updated_at_unix_ms: draft.closed_at_unix_ms,
+                        };
+                        return Some((entry, key));
+                    }
                 }
-                Some((
-                    SavedConversation {
-                        card: *id,
-                        title: current.iter().find(|card| card.id == *id).map_or_else(
-                            || "Recovered queued messages".into(),
-                            |card| format!("Queued draft · {}", card.title),
-                        ),
-                        session: proof.source.clone(),
-                        open: false,
-                        updated_at_unix_ms: draft.closed_at_unix_ms,
-                    },
-                    key,
-                ))
+                draft.returned_terminal?;
+                self.kept_chat_entry(*id)
+                    .filter(|entry| entry.session.launch.session_id.is_some())
+                    .map(|entry| (entry, None))
             })
             .collect();
         let accounts = self.resume_catalog_accounts();
@@ -1840,6 +1842,76 @@ impl Cagents {
         )
     }
 
+    pub(super) fn kept_chat_entry(&self, card: CardId) -> Option<SavedConversation> {
+        let draft = self.durable.kept_chat_drafts.get(&card)?;
+        if draft.is_empty()
+            || unix_millis().saturating_sub(draft.closed_at_unix_ms)
+                > crate::model::KeptChatDraft::RETENTION_MS
+        {
+            return None;
+        }
+        let state = self
+            .card_state(card)
+            .filter(|state| !state.existence.is_open())?;
+        let CardKind::Chat(session) = &state.kind else {
+            return None;
+        };
+        Some(SavedConversation {
+            card,
+            title: state.title.clone(),
+            session: session.clone(),
+            open: false,
+            updated_at_unix_ms: draft.closed_at_unix_ms,
+        })
+    }
+
+    /// Reopen pending work whose old pane no longer has a live workspace.
+    /// An absent checkout can only give back an inert draft in the checkout
+    /// the user chose, so its old conversation and launch stay in history.
+    pub(super) fn reopen_kept_chat(&mut self, entry: SavedConversation) -> Task<Message> {
+        let directory = &entry.session.launch.recipe.working_directory;
+        if crate::device::is_remote() || directory.is_dir() {
+            return if !entry.session.is_unstarted() || self.has_background_close(&entry.session) {
+                self.resume_saved_conversation(entry)
+            } else {
+                let mut session = entry.session.clone();
+                session.id = TerminalId::new();
+                self.place_resumed_conversation(entry, session, None).1
+            };
+        }
+        self.recover_kept_chat_in_active_workspace(entry)
+    }
+
+    fn recover_kept_chat_in_active_workspace(&mut self, entry: SavedConversation) -> Task<Message> {
+        let Some(destination) = self.active_workspace.clone().filter(|path| path.is_dir()) else {
+            self.status = Some(TransientNotice::warning(
+                "The chat’s folder is gone. Open a workspace, then use Reopen closed pane to recover its unsent work there.",
+            ));
+            return Task::none();
+        };
+        if self.refuse_in_deleting_worktree(&destination) {
+            return Task::none();
+        }
+        let session = match self.new_draft_session(entry.session.launch.provider, destination) {
+            Ok(session) => session,
+            Err(error) => {
+                self.resume_error(&error);
+                return Task::none();
+            }
+        };
+        let release = self.direct_queue_release(entry.card);
+        if !self.reclaim_kept_draft(entry.card) {
+            return Task::none();
+        }
+        self.close_resume();
+        self.recently_closed
+            .retain(|(card, _)| card.id != entry.card);
+        self.restore_reopened_queue_to_unstarted_draft(entry.card, entry.session.id);
+        let (card, insert) =
+            self.insert_resumed_chat_card(session, None, None, Some(entry.card), None);
+        Task::batch([insert, self.release_saved_direct_queue(card, release)])
+    }
+
     fn recoverable_queued_draft(&self, entry: &SavedConversation) -> Option<&ConfirmedQueueSource> {
         let draft = self.durable.kept_chat_drafts.get(&entry.card)?;
         let proof = draft.confirmed_waiting.as_ref()?;
@@ -1904,6 +1976,9 @@ impl Cagents {
     fn resume_saved_conversation_checked(&mut self, entry: SavedConversation) -> Task<Message> {
         self.resume_ui.error = None;
         if self.recoverable_queued_draft(&entry).is_some() {
+            if !entry.session.launch.recipe.working_directory.is_dir() {
+                return self.recover_kept_chat_in_active_workspace(entry);
+            }
             // Explicitly choosing the closed queue can recover its text even
             // while a different physical account holds that conversation ID.
             let mut draft = entry.session.clone();
@@ -1959,6 +2034,9 @@ impl Cagents {
         if !session.launch.recipe.working_directory.is_dir()
             && !session.launch.needs_read_only_history()
         {
+            if self.kept_chat_entry(entry.card).is_some() {
+                return self.recover_kept_chat_in_active_workspace(entry);
+            }
             self.resume_error(&missing_directory(session));
             return Task::none();
         }

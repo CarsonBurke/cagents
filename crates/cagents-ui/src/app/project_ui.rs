@@ -952,9 +952,11 @@ impl Cagents {
             })
             .map(|card| card.id)
             .collect::<Vec<_>>();
+        let mut kept = false;
         for card in cards {
             self.retire_lsp_card(card);
             self.sidebar_state.forget_card_attention(card);
+            kept |= self.keep_unsent_on_close(card);
             self.chat_discard(card);
             self.cards.remove(&card);
             self.lifecycle.remove(card);
@@ -962,6 +964,9 @@ impl Cagents {
                 state.existence = removed_existence("project removed by user");
             }
             Arc::make_mut(&mut self.durable).card_scopes.remove(&card);
+        }
+        if kept {
+            self.report_kept_chat_work();
         }
         let active_here = self
             .active_workspace
@@ -1777,8 +1782,10 @@ impl Cagents {
                     // The daemon has already closed every terminal and chat in
                     // the directory, so their cards are tombstoned here without
                     // a second close request: dropping a runtime only detaches.
+                    let mut kept = false;
                     for &id in &ids {
                         self.sidebar_state.forget_card_attention(id);
+                        kept |= self.keep_unsent_on_close(id);
                         self.chat_discard(id);
                         self.cards.remove(&id);
                         self.lifecycle.remove(id);
@@ -1854,6 +1861,9 @@ impl Cagents {
                     self.status = Some(TransientNotice::success(
                         "Worktree deleted; branch retained.",
                     ));
+                    if kept {
+                        self.report_kept_chat_work();
+                    }
                     let refresh =
                         self.repository_load_task(target.repository, Some(target.project), false);
                     return Task::batch([
@@ -3346,6 +3356,86 @@ pub(in crate::app) mod tests {
             &"buffer\n".into(),
         ));
         card
+    }
+
+    #[test]
+    fn deleting_a_worktree_recovers_its_unsent_chat_in_the_surviving_checkout() {
+        let (mut app, _root, target) = removal_lsp_app();
+        drop(app.new_native_chat(crate::agent::Provider::Claude, Some(target.path.clone())));
+        let chat = app.workspace.focused().unwrap();
+        super::super::chat_ui::tests::write(&mut app, chat, "Worktree draft");
+        let CardKind::Chat(source) = &mut app.card_state_mut(chat).unwrap().kind else {
+            unreachable!();
+        };
+        source
+            .launch
+            .recipe
+            .arguments
+            .extend(["--mcp-config".into(), "removed-worktree-tools.json".into()]);
+        let capture = app.capture_worktree_removal(&target);
+        std::fs::remove_dir(&target.path).unwrap();
+        let repository = target.repository.clone();
+        drop(app.handle_project_action(Action::Deleted {
+            target,
+            capture,
+            result: Ok(()),
+        }));
+        assert!(!app.card_state(chat).unwrap().existence.is_open());
+        assert_eq!(
+            app.persistent_workspace().kept_chat_drafts[&chat].text,
+            "Worktree draft"
+        );
+
+        drop(app.select_worktree(repository.clone(), false));
+        drop(app.run_workspace_command(
+            crate::workspace_widget::GlobalShortcut::ReopenPane,
+            keyboard::Modifiers::empty(),
+        ));
+        let reopened = app.workspace.focused().unwrap();
+        assert_ne!(reopened, chat);
+        assert!(!app.chat_start_pending(reopened));
+        let CardKind::Chat(session) = &app.card_state(reopened).unwrap().kind else {
+            panic!("expected a new chat draft");
+        };
+        assert_eq!(session.launch.recipe.working_directory, repository);
+        assert!(
+            !session
+                .launch
+                .recipe
+                .arguments
+                .iter()
+                .any(|arg| arg == "removed-worktree-tools.json")
+        );
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts[&reopened], "Worktree draft");
+        assert!(!saved.kept_chat_drafts.contains_key(&chat));
+    }
+
+    #[test]
+    fn removing_a_project_keeps_an_unstarted_chat_in_the_window_store() {
+        let (mut app, _root, target) = removal_lsp_app();
+        drop(app.new_native_chat(
+            crate::agent::Provider::Claude,
+            Some(target.repository.clone()),
+        ));
+        let chat = app.workspace.focused().unwrap();
+        super::super::chat_ui::tests::write(&mut app, chat, "Project draft");
+
+        let closure = ProjectSessionClosure {
+            scope: app.project_session_scope(target.project),
+            ownership: app.project_session_ownership(target.project),
+        };
+        app.project_ui
+            .closing
+            .insert(target.project, target.repository);
+        drop(app.finish_closed_project(target.project, closure));
+        assert!(!app.card_state(chat).unwrap().existence.is_open());
+        assert!(app.recently_closed.is_empty());
+        assert_eq!(
+            app.persistent_workspace().kept_chat_drafts[&chat].text,
+            "Project draft"
+        );
+        assert!(app.kept_chat_entry(chat).is_some());
     }
 
     /// A pane refused language tools for another pane's file can still take

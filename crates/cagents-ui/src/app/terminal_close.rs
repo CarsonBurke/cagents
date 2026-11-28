@@ -691,7 +691,8 @@ impl Cagents {
         let emptied = self.close_emptied_channels(&[card]);
         self.retire_lsp_card(card);
         self.sidebar_state.forget_card_attention(card);
-        self.forget_reopening(card);
+        let kept = self.keep_unsent_on_close(card);
+        self.chat_discard(card);
         self.cards.remove(&card);
         self.lifecycle.remove(card);
         Arc::make_mut(&mut self.durable).card_scopes.remove(&card);
@@ -705,6 +706,9 @@ impl Cagents {
             };
         }
         self.persist();
+        if kept {
+            self.report_kept_chat_work();
+        }
         Task::batch([emptied, self.sync_chrome()])
     }
 
@@ -1077,7 +1081,7 @@ impl Cagents {
             self.abandon_removal(id);
             return None;
         }
-        let closed_descriptor = (!replacing).then(|| self.card_state(id).cloned()).flatten();
+        let closed_descriptor = self.card_state(id).cloned();
         let update = match self.workspace.commit_close(id) {
             Ok(update) => {
                 self.hidden_closes.remove(&id);
@@ -1103,8 +1107,10 @@ impl Cagents {
         // that gave way to another holding its conversation, or that goes
         // while another holds it, as a closed pane a shared view put back
         // does once its conversation has reopened.
+        let kept = self.keep_unsent_on_close(id);
         if let Some(card) = closed_descriptor.filter(|card| {
-            !self.proven_gone_cards.remove(&id)
+            (!replacing || kept)
+                && !self.proven_gone_cards.remove(&id)
                 && !self.reopen_superseded(id)
                 && !matches!(&card.kind, CardKind::Chat(session)
                     if session.launch.session_id.is_some()
@@ -1134,12 +1140,10 @@ impl Cagents {
         self.closed_terminal_cards.remove(&id);
         self.retire_lsp_card(id);
         self.sidebar_state.forget_card_attention(id);
-        // A closed chat's conversation can be reopened; what it had not sent
-        // waits for that.
-        if !replacing {
-            self.keep_unsent_on_close(id);
-        }
         self.chat_discard(id);
+        if kept {
+            self.report_kept_chat_work();
+        }
         // A draft still waiting out its debounce is the last thing
         // typed into the pane; closing it is not discarding it.
         let settings = if matches!(self.cards.get(&id), Some(CardRuntime::Settings)) {

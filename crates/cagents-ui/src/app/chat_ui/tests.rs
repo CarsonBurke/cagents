@@ -17146,6 +17146,7 @@ fn a_discarded_card_never_strands_a_start() {
 fn a_codex_chat_closed_during_its_daemon_return_closes_its_cli_too() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    write(&mut app, card, "Draft behind the terminal");
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     let target = app
         .chat_ui
@@ -17176,6 +17177,7 @@ fn a_codex_chat_closed_during_its_daemon_return_closes_its_cli_too() {
         boot_id: proof.boot_id.clone(),
         host_incarnation: proof.host_incarnation.clone(),
     };
+    let terminal = cli.id;
     let _ = app.update(Message::ChatUi(Action::HandoffFinished(target, Ok(cli))));
     // Drive every daemon request to success until nothing is left to do.
     for _ in 0..8 {
@@ -17206,6 +17208,12 @@ fn a_codex_chat_closed_during_its_daemon_return_closes_its_cli_too() {
     assert!(errors(&app).is_empty(), "{:?}", errors(&app));
     assert!(!app.workspace.order().any(|id| id == card));
     assert!(!app.card_state(card).unwrap().existence.is_open());
+    let origin = app.terminal_return_draft(terminal, None).unwrap();
+    assert_eq!(
+        app.persistent_workspace().kept_chat_drafts[&origin].text,
+        "Draft behind the terminal"
+    );
+    assert!(app.kept_chat_entry(origin).is_some());
     assert_eq!(app.workspace.pending_close(), None);
     assert!(app.terminal_close.is_none());
     assert!(!app.chat_has_parked_runtime(card));

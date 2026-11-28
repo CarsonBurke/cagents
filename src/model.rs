@@ -477,6 +477,10 @@ pub struct KeptChatDraft {
     /// one.
     #[serde(default)]
     pub sent_after: SentAfter,
+    /// When the chat became a terminal in place, its archived draft is
+    /// linked to the exact terminal that took its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returned_terminal: Option<TerminalId>,
     pub closed_at_unix_ms: i64,
 }
 
