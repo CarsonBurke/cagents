@@ -4857,20 +4857,44 @@ fn pruning_leaves_a_terminal_started_while_the_daemon_is_asked() {
 
 #[test]
 fn pruning_removes_nothing_when_the_daemon_cannot_name_its_terminals() {
-    let (_root, runtime, transcripts) = transcript_pruner_fixture();
+    let (root, runtime, transcripts) = transcript_pruner_fixture();
     let unclaimed = transcript(&transcripts, TerminalId::new());
+    let prior_attempt = TerminalId::new();
+    let saved = transcript(&transcripts, prior_attempt);
+    let peer = root.path().join("peer.sqlite3");
+    drop(StateStore::open(&peer, BootId::new("boot-prune")).unwrap());
+    let connection = Connection::open(&peer).unwrap();
+    let key = format!("prior_terminal_output_v1:{}:{prior_attempt}", CardId::new());
+    connection
+        .execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2)",
+            (
+                &key,
+                serde_json::json!({"terminal_id": prior_attempt, "paths": []}).to_string(),
+            ),
+        )
+        .unwrap();
 
     let error = runtime
         .transcript_pruner()
         .prune(
             &transcripts,
             || Err("no daemon is running".into()),
-            || Ok::<_, std::io::Error>(Vec::new()),
+            || Ok::<_, std::io::Error>(vec![peer]),
         )
         .unwrap_err();
 
     assert!(matches!(error, SessionError::ResidentTerminalsUnknown(_)));
     assert!(unclaimed.is_file());
+    assert!(saved.is_file());
+    let legacy_claims: u32 = connection
+        .query_row(
+            "SELECT count(*) FROM metadata WHERE key = ?1",
+            [&key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_claims, 0);
 }
 
 /// Whether `reason`, as a caller shows it with its first letter capitalized,
