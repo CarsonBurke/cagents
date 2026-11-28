@@ -98,6 +98,11 @@ pub(super) fn prepare(
             if intent.owner != identity.record || intent.source.id != source.id {
                 return Err("Console replacement belongs to another exact retained actor".into());
             }
+            if std::path::Path::new(&intent.target.launch.program) != matched_cli()?.as_path() {
+                return Err(
+                    "The recorded console replacement belongs to a different installation".into(),
+                );
+            }
             handle.recognize_retained_sources(&[source.clone(), intent.source.clone()])?;
             sources.push(intent.source.clone());
             intent
