@@ -4289,6 +4289,7 @@ fn discard_reports_restored_paths_when_untracked_classification_fails() {
         Cancelled,
         Launch,
         Malformed,
+        Incomplete,
     }
     struct FailClassification {
         restored: AtomicBool,
@@ -4310,6 +4311,13 @@ fn discard_reports_restored_paths_when_untracked_classification_fails() {
                         success: true,
                         stdout: b"unterminated path".to_vec(),
                         stderr: Vec::new(),
+                    }),
+                    ReadFailure::Incomplete => Ok(ProcessOutput {
+                        exit_code: Some(0),
+                        signal: None,
+                        success: true,
+                        stdout: Vec::new(),
+                        stderr: b"error: cannot read a sparse index tree\n".to_vec(),
                     }),
                     ReadFailure::Cancelled | ReadFailure::Launch => Err(ProcessFailure {
                         kind: match self.failure {
@@ -4338,6 +4346,7 @@ fn discard_reports_restored_paths_when_untracked_classification_fails() {
         ReadFailure::Cancelled,
         ReadFailure::Launch,
         ReadFailure::Malformed,
+        ReadFailure::Incomplete,
     ] {
         let Some(fixture) = Fixture::new() else {
             return;
@@ -4427,15 +4436,24 @@ fn tracked_discard_uses_the_linked_checkout_and_its_own_index_after_relocation()
         OsStr::new("--detach"),
         linked.as_os_str(),
     ]);
-    fs::write(linked.join("selected.txt"), b"linked stage").unwrap();
+    // Give the staged data, worktree edit and index the same mtime. Git
+    // must compare contents even when the size and cached stat data match.
+    fixture.run(&linked, &["config", "core.trustctime", "false"]);
+    let timestamp = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_001);
+    let times = fs::FileTimes::new().set_modified(timestamp);
+    let selected = linked.join("selected.txt");
+    fs::write(&selected, b"linked stage").unwrap();
+    fs::File::open(&selected).unwrap().set_times(times).unwrap();
     fixture.run(&linked, &["add", "selected.txt"]);
     fixture.run(&linked, &["update-index", "--split-index"]);
-    fs::write(linked.join("selected.txt"), b"linked edits").unwrap();
     let index = fixture.run(
         &linked,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
     );
     let index = PathBuf::from(String::from_utf8(index).unwrap().trim());
+    fs::File::open(&index).unwrap().set_times(times).unwrap();
+    fs::write(&selected, b"linked edits").unwrap();
+    fs::File::open(&selected).unwrap().set_times(times).unwrap();
     let original_index = fs::read(&index).unwrap();
     let relocated = linked.with_file_name("relocated");
     let service = RepositoryService::new(
@@ -4604,6 +4622,319 @@ fn discard_keeps_files_when_the_admin_directory_is_replaced_under_its_lock() {
     assert_eq!(
         fs::read(admin.join("index.lock")).unwrap(),
         b"replacement lock"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn discard_keeps_using_captured_git_metadata_after_pathspec_handoff() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RelocateAfterInput {
+        common: PathBuf,
+        replacement: PathBuf,
+        relocated: PathBuf,
+    }
+
+    impl ProcessExecutor for RelocateAfterInput {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            SystemProcessExecutor.execute(
+                &isolate(command.clone())
+                    .env("TEST_COMMON", &self.common)
+                    .env("TEST_REPLACEMENT", &self.replacement)
+                    .env("TEST_RELOCATED", &self.relocated),
+                cancellation,
+            )
+        }
+    }
+
+    for linked in [false, true] {
+        let Some(fixture) = Fixture::new() else {
+            return;
+        };
+        let name = ":(glob)selected.txt";
+        fixture.write(name, b"base\n");
+        fixture.git_in_work(&["--literal-pathspecs", "add", "--", name]);
+        fixture.commit("base");
+        fixture.git_in_work(&["gc"]);
+
+        let checkout = if linked {
+            let checkout = fixture.root.path().join("linked");
+            fixture.git_in_work(&[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("--detach"),
+                checkout.as_os_str(),
+            ]);
+            fs::write(checkout.join(name), b"linked stage\n").unwrap();
+            fixture.run(&checkout, &["--literal-pathspecs", "add", "--", name]);
+            fixture.run(&checkout, &["update-index", "--split-index"]);
+            checkout
+        } else {
+            fixture.work()
+        };
+        let common = fixture.work().join(".git").canonicalize().unwrap();
+        let git_dir = if linked {
+            common.join("worktrees/linked")
+        } else {
+            common.clone()
+        };
+        let include = format!("includeIf.gitdir:{}.path", git_dir.display());
+        fixture.git_in_work(&["config", &include, "discard-config"]);
+        let filter = if linked { "lfs" } else { "discard" };
+        fs::write(
+            common.join("discard-config"),
+            format!("[filter \"{filter}\"]\n required = true\n clean = cat\n smudge = ./checkout-filter\n"),
+        )
+        .unwrap();
+        let filter_script = checkout.join("checkout-filter");
+        let attributes = if linked {
+            fixture.git_in_work(&["config", "core.attributesFile", "/dev/null"]);
+            fixture.git_in_work(&["config", "lfs.storage", "custom-lfs"]);
+            fs::create_dir_all(common.join("custom-lfs/objects")).unwrap();
+            fs::write(common.join("custom-lfs/objects/cached"), b"cached LFS data").unwrap();
+            fs::write(checkout.join(".gitattributes"), b"* -filter\n").unwrap();
+            std::os::unix::fs::symlink("../checkout-attributes", common.join("info/attributes"))
+                .unwrap();
+            fs::create_dir_all(common.join("reference/lfs/objects")).unwrap();
+            fs::write(
+                common.join("reference/lfs/objects/cached"),
+                b"alternate LFS data",
+            )
+            .unwrap();
+            fs::rename(common.join("objects"), common.join("reference/objects")).unwrap();
+            fs::create_dir_all(common.join("objects/info")).unwrap();
+            fs::write(
+                common.join("objects/info/alternates"),
+                b"../reference/objects\n",
+            )
+            .unwrap();
+            // Check the same private paths a Git LFS filter uses, without
+            // depending on git-lfs or contacting a remote.
+            fs::write(
+                &filter_script,
+                r#"#!/bin/sh
+set -eu
+test -f checkout-marker
+admin=$(git rev-parse --absolute-git-dir)
+common=$(cat "$admin/commondir")
+case "$common" in /*) ;; *) common="$admin/$common" ;; esac
+storage=$(git config --get lfs.storage)
+case "$storage" in /*) ;; *) storage="$common/$storage" ;; esac
+test -f "$storage/objects/cached"
+alternate=$(git count-objects -v | sed -n 's/^alternate: //p')
+test -f "$(dirname "$alternate")/lfs/objects/cached"
+exec sed 's/^/selected: /'
+"#,
+            )
+            .unwrap();
+            "info/attributes"
+        } else {
+            fixture.git_in_work(&["config", "core.attributesFile", ".git/selected-attributes"]);
+            fs::rename(common.join("objects"), common.join("physical-objects")).unwrap();
+            std::os::unix::fs::symlink("physical-objects", common.join("objects")).unwrap();
+            fs::write(
+                &filter_script,
+                "#!/bin/sh\nset -eu\ntest -f checkout-marker\nexec sed 's/^/selected: /'\n",
+            )
+            .unwrap();
+            "selected-attributes"
+        };
+        fs::set_permissions(&filter_script, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(common.join(attributes), format!("* filter={filter}\n")).unwrap();
+        fs::write(checkout.join("checkout-marker"), b"present\n").unwrap();
+        fs::write(checkout.join(name), b"unstaged edit\n").unwrap();
+        fs::write(checkout.join("selected.txt"), b"unselected file\n").unwrap();
+
+        fixture.run(
+            &checkout,
+            &["--literal-pathspecs", "restore", "--worktree", "--", name],
+        );
+        let restored: &[u8] = if linked {
+            b"selected: linked stage\n"
+        } else {
+            b"selected: base\n"
+        };
+        assert_eq!(fs::read(checkout.join(name)).unwrap(), restored);
+        fs::write(checkout.join(name), b"unstaged edit\n").unwrap();
+
+        let replacement = fixture.root.path().join("replacement-git");
+        assert!(
+            Command::new("/bin/cp")
+                .arg("-R")
+                .arg(&common)
+                .arg(&replacement)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(replacement.join(attributes), b"* -filter\n").unwrap();
+        fs::remove_dir_all(replacement.join("objects")).unwrap();
+        fs::create_dir(replacement.join("objects")).unwrap();
+        if linked {
+            fs::remove_dir_all(replacement.join("reference")).unwrap();
+            fs::remove_dir_all(replacement.join("custom-lfs")).unwrap();
+        } else {
+            fs::remove_dir_all(replacement.join("physical-objects")).unwrap();
+        }
+        let relocated = fixture.root.path().join("relocated-git");
+
+        let admin = if linked {
+            PathBuf::from("worktrees/linked")
+        } else {
+            PathBuf::new()
+        };
+        fs::write(
+            replacement.join(&admin).join("index.lock"),
+            b"replacement lock",
+        )
+        .unwrap();
+        let shared_index = |common: &Path| {
+            fs::read_dir(common.join(&admin))
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(b"sharedindex.")
+                })
+                .map(|entry| {
+                    (
+                        entry.file_name(),
+                        entry.metadata().unwrap().modified().unwrap(),
+                    )
+                })
+        };
+        let original_companion = shared_index(&common);
+        let replacement_companion = shared_index(&replacement);
+        assert_eq!(original_companion.is_some(), linked);
+        let index = fs::read(common.join(&admin).join("index")).unwrap();
+        let gate = fixture.root.path().join("git-discard-after-handoff");
+        fs::write(
+            &gate,
+            r#"#!/bin/sh
+set -eu
+remaining=$#
+while [ "$remaining" -gt 0 ]; do
+    arg=$1
+    shift
+    case "$arg" in
+        --pathspec-from-file=*)
+            source=${arg#*=}
+            selection="$source.selection"
+            /bin/cat "$source" > "$selection"
+            /bin/mv "$TEST_COMMON" "$TEST_RELOCATED"
+            /bin/mv "$TEST_REPLACEMENT" "$TEST_COMMON"
+            arg="--pathspec-from-file=$selection"
+            ;;
+    esac
+    set -- "$@" "$arg"
+    remaining=$((remaining - 1))
+done
+exec /usr/bin/git "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&gate, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let service = RepositoryService::new(
+            &gate,
+            Arc::new(RelocateAfterInput {
+                common: common.clone(),
+                replacement,
+                relocated: relocated.clone(),
+            }),
+        );
+        let result = service
+            .discard(
+                &DiscardRequest {
+                    worktree: checkout.clone(),
+                    tracked: vec![PathSelection::new(path(name))],
+                    untracked: Vec::new(),
+                    confirmed: true,
+                },
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            MutationOutcome::Applied {
+                paths: vec![path(name)]
+            }
+        );
+        assert_eq!(fs::read(checkout.join(name)).unwrap(), restored);
+        assert_eq!(
+            fs::read(checkout.join("selected.txt")).unwrap(),
+            b"unselected file\n"
+        );
+        assert_eq!(
+            fs::read(relocated.join(&admin).join("index")).unwrap(),
+            index
+        );
+        assert_eq!(fs::read(common.join(&admin).join("index")).unwrap(), index);
+        assert_eq!(shared_index(&relocated), original_companion);
+        assert_eq!(shared_index(&common), replacement_companion);
+        assert!(!relocated.join(admin.join("index.lock")).exists());
+        assert_eq!(
+            fs::read(common.join(&admin).join("index.lock")).unwrap(),
+            b"replacement lock"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn discard_reads_sparse_index_trees_even_after_the_patterns_are_removed() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    for directory in ["inside", "outside"] {
+        fs::create_dir(fixture.work().join(directory)).unwrap();
+    }
+    fixture.write("inside/selected", b"inside");
+    fixture.write("outside/tracked", b"tracked");
+    fixture.git_in_work(&["add", "inside", "outside"]);
+    fixture.commit("base");
+    fixture.git_in_work(&[
+        "sparse-checkout",
+        "set",
+        "--cone",
+        "--sparse-index",
+        "inside",
+    ]);
+    let sparse = fixture.git_in_work(&["ls-files", "--sparse", "--stage", "--", "outside/"]);
+    assert!(sparse.starts_with(b"040000 "));
+    fs::remove_file(fixture.work().join(".git/info/sparse-checkout")).unwrap();
+    fs::create_dir(fixture.work().join("outside")).unwrap();
+    fixture.write("outside/tracked", b"working edits");
+
+    let target = path("outside/tracked");
+    let outcome = fixture
+        .service()
+        .discard(
+            &DiscardRequest {
+                worktree: fixture.work(),
+                tracked: Vec::new(),
+                untracked: vec![target.clone()],
+                confirmed: true,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(
+        matches!(&outcome, MutationOutcome::NotApplied {
+            failure: MutationFailure::Path { path, reason }
+        } if *path == target && reason.contains("tracked now")),
+        "expected Git to identify the file as tracked, got {outcome:?}"
+    );
+    assert_eq!(
+        fs::read(fixture.work().join("outside/tracked")).unwrap(),
+        b"working edits"
     );
 }
 
