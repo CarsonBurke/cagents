@@ -4167,12 +4167,16 @@ fn existing_daemon_client(
 /// Connect to the daemon, starting it when allowed and needed.
 fn control_daemon_client() -> Result<ControlClient, AppError> {
     if daemon_autostart_disabled() {
-        let socket = daemon_socket_path().map_err(|e| AppError::new("socket_path", e))?;
-        return existing_daemon_client(&socket, ControlClient::connect(&socket), |error| {
-            AppError::new("daemon_connection", error)
-        });
+        return connect_existing_daemon_client();
     }
     connect_ready_daemon_client()
+}
+
+fn connect_existing_daemon_client() -> Result<ControlClient, AppError> {
+    let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
+    existing_daemon_client(&socket, ControlClient::connect(&socket), |error| {
+        AppError::new("daemon_connection", error)
+    })
 }
 
 /// [`terminal::connect_ready_daemon`], failing as a CLI command reports a
@@ -4616,6 +4620,33 @@ where
         );
         return ExitCode::FAILURE;
     }
+    // Validate local list filters before staged routing can recover a daemon.
+    let existing_only = match &cli.command {
+        TopCommand::Channel { command } => match channel_list_path_error(command) {
+            Ok(Some(error)) => {
+                let absent = match crate::terminal_ipc::local_daemon_socket_path() {
+                    Ok(socket) => {
+                        socket
+                            .symlink_metadata()
+                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                            && confirm_daemon_absent(&socket).is_ok()
+                    }
+                    Err(error) => error.kind() == io::ErrorKind::NotFound,
+                };
+                if absent {
+                    emit_error(cli.global.json, &error);
+                    return ExitCode::FAILURE;
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                emit_error(cli.global.json, &error);
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => false,
+    };
     // Retain legacy write scope before installer recovery or an older CLI can
     // handle the command. Legacy reads keep their original routing; a scoped
     // legacy write uses this client's selected host.
@@ -4639,7 +4670,8 @@ where
             .is_some_and(ServiceRequestContext::scoped);
         let executable = crate::process::current_executable().unwrap_or_default();
         let staged_cli = if !scoped {
-            let recover = !no_start && staged_command_requires_daemon(&cli.command);
+            let recover =
+                !no_start && !existing_only && staged_command_requires_daemon(&cli.command);
             staged_lookup(&executable, recover)
                 .map(|bin| bin.map(|bin| bin.join(crate::companion::Product::Cli.file_name())))
         } else if matches!(
@@ -4666,7 +4698,7 @@ where
                 let mut command = Command::new(executable);
                 // Carry implicit stop policy into the matched CLI. Scoped
                 // delegation never starts or recovers a missing service.
-                if (inherited_no_start || scoped) && !cli.global.no_start {
+                if (inherited_no_start || scoped || existing_only) && !cli.global.no_start {
                     command.arg("--no-start");
                 }
                 command.args(&arguments[1..]);
@@ -6985,9 +7017,7 @@ fn close_project(
         let model = client.read_workspace_model().map_err(protocol_error)?;
         let project = model.project(&repository).cloned();
         let mut channels = model
-            .channels
-            .iter()
-            .filter(|channel| channel.repository == repository)
+            .project_channels(&repository)
             .cloned()
             .collect::<Vec<_>>();
         channels.sort_by(|left, right| right.ordinal.cmp(&left.ordinal));
@@ -7064,18 +7094,23 @@ fn execute_channel_as(
     command: ChannelCommand,
     context: &ProjectChannelContext,
 ) -> Result<CommandOutput, AppError> {
-    execute_channel_with(command, |mutation| context.connect(mutation))
+    execute_channel_with(command, |mutation, existing_only| {
+        if existing_only {
+            connect_existing_daemon_client()
+        } else {
+            context.connect(mutation)
+        }
+    })
 }
 
 fn execute_channel_with(
     command: ChannelCommand,
-    connect: impl FnOnce(bool) -> Result<ControlClient, AppError>,
+    connect: impl FnOnce(bool, bool) -> Result<ControlClient, AppError>,
 ) -> Result<CommandOutput, AppError> {
     let mutation = channel_command_mutates(&command);
-    // Reject invalid filesystem paths before starting a daemon. The shared
-    // registry then takes precedence over fresh Git discovery for open folders.
-    // A listing may name a project whose checkout is gone, which only the
-    // registry can recognize, so it is only checked for shape here.
+    // A missing local filter can name a removed checkout, but only a running
+    // registry can distinguish it from a typo. Never start a daemon for one.
+    let missing = channel_list_path_error(&command)?;
     let selected = match &command {
         ChannelCommand::Spawn {
             repository,
@@ -7086,10 +7121,16 @@ fn execute_channel_with(
         )?),
         ChannelCommand::List {
             repository: Some(path),
-        } => Some(registered_project_path(Some(path.clone()))?),
+        } => Some(path.clone()),
         _ => None,
     };
-    let mut client = connect(mutation)?;
+    let mut client = connect(mutation, missing.is_some()).map_err(|error| {
+        if error.kind == "daemon_not_running" {
+            missing.unwrap_or(error)
+        } else {
+            error
+        }
+    })?;
     let model = selected
         .map(|_| client.read_workspace_model())
         .transpose()
@@ -7238,9 +7279,9 @@ fn channel_output(
                 .channels
                 .iter()
                 .filter(|channel| {
-                    filter
-                        .as_ref()
-                        .is_none_or(|repository| channel.repository == *repository)
+                    filter.as_ref().is_none_or(|repository| {
+                        channel.repository.as_os_str() == repository.as_os_str()
+                    })
                 })
                 .collect::<Vec<_>>();
             channels.sort_by(|left, right| right.ordinal.cmp(&left.ordinal));
@@ -7339,60 +7380,110 @@ fn registered_project_path(path: Option<PathBuf>) -> Result<PathBuf, AppError> {
     absolute_working_directory(path).map_err(|error| AppError::new("repository", error))
 }
 
+/// Checks a local list filter before connecting. Only an absent directory can
+/// still name a removed checkout in the registry.
+fn channel_list_path_error(command: &ChannelCommand) -> Result<Option<AppError>, AppError> {
+    let ChannelCommand::List {
+        repository: Some(path),
+    } = command
+    else {
+        return Ok(None);
+    };
+    let path = registered_project_path(Some(path.clone()))?;
+    if crate::device::is_remote() {
+        return Ok(None);
+    }
+    match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => Ok(None),
+        Ok(_) => Err(AppError::new(
+            "repository",
+            format!("`{}` is not a directory", path.display()),
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(Some(AppError::new("repository", error)))
+        }
+        Err(error) => Err(AppError::new("repository", error)),
+    }
+}
+
 /// Resolves a path naming a project the registry may already hold.
 ///
-/// The key `project list` prints names its project as it is, without asking the
-/// filesystem: a project whose checkout was removed can be named no other way,
-/// and closing it is how its row is cleaned up. A removed Git checkout also
-/// names its project, whose key is the `.git` directory that was inside it.
-/// Any other path is discovered as [`resolve_repository`] discovers it.
+/// The key `project list` prints names its project as stored, even if that
+/// spelling now resolves elsewhere. A missing checkout can also be named by
+/// its directory when its main key or Git's worktree registration identifies it.
 fn resolve_registered_repository(
     path: Option<PathBuf>,
     model: Option<&WorkspaceModel>,
 ) -> Result<PathBuf, AppError> {
     let given = registered_project_path(path.clone())?;
-    let registered = model.and_then(|model| {
-        // As given: a remote device's paths cannot be checked here, and its
-        // discovery answers for the paths that exist.
-        if crate::device::is_remote() {
-            return model.project(&given);
+    if let Some(model) = model {
+        if model
+            .projects
+            .iter()
+            .any(|project| project.repository.as_os_str() == given.as_os_str())
+            || model
+                .closed_projects
+                .iter()
+                .any(|closed| closed.as_os_str() == given.as_os_str())
+        {
+            // A repeated close must still name the same key if a symlink now
+            // points from the already-closed key at another open project.
+            return Ok(given);
         }
-        match given.canonicalize() {
-            // A path that exists is named by what it resolves to: folding a
-            // `..` that follows a symbolic link would name another directory.
-            Ok(existing) => model.project(&existing),
-            // Lexically, since a removed checkout has nothing left to resolve:
-            // a `..` in `cagents project close ../old` would otherwise match no
-            // key.
-            Err(_) => {
-                let named = lexically_normal(&given);
-                model
-                    .project(&named)
-                    .or_else(|| model.project(&named.join(".git")))
+        let registered = if crate::device::is_remote() {
+            // The selected device owns discovery for paths that exist.
+            model.project(&given)
+        } else {
+            match given.canonicalize() {
+                // Do not fold a `..` after a symlink in an existing path.
+                Ok(existing) => model.project(&existing),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let named = crate::project_location::canonicalize_with_missing_tail(&given)
+                        .map_err(|error| AppError::new("repository", error))?;
+                    match model
+                        .project(&named)
+                        .or_else(|| model.project(&named.join(".git")))
+                    {
+                        Some(project) => Some(project),
+                        None => removed_linked_worktree_project(model, &named)?,
+                    }
+                }
+                Err(_) => None,
             }
+        };
+        if let Some(project) = registered {
+            return Ok(project.repository.clone());
         }
-    });
-    match registered {
-        // The registry's spelling, not the caller's: a trailing slash compares
-        // equal here but is another key to the store.
-        Some(project) => Ok(project.repository.clone()),
-        None => resolve_repository(path, model),
+        // Discovery also selects a stored key when the caller names the
+        // checkout and Git reports its (canonical) common directory.
+        let resolved = resolve_repository(path, Some(model))?;
+        return Ok(model
+            .project(&resolved)
+            .map_or(resolved, |project| project.repository.clone()));
     }
+    resolve_repository(path, None)
 }
 
-/// `path` with each `..` removing the component before it, without asking the
-/// filesystem.
-fn lexically_normal(path: &Path) -> PathBuf {
-    path.components()
-        .fold(PathBuf::new(), |mut normal, component| {
-            match component {
-                std::path::Component::ParentDir => {
-                    normal.pop();
-                }
-                component => normal.push(component),
-            }
-            normal
-        })
+fn removed_linked_worktree_project<'a>(
+    model: &'a WorkspaceModel,
+    checkout: &Path,
+) -> Result<Option<&'a ModelProject>, AppError> {
+    let mut matches = model.projects.iter().filter(|project| {
+        project.kind == crate::model::ProjectKind::Git
+            && crate::workspace_model::registered_linked_worktree(&project.repository, checkout)
+                .is_some()
+    });
+    let project = matches.next();
+    if matches.next().is_some() {
+        return Err(AppError::new(
+            "repository",
+            format!(
+                "`{}` is registered in multiple projects; use the key from `project list`",
+                checkout.display()
+            ),
+        ));
+    }
+    Ok(project)
 }
 
 fn resolve_repository(
@@ -10217,6 +10308,114 @@ mod tests {
         .resolved_with_model(Some(&model)) else {
             panic!("an unknown missing path names no project");
         };
+        assert_eq!(error.kind, "repository");
+    }
+
+    #[test]
+    fn project_close_resolves_a_stored_alias_before_its_symlink_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let stored = root.join("old");
+        let target = root.join("other");
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &stored).unwrap();
+        let mut model = model_with_channels(&stored, &[]);
+        model
+            .projects
+            .extend(model_with_channels(&target, &[]).projects);
+
+        for (path, was_closed) in [(&stored, false), (&target, false), (&stored, true)] {
+            if was_closed {
+                model
+                    .projects
+                    .retain(|project| project.repository != stored);
+                model.closed_projects.push(stored.clone());
+            }
+            let ResolvedProject::Close { repository, .. } = (ProjectCommand::Close {
+                path: Some(path.clone()),
+                yes: true,
+            })
+            .resolved_with_model(Some(&model))
+            .unwrap() else {
+                panic!("expected a resolved close");
+            };
+            assert_eq!(repository.as_os_str(), path.as_os_str());
+        }
+    }
+
+    #[test]
+    fn project_close_and_channel_list_can_name_a_missing_linked_checkout() {
+        let (Some(left_checkout), Some(right_checkout)) = (git_checkout(), git_checkout()) else {
+            return;
+        };
+        let left = left_checkout.path().canonicalize().unwrap();
+        let right = right_checkout.path().canonicalize().unwrap();
+        let mut model = WorkspaceModel::default();
+        for repository in [&left, &right] {
+            git(repository, &["commit", "--allow-empty", "-m", "initial"]);
+            let linked = repository.join("removed");
+            git(
+                repository,
+                &["worktree", "add", "--detach", linked.to_str().unwrap()],
+            );
+            std::fs::remove_dir_all(&linked).unwrap();
+            model.projects.push(ModelProject {
+                repository: repository.join(".git"),
+                kind: crate::model::ProjectKind::Git,
+                name: "Repository".into(),
+                ordinal: 1,
+            });
+        }
+        let child = right.join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::os::unix::fs::symlink(child, left.join("link")).unwrap();
+        let named = left.join("link/../removed");
+        let key = right.join(".git");
+
+        let ResolvedProject::Close { repository, .. } = (ProjectCommand::Close {
+            path: Some(named.clone()),
+            yes: true,
+        })
+        .resolved_with_model(Some(&model))
+        .unwrap() else {
+            panic!("expected a resolved close");
+        };
+        assert_eq!(repository, key);
+        let ResolvedChannel::List { repository } = (ChannelCommand::List {
+            repository: Some(named.clone()),
+        })
+        .resolved_with_model(Some(&model))
+        .unwrap() else {
+            panic!("expected a filtered channel list");
+        };
+        assert_eq!(repository, Some(key));
+        git(&right, &["worktree", "prune", "--expire", "now"]);
+        assert!(resolve_registered_repository(Some(named), Some(&model)).is_err());
+    }
+
+    #[test]
+    fn channel_list_validates_its_filter_without_starting_a_daemon_for_a_missing_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let list = |path| ChannelCommand::List {
+            repository: Some(path),
+        };
+        let error = execute_channel_with(list(file), |_, _| panic!("file reaches the connector"))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind, "repository");
+
+        let error = execute_channel_with(
+            list(directory.path().join("missing")),
+            |mutation, existing_only| {
+                assert!(!mutation);
+                assert!(existing_only);
+                Err(AppError::new("daemon_not_running", "daemon absent"))
+            },
+        )
+        .err()
+        .unwrap();
         assert_eq!(error.kind, "repository");
     }
 
