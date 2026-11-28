@@ -601,11 +601,11 @@ pub(super) fn session_status(
     deadline: Instant,
 ) -> Result<SessionStatus, String> {
     #[cfg(target_os = "linux")]
-    let (pids, processes) = {
+    let (roster, processes) = {
         begin_census(deadline)?;
-        let pids = linux_process_ids(deadline)?;
-        let processes = linux_census_rows(&pids, deadline, read_process)?;
-        (pids, processes)
+        let roster = LinuxProcessRoster::read(deadline)?;
+        let processes = linux_census_rows(&roster.pids, deadline, read_process)?;
+        (roster, processes)
     };
     #[cfg(target_os = "macos")]
     let Some(processes) = session_members(session, deadline)? else {
@@ -638,15 +638,94 @@ pub(super) fn session_status(
     }
     #[cfg(target_os = "linux")]
     {
-        // A vanished row could have forked a successor after enumeration,
-        // possibly with a reused PID below the proc cursor. Require every row
-        // plus a matching PID list before using this scan as absence evidence.
-        if processes.len() != pids.len() || pids != linux_process_ids(deadline)? {
+        // A row that vanished before classification could have forked a
+        // successor after enumeration. It cannot establish absence.
+        if processes.len() != roster.pids.len() {
+            return Ok(SessionStatus::Changing);
+        }
+        let current = LinuxProcessRoster::read(deadline)?;
+        if !roster.confirms(&current, session, &processes, deadline, read_process)? {
             return Ok(SessionStatus::Changing);
         }
     }
     check_deadline(deadline)?;
     Ok(SessionStatus::Empty)
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxProcessRoster {
+    started_before: Option<u64>,
+    pids: Vec<libc::pid_t>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxProcessRoster {
+    fn read(deadline: Instant) -> Result<Self, String> {
+        let started_before = crate::process::clock::start_ticks_now().ok();
+        let pids = linux_process_ids(deadline)?;
+        Ok(Self {
+            started_before,
+            pids,
+        })
+    }
+
+    fn confirms(
+        &self,
+        current: &Self,
+        session: libc::pid_t,
+        processes: &[CloseProcess],
+        deadline: Instant,
+        read_process: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+    ) -> Result<bool, String> {
+        if self.pids == current.pids {
+            return Ok(true);
+        }
+        let (Some(before), Some(after)) = (self.started_before, current.started_before) else {
+            return Ok(false);
+        };
+        let rows = linux_census_rows(&current.pids, deadline, read_process)?;
+        Ok(rows.len() == current.pids.len()
+            && linux_census_changes_are_unrelated(session, (before, processes), (after, &rows)))
+    }
+}
+
+/// Compare the rows in PID order. A process born before its enumeration was
+/// already the occupant of that PID, even if its stat was read much later.
+/// A process outside the target session could have left it with `setsid`, in
+/// which case it would be its own session leader. Only a non-leader with a
+/// different session can account for a changed entry as an unrelated job.
+#[cfg(target_os = "linux")]
+fn linux_census_changes_are_unrelated(
+    session: libc::pid_t,
+    (before, previous): (u64, &[CloseProcess]),
+    (after, current): (u64, &[CloseProcess]),
+) -> bool {
+    let outside = |process: &CloseProcess, bound| {
+        process.start < bound
+            && process.pid != session
+            && process.session != session
+            && process.session != process.pid
+    };
+    let mut previous = previous.iter().peekable();
+    for process in current {
+        while let Some(departed) = previous.next_if(|other| other.pid < process.pid) {
+            if !outside(departed, before) {
+                return false;
+            }
+        }
+        if let Some(other) = previous.next_if(|other| other.pid == process.pid) {
+            let touches_session = other.session == session || process.session == session;
+            if other.start >= before
+                || other.start != process.start
+                || (touches_session && !same_identity(other, process))
+            {
+                return false;
+            }
+        } else if !outside(process, after) {
+            return false;
+        }
+    }
+    previous.all(|other| outside(other, before))
 }
 
 fn census_identity_changed(error: &io::Error) -> bool {
@@ -888,6 +967,115 @@ fn signal(pin: &PinnedProcess, signal: libc::c_int) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn roster_row(pid: libc::pid_t, session: libc::pid_t, start: u64) -> CloseProcess {
+        CloseProcess {
+            pid,
+            parent: session,
+            group: pid,
+            session,
+            state: b'S',
+            start,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn matching_roster(
+        past: &[CloseProcess],
+        later_pids: &[libc::pid_t],
+        read: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+    ) -> Result<bool, String> {
+        let before = LinuxProcessRoster {
+            started_before: Some(100),
+            pids: past.iter().map(|row| row.pid).collect(),
+        };
+        let later = LinuxProcessRoster {
+            started_before: Some(200),
+            pids: later_pids.to_vec(),
+        };
+        before.confirms(
+            &later,
+            10,
+            past,
+            Instant::now() + Duration::from_secs(2),
+            read,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_session_census_accepts_classified_unrelated_arrivals_and_departures() {
+        let target = CloseProcess {
+            state: b'Z',
+            ..roster_row(11, 10, 32)
+        };
+        let previous = [target.clone(), roster_row(20, 2, 80)];
+        let next = [target, roster_row(21, 2, 123)];
+        assert!(
+            matching_roster(&previous, &[11, 21], |pid| {
+                Ok(next.iter().find(|row| row.pid == pid).unwrap().clone())
+            })
+            .unwrap()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_session_census_rejects_unclassified_delta_identities() {
+        let prior = [roster_row(20, 2, 80)];
+        for ambiguous in [
+            roster_row(21, 10, 123), // The original session gained a member.
+            roster_row(21, 21, 123), // A new session leader may have left the target.
+            roster_row(21, 2, 200),  // The occupant may have replaced an enumerated PID.
+        ] {
+            assert!(!matching_roster(&prior, &[21], |_| Ok(ambiguous.clone())).unwrap());
+        }
+        for uncertain_departure in [roster_row(20, 20, 80), roster_row(20, 2, 100)] {
+            assert!(
+                !matching_roster(&[uncertain_departure], &[21], |_| {
+                    Ok(roster_row(21, 2, 123))
+                })
+                .unwrap()
+            );
+        }
+        for errno in [libc::ENOENT, libc::ESRCH] {
+            assert!(
+                !matching_roster(&prior, &[21], |_| {
+                    Err(io::Error::from_raw_os_error(errno))
+                })
+                .unwrap()
+            );
+        }
+        assert!(
+            matching_roster(&prior, &[21], |_| {
+                Err(io::Error::from_raw_os_error(libc::EACCES))
+            })
+            .is_err()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_session_census_rejects_pid_reuse_and_changes_to_target_groups() {
+        let previous = [roster_row(11, 10, 32), roster_row(20, 2, 80)];
+        let confirms = |target: CloseProcess, outsider: CloseProcess| {
+            matching_roster(&previous, &[11, 20, 21], |pid| match pid {
+                11 => Ok(target.clone()),
+                20 => Ok(outsider.clone()),
+                _ => Ok(roster_row(21, 2, 123)),
+            })
+            .unwrap()
+        };
+        assert!(!confirms(previous[0].clone(), roster_row(20, 2, 110)));
+        assert!(!confirms(
+            CloseProcess {
+                group: 10,
+                ..previous[0].clone()
+            },
+            previous[1].clone(),
+        ));
+    }
 
     /// A pin of a process that is gone, which no signal reaches.
     fn reaped_pin() -> PinnedProcess {
