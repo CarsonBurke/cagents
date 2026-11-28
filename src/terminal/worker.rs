@@ -21,6 +21,7 @@ use pty_reader::Reader;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
+    ffi::CStr,
     fs::File,
     io::{BufWriter, Write},
     os::{fd::AsRawFd, unix::fs::FileExt},
@@ -7065,6 +7066,12 @@ struct TranscriptWriter {
     worker: JoinHandle<()>,
 }
 
+// A resumed terminal can have a different ID but append to the same inode.
+// Keep the cap and any literal marker's ending offset on the transcript inode.
+const TRANSCRIPT_CAP_ATTRIBUTE: &CStr = c"user.cagents.transcript-cap.v1";
+const TRANSCRIPT_CAPPED: &[u8] = b"1";
+const TRANSCRIPT_MARKER_LEN: usize = TRANSCRIPT_TRUNCATED_MARKER.len();
+
 impl TranscriptWriter {
     fn start(
         path: PathBuf,
@@ -7072,10 +7079,26 @@ impl TranscriptWriter {
         capacity: usize,
         max_bytes: u64,
     ) -> Result<Self, String> {
+        Self::start_with_cap_save(path, terminal, capacity, max_bytes, |file| {
+            save_transcript_cap_attribute(file, TRANSCRIPT_CAPPED)
+        })
+    }
+
+    fn start_with_cap_save(
+        path: PathBuf,
+        terminal: TerminalId,
+        capacity: usize,
+        max_bytes: u64,
+        save_cap: impl Fn(&File) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<Self, String> {
         let file = open_private_read_append_file(&path)
             .map_err(|error| format!("open transcript {}: {error}", path.display()))?;
+        // A second writer could append past a fallback cap marker or make
+        // another writer's recorded byte offset stale. Readers do not lock.
+        let file = crate::instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB)
+            .map_err(|error| format!("lock transcript {}: {error}", path.display()))?;
         let location = crate::transcript_location::capture(terminal, &path, &file);
-        let (written, capped) = transcript_write_position(&file, max_bytes)
+        let (written, capped, tail) = transcript_write_position(&file, max_bytes)
             .map_err(|error| format!("inspect transcript {}: {error}", path.display()))?;
         let (sender, receiver) = crossbeam_channel::bounded(capacity);
         let capped_flag = Arc::new(AtomicBool::new(capped));
@@ -7083,28 +7106,42 @@ impl TranscriptWriter {
         let worker = thread::Builder::new()
             .name("terminal-transcript-writer".into())
             .spawn(move || {
-                let mut writer = BufWriter::new(file);
+                let mut writer = BufWriter::new(&*file);
                 let mut written = written;
                 let mut capped = capped;
+                let mut tail = tail;
                 while let Ok(message) = receiver.recv() {
                     match message {
                         TranscriptMessage::Bytes(bytes) => {
                             if capped {
                                 continue;
                             }
-                            let within_cap =
-                                written.saturating_add(bytes.len() as u64) <= max_bytes;
-                            if !within_cap {
+                            let Some(next) = written
+                                .checked_add(bytes.len() as u64)
+                                .filter(|&next| next <= max_bytes)
+                            else {
                                 capped = true;
                                 published_cap.store(true, Ordering::Relaxed);
-                                let _ = writer.write_all(TRANSCRIPT_TRUNCATED_MARKER);
-                                let _ = writer.flush();
+                                if let Err(error) = finish_transcript_cap(&mut writer, &save_cap) {
+                                    tracing::warn!(%error, "could not persist terminal transcript truncation");
+                                }
                                 continue;
-                            }
+                            };
+                            advance_transcript_tail(&mut tail, &bytes);
                             if writer.write_all(&bytes).is_err() {
                                 break;
                             }
-                            written += bytes.len() as u64;
+                            if tail.as_slice() == TRANSCRIPT_TRUNCATED_MARKER {
+                                // Never record an offset ahead of the file:
+                                // after a short write, a later cap might end there.
+                                if writer.flush().is_err() {
+                                    break;
+                                }
+                                log_transcript_attribute_failure(file.sync_data().and_then(|()| {
+                                    save_transcript_cap_attribute(&file, &next.to_le_bytes())
+                                }));
+                            }
+                            written = next;
                         }
                         TranscriptMessage::Shutdown => break,
                     }
@@ -7150,18 +7187,79 @@ impl TranscriptWriter {
     }
 }
 
-/// A rejected batch can leave a marked transcript below the PTY byte cap.
-fn transcript_write_position(file: &File, max_bytes: u64) -> std::io::Result<(u64, bool)> {
+fn transcript_write_position(
+    file: &File,
+    max_bytes: u64,
+) -> std::io::Result<(u64, bool, [u8; TRANSCRIPT_MARKER_LEN])> {
     let written = file.metadata()?.len();
+    let mut tail = [0; TRANSCRIPT_MARKER_LEN];
     if written > max_bytes {
-        return Ok((written, true));
+        return Ok((written, true, tail));
     }
-    let mut tail = [0; TRANSCRIPT_TRUNCATED_MARKER.len()];
-    let Some(offset) = written.checked_sub(tail.len() as u64) else {
-        return Ok((written, false));
-    };
-    file.read_exact_at(&mut tail, offset)?;
-    Ok((written, tail.as_slice() == TRANSCRIPT_TRUNCATED_MARKER))
+    let literal_marker_end =
+        match crate::fs_safety::read_attribute_with_limit(file, TRANSCRIPT_CAP_ATTRIBUTE, 8) {
+            Ok(Some(value)) if value == TRANSCRIPT_CAPPED => return Ok((written, true, tail)),
+            Ok(Some(value)) if value.len() == 8 => Some(u64::from_le_bytes(
+                value.try_into().expect("eight-byte offset"),
+            )),
+            Ok(None) => None,
+            Ok(Some(_)) => {
+                tracing::warn!("unrecognized terminal transcript cap state");
+                None
+            }
+            Err(error) => {
+                if !transcript_attributes_unsupported(&error) {
+                    tracing::warn!(%error, "could not read terminal transcript cap state");
+                }
+                None
+            }
+        };
+    let tail_len = written.min(TRANSCRIPT_MARKER_LEN as u64) as usize;
+    file.read_exact_at(
+        &mut tail[TRANSCRIPT_MARKER_LEN - tail_len..],
+        written - tail_len as u64,
+    )?;
+    let capped =
+        tail.as_slice() == TRANSCRIPT_TRUNCATED_MARKER && literal_marker_end != Some(written);
+    Ok((written, capped, tail))
+}
+
+fn advance_transcript_tail(tail: &mut [u8; TRANSCRIPT_MARKER_LEN], bytes: &[u8]) {
+    let count = bytes.len().min(TRANSCRIPT_MARKER_LEN);
+    tail.copy_within(count.., 0);
+    tail[TRANSCRIPT_MARKER_LEN - count..].copy_from_slice(&bytes[bytes.len() - count..]);
+}
+
+fn finish_transcript_cap(
+    writer: &mut BufWriter<&File>,
+    save_cap: impl FnOnce(&File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    writer.flush()?;
+    let file = *writer.get_ref();
+    // A failed attribute update leaves at most a proof about an earlier
+    // offset. The appended marker still establishes the cap on reopen.
+    log_transcript_attribute_failure(save_cap(file));
+    let marker = writer.get_mut().write_all(TRANSCRIPT_TRUNCATED_MARKER);
+    let sync = file.sync_all();
+    marker.and(sync)
+}
+
+fn save_transcript_cap_attribute(file: &File, value: &[u8]) -> std::io::Result<()> {
+    crate::fs_safety::write_attribute(file, TRANSCRIPT_CAP_ATTRIBUTE, value)
+}
+
+fn log_transcript_attribute_failure(result: std::io::Result<()>) {
+    if let Err(error) = result
+        && !transcript_attributes_unsupported(&error)
+    {
+        tracing::warn!(%error, "could not save terminal transcript cap state");
+    }
+}
+
+fn transcript_attributes_unsupported(error: &std::io::Error) -> bool {
+    error
+        .raw_os_error()
+        .is_some_and(|errno| errno == libc::ENOTSUP || errno == libc::EOPNOTSUPP)
 }
 
 fn encode_key_input(
