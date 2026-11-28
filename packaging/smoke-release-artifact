@@ -230,6 +230,10 @@ if [[ -n $daemon_cli ]]; then
     jq -e '.ok == true and .command == "daemon.status" and .data.running == false' /tmp/status >/dev/null
     daemon_cli=
 fi
+if [[ $product != ceditor ]]; then
+    # Hash the actual shipped executables before removing the package.
+    (cd "$binaries" && sha256sum -- cagents cagents-ui cagentsd) > /tmp/payload.sha256
+fi
 case $artifact in
     *.deb)
         dpkg --remove "$product"

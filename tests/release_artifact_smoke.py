@@ -69,12 +69,17 @@ class SmokeBoundary(unittest.TestCase):
             "    import time; time.sleep(600)\n"
             "artifact=sys.argv[-2]\n"
             "bundled=sys.argv[sys.argv.index('CAGENTS_SMOKE_BUNDLED_EDITOR')+1]=='1'\n"
+            "scratch=next(sys.argv[i + 1] for i, arg in enumerate(sys.argv)\n"
+            "             if arg=='--bind' and sys.argv[i + 2]=='/tmp')\n"
             f"has_editor=artifact=={ARTIFACTS[4]!r} or bundled and artifact in {EDITOR_ARTIFACTS!r}\n"
             "if has_editor and artifact!=os.environ.get('SMOKE_CONTRACT_NO_DIGEST'):\n"
-            "    scratch=next(sys.argv[i + 1] for i, arg in enumerate(sys.argv)\n"
-            "                 if arg=='--bind' and sys.argv[i + 2]=='/tmp')\n"
             "    letter='b' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_EDITOR') else 'a'\n"
             "    pathlib.Path(scratch, 'ceditor.sha256').write_text(letter*64+'\\n')\n"
+            f"if artifact in {ARTIFACTS[:4]!r} and artifact!=os.environ.get('SMOKE_CONTRACT_NO_PAYLOAD'):\n"
+            "    letter='b' if artifact.startswith('cagents-browserless') else 'a'\n"
+            "    daemon='c' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_DAEMON') else letter\n"
+            "    pathlib.Path(scratch, 'payload.sha256').write_text(\n"
+            "        f'{letter * 64}  cagents\\n{letter * 64}  cagents-ui\\n{daemon * 64}  cagentsd\\n')\n"
             "sys.exit(17 if artifact==os.environ.get('SMOKE_CONTRACT_FAIL_ARTIFACT') else 0)\n"
         )
         boundary.chmod(0o755)
@@ -255,6 +260,23 @@ class SmokeBoundary(unittest.TestCase):
         self.assertIn(f"{ARTIFACTS[2]} produced no valid editor digest", result.stderr)
         self.assertNotIn(f"Artifact smoke passed: {ARTIFACTS[2]}\n", result.stdout)
         self.assert_clean()
+
+    def test_missing_payload_digests_fail_the_release_smoke(self):
+        artifact = ARTIFACTS[0]
+        result = self.invoke(SMOKE_CONTRACT_NO_PAYLOAD=artifact)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{artifact} produced no valid payload digests", result.stderr)
+        self.assertNotIn(f"Artifact smoke passed: {artifact}\n", result.stdout)
+        self.assert_clean()
+
+    def test_portable_and_debian_packages_must_ship_the_same_daemon(self):
+        for debian, portable in zip(ARTIFACTS[:2], ARTIFACTS[2:4]):
+            with self.subTest(portable=portable):
+                result = self.invoke(SMOKE_CONTRACT_OTHER_DAEMON=portable)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{portable} ships different executable bytes from {debian}", result.stderr)
+                self.assertNotIn(f"Artifact smoke passed: {portable}\n", result.stdout)
+                self.assert_clean()
 
     def test_legacy_layout_smokes_all_artifacts_without_full_package_editor_digests(self):
         result = self.invoke(arguments=["--dist", str(self.dist), "--version", VERSION,
