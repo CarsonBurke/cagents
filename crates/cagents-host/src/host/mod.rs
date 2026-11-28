@@ -578,6 +578,7 @@ fn start_runtime_collection(
     model: Option<model::Registry>,
 ) -> io::Result<()> {
     let mut next_daily_collection = std::time::Instant::now();
+    let mut closed_session_attention = notifications::orphaned::Scan::default();
     runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
         let now = std::time::Instant::now();
         if now >= next_daily_collection {
@@ -600,7 +601,7 @@ fn start_runtime_collection(
                 tracing::warn!(%error, "abandoned Codex account history copies were not fully swept");
             }
         }
-        collect_runtime_directory(host, &root, model.as_ref(), first)
+        collect_runtime_directory(host, &root, model.as_ref(), &mut closed_session_attention, first)
     })
     .map(drop)
 }
@@ -628,6 +629,7 @@ fn collect_runtime_directory(
     host: SharedHost,
     root: &std::path::Path,
     model: Option<&model::Registry>,
+    closed_session_attention: &mut notifications::orphaned::Scan,
     first: bool,
 ) {
     if !first {
@@ -656,7 +658,7 @@ fn collect_runtime_directory(
     // the workspace writer and host locks.
     if let Some(model) = model {
         match service::attempt("closed-session notice collection", || {
-            notifications::orphaned::collect(&host, model)
+            notifications::orphaned::collect(&host, model, closed_session_attention)
         }) {
             Ok(0) => {}
             Ok(notices) => tracing::debug!(notices, "acknowledged attention for closed sessions"),

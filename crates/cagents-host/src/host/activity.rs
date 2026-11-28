@@ -384,26 +384,47 @@ fn work(
     }
 }
 
-fn candidates(host: &SharedHost) -> Option<Vec<Candidate>> {
-    let gate = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate);
+fn candidates(host: &SharedHost) -> Option<(Vec<Candidate>, bool)> {
+    let (gate, waiting) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down {
+            return None;
+        }
+        let waiting = state.notifications.clone().map(|notifications| {
+            (
+                notifications,
+                state.proof().boot_id.clone(),
+                state.terminals.keys().copied().collect::<Vec<_>>(),
+            )
+        });
+        (Arc::clone(&state.control_gate), waiting)
+    };
+    // Session notices outside the snapshot require a SQLite lookup. Keep it
+    // outside the host lock and control gate, and preserve watches on errors.
+    let waiting = waiting
+        .map(|(notifications, boot, sessions)| {
+            notifications
+                .terminal_waits(&boot, &sessions)
+                .map(|waiting| (boot, sessions, waiting))
+        })
+        .transpose();
+    let retry_waits = waiting.is_err();
+    let waiting = waiting.unwrap_or_else(|error| {
+        tracing::debug!(%error, "could not read terminal waiting notices");
+        None
+    });
     let _control = gate.shared();
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     if state.shutting_down {
         return None;
     }
     let proof = state.proof();
-    let waiting = state.notifications.as_ref().map(|notifications| {
-        notifications
-            .terminal_waits(&proof.boot_id)
-            .into_iter()
-            .collect::<BTreeMap<_, _>>()
-    });
-    Some(
+    Some((
         state
             .terminals
             .iter()
             .filter_map(|(&id, record)| {
-                if let (Some(notifications), Some(waiting)) = (&state.notifications, &waiting)
+                if let Some(notifications) = &state.notifications
                     && !state.notification_closed.contains(&id)
                 {
                     if let Some(exited) = record.handle.exited_waiting_agent() {
@@ -411,7 +432,12 @@ fn candidates(host: &SharedHost) -> Option<Vec<Candidate>> {
                         // proof. Another foreground provider may already exist.
                         notifications.clear_terminal_waiting(id, &proof.boot_id, exited);
                     }
-                    record.handle.watch_waiting_agent(waiting.get(&id).copied());
+                    if let Some((boot, sessions, waiting)) = &waiting
+                        && boot == &proof.boot_id
+                        && sessions.binary_search(&id).is_ok()
+                    {
+                        record.handle.watch_waiting_agent(waiting.get(&id).copied());
+                    }
                 }
                 if record.handle.is_completed() {
                     return None;
@@ -425,7 +451,8 @@ fn candidates(host: &SharedHost) -> Option<Vec<Candidate>> {
                 })
             })
             .collect(),
-    )
+        retry_waits,
+    ))
 }
 
 fn coordinate(
@@ -433,25 +460,31 @@ fn coordinate(
     coordinator_wake: &Wake,
     jobs: &crossbeam_channel::Sender<Candidate>,
     results: &crossbeam_channel::Receiver<(Candidate, Outcome)>,
-    mut candidates: impl FnMut(&SharedHost) -> Option<Vec<Candidate>>,
+    mut candidates: impl FnMut(&SharedHost) -> Option<(Vec<Candidate>, bool)>,
 ) {
     let mut schedule = Schedule::default();
     let mut process_generation = None;
+    let mut wait_retry = None;
     while let Some(generation) = coordinator_wake.generation() {
         let Some(host) = host.upgrade() else {
             break;
         };
         let observed_generation = coordinator_wake.process_generation();
-        if process_generation != Some(observed_generation) {
+        if process_generation != Some(observed_generation)
+            || wait_retry.is_some_and(|due| Instant::now() >= due)
+        {
             match super::service::attempt("activity reconciliation", || {
-                let Some(candidates) = candidates(&host) else {
-                    return Ok(false);
+                let Some((candidates, retry_waits)) = candidates(&host) else {
+                    return Ok(None);
                 };
                 schedule.reconcile(candidates, Instant::now());
-                Ok(true)
+                Ok(Some(retry_waits))
             }) {
-                Ok(false) => break,
-                Ok(true) => {}
+                Ok(None) => break,
+                Ok(Some(retry_waits)) => {
+                    wait_retry = retry_waits.then(|| Instant::now() + INTERVAL);
+                    process_generation = Some(observed_generation);
+                }
                 Err(error) => {
                     tracing::warn!(%error, "agent activity reconciliation is temporarily unavailable");
                     drop(host);
@@ -459,7 +492,6 @@ fn coordinate(
                     continue;
                 }
             }
-            process_generation = Some(observed_generation);
         }
         for (candidate, outcome) in results.try_iter() {
             schedule.complete(&candidate, outcome, Instant::now());
@@ -470,7 +502,8 @@ fn coordinate(
             }
         }
         drop(host);
-        coordinator_wake.wait(generation, schedule.deadline());
+        let deadline = schedule.deadline().into_iter().chain(wait_retry).min();
+        coordinator_wake.wait(generation, deadline);
     }
 }
 
@@ -699,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn activity_coordinator_retries_panicked_reconciliation_without_a_new_process_event() {
+    fn activity_coordinator_retries_incomplete_reconciliation_without_a_new_process_event() {
         let candidate = candidate();
         let host = crate::host::service::test_host();
         let weak_host = Arc::downgrade(&host);
@@ -717,13 +750,16 @@ mod tests {
                     let _reentrant = host.lock().unwrap();
                     unreachable!();
                 }
-                Some(vec![returned.clone()])
+                if calls == 2 {
+                    return Some((Vec::new(), true));
+                }
+                Some((vec![returned.clone()], false))
             });
             calls
         });
-        let dispatched = received.recv_timeout(Duration::from_secs(5));
+        let dispatched = received.recv_timeout(Duration::from_secs(8));
         wake.stop();
-        assert_eq!(thread.join().unwrap(), 2);
+        assert_eq!(thread.join().unwrap(), 3);
         assert_eq!(dispatched.unwrap().id, candidate.id);
         let _ = candidate.handle.shutdown();
     }
