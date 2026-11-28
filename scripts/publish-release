@@ -220,12 +220,14 @@ published_candidates() {
 # The releases before this one whose builds check for updates, oldest first,
 # as `TAG GENERATION` lines. Publication takes them from GitHub: a tag pushed
 # but never published is no one's build, and no bridge. Every one must be in
-# this checkout, where its keys and generation are read. --verify-only, which
-# works offline, takes every release tag in the tagged history.
+# this checkout, where its keys and generation are read, but not necessarily
+# in this release's history: a release cut from a maintenance branch, as 0.2.3
+# was, has builds that read this one all the same. --verify-only, which works
+# offline, takes every earlier release tag here.
 EARLIER=()
 declare -A MACOS_READERS=()
 if "$VERIFY_ONLY"; then
-    candidates=$(checkout_git tag --merged "$SOURCE_COMMIT" --list 'v[0-9]*') || fail 'cannot list the release tags here'
+    candidates=$(checkout_git tag --list 'v[0-9]*') || fail 'cannot list the release tags here'
 else
     command -v gh >/dev/null 2>&1 || fail 'required command not found: gh'
     candidates=$(GH_HOST=github.com GH_PROMPT_DISABLED=1 gh api --hostname github.com --paginate \
@@ -235,8 +237,8 @@ fi
 while IFS=$'\t' read -r earlier apple_silicon; do
     [[ $earlier =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
     version_after "$VERSION" "${earlier#v}" || continue
-    checkout_git merge-base --is-ancestor "refs/tags/$earlier" "$SOURCE_COMMIT" 2>/dev/null \
-        || fail "the published $earlier is not in $TAG's history here; fetch the release tags"
+    checkout_git rev-parse --quiet --verify "refs/tags/$earlier^{commit}" >/dev/null \
+        || fail "the published $earlier is not in this checkout; fetch the release tags"
     checkout_git cat-file -e "$earlier:src/update/release-keys.pub" 2>/dev/null || continue
     earlier_generation=$(generation_at "$earlier")
     EARLIER+=("$earlier $earlier_generation")

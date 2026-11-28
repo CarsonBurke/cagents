@@ -596,11 +596,31 @@ class PublisherSignatures(unittest.TestCase):
         self.published("0.2.4", self.bundle("0.2.4", ["old"]), {})
         self.git("tag", "-d", "v0.2.4")
         self.assertRefused(self.publish("0.2.5", self.bundle("0.2.5", ["new"])),
-                           "the published v0.2.4 is not in v0.2.5's history here")
+                           "the published v0.2.4 is not in this checkout")
         # With no release before it found at all, nothing would check its
         # signature, so it is refused rather than taken to begin generation 2.
         self.git("tag", "-d", "v0.2.3")
         self.assertRefused(self.verify("0.2.5", self.bundle("0.2.5", ["new"])), "fetch the release tags")
+
+    def maintenance_release(self, version: str):
+        """Moves vVERSION to a maintenance commit off its tagged one, so it is
+        no later release's ancestor, as 0.2.3 was cut from release/0.2.3."""
+        tagged = self.git("rev-parse", f"v{version}^{{commit}}").strip()
+        branch = self.git("commit-tree", f"{tagged}^{{tree}}", "-p", tagged, "-m", f"set version {version}").strip()
+        self.git("tag", "-f", "-a", f"v{version}", "-m", f"v{version}", branch)
+
+    def test_a_release_from_a_maintenance_branch_is_still_checked(self):
+        self.maintenance_release("0.2.3")
+        bundle = self.bundle("0.2.3", ["old"])
+        self.published("0.2.3", bundle, {"release-metadata.json": "release-metadata.json",
+                                         "release-metadata.json.sig": "release-metadata.json.sig"})
+        # Its builds read 0.2.4 though it is not 0.2.4's ancestor, so the
+        # bridge must still be signed once by a key it trusts.
+        self.assertRefused(self.verify("0.2.4", self.bundle("0.2.4", ["new"])), "v0.2.3 trusts")
+        self.assertRefused(self.publish("0.2.4", self.bundle("0.2.4", ["new"])), "v0.2.3 trusts")
+        result = self.publish("0.2.4", self.bundle("0.2.4", ["old"]))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('"draft": false', (self.directory / "github/releases/v0.2.4/release.json").read_text())
 
     def test_a_release_may_carry_the_macos_build_whole_and_checked(self):
         result = self.verify("0.2.4", self.bundle("0.2.4", ["old"], macos=True))
