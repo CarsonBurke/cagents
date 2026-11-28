@@ -39,6 +39,7 @@ set -euo pipefail
 PROGRAM=release-actions
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 REPOSITORY=${CAGENTS_RELEASE_GITHUB_REPOSITORY:-CarsonBurke/cagents}
+source "$ROOT_DIR/scripts/release-github-tags.sh"
 VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 FW16_TESTS_CONTEXT=cagents/fw16-tests
 MANIFESTS=(Cargo.toml crates/cagents-cli/Cargo.toml crates/cagents-host/Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml
@@ -85,7 +86,7 @@ output() {
 
 repository_git() (
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-    git -C "$ROOT_DIR" "$@"
+    GIT_NO_REPLACE_OBJECTS=1 git -C "$ROOT_DIR" "$@"
 )
 
 # A key list's keys, `TYPE BASE64` per line, sorted, without comments.
@@ -103,8 +104,8 @@ version_after() {
 }
 
 admit() {
-    local tag=$1 version sha manifest declared published newest actions trusted at_commit generation earlier
-    local -a readers
+    local tag=$1 version sha manifest declared published newest actions trusted at_commit generation earlier earlier_commit
+    local -A readers=()
     [[ $tag =~ ^v(.*)$ && ${BASH_REMATCH[1]} =~ $VERSION_PATTERN ]] || fail "$tag is not a release tag"
     version=${tag#v}
     sha=$(repository_git rev-parse --verify --quiet "refs/tags/$tag^{commit}") || fail "this checkout has no tag $tag"
@@ -141,24 +142,24 @@ admit() {
     # trust the Actions key. A release that begins a generation is signed
     # with a key the previous generation's builds trust, locally.
     generation=$(generation_at "$sha")
-    readers=()
     while IFS= read -r earlier; do
         [[ $earlier =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
         version_after "$version" "${earlier#v}" || continue
         # A release from a maintenance branch is outside this one's history,
         # but its builds read this release all the same.
-        repository_git rev-parse --quiet --verify "refs/tags/$earlier^{commit}" >/dev/null \
+        earlier_commit=$(repository_git rev-parse --quiet --verify "refs/tags/$earlier^{commit}") \
             || fail "the published $earlier is not in this checkout; fetch the release tags"
-        repository_git cat-file -e "$earlier:src/update/release-keys.pub" 2>/dev/null || continue
-        [[ $(generation_at "$earlier") == "$generation" ]] && readers+=("$earlier")
+        check_published_tag_commit "$earlier" "$earlier_commit"
+        repository_git cat-file -e "$earlier_commit:src/update/release-keys.pub" 2>/dev/null || continue
+        if [[ $(generation_at "$earlier_commit") == "$generation" ]]; then readers[$earlier]=$earlier_commit; fi
     done <<< "$published"
     if ((${#readers[@]} == 0)); then
         notice "$tag begins trust generation $generation, so it is signed locally with a key every build of the generation before trusts."
         output sign=false
         return
     fi
-    for earlier in "${readers[@]}"; do
-        if ! grep -qxF -- "$actions" <(keys_at "$earlier"); then
+    for earlier in "${!readers[@]}"; do
+        if ! grep -qxF -- "$actions" <(keys_at "${readers[$earlier]}"); then
             notice "$earlier does not trust the Actions key, so its builds could not verify $tag: it is signed locally with a key they trust."
             output sign=false
             return

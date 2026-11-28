@@ -425,9 +425,11 @@ draft is rehearsed; see [Signing in GitHub Actions](#signing-in-github-actions).
      VERSION is the one the commit declares;
    - checks every file against the size and digest recorded when it was built
      and smoke-tested;
-   - writes the release notes an installed cagents shows before it updates. By
-     default these are the `feat`, `fix` and `perf` commit subjects since the
-     previous tag; `--notes FILE` supplies them instead (at most 64 KiB);
+   - writes the release notes an installed cagents shows before it updates.
+     The default includes `feat`, `fix` and `perf` commits since the highest
+     earlier stable release tag on origin. If that tag is on a maintenance
+     branch, the notes start where the two histories diverged. Pass
+     `--notes FILE` to supply your own notes (at most 64 KiB);
    - tags the commit `vVERSION` locally;
    - signs the metadata with KEY (or `CAGENTS_RELEASE_SIGNING_KEY`); touch the
      security key when it asks. Without a key, it prints the signing command
@@ -588,11 +590,11 @@ signed with a key the build taking it already trusts. 0.2.4 begins generation
 2: every later release carries 0.2.4's metadata as `release-metadata.json`.
 Never delete a release that began a generation.
 
-`publish-release` refuses a release that would strand anyone. It counts the
-releases published on GitHub, read from their tags in the checkout;
-`--verify-only` counts every earlier release tag in the checkout. A release cut
-from a maintenance branch, as 0.2.3 was, counts although it is not in the new
-release's history: its builds read the new release all the same.
+`publish-release` refuses a release that would strand anyone. For each earlier
+published release, it checks that the local tag resolves to the same commit as
+GitHub's tag before reading its keys and trust generation. Offline
+`--verify-only` uses the earlier release tags in the checkout. Builds cut from
+a maintenance branch, as 0.2.3 was, also read the new release.
 
 - Its signature must verify with the keys of its tagged source, and with those
   of every earlier release tag of its generation.
@@ -633,7 +635,8 @@ From 0.2.5 on, releases are built and signed by the Release workflow
 GitHub holds, so releasing needs no touch. The workflow leaves the signed
 release as a draft, which is published only once its update has been
 rehearsed. The security key stays listed in `release-keys.pub` as the
-recovery key, and signs locally whatever Actions may not:
+recovery key. Local signing is required for maintenance-branch releases
+because the workflow only admits commits in main's history.
 
 1. To qualify Linux before pushing a release tag, run
    `gh workflow run release.yml --ref main -R CarsonBurke/cagents` while

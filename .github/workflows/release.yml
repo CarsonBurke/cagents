@@ -110,8 +110,7 @@ jobs:
           dist="$RUNNER_TEMP/prepared-dist"
           scripts/release-metadata check --dir "$dist" --version "$VERSION" --source-commit "$COMMIT"
           protocol=$(jq -er .protocol "$dist/release-metadata.json")
-          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "$COMMIT^" 2>/dev/null) || previous=
-          scripts/release-metadata notes --repository "$GITHUB_WORKSPACE" ${previous:+--from "$previous"} \
+          scripts/release-metadata notes --repository "$GITHUB_WORKSPACE" --version "$VERSION" \
             --to "$COMMIT" > "$RUNNER_TEMP/release-notes.md"
           rm -- "$dist/release-metadata.json"
           scripts/release-metadata write --dir "$dist" --version "$VERSION" --source-commit "$COMMIT" \
