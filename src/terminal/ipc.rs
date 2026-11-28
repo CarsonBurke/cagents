@@ -394,7 +394,10 @@ use crate::{
 ///
 /// Version 229 appends registration and snapshots of live SSH mobile bridges.
 /// A presence observer receives the existing mobile invalidation for a new topic.
-pub const PROTOCOL_VERSION: u16 = 229;
+///
+/// Version 230 appends pane-close handoff, outcome and acknowledgement requests.
+/// Earlier clients retain the synchronous chat close.
+pub const PROTOCOL_VERSION: u16 = 230;
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
@@ -998,6 +1001,18 @@ pub enum ClientRequest {
     ReadMobileBridges {
         include_endpoints: bool,
     },
+    /// Hand a closed pane's exact conversation to the daemon. Accepted means
+    /// the daemon owns the stop, which can still be refused.
+    BeginChatClose {
+        receipt: uuid::Uuid,
+        session: crate::chat::Session,
+    },
+    ReadChatClose {
+        receipt: uuid::Uuid,
+    },
+    AcknowledgeChatClose {
+        receipt: uuid::Uuid,
+    },
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
@@ -1568,6 +1583,14 @@ pub enum ServerResponse {
         count: usize,
         endpoints: Vec<MobileBridgeEndpoints>,
     },
+    ChatCloseOutcome(ChatCloseOutcome),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatCloseOutcome {
+    Missing,
+    Pending,
+    Finished(Result<(), String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
