@@ -19,12 +19,14 @@
 //! decides whether the application offers to fetch the page's own URL again
 //! as a file, and the fetched bytes are checked before a viewer opens them.
 
-use std::{cell::RefCell, fmt};
+use std::cell::RefCell;
 
+use crossbeam_channel::Sender;
 use net_traits::mime_classifier::{MediaType, MimeClassifier};
+use tokio::sync::oneshot;
 use url::Url;
 
-/// What a completed load's probe found, before the cookies are read.
+/// What a completed load's probe found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unrenderable {
     pub url: Url,
@@ -95,28 +97,12 @@ fn renderable(content_type: &str) -> bool {
 impl Unrenderable {
     /// Completes the finding with what a fetch of the same URL needs to be
     /// treated as the browser's own: its cookies and user agent.
-    pub(crate) fn into_document(self, servo: &servo::Servo) -> UnrenderableDocument {
-        let cookie = (self.url.scheme() != "file")
-            .then(|| {
-                servo
-                    .site_data_manager()
-                    .cookies_for_url(self.url.clone(), net_traits::CookieSource::HTTP)
-            })
-            .map(|cookies| {
-                cookies
-                    .iter()
-                    .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            })
-            .filter(|header| !header.is_empty());
+    pub(super) fn into_document(self, cookies: Sender<CookieRequest>) -> UnrenderableDocument {
         UnrenderableDocument {
             url: self.url,
             content_type: self.content_type,
-            fetch: FetchRequest {
-                cookie,
-                user_agent: servo::pref!(user_agent),
-            },
+            user_agent: servo::pref!(user_agent),
+            cookies,
         }
     }
 }
@@ -127,7 +113,8 @@ pub struct UnrenderableDocument {
     pub url: Url,
     /// The response's type as its server sent it, such as `application/pdf`.
     pub content_type: String,
-    pub fetch: FetchRequest,
+    pub(super) user_agent: String,
+    pub(super) cookies: Sender<CookieRequest>,
 }
 
 impl UnrenderableDocument {
@@ -144,23 +131,10 @@ pub fn is_pdf_type(content_type: &str) -> bool {
     })
 }
 
-/// What a fetch of a page needs to be made as the browser made it.
-#[derive(Clone)]
-pub struct FetchRequest {
-    /// The `Cookie` header Servo would have sent, if any.
-    pub cookie: Option<String>,
-    pub user_agent: String,
-}
-
-/// Cookies are credentials, so a log line never carries them.
-impl fmt::Debug for FetchRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("FetchRequest")
-            .field("cookie", &self.cookie.as_ref().map(|_| "<redacted>"))
-            .field("user_agent", &self.user_agent)
-            .finish()
-    }
+/// A lookup on the Servo thread for the URL of a single fetch hop.
+pub(super) struct CookieRequest {
+    pub url: Url,
+    pub reply: oneshot::Sender<Option<String>>,
 }
 
 #[cfg(test)]
@@ -190,15 +164,5 @@ mod tests {
         assert!(is_pdf_type("application/x-pdf"));
         assert!(!is_pdf_type("application/zip"));
         assert!(!is_pdf_type("not a type"));
-    }
-
-    #[test]
-    fn a_fetch_request_never_prints_its_cookies() {
-        let request = FetchRequest {
-            cookie: Some("session=secret".into()),
-            user_agent: "Servo".into(),
-        };
-        let printed = format!("{request:?}");
-        assert!(!printed.contains("secret"), "{printed}");
     }
 }

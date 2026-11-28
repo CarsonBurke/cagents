@@ -19,7 +19,7 @@ mod runtime;
 mod types;
 mod widget;
 
-pub use content::{FetchRequest, UnrenderableDocument, is_pdf_type};
+pub use content::{UnrenderableDocument, is_pdf_type};
 pub use download::{FetchProgress, Fetched, fetch_document, save_into};
 pub use fallback::{
     CapabilityProbe, RawWaylandSubsurfaceFactory, WaylandSubsurfaceFactory, WaylandSubsurfaceLease,
