@@ -671,8 +671,9 @@ because the workflow only admits commits in main's history.
    `mise run release -- cut --actions --commit SHA` to tag that commit
    `vVERSION` locally, even if main has moved. The cut requires the exact
    passing fw16 verdict and asks the sentinel to test that SHA if no verdict
-   exists. A cut without `--commit` selects the commit as above. The cut
-   copies and signs nothing.
+   exists. From 0.2.5, the source must include the workflow that builds both
+   desktop packages. A cut without `--commit` selects the commit as above.
+   The cut copies and signs nothing.
 2. `mise run release -- publish VERSION --actions` checks the tag as the
    workflow's admission will. If eligible, it requires the tagged commit's
    passing test verdict on fw16 and records it as the `cagents/fw16-tests`

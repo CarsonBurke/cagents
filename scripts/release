@@ -200,6 +200,14 @@ version_at() {
     printf '%s' "$version"
 }
 
+require_actions_desktop_workflow() {
+    local sha=$1
+    # A tag runs the workflow from its own commit, even if main has moved on.
+    [[ $(printf '%s\n' "$VERSION" 0.2.5 | sort -V | head -n1) == 0.2.5 ]] || return 0
+    repository_git grep -q -e '^  build-macos:$' "$sha" -- .github/workflows/release.yml \
+        || fail "$sha predates the combined desktop Release workflow; select a commit that includes it"
+}
+
 bump() {
     local manifest current
     current=$(package_version "$ROOT_DIR/Cargo.toml")
@@ -801,6 +809,7 @@ cut_release() {
     fi
     VERSION=$(version_at "$sha")
     TAG=v$VERSION
+    if "$ACTIONS"; then require_actions_desktop_workflow "$sha"; fi
     lock_release_bundle
     if jq -e --arg v "$VERSION" 'index($v)' <<< "$released" >/dev/null; then
         # publish pushes the tag just before it publishes; a failure between
@@ -1282,6 +1291,7 @@ publish_in_actions() {
         printf '%s is published already.\n' "$TAG"
         return
     fi
+    require_actions_desktop_workflow "$sha"
     if [[ $state == draft ]]; then
         publish_draft
         return

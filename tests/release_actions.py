@@ -118,6 +118,9 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("COMMIT: ${{ needs.admit.outputs.commit }}", build)
         self.assertIn("artifact-ids: ${{ " + alias + " }}", build)
         self.assertIn("run-id: ${{ steps.prepared.outputs.run_id }}", build)
+        self.assertIn("continue-on-error: true", build.split("- name: Take the prepared artifact", 1)[1]
+                      .split("- name:", 1)[0])
+        self.assertIn("if: steps.download-prepared.outcome == 'success'", build)
         self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
                       " && format('qualified-linux-{0}', github.run_attempt)", build)
         self.assertIn("if: steps.reuse.outputs.valid != 'true'", build.split("- name: Build, package and smoke-test", 1)[1])
