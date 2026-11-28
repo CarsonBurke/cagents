@@ -2116,7 +2116,6 @@ pub mod handoff {
         /// Observe existing authority without repairing its permissions.
         /// A holder making a release decision must not promote previously
         /// untrusted storage into private evidence.
-        #[cfg(target_os = "macos")]
         pub(crate) fn observe_existing() -> Result<Option<Self>, String> {
             let directory = Self::directory()?;
             crate::secure_file::reject_symlink_components(&directory)
@@ -2133,6 +2132,10 @@ pub mod handoff {
                 return Err("Upgrade evidence directory is not privately owned".into());
             }
             Ok(Some(Self::from_root(root)))
+        }
+
+        pub(crate) fn has_checkpoint(&self) -> Result<bool, String> {
+            self.open_evidence(FILE).map(|file| file.is_some())
         }
 
         pub fn open(directory: &Path) -> Result<Self, String> {

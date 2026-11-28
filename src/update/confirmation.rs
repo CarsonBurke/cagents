@@ -421,6 +421,26 @@ fn wait_with(
     )
 }
 
+/// Refuse a known checkpoint conflict before an app update freezes windows.
+/// The census and preparation still validate the store; this read-only check
+/// only advances the refusal when the checkpoint can already be observed.
+pub(super) fn check_window_checkpoint(
+    terminal: bool,
+    preview: &impact::Preview,
+) -> Result<(), UpdateError> {
+    if terminal || !preview.replaces_daemon || preview.daemon.is_none() {
+        return Ok(());
+    }
+    let retained = crate::upgrade::handoff::Store::observe_existing()
+        .and_then(|store| store.map_or(Ok(false), |store| store.has_checkpoint()));
+    if matches!(retained, Ok(true)) {
+        return Err(invalid(
+            crate::upgrade::recovery::EARLIER_CHECKPOINT_PRESENT,
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Approval {
     Required,
@@ -504,6 +524,7 @@ fn wait_for(
     lifetime: Duration,
     mut observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
 ) -> Result<impact::Preview, UpdateError> {
+    let initial_review = reviewed.is_none();
     let deadline = Instant::now() + lifetime;
     let expires = now_ms().saturating_add(lifetime.as_millis() as u64);
     let policy = reviewed
@@ -528,20 +549,28 @@ fn wait_for(
             // before refreshing its nonce, including while observe was busy.
             let _decisions = DecisionLease::acquire(state, &job.id)?;
             check_review_closed(state, job)?;
-            if let Some(current) = observed.take() {
+            let refreshed = if let Some(current) = observed.take() {
                 let path = state.join(format!("{}.{}.decision", job.id, review.nonce));
                 // An answer admitted while observing the source belongs to
                 // the published review. Read it before replacing that review.
                 if answered.as_ref() == Some(&path) || !path.try_exists()? {
                     review.observe(current);
-                    if review.can_finish_review(&review.preview) {
-                        if !terminal && let Some(refused) = refused(&review.preview, false) {
-                            return Err(refused);
-                        }
-                        // Keep the published nonce cancellable until prepare.
-                        return Ok(review.preview);
-                    }
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if initial_review {
+                check_window_checkpoint(terminal, &review.preview)?;
+            }
+            if refreshed && review.can_finish_review(&review.preview) {
+                if !terminal && let Some(refused) = refused(&review.preview, false) {
+                    return Err(refused);
+                }
+                // Keep the published nonce cancellable until prepare.
+                return Ok(review.preview);
             }
             // A window's review of blocked work says where it can be stopped.
             // The job's request never changes, so it is read at most once.
@@ -2296,6 +2325,120 @@ mod tests {
                 other => panic!("terminal {terminal}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn window_review_refuses_a_retained_checkpoint_before_it_can_prepare_windows() {
+        const PRIVATE: &str = "CAGENTS_TEST_WINDOW_CHECKPOINT_REVIEW";
+        let Some(root) = std::env::var_os(PRIVATE) else {
+            let root = tempfile::tempdir().unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+                .env(PRIVATE, root.path())
+                .env("HOME", root.path())
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("XDG_STATE_HOME", root.path().join("state"))
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_CACHE_HOME", root.path().join("cache"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        };
+        let state = PathBuf::from(root);
+        let mut ready = working_preview();
+        ready.replaces_daemon = true;
+        let daemon = ready.daemon.as_mut().unwrap();
+        daemon.sessions.clear();
+        daemon.capability.live_terminals = 0;
+        assert!(daemon.ready());
+        let mut checkpoint = crate::upgrade::handoff::Checkpoint::new(
+            daemon.capability.proof.clone(),
+            vec![],
+            vec![],
+            vec![],
+        );
+        checkpoint.phase = crate::upgrade::handoff::Phase::Ready;
+        let store = crate::upgrade::handoff::Store::discover().unwrap();
+        store.save(&checkpoint).unwrap();
+        let before = fs::read(&store.path).unwrap();
+        let worker = thread::spawn({
+            let state = state.clone();
+            let ready = ready.clone();
+            move || {
+                let mut job = job(&state);
+                wait_for(
+                    &state,
+                    &mut job,
+                    false,
+                    None,
+                    Duration::from_secs(5),
+                    |_| Ok(ready.clone()),
+                )
+            }
+        });
+        while !worker.is_finished() {
+            if let Ok(bytes) = fs::read(state.join("status.json")) {
+                let published: UpdateJob = serde_json::from_slice(&bytes).unwrap();
+                let review = published.confirmation.unwrap();
+                assert!(review.terminal_command.is_none());
+                decide_at(&state, &published.id, &review.nonce, Choice::Confirm).unwrap();
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let error = worker
+            .join()
+            .unwrap()
+            .expect_err("the window review admitted an update with an earlier checkpoint");
+        assert!(error.to_string().contains("checkpoint"), "{error}");
+        assert_eq!(fs::read(&store.path).unwrap(), before);
+
+        // A checkpoint found while refreshing the preview must not override
+        // a cancellation already acknowledged for that review.
+        let held = state.join("held-checkpoint");
+        fs::rename(&store.path, &held).unwrap();
+        let next_state = state.join("next");
+        fs::create_dir(&next_state).unwrap();
+        let (observing, entered) = std::sync::mpsc::sync_channel(0);
+        let (release, resume) = std::sync::mpsc::sync_channel(0);
+        let worker = thread::spawn({
+            let state = next_state.clone();
+            move || {
+                let mut job = job(&state);
+                let mut first = true;
+                wait(&state, &mut job, false, |_| {
+                    if first {
+                        first = false;
+                    } else {
+                        observing.send(()).unwrap();
+                        resume.recv().unwrap();
+                    }
+                    Ok(ready.clone())
+                })
+            }
+        });
+        let current = published(&next_state, None);
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        fs::rename(&held, &store.path).unwrap();
+        decide_at(
+            &next_state,
+            &current.id,
+            &current.confirmation.as_ref().unwrap().nonce,
+            Choice::Cancel,
+        )
+        .unwrap();
+        release.send(()).unwrap();
+        assert!(matches!(
+            worker.join().unwrap(),
+            Err(UpdateError::Cancelled)
+        ));
+        assert_eq!(fs::read(&store.path).unwrap(), before);
     }
 
     /// Choosing interruption on a review that needs the service stopped

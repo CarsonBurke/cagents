@@ -1063,6 +1063,8 @@ fn persist_capture(checkpoint: &Path, capture: &CapturedCensus) -> Result<(), St
     result
 }
 
+pub(crate) const EARLIER_CHECKPOINT_PRESENT: &str = "An earlier upgrade checkpoint already exists. Its bytes were preserved and this update did not prepare the source; resolve that checkpoint before attempting another preparation.";
+
 /// Durable full original scope before either legacy floor closure or prepare.
 /// This grants no automatic recovery authority and never changes a checkpoint.
 pub(crate) fn capture_before_floor(
@@ -2945,7 +2947,7 @@ const CHECKPOINT_CUSTODY_PREFIX: &str = ".checkpoint-retirement.";
 
 fn require_absent_checkpoint(path: &Path) -> Result<(), String> {
     if read_checkpoint(path)?.is_some() {
-        return Err("An earlier upgrade checkpoint already exists. Its bytes were preserved and this update did not prepare the source; resolve that checkpoint before attempting another preparation.".into());
+        return Err(EARLIER_CHECKPOINT_PRESENT.into());
     }
     let Some(custody) = checkpoint_custody(path)?.next().transpose()? else {
         return Ok(());
