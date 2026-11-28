@@ -692,12 +692,26 @@ impl Project {
         paths
     }
 
-    fn acquired_worktree_discovery(&self, registered: &BTreeMap<PathBuf, RegisteredPath>) -> bool {
-        self.administration.as_ref().is_some_and(|administration| {
-            std::iter::once(&self.common_dir.join("worktrees"))
-                .chain(administration.pending.keys())
-                .any(|path| registered.get(path).is_some_and(|watch| watch.acquired))
-        })
+    fn catch_up_administrative_watches(
+        &self,
+        registered: &BTreeMap<PathBuf, RegisteredPath>,
+        change: &mut Change,
+    ) {
+        let acquired = |path: &Path| registered.get(path).is_some_and(|watch| watch.acquired);
+        let mut discovery = acquired(&self.common_dir.join("worktrees"))
+            || self.administration.as_ref().is_some_and(|administration| {
+                administration.pending.keys().any(|path| acquired(path))
+            });
+        for worktree in &self.worktrees {
+            if worktree.git_dir != self.common_dir && acquired(&worktree.git_dir) {
+                change.worktrees.insert(worktree.id);
+                discovery = true;
+            }
+        }
+        // Completion files or operation directories may have appeared after
+        // the scan and before their administrative directory was watched.
+        change.topology |= discovery;
+        change.membership |= discovery;
     }
 
     /// Checkouts with at least one installed content watch. A partially
@@ -1585,11 +1599,8 @@ impl Monitor {
                             // before these watches were installed.
                             change = Change::recovering(change.worktrees);
                         }
-                        if metadata_covered && project.acquired_worktree_discovery(&registered) {
-                            // Completion files may have appeared after the
-                            // scan and before the new directory was watched.
-                            change.topology = true;
-                            change.membership = true;
+                        if metadata_covered {
+                            project.catch_up_administrative_watches(&registered, &mut change);
                         }
                         // Acknowledge coverage even when the paths did not change:
                         // this settles fallback after a successful retry.
@@ -2048,7 +2059,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn acquiring_an_unfinished_admin_watch_catches_up_the_worktree_listing() {
+    fn acquiring_an_admin_watch_catches_up_worktree_and_operation_discovery() {
         let directory = tempfile::tempdir().unwrap();
         let mut project = project(directory.path());
         let linked = project.common_dir.join("worktrees");
@@ -2087,12 +2098,30 @@ mod tests {
         // Both writes land before anyone watches inside the new directory.
         std::fs::write(incomplete.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
         std::fs::write(incomplete.join("gitdir"), "/elsewhere/.git\n").unwrap();
-        monitor.configure(vec![Arc::new(project)]);
+        monitor.configure(vec![Arc::new(project.clone())]);
         wait(|change| change.coverage == Some(true) && change.topology);
 
         // Later writes into an unfinished directory also trigger discovery.
         std::fs::write(incomplete.join("gitdir"), "/another-checkout/.git\n").unwrap();
         wait(|change| change.topology);
+
+        // Git can also finish an entry before the first scan. Treat it as
+        // known, then start an operation in the gap before registration.
+        let known = linked.join("completed");
+        std::fs::create_dir(&known).unwrap();
+        wait(|change| change.topology);
+        project.worktrees.push(Worktree {
+            id: WorktreeId::new(),
+            root: directory.path().join("separate-checkout"),
+            metadata: WorktreeMetadata::read(&known).unwrap(),
+            git_dir: known.clone(),
+            ..project.worktrees[0].clone()
+        });
+        project.administration =
+            LinkedAdministration::read(&project.common_dir, &project.worktrees).unwrap();
+        std::fs::create_dir(known.join("rebase-merge")).unwrap();
+        monitor.configure(vec![Arc::new(project)]);
+        wait(|change| change.coverage == Some(true) && change.topology && change.membership);
     }
 
     #[test]
