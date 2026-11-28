@@ -662,6 +662,7 @@ fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() 
         },
     };
     let (mut runtime, handle) = frame_cost::live_runtime(&[item]);
+    let copy = runtime.row_target(&runtime.snapshot.items[0]);
     let mut before = runtime.turn_fingerprint(&runtime.turns[0], false);
     let revision = runtime.cache["dated-retained-answer"].revision;
     let renderer = crate::app::tests::headless_renderer();
@@ -699,6 +700,14 @@ fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() 
         handle.publish_delta_snapshot_for_test(snapshot);
         runtime.refresh();
         preparation::drain_fixture(&mut runtime);
+        assert!(Arc::ptr_eq(
+            runtime.action_item(&copy).expect("retained Copy owner"),
+            &runtime.snapshot.items[0],
+        ));
+        assert_eq!(
+            runtime.inline_copy_text(&copy, CopyPart::Text).as_deref(),
+            Some("Finished answer"),
+        );
         assert_eq!(
             runtime.cache["dated-retained-answer"].revision, revision,
             "unchanged message body keeps prepared cache"
@@ -10774,9 +10783,16 @@ fn tool_heartbeats_do_not_rebuild_the_turn_within_an_elapsed_second() {
         at: Some(1500),
     }];
     let (mut runtime, handle) = frame_cost::live_runtime(&items);
+    let action = runtime.row_target(&runtime.snapshot.items[0]);
     let fingerprint = runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(2500));
     items[0].at = Some(1800);
     publish(&mut runtime, &handle, &items, 1);
+    items[0].at = Some(1850);
+    publish(&mut runtime, &handle, &items, 2);
+    assert!(Arc::ptr_eq(
+        runtime.action_item(&action).expect("retained step owner"),
+        &runtime.snapshot.items[0],
+    ));
     assert_eq!(
         fingerprint,
         runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(2900))
@@ -10789,7 +10805,11 @@ fn tool_heartbeats_do_not_rebuild_the_turn_within_an_elapsed_second() {
         *status = chat::ToolStatus::Succeeded;
     }
     items[0].at = Some(3500);
-    publish(&mut runtime, &handle, &items, 2);
+    publish(&mut runtime, &handle, &items, 3);
+    assert!(
+        runtime.action_item(&action).is_none(),
+        "changed tool status invalidates the old action"
+    );
     assert_ne!(
         fingerprint,
         runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(4000)),
@@ -10800,6 +10820,112 @@ fn tool_heartbeats_do_not_rebuild_the_turn_within_an_elapsed_second() {
         runtime.turn_fingerprint_at(&runtime.turns[0], true, Some(60000)),
         "completed durations stay fixed",
     );
+}
+
+#[test]
+fn retained_timestamp_action_is_scoped_to_its_unique_transcript_row() {
+    let item = chat::Item {
+        id: "shared".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "Original answer".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        started_at: Some(1_000),
+        at: Some(1_100),
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[item]);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    let child = native_child_fixture();
+    let child_id = child.id.clone();
+    snapshot.subagents.push(child);
+    handle.publish_delta_snapshot_for_test(snapshot);
+    runtime.refresh();
+    let action = runtime.row_target(&runtime.snapshot.items[0]);
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    Arc::make_mut(&mut snapshot.items[0]).at = Some(1_200);
+    snapshot.subagents[0].items = vec![snapshot.items[0].clone()];
+    handle.publish_delta_snapshot_for_test(snapshot);
+    runtime.refresh();
+    assert!(runtime.action_item(&action).is_some());
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    drop(app.handle_chat_ui(Action::SelectSubagent(target, Some(child_id))));
+    assert!(
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .action_item(&action)
+            .is_none()
+    );
+    drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let second_action = runtime.row_target(&runtime.snapshot.items[0]);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    Arc::make_mut(&mut snapshot.items[0]).at = Some(1_300);
+    handle.publish_delta_snapshot_for_test(snapshot);
+    runtime.refresh();
+    assert!(runtime.action_item(&second_action).is_some());
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot
+        .items
+        .push(Arc::new(snapshot.items[0].as_ref().clone()));
+    handle.publish_snapshot_for_test(snapshot);
+    runtime.refresh();
+    assert!(runtime.action_item(&second_action).is_none());
+}
+
+#[test]
+fn retained_timestamp_action_refuses_a_coalesced_copy_source_change() {
+    let item = chat::Item {
+        id: "source-change".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "One excerpt".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        started_at: Some(1_000),
+        at: Some(1_100),
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[item]);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.text_copy_sources.conversation = vec![Some(chat::TextCopySource {
+        cache: uuid::Uuid::new_v4(),
+        scope: chat::TextCopyScope::Conversation,
+        token: 1,
+        revision: 1,
+        bytes: 11,
+    })];
+    handle.publish_delta_snapshot_for_test(snapshot);
+    runtime.refresh();
+    let action = runtime.row_target(&runtime.snapshot.items[0]);
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.text_copy_sources.conversation[0]
+        .as_mut()
+        .unwrap()
+        .token = 2;
+    handle.publish_delta_snapshot_for_test(snapshot);
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    Arc::make_mut(&mut snapshot.items[0]).at = Some(1_200);
+    handle.publish_delta_snapshot_for_test(snapshot);
+    assert!(handle.known_timestamp_update(&runtime.snapshot.items[0], &handle.snapshot().items[0]));
+    runtime.refresh();
+    assert!(runtime.action_item(&action).is_none());
 }
 
 #[test]

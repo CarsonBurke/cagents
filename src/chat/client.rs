@@ -2301,7 +2301,7 @@ impl ClientHandle {
         let next = update
             .apply(&base.snapshot)
             .expect("fixture publication obeys production fences");
-        lineage.record(candidates, &next);
+        lineage.record(candidates, &base.snapshot, &next);
         let full = Publication::next(&base, next, true, lineage);
         let metadata = full.hidden.as_ref().unwrap().clone();
         self.inner.publication.publish(
@@ -3548,7 +3548,7 @@ impl ClientHandle {
                         let derived = if retain_body {
                             let candidates = append::Lineage::candidates(&update, &base.snapshot);
                             update.apply(&base.snapshot).map(|next| {
-                                let mut lineage = base.lineage.clone(); lineage.record(candidates, &next);
+                                let mut lineage = base.lineage.clone(); lineage.record(candidates, &base.snapshot, &next);
                                 let full = Publication::next(&base, next, true, lineage);
                                 let metadata = full.hidden.as_ref().unwrap().clone();
                                 (Some(full), metadata)
@@ -4018,6 +4018,20 @@ impl ClientHandle {
             .load()
             .lineage
             .proves(previous, current)
+    }
+
+    /// Validated observation-time changes preserve the exact action owner.
+    pub fn known_timestamp_update(
+        &self,
+        previous: &Arc<super::Item>,
+        current: &Arc<super::Item>,
+    ) -> bool {
+        self.inner
+            .publication
+            .current
+            .load()
+            .lineage
+            .proves_timestamp(previous, current)
     }
 
     pub fn set_visible(&self, visible: bool) -> Result<(), String> {

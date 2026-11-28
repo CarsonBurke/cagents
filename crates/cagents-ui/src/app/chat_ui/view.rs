@@ -3487,7 +3487,7 @@ impl Runtime {
         use std::hash::{Hash, Hasher};
         let mut revision = crate::fingerprint::hasher();
         (
-            std::ptr::from_ref(item),
+            self.row_owners.identity(item),
             cached.revision,
             self.row_expanded(item),
             self.child_find_revision(),
@@ -7116,7 +7116,7 @@ impl Runtime {
         // The latest observation can change at provider heartbeat speed even
         // when the rendered content and elapsed second are unchanged.
         (
-            Arc::as_ptr(item),
+            self.row_owners.identity(item),
             item.started_at.or(item.at),
             slot,
             self.row_expanded(item),
@@ -7313,7 +7313,11 @@ impl Runtime {
                         let revision = {
                             use std::hash::{Hash, Hasher};
                             let mut revision = crate::fingerprint::hasher();
-                            (cached.revision, Arc::as_ptr(item), self.row_expanded(item))
+                            (
+                                cached.revision,
+                                self.row_owners.identity(item),
+                                self.row_expanded(item),
+                            )
                                 .hash(&mut revision);
                             revision.finish()
                         };

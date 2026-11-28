@@ -135,6 +135,7 @@ mod reader_source;
 mod reattach;
 mod retained;
 mod revised;
+mod row_owners;
 pub(super) use closed_draft::closed_draft_source_matches;
 pub(super) mod blocked_recovery;
 pub(in crate::app) use update_recovery::UpdateWait;
@@ -227,8 +228,8 @@ pub struct Target {
     pub generation: u64,
 }
 
-/// A row in the active transcript. Opaque IDs can coincide with generated
-/// part IDs, so only the immutable item allocation identifies this row.
+/// A row in the active transcript. Its allocation identifies it, except when
+/// an exact timestamp-only update carries that ownership to a new allocation.
 #[derive(Debug, Clone)]
 pub struct RowTarget {
     id: String,
@@ -263,7 +264,7 @@ impl std::hash::Hash for RowTarget {
 }
 
 impl RowTarget {
-    fn is(&self, item: &chat::Item, child: Option<&str>) -> bool {
+    fn is(&self, item: *const chat::Item, child: Option<&str>) -> bool {
         self.child.as_deref() == child && std::ptr::eq(self.item.as_ptr(), item)
     }
 }
@@ -3973,6 +3974,7 @@ pub(super) struct Runtime {
     colliding_row_ids: HashSet<String>,
     parent_cache_keys: HashMap<usize, String>,
     child_cache_keys: HashMap<usize, String>,
+    row_owners: row_owners::Owners,
     row_expansions: Vec<(RowTarget, bool)>,
     row_unfolded: HashSet<(RowTarget, String)>,
     find_expanded_rows: HashSet<RowTarget>,
@@ -5725,6 +5727,7 @@ impl Runtime {
             colliding_row_ids: HashSet::new(),
             parent_cache_keys: HashMap::new(),
             child_cache_keys: HashMap::new(),
+            row_owners: row_owners::Owners::default(),
             row_expansions: Vec::new(),
             row_unfolded: HashSet::new(),
             find_expanded_rows: HashSet::new(),
@@ -5815,6 +5818,7 @@ impl Runtime {
         self.colliding_row_ids.clear();
         self.parent_cache_keys.clear();
         self.child_cache_keys.clear();
+        self.row_owners.clear();
         self.row_expansions.clear();
         self.row_unfolded.clear();
         self.find_expanded_rows.clear();
@@ -6472,16 +6476,13 @@ impl Runtime {
         if self
             .find_expanded_rows
             .iter()
-            .any(|row| row.is(item, self.selected_subagent.as_deref()))
+            .any(|row| self.owns_row(row, item))
         {
             return true;
         }
         self.row_expansions
             .iter()
-            .find_map(|(row, open)| {
-                row.is(item, self.selected_subagent.as_deref())
-                    .then_some(*open)
-            })
+            .find_map(|(row, open)| self.owns_row(row, item).then_some(*open))
             .unwrap_or_else(|| {
                 !requires_row_identity(&self.colliding_row_ids, &item.id)
                     && self.item_expanded(&item.id)
@@ -6512,10 +6513,7 @@ impl Runtime {
         self.row_unfolded
             .iter()
             .chain(&self.find_unfolded_rows)
-            .filter_map(|(row, part)| {
-                row.is(item, self.selected_subagent.as_deref())
-                    .then_some(part.as_str())
-            })
+            .filter_map(|(row, part)| self.owns_row(row, item).then_some(part.as_str()))
     }
     fn prepared_prompt(&self, item: &chat::Item) -> Option<&prompt::Prepared> {
         self.presentation_cache()
@@ -6570,23 +6568,32 @@ impl Runtime {
     }
 
     fn row_target(&self, item: &chat::Item) -> RowTarget {
-        let owner = self
-            .presentation_cache()
-            .get(self.cache_key(item))
-            .and_then(|cached| cached.item.as_ref())
-            .filter(|cached| std::ptr::eq(cached.as_ref(), item))
-            .or_else(|| {
-                self.active_items()?
-                    .iter()
-                    .find(|row| std::ptr::eq(row.as_ref(), item))
-            });
+        let owner = self.row_owners.anchor(item).cloned().or_else(|| {
+            self.presentation_cache()
+                .get(self.cache_key(item))
+                .and_then(|cached| cached.item.as_ref())
+                .filter(|cached| std::ptr::eq(cached.as_ref(), item))
+                .or_else(|| {
+                    self.active_items()?
+                        .iter()
+                        .find(|row| std::ptr::eq(row.as_ref(), item))
+                })
+                .map(Arc::downgrade)
+        });
         RowTarget {
             id: item.id.clone(),
-            item: owner.map_or_else(Weak::new, Arc::downgrade),
+            item: owner.unwrap_or_default(),
             child: self.selected_subagent.clone(),
             #[cfg(test)]
             test_by_id: false,
         }
+    }
+
+    fn owns_row(&self, row: &RowTarget, item: &chat::Item) -> bool {
+        row.is(
+            self.row_owners.identity(item),
+            self.selected_subagent.as_deref(),
+        )
     }
 
     fn action_item(&self, row: &RowTarget) -> Option<&Arc<chat::Item>> {
@@ -6596,13 +6603,13 @@ impl Runtime {
         }
         self.active_items()?
             .iter()
-            .find(|item| row.is(item, self.selected_subagent.as_deref()))
+            .find(|item| item.id == row.id && self.owns_row(row, item))
     }
 
     fn preview_requested(&self, item: &chat::Item) -> bool {
         self.preview_request
             .as_ref()
-            .is_some_and(|row| row.is(item, self.selected_subagent.as_deref()))
+            .is_some_and(|row| self.owns_row(row, item))
     }
 
     fn coordination_for(&self, item: &chat::Item) -> Option<&coordination::Coordinated> {
@@ -6744,26 +6751,24 @@ impl Runtime {
                     aliases.insert(address, alias);
                 }
             }
-            self.row_expansions
-                .retain(|(row, _)| row.item.strong_count() != 0);
-            self.row_unfolded
-                .retain(|(row, _)| row.item.strong_count() != 0);
-            self.find_expanded_rows
-                .retain(|row| row.item.strong_count() != 0);
-            self.find_unfolded_rows
-                .retain(|(row, _)| row.item.strong_count() != 0);
+            let live = |row: &RowTarget| self.row_owners.is_live(&row.item);
+            self.row_expansions.retain(|(row, _)| live(row));
+            self.row_unfolded.retain(|(row, _)| live(row));
+            self.find_expanded_rows.retain(live);
+            self.find_unfolded_rows.retain(|(row, _)| live(row));
         }
         let row_expanded = |item: &chat::Item| {
+            let identity = self.row_owners.identity(item);
             if self
                 .find_expanded_rows
                 .iter()
-                .any(|row| row.is(item, context.as_deref()))
+                .any(|row| row.is(identity, context.as_deref()))
             {
                 return true;
             }
             self.row_expansions
                 .iter()
-                .find_map(|(row, open)| row.is(item, context.as_deref()).then_some(*open))
+                .find_map(|(row, open)| row.is(identity, context.as_deref()).then_some(*open))
                 .unwrap_or_else(|| {
                     !requires_row_identity(&self.colliding_row_ids, &item.id)
                         && expanded.contains(&item.id)
@@ -7528,6 +7533,7 @@ impl Runtime {
         {
             self.restore_find_disclosures();
             self.selected_subagent = None;
+            self.row_owners.clear();
             // The selected identity disappeared even when parent IDs did not
             // change. Its separate prepared owners cannot survive fallback.
             self.child_cache.clear();
@@ -7546,12 +7552,12 @@ impl Runtime {
         let same_ids = |old: &[Arc<chat::Item>], new: &[Arc<chat::Item>]| {
             old.len() == new.len() && old.iter().zip(new).all(|(old, new)| old.id == new.id)
         };
-        if !same_ids(&self.snapshot.items, &snapshot.items)
-            || !same_ids(
-                previous_selected.map_or(&[], |agent| agent.items.as_slice()),
-                selected.map_or(&[], |agent| agent.items.as_slice()),
-            )
-        {
+        let same_parent = same_ids(&self.snapshot.items, &snapshot.items);
+        let same_child = same_ids(
+            previous_selected.map_or(&[], |agent| agent.items.as_slice()),
+            selected.map_or(&[], |agent| agent.items.as_slice()),
+        );
+        if !same_parent || !same_child {
             self.cache.retain(|id, _| {
                 snapshot
                     .items
@@ -7568,6 +7574,60 @@ impl Runtime {
             });
             self.presentation_revision = self.presentation_revision.wrapping_add(1);
             self.find_navigation.changed_document();
+        }
+        let before = self.snapshot.as_ref();
+        if self.presentation_evicted
+            || before.session_id != snapshot.session_id
+            || before.has_earlier != snapshot.has_earlier
+            || before.has_later != snapshot.has_later
+        {
+            self.row_owners.clear();
+        } else {
+            let rows = match (previous_selected, selected) {
+                (Some(old), Some(next)) if same_child => Some((
+                    old.items.as_slice(),
+                    next.items.as_slice(),
+                    before
+                        .text_copy_sources
+                        .children
+                        .get(&old.id)
+                        .map(Vec::as_slice),
+                    snapshot
+                        .text_copy_sources
+                        .children
+                        .get(&next.id)
+                        .map(Vec::as_slice),
+                )),
+                (None, None) if same_parent => Some((
+                    before.items.as_slice(),
+                    snapshot.items.as_slice(),
+                    Some(before.text_copy_sources.conversation.as_slice()),
+                    Some(snapshot.text_copy_sources.conversation.as_slice()),
+                )),
+                _ => None,
+            };
+            if let Some((old, next, old_sources, next_sources)) = rows {
+                let handle = self.handle().cloned();
+                self.row_owners.observe(
+                    old,
+                    next,
+                    |index| {
+                        old_sources
+                            .and_then(|s| s.get(index))
+                            .and_then(Option::as_ref)
+                            == next_sources
+                                .and_then(|s| s.get(index))
+                                .and_then(Option::as_ref)
+                    },
+                    |old, next| {
+                        handle
+                            .as_ref()
+                            .is_some_and(|handle| handle.known_timestamp_update(old, next))
+                    },
+                );
+            } else {
+                self.row_owners.clear();
+            }
         }
         if self
             .selected_subagent
@@ -8076,6 +8136,7 @@ impl Runtime {
         self.preparation.clear();
         self.cache = HashMap::new();
         self.child_cache = HashMap::new();
+        self.row_owners.clear();
         self.child_cache_context = None;
         self.selection_document.get_mut().clear();
         self.presentation_revision = self.presentation_revision.wrapping_add(1);
@@ -18596,6 +18657,7 @@ impl Cagents {
                         runtime.find_matches.clear();
                         runtime.find_index = 0;
                         runtime.selected_subagent = selected;
+                        runtime.row_owners.clear();
                         runtime.child_cache.clear();
                         runtime.child_cache_context = None;
                         // Selection is a presentation change, including when
