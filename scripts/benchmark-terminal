@@ -25,4 +25,4 @@ done
 # uses the matched running daemon and production reusable IPC connection.
 # --emit MODE runs only the output generator, including inside the native UI.
 # Enable stage timing separately: RUST_LOG=cagents::terminal_pipeline=trace.
-exec cargo run --release --locked --no-default-features --features host --example terminal-workload -- "${args[@]}"
+exec cargo run --release --locked --no-default-features -p cagents --features host --example terminal-workload -- "${args[@]}"

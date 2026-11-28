@@ -148,6 +148,9 @@ if Path('broken-' + lane).exists():
         kit = self.origin / "crates/cagents-ui-kit/Cargo.toml"
         kit.parent.mkdir(parents=True)
         kit.write_text('[package]\nname = "cagents-ui-kit"\n')
+        cli = self.origin / "crates/cagents-cli/Cargo.toml"
+        cli.parent.mkdir(parents=True)
+        cli.write_text('[package]\nname = "cagents-cli"\n')
         daemon = self.origin / "crates/cagents-host/Cargo.toml"
         daemon.parent.mkdir(parents=True)
         daemon.write_text('[package]\nname = "cagents-host"\n')
@@ -1138,6 +1141,16 @@ for name in BINS:
 
 
 class LaneSelectionTests(unittest.TestCase):
+    def test_cli_split_keeps_root_tests_and_excludes_the_cli_from_other_lanes(self):
+        before = {"cagents", "cagents-host", "cagents-ui"}
+        after = before | {"cagents-cli"}
+        self.assertEqual(sentinel.present(sentinel.LANES["cli"], before), ["-p", "cagents"])
+        self.assertEqual(sentinel.test_command("cli", before)[-2:], ["-p", "cagents"])
+        self.assertEqual(sentinel.present(sentinel.LANES["cli"], after), ["-p", "cagents", "-p", "cagents-cli"])
+        self.assertEqual(sentinel.test_command("cli", after)[-4:], ["-p", "cagents", "-p", "cagents-cli"])
+        for lane in ("host", "daemon", "ui"):
+            self.assertNotIn("cagents-cli", sentinel.present(sentinel.LANES[lane], after))
+
     def test_a_commit_from_before_a_package_was_split_out_checks_without_it(self):
         lane = sentinel.LANES["browser"]
         self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui"}),

@@ -18,7 +18,7 @@ usage() {
 if [ "${1-}" = '--scroll' ]; then
     [ "$#" -eq 1 ] || { usage; exit 2; }
     command -v cargo >/dev/null 2>&1 || { printf '%s\n' 'Required command unavailable: cargo' >&2; exit 1; }
-    exec cargo test --locked --no-default-features --features host --lib -- \
+    exec cargo test --locked --no-default-features -p cagents --features host --lib -- \
         --exact --nocapture \
         terminal::worker::tests::coalesced_scrolling_costs_one_capture_per_frame_and_lands_where_every_notch_does
 fi
@@ -63,7 +63,7 @@ require_fixture_home CAGENTS_LATENCY_OUTPUT "$output"
 # Use Cargo's executable paths: build.target can come from config as well as
 # the environment, and a guessed target/release path can select an older build.
 cli=$(/usr/bin/python3 "$root/scripts/build-ceditor-product" cagents \
-    --locked --release --no-default-features --features development --bin cagents)
+    --locked --release --no-default-features -p cagents-cli --features development --bin cagents)
 /usr/bin/python3 "$root/scripts/build-ceditor-product" cagentsd \
     --locked --release --no-default-features -p cagents-host --features development --bin cagentsd >/dev/null
 ui=$(/usr/bin/python3 "$root/scripts/build-ceditor-product" cagents-ui \

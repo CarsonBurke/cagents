@@ -35,14 +35,14 @@ mod linux_handoff;
 pub use linux_handoff::accept as accept_linux_update_handoff;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux_handoff::run_finisher as finish_linux_update_handoff;
+pub use linux_handoff::run_finisher as finish_linux_update_handoff;
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "host"))]
 mod publication;
 #[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "host"))]
 #[doc(hidden)]
 pub use publication::LocalPublication;
 
-pub(crate) use installed::settle_editor_install;
+pub use installed::settle_editor_install;
 mod pending_recovery;
 pub mod progress;
 #[cfg(target_os = "macos")]
@@ -57,7 +57,7 @@ pub(crate) use ready_plan::admit_held_source_return;
 #[doc(hidden)]
 pub use ready_plan::admit_saved_state as admit_darwin_saved_state;
 #[cfg(target_os = "macos")]
-pub(crate) use ready_plan::resume_selected as resume_darwin_update;
+pub use ready_plan::resume_selected as resume_darwin_update;
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub(crate) use ready_plan::{admit_ready as admit_shared_ready, admits_parked};
 #[cfg(target_os = "macos")]
@@ -82,7 +82,7 @@ pub mod source_inspection;
 pub use review::render_review;
 mod signature;
 mod windows;
-pub(crate) use windows::reopen as reopen_update_windows;
+pub use windows::reopen as reopen_update_windows;
 #[cfg(feature = "ui")]
 #[doc(hidden)]
 pub use windows::{

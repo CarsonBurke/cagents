@@ -378,6 +378,18 @@ class Evidence(unittest.TestCase):
             self.fail(f"{args} exited {result.returncode}:\n{result.stdout}\n{result.stderr}")
         return result
 
+    def test_cli_build_arguments_follow_the_source_checkout_layout(self):
+        checkout = self.checkout()
+        old = self.run_tool("__build-arguments", cwd=checkout).stdout.splitlines()
+        self.assertEqual(old[0], "--locked --profile dev-runtime --no-default-features --features development --bin cagents")
+
+        manifest = checkout / "crates/cagents-cli/Cargo.toml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('[package]\nname = "cagents-cli"\n')
+        new = self.run_tool("__build-arguments", cwd=checkout).stdout.splitlines()
+        self.assertEqual(new[0], "--locked --profile dev-runtime --no-default-features -p cagents-cli --features development --bin cagents")
+        self.assertEqual(new[1:], old[1:])
+
     def checkout(self, name: str = "after") -> Path:
         path = self.root / name
         (path / "scripts").mkdir(parents=True)

@@ -133,6 +133,10 @@ application_version=$(jq -er '.packages[] | select(.name == "cagents-ui") | .ver
 [[ $VERSION =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail 'expected a stable version'
 [[ $editor_version == "$VERSION" ]] || fail 'cagents and ceditor versions must match'
 [[ $application_version == "$VERSION" ]] || fail 'cagents and cagents-ui versions must match'
+if [[ -f crates/cagents-cli/Cargo.toml ]]; then
+    cli_version=$(jq -er '.packages[] | select(.name == "cagents-cli") | .version' <<< "$metadata")
+    [[ $cli_version == "$VERSION" ]] || fail 'cagents and cagents-cli versions must match'
+fi
 # Sources from before the dictation helper (#3615) build and ship without it;
 # every later one must ship it in both cagents packages.
 dictate=0

@@ -19,7 +19,7 @@
 ///
 /// The metadata is read where this expands, so only the executable's own
 /// compilation depends on it: a new commit relinks the executables and leaves
-/// the library compiled. See `build.rs` for where the metadata comes from.
+/// the library compiled. See `crates/cagents-cli/build.rs` for metadata precedence.
 #[macro_export]
 macro_rules! stamp_version {
     () => {

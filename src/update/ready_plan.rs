@@ -621,7 +621,7 @@ fn settled_bin(
 
 /// A launch through the original selector can continue this exact approval.
 /// Use a directory/lease watcher while another coordinator still owns it.
-pub(crate) fn resume_selected(
+pub fn resume_selected(
     executable: &Path,
     launch: ReadyLaunch<'_>,
 ) -> Result<Option<PathBuf>, UpdateError> {

@@ -4,12 +4,18 @@
 //! `cagents send --file notes.md peer` exactly as the command did, flags,
 //! aliases and all, and stops recognizing a form the moment the CLI does.
 
-use super::*;
+use super::{
+    grammar::{agents::PromptArgs, messages::MessageArgs, *},
+    transcript_output,
+};
 use crate::chat::coordination::{
     Act, Delegate, Kind, Outbound, OutboundKind, Outcome, Spawn, Text,
 };
 use clap::{CommandFactory, FromArgMatches};
+use serde::Deserialize;
+use serde_json::Value;
 use std::cell::RefCell;
+use std::path::PathBuf;
 
 thread_local! {
     /// The grammar, built once: building it is most of what a parse costs,
@@ -57,7 +63,7 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
         (None, Some(path)) => Text::File(path.display().to_string()),
         (None, None) => Text::Unseen,
     };
-    let message = |kind, to: String, body: messages::MessageArgs, waits| {
+    let message = |kind, to: String, body: MessageArgs, waits| {
         Kind::Message(Outbound {
             kind,
             to,
@@ -66,7 +72,7 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
             waits,
         })
     };
-    let prompt = |prompt: agents::PromptArgs| match prompt.flag {
+    let prompt = |prompt: PromptArgs| match prompt.flag {
         Some(flag) => Text::Inline(flag),
         None => text(prompt.text, prompt.prompt_file),
     };
@@ -170,7 +176,7 @@ pub(crate) fn outcome(kind: &Kind, output: &str) -> Outcome {
         error: output
             .lines()
             .rev()
-            .filter(|line| messages::read_sent_line(line).is_none())
+            .filter(|line| transcript_output::read_sent_line(line).is_none())
             .filter_map(|line| line.strip_prefix("cagents: "))
             .find(|line| {
                 ![
@@ -304,7 +310,7 @@ fn json_outcome(kind: &Kind, output: &str) -> Option<Outcome> {
                 .flatten();
             Receipt {
                 message: crate::agent_execution::mailbox::short(sent.message.id),
-                recipient: messages::receipt_recipient_label(&sent, live),
+                recipient: transcript_output::receipt_recipient_label(&sent, live),
                 arrival: Arrival::of(&sent, agent.as_ref()),
             }
         });
@@ -375,26 +381,26 @@ fn read(kind: &Kind, output: &str) -> Outcome {
             ..
         })
         | Kind::Spawn(_) => Outcome {
-            run: agents::read_run(output.trim_start()),
+            run: transcript_output::read_run(output.trim_start()),
             messages: arrived(output),
             ..Outcome::default()
         },
         Kind::Message(_) => Outcome {
-            receipt: output.lines().find_map(messages::read_sent_line),
-            messages: messages::read_messages(output),
+            receipt: output.lines().find_map(transcript_output::read_sent_line),
+            messages: transcript_output::read_messages(output),
             ..Outcome::default()
         },
         Kind::Act(Act::Status { .. }) => Outcome {
-            run: agents::read_run(output.trim_start()),
+            run: transcript_output::read_run(output.trim_start()),
             ..Outcome::default()
         },
         Kind::Act(Act::Wait { .. }) => Outcome {
-            run: agents::read_run(output.trim_start()),
+            run: transcript_output::read_run(output.trim_start()),
             messages: arrived(output),
             ..Outcome::default()
         },
         Kind::Act(Act::Inbox { .. }) => Outcome {
-            messages: messages::read_messages(output),
+            messages: transcript_output::read_messages(output),
             ..Outcome::default()
         },
         Kind::Act(_) => Outcome::default(),
@@ -405,8 +411,10 @@ fn read(kind: &Kind, output: &str) -> Outcome {
 /// otherwise be mistaken for.
 fn arrived(output: &str) -> Vec<crate::chat::coordination::Received> {
     output
-        .split_once(agents::ARRIVED)
-        .map_or_else(Vec::new, |(_, arrived)| messages::read_messages(arrived))
+        .split_once(transcript_output::ARRIVED)
+        .map_or_else(Vec::new, |(_, arrived)| {
+            transcript_output::read_messages(arrived)
+        })
 }
 
 /// The leading subcommand words of `argv`, such as `terminal list`.
@@ -652,19 +660,17 @@ mod tests {
     fn json_run_reads_a_record_without_launch_environments() {
         let status = parse("cagents --json agent status reviewer", None).unwrap();
         let mut reply = json_run("agent.status", Some("gpt-6-luna"));
-        let mut agent = super::super::tests::agent_with_credentials();
+        let mut agent =
+            crate::agent_execution::Agent::fixture_placed_in(crate::model::ChannelId::new());
         agent.id = reply["data"]["agent"]["id"]
             .as_str()
             .unwrap()
             .parse()
             .unwrap();
         reply["data"]["agent"] = serde_json::to_value(&agent).unwrap();
-        super::super::withhold_launch_environments(&mut reply);
-        assert!(
-            reply["data"]["agent"]["session"]["Chat"]["launch"]["recipe"]
-                .get("environment")
-                .is_none()
-        );
+        reply["data"]["agent"]["session"] = serde_json::json!({"Chat": {"launch": {"recipe": {
+            "program": "claude", "arguments": [], "working_directory": "/repo"
+        }}}});
         let run = super::outcome(&status, &reply.to_string()).run.unwrap();
         assert_eq!(run.provider, "claude");
         assert_eq!(run.result, "Reviewed.");

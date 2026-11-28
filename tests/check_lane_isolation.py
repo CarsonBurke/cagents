@@ -13,7 +13,7 @@ SCRIPT = ROOT / "scripts/check-lane-isolation"
 # Stand-ins named like the real graphs' marker packages.
 MARKERS = ("libcosmic", "libghostty-vt", "servo", "rusqlite")
 VARS = {
-    "cli": "--no-default-features",
+    "cli": "--no-default-features --package cagents --package cagents-cli",
     "host": "--no-default-features --package cagents --package cagents-host --features cagents/host",
     "ui": "--no-default-features --package cagents --package cagents-ui --features cagents/ui",
     "browser": "--no-default-features --package cagents-ui --features browser",
@@ -54,6 +54,9 @@ class LaneIsolationTests(unittest.TestCase):
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
             "servo": '{ path = "../../markers/servo", optional = true }',
         })
+        self.package("crates/cagents-cli", "cagents-cli", dependencies={
+            "cagents": '{ path = "../..", default-features = false }',
+        })
         self.package("crates/cagents-host", "cagents-host", dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["host"] }',
         })
@@ -69,7 +72,7 @@ class LaneIsolationTests(unittest.TestCase):
         (path / "src/lib.rs").write_text("")
         manifest = ""
         if workspace:
-            manifest += ('[workspace]\nmembers = [".", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate"]\n'
+            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate"]\n'
                          'resolver = "3"\n\n')
         manifest += f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n'
         if features is not None:
@@ -114,6 +117,14 @@ class LaneIsolationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("the ui lane resolves the daemon (cagents-host), through:", result.stderr)
         self.assertNotIn("the host lane", result.stderr)
+
+    def test_a_non_cli_lane_that_resolves_cli_execution_fails(self):
+        manifest = self.root / "crates/cagents-host/Cargo.toml"
+        manifest.write_text(manifest.read_text() + '\n[dev-dependencies]\ncagents-cli = { path = "../cagents-cli" }\n')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the host lane resolves CLI execution (cagents-cli), through:", result.stderr)
+        self.assertIn("cagents-host v0.1.0", result.stderr)
 
     def test_a_host_lane_that_resolves_the_ui_toolkit_fails(self):
         self.write_vars(dict(VARS, host=VARS["host"] + ",cagents/ui"))

@@ -3,9 +3,8 @@
 
 Stable Cargo supplies CARGO_BIN_EXE_* to integration tests, not library tests,
 and only for the tested package's own binaries. The daemon's integration tests
-also run the `cagents` command line, the shared library's binary, which they
-find beside cagentsd; it is built here with the daemon, so a run narrowed to
-those tests never uses one older than the library.
+also run the `cagents` command line beside cagentsd. Build both from this
+checkout before running even a narrowed selection of those tests.
 The gate calls this before its test build; the offload runs it in the slot before
 Cargo. Neither a guessed target path nor an older daemon is a valid substitute.
 """
@@ -26,6 +25,7 @@ VALUED = {"-p", "--package", "--bin", "--example", "--test", "--bench", "-F", "-
 SELECTION = {"--lib", "--bins", "--bin", "--examples", "--example", "--tests", "--test",
              "--benches", "--bench", "--all-targets", "-p", "--package", "--workspace",
              "--all", "--exclude", "--no-run", "--no-fail-fast", "--message-format"}
+FEATURE_OPTIONS = {"--features", "-F", "--all-features"}
 METADATA = {"--manifest-path", "--config", "--locked", "--offline", "--frozen",
             "--lockfile-path"}
 
@@ -75,16 +75,18 @@ def is_selected(metadata, package, parsed):
     return package["id"] in metadata.get("workspace_default_members", [])
 
 
+def explicit_features(parsed):
+    return {feature for name, value, _ in parsed if name in ("--features", "-F") and value
+            for feature in value.replace(",", " ").split()}
+
+
 def enables_host(package, parsed):
     """Whether the command's features select the shared library's `host`."""
-    features = set()
+    features = explicit_features(parsed)
     if not any(name == "--no-default-features" for name, _, _ in parsed):
         features.add("default")
-    for name, value, _ in parsed:
-        if name in ("--features", "-F") and value:
-            features.update(value.replace(",", " ").split())
-        if name == "--all-features":
-            features.update(package.get("features", {}))
+    if any(name == "--all-features" for name, _, _ in parsed):
+        features.update(package.get("features", {}))
     pending = list(features)
     while pending:
         feature = pending.pop()
@@ -99,32 +101,47 @@ def enables_host(package, parsed):
 
 
 def selected_host(metadata, parsed):
-    """The packages whose executables the HOST tests run, and whether the
-    command tests the daemon's own package, or None when it tests no daemon.
+    """The daemon, shared library and optional CLI whose binaries HOST tests need.
 
-    The daemon is its own package, cagents-host. Its tests run cagentsd and
-    the command line beside it. The shared library's tests with `host` run
-    cagentsd as a retained helper, so they also want it, built from the
-    daemon's package. Before that split, cagentsd was the shared library's
-    binary, built only with that library's `host` feature."""
+    Only the daemon package's tests run the CLI. The shared library's HOST
+    tests need just the retained daemon. Before its split, the shared library
+    itself owned cagentsd as a binary requiring the host feature."""
     packages = metadata.get("packages", [])
     daemon = next((package for package in packages if has_bin(package, "cagentsd")), None)
+    library = next((package for package in packages if package["name"] == "cagents"), None)
     if daemon is None:
         return None
-    if daemon["name"] == "cagents":
-        if is_selected(metadata, daemon, parsed) and enables_host(daemon, parsed):
-            return [daemon], False
-        return None
-    if is_selected(metadata, daemon, parsed):
-        # The daemon's integration tests also drive the command line, found
-        # beside cagentsd: built with it, it is never older than the library.
-        cli = next((package for package in packages if package["name"] == "cagents"
-                    and has_bin(package, "cagents")), None)
-        return ([daemon, cli] if cli else [daemon]), True
-    library = next((package for package in packages if package["name"] == "cagents"), None)
+    if daemon["name"] != "cagents" and is_selected(metadata, daemon, parsed):
+        cli = next((package for package in packages if has_bin(package, "cagents")), None)
+        return daemon, library, cli, True
     if library and is_selected(metadata, library, parsed) and enables_host(library, parsed):
-        return [daemon], False
+        return daemon, library, None, False
     return None
+
+
+def build_arguments(parsed, *, omit_features=False):
+    excluded = SELECTION | FEATURE_OPTIONS if omit_features else SELECTION
+    build = [word for name, _, words in parsed
+             if name.startswith("-") and name not in excluded for word in words]
+    if not any(name in ("--profile", "--release", "-r") for name, _, _ in parsed):
+        build += ["--profile", "test"]
+    return build
+
+
+def cli_identity(parsed, daemon, cli):
+    """Translate product identity flags without bringing the host graph along."""
+    supported = {"full", "development"} & set(cli.get("features", {}))
+    if any(name == "--all-features" for name, _, _ in parsed):
+        return sorted(supported)
+    owners = {"", "cagents", daemon["name"], cli["name"]}
+    requested = set()
+    for spec in explicit_features(parsed):
+        owner, _, feature = spec.rpartition("/")
+        if owner in owners:
+            requested.add(feature)
+    if "default" in requested:
+        requested.add("full")
+    return sorted(requested & supported)
 
 
 def prepare(cargo, arguments):
@@ -150,37 +167,46 @@ def prepare(cargo, arguments):
         return None
     if selected is None:
         return None
-    packages, tests_daemon = selected
-    build = [word for name, _, words in parsed
-             if name.startswith("-") and name not in SELECTION for word in words]
-    if not tests_daemon and packages[0]["name"] != "cagents":
-        # The library's features name none of the daemon's, which always
-        # builds the library with `host`.
-        build = [word for name, _, words in parsed if name.startswith("-")
-                 and name not in SELECTION | {"--features", "-F", "--all-features"}
-                 for word in words]
-    if not any(name in ("--profile", "--release", "-r") for name, _, _ in parsed):
-        build += ["--profile", "test"]
+    daemon, library, cli, tests_daemon = selected
+    legacy_cli = cli is not None and cli["name"] == "cagents"
+    # The daemon's dependency already selects `host` when only the shared
+    # library's tests are running. The library's flags may not name features
+    # the daemon package itself supports.
+    build = build_arguments(parsed, omit_features=not tests_daemon and daemon != library)
     # A caller that reads the tests' messages as JSON, such as scripts/cargo-lane,
-    # judges the warnings of what the tests compile, and would get this side
-    # build's again, unfiltered, on standard error: it gets only this build's
-    # errors and other diagnostics that are not warnings.
+    # judges the warnings of what the tests compile. Forward only errors and
+    # other diagnostics from the side builds to that caller.
     formats = ",".join(value or "" for name, value, _ in parsed if name == "--message-format")
     errors_only = any(part.strip().startswith("json") for part in formats.split(","))
-    selection = [word for package in packages for word in ("--package", package["id"])]
-    selection += ["--bin", "cagentsd", *(["--bin", "cagents"] if len(packages) > 1 else [])]
-    if tests_daemon and any("test-support" in package.get("features", {})
-                            for package in packages if package["name"] == "cagents"):
-        # The test build enables the daemon's dev-dependency on the library's
-        # `test-support`, which Cargo unifies into every unit it builds, so
-        # the helper runs the library's test-support paths as the tests' own
-        # cagentsd does. Other dev-dependency features, such as tokio's
-        # test-util, still differ, so Cargo builds the daemon a second time.
-        build += ["--features", "cagents/test-support"]
-    command = [cargo, *toolchain, "build", *build, *selection,
-               "--message-format=" + ("json" if errors_only else "json-render-diagnostics")]
-    built = "cagentsd and its cagents" if len(packages) > 1 else "cagentsd"
+    command = [cargo, *toolchain, "build"]
+    selection = ["--package", daemon["id"]]
+    if tests_daemon and library:
+        selection += ["--package", library["id"]]
+        if "test-support" in library.get("features", {}):
+            # The daemon's tests enable this on their copy of the shared
+            # library, so the retained helper needs those same paths.
+            build += ["--features", "cagents/test-support"]
+    selection += ["--bin", "cagentsd"]
+    if legacy_cli:
+        selection += ["--bin", "cagents"]
+    built = "cagentsd and its cagents" if cli else "cagentsd"
     print(f"cargo-gate: building the matched {built} helper for HOST tests", file=sys.stderr)
+    daemon_path = build_products([*command, *build, *selection], errors_only).executable("cagentsd")
+    if cli is not None and not legacy_cli:
+        cli_build = build_arguments(parsed, omit_features=True)
+        identity = cli_identity(parsed, daemon, cli)
+        if identity:
+            cli_build += ["--features", ",".join(identity)]
+        cli_path = build_products(
+            [*command, *cli_build, "--package", cli["id"], "--bin", "cagents"], errors_only
+        ).executable("cagents")
+        if cli_path != daemon_path.with_name("cagents" + daemon_path.suffix):
+            raise CargoArtifactError(f"Cargo reported {cli_path} outside the matched cagentsd layout: {daemon_path}")
+    return str(daemon_path)
+
+
+def build_products(command, errors_only):
+    command = [*command, "--message-format=" + ("json" if errors_only else "json-render-diagnostics")]
     artifacts = CargoArtifacts()
     # Cargo keeps the jobserver descriptors MAKEFLAGS names.
     with subprocess.Popen(command, stdout=subprocess.PIPE, text=True, close_fds=False) as child:
@@ -199,7 +225,7 @@ def prepare(cargo, arguments):
         status = child.wait()
     if status:
         raise SystemExit(status if status > 0 else 128 - status)
-    return str(artifacts.executable("cagentsd"))
+    return artifacts
 
 
 def main():

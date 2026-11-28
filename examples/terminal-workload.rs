@@ -1,5 +1,5 @@
 //! Real PTY/backend workload with synthetic consumer demand, not a presentation benchmark.
-//! Run: cargo run --release --locked --no-default-features --features host --example terminal-workload -- all
+//! Run: cargo run --release --locked --no-default-features -p cagents --features host --example terminal-workload -- all
 //! `--emit MODE` is also a standalone output generator usable inside the native UI.
 
 #[cfg(not(feature = "host"))]

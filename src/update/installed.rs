@@ -1021,7 +1021,7 @@ fn editor_marker(path: &Path) -> Option<String> {
 /// Older workers may restore the old version after this installer returns.
 /// Have a detached command wait once for that worker's lease to be released.
 /// The waiting process carries no launch fence, installer assets or daemon lease.
-pub(crate) fn settle_editor_install(
+pub fn settle_editor_install(
     previous: &Path,
     completed_job: Option<&str>,
 ) -> Result<(), UpdateError> {

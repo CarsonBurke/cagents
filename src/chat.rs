@@ -4,7 +4,7 @@ use crate::agent::{ActivityState, Provider};
 use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 pub mod acp_levels;
-#[cfg(feature = "ui")]
+#[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub mod coordination;
 pub mod failure;
 pub(crate) mod fresh;

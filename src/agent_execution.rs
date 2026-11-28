@@ -80,7 +80,7 @@ pub const ENDED: &str = "Ended: ";
 pub const AUTHORITY_ENV: &str = "CAGENTS_AGENT_AUTHORITY";
 /// Ephemeral launcher proof for a console waiting for daemon startup. It is
 /// never a capability, durable launch recipe, or permission to send a prompt.
-pub(crate) const CONSOLE_STARTUP_OWNER_ENV: &str = "CAGENTS_CONSOLE_STARTUP_OWNER";
+pub const CONSOLE_STARTUP_OWNER_ENV: &str = "CAGENTS_CONSOLE_STARTUP_OWNER";
 
 /// Presentation routing only. Daemon ownership additionally requires its
 /// private exact console recipe and the issued paired session descriptor.
@@ -1186,6 +1186,3 @@ mod tests {
         assert!(submit(&"x".repeat(65)).validate().is_err());
     }
 }
-
-#[cfg(all(test, unix))]
-mod authority_environment_tests;

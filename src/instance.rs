@@ -43,7 +43,9 @@ pub use daemon_admission::DAEMON_FENCE_ENV;
 #[cfg(feature = "host")]
 pub use daemon_admission::DaemonAdmissionGuard;
 pub use daemon_admission::DaemonStillStarting;
-pub(crate) use daemon_admission::{LaunchFence, daemon_launch_is_updating, inherit_daemon_fence};
+#[doc(hidden)]
+pub use daemon_admission::inherit_daemon_fence;
+pub(crate) use daemon_admission::{LaunchFence, daemon_launch_is_updating};
 
 use directories::ProjectDirs;
 use thiserror::Error;
@@ -2806,7 +2808,7 @@ const INSTALL_GUARD_FD: i32 = 197;
 
 /// Verify the inherited open-file description owns the active exclusive fence.
 /// Do not wrap it in OwnedLock: dropping a validator must not unlock its parent.
-pub(crate) fn validate_install_guard() -> io::Result<()> {
+pub fn validate_install_guard() -> io::Result<()> {
     validate_install_fence(true)
 }
 

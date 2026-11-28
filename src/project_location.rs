@@ -33,7 +33,7 @@ pub fn resolve(
 /// Resolve the existing part of an absolute path through the filesystem,
 /// retaining absent components. A `..` after a symlink refers to the target's
 /// parent, even if the checkout farther along the path is gone.
-pub(crate) fn canonicalize_with_missing_tail(path: &Path) -> io::Result<PathBuf> {
+pub fn canonicalize_with_missing_tail(path: &Path) -> io::Result<PathBuf> {
     use std::path::Component;
 
     let mut prefix = path.components();

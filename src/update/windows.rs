@@ -265,7 +265,7 @@ pub(super) fn unrecorded_reopen_failure(error: impl std::fmt::Display) -> Update
     ))
 }
 
-pub(crate) fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
+pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
     let layout = locate(&crate::process::current_executable()?)?;
     let _worker = exclude_update_jobs(&layout.prefix)?;
     let state = state_dir(&layout.prefix)?;

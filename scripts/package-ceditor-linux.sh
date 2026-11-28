@@ -77,7 +77,7 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
     # whether it lives below a target-triple directory.
     CLI_BINARY=$(/usr/bin/python3 "$SCRIPT_DIR/build-ceditor-product" cagents \
         --manifest-path "$ROOT_DIR/Cargo.toml" --locked --release \
-        --target-dir "$TARGET_DIR" --target "$RELEASE_TARGET" --no-default-features --bin cagents)
+        --target-dir "$TARGET_DIR" --target "$RELEASE_TARGET" --no-default-features -p cagents-cli --bin cagents)
     HOST_BINARY=$(/usr/bin/python3 "$SCRIPT_DIR/build-ceditor-product" cagentsd \
         --manifest-path "$ROOT_DIR/Cargo.toml" --locked --release \
         --target-dir "$TARGET_DIR" --target "$RELEASE_TARGET" --no-default-features -p cagents-host --bin cagentsd)

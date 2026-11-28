@@ -1330,6 +1330,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-cli"
+version = "0.2.5"
+dependencies = [
+ "cagents",
+ "clap",
+ "clap_complete",
+ "crossbeam-channel",
+ "imara-diff",
+ "libc",
+ "postcard",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "unicode-width",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cagents-cosmic-text-contracts"
 version = "0.1.0"
 dependencies = [

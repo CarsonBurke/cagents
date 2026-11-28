@@ -27,14 +27,15 @@ UI = {"libcosmic": "libcosmic"}
 SQLITE = {"rusqlite": "SQLite"}
 APPLICATION = {"cagents-ui": "the application"}
 DAEMON = {"cagents-host": "the daemon"}
+CLI = {"cagents-cli": "CLI execution"}
 FORBIDDEN = {
     "cli": {**UI, **GHOSTTY, **SQLITE, **SERVO, **DAEMON},
-    "host": {**UI, **SERVO},
-    "ui": {**GHOSTTY, **SERVO, **DAEMON},
-    "browser": {**GHOSTTY, **DAEMON},
+    "host": {**UI, **SERVO, **CLI},
+    "ui": {**GHOSTTY, **SERVO, **DAEMON, **CLI},
+    "browser": {**GHOSTTY, **DAEMON, **CLI},
     # ceditor builds on the UI kit, never on the application above it.
-    "editor": {**GHOSTTY, **SERVO, **APPLICATION, **DAEMON},
-    "dictate": {**UI, **GHOSTTY, **SERVO, **DAEMON},
+    "editor": {**GHOSTTY, **SERVO, **APPLICATION, **DAEMON, **CLI},
+    "dictate": {**UI, **GHOSTTY, **SERVO, **DAEMON, **CLI},
 }
 
 

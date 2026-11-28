@@ -316,7 +316,7 @@ pub(super) fn pending(state: &Path, job: &UpdateJob) -> Result<bool, UpdateError
 
 /// Hidden entry point. The worker must send its exact pre-transfer approval
 /// over a private channel it created, while it still owns the worker lease.
-pub(crate) fn run_finisher() -> Result<(), UpdateError> {
+pub fn run_finisher() -> Result<(), UpdateError> {
     let mut channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let (approved, descriptors): (Handoff, _) = receive_json_with_fds_until(
         &channel,

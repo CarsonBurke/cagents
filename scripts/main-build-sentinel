@@ -39,10 +39,10 @@ TITLE = "Main Rust build sentinel: compilation failure"
 # checks the shared library with `host`, the daemon's library and cagentsd,
 # without test targets, as they ship.
 LANES = {
-    "cli": [],
+    "cli": ["-p", "cagents", "-p", "cagents-cli"],
     "host": ["-p", "cagents", "-p", "cagents-host", "--features", "cagents/host"],
     "daemon": ["-p", "cagents", "-p", "cagents-host", "--features", "cagents/host"],
-    "ui": ["--features", "ui"],
+    "ui": ["-p", "cagents", "--features", "ui"],
     "app": ["-p", "cagents-ui", "-p", "cagents-ui-kit"],
     "browser": ["-p", "cagents-ui", "-p", "cagents-ui-kit", "--features", "cagents-ui/browser-protocol-fixture"],
     "dictate": ["-p", "cagents-dictate", "--features", "engine"],
@@ -69,10 +69,11 @@ LANE_MANIFESTS["daemon"] = "crates/cagents-host/Cargo.toml"
 # run itself: the shared library without features, with `host` beside the
 # daemon, and with `ui`; the application without and with the integrated
 # browser (the shared library then has its `full` identity and browser paths),
-# the editor and the dictation helper. A missing package skips its lane, and a
-# missing kit or daemon package is left out of its lane, as for the checks.
+# the editor and the dictation helper. A missing standalone package skips its
+# lane. When an older commit owns some targets in the shared library, the lane
+# still tests them there.
 TEST_LANES = {
-    "cli": ["--no-default-features"],
+    "cli": ["--no-default-features", "-p", "cagents", "-p", "cagents-cli"],
     "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-host", "--features", "cagents/host"],
     "ui": ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "-p", "cagents-ui-kit",
            "--features", "cagents/ui"],
