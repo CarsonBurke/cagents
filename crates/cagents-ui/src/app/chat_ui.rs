@@ -149,6 +149,7 @@ mod side_question;
 mod status;
 mod step;
 mod stopped;
+mod subagent_transcript;
 mod text_copy;
 mod thumbnails;
 mod tool_text;
@@ -7584,6 +7585,7 @@ impl Runtime {
                 })
             });
         }
+        self.follow_resolved_subagent(&snapshot);
         self.subagent_scroll
             .retain(|id, _| snapshot.subagents.iter().any(|agent| &agent.id == id));
         self.observed_scroll.borrow_mut().retain(|id, _| {
@@ -7825,16 +7827,6 @@ impl Runtime {
             } else {
                 self.row_owners.clear();
             }
-        }
-        if self
-            .selected_subagent
-            .as_ref()
-            .is_some_and(|id| !snapshot.subagents.iter().any(|agent| &agent.id == id))
-        {
-            self.restore_find_disclosures();
-            self.selected_subagent = None;
-            self.find_matches.clear();
-            self.find_index = 0;
         }
         let child_ids: HashSet<&str> = snapshot
             .subagents
@@ -15263,6 +15255,18 @@ impl Cagents {
     }
 
     pub(super) fn handle_chat_ui(&mut self, action: Action) -> Task<Message> {
+        // A queued click on a retired child cannot select Main or move focus.
+        if let Action::SelectSubagent(target, Some(id)) = &action
+            && self.chat_runtime_mut(*target).is_none_or(|runtime| {
+                !runtime
+                    .snapshot
+                    .subagents
+                    .iter()
+                    .any(|agent| &agent.id == id)
+            })
+        {
+            return Task::none();
+        }
         let closed_refresh = match &action {
             Action::Ready(target, _) | Action::ReadyAfterExitedQueue(target, ..) => Some(*target),
             _ => None,
@@ -19077,18 +19081,11 @@ impl Cagents {
                     picker.viewport = Some(height);
                 }
             }
-            Action::SelectSubagent(target, id) => {
+            Action::SelectSubagent(target, selected) => {
                 text_copy::invalidate();
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.find_navigation.cancel_all();
                     runtime.child_picker = None;
-                    let selected = id.filter(|id| {
-                        runtime
-                            .snapshot
-                            .subagents
-                            .iter()
-                            .any(|agent| &agent.id == id)
-                    });
                     if selected != runtime.selected_subagent {
                         runtime.restore_find_disclosures();
                         runtime.find_matches.clear();

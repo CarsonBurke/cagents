@@ -5903,6 +5903,107 @@ fn presentation_text(id: &str, text: &str) -> Arc<chat::Item> {
         started_at: None,
     })
 }
+
+#[test]
+fn antigravity_role_resolution_keeps_the_open_transcript_step_and_scroll() {
+    const PROVISIONAL: &str = "fda78ebe-9f8e-4b41-998a-937927675ef0";
+    const NAMED: &str = "tool:review";
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Antigravity);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    let mut step = child_find_tool("Three files changed");
+    Arc::make_mut(&mut step).id = format!("tool:{PROVISIONAL}:review-step");
+    let mut named = presentation_child(NAMED, step.clone());
+    named.kind = "Diff Reviewer".into();
+    named.items.clear();
+    let mut provisional = presentation_child(PROVISIONAL, step.clone());
+    provisional.kind.clear();
+    snapshot.subagents = vec![named, provisional];
+    show_chat_snapshot_for_test(&mut app, card, snapshot.clone());
+    drop(app.handle_chat_ui(Action::SelectSubagent(target, Some(PROVISIONAL.into()))));
+    drop(app.handle_chat_ui(Action::Toggle(target, step.id.clone().into())));
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let old_row = runtime.row_target(&runtime.snapshot.subagents[1].items[0]);
+    let reader = view::Scroll::new(170.0, 1_000.0, 420.0);
+    runtime
+        .scroll_memory
+        .save_window(Some(PROVISIONAL), &[&step.id]);
+    runtime
+        .scroll_memory
+        .request_edge(Some(NAMED), scroll::Edge::Latest);
+    runtime
+        .scroll_memory
+        .request_edge(None, scroll::Edge::Start);
+    runtime
+        .observed_scroll
+        .borrow_mut()
+        .insert(Some(PROVISIONAL.into()), reader);
+    assert!(runtime.child_expanded[PROVISIONAL].contains(&step.id));
+
+    snapshot.generation += 1;
+    let provisional = snapshot.subagents.pop().unwrap();
+    snapshot.subagents[0].items = provisional.items;
+    snapshot.subagents[0].status = chat::ToolStatus::Succeeded;
+    handle.publish_delta_snapshot_for_test(snapshot);
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+
+    assert_eq!(runtime.selected_subagent.as_deref(), Some(NAMED));
+    assert!(runtime.child_expanded[NAMED].contains(&step.id));
+    assert!(!runtime.child_expanded.contains_key(PROVISIONAL));
+    assert_eq!(runtime.active_scroll(), reader);
+    assert_eq!(
+        runtime.scroll_memory.reading_rows(Some(NAMED)),
+        HashSet::from([step.id.clone()])
+    );
+    assert!(
+        runtime
+            .scroll_memory
+            .reading_rows(Some(PROVISIONAL))
+            .is_empty()
+    );
+    assert_eq!(runtime.scroll_memory.edge(Some(NAMED)), None);
+    assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Start));
+    assert!(runtime.action_item(&old_row).is_none());
+
+    runtime.picker_keyboard = true;
+    drop(app.handle_chat_ui(Action::SelectSubagent(target, Some(PROVISIONAL.into()))));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.selected_subagent.as_deref(), Some(NAMED));
+    assert!(runtime.picker_keyboard);
+    drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.selected_subagent.is_none());
+    assert!(!runtime.picker_keyboard);
+}
+
+#[test]
+fn antigravity_role_resolution_requires_steps_from_the_selected_session() {
+    const PROVISIONAL: &str = "fda78ebe-9f8e-4b41-998a-937927675ef0";
+    const OTHER_SESSION: &str = "6afc4ccb-915a-4c9e-9c93-3f160bdbb8f0";
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Antigravity);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    let mut step = child_find_tool("Three files changed");
+    Arc::make_mut(&mut step).id = format!("tool:{PROVISIONAL}:review-step");
+    snapshot.subagents = vec![presentation_child(PROVISIONAL, step)];
+    show_chat_snapshot_for_test(&mut app, card, snapshot.clone());
+    drop(app.handle_chat_ui(Action::SelectSubagent(target, Some(PROVISIONAL.into()))));
+
+    snapshot.generation += 1;
+    let mut unrelated = child_find_tool("Three files changed");
+    Arc::make_mut(&mut unrelated).id = format!("tool:{OTHER_SESSION}:review-step");
+    snapshot.subagents = vec![presentation_child("tool:review", unrelated)];
+    handle.publish_delta_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+
+    assert!(runtime.selected_subagent.is_none());
+}
+
 fn child_find_tool(text: &str) -> Arc<chat::Item> {
     Arc::new(chat::Item {
         id: "same#opaque-id".into(),
