@@ -263,11 +263,13 @@ fn agent_access(operation: &AgentOperation) -> Access<'static> {
         | O::CompactionStatus(_) => Access::Open,
         O::Submit(_)
         | O::Close(_)
+        | O::CloseInterrupted { .. }
         | O::Console { .. }
         | O::Control { .. }
         | O::SendMessage(_)
         | O::Send(_)
         | O::Prompt { .. }
+        | O::ContinueInterrupted { .. }
         | O::Deliver(_)
         | O::Resume(_)
         | O::Compact(_)

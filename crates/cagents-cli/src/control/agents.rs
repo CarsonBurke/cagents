@@ -802,7 +802,7 @@ impl Session {
     /// Submits once, and once more with the same key if the daemon's answer
     /// was lost: the key makes the retry return the first acceptance rather
     /// than start the work twice. Says whether it retried. `operation` makes
-    /// the request's operation, which is `Submit` or `Prompt`.
+    /// the request's operation, including any acknowledgment.
     fn submit(
         &mut self,
         request: Submit,
@@ -1043,7 +1043,7 @@ pub(super) fn execute_with_context(
                 prompt,
                 idempotency_key: retry_key(retry),
             };
-            let output = submitted(&mut session, "agent.spawn", request, None, wait, show)?;
+            let output = submitted(&mut session, "agent.spawn", request, None, None, wait, show)?;
             let placed = placed_in(&mut session, &output, caller_view.as_ref());
             Ok(with_placed_in(
                 with_placement_warning(output, placement_warning),
@@ -1054,6 +1054,7 @@ pub(super) fn execute_with_context(
             agent,
             prompt,
             interrupt,
+            acknowledge_interrupted,
             retry,
             wait,
             show,
@@ -1091,6 +1092,7 @@ pub(super) fn execute_with_context(
                 "agent.send",
                 request,
                 Some(interrupt),
+                acknowledge_interrupted,
                 wait,
                 show,
             )
@@ -1365,21 +1367,20 @@ pub(super) fn execute_with_context(
     }
 }
 
-/// Closes each of the caller's open agents with an interrupted run, which
-/// holds its agent slot until then. One that cannot be closed does not stop
-/// the rest; the error names what was and was not closed.
+/// Closes the caller's agents whose listed interruptions still block work.
+/// An error names the agents that closed and those that could not.
 fn close_interrupted(session: &mut Session) -> Result<CommandOutput, AppError> {
-    let interrupted: Vec<AgentId> = session
+    let interrupted: Vec<_> = session
         .summaries()?
         .iter()
         .filter(|summary| summary.state == cagents::agent_execution::State::Interrupted)
-        .map(|summary| summary.agent.id)
+        .map(|summary| (summary.agent.id, summary.run))
         .collect();
     let handles = session.handles(&[]);
     let mut closed: Vec<cagents::agent_execution::Agent> = Vec::with_capacity(interrupted.len());
     let mut failed: Vec<(AgentId, AppError)> = Vec::new();
-    for agent in interrupted {
-        match session.call(Operation::Close(agent)) {
+    for (agent, interrupted) in interrupted {
+        match session.call(Operation::CloseInterrupted { agent, interrupted }) {
             Ok(Reply::Closed(agent)) => closed.push(agent),
             Ok(_) => failed.push((
                 agent,
@@ -1605,7 +1606,7 @@ fn limit_message(
         .any(|holder| holder.state == State::Interrupted)
     {
         text.push_str(&format!(
-            " An interrupted run keeps its slot until its agent is closed; `{program} agent close --interrupted` closes all of yours."
+            " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a conversation and transfer its slot to a new run with `{program} agent send --acknowledge-interrupted`."
         ));
     }
     let flag = match refusal.scope {
@@ -1684,6 +1685,7 @@ fn submitted(
     command: &'static str,
     request: Submit,
     interrupt: Option<bool>,
+    acknowledge_interrupted: Option<RunId>,
     wait: WaitArgs,
     show: ShowArgs,
 ) -> Result<CommandOutput, AppError> {
@@ -1696,9 +1698,13 @@ fn submitted(
         .unwrap_or("local");
     // Whether a failed submission was accepted is unknown, so the key that
     // makes retrying it safe goes with the error.
-    let operation = |request| match interrupt {
-        Some(interrupt) => Operation::Prompt { request, interrupt },
-        None => Operation::Submit(request),
+    let operation = |request| match (acknowledge_interrupted, interrupt) {
+        (Some(interrupted), _) => Operation::ContinueInterrupted {
+            request,
+            interrupted,
+        },
+        (None, Some(interrupt)) => Operation::Prompt { request, interrupt },
+        (None, None) => Operation::Submit(request),
     };
     let (reply, retried) = session
         .submit(request, operation)
@@ -3985,6 +3991,24 @@ mod tests {
             read(prompt).is_err(),
             "standard input is read only when asked for"
         );
+    }
+
+    #[test]
+    fn continuation_requires_a_full_run_id_and_cannot_interrupt() {
+        let interrupted = RunId::new();
+        let id = interrupted.to_string();
+        assert!(matches!(
+            parse(&["send", "1a2b", "Continue", "--acknowledge-interrupted", &id]),
+            AgentCommand::Send { acknowledge_interrupted: Some(run), .. } if run == interrupted
+        ));
+        for flags in [
+            vec!["--acknowledge-interrupted", &id[..8]],
+            vec!["--acknowledge-interrupted", &id, "--interrupt"],
+        ] {
+            let mut args = vec!["cagents", "agent", "send", "1a2b", "Continue"];
+            args.extend(flags);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
     }
 
     #[test]

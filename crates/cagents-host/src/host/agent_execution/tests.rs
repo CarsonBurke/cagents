@@ -7967,6 +7967,107 @@ fn an_interrupt_keeps_the_messages_waiting_behind_the_run() {
     drop(courier);
 }
 
+#[test]
+fn an_acknowledged_interruption_continues_as_an_owned_agent_run() {
+    if isolated("an_acknowledged_interruption_continues_as_an_owned_agent_run").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let authority = Authority::default();
+    let first = submit(&host, &authority, request.clone()).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+
+    let agent = first.agent.id;
+    let store = registry(&host).unwrap();
+    let interrupted = {
+        let mut store = store.lock().unwrap();
+        let lost = store
+            .submit_agent(
+                &crate::agent_execution::Origin::User,
+                &Submit {
+                    destination: Destination::Existing(agent),
+                    prompt: "A prompt whose delivery cannot be proved".into(),
+                    idempotency_key: "lost-turn".into(),
+                    ..request.clone()
+                },
+                now(),
+            )
+            .unwrap();
+        assert!(store.claim_agent_dispatch(&lost, now()).unwrap());
+        store.interrupt_unproven_agent_runs(now()).unwrap();
+        store.agent_run(lost.run.id).unwrap()
+    };
+
+    let follow_up = Submit {
+        destination: Destination::Existing(agent),
+        prompt: "Continue from what I inspected".into(),
+        idempotency_key: "acknowledged-follow-up".into(),
+        ..request
+    };
+    let call = |operation| {
+        crate::host::client::process_request(
+            &host,
+            0,
+            crate::terminal_ipc::ClientRequest::Agent {
+                authority: authority.clone(),
+                operation,
+            },
+        )
+        .map(|reply| reply.0)
+    };
+    let refused = call(Operation::Prompt {
+        request: follow_up.clone(),
+        interrupt: false,
+    })
+    .unwrap_err();
+    assert_eq!(
+        refused.code,
+        crate::terminal_ipc::ProtocolErrorCode::InvalidRequest
+    );
+    assert!(
+        refused
+            .message
+            .contains(&format!("--acknowledge-interrupted {}", interrupted.id))
+    );
+    assert_eq!(prompts(path.parent().unwrap()), 1);
+
+    let continuation = Operation::ContinueInterrupted {
+        request: follow_up,
+        interrupted: interrupted.id,
+    };
+    let crate::terminal_ipc::ServerResponse::Agent(Reply::Prompted { accepted, .. }) =
+        call(continuation.clone()).unwrap()
+    else {
+        panic!("expected a tracked prompt receipt");
+    };
+    assert_eq!(accepted.agent.id, agent);
+    let continued = settled(&host, accepted.run.id);
+    assert_eq!(continued.state, State::Succeeded);
+    assert_ne!(continued.id, interrupted.id);
+    let crate::terminal_ipc::ServerResponse::Agent(Reply::Prompted {
+        accepted: retried, ..
+    }) = call(continuation).unwrap()
+    else {
+        panic!("expected the original tracked prompt receipt");
+    };
+    assert!(!retried.created);
+    assert_eq!(retried.run, continued);
+    let refused = call(Operation::CloseInterrupted {
+        agent,
+        interrupted: interrupted.id,
+    })
+    .unwrap_err();
+    assert!(refused.message.contains("no longer blocks this agent"));
+    let (current, run) = status(&host, &authority, agent).unwrap();
+    assert!(!current.closed);
+    assert_eq!(run, continued);
+    assert_eq!(
+        store.lock().unwrap().agent_run(interrupted.id).unwrap(),
+        interrupted
+    );
+    assert_eq!(prompts(path.parent().unwrap()), 2);
+}
+
 /// Retrying a follow-up whose run the agent received and that has since
 /// ended reports how it ended, rather than that it was sent or never was.
 #[test]
