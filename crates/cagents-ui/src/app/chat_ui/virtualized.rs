@@ -314,6 +314,66 @@ struct State {
     aliases: HashMap<Id, Vec<usize>>,
 }
 
+impl State {
+    /// Reindex just the replaced tail when streaming adds rows after a stable
+    /// prefix. Earlier-page loads and resizes can still rebuild the offsets.
+    fn replace_tail(&mut self, rows: &[Row<'_>], prefix: usize) {
+        let previous = self.shapes.drain(prefix..);
+        for shape in previous {
+            self.positions.remove(&shape.key);
+            for id in &shape.aliases {
+                if let Some(indexes) = self.aliases.get_mut(id) {
+                    indexes.truncate(indexes.partition_point(|index| *index < prefix));
+                    if indexes.is_empty() {
+                        self.aliases.remove(id);
+                    }
+                }
+            }
+        }
+        self.aliased
+            .truncate(self.aliased.partition_point(|index| *index < prefix));
+        self.offsets.truncate(prefix);
+        for (index, row) in rows.iter().enumerate().skip(prefix) {
+            self.positions.insert(row.key, index);
+            self.index_aliases(index, row);
+            self.offsets.push(
+                self.heights
+                    .get(&row.key)
+                    .map_or(row.estimate, |height| height.for_row(row))
+                    .max(0.0),
+            );
+            self.shapes.push(Shape::of(row));
+        }
+        self.retain_measurements();
+        self.logical.take();
+    }
+
+    fn index_aliases(&mut self, index: usize, row: &Row<'_>) {
+        if row.aliases.is_empty() {
+            return;
+        }
+        self.aliased.push(index);
+        for id in &row.aliases {
+            let positions = self.aliases.entry(id.clone()).or_default();
+            if positions.last() != Some(&index) {
+                positions.push(index);
+            }
+        }
+    }
+
+    fn retain_measurements(&mut self) {
+        self.heights
+            .retain(|key, _| self.positions.contains_key(key));
+        self.cross_extents.clear();
+        for measured in self.heights.values() {
+            *self
+                .cross_extents
+                .entry(measured.cross.to_bits())
+                .or_default() += 1;
+        }
+    }
+}
+
 /// Mutable measured heights with logarithmic corrections and prefix lookup.
 /// Ordinary wheel/layout passes never rebuild an all-history offset vector.
 #[derive(Default)]
@@ -338,13 +398,27 @@ impl PrefixSums {
         }
         index
     }
-    fn prefix(&self, mut end: usize) -> f32 {
+    fn prefix(&self, end: usize) -> f32 {
+        self.sum_back_to(end, 0) as f32
+    }
+    fn sum_back_to(&self, mut end: usize, start: usize) -> f64 {
         let mut sum = 0.0;
-        while end > 0 {
+        while end > start {
             sum += self.tree[end];
             end &= end - 1;
         }
-        sum as f32
+        sum
+    }
+    fn truncate(&mut self, len: usize) {
+        self.values.truncate(len);
+        self.tree.truncate(len + 1);
+    }
+    fn push(&mut self, value: f32) {
+        let end = self.values.len() + 1;
+        let start = end & (end - 1);
+        let sum = self.sum_back_to(end - 1, start) + f64::from(value);
+        self.values.push(value);
+        self.tree.push(sum);
     }
     fn total(&self) -> f32 {
         self.prefix(self.values.len())
@@ -442,13 +516,23 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
         // the same rows: a streaming answer changes one row's revision.
         // Rebuilding every index for that is work in the length of the
         // transcript on every frame, so only a changed row is corrected.
-        let reshaped = state.descriptors != self.revision
-            && (state.shapes.len() != self.rows.len()
-                || !self
-                    .rows
-                    .iter()
-                    .zip(&state.shapes)
-                    .all(|(row, shape)| shape.indexes(row)));
+        let new_descriptors = state.descriptors != self.revision;
+        let common = if new_descriptors {
+            self.rows
+                .iter()
+                .zip(&state.shapes)
+                .take_while(|(row, shape)| shape.indexes(row))
+                .count()
+        } else {
+            self.rows.len()
+        };
+        let reshaped = common != self.rows.len() || common != state.shapes.len();
+        let replace_tail = reshaped
+            && !constraint_changed
+            && common > self.rows.len().max(state.shapes.len()) / 2
+            // A duplicate key can point into the tail while also naming a row
+            // in the retained prefix. Rebuild that unusual input as before.
+            && state.positions.len() == state.shapes.len();
         if constraint_changed {
             state.constraint = constraint;
             state.cross_extents.clear();
@@ -471,8 +555,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
                 }
             }
         }
-        if !reshaped && state.descriptors != self.revision {
-            for (index, (row, shape)) in self.rows.iter().zip(&mut state.shapes).enumerate() {
+        if new_descriptors && (!reshaped || replace_tail) {
+            for (index, (row, shape)) in self.rows[..common]
+                .iter()
+                .zip(&mut state.shapes)
+                .enumerate()
+            {
                 if shape.revision != row.revision || shape.estimate != row.estimate {
                     shape.revision = row.revision;
                     shape.estimate = row.estimate;
@@ -486,9 +574,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
                     );
                 }
             }
-            state.descriptors = self.revision;
         }
-        if reshaped {
+        if replace_tail {
+            state.replace_tail(&self.rows, common);
+        } else if reshaped {
             #[cfg(test)]
             REINDEXES.with(|count| count.set(count.get() + 1));
             state.shapes = self.rows.iter().map(Shape::of).collect();
@@ -500,32 +589,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
                 .collect();
             state.aliases.clear();
             state.aliased.clear();
-            for (index, row) in self
-                .rows
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| !row.aliases.is_empty())
-            {
-                state.aliased.push(index);
-                for id in &row.aliases {
-                    let positions = state.aliases.entry(id.clone()).or_default();
-                    if positions.last() != Some(&index) {
-                        positions.push(index);
-                    }
-                }
+            for (index, row) in self.rows.iter().enumerate() {
+                state.index_aliases(index, row);
             }
             state.logical.take();
             // Retain only descriptors still loaded by the transcript window.
-            state
-                .heights
-                .retain(|key, _| state.positions.contains_key(key));
-            state.cross_extents.clear();
-            for measured in state.heights.values() {
-                *state
-                    .cross_extents
-                    .entry(measured.cross.to_bits())
-                    .or_default() += 1;
-            }
+            state.retain_measurements();
             state.offsets = PrefixSums::new(
                 self.rows
                     .iter()
@@ -538,8 +607,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
                     })
                     .collect(),
             );
-            state.descriptors = self.revision;
         }
+        state.descriptors = self.revision;
         let mut nodes = Vec::new();
         for _ in 0..3 {
             let total = state.offsets.total();
@@ -562,31 +631,51 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
             if range.is_empty() && !nodes.is_empty() {
                 break;
             }
-            state.realized = range.clone();
-            let mut previous: HashMap<_, _> = state
-                .mounted
-                .drain(..)
-                .zip(std::mem::take(&mut tree.children))
-                .map(|((_, key), tree)| (key, tree))
-                .collect();
+            if range.len() != state.mounted.len()
+                || !range
+                    .clone()
+                    .zip(&state.mounted)
+                    .all(|(index, &mounted)| mounted == (index, self.rows[index].key))
+            {
+                let mut previous: HashMap<_, _> = state
+                    .mounted
+                    .drain(..)
+                    .zip(tree.children.drain(..))
+                    .map(|((_, key), tree)| (key, tree))
+                    .collect();
+                for index in range.clone() {
+                    let row = &mut self.rows[index];
+                    let child = previous
+                        .remove(&row.key)
+                        .unwrap_or_else(|| Tree::new(&*row.element()));
+                    tree.children.push(child);
+                    state.mounted.push((index, row.key));
+                }
+                // Keep logical sources but release evicted widget elements.
+                for key in previous.keys() {
+                    if let Some(index) = state.positions.get(key) {
+                        let row = &mut self.rows[*index];
+                        if !matches!(row.source, Source::Once(_)) {
+                            row.content = None;
+                        }
+                    }
+                }
+            }
+            state.realized = range;
             nodes.clear();
             let mut changed = false;
-            for index in range {
+            for (&(index, key), child) in state.mounted.iter().zip(&mut tree.children) {
                 let row = &mut self.rows[index];
-                let key = row.key;
                 let revision = row.revision;
                 let estimate = row.estimate;
                 let element = row.element();
-                let mut child = previous
-                    .remove(&key)
-                    .unwrap_or_else(|| Tree::new(&*element));
                 child.diff(element.as_widget_mut());
                 let child_max = match self.axis {
                     Axis::Vertical => Size::new(limits.max().width, f32::INFINITY),
                     Axis::Horizontal => Size::new(f32::INFINITY, f32::INFINITY),
                 };
-                let mut node = element.as_widget_mut().layout(
-                    &mut child,
+                let node = element.as_widget_mut().layout(
+                    child,
                     renderer,
                     // Match an intrinsic iced Column/Row: fluid descendants
                     // shrink on unbounded axes. Activity rails inherit Fill
@@ -621,20 +710,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
                 }
                 *state.cross_extents.entry(cross.to_bits()).or_default() += 1;
                 state.offsets.set(index, height);
-                node.move_to_mut(self.axis.point(state.offsets.prefix(index)));
                 nodes.push(node);
-                tree.children.push(child);
-                state.mounted.push((index, key));
-            }
-            // Reusable descriptors retain logical sources, never visited
-            // widget elements or styled fragments once their tree is evicted.
-            for key in previous.keys() {
-                if let Some(index) = state.positions.get(key) {
-                    let row = &mut self.rows[*index];
-                    if !matches!(row.source, Source::Once(_)) {
-                        row.content = None;
-                    }
-                }
             }
             if !changed {
                 break;
@@ -1443,9 +1519,9 @@ mod tests {
     }
 
     /// A transcript builds its column again for every frame. Rebuilt with the
-    /// same rows, it corrects the offsets of the rows that changed; with
-    /// different rows, it indexes them again. Either way an offscreen row's
-    /// placeholder sits where the rows above it end.
+    /// same rows, it corrects the offsets of the rows that changed. Appends
+    /// and tail replacements keep the earlier indexes. An offscreen row's
+    /// placeholder always sits where the rows above it end.
     #[test]
     fn a_column_rebuilt_each_frame_keeps_offsets_exact() {
         let renderer = crate::app::tests::headless_renderer();
@@ -1507,11 +1583,59 @@ mod tests {
         rows[1].1 = 48.0;
         check(&rows);
         assert_eq!(reindexes(), indexed, "the same rows keep their indexes");
+        // A streamed step replaces the closing row while the retained
+        // prefix still includes corrected measurements.
+        let closing = rows.pop().unwrap();
+        rows[149].1 = 75.0;
+        rows.push((201, 52.0));
+        rows.push(closing);
+        check(&rows);
+        rows.remove(199);
+        check(&rows);
+        assert_eq!(reindexes(), indexed, "the streamed tail keeps its prefix");
         // Earlier history arrives above, and a row leaves.
         rows.insert(0, (999, 33.0));
         rows.remove(120);
         check(&rows);
         assert_eq!(reindexes(), indexed + 1, "new rows are indexed again");
+    }
+
+    #[test]
+    fn tail_replacement_keeps_shared_aliases_and_removes_obsolete_positions() {
+        let shared = Id::new("group");
+        let removed = Id::new("removed");
+        let make = |key, aliases| {
+            let mut row = Row::space(key, 0, 20.0);
+            row.aliases = aliases;
+            row
+        };
+        let prefix = || {
+            [
+                make(1, vec![shared.clone()]),
+                make(2, vec![]),
+                make(3, vec![]),
+            ]
+        };
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
+        let mut rows = Vec::from(prefix());
+        rows.push(make(4, vec![shared.clone(), removed.clone()]));
+        let mut first = column(rows, Window::default());
+        let mut tree = Tree::new(&first);
+        drop(first.as_widget_mut().layout(&mut tree, &renderer, &limits));
+        assert_eq!(tree.state.downcast_ref::<State>().aliases[&shared], [0, 3]);
+
+        let mut rows = Vec::from(prefix());
+        rows.push(make(5, vec![shared.clone()]));
+        let mut next = column(rows, Window::default());
+        tree.diff(next.as_widget_mut());
+        drop(next.as_widget_mut().layout(&mut tree, &renderer, &limits));
+        let state = tree.state.downcast_ref::<State>();
+        assert_eq!(state.aliases[&shared], [0, 3]);
+        assert!(!state.aliases.contains_key(&removed));
+        assert_eq!(state.aliased, [0, 3]);
+        assert_eq!(state.positions.get(&5), Some(&3));
+        assert!(!state.positions.contains_key(&4));
     }
 
     /// A row measured while mounted, then changed while offscreen, keeps
@@ -1746,7 +1870,7 @@ mod tests {
 
         let third = render(&mut tree, &mut build(43), 480.0);
         let state = tree.state.downcast_ref::<State>();
-        assert_eq!(REINDEXES.with(Cell::get), index_count + 1);
+        assert_eq!(REINDEXES.with(Cell::get), index_count);
         assert!(state.logical.get().is_none());
         assert!(logical_bounds(state, third.bounds(), 42, 10).is_none());
         assert!(logical_bounds(state, third.bounds(), 43, 10).is_some());
