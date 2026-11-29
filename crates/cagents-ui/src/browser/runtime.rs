@@ -774,13 +774,9 @@ impl Card {
                 }
             }
         }
-        for event in [
-            commands.pointer_motion,
-            commands.wheel,
-            commands.touch_motion,
-        ]
-        .into_iter()
-        .flatten()
+        for event in [commands.pointer_motion, commands.wheel]
+            .into_iter()
+            .flatten()
         {
             self.forward_input(event);
         }

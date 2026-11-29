@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::PathBuf,
     pin::Pin,
     sync::{
@@ -8,13 +8,14 @@ use std::{
     },
 };
 
+use cosmic::iced::keyboard::key::Physical as PhysicalKey;
 use crossbeam_channel::{Receiver, Sender};
 use url::Url;
 
 use super::{
-    BrowserError, BrowserEvent, BrowserInput, BrowserRestoreState, DelegateRequest,
-    DelegateRequestId, PhysicalViewport, SurfacePlacement, fallback::WaylandSubsurfaceFactory,
-    runtime,
+    BrowserError, BrowserEvent, BrowserInput, BrowserMouseButton, BrowserRestoreState, ButtonState,
+    DelegateRequest, DelegateRequestId, PhysicalViewport, SurfacePlacement, TouchState,
+    fallback::WaylandSubsurfaceFactory, runtime,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -64,7 +65,6 @@ pub(crate) struct CoalescedCommands {
     pub focused: Option<bool>,
     pub pointer_motion: Option<BrowserInput>,
     pub wheel: Option<BrowserInput>,
-    pub touch_motion: Option<BrowserInput>,
 }
 
 #[derive(Debug)]
@@ -86,7 +86,71 @@ struct PendingCommands {
     queue: VecDeque<Command>,
     commands: usize,
     inputs: usize,
+    // Each admitted press reserves one input dispatch for its release, even
+    // after the engine takes the press. Queued dispatches and reservations
+    // together fit in INPUT_COMMAND_CAPACITY.
+    pressed: HashSet<PressedInput>,
+    // Keep the last abandoned capture's identities for real releases that
+    // arrive after refocus. They no longer reserve dispatches.
+    abandoned: HashSet<PressedInput>,
     coalesced: Option<CoalescedCommands>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PressedInput {
+    Key(PhysicalKey),
+    Mouse(BrowserMouseButton),
+    Touch(i32),
+}
+
+impl PendingCommands {
+    fn admit_input(&mut self, input: &BrowserInput, needs_dispatch: bool) -> bool {
+        let used = self.inputs + self.pressed.len() + usize::from(needs_dispatch);
+        let (identity, state) = match *input {
+            BrowserInput::Key {
+                state,
+                physical_key,
+                repeat,
+                ..
+            } => {
+                let identity = PressedInput::Key(physical_key);
+                if state == ButtonState::Pressed && repeat {
+                    return used <= INPUT_COMMAND_CAPACITY && self.pressed.contains(&identity);
+                }
+                (identity, state)
+            }
+            BrowserInput::MouseButton { state, button, .. } => (PressedInput::Mouse(button), state),
+            BrowserInput::Touch { state, id, .. } => {
+                let identity = PressedInput::Touch(id);
+                match state {
+                    TouchState::Down => (identity, ButtonState::Pressed),
+                    TouchState::Up | TouchState::Cancel => (identity, ButtonState::Released),
+                    TouchState::Move => {
+                        return used <= INPUT_COMMAND_CAPACITY && self.pressed.contains(&identity);
+                    }
+                }
+            }
+            _ => return used <= INPUT_COMMAND_CAPACITY,
+        };
+
+        match state {
+            ButtonState::Pressed => {
+                self.abandoned.remove(&identity);
+                used < INPUT_COMMAND_CAPACITY && self.pressed.insert(identity)
+            }
+            ButtonState::Released => {
+                self.pressed.remove(&identity)
+                    || (self.abandoned.remove(&identity) && used <= INPUT_COMMAND_CAPACITY)
+            }
+        }
+    }
+
+    fn abandon_input(&mut self) {
+        if !self.pressed.is_empty() {
+            std::mem::swap(&mut self.pressed, &mut self.abandoned);
+            self.pressed.clear();
+        }
+    }
 }
 
 impl CommandMailbox {
@@ -137,18 +201,31 @@ impl CommandMailbox {
         self.check_live()?;
         let mut pending = self.pending();
         let is_key = matches!(input, BrowserInput::Key { .. });
-        if is_key
-            && let Some(Command::Keys(keys)) = pending.queue.back_mut()
-            && keys.len() < KEY_BATCH_SIZE
-        {
+        let append_key = matches!(pending.queue.back(), Some(Command::Keys(keys)) if is_key && keys.len() < KEY_BATCH_SIZE);
+        // Motion may replace the preceding motion of the same contact. Keep
+        // it in the FIFO so it cannot overtake the contact's Down or Up.
+        let replace_touch_motion = matches!(
+            (&input, pending.queue.back()),
+            (
+                BrowserInput::Touch { state: TouchState::Move, id, .. },
+                Some(Command::Input(BrowserInput::Touch { state: TouchState::Move, id: queued_id, .. }))
+            ) if id == queued_id
+        );
+        if !pending.admit_input(&input, !(append_key || replace_touch_motion)) {
+            drop(pending);
+            tracing::debug!("dropped browser input");
+            return Ok(());
+        }
+        if append_key && let Some(Command::Keys(keys)) = pending.queue.back_mut() {
             keys.push(input);
             return Ok(());
         }
-        if pending.inputs == INPUT_COMMAND_CAPACITY {
-            drop(pending);
-            tracing::debug!("browser input queue is full; dropped an input event");
+
+        if replace_touch_motion && let Some(command) = pending.queue.back_mut() {
+            *command = Command::Input(input);
             return Ok(());
         }
+
         pending.inputs += 1;
         let command = if is_key {
             Command::Keys(vec![input])
@@ -165,14 +242,32 @@ impl CommandMailbox {
     ) -> Result<(), BrowserError> {
         self.check_live()?;
         let mut pending = self.pending();
+        self.coalesce(&mut pending, update);
+        Ok(())
+    }
+
+    fn coalesce(&self, pending: &mut PendingCommands, update: impl FnOnce(&mut CoalescedCommands)) {
         if pending.coalesced.is_none() {
-            self.enqueue(&mut pending, Command::WakeCoalesced);
+            self.enqueue(pending, Command::WakeCoalesced);
         }
         update(
             pending
                 .coalesced
                 .get_or_insert_with(CoalescedCommands::default),
         );
+    }
+
+    fn update_capture(
+        &self,
+        active: bool,
+        update: impl FnOnce(&mut CoalescedCommands),
+    ) -> Result<(), BrowserError> {
+        self.check_live()?;
+        let mut pending = self.pending();
+        if !active {
+            pending.abandon_input();
+        }
+        self.coalesce(&mut pending, update);
         Ok(())
     }
 
@@ -561,7 +656,7 @@ impl BrowserHandle {
     /// other's decision by writing last in a frame.
     pub fn set_visible(&self, visible: bool) -> Result<(), BrowserError> {
         self.mailbox
-            .update_coalesced(|state| state.residency = Some(visible))
+            .update_capture(visible, |state| state.residency = Some(visible))
     }
 
     /// Widget-layer presentation: whether any part of this card's rectangle
@@ -579,7 +674,22 @@ impl BrowserHandle {
 
     pub fn set_focused(&self, focused: bool) -> Result<(), BrowserError> {
         self.mailbox
-            .update_coalesced(|state| state.focused = Some(focused))
+            .update_capture(focused, |state| state.focused = Some(focused))
+    }
+
+    /// Ends input capture before the widget has obtained model focus. No
+    /// physical releases will be routed to this capture after an overlay wins.
+    pub(crate) fn abandon_input(&self) {
+        self.mailbox.pending().abandon_input();
+    }
+
+    /// A fresh shortcut starts a new sequence even though its press bypasses
+    /// browser input, so its release cannot complete an abandoned press.
+    pub(crate) fn shortcut_pressed(&self, key: PhysicalKey) {
+        self.mailbox
+            .pending()
+            .abandoned
+            .remove(&PressedInput::Key(key));
     }
 
     pub fn input(&self, input: BrowserInput) -> Result<(), BrowserError> {
@@ -609,12 +719,6 @@ impl BrowserHandle {
                     state.wheel = Some(input);
                 }
             }),
-            BrowserInput::Touch {
-                state: super::TouchState::Move,
-                ..
-            } => self
-                .mailbox
-                .update_coalesced(|commands| commands.touch_motion = Some(input)),
             _ => self.mailbox.send_input(input),
         }
     }
@@ -794,7 +898,9 @@ mod tests {
                 super::super::ButtonState::Released
             },
             key: (index / 2).to_string(),
-            code: "Unidentified".into(),
+            physical_key: PhysicalKey::Unidentified(cosmic::iced::keyboard::key::NativeCode::Xkb(
+                (index / 2) as u32,
+            )),
             location: super::super::BrowserKeyLocation::Standard,
             modifiers: super::super::BrowserModifiers::default(),
             repeat: false,
@@ -853,7 +959,9 @@ mod tests {
     #[test]
     fn excess_input_does_not_use_control_capacity_and_recovers_after_drain() {
         let handle = BrowserHandle::fixture();
-        let key_capacity = INPUT_COMMAND_CAPACITY * KEY_BATCH_SIZE;
+        // Starting the last batch would leave no room for its first key's
+        // release if another command arrived before it.
+        let key_capacity = (INPUT_COMMAND_CAPACITY - 1) * KEY_BATCH_SIZE;
         for index in 0..=key_capacity {
             handle.input(key_event(index)).unwrap();
         }
@@ -862,8 +970,11 @@ mod tests {
         let Some(Command::Keys(first)) = handle.mailbox.try_recv() else {
             panic!("expected the first batch of keys");
         };
-        let next = key_event(key_capacity + 1);
+        let next = key_event(key_capacity + 2);
+        handle.input(key_event(key_capacity + 1)).unwrap();
         handle.input(next.clone()).unwrap();
+        let next_up = key_event(key_capacity + 3);
+        handle.input(next_up.clone()).unwrap();
 
         let mut accepted = first;
         loop {
@@ -880,11 +991,235 @@ mod tests {
         let Some(Command::Keys(keys)) = handle.mailbox.try_recv() else {
             panic!("expected the key queued after Back");
         };
-        assert_eq!(keys, [next]);
+        assert_eq!(keys, [next, next_up]);
         assert!(handle.mailbox.receiver().is_empty());
 
         handle.mailbox.mark_engine_gone();
         assert_eq!(handle.input(key_event(0)), Err(BrowserError::ThreadStopped));
+    }
+
+    fn mouse(button: BrowserMouseButton, state: ButtonState) -> BrowserInput {
+        BrowserInput::MouseButton {
+            button,
+            state,
+            point: super::super::DevicePoint { x: 10.0, y: 20.0 },
+        }
+    }
+
+    fn touch(id: i32, state: TouchState) -> BrowserInput {
+        BrowserInput::Touch {
+            id,
+            state,
+            point: super::super::DevicePoint { x: 10.0, y: 20.0 },
+        }
+    }
+
+    fn dispatched_input(command: Option<Command>) -> Vec<BrowserInput> {
+        match command {
+            Some(Command::Input(input)) => vec![input],
+            Some(Command::Keys(keys)) => keys,
+            other => panic!("expected input, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn saturated_queue_keeps_releases_for_queued_and_dispatched_presses() {
+        let handle = BrowserHandle::fixture();
+        let dispatched = [
+            key_event(0),
+            mouse(BrowserMouseButton::Other(7), ButtonState::Pressed),
+            touch(1, TouchState::Down),
+        ];
+        for input in &dispatched {
+            handle.input(input.clone()).unwrap();
+            assert_eq!(dispatched_input(handle.mailbox.try_recv()), [input.clone()]);
+        }
+        let queued = [
+            key_event(2),
+            mouse(BrowserMouseButton::Other(8), ButtonState::Pressed),
+            touch(2, TouchState::Down),
+        ];
+        for input in &queued {
+            handle.input(input.clone()).unwrap();
+        }
+
+        let filler = INPUT_COMMAND_CAPACITY - dispatched.len() - 2 * queued.len();
+        for _ in 0..filler {
+            handle.input(BrowserInput::MouseLeave).unwrap();
+        }
+        handle.back().unwrap();
+        handle.input(BrowserInput::MouseLeave).unwrap();
+
+        let mut key_up = key_event(1);
+        if let BrowserInput::Key { key, .. } = &mut key_up {
+            // Modifiers can change the logical key while it is held.
+            *key = "changed".into();
+        }
+        let releases = [
+            key_up,
+            mouse(BrowserMouseButton::Other(7), ButtonState::Released),
+            touch(1, TouchState::Up),
+            key_event(3),
+            mouse(BrowserMouseButton::Other(8), ButtonState::Released),
+            touch(2, TouchState::Cancel),
+        ];
+        for input in &releases {
+            handle.input(input.clone()).unwrap();
+        }
+
+        for input in queued {
+            assert_eq!(dispatched_input(handle.mailbox.try_recv()), [input]);
+        }
+        for _ in 0..filler {
+            assert_eq!(
+                dispatched_input(handle.mailbox.try_recv()),
+                [BrowserInput::MouseLeave]
+            );
+        }
+        assert!(matches!(handle.mailbox.try_recv(), Some(Command::Back)));
+        for input in releases {
+            assert_eq!(dispatched_input(handle.mailbox.try_recv()), [input]);
+        }
+        assert!(handle.mailbox.try_recv().is_none());
+        assert!(handle.mailbox.receiver().is_empty());
+    }
+
+    #[test]
+    fn a_rejected_press_cannot_leak_motion_repeat_or_release_after_space_opens() {
+        let handle = BrowserHandle::fixture();
+        for _ in 0..INPUT_COMMAND_CAPACITY {
+            handle.input(BrowserInput::MouseLeave).unwrap();
+        }
+        let presses = [
+            key_event(0),
+            mouse(BrowserMouseButton::Left, ButtonState::Pressed),
+            touch(1, TouchState::Down),
+        ];
+        for input in &presses {
+            handle.input(input.clone()).unwrap();
+        }
+        for _ in 0..INPUT_COMMAND_CAPACITY {
+            assert_eq!(
+                dispatched_input(handle.mailbox.try_recv()),
+                [BrowserInput::MouseLeave]
+            );
+        }
+
+        let mut repeat = key_event(0);
+        if let BrowserInput::Key { repeat, .. } = &mut repeat {
+            *repeat = true;
+        }
+        let releases = [
+            key_event(1),
+            mouse(BrowserMouseButton::Left, ButtonState::Released),
+            touch(1, TouchState::Up),
+        ];
+        handle.input(repeat).unwrap();
+        handle.input(touch(1, TouchState::Move)).unwrap();
+        for input in &releases {
+            handle.input(input.clone()).unwrap();
+        }
+        assert!(handle.mailbox.try_recv().is_none());
+
+        for (press, release) in presses.into_iter().zip(releases) {
+            handle.input(press.clone()).unwrap();
+            assert_eq!(dispatched_input(handle.mailbox.try_recv()), [press]);
+            handle.input(release.clone()).unwrap();
+            assert_eq!(dispatched_input(handle.mailbox.try_recv()), [release]);
+        }
+        assert!(handle.mailbox.receiver().is_empty());
+    }
+
+    #[test]
+    fn touch_motion_coalesces_between_its_press_and_cancel() {
+        let handle = BrowserHandle::fixture();
+        handle.set_focused(true).unwrap();
+        let down = touch(1, TouchState::Down);
+        let cancel = touch(1, TouchState::Cancel);
+        let latest_motion = BrowserInput::Touch {
+            id: 1,
+            state: TouchState::Move,
+            point: super::super::DevicePoint { x: 30.0, y: 40.0 },
+        };
+        for input in [
+            down.clone(),
+            touch(1, TouchState::Move),
+            latest_motion.clone(),
+            cancel.clone(),
+        ] {
+            handle.input(input).unwrap();
+        }
+
+        assert!(matches!(
+            handle.mailbox.try_recv(),
+            Some(Command::WakeCoalesced)
+        ));
+        for input in [down, latest_motion, cancel] {
+            assert_eq!(dispatched_input(handle.mailbox.try_recv()), [input]);
+        }
+        assert!(handle.mailbox.try_recv().is_none());
+    }
+
+    #[test]
+    fn a_key_released_after_refocus_still_reaches_the_browser() {
+        let handle = BrowserHandle::fixture();
+        let down = key_event(0);
+        handle.input(down.clone()).unwrap();
+        assert_eq!(dispatched_input(handle.mailbox.try_recv()), [down.clone()]);
+
+        handle.set_focused(false).unwrap();
+        assert!(matches!(
+            handle.mailbox.try_recv(),
+            Some(Command::WakeCoalesced)
+        ));
+        assert_eq!(handle.mailbox.drain_coalesced().focused, Some(false));
+        handle.set_focused(true).unwrap();
+        assert!(matches!(
+            handle.mailbox.try_recv(),
+            Some(Command::WakeCoalesced)
+        ));
+        assert_eq!(handle.mailbox.drain_coalesced().focused, Some(true));
+
+        let up = key_event(1);
+        handle.input(up.clone()).unwrap();
+        assert_eq!(dispatched_input(handle.mailbox.try_recv()), [up]);
+    }
+
+    #[test]
+    fn a_shortcut_release_cannot_complete_an_abandoned_key_press() {
+        let handle = BrowserHandle::fixture();
+        let down = key_event(0);
+        let BrowserInput::Key { physical_key, .. } = down else {
+            unreachable!();
+        };
+        handle.input(down).unwrap();
+        dispatched_input(handle.mailbox.try_recv());
+        handle.set_focused(false).unwrap();
+        engine_drain(&handle.mailbox);
+
+        handle.shortcut_pressed(physical_key);
+        handle.input(key_event(1)).unwrap();
+        assert!(handle.mailbox.try_recv().is_none());
+    }
+
+    #[test]
+    fn a_remounted_card_accepts_a_fresh_press_after_losing_capture() {
+        let handle = BrowserHandle::fixture();
+        let down = mouse(BrowserMouseButton::Left, ButtonState::Pressed);
+        handle.input(down.clone()).unwrap();
+        assert_eq!(dispatched_input(handle.mailbox.try_recv()), [down.clone()]);
+        handle.set_visible(false).unwrap();
+        handle.set_visible(true).unwrap();
+        assert!(matches!(
+            handle.mailbox.try_recv(),
+            Some(Command::WakeCoalesced)
+        ));
+
+        let up = mouse(BrowserMouseButton::Left, ButtonState::Released);
+        handle.input(down.clone()).unwrap();
+        handle.input(up.clone()).unwrap();
+        assert_eq!(dispatched_input(handle.mailbox.try_recv()), [down]);
+        assert_eq!(dispatched_input(handle.mailbox.try_recv()), [up]);
     }
 
     #[test]
