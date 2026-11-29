@@ -10,6 +10,7 @@ import unittest
 
 
 INSTALLER = Path(__file__).resolve().parents[1] / "install-macos.sh"
+INSTALLATION_GUIDE = INSTALLER.parent / "docs/installation.md"
 VERSION = "9.9.9"
 APP = "Cagents.app"
 LAUNCHER = "Contents/MacOS/Cagents"
@@ -126,6 +127,18 @@ esac''')
     def test_uninstall_removes_an_empty_prefix(self):
         self.run_installer("--uninstall", "--publish-removal")
         self.assertFalse(self.prefix.exists())
+
+    def test_removal_instructions_report_a_failed_download(self):
+        guide = INSTALLATION_GUIDE.read_text().split("## Install on Apple Silicon macOS\n", 1)[1]
+        removal = guide.split("**Removing.**", 1)[1]
+        command = removal.split("```sh\n", 1)[1].split("\n```", 1)[0]
+        self.executable(self.root / "tools/curl", "exit 22")
+        result = subprocess.run(
+            ["/bin/sh", "-c", command], env=self.environment, cwd=self.root,
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 22, result.stderr)
+        self.assertTrue(self.tree.is_dir())
 
     def test_uninstall_can_reinstall_with_a_file_added_during_prefix_removal(self):
         self.environment["FIXTURE_PREFIX"] = str(self.prefix)
