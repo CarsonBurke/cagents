@@ -9,7 +9,7 @@ use semver::Version;
 use serde_json::Value;
 
 use crate::{
-    account::{home::Homes, provider_install::claude_storage::parse_version, registry::Store},
+    account::{home::Homes, provider_install::managed::Method, registry::Store},
     agent::Provider,
 };
 
@@ -169,7 +169,8 @@ fn configured_flag(environment: &Value, key: &str) -> bool {
 fn version_setting(settings: &Value, key: &str) -> Result<Option<Version>, String> {
     match &settings[key] {
         Value::Null => Ok(None),
-        value => parse_version(value.as_str().ok_or_else(|| format!("Invalid {key}"))?)
+        value => Method::Claude
+            .parse_version(value.as_str().ok_or_else(|| format!("Invalid {key}"))?)
             .map(Some)
             .map_err(|error| format!("Invalid {key}: {error}")),
     }

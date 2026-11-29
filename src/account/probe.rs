@@ -903,8 +903,43 @@ pub async fn provider_version(
     program: &Path,
     search_path: Option<&OsStr>,
 ) -> Result<String, String> {
+    provider_version_inner(provider, program, search_path, None).await
+}
+
+#[cfg(feature = "host")]
+pub async fn managed_provider_version(
+    install: &super::provider_install::managed::Install,
+    program: &Path,
+    search_path: Option<&OsStr>,
+) -> Result<String, String> {
+    let cache = (install.method.provider() == Provider::Omp).then(|| {
+        if let Ok(version) = install.selected_version(program) {
+            install.root.join("native-cache").join(version.to_string())
+        } else {
+            program.parent().unwrap().join("native-cache")
+        }
+    });
+    provider_version_inner(
+        install.method.provider(),
+        program,
+        search_path,
+        cache.as_deref(),
+    )
+    .await
+}
+
+#[cfg(feature = "host")]
+async fn provider_version_inner(
+    provider: Provider,
+    program: &Path,
+    search_path: Option<&OsStr>,
+    natives: Option<&Path>,
+) -> Result<String, String> {
     let mut command = command_with_path(&Account::system(provider), program, search_path);
     command.arg("--version");
+    if let Some(natives) = natives {
+        command.env("PI_NATIVES_DIR", natives);
+    }
     match provider {
         Provider::Claude => {
             command.env("DISABLE_UPDATES", "1");

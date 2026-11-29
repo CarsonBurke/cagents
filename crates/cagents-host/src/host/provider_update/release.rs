@@ -14,7 +14,7 @@ use tokio::process::Command;
 
 use crate::account::{
     probe::{find_executable, run_provider_command, run_provider_download},
-    provider_install::claude_storage::parse_version,
+    provider_install::managed::Method,
 };
 
 const RELEASES: &str = "https://downloads.claude.ai/claude-code-releases";
@@ -53,7 +53,7 @@ impl Source {
         let path = stage.join("channel");
         self.fetch(channel, &path, 256, 12).await?;
         let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-        parse_version(text.trim())
+        Method::Claude.parse_version(text.trim())
     }
 
     pub(super) async fn artifact(
@@ -123,34 +123,54 @@ impl Source {
         max_bytes: u64,
         seconds: u64,
     ) -> Result<(), String> {
-        let mut command = Command::new(&self.curl);
-        command
-            .args([
-                "-q",
-                "--fail",
-                "--silent",
-                "--location",
-                "--proto",
-                "=https",
-            ])
-            .args(["--proto-redir", "=https", "--max-redirs", "3", "--max-time"])
-            .arg(seconds.to_string())
-            .args(["--connect-timeout", "5", "--max-filesize"])
-            .arg(max_bytes.to_string())
-            .arg(format!("{RELEASES}/{release_path}"));
-        let status =
-            run_provider_download(command, Duration::from_secs(seconds + 1), output, max_bytes)
-                .await
-                .map_err(|error| {
-                    format!("Could not download Claude Code {release_path}: {error}")
-                })?;
-        if !status.success() {
-            return Err(format!(
-                "Could not download Claude Code {release_path} ({status})"
-            ));
-        }
-        Ok(())
+        fetch(
+            &self.curl,
+            &format!("{RELEASES}/{release_path}"),
+            output,
+            max_bytes,
+            seconds,
+            true,
+        )
+        .await
+        .map_err(|error| format!("Could not download Claude Code {release_path}: {error}"))
     }
+}
+
+pub(super) async fn fetch(
+    curl: &Path,
+    url: &str,
+    output: &Path,
+    max_bytes: u64,
+    seconds: u64,
+    redirects: bool,
+) -> Result<(), String> {
+    let mut command = Command::new(curl);
+    command.args(["-q", "--fail", "--silent", "--proto", "=https"]);
+    if redirects {
+        command.args(["--location", "--proto-redir", "=https", "--max-redirs", "3"]);
+    }
+    command
+        .args(["--max-time"])
+        .arg(seconds.to_string())
+        .args(["--connect-timeout", "5", "--max-filesize"])
+        .arg(max_bytes.to_string())
+        .arg(url);
+    let status =
+        run_provider_download(command, Duration::from_secs(seconds + 1), output, max_bytes).await?;
+    if !status.success() {
+        return Err(format!("Download exited with {status}"));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_file(file: &Path, size: u64, checksum: &str) -> io::Result<bool> {
+    let mut file = File::open(file)?;
+    if file.metadata()?.len() != size {
+        return Ok(false);
+    }
+    let mut digest = Sha256::new();
+    let found = io::copy(&mut file, &mut digest)?;
+    Ok(found == size && format!("{:x}", digest.finalize()).eq_ignore_ascii_case(checksum))
 }
 
 #[derive(Deserialize)]
@@ -170,7 +190,7 @@ fn artifact(path: &Path, version: &Version, target: &str) -> Result<Artifact, St
     let manifest: Manifest =
         serde_json::from_reader(File::open(path).map_err(|error| error.to_string())?)
             .map_err(|_| "Invalid Claude Code release manifest")?;
-    if parse_version(&manifest.version)? != *version {
+    if Method::Claude.parse_version(&manifest.version)? != *version {
         return Err("Claude Code release manifest names a different version".into());
     }
     let entry = manifest
@@ -191,19 +211,7 @@ fn artifact(path: &Path, version: &Version, target: &str) -> Result<Artifact, St
 
 impl Artifact {
     pub(super) fn verify(&self, binary: &Path) -> Result<(), String> {
-        let check = || -> io::Result<_> {
-            let mut file = File::open(binary)?;
-            if file.metadata()?.len() != self.size {
-                return Ok(None);
-            }
-            let mut digest = Sha256::new();
-            let size = io::copy(&mut file, &mut digest)?;
-            Ok(Some((size, format!("{:x}", digest.finalize()))))
-        };
-        let found = check().map_err(|error| error.to_string())?;
-        if !found.is_some_and(|(size, checksum)| {
-            size == self.size && checksum.eq_ignore_ascii_case(&self.checksum)
-        }) {
+        if !verify_file(binary, self.size, &self.checksum).map_err(|error| error.to_string())? {
             return Err("Claude Code download does not match its signed manifest".into());
         }
         Ok(())

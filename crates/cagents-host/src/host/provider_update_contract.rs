@@ -124,12 +124,29 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         https://downloads.claude.ai/claude-code-releases/*)
             request=${1#https://downloads.claude.ai/claude-code-releases/} ;;
+        https://build.stencil.so/api/products/omp/latest/linux-x86_64\?channel=stable)
+            request=omp.json ;;
+        https://dl.stencil.so/omp)
+            request=omp ;;
     esac
     shift
 done
 releases="$HOME/../releases"
 case "$request" in
     latest|stable|*/manifest.json|*/manifest.json.sig) ;;
+    omp.json)
+        : > "$releases/omp-metadata-read" ;;
+    omp)
+        : > "$releases/omp-binary-read"
+        if [ -f "$releases/block-omp" ]; then
+            : > "$releases/omp-downloading"
+            attempts=0
+            while [ ! -f "$releases/omp-proceed" ] && [ "$attempts" -lt 200 ]; do
+                /bin/sleep 0.05
+                attempts=$((attempts + 1))
+            done
+            test -f "$releases/omp-proceed"
+        fi ;;
     2.0.0/linux-*/claude)
         : > "$releases/downloading"
         attempts=0
@@ -255,6 +272,12 @@ impl Fixture {
         if self.path("use-managed-bin").is_file() {
             paths.push(self.install().join("bin"));
         }
+        if self.path("use-managed-omp").is_file() {
+            paths.push(self.install().with_file_name("omp").join("bin"));
+        }
+        if self.path("use-omp-pin").is_file() {
+            paths.push(self.path("pin"));
+        }
         paths.extend([self.path("bin"), "/usr/bin".into(), "/bin".into()]);
         variables.push(("PATH", std::env::join_paths(paths).unwrap()));
         variables
@@ -323,7 +346,11 @@ impl Fixture {
     }
 
     fn storage(&self, clean: bool) -> Result<ProviderStorage, Value> {
-        let mut args = vec!["storage", "claude"];
+        self.provider_storage("claude", clean)
+    }
+
+    fn provider_storage(&self, provider: &str, clean: bool) -> Result<ProviderStorage, Value> {
+        let mut args = vec!["storage", provider];
         if clean {
             args.push("--clean");
         }
@@ -362,11 +389,15 @@ impl Fixture {
     }
 
     fn maintain(&self, operation: Operation) -> ProviderStatus {
+        self.maintain_provider(operation, "claude")
+    }
+
+    fn maintain_provider(&self, operation: Operation, provider: &str) -> ProviderStatus {
         let operation = match operation {
             Operation::Manage => "manage",
             Operation::Update => "update",
         };
-        let output = self.cli(&[operation, "claude"]);
+        let output = self.cli(&[operation, provider]);
         let response: Value = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&output.stderr)));
         let status: ProviderStatus =
@@ -382,11 +413,15 @@ impl Fixture {
     }
 
     fn status(&self) -> ProviderStatus {
+        self.provider_status(Provider::Claude)
+    }
+
+    fn provider_status(&self, provider: Provider) -> ProviderStatus {
         self.observer()
             .provider_status()
             .unwrap()
             .into_iter()
-            .find(|status| status.provider == Provider::Claude)
+            .find(|status| status.provider == provider)
             .unwrap()
     }
 
@@ -880,4 +915,263 @@ fn cleanup_keeps_saved_recipes_launches_and_external_pins_at_capacity() {
         Some(Updated)
     );
     assert!(fixture.path("releases/4.0.0/claude.downloaded").exists());
+}
+
+#[cfg(target_arch = "x86_64")]
+mod omp {
+    use super::*;
+    use ProviderUpdateResult::{Deferred, Failed, Skipped, Updated};
+
+    const BINARY: &str = r#"
+case "$1" in
+    --version) echo "omp/$version" ;;
+    hold)
+        cache="$PI_NATIVES_DIR/$version"
+        /bin/mkdir -p "$cache"
+        echo "$version" > "$cache/resource"
+        : > "$2"
+        read -r proceed
+        test "$proceed" = proceed
+        test -r "$0"
+        /bin/cp "$cache/resource" "$2.pending"
+        /bin/mv "$2.pending" "$2.finished" ;;
+    *) exit 92 ;;
+esac
+"#;
+
+    impl Fixture {
+        fn omp_install(&self) -> PathBuf {
+            self.install().with_file_name("omp")
+        }
+
+        fn expose_omp(&self, version: &str) -> PathBuf {
+            let binary = format!("#!/bin/sh\nset -eu\nversion={version}\n{BINARY}");
+            let path = self.path("releases/omp");
+            fs::write(&path, &binary).unwrap();
+            let metadata = json!({
+                "build": {"product": "omp", "version": version, "channel": "stable"},
+                "file": {
+                    "name": "omp-linux-x64", "platform": "linux", "arch": "x86_64",
+                    "size": binary.len(), "sha256": format!("{:x}", Sha256::digest(binary)),
+                },
+                "download": "https://dl.stencil.so/omp",
+            });
+            fs::write(self.path("releases/omp.json"), metadata.to_string()).unwrap();
+            path
+        }
+
+        fn omp_config(&self, content: &str) {
+            let config = self.path("home/.omp/agent/config.yml");
+            fs::create_dir_all(config.parent().unwrap()).unwrap();
+            fs::write(config, content).unwrap();
+        }
+
+        fn hold_omp(&self, name: &str) -> OwnedChild {
+            let ready = self.path(name);
+            let child = OwnedChild(
+                Command::new(self.omp_install().join("bin/omp"))
+                    .env_clear()
+                    .envs(self.environment())
+                    .arg("hold")
+                    .arg(&ready)
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            until(|| ready.is_file(), "external OMP launch");
+            child
+        }
+
+        fn assert_omp_receipt(&self, name: &str, version: &str) {
+            let receipt = self.path(&format!("{name}.finished"));
+            until(|| receipt.is_file(), "OMP resources after activation");
+            assert_eq!(fs::read_to_string(receipt).unwrap().trim_end(), version);
+            assert!(
+                self.omp_install()
+                    .join(format!("native-cache/{version}/{version}/resource"))
+                    .is_file()
+            );
+        }
+    }
+
+    #[test]
+    fn publication_retains_live_launches_resources_and_pins() {
+        if !enter_daemon_contract() {
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.expose_omp("19.3.0");
+        let original = fs::read(fixture.path("bin/omp")).unwrap();
+        let daemon = fixture.start();
+        let update = || fixture.maintain_provider(Operation::Update, "omp");
+        let manage = || fixture.maintain_provider(Operation::Manage, "omp");
+        assert_eq!(update().last_result, Some(Skipped));
+        assert!(!fixture.omp_install().exists());
+        let metadata_read = fixture.path("releases/omp-metadata-read");
+        assert!(!metadata_read.exists());
+        fixture.omp_config("update: {channel: canary}\n");
+        assert_eq!(manage().last_result, Some(Skipped));
+        assert!(!metadata_read.exists());
+
+        fixture.omp_config("update: {auto: false, channel: stable}\n");
+        let enrolled = manage();
+        assert_eq!(enrolled.last_result, Some(Updated), "{enrolled:?}");
+        assert_eq!(
+            enrolled.install_method,
+            ProviderInstallMethod::CagentsManaged
+        );
+        assert_eq!(
+            fixture.provider_status(Provider::Omp).version.as_deref(),
+            Some("0.1.0")
+        );
+        let first = enrolled.resolved_executable.unwrap();
+        let selected = fixture.omp_install().join("bin/.omp-executable");
+        let active = || fs::read_link(&selected).unwrap();
+        let mut old = fixture.hold_omp("external-omp");
+
+        let stage = fixture.omp_install().join(".stage-AbCd12");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("omp"), b"interrupted download").unwrap();
+        symlink(&first, stage.join("previous-selection")).unwrap();
+        fs::write(fixture.path("use-managed-omp"), "").unwrap();
+        drop(daemon);
+
+        let broken = fixture.expose_omp("19.4.0");
+        fs::write(broken, b"not the advertised artifact").unwrap();
+        let daemon = fixture.start();
+        assert_eq!(update().last_result, Some(Failed));
+        assert!(!stage.exists());
+        assert_eq!(active(), first);
+
+        let candidate = fixture.expose_omp("19.4.0");
+        let ready = fixture.path("hosted-omp");
+        let recipe = LaunchRecipe {
+            program: fixture
+                .omp_install()
+                .join("bin/omp")
+                .to_str()
+                .unwrap()
+                .into(),
+            arguments: vec!["hold".into(), ready.to_str().unwrap().into()],
+            working_directory: fixture.0.path().into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        let terminal = TerminalDescriptor::relaunchable(TerminalId::new(), recipe, None).session;
+        let mut client = fixture.observer();
+        fs::write(fixture.path("releases/block-omp"), "").unwrap();
+        thread::scope(|scope| {
+            let checking = scope.spawn(update);
+            until(
+                || fixture.path("releases/omp-downloading").is_file(),
+                "OMP release download",
+            );
+            client
+                .spawn(terminal.clone(), TerminalSpawnOptions::default())
+                .unwrap();
+            until(|| ready.is_file(), "daemon terminal during OMP download");
+            fixture.omp_config("update: {channel: canary}\n");
+            fs::write(fixture.path("releases/omp-proceed"), "").unwrap();
+            let refused = checking.join().unwrap();
+            assert_eq!(refused.last_result, Some(Deferred), "{refused:?}");
+            assert_eq!(active(), first);
+        });
+
+        // A stopped publication can leave a complete executable addressable
+        // before the selection changes. Retry must verify and reuse its inode.
+        let retained = first.with_file_name("19.4.0");
+        fs::copy(candidate, &retained).unwrap();
+        fs::set_permissions(&retained, fs::Permissions::from_mode(0o500)).unwrap();
+        let inode = fs::metadata(&retained).unwrap().ino();
+        let binary_read = fixture.path("releases/omp-binary-read");
+        fs::remove_file(&binary_read).unwrap();
+        fixture.omp_config("update: {auto: false, channel: stable}\n");
+        let updated = update();
+        assert_eq!(updated.last_result, Some(Updated), "{updated:?}");
+        assert_eq!(active(), retained);
+        assert_eq!(fs::metadata(retained).unwrap().ino(), inode);
+        assert!(!binary_read.exists());
+        let storage = fixture.provider_storage("omp", false).unwrap();
+        assert_eq!(
+            storage
+                .published
+                .iter()
+                .map(|version| (version.version.as_str(), version.selected))
+                .collect::<Vec<_>>(),
+            [("19.3.0", false), ("19.4.0", true)]
+        );
+
+        let mut fresh = fixture.hold_omp("fresh-omp");
+        for (child, name, version) in [
+            (&mut old, "external-omp", "19.3.0"),
+            (&mut fresh, "fresh-omp", "19.4.0"),
+        ] {
+            child
+                .0
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"proceed\n")
+                .unwrap();
+            fixture.assert_omp_receipt(name, version);
+            assert!(child.0.wait().unwrap().success());
+        }
+        client.write(terminal.id, b"proceed\n".to_vec()).unwrap();
+        fixture.assert_omp_receipt("hosted-omp", "19.3.0");
+
+        drop(daemon);
+        fs::remove_file(fixture.path("use-managed-omp")).unwrap();
+        fs::create_dir(fixture.path("pin")).unwrap();
+        symlink(&first, fixture.path("pin/omp")).unwrap();
+        fs::write(fixture.path("use-omp-pin"), "").unwrap();
+        let _daemon = fixture.start();
+        let pinned = update();
+        assert_eq!(pinned.last_result, Some(Skipped));
+        assert_eq!(pinned.version.as_deref(), Some("19.3.0"));
+        assert_eq!(active(), updated.resolved_executable.unwrap());
+        assert_eq!(fs::read(fixture.path("bin/omp")).unwrap(), original);
+    }
+
+    #[test]
+    fn scheduled_maintenance_requires_the_provider_opt_in() {
+        if !enter_daemon_contract() {
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.expose_omp("19.3.0");
+        let daemon = fixture.start();
+        assert_eq!(
+            fixture
+                .maintain_provider(Operation::Manage, "omp")
+                .last_result,
+            Some(Updated)
+        );
+        drop(daemon);
+
+        fixture.expose_omp("19.4.0");
+        fs::remove_file(fixture.path("releases/omp-metadata-read")).unwrap();
+        fs::write(fixture.path("use-managed-omp"), "").unwrap();
+        fs::remove_file(
+            fixture
+                .path("config")
+                .join(STORAGE_NAME)
+                .join("settings.toml"),
+        )
+        .unwrap();
+        fixture.omp_config("update: {auto: false, channel: stable}\n");
+        let daemon = fixture.start();
+        until(
+            || fixture.provider_status(Provider::Omp).last_result == Some(Skipped),
+            "Oh My Pi automatic opt-out",
+        );
+        assert!(!fixture.path("releases/omp-metadata-read").exists());
+        drop(daemon);
+
+        fixture.omp_config("update: {auto: true, channel: stable}\n");
+        let _daemon = fixture.start();
+        until(
+            || fixture.provider_status(Provider::Omp).version.as_deref() == Some("19.4.0"),
+            "Oh My Pi automatic activation",
+        );
+    }
 }

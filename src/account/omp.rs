@@ -5,8 +5,8 @@
 //! `codex` do, but it records every limit it observes - per service, account
 //! and limit - in the `usage_history` table of its agent database, updating a
 //! series' latest row in place while the figure holds. cagents reads that
-//! table and nothing else there: the same database keeps Omp's logins, which
-//! belong to Omp alone.
+//! table for usage. Managed updates can check for unmigrated settings rows.
+//! The same database keeps Omp's logins, which belong to Omp alone.
 //!
 //! The rows become one [`Brokered`] account per service login, with the
 //! latest figure of each of its limits. A record written by another version
@@ -378,6 +378,9 @@ pub fn database(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf>
     root.is_absolute().then(|| root.join("agent.db"))
 }
 
+#[cfg(feature = "host")]
+pub(crate) use reader::has_legacy_settings;
+
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use reader::{History, read};
 
@@ -500,17 +503,54 @@ mod reader {
         Ok(Some(rows))
     }
 
-    fn open(path: &Path) -> rusqlite::Result<Connection> {
-        let side = |suffix: &str| {
-            let mut name = path.as_os_str().to_owned();
-            name.push(suffix);
-            Path::new(&name).exists()
+    #[cfg(feature = "host")]
+    pub(crate) fn has_legacy_settings(path: &Path) -> Result<bool, String> {
+        let describe = || {
+            format!(
+                "Cannot verify legacy Oh My Pi settings at {}",
+                path.display()
+            )
         };
+        match path.metadata() {
+            Ok(metadata) if metadata.is_file() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            _ => return Err(describe()),
+        }
+        // Usage can report a snapshot that omits a detached WAL. Update
+        // policy needs to account for all persisted settings.
+        if exists_side(path, "-wal") && !exists_side(path, "-shm") {
+            return Err(describe());
+        }
+        let connection = open(path).map_err(|_| describe())?;
+        let has_table = connection
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'settings')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|_| describe())?;
+        if !has_table {
+            return Ok(false);
+        }
+        connection
+            .query_row("SELECT EXISTS (SELECT 1 FROM settings)", [], |row| {
+                row.get(0)
+            })
+            .map_err(|_| describe())
+    }
+
+    fn exists_side(path: &Path, suffix: &str) -> bool {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        Path::new(&name).exists()
+    }
+
+    fn open(path: &Path) -> rusqlite::Result<Connection> {
         // A log without its index is one a crash or a hand left behind.
         // Reading through it would take an index a read-only connection may
         // not create, so the database is read as it stands, short of what
         // only that log holds, which the next read after Omp's own picks up.
-        let live = side("-wal") && side("-shm");
+        let live = exists_side(path, "-wal") && exists_side(path, "-shm");
         let mut uri = String::from("file:");
         uri.push_str(&encode(path));
         // Its index is only read, never made or marked: SQLite keeps what

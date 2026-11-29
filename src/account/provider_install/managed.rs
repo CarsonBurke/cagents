@@ -1,16 +1,16 @@
-//! Filesystem custody for this instance's managed Claude Code installation.
+//! Filesystem custody for this instance's managed provider installations.
 
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io,
+    io::{self, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
 #[cfg(feature = "host")]
 use std::{
-    io::{Read, Write},
+    io::Write,
     os::unix::fs::{PermissionsExt, symlink},
 };
 
@@ -19,17 +19,74 @@ use semver::Version;
 #[cfg(feature = "host")]
 use super::{ProviderInstallMethod, ProviderStatus, ProviderUpdateResult};
 use super::{ProviderStorage, PublishedProviderVersion};
-#[cfg(feature = "host")]
-use crate::agent::Provider;
-use crate::{instance::OwnedLock, secure_file};
+use crate::{agent::Provider, instance::OwnedLock, secure_file};
 
 #[cfg(feature = "host")]
-const ENTRY: &[u8] = b"#!/bin/sh\n\
+const CLAUDE_ENTRY: &[u8] = b"#!/bin/sh\n\
     target=$(/usr/bin/readlink -- \"${0%/*}/.claude-executable\") || exit 1\n\
     DISABLE_UPDATES=1 exec \"$target\" \"$@\"\n";
 
+#[cfg(feature = "host")]
+const OMP_ENTRY: &[u8] = b"#!/bin/sh\n\
+    target=$(/usr/bin/readlink -- \"${0%/*}/.omp-executable\") || exit 1\n\
+    root=\"${target%/versions/*}\"\n\
+    version=\"${target##*/}\"\n\
+    PI_NATIVES_DIR=\"$root/native-cache/$version\" exec \"$target\" \"$@\"\n";
+
+const OMP_MANAGER: &[u8] = br#"{"manager":"cagents","name":"Cagents"}"#;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Claude,
+    Omp,
+}
+
+impl Method {
+    pub const ALL: [Self; 2] = [Self::Claude, Self::Omp];
+
+    pub fn for_provider(provider: Provider) -> Option<Self> {
+        match provider {
+            Provider::Claude => Some(Self::Claude),
+            Provider::Omp => Some(Self::Omp),
+            _ => None,
+        }
+    }
+
+    pub fn provider(self) -> Provider {
+        match self {
+            Self::Claude => Provider::Claude,
+            Self::Omp => Provider::Omp,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Omp => "Oh My Pi",
+        }
+    }
+
+    pub fn parse_version(self, value: &str) -> Result<Version, String> {
+        let invalid = || format!("Expected a numbered, stable {} release", self.name());
+        let version = Version::parse(value).map_err(|_| invalid())?;
+        if value.len() > 64 || !version.pre.is_empty() || !version.build.is_empty() {
+            return Err(invalid());
+        }
+        Ok(version)
+    }
+
+    #[cfg(feature = "host")]
+    fn entry(self) -> &'static [u8] {
+        match self {
+            Self::Claude => CLAUDE_ENTRY,
+            Self::Omp => OMP_ENTRY,
+        }
+    }
+}
+
 pub struct Install {
     pub root: PathBuf,
+    pub method: Method,
 }
 
 /// A verified candidate whose stable name has not been created by this check.
@@ -37,17 +94,18 @@ pub struct Install {
 pub struct Candidate {
     pub path: PathBuf,
     staged: Option<PathBuf>,
+    version_directory: bool,
 }
 
 #[cfg(feature = "host")]
 impl Candidate {
     fn publish(&self) -> io::Result<()> {
         let release = self.path.parent().unwrap();
-        if self.staged.is_some() {
+        if self.version_directory && self.staged.is_some() {
             secure_file::prepare_private_directory(release)?;
         }
-        let directory = File::open(release)?;
         File::open(release.parent().unwrap())?.sync_all()?;
+        let directory = File::open(release)?;
         if let Some(staged) = &self.staged {
             // A direct launch or pin can acquire this name as soon as the
             // link exists, even if the selector never comes to point at it.
@@ -58,14 +116,21 @@ impl Candidate {
 }
 
 impl Install {
-    pub fn discover() -> Option<Self> {
+    pub fn discover(method: Method) -> Option<Self> {
         crate::instance::project_dirs().map(|dirs| Self {
-            root: dirs.data_dir().join("provider-clis").join("claude"),
+            root: dirs
+                .data_dir()
+                .join("provider-clis")
+                .join(method.provider().executable()),
+            method,
         })
     }
 
     fn selection(&self) -> PathBuf {
-        self.root.join("bin/.claude-executable")
+        self.root.join("bin").join(match self.method {
+            Method::Claude => ".claude-executable",
+            Method::Omp => ".omp-executable",
+        })
     }
 
     fn versions(&self) -> PathBuf {
@@ -86,20 +151,56 @@ impl Install {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let Some(version) = target
-            .parent()
-            .filter(|parent| parent.parent() == Some(self.versions().as_path()))
-            .and_then(Path::file_name)
-            .and_then(OsStr::to_str)
-        else {
-            return Err(io::Error::other("Invalid managed Claude Code selection"));
-        };
-        if target.file_name() != Some(OsStr::new("claude")) || parse_version(version).is_err() {
-            return Err(io::Error::other("Invalid managed Claude Code selection"));
+        self.selected_version(&target).map_err(io::Error::other)?;
+        if self.method == Method::Claude {
+            secure_file::validate_owned_directory(target.parent().unwrap())?;
         }
-        secure_file::validate_owned_directory(target.parent().unwrap())?;
+        self.validate_manager()?;
         owned_executable(&target)?;
         Ok(Some(target))
+    }
+
+    pub fn selected_version(&self, target: &Path) -> Result<Version, String> {
+        let version = match self.method {
+            Method::Claude if target.file_name() == Some(OsStr::new("claude")) => target.parent(),
+            Method::Claude => None,
+            // OMP recognizes manager.json two levels above its resolved executable.
+            Method::Omp => Some(target),
+        };
+        let name = version
+            .filter(|path| path.parent() == Some(self.versions().as_path()))
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| format!("Invalid managed {} selection", self.method.name()))?;
+        let version = self.method.parse_version(name)?;
+        if self.version_path(&version) != target {
+            return Err(format!("Invalid managed {} selection", self.method.name()));
+        }
+        Ok(version)
+    }
+
+    fn version_path(&self, version: &Version) -> PathBuf {
+        let path = self.versions().join(version.to_string());
+        match self.method {
+            Method::Claude => path.join("claude"),
+            Method::Omp => path,
+        }
+    }
+
+    fn validate_manager(&self) -> io::Result<()> {
+        if self.method == Method::Omp {
+            let file =
+                secure_file::open_existing_private_file_readonly(&self.root.join("manager.json"))?;
+            let mut contents = Vec::with_capacity(OMP_MANAGER.len() + 1);
+            file.take(OMP_MANAGER.len() as u64 + 1)
+                .read_to_end(&mut contents)?;
+            if contents != OMP_MANAGER {
+                return Err(io::Error::other(
+                    "The Oh My Pi installation's manager marker was replaced",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Inspect storage without starting the daemon. Cleanup is serialized
@@ -200,13 +301,14 @@ impl Install {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         }
-        let release = versions.join(version.to_string());
-        match secure_file::validate_owned_directory(&release) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let binary = self.version_path(version);
+        if self.method == Method::Claude {
+            match secure_file::validate_owned_directory(binary.parent().unwrap()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            }
         }
-        let binary = release.join("claude");
         match owned_executable(&binary) {
             Ok(metadata) => Ok(Some((binary, metadata.len()))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -223,7 +325,10 @@ impl Install {
         for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
-            let Some(version) = name.to_str().and_then(|name| parse_version(name).ok()) else {
+            let Some(version) = name
+                .to_str()
+                .and_then(|name| self.method.parse_version(name).ok())
+            else {
                 continue;
             };
             // Old daemons could leave an empty version directory if stopped
@@ -246,7 +351,9 @@ impl Install {
 #[cfg(feature = "host")]
 impl Install {
     pub fn launcher(&self) -> PathBuf {
-        self.root.join("bin/claude")
+        self.root
+            .join("bin")
+            .join(self.method.provider().executable())
     }
 
     pub fn selected(&self, executable: Option<&Path>) -> bool {
@@ -263,34 +370,53 @@ impl Install {
             .tempdir_in(&self.root)
     }
 
-    fn version_dir(&self, version: &Version) -> PathBuf {
-        self.versions().join(version.to_string())
-    }
-
     pub fn prepare_candidate(
         &self,
         version: &Version,
         staged: Option<PathBuf>,
     ) -> io::Result<Candidate> {
         secure_file::prepare_private_directory(&self.versions())?;
-        let path = self.version_dir(version).join("claude");
+        let path = self.version_path(version);
         if let Some(verified) = &staged {
             File::open(verified)?.sync_all()?;
         }
-        Ok(Candidate { path, staged })
+        Ok(Candidate {
+            path,
+            staged,
+            version_directory: self.method == Method::Claude,
+        })
     }
 
     pub fn validate_launcher(&self) -> io::Result<()> {
         let launcher = self.launcher();
         owned_executable(&launcher)?;
-        let mut contents = Vec::with_capacity(ENTRY.len() + 1);
+        let entry = self.method.entry();
+        let mut contents = Vec::with_capacity(entry.len() + 1);
         File::open(launcher)?
-            .take(ENTRY.len() as u64 + 1)
+            .take(entry.len() as u64 + 1)
             .read_to_end(&mut contents)?;
-        if contents != ENTRY {
-            return Err(io::Error::other(
-                "The managed Claude Code launcher was replaced",
-            ));
+        if contents != entry {
+            return Err(io::Error::other(format!(
+                "The managed {} launcher was replaced",
+                self.method.name()
+            )));
+        }
+        self.validate_manager()
+    }
+
+    fn prepare_manager(&self, stage: &Path) -> io::Result<()> {
+        if self.method == Method::Omp {
+            match self.validate_manager() {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let mut marker = tempfile::NamedTempFile::new_in(stage)?;
+                    marker.write_all(OMP_MANAGER)?;
+                    marker.as_file().sync_all()?;
+                    marker.persist_noclobber(self.root.join("manager.json"))?;
+                    File::open(&self.root)?.sync_all()?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -310,9 +436,10 @@ impl Install {
             Err(error) if error.kind() == io::ErrorKind::NotFound => true,
             Err(error) => return Err(error),
         };
+        self.prepare_manager(stage)?;
         let pending_launcher = stage.join("launcher");
         if create_launcher {
-            fs::write(&pending_launcher, ENTRY)?;
+            fs::write(&pending_launcher, self.method.entry())?;
             fs::set_permissions(&pending_launcher, fs::Permissions::from_mode(0o500))?;
             File::open(&pending_launcher)?.sync_all()?;
         }
@@ -357,7 +484,8 @@ impl Install {
             return Err(match rollback {
                 Ok(()) => error,
                 Err(rollback) => io::Error::other(format!(
-                    "Could not activate Claude Code ({error}) or restore the prior selection ({rollback})"
+                    "Could not activate {} ({error}) or restore the prior selection ({rollback})",
+                    self.method.name()
                 )),
             });
         }
@@ -366,7 +494,7 @@ impl Install {
 
     pub fn status(&self, binary: PathBuf) -> ProviderStatus {
         ProviderStatus {
-            provider: Provider::Claude,
+            provider: self.method.provider(),
             executable: Some(self.launcher()),
             resolved_executable: Some(binary),
             version: None,
@@ -425,14 +553,6 @@ pub fn storage_limit_bytes() -> io::Result<u64> {
     Ok(u64::from(limit_mib) * 1024 * 1024)
 }
 
-pub fn parse_version(value: &str) -> Result<Version, String> {
-    let version = Version::parse(value).map_err(|_| "Invalid Claude Code release version")?;
-    if value.len() > 64 || !version.pre.is_empty() || !version.build.is_empty() {
-        return Err("Expected a numbered, stable Claude Code release".into());
-    }
-    Ok(version)
-}
-
 fn read_owned_directory(path: &Path) -> io::Result<Option<fs::ReadDir>> {
     secure_file::reject_symlink_components(path)?;
     match secure_file::validate_owned_directory(path) {
@@ -455,7 +575,7 @@ fn owned_executable(path: &Path) -> io::Result<fs::Metadata> {
         || metadata.len() == 0
     {
         return Err(io::Error::other(
-            "Expected an owned, read-only Claude Code executable",
+            "Expected an owned, read-only managed provider executable",
         ));
     }
     Ok(metadata)
@@ -486,6 +606,7 @@ mod tests {
         let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let install = Install {
             root: root.path().join("managed space"),
+            method: Method::Claude,
         };
         let lock = install.lock().unwrap();
         assert_eq!(
@@ -538,6 +659,7 @@ mod tests {
         let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let install = Install {
             root: root.path().join("managed"),
+            method: Method::Claude,
         };
         let _lock = install.lock().unwrap();
         let external = root.path().join("external/1.0.0");
@@ -554,6 +676,7 @@ mod tests {
         let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let install = Install {
             root: root.path().join("managed"),
+            method: Method::Claude,
         };
         let lock = install.lock().unwrap();
         let stage = install.stage().unwrap();
