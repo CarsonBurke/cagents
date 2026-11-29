@@ -352,6 +352,7 @@ pub fn reopen(id: &str) -> Result<Option<String>, UpdateError> {
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
+    use crate::test_fixture::isolated_case::isolated_fixture_case;
 
     fn candidate(script: &str) -> File {
         let mut file = tempfile::tempfile().unwrap();
@@ -376,6 +377,15 @@ mod tests {
 
     #[test]
     fn first_frame_proof_requires_a_successful_exit_and_the_exact_receipt() {
+        // probe writes its own executable before running it. An unrelated
+        // libtest fork can retain the writable descriptor until that child
+        // execs and cause ETXTBSY when probe launches the copy.
+        if isolated_fixture_case(concat!(
+            module_path!(),
+            "::first_frame_proof_requires_a_successful_exit_and_the_exact_receipt"
+        )) {
+            return;
+        }
         let state = tempfile::tempdir().unwrap();
         let timeout = Duration::from_secs(3);
         let cancellation = CancellationToken::new();
@@ -386,22 +396,24 @@ mod tests {
             ("printf 'first-frame-v1\\n'; exit 1", false),
             ("printf 'first-frame-v1\\n'", true),
         ] {
-            assert_eq!(
-                probe(
-                    state.path(),
-                    || Ok(candidate(script)),
-                    &cancellation,
-                    timeout
-                )
-                .is_ok(),
-                success,
-                "{script}"
+            let result = probe(
+                state.path(),
+                || Ok(candidate(script)),
+                &cancellation,
+                timeout,
             );
+            assert_eq!(result.is_ok(), success, "{script}: {result:?}");
         }
     }
 
     #[test]
     fn the_probe_has_private_data_and_no_launcher_or_provider_on_its_path() {
+        if isolated_fixture_case(concat!(
+            module_path!(),
+            "::the_probe_has_private_data_and_no_launcher_or_provider_on_its_path"
+        )) {
+            return;
+        }
         let script = r#"
 set -eu
 test "$1" = --internal-first-frame-probe
@@ -430,6 +442,12 @@ printf 'first-frame-v1\n'
 
     #[test]
     fn timeout_is_a_failed_startup_check_even_if_the_child_printed_a_receipt() {
+        if isolated_fixture_case(concat!(
+            module_path!(),
+            "::timeout_is_a_failed_startup_check_even_if_the_child_printed_a_receipt"
+        )) {
+            return;
+        }
         let state = tempfile::tempdir().unwrap();
         let result = probe(
             state.path(),
@@ -437,11 +455,23 @@ printf 'first-frame-v1\n'
             &CancellationToken::new(),
             Duration::from_millis(100),
         );
-        assert!(matches!(result, Err(UpdateError::Timeout(_))));
+        assert!(
+            matches!(
+                result,
+                Err(UpdateError::Timeout("native window startup check"))
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]
     fn headless_updates_skip_the_check_and_failures_keep_windows_uncommitted() {
+        if isolated_fixture_case(concat!(
+            module_path!(),
+            "::headless_updates_skip_the_check_and_failures_keep_windows_uncommitted"
+        )) {
+            return;
+        }
         let state = tempfile::tempdir().unwrap();
         let mut job = job();
         let cancellation = CancellationToken::new();
