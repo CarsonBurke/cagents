@@ -2565,8 +2565,15 @@ impl ArchivedWorktreePr {
 #[derive(Debug, Clone, Default)]
 pub struct ArchivedPrRefresh {
     associations: Vec<ArchivedWorktreePr>,
-    /// The source and branch of each lookup that returned no usable answer.
-    unanswered: HashMap<crate::model::WorktreeId, (GitHubRepoKey, String)>,
+    unanswered: HashMap<crate::model::WorktreeId, ArchivedPrLookup>,
+}
+
+/// The exact checkout query that returned no usable answer.
+#[derive(Debug, Clone)]
+struct ArchivedPrLookup {
+    source: GitHubRepoKey,
+    branch: String,
+    head: String,
 }
 
 /// Resolve branches missing from the recent PR page within their source
@@ -2704,7 +2711,14 @@ fn attached_worktree_pull_requests(
                                     .unwrap_or_else(|p| p.into_inner())
                                     .unanswered
                                     .extend(ids.iter().map(|&id| {
-                                        (id, (head_repository.clone(), branch.clone()))
+                                        (
+                                            id,
+                                            ArchivedPrLookup {
+                                                source: head_repository.clone(),
+                                                branch: branch.clone(),
+                                                head: oid.clone(),
+                                            },
+                                        )
                                     }));
                                 continue;
                             }
@@ -19240,13 +19254,17 @@ impl Cagents {
                         .projects
                         .iter_mut()
                         .find(|project| project.id == project_id)
-                    && self.refresh_ui.git.remember_initial_archived(
+                    && let Some(initial) = self.refresh_ui.git.remember_initial_archived(
                         project_id, generation, &archived,
                     )
                 {
+                    let archived = initial.associations;
                     let worktrees = worktrees
                         .into_iter()
                         .filter(|(record, _)| {
+                            if initial.unanswered_only && !archived.iter().any(|pr| pr.worktree == record.id) {
+                                return false;
+                            }
                             let Some(original) = expected.get(&record.id) else {
                                 return false;
                             };
@@ -19266,9 +19284,10 @@ impl Cagents {
                         })
                         .collect::<Vec<_>>();
                     apply_attached_worktree_prs(project, &worktrees, &archived);
+                    let recent = if initial.unanswered_only { &[] } else { recent.as_slice() };
                     return Task::batch([
                         self.cleanup_merged_worktree_task(
-                            project_id, Some(&worktrees), &recent, &archived,
+                            project_id, Some(&worktrees), recent, &archived,
                         ),
                         self.start_git_reads(),
                     ]);
