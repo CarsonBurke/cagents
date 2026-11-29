@@ -1470,6 +1470,7 @@ dependencies = [
  "postcard",
  "pulldown-cmark",
  "raw-window-handle",
+ "regex",
  "rusqlite",
  "rustls",
  "rustls-platform-verifier",

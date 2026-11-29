@@ -10238,7 +10238,8 @@ impl Cagents {
         let email = restored
             .registry
             .find(restorable.key)
-            .and_then(|account| account.email.clone());
+            .and_then(|account| account.email.as_deref())
+            .map(|email| self.account_ui.display_address(email).into_owned());
         self.account_ui.set_registry(restored.registry);
         let Some(CardKind::Chat(source)) = self.card_state(card).map(|state| &state.kind) else {
             return Task::none();

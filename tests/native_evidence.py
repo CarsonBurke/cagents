@@ -1362,6 +1362,29 @@ class Evidence(unittest.TestCase):
         self.assertIn("WAYLAND_DISPLAY=evidence\n", runner)
         self.assertIn(f"CARGO_HOME={self.root}/real-home/.cargo\n", runner)
 
+    def test_account_alias_key_is_private_and_matches_across_sides(self) -> None:
+        self.built("before")
+        self.built("after")
+        self.env["CAGENTS_EVIDENCE_ACCOUNT_KEY"] = "caller-key"
+        key_path = self.task / ".account-alias-key"
+
+        for side in ("before", "after"):
+            self.run_tool("start", side)
+            self.wait_for(lambda: (self.logs / "runner-env").exists(), "runner environment")
+            runner_env = (self.logs / "runner-env").read_text()
+            key = key_path.read_text()
+            self.assertRegex(key, r"^[0-9a-f]{64}$")
+            self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+            self.assertIn(f"CAGENTS_EVIDENCE_ACCOUNT_KEY={key}\n", runner_env)
+            self.assertNotIn("caller-key", runner_env)
+            self.assertNotIn("CAGENTS_EVIDENCE_ACCOUNT_KEY=", self.run_tool("cli", "print-env").stdout)
+            if side == "before":
+                before = key
+            else:
+                self.assertEqual(key, before)
+            self.run_tool("stop")
+            (self.logs / "runner-env").unlink()
+
     def test_ui_fixture_rejects_unsupported_window_arguments(self) -> None:
         self.built()
         executable = self.task / "target-after/dev-runtime/cagents-ui"

@@ -807,6 +807,7 @@ fn link_form<'a>(state: &'a State, provider: Provider, path: &'a str) -> Element
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
             crate::ui_controls::field::text("Absolute path to the provider home", path)
+                .secure(state.address_display.text(path) != path)
                 .id(link_id())
                 .on_input(|value| Message::AccountUi(Action::LinkInput(value)))
                 .on_submit(|_| Message::AccountUi(Action::LinkCommit))
@@ -1218,6 +1219,7 @@ fn account_cell<'a>(
     let name: Element<'a, Message> = match renaming {
         Some((_, draft)) => {
             crate::ui_controls::field::text(state.display_name(account), draft.as_str())
+                .secure(state.address_display.text(draft) != draft.as_str())
                 .id(rename_id())
                 .on_input(|text| Message::AccountUi(Action::RenameInput(text)))
                 .on_submit(|_| Message::AccountUi(Action::RenameCommit))
@@ -1275,14 +1277,16 @@ fn account_cell<'a>(
             probe::cli_name(account.account.provider)
         ));
     } else if let Some(email) = email {
+        let email = state.display_address(email);
         let disputed = account
             .identity
             .as_ref()
-            .and_then(|identity| identity.disputed_by.as_deref());
+            .and_then(|identity| identity.disputed_by.as_deref())
+            .map(|other| state.display_address(other));
         match (email == row_name, disputed) {
             (true, None) => {}
             (true, Some(other)) => subtitle.push(format!("Also recorded as {other}")),
-            (false, None) => subtitle.push(email.to_owned()),
+            (false, None) => subtitle.push(email.into_owned()),
             (false, Some(other)) => subtitle.push(format!("{email}, also recorded as {other}")),
         }
     }
@@ -1294,7 +1298,11 @@ fn account_cell<'a>(
     } else if account.account.is_linked()
         && let Some(home) = account.account.resolved_home()
     {
-        subtitle.push(format!("Existing home · {}", home.display()));
+        let home = home.to_string_lossy();
+        subtitle.push(format!(
+            "Existing home · {}",
+            state.address_display.text(&home)
+        ));
     }
     if renaming.is_some() {
         subtitle =
@@ -1619,13 +1627,8 @@ fn menu<'a>(
             }
         }
         if let Some(accept) = state.reported_login_action(account) {
-            let reported = account
-                .identity
-                .as_ref()
-                .and_then(|identity| identity.email.as_deref())
-                .unwrap_or("reported login");
             items.push(
-                crate::ui_controls::button::secondary(format!("Use {reported} for this account"))
+                crate::ui_controls::button::secondary(state.reported_login_label(account))
                     .on_press(action(accept))
                     .into(),
             );

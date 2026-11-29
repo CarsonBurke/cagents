@@ -280,7 +280,11 @@ fn requested_as(attempt: &Attempt) -> Option<&str> {
         .filter(|email| !email.is_empty())
 }
 
-fn requester_label(attempt: &Attempt, current: Option<&Identity>) -> Option<String> {
+fn requester_label(
+    attempt: &Attempt,
+    current: Option<&Identity>,
+    addresses: AddressDisplay,
+) -> Option<String> {
     let email = requested_as(attempt)?;
     // A person's address can belong to more than one organization's allowance.
     if current
@@ -289,20 +293,31 @@ fn requester_label(attempt: &Attempt, current: Option<&Identity>) -> Option<Stri
         && let Some(organization) = attempt.identity.as_ref()?.organization.as_deref()
         && !organization.trim().is_empty()
     {
-        return Some(format!("{email} ({})", organization.trim()));
+        return Some(format!(
+            "{} ({})",
+            addresses.address(email),
+            addresses.text(organization.trim())
+        ));
     }
-    Some(email.into())
+    Some(addresses.address(email).into_owned())
 }
 
 /// Why an uncertain reset can't be retried by the `current` login, and the
 /// next step when there is one: only the requesting login can retry it.
-fn retry_blocked_by_login(attempt: &Attempt, current: Option<&Identity>) -> String {
+fn retry_blocked_by_login(
+    attempt: &Attempt,
+    current: Option<&Identity>,
+    addresses: AddressDisplay,
+) -> String {
     let current = current
         .and_then(|identity| identity.email.as_deref())
         .map(str::trim);
     match requested_as(attempt) {
         Some(email) if current.is_none_or(|current| !current.eq_ignore_ascii_case(email)) => {
-            format!("Sign in as {email} again to retry this reset.")
+            format!(
+                "Sign in as {} again to retry this reset.",
+                addresses.address(email)
+            )
         }
         // The same address, but another organization or a login whose
         // records disagree: there is no sign-in to suggest.
@@ -318,6 +333,7 @@ fn retry_blocked_by_login(attempt: &Attempt, current: Option<&Identity>) -> Stri
 pub(in crate::app) struct Controls {
     id: AccountId,
     name: String,
+    addresses: AddressDisplay,
     snapshot: UsageSnapshot,
     state: State,
     now: Millis,
@@ -791,7 +807,7 @@ impl Controls {
                 // The account's name follows its current login, so name the
                 // login the request was made as once that has changed.
                 let requester = if login_changed {
-                    requester_label(attempt, identity)
+                    requester_label(attempt, identity, self.addresses)
                         .map(|requester| format!(" for {requester}"))
                         .unwrap_or_default()
                 } else {
@@ -811,7 +827,9 @@ impl Controls {
                         Some("Sign in to the original account to check its usage.".into())
                     }
                     (true, false) => None,
-                    (false, true) => Some(retry_blocked_by_login(attempt, identity)),
+                    (false, true) => {
+                        Some(retry_blocked_by_login(attempt, identity, self.addresses))
+                    }
                     (false, false) => Some("Retries reuse the original request.".into()),
                 };
                 if let Some(guidance) = guidance {
@@ -948,6 +966,7 @@ impl Cagents {
         Some(Controls {
             id: state.id.clone(),
             name: name(),
+            addresses: self.account_ui.address_display,
             snapshot: snapshot.clone(),
             state: reset_state,
             identity: state.identity.clone(),
@@ -1822,16 +1841,29 @@ pub(in crate::app) mod tests {
             ),
         ] {
             assert_eq!(
-                retry_blocked_by_login(&attempt, current.as_ref()),
+                retry_blocked_by_login(&attempt, current.as_ref(), AddressDisplay::Original),
                 expected,
                 "{current:?}"
             );
         }
+        let addresses = AddressDisplay::Aliased([1; blake3::KEY_LEN]);
+        let alias = addresses.address("reset@example.com");
+        assert_eq!(
+            requester_label(&attempt, Some(&original), addresses),
+            Some(format!("{alias} (fixture-organization)")),
+        );
+        assert_eq!(
+            retry_blocked_by_login(&attempt, None, addresses),
+            format!("Sign in as {alias} again to retry this reset."),
+        );
         let unknown = Attempt {
             identity: None,
             ..attempt
         };
-        assert!(retry_blocked_by_login(&unknown, Some(&original)).starts_with("This login"));
+        assert!(
+            retry_blocked_by_login(&unknown, Some(&original), AddressDisplay::Original)
+                .starts_with("This login")
+        );
     }
 
     #[test]
@@ -2025,6 +2057,7 @@ pub(in crate::app) mod tests {
         let mut controls = Controls {
             id: Account::system(Provider::Codex).id(),
             name: "Fixture".into(),
+            addresses: AddressDisplay::Original,
             snapshot,
             state,
             now,
@@ -2290,6 +2323,7 @@ pub(in crate::app) mod tests {
         let controls = Controls {
             id: Account::system(Provider::Codex).id(),
             name: "Fixture".into(),
+            addresses: AddressDisplay::Original,
             snapshot,
             state: State::default(),
             now,
@@ -2621,6 +2655,7 @@ pub(in crate::app) mod tests {
         let controls = Controls {
             id: Account::system(Provider::Claude).id(),
             name: "Current login".into(),
+            addresses: AddressDisplay::Original,
             snapshot: snapshot.clone(),
             state: state.clone(),
             now,
@@ -2746,6 +2781,7 @@ pub(in crate::app) mod tests {
         let controls = Controls {
             id: Account::system(Provider::Claude).id(),
             name: "Fixture".into(),
+            addresses: AddressDisplay::Original,
             snapshot,
             state: State::default(),
             now,
@@ -3081,6 +3117,7 @@ pub(in crate::app) mod tests {
         let controls = Controls {
             id: id.clone(),
             name: "Fixture".into(),
+            addresses: AddressDisplay::Original,
             snapshot,
             state,
             now,
@@ -3202,6 +3239,7 @@ pub(in crate::app) mod tests {
             let mut controls = Controls {
                 id: Account::system(Provider::Claude).id(),
                 name: "Fixture".into(),
+                addresses: AddressDisplay::Original,
                 snapshot: snapshot.clone(),
                 state,
                 now,
@@ -3640,6 +3678,7 @@ pub(in crate::app) mod tests {
         let controls = Controls {
             id,
             name: "Fixture".into(),
+            addresses: AddressDisplay::Original,
             snapshot,
             state,
             now,
@@ -3719,6 +3758,7 @@ pub(in crate::app) mod tests {
         let mut controls = Controls {
             id: Account::system(Provider::Codex).id(),
             name: "Fixture".into(),
+            addresses: AddressDisplay::Original,
             snapshot,
             state,
             now,
@@ -4135,6 +4175,7 @@ pub(in crate::app) mod tests {
             let controls = Controls {
                 id: Account::system(Provider::Claude).id(),
                 name: "Fixture".into(),
+                addresses: AddressDisplay::Original,
                 snapshot,
                 state: State::default(),
                 now,
@@ -4294,6 +4335,7 @@ pub(in crate::app) mod tests {
         let controls = Controls {
             id: Account::system(Provider::Claude).id(),
             name: "fixture@example.test".into(),
+            addresses: AddressDisplay::Original,
             snapshot,
             state,
             now,
@@ -4348,6 +4390,7 @@ pub(in crate::app) mod tests {
         let mut controls = Controls {
             id: Account::system(Provider::Claude).id(),
             name: "Fixture".into(),
+            addresses: AddressDisplay::Original,
             snapshot,
             state: State::default(),
             now,
