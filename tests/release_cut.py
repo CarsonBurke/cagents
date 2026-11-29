@@ -704,6 +704,27 @@ class ReleaseCut(unittest.TestCase):
         self.git("fetch", "-q", "--no-tags", "origin", "main")
         fetch_head = (self.repo / ".git/FETCH_HEAD").read_bytes()
         refs = self.git("for-each-ref", "refs/tags", "refs/remotes")
+        self.tool(self.bin / "git", r"""#!/bin/bash
+if [[ ${3:-} == "${FIXTURE_GIT_FAIL:-never}" && ( $3 != cat-file || ${4:-} == blob ) ]]; then
+    echo 'fixture Git failure' >&2
+    exit 1
+fi
+exec /usr/bin/git "$@"
+""")
+        (self.root / "published").write_text("v0.2.5\n")
+        passed = self.host / ".cache/cagents-release-rehearsal/passed-0.2.6.txt"
+        for operation, error in (("ls-remote", "read"),
+                                 ("fetch", "fetch"),
+                                 ("ls-tree", "inspect rehearsal capabilities in"),
+                                 ("cat-file", "read rehearsal capabilities in")):
+            with self.subTest(git_failure=operation):
+                self.env["FIXTURE_GIT_FAIL"] = operation
+                result = self.release("rehearse", "0.2.6")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(f"cannot {error} published source tag v0.2.5", result.stderr)
+                self.assertFalse(passed.exists())
+                self.assertEqual(self.log("rehearse.log"), [])
+        self.env.pop("FIXTURE_GIT_FAIL")
         for version, supported in (("0.2.2", False), ("0.2.4", False), ("0.2.5", True)):
             with self.subTest(version=version):
                 (self.root / "published").write_text(f"v{version}\n")

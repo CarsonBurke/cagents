@@ -977,15 +977,28 @@ start_next_version() {
 
 # An ended provider exercises the source daemon even when the cut runs the
 # staged updater. Read the published tag, which can differ from a local tag,
-# without changing refs or FETCH_HEAD.
+# without changing refs or FETCH_HEAD. A failed lookup cannot establish that
+# the source lacks the capability.
 source_supports_ended_provider() {
-    local ref=refs/tags/v$1 tag capabilities
-    tag=$(repository_git ls-remote --refs origin "$ref") || return 1
-    tag=${tag%%$'\t'*}
-    [[ $tag =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]] || return 1
-    fetch_cut_objects <<< "$tag" || return 1
-    capabilities=$(repository_git show "$tag^{commit}:scripts/release-rehearsal-capabilities.txt" 2>/dev/null) || return 1
-    grep -qxF ended-provider <<< "$capabilities"
+    local version=v$1 ref=refs/tags/v$1 marker=scripts/release-rehearsal-capabilities.txt
+    local advertised tag entry capabilities
+    local -x GIT_NO_REPLACE_OBJECTS=1
+    advertised=$(repository_git ls-remote --exit-code --refs origin "$ref") \
+        || fail "cannot read published source tag $version from origin"
+    tag=${advertised%%$'\t'*}
+    [[ $tag =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ && $advertised == "$tag"$'\t'"$ref" ]] \
+        || fail "unexpected response for published source tag $version"
+    fetch_cut_objects <<< "$tag" || fail "cannot fetch published source tag $version from origin"
+    entry=$(repository_git ls-tree --full-tree "$tag^{commit}" -- "$marker") \
+        || fail "cannot inspect rehearsal capabilities in published source tag $version"
+    case $entry in
+        "") return 1 ;;
+        "100644 blob "*|"100755 blob "*) ;;
+        *) fail "invalid rehearsal capabilities file in published source tag $version" ;;
+    esac
+    capabilities=$(repository_git cat-file blob "$tag^{commit}:$marker") \
+        || fail "cannot read rehearsal capabilities in published source tag $version"
+    [[ $'\n'$capabilities$'\n' == *$'\nended-provider\n'* ]]
 }
 
 # The version is updated from what is published now to the bytes cut, copied
@@ -1033,7 +1046,7 @@ rehearse() {
     if source_supports_ended_provider "$previous"; then
         ended_provider=true
     else
-        printf 'Source %s has no verified ended-provider support. Running the normal upgrade cases.\n' "$previous"
+        printf 'Source %s does not declare ended-provider support. Running the normal upgrade cases.\n' "$previous"
     fi
     # ssh would drop an empty argument, and the host's shell parses the rest.
     root=${REHEARSAL_ROOT:--}
