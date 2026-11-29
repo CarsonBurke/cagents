@@ -9,6 +9,7 @@ use cagents::*;
 pub mod app;
 #[cfg(feature = "integrated-browser")]
 pub mod browser;
+mod browser_cache;
 #[cfg(target_os = "linux")]
 pub mod gpu_wake;
 pub mod termination;
