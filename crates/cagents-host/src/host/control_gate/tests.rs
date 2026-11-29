@@ -217,6 +217,22 @@ fn a_queued_exclusive_request_takes_the_first_empty_gate() {
 }
 
 #[test]
+fn an_ordinary_exit_leaves_the_empty_gate_for_cleanup() {
+    let gate = ControlGate::default();
+    let admitted = gate.shared();
+    assert!(gate.exit_exclusive(true).is_none());
+    assert!(gate.try_shared().is_none());
+    assert!(gate.shared_or_exit().is_none());
+    drop(admitted);
+    assert!(gate.try_shared().is_none());
+    assert!(gate.try_exclusive().is_none());
+    let exit = gate.exit_exclusive(true).unwrap();
+    assert!(gate.try_shared().is_none());
+    drop(exit);
+    assert!(gate.try_shared().is_some());
+}
+
+#[test]
 fn an_unqueued_exclusive_request_holds_back_nobody_and_takes_a_free_gate() {
     let gate = Arc::new(ControlGate::default());
     let slow = gate.shared();

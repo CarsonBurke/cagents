@@ -534,6 +534,64 @@ fn startup_error_reports_the_actual_host_failure_instead_of_ready_timeout() {
 }
 
 #[test]
+fn ordinary_exit_serves_inspection_while_admitted_control_is_busy() {
+    const NAME: &str =
+        "host::exit_drain_tests::ordinary_exit_serves_inspection_while_admitted_control_is_busy";
+    let Some(_) = private_runtime(NAME) else {
+        return;
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completed, running) = run_host();
+    let gate = host.lock().unwrap().control_gate.clone();
+    let admitted = gate.shared();
+    host.lock().unwrap().request_shutdown();
+    crate::daemon::wake();
+    wait_for(|| host.lock().unwrap().ordinary_exit_admitted());
+    assert!(!host.lock().unwrap().ordinary_exit_cleanup_pending());
+    assert_lease_held(&paths);
+
+    let mut inspection = Rpc::connect(&paths.socket);
+    assert!(matches!(
+        inspection.request(ClientRequest::List).unwrap(),
+        ServerResponse::Listed { terminals } if terminals.is_empty()
+    ));
+    let refusal = inspection
+        .request(ClientRequest::AcknowledgeRedraw {
+            terminal_id: TerminalId::new(),
+            generation: 0,
+        })
+        .unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::DaemonShutdownCommitted);
+    inspection
+        .stream
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    assert!(
+        read_frame::<ServerEnvelope>(&mut inspection.stream)
+            .unwrap()
+            .is_none(),
+        "a disconnected inspector must release its delivery while control is held"
+    );
+    assert!(host.lock().unwrap().clients.is_empty());
+    drop(inspection);
+
+    let mut inspection = Rpc::from_stream(UnixStream::connect(&paths.socket).unwrap());
+    assert!(matches!(
+        inspection.request(ClientRequest::List).unwrap(),
+        ServerResponse::Listed { terminals } if terminals.is_empty()
+    ));
+    assert!(completed.try_recv().is_err());
+
+    // Leave the second inspector connected through the handover.
+    drop(admitted);
+    completed.recv_timeout(EVENTUALLY).unwrap().unwrap();
+    running.join().unwrap();
+    assert!(!paths.socket.exists());
+    assert!(!HostLease::is_held(&paths).unwrap());
+    drop(inspection);
+}
+
+#[test]
 fn ordinary_host_exit_keeps_fresh_clients_and_lease_until_late_original_is_reaped() {
     const NAME: &str = "host::exit_drain_tests::ordinary_host_exit_keeps_fresh_clients_and_lease_until_late_original_is_reaped";
     let Some(root) = private_runtime(NAME) else {
@@ -718,7 +776,9 @@ fn pending_exit_keeps_actual_checked_close_and_fences_late_registration() {
     );
     let mut root_pin = OriginalPin::new(owner.root.pid as u32);
     let mut holder_pin = OriginalPin::new(owner.holder.pid as u32);
-    let drain = begin_ordinary_exit(&host).expect("ordinary fixture, no committed successor");
+    let OrdinaryExit::Draining(drain) = begin_ordinary_exit(&host, false) else {
+        panic!("ordinary fixture must enter cleanup");
+    };
     assert!(!drain.try_seal_absence());
     assert!(
         matches!(rpc.request(ClientRequest::Attach { terminal_id: source.id, after_generation: 0, after_event_sequence: 0 }).unwrap(), ServerResponse::Attached { terminal } if terminal.session.id == source.id)

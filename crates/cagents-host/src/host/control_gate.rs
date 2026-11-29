@@ -64,20 +64,23 @@ struct Counts {
     queued: usize,
     /// Exclusive requests waiting without queuing; nobody yields to them.
     unqueued: usize,
+    /// Once the current readers leave, reserve the empty gate for the
+    /// accept loop to start ordinary cleanup.
+    exit_waiting: bool,
 }
 
 impl Counts {
     fn admits_exclusive(&self) -> bool {
-        !self.exclusive && self.shared == 0
+        !self.exclusive && self.shared == 0 && !self.exit_waiting
     }
 
     fn admits_ordinary(&self) -> bool {
-        !self.exclusive && self.queued == 0
+        !self.exclusive && self.queued == 0 && !self.exit_waiting
     }
 
     /// An empty gate with a request queued is that request's to take.
     fn admits_terminal_io(&self) -> bool {
-        !self.exclusive && !(self.queued > 0 && self.shared == 0)
+        !self.exclusive && !(self.shared == 0 && (self.queued > 0 || self.exit_waiting))
     }
 
     fn waiters(&mut self, queued: bool) -> &mut usize {
@@ -159,6 +162,20 @@ impl ControlGate {
         self.enter_shared(Counts::admits_ordinary)
     }
 
+    /// Inspection and connection teardown can proceed without admission once
+    /// ordinary exit reserves the gate.
+    pub(super) fn shared_or_exit(&self) -> Option<Shared<'_>> {
+        let mut counts = self.counts();
+        while !counts.admits_ordinary() {
+            if counts.exit_waiting {
+                return None;
+            }
+            counts = self.wait(counts);
+        }
+        counts.shared += 1;
+        Some(Shared(self))
+    }
+
     /// Shared admission for terminal I/O. Never waits behind the requests a
     /// queued exclusive request is waiting for, only for that request itself.
     pub(super) fn terminal_io(&self) -> Shared<'_> {
@@ -181,6 +198,27 @@ impl ControlGate {
         if !counts.admits_exclusive() {
             return None;
         }
+        counts.exclusive = true;
+        Some(Exclusive(self))
+    }
+
+    /// Keep the accept loop responsive until the current holders leave,
+    /// while reserving the next empty gate for the daemon's exit barrier.
+    pub(super) fn exit_exclusive(&self, listener_available: bool) -> Option<Exclusive<'_>> {
+        if !listener_available {
+            // A fatal listener error leaves no socket to serve while waiting.
+            self.counts().exit_waiting = false;
+            return Some(self.exclusive());
+        }
+        let mut counts = self.counts();
+        if counts.exclusive || counts.shared != 0 {
+            if !counts.exit_waiting {
+                counts.exit_waiting = true;
+                self.changed.notify_all();
+            }
+            return None;
+        }
+        counts.exit_waiting = false;
         counts.exclusive = true;
         Some(Exclusive(self))
     }
@@ -280,10 +318,15 @@ impl ControlGate {
     fn release_shared(&self) {
         let mut counts = self.counts();
         counts.shared -= 1;
-        let empty = counts.shared == 0 && counts.exclusive_waiters();
+        let empty = counts.shared == 0;
+        let notify_waiters = empty && counts.exclusive_waiters();
+        let wake_exit = empty && counts.exit_waiting;
         drop(counts);
-        if empty {
+        if notify_waiters {
             self.changed.notify_all();
+        }
+        if wake_exit {
+            crate::daemon::wake();
         }
     }
 }
@@ -302,8 +345,14 @@ impl Drop for OwnedShared {
 
 impl Drop for Exclusive<'_> {
     fn drop(&mut self) {
-        self.0.counts().exclusive = false;
+        let mut counts = self.0.counts();
+        counts.exclusive = false;
+        let wake_exit = counts.exit_waiting;
+        drop(counts);
         self.0.changed.notify_all();
+        if wake_exit {
+            crate::daemon::wake();
+        }
     }
 }
 

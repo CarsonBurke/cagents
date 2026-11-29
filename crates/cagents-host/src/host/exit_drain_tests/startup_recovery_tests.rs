@@ -496,7 +496,9 @@ fn startup_recovery_and_exit_pending_keep_exact_close_available_until_foreign_ow
         detail.contains("The issuing capability belongs to another session lineage"),
         "{detail}"
     );
-    let drain = begin_ordinary_exit(&host).expect("ordinary, not committed successor transfer");
+    let OrdinaryExit::Draining(drain) = begin_ordinary_exit(&host, false) else {
+        panic!("ordinary fixture must enter cleanup");
+    };
     daemon::wake();
     wait_for(|| host.lock().unwrap().ordinary_exit_cleanup_pending());
     assert!(
@@ -628,7 +630,9 @@ fn final_foreign_worker_completion_wakes_exit_after_other_recovery_owner_checked
     assert!(state::restore_orphaned_holders(&host).is_err());
     let retained = same_original(&host, &originals[1]);
     assert!(host.lock().unwrap().startup_blocks_shutdown());
-    let drain = begin_ordinary_exit(&host).unwrap();
+    let OrdinaryExit::Draining(drain) = begin_ordinary_exit(&host, false) else {
+        panic!("ordinary fixture must enter cleanup");
+    };
     daemon::wake();
     assert!(
         drain.try_seal_absence(),
