@@ -7806,7 +7806,7 @@ fn a_late_follow_up_interrupt_leaves_the_already_dispatched_prompt_running() {
     let root = path.parent().unwrap();
     let first = busy_agent(&host, request.clone(), root);
     let agent = first.agent.id;
-    let (next, receipt) = prompt(
+    let (next, decision) = accept(
         &host,
         &Authority::default(),
         Submit {
@@ -7815,9 +7815,10 @@ fn a_late_follow_up_interrupt_leaves_the_already_dispatched_prompt_running() {
             idempotency_key: "late-interrupt-follow-up".into(),
             ..request
         },
-        false,
+        true,
     )
     .unwrap();
+    let (receipt, target) = decision.unwrap();
     assert_eq!(
         receipt,
         Start::Queued {
@@ -7834,7 +7835,14 @@ fn a_late_follow_up_interrupt_leaves_the_already_dispatched_prompt_running() {
         panic!("{asked:?}");
     };
 
-    interrupt_ahead(&host, agent, next.run.id, Some(first.run.id)).unwrap();
+    interrupt_ahead(
+        &host,
+        agent,
+        next.run.id,
+        Some(first.run.id),
+        target.unwrap(),
+    )
+    .unwrap();
 
     process(
         &host,

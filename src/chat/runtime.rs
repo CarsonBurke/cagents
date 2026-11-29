@@ -40,10 +40,10 @@ mod handle;
 #[cfg(target_os = "linux")]
 mod provider_exec;
 pub use handle::CompactionOwner;
-pub use handle::Handle;
 pub use handle::ReadFailure;
 #[cfg(any(test, feature = "test-support"))]
 pub use handle::RetainedInputOutcome;
+pub use handle::{Handle, InteractiveTurn};
 /// Process evidence only, without the reader lease: no retirement authority.
 pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
@@ -202,6 +202,9 @@ enum ActorCommand {
     Interrupt {
         run: Option<crate::model::RunId>,
         including_subagents: bool,
+    },
+    InterruptTurn {
+        generation: u64,
     },
 }
 
@@ -1577,6 +1580,10 @@ impl LocalHandle {
             run,
             including_subagents,
         })
+    }
+
+    fn interrupt_turn(&self, generation: u64) -> Result<(), String> {
+        self.ownership_command(ActorCommand::InterruptTurn { generation })
     }
 
     fn wake(&self) {
@@ -3345,6 +3352,11 @@ fn idle_close_refusal(readiness: UpdateReadiness, state: &Snapshot) -> String {
     }
 }
 
+fn active_parent_turn(state: &Snapshot) -> Option<u64> {
+    (state.parent_turn_active && state.turn_accepted() && !state.exited)
+        .then_some(state.turn_generation)
+}
+
 /// Parent admission deliberately excludes aggregate background-child activity.
 fn accepts_prompt(state: &Snapshot) -> bool {
     state.ready && !state.busy && !state.waiting && !state.exited && state.requests.is_empty()
@@ -3983,6 +3995,7 @@ impl Actor {
                 ActorCommand::IdleCompact(request) => *request,
                 _ => None,
             };
+            let scoped_interrupt = matches!(command, ActorCommand::InterruptTurn { .. });
             let (run, command) = match command {
                 ActorCommand::RetainedProvider { .. } => {
                     unreachable!("retained inputs normalized above")
@@ -4092,16 +4105,34 @@ impl Actor {
                     }
                     continue;
                 }
-                ActorCommand::Interrupt {
-                    run,
-                    including_subagents,
-                } => {
-                    if run.is_some_and(|run| self.execution.active() != Some(run)) {
-                        let _ = refuse(
-                            "The requested run is no longer the provider's active turn".into(),
-                        );
-                        continue;
-                    }
+                interrupt @ (ActorCommand::Interrupt { .. }
+                | ActorCommand::InterruptTurn { .. }) => {
+                    let including_subagents = match interrupt {
+                        ActorCommand::Interrupt {
+                            run,
+                            including_subagents,
+                        } => {
+                            if run.is_some_and(|run| self.execution.active() != Some(run)) {
+                                let _ = refuse(
+                                    "The requested run is no longer the provider's active turn"
+                                        .into(),
+                                );
+                                continue;
+                            }
+                            including_subagents
+                        }
+                        ActorCommand::InterruptTurn { generation } => {
+                            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                            if active_parent_turn(&state) != Some(generation)
+                                || self.execution.active().is_some()
+                            {
+                                let _ = reply.send(Ok(()));
+                                continue;
+                            }
+                            false
+                        }
+                        _ => unreachable!(),
+                    };
                     if !including_subagents {
                         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                         let affected: Vec<_> = state
@@ -4274,7 +4305,9 @@ impl Actor {
             // composer, not the conversation's error.
             let side_question = matches!(command, Command::SideQuestion(_));
             let was_selecting_first_model = self.adapter.first_model_pending();
-            let prepared = if tracked_compaction.is_some() {
+            let prepared = if scoped_interrupt {
+                self.adapter.interrupt_interactive_turn()
+            } else if tracked_compaction.is_some() {
                 self.adapter.tracked_compaction()
             } else {
                 match run {
@@ -4886,6 +4919,12 @@ impl Actor {
             event,
             Event::TurnStarted | Event::TurnSettled | Event::TurnFinished { .. }
         ) {
+            if !matches!(event, Event::TurnStarted) {
+                self.state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .parent_turn_active = false;
+            }
             if let Some(evidence) = self.attention.apply(&event) {
                 (self.notify)(Update::AttentionContext { evidence, content });
             }
@@ -5263,6 +5302,7 @@ fn apply_projected_event(
         Event::TurnStarted => {
             state.prompt_suggestion = None;
             state.turn_generation = state.turn_generation.wrapping_add(1);
+            state.parent_turn_active = true;
             state.finished_at = None;
         }
         Event::TurnStartConfirmed
@@ -5299,6 +5339,7 @@ fn apply_projected_event(
         Event::BranchPoints(points) => state.branch_points = points,
         Event::Forked(id) => state.forked = Some(id),
         Event::Reset { reason } => {
+            state.parent_turn_active = false;
             state.finished_at = None;
             state.prompt_suggestion = None;
             state.branch_points.clear();

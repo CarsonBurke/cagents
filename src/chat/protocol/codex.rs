@@ -2733,6 +2733,16 @@ impl Codex {
 }
 
 impl Adapter for Codex {
+    fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
+        // Only interrupt a named turn. The ordinary stop can wait for a
+        // provider turn ID, which could name the next queued prompt.
+        if self.turn.is_some() && self.turn == self.observed_turn_start {
+            self.command(Command::Interrupt)
+        } else {
+            Ok(Step::default())
+        }
+    }
+
     #[cfg(feature = "host")]
     fn needs_private_temp(&self) -> bool {
         true

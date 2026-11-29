@@ -2063,6 +2063,11 @@ pub struct Snapshot {
     /// and autonomous turns, even when publications coalesce the idle state.
     #[serde(default)]
     pub turn_generation: u64,
+    /// Whether that generation still has an unsettled parent turn.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub parent_turn_active: bool,
     /// Daemon wall-clock time when a provider-confirmed turn and its delegated
     /// work finished. Historical imports without an observed turn have no time.
     #[serde(default)]

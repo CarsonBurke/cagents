@@ -1955,6 +1955,12 @@ fn tool_item(id: String, content: ItemContent) -> Item {
 }
 
 impl Adapter for Acp {
+    fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
+        // ACP's queue lives here. A successor prompt cannot reach the
+        // provider before this actor processes the current turn's result.
+        self.command(Command::Interrupt)
+    }
+
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
         Some(
             self.queued
