@@ -3177,13 +3177,17 @@ fn delete_worktree_with(
     let changed = "The worktree changed before it could be removed. Refresh and retry.";
     // A checkout can acquire more detached work while its sessions close.
     // Capture the final tip under the same Git ref lock as device removal.
-    let admin = if record.detached {
-        match target.path.symlink_metadata() {
-            Ok(_) => {
+    let directories = if record.detached {
+        use cagents::fs_safety::Root;
+        match Root::open(&target.path) {
+            Ok(checkout) => {
                 let path = service
                     .git_dir(&target.path, &cancellation)
                     .map_err(|error| error.to_string())?;
-                Some(cagents::fs_safety::Root::open(&path).map_err(|error| error.to_string())?)
+                Some((
+                    checkout,
+                    Root::open(&path).map_err(|error| error.to_string())?,
+                ))
             }
             // Git can still retire the registration of a missing directory.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -3192,9 +3196,9 @@ fn delete_worktree_with(
     } else {
         None
     };
-    let mut head = admin
+    let mut head = directories
         .as_ref()
-        .map(|admin| service.lock_worktree_head(&target.path, admin, &cancellation))
+        .map(|(_, admin)| service.lock_worktree_head(&target.path, admin, &cancellation))
         .transpose()?;
     if head.is_some() {
         record = current()?.ok_or(changed)?;
@@ -3210,11 +3214,19 @@ fn delete_worktree_with(
             &cancellation,
         )?;
     }
-    if let Some((head, admin)) = head.as_ref().zip(admin.as_ref()) {
-        if service
-            .git_dir(&target.path, &cancellation)
-            .map_err(|error| error.to_string())?
-            != admin.path()
+    if let Some((head, (checkout, admin))) = head.as_ref().zip(directories.as_ref()) {
+        use std::os::unix::fs::MetadataExt;
+        let opened = checkout.metadata().map_err(|error| error.to_string())?;
+        let current = target
+            .path
+            .symlink_metadata()
+            .map_err(|error| error.to_string())?;
+        if !current.is_dir()
+            || (current.dev(), current.ino()) != (opened.dev(), opened.ino())
+            || service
+                .git_dir(&target.path, &cancellation)
+                .map_err(|error| error.to_string())?
+                != admin.path()
         {
             return Err(changed.into());
         }

@@ -8377,7 +8377,7 @@ impl WorktreeHeadLock {
 
     /// Successful removal already took the containing directory.
     pub fn retired_with_directory(&mut self) {
-        self.0.active = false;
+        self.0.retired_with_directory();
     }
 }
 
@@ -8394,6 +8394,11 @@ pub(crate) struct GitFileLock {
 }
 
 impl GitFileLock {
+    /// Git removed the containing administrative directory itself.
+    pub(crate) fn retired_with_directory(&mut self) {
+        self.active = false;
+    }
+
     #[cfg(any(test, feature = "host"))]
     pub(crate) fn acquire(index: &Path) -> Result<Self, String> {
         if !index.is_absolute() {
