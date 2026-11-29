@@ -1040,6 +1040,66 @@ fn phone_presence_belongs_only_to_the_registered_control_connection() {
     assert!(delivery.pop().is_none());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_phone_can_register_its_bridge_while_the_update_restores_terminals() {
+    use crate::{
+        host::client::process_request,
+        terminal_ipc::{ClientRequest, ServerResponse},
+    };
+
+    let mut state = test_host();
+    state.parked_update = Some(ParkedUpdate {
+        expected: BTreeSet::new(),
+        promotions: BTreeMap::new(),
+    });
+    state.publishing_startup = true;
+    let bridge = 1;
+    let observer = 2;
+    state.register_client(bridge);
+    state.register_client(observer);
+    let host = Arc::new(HostLock::new(state));
+    let endpoints = MobileBridgeEndpoints {
+        from: "100.101.102.103".parse().unwrap(),
+        to: "100.101.102.104".parse().unwrap(),
+    };
+
+    let (response, _, _) = process_request(
+        &host,
+        bridge,
+        ClientRequest::RegisterMobileBridge(endpoints),
+    )
+    .unwrap();
+    assert!(matches!(response, ServerResponse::Accepted));
+
+    let (response, _, _) = process_request(
+        &host,
+        observer,
+        ClientRequest::ReadMobileBridges {
+            include_endpoints: true,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        response,
+        ServerResponse::MobileBridges {
+            count: 1,
+            endpoints: registered,
+        } if registered == [endpoints]
+    ));
+
+    let refusal = process_request(
+        &host,
+        bridge,
+        ClientRequest::WatchMobile {
+            topic: MobileWatch::Sessions,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(refusal.retryable);
+}
+
 #[test]
 fn run_notification_routes_only_to_a_cagents_window_without_a_provider_pane() {
     let mut host = test_host();
