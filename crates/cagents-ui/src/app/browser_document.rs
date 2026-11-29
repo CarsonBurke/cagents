@@ -9,7 +9,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
-use crate::browser::{FetchProgress, Fetched, UnrenderableDocument, fetch_document, save_into};
+use crate::browser::{
+    FetchFailure, FetchMode, FetchProgress, Fetched, UnrenderableDocument, fetch_document,
+    save_into,
+};
 use crate::pdf_viewer::{PdfAction, PdfDocument};
 
 /// Identifies the current document and fetch attempt.
@@ -36,7 +39,7 @@ enum Fetch {
         total: Option<u64>,
     },
     Done(Fetched),
-    Failed(String),
+    Failed(FetchFailure),
     /// The reader stopped loading a PDF.
     Stopped,
 }
@@ -208,13 +211,17 @@ impl Cagents {
         };
         let generation = GENERATIONS.fetch_add(1, Ordering::Relaxed);
         document.generation = generation;
+        let mode = match intent {
+            Intent::View => FetchMode::Preview,
+            Intent::Save | Intent::Open => FetchMode::Download,
+        };
         document.intent = intent;
         document.fetch = Fetch::Running {
             received: 0,
             total: None,
         };
         let (task, handle) = Task::run(
-            fetch_document(document.document.clone(), cache),
+            fetch_document(document.document.clone(), cache, mode),
             move |progress| {
                 cosmic::Action::App(Message::BrowserDocument(
                     card,
@@ -248,9 +255,9 @@ impl Cagents {
                         document.fetch = Fetch::Running { received, total };
                         Task::none()
                     }
-                    FetchProgress::Finished(Err(message)) => {
+                    FetchProgress::Finished(Err(failure)) => {
                         document._fetching = None;
-                        document.fetch = Fetch::Failed(message);
+                        document.fetch = Fetch::Failed(failure);
                         Task::none()
                     }
                     FetchProgress::Finished(Ok(fetched)) => {
@@ -541,7 +548,7 @@ impl Cagents {
                     )
                     .into()
             }
-            (None, Fetch::Failed(message)) => {
+            (None, Fetch::Failed(FetchFailure::Other(message))) => {
                 let title = match document.intent {
                     Intent::View => "This PDF couldn't be loaded",
                     Intent::Save | Intent::Open => "This file couldn't be downloaded",
@@ -550,6 +557,12 @@ impl Cagents {
                     .icon(Icon::Warning)
                     .detail(message.as_str())
                     .action(retry_actions(card))
+                    .into()
+            }
+            (None, Fetch::Failed(FetchFailure::PreviewTooLarge)) => {
+                crate::ui_controls::placeholder("This PDF is too large to preview")
+                    .icon(Icon::Warning)
+                    .action(self.browser_document_fallbacks(card, document))
                     .into()
             }
             (None, Fetch::Stopped) => crate::ui_controls::placeholder("Stopped loading")

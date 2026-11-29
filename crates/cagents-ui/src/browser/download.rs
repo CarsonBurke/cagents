@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use cagents_ui_kit::editor::MAX_DOCUMENT_BYTES;
 use cosmic::iced::futures::{SinkExt, Stream, channel::mpsc::Sender};
 use http_body_util::{BodyExt, Empty};
 use hyper::{
@@ -63,7 +64,32 @@ pub enum FetchProgress {
         received: u64,
         total: Option<u64>,
     },
-    Finished(Result<Fetched, String>),
+    Finished(Result<Fetched, FetchFailure>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchFailure {
+    PreviewTooLarge,
+    Other(String),
+}
+
+impl From<String> for FetchFailure {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for FetchFailure {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_owned())
+    }
+}
+
+/// Only a fetch for the in-pane preview has the renderer's size limit.
+#[derive(Debug, Clone, Copy)]
+pub enum FetchMode {
+    Preview,
+    Download,
 }
 
 /// A page fetched as a file.
@@ -155,9 +181,22 @@ impl Fetched {
 pub fn fetch_document(
     document: UnrenderableDocument,
     cache: PathBuf,
+    mode: FetchMode,
+) -> impl Stream<Item = FetchProgress> {
+    let limit = match mode {
+        FetchMode::Preview => Some(MAX_DOCUMENT_BYTES),
+        FetchMode::Download => None,
+    };
+    fetch_with_limit(document, cache, limit)
+}
+
+fn fetch_with_limit(
+    document: UnrenderableDocument,
+    cache: PathBuf,
+    limit: Option<u64>,
 ) -> impl Stream<Item = FetchProgress> {
     cosmic::iced::stream::channel(4, async move |mut output| {
-        let result = fetch(&document, &cache, &mut output).await;
+        let result = fetch(&document, &cache, limit, &mut output).await;
         let _ = output.send(FetchProgress::Finished(result)).await;
     })
 }
@@ -165,10 +204,11 @@ pub fn fetch_document(
 async fn fetch(
     document: &UnrenderableDocument,
     cache: &Path,
+    limit: Option<u64>,
     output: &mut Sender<FetchProgress>,
-) -> Result<Fetched, String> {
+) -> Result<Fetched, FetchFailure> {
     if document.url.scheme() == "file" {
-        return local_file(&document.url).await;
+        return local_file(&document.url, limit).await;
     }
     let pruned = cache.to_owned();
     let _ = tokio::task::spawn_blocking(move || prune(&pruned, SystemTime::now())).await;
@@ -214,7 +254,7 @@ async fn fetch(
     };
     let status = response.status();
     if !status.is_success() {
-        return Err(status_message(status));
+        return Err(status_message(status).into());
     }
     let headers = response.headers();
     if headers
@@ -228,6 +268,9 @@ async fn fetch(
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse::<u64>().ok());
+    if let Some(total) = total {
+        check_preview_size(total, limit)?;
+    }
     let content_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -274,6 +317,8 @@ async fn fetch(
         let Ok(data) = frame.into_data() else {
             continue;
         };
+        received = received.saturating_add(data.len() as u64);
+        check_preview_size(received, limit)?;
         if head.len() < PDF_SIGNATURE_WINDOW {
             let wanted = (PDF_SIGNATURE_WINDOW - head.len()).min(data.len());
             head.extend_from_slice(&data[..wanted]);
@@ -281,7 +326,6 @@ async fn fetch(
         file.write_all(&data)
             .await
             .map_err(|error| write_failure(&error))?;
-        received += data.len() as u64;
         if reported.elapsed() >= PROGRESS_INTERVAL {
             reported = Instant::now();
             let _ = output
@@ -304,6 +348,13 @@ async fn fetch(
             runtime: tokio::runtime::Handle::current(),
         })),
     })
+}
+
+fn check_preview_size(bytes: u64, limit: Option<u64>) -> Result<(), FetchFailure> {
+    if limit.is_some_and(|limit| bytes > limit) {
+        return Err(FetchFailure::PreviewTooLarge);
+    }
+    Ok(())
 }
 
 async fn document_cookies(
@@ -356,12 +407,13 @@ fn http_client() -> Result<
 }
 
 /// A `file:` page is already a file, so it is used where it is.
-async fn local_file(url: &Url) -> Result<Fetched, String> {
+async fn local_file(url: &Url, limit: Option<u64>) -> Result<Fetched, FetchFailure> {
     let path = url
         .to_file_path()
         .map_err(|()| "This file's location can't be read.".to_owned())?;
     let missing = |_| "The file is no longer there.".to_owned();
     let metadata = tokio::fs::metadata(&path).await.map_err(missing)?;
+    check_preview_size(metadata.len(), limit)?;
     let mut head = vec![0; PDF_SIGNATURE_WINDOW];
     let read = {
         use tokio::io::AsyncReadExt;
@@ -850,9 +902,13 @@ pub(super) mod tests {
         ])
         .await;
         let document = document(base.join("paper.pdf").unwrap(), |_| Some("session=1"));
-        let fetched = finish(fetch_document(document.clone(), cache.to_owned()))
-            .await
-            .unwrap();
+        let fetched = finish(fetch_document(
+            document.clone(),
+            cache.to_owned(),
+            FetchMode::Preview,
+        ))
+        .await
+        .unwrap();
         served.await.unwrap();
         (document, fetched)
     }
@@ -916,7 +972,7 @@ pub(super) mod tests {
         }
     }
 
-    async fn finish(stream: impl Stream<Item = FetchProgress>) -> Result<Fetched, String> {
+    async fn finish(stream: impl Stream<Item = FetchProgress>) -> Result<Fetched, FetchFailure> {
         use cosmic::iced::futures::StreamExt;
         let mut stream = std::pin::pin!(stream);
         while let Some(progress) = stream.next().await {
@@ -947,6 +1003,7 @@ pub(super) mod tests {
                 path => panic!("unexpected cookie lookup for {path}"),
             }),
             cache.path().to_owned(),
+            FetchMode::Preview,
         ))
         .await
         .unwrap();
@@ -1001,6 +1058,7 @@ pub(super) mod tests {
                 Some("session=1")
             }),
             cache.path().to_owned(),
+            FetchMode::Download,
         ))
         .await
         .unwrap();
@@ -1028,6 +1086,7 @@ pub(super) mod tests {
         let result = finish(fetch_document(
             document(base.join("paper.pdf").unwrap(), |_| None),
             cache.path().to_owned(),
+            FetchMode::Download,
         ))
         .await;
         assert!(result.is_err(), "{result:?}");
@@ -1062,6 +1121,7 @@ pub(super) mod tests {
         let mut stream = Box::pin(fetch_document(
             document(page, |_| Some("session=1")),
             cache.path().to_owned(),
+            FetchMode::Preview,
         ));
 
         assert!(matches!(
@@ -1093,6 +1153,69 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn a_preview_with_an_oversized_content_length_never_creates_a_cache_entry() {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            MAX_DOCUMENT_BYTES + 1
+        );
+        let (base, served) = serve(vec![response.clone(), response]).await;
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let url = base.join("paper.pdf").unwrap();
+        let result = finish(fetch_document(
+            document(url.clone(), |_| None),
+            cache.clone(),
+            FetchMode::Preview,
+        ))
+        .await;
+
+        assert_eq!(result.unwrap_err(), FetchFailure::PreviewTooLarge);
+        assert!(!cache.exists());
+
+        // An explicit download reaches the body even with the same header,
+        // so the truncated response fails as a connection error.
+        let download = finish(fetch_document(
+            document(url, |_| None),
+            cache.clone(),
+            FetchMode::Download,
+        ))
+        .await;
+        assert!(matches!(download, Err(FetchFailure::Other(_))));
+        assert_eq!(std::fs::read_dir(cache).unwrap().count(), 0);
+
+        served.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_chunked_preview_discards_its_partial_file_at_the_limit() {
+        let response = |tail: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\n%PDF-\r\n{tail}0\r\n\r\n"
+            )
+        };
+        let (base, served) = serve(vec![response("1\r\n1\r\n"), response("")]).await;
+        let cache = tempfile::tempdir().unwrap();
+        let url = base.join("paper.pdf").unwrap();
+        let preview = || {
+            fetch_with_limit(
+                document(url.clone(), |_| None),
+                cache.path().to_owned(),
+                Some(5),
+            )
+        };
+
+        assert_eq!(
+            finish(preview()).await.unwrap_err(),
+            FetchFailure::PreviewTooLarge
+        );
+        assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+
+        let exact = finish(preview()).await.unwrap();
+        assert_eq!(std::fs::read(&exact.path).unwrap(), b"%PDF-");
+        served.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_refused_fetch_says_what_the_server_answered() {
         let (base, served) = serve(vec![
             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
@@ -1102,9 +1225,13 @@ pub(super) mod tests {
         let result = finish(fetch_document(
             document(base.join("missing.pdf").unwrap(), |_| None),
             cache.path().to_owned(),
+            FetchMode::Download,
         ))
         .await;
-        assert_eq!(result.unwrap_err(), "The server answered 404 Not Found.");
+        assert_eq!(
+            result.unwrap_err(),
+            "The server answered 404 Not Found.".into()
+        );
         let requests = served.await.unwrap();
         assert!(!requests[0].to_ascii_lowercase().contains("cookie:"));
     }

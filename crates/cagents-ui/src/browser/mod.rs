@@ -22,7 +22,7 @@ mod widget;
 pub use content::{UnrenderableDocument, is_pdf_type};
 #[cfg(test)]
 pub(crate) use download::tests::fetch_preview_fixture;
-pub use download::{FetchProgress, Fetched, fetch_document, save_into};
+pub use download::{FetchFailure, FetchMode, FetchProgress, Fetched, fetch_document, save_into};
 pub use fallback::{
     CapabilityProbe, RawWaylandSubsurfaceFactory, WaylandSubsurfaceFactory, WaylandSubsurfaceLease,
 };
