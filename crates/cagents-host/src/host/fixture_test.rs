@@ -243,3 +243,39 @@ fn exact_child_rejects_an_empty_selection() {
     .timeout(Duration::from_secs(15));
     run(&command);
 }
+
+/// Give only the fixture driver and its direct, matched CLI children
+/// synthetic User scope on this test harness's daemon.
+#[cfg(target_os = "linux")]
+pub(super) fn synthetic_user_admission(owner: u32, cli: &Path) -> super::DaemonAdmission {
+    use std::{os::unix::fs::MetadataExt, path::PathBuf, sync::Arc};
+
+    assert_eq!(unsafe { libc::getppid() }.cast_unsigned(), owner);
+    let cli = fs::metadata(cli).unwrap();
+    super::DaemonAdmission {
+        _guard: cagents::instance::DaemonAdmissionGuard::acquire().unwrap(),
+        lease: None,
+        retirement_owned_by_updater: false,
+        standby: None,
+        fixture_provider_scheduler: false,
+        fixture_user: Some(Arc::new(move |peer| {
+            if unsafe { libc::getppid() }.cast_unsigned() != owner {
+                return false;
+            }
+            if peer.pid == owner {
+                return true;
+            }
+            let proc_dir = PathBuf::from(format!("/proc/{}", peer.pid));
+            let direct_child = fs::read_to_string(proc_dir.join("status")).is_ok_and(|status| {
+                status.lines().any(|line| {
+                    line.strip_prefix("PPid:")
+                        .and_then(|value| value.trim().parse().ok())
+                        == Some(owner)
+                })
+            });
+            direct_child
+                && fs::metadata(proc_dir.join("exe"))
+                    .is_ok_and(|image| (image.dev(), image.ino()) == (cli.dev(), cli.ino()))
+        })),
+    }
+}

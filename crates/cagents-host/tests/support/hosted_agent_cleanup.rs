@@ -1,5 +1,5 @@
 //! Explicit public cleanup after private retained-owner contract assertions.
-use crate::private_cli_capture::{DEFAULT_CLI_ENVIRONMENT, PrivateEnvironment};
+use super::private_cli_capture::{DEFAULT_CLI_ENVIRONMENT, PrivateEnvironment};
 use cagents::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
 use serde_json::Value;
 use std::{
@@ -240,7 +240,7 @@ pub fn cli(root: &Path, arguments: &[&str], deadline: Instant) -> Result<Value, 
     if remaining.is_zero() {
         return Err("Private cleanup command deadline expired".into());
     }
-    let program = crate::cli::cagents();
+    let program = super::cli::cagents();
     let environment = PrivateEnvironment {
         claude_config: false,
         terminal: true,

@@ -8,6 +8,8 @@ mod account_restore_tests;
 #[cfg(test)]
 pub(crate) use account_lifecycle::Reservation as AccountReservation;
 mod activity;
+#[cfg(all(test, target_os = "linux"))]
+mod agent_console_capacity_contract;
 mod agent_execution;
 mod automations;
 mod chat;

@@ -2,6 +2,8 @@
 mod acp_settings;
 #[path = "support/cli.rs"]
 mod cli;
+#[path = "support/console_fixture.rs"]
+mod console_fixture;
 #[path = "support/host_fixture.rs"]
 mod host_fixture;
 #[path = "support/hosted_agent_cleanup.rs"]
@@ -18,14 +20,13 @@ use cagents::{
         ServerResponse, read_frame, write_frame,
     },
 };
-use host_fixture::{Options, PrivateHostFixture, retained_fixture};
-use private_cli_capture::{DEFAULT_CLI_ENVIRONMENT, PrivateEnvironment};
+use console_fixture::DAEMON_ENVIRONMENT;
+use host_fixture::{PrivateHostFixture, retained_fixture};
 use serde_json::Value;
 use std::{
     fs,
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::Path,
-    process::Output,
     thread,
     time::{Duration, Instant},
 };
@@ -33,13 +34,6 @@ use std::{
 // Exercise the shipped CLI, daemon, actual PTY console and provider protocol
 // together. Every filesystem path and subprocess belongs to this fixture.
 type Fixture = PrivateHostFixture;
-
-const DAEMON_ENVIRONMENT: PrivateEnvironment = PrivateEnvironment {
-    inherit_authority: false,
-    claude_config: true,
-    terminal: true,
-    adopted_path: true,
-};
 
 impl PrivateHostFixture {
     fn new() -> Self {
@@ -52,27 +46,8 @@ impl PrivateHostFixture {
         Self::with_programs(|root| Self::install_program(root, "claude", script))
     }
 
-    fn install_program(root: &Path, name: &str, script: &str) {
-        let program = root.join("bin").join(name);
-        fs::write(&program, script).unwrap();
-        fs::set_permissions(program, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-
     fn with_programs(install: impl FnOnce(&Path)) -> Self {
-        let mut fixture = Self::new_unstarted(Options {
-            daemon_environment: DAEMON_ENVIRONMENT,
-            cli_environment: PrivateEnvironment {
-                terminal: true,
-                ..DEFAULT_CLI_ENVIRONMENT
-            },
-            readiness_timeout: Duration::from_secs(10),
-            command_timeout: Duration::from_secs(20),
-            // Explicit close includes the provider's interrupt/teardown budget.
-            close_timeout: Duration::from_secs(80),
-        });
-        fs::create_dir(fixture.root.path().join("home/.claude")).unwrap();
-        fixture.init_project("main", true);
-        install(fixture.root.path());
+        let mut fixture = Self::with_programs_unstarted(install);
         fixture.start_daemon();
         fixture
     }
@@ -120,66 +95,6 @@ impl PrivateHostFixture {
         assert_eq!(value["ok"], true);
         assert_eq!(value["data"]["results"].as_array().unwrap().len(), 1);
         value["data"]["results"][0].clone()
-    }
-
-    /// Runs an `agent spawn` that names an idempotency key, repeating it with
-    /// that key while the daemon's acceptance goes unanswered, as the CLI's
-    /// error instructs. Acceptance commits durably before the daemon answers,
-    /// and a stalled disk can hold that commit past even the CLI's 30 s
-    /// acceptance budget, which this capacity contract does not test. The key
-    /// keeps a repeat from starting the work twice. Says whether it repeated.
-    fn answered_spawn(&self, arguments: &[&str]) -> (Output, bool) {
-        let hang_guard = Instant::now() + Duration::from_secs(120);
-        let mut repeated = false;
-        loop {
-            // Thirty seconds per submit, its built-in retry and the 10 s wait
-            // can together outlast output()'s whole 20 s, so allow more here.
-            let deadline = hang_guard.min(Instant::now() + Duration::from_secs(80));
-            let output = self.output_until(arguments, deadline);
-            let unanswered = !output.status.success()
-                && serde_json::from_slice::<Value>(&output.stderr).is_ok_and(|error| {
-                    error["error"]["details"]["idempotency_key"].is_string()
-                        && error["error"]["message"]
-                            .as_str()
-                            .is_some_and(|message| message.contains("the daemon did not answer"))
-                });
-            if !unanswered {
-                return (output, repeated);
-            }
-            assert!(
-                Instant::now() < hang_guard,
-                "acceptance never answered: {output:?}"
-            );
-            repeated = true;
-        }
-    }
-
-    /// Returns an `agent spawn --wait` receipt with its run, once settled, as
-    /// `settled`. The CLI's wait budget is not the contract under test: under
-    /// load a run can still be starting when it lapses, so this keeps waiting
-    /// on that exact run.
-    fn settled_spawn(&self, spawned: Output) -> Value {
-        let json = |output: &Output| {
-            // Exit 3 is the CLI's timed-out wait; anything else is a failure.
-            assert!(matches!(output.status.code(), Some(0 | 3)), "{output:?}");
-            let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert_eq!(value["ok"], true, "{value}");
-            value["data"].clone()
-        };
-        let mut receipt = json(&spawned);
-        let run = receipt["run"]["id"].as_str().unwrap().to_owned();
-        let mut settled = receipt.clone();
-        let mut timed_out = !spawned.status.success();
-        let hang_guard = Instant::now() + Duration::from_secs(120);
-        while timed_out {
-            assert!(Instant::now() < hang_guard, "run never settled: {settled}");
-            let deadline = hang_guard.min(Instant::now() + Duration::from_secs(20));
-            let waited = self.output_until(&["agent", "wait", &run, "--timeout", "10"], deadline);
-            settled = json(&waited)["results"][0].clone();
-            timed_out = !waited.status.success();
-        }
-        receipt["settled"] = settled;
-        receipt
     }
 }
 
@@ -781,113 +696,6 @@ fn chat_delivery_survives_daemon_restart() {
         fs::read_to_string(fixture.root.path().join("spawns")).unwrap(),
         "spawn\n"
     );
-}
-
-#[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
-)]
-fn user_cli_keeps_100_completed_chats_open_and_replays_without_another_prompt() {
-    if retained_fixture::run_isolated() {
-        return;
-    }
-    let fixture =
-        Fixture::with_provider(include_str!("../../../tests/fixtures/automation-claude.sh"));
-    let project_path = fixture.root.path().join("project");
-    let project = project_path.to_str().unwrap();
-    fixture.cli(&["project", "open", project]);
-    let mut completed = std::collections::BTreeMap::new();
-    let mut first = None;
-    for index in 0..100 {
-        let name = format!("capacity-{index}");
-        let (spawned, repeated) = fixture.answered_spawn(&[
-            "agent",
-            "spawn",
-            "--provider",
-            "claude",
-            "--repository",
-            project,
-            "--directory",
-            project,
-            "--surface",
-            "chat",
-            "--name",
-            &name,
-            "--prompt",
-            "capacity fixture",
-            "--idempotency-key",
-            &name,
-            "--wait",
-            "--timeout",
-            "10",
-        ]);
-        let receipt = fixture.settled_spawn(spawned);
-        assert!(receipt["retried"].is_boolean(), "{receipt}");
-        // A repeat, or the CLI's own retry after a lost answer, finds the
-        // acceptance its unanswered attempt committed.
-        assert!(
-            receipt["created"] == true || receipt["retried"] == true || repeated,
-            "conversation {index}: {receipt}"
-        );
-        let accepted = &receipt["settled"];
-        assert_eq!(accepted["agent"]["origin"], "User");
-        assert_eq!(accepted["agent"]["closed"], false);
-        assert!(accepted["agent"]["session"]["Chat"].is_object());
-        assert_eq!(accepted["run"]["state"], "Succeeded");
-        assert_eq!(accepted["run"]["result"]["text"], "SCHEDULED_RESULT");
-        let agent = accepted["agent"]["id"].as_str().unwrap().to_owned();
-        let run = accepted["run"]["id"].as_str().unwrap().to_owned();
-        assert!(completed.insert(agent, run).is_none());
-        if index == 0 {
-            first = Some(accepted.clone());
-        }
-    }
-    assert_eq!(completed.len(), 100);
-    // `agent list` currently has no cursor and reads at most 1024 summaries.
-    // Query every exact ID through its documented bounded status command:
-    // this avoids aggregating 100 verbose JSON rows in the fixture's stdout pipe.
-    // All 100 remain open; neither this loop nor setup closes an agent.
-    for (agent, run) in &completed {
-        let retained = fixture.cli(&["agent", "status", agent]);
-        assert_eq!(retained["agent"]["id"].as_str(), Some(agent.as_str()));
-        assert_eq!(retained["run"]["id"].as_str(), Some(run.as_str()));
-        assert_eq!(retained["agent"]["origin"], "User");
-        assert_eq!(retained["agent"]["closed"], false);
-        assert_eq!(retained["run"]["state"], "Succeeded");
-    }
-    let retried = fixture.cli(&[
-        "agent",
-        "spawn",
-        "--provider",
-        "claude",
-        "--repository",
-        project,
-        "--directory",
-        project,
-        "--surface",
-        "chat",
-        "--name",
-        "capacity-0",
-        "--prompt",
-        "capacity fixture",
-        "--idempotency-key",
-        "capacity-0",
-        "--wait",
-        "--timeout",
-        "10",
-    ]);
-    let first = first.unwrap();
-    assert_eq!(retried["created"], false);
-    assert_eq!(retried["agent"]["id"], first["agent"]["id"]);
-    assert_eq!(retried["run"]["id"], first["run"]["id"]);
-    assert_eq!(retried["run"]["state"], "Succeeded");
-    assert_eq!(retried["agent"]["closed"], false);
-    let prompts = fs::read_to_string(fixture.root.path().join("prompts")).unwrap();
-    assert_eq!(prompts.lines().count(), 100);
-    assert!(prompts.lines().all(|line| line == "prompt"));
-    // Existing fixture Drop retires the private counted inventory only after
-    // all retained-conversation and exactly-once provider assertions above.
 }
 
 #[test]
