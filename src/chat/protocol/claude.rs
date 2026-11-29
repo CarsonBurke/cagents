@@ -9604,6 +9604,7 @@ struct HistoryNode {
     compact_record: Option<CompactRecord>,
     visible: bool,
     message: bool,
+    task_notice: bool,
     top_level: bool,
     turn_boundary: bool,
     tool_result_carrier: bool,
@@ -9697,14 +9698,34 @@ fn index_stopped_tools(
         return stopped;
     }
     let parent = |node: &HistoryNode| node.original_parent().and_then(|id| nodes.get(id));
+    let conversation_message = |node: &HistoryNode| node.message && !node.task_notice;
     let mut children = HashMap::new();
     if !markers.is_empty() {
-        for (id, node) in nodes.iter().filter(|(_, node)| node.top_level) {
-            if let Some(parent) = node.original_parent() {
-                children
-                    .entry(parent)
-                    .and_modify(|child| *child = None)
-                    .or_insert(Some((id.as_str(), node)));
+        // A progress or task record can point to a message without being
+        // part of a reply. Index only paths that lead to another message.
+        for (id, node) in nodes
+            .iter()
+            .filter(|(_, node)| node.top_level && conversation_message(node))
+        {
+            let mut child = (id.as_str(), node);
+            while let Some(parent_id) = child.1.original_parent() {
+                match children.entry(parent_id) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.insert(None);
+                        break;
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(Some(child));
+                    }
+                }
+                let Some(parent) = nodes.get(parent_id).filter(|parent| {
+                    parent.top_level
+                        && !conversation_message(parent)
+                        && parent.first_order < child.1.first_order
+                }) else {
+                    break;
+                };
+                child = (parent_id, parent);
             }
         }
     }
@@ -9719,13 +9740,17 @@ fn index_stopped_tools(
             // Follow only consecutive results on an unbranched continuation.
             let mut id = id.as_str();
             let mut tail = anchor;
+            let mut order = anchor.first_order;
             while let Some(Some((next_id, next))) = children.get(id)
-                && next.tool_result_carrier
+                && (!conversation_message(next) || next.tool_result_carrier)
                 && !next.turn_boundary
-                && next.first_order > tail.first_order
+                && next.first_order > order
             {
                 id = next_id;
-                tail = next;
+                order = next.first_order;
+                if next.tool_result_carrier {
+                    tail = next;
+                }
             }
             Some(tail)
         } else {
@@ -9787,7 +9812,7 @@ fn index_stopped_tools(
                         }
                     }
                 }
-                if node.visible && node.message && !node.tool_result_carrier {
+                if node.visible && conversation_message(node) && !node.tool_result_carrier {
                     refusal_suffix = false;
                 }
             }
@@ -10227,6 +10252,7 @@ impl History {
                     compact_record,
                     visible,
                     message,
+                    task_notice,
                     top_level,
                     turn_boundary,
                     tool_result_carrier,
