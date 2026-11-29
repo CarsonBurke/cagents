@@ -137,7 +137,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Retained<'_> {
             return node.clone();
         }
         let (element, child) = self.parts(tree);
-        let node = element.layout(child, renderer, limits);
+        let node = element.layout(child, renderer, limits).share_children();
         tree.state.downcast_mut::<Memo>().laid_out = Some((*limits, node.clone()));
         node
     }
@@ -350,6 +350,37 @@ mod tests {
         assert_eq!(frames.frame(2, 400.0, &[]), 1, "what it draws changed");
         assert_eq!(frames.frame(2, 300.0, &[]), 1, "the room it has changed");
         assert_eq!(frames.frame(2, 300.0, &[]), 0);
+    }
+
+    #[test]
+    fn retained_layouts_share_descendants_and_place_each_root_independently() {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = kept(1, || {
+            widget::container(widget::Space::new().width(Length::Fill).height(20))
+                .padding(5)
+                .into()
+        });
+        let mut tree = Tree::new(&element);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 100.0));
+        let mut first = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        first.move_to_mut(iced::Point::new(0.0, 40.0));
+        let second = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(first.bounds().y, 40.0);
+        assert_eq!(second.bounds().y, 0.0);
+        assert_eq!(second.children().len(), 1);
+        assert!(std::ptr::eq(first.children(), second.children()));
+
+        let narrower = layout::Limits::new(Size::ZERO, Size::new(300.0, 100.0));
+        let resized = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &narrower);
+        assert_eq!(resized.bounds().width, 300.0);
+        assert_eq!(second.bounds().width, 400.0);
+        assert!(!std::ptr::eq(second.children(), resized.children()));
     }
 
     #[test]
