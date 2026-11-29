@@ -265,13 +265,35 @@ pub fn plan_is_newer(snapshot: &UsageSnapshot, observed_at: Option<u64>, now: u6
         })
 }
 
-/// Keeps newer plan evidence from another reading of the same login.
-pub fn retain_newer_plan(snapshot: &mut UsageSnapshot, other: &UsageSnapshot, now: u64) -> bool {
-    if !matches!(
+/// Whether the reading reports usage on a ChatGPT login.
+pub fn is_chatgpt_usage(snapshot: &UsageSnapshot) -> bool {
+    matches!(
         snapshot.status,
         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-    ) || !plan_is_newer(other, snapshot.codex_plan_observed_at, now)
-    {
+    )
+}
+
+/// Whether usage came back without an identity that binds it to a login.
+pub fn has_unidentified_usage(snapshot: &UsageSnapshot, identity: Option<&Identity>) -> bool {
+    is_chatgpt_usage(snapshot) && !super::resets::may_act_for(identity, identity)
+}
+
+/// The auth mode an identified reading or explicit sign-out establishes.
+/// Unavailable usage alone can mean an unsupported RPC or a missing CLI.
+pub fn verified_login_mode(
+    snapshot: Option<&UsageSnapshot>,
+    identity: Option<&Identity>,
+) -> Option<bool> {
+    if snapshot.is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin) {
+        Some(false)
+    } else {
+        super::resets::may_act_for(identity, identity).then_some(true)
+    }
+}
+
+/// Keeps newer plan evidence from another reading of the same login.
+pub fn retain_newer_plan(snapshot: &mut UsageSnapshot, other: &UsageSnapshot, now: u64) -> bool {
+    if !is_chatgpt_usage(snapshot) || !plan_is_newer(other, snapshot.codex_plan_observed_at, now) {
         return false;
     }
     snapshot.plan.clone_from(&other.plan);
@@ -366,10 +388,7 @@ impl LoginUpdate {
         let Some(snapshot) = snapshot else {
             return true;
         };
-        let signed_in = !matches!(
-            snapshot.status,
-            UsageStatus::NeedsLogin | UsageStatus::Unavailable
-        );
+        let signed_in = is_chatgpt_usage(snapshot);
         let plan = snapshot
             .plan
             .as_deref()

@@ -788,6 +788,9 @@ class Scenario:
         elif method in ("skills/list", "thread/queue/list"):
             result = {"data": [], "nextCursor": None}
         elif method == "account/read":
+            # Keep limits available when the account lookup alone fails.
+            if (Path(codex_home) / "fixture-account-read-error").is_file():
+                return [{"id": identifier, "error": {"code": -32000, "message": "Fixture account lookup failed"}}]
             # CODEX_HOME/fixture-account-email gives an account home its own
             # login, so a second linked home is a different account.
             email = Path(codex_home) / "fixture-account-email"
