@@ -108,6 +108,14 @@ impl OriginalProcesses {
         });
         self.armed = false;
     }
+
+    fn confirm_closed(&mut self) {
+        assert!(
+            self.pins.iter().all(|pin| pin.exited().unwrap()),
+            "a successful public Close proves exit of the original root and holder"
+        );
+        self.armed = false;
+    }
 }
 impl Drop for OriginalProcesses {
     fn drop(&mut self) {
@@ -754,7 +762,7 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
         }
         // Existing public checked Close, not ordinary Stop or a new recovery
         // wire operation, deliberately authorizes each original destruction.
-        for ((source, _), handle) in sources.iter().zip(handles.iter()) {
+        for (((source, _), handle), original) in sources.iter().zip(&handles).zip(&mut roots) {
             // Successful lineage restoration detaches execution client zero.
             // Reattach through the real public route before its checked Close;
             // the unresolved original is already attached and stays parked.
@@ -795,9 +803,7 @@ fn restore_keeps_partial_originals_and_raw_prefix_reachable_after_commit_or_stor
                 }
             ));
             assert!(handle.worker_joined_for_test());
-        }
-        for root in &mut roots {
-            root.settle();
+            original.confirm_closed();
         }
         for owner in &owners {
             assert!(
@@ -1079,7 +1085,7 @@ fn orphan_registry_failure_keeps_the_committed_original_in_recovery_until_explic
             }
         ));
         assert!(adopted.worker_joined_for_test());
-        processes.settle();
+        processes.confirm_closed();
         assert!(!crate::daemon::holder_registry::retirement_pending(&owner).unwrap());
         assert!(!successor.lock().unwrap().recovery_owns_work());
         successor.lock().unwrap().request_shutdown();

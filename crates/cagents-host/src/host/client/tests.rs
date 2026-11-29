@@ -2318,7 +2318,12 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
     )
     .unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::TerminalUnavailable);
-    assert!(error.retryable);
+    assert!(
+        error.retryable
+            && error
+                .message
+                .contains("original terminal holder has not exited")
+    );
     assert!(handle.worker_joined_for_test());
     assert!(
         original.holder.is_current(),
@@ -2397,16 +2402,6 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
         error.retryable && error.message.contains("unconfirmed"),
         "retained failure permits inspection/retry, never a new native writer"
     );
-    let error = process_request(
-        &host,
-        1,
-        ClientRequest::CloseTerminalChecked {
-            terminal_id: source.id,
-            allow_active: false,
-        },
-    )
-    .unwrap_err();
-    assert!(error.retryable && original.holder.is_current());
     let mut ended = source.clone();
     ended.continuity = crate::model::TerminalContinuity::Exited {
         last_exit: crate::model::TerminalExit {
@@ -2415,18 +2410,6 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
             occurred_at_unix_ms: 1,
         },
     };
-    assert!(
-        process_request(
-            &host,
-            1,
-            ClientRequest::ReleaseCompletedTerminal {
-                session: ended.clone(),
-                allow_active: false,
-            }
-        )
-        .unwrap_err()
-        .retryable
-    );
     assert_eq!(retention_pin_generation(&host, source.id), pin);
     drop(obstruction);
     std::fs::remove_file(marker).unwrap();

@@ -1124,10 +1124,11 @@ fn finish_terminal_close(
     host: &SharedHost,
     close: TerminalCloseRetirement,
 ) -> Result<(), ProtocolError> {
-    let result = match close
-        .handle
-        .completed_retirement(&close.source, &close.proof)
-    {
+    let retirement =
+        close
+            .handle
+            .completed_retirement_until(&close.source, &close.proof, close.deadline);
+    let result = match retirement {
         crate::terminal::TerminalRetirement::Released => Ok(()),
         crate::terminal::TerminalRetirement::Pending => {
             Err("Terminal worker retirement is still pending".into())
