@@ -372,10 +372,11 @@ pub(super) fn admit(host: &SharedHost, request: &ClientRequest) -> Result<(), Pr
                 | ClientRequest::ListPage { .. }
                 | ClientRequest::ChatList
                 | ClientRequest::ChatListPage { .. }
-                // These only see this daemon's live bridge connections.
+                // Bridge presence concerns only this daemon's live connections.
                 | ClientRequest::WatchMobile {
                     topic: crate::terminal_ipc::MobileWatch::BridgePresence,
                 }
+                | ClientRequest::RegisterMobileBridge(_)
                 | ClientRequest::ReadMobileBridges { .. }
         )
     {
