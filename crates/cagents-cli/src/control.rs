@@ -686,7 +686,7 @@ where
         );
         return ExitCode::FAILURE;
     }
-    // Validate local list filters before staged routing can recover a daemon.
+    // Consult only a running registry for an invalid local list filter.
     let existing_only = match &cli.command {
         TopCommand::Channel { command } => match channel_list_path_error(command) {
             Ok(Some(error)) => {
@@ -2805,9 +2805,9 @@ fn execute_channel_with(
     connect: impl FnOnce(bool, bool) -> Result<ControlClient, AppError>,
 ) -> Result<CommandOutput, AppError> {
     let mutation = channel_command_mutates(&command);
-    // A missing local filter can name a removed checkout, but only a running
-    // registry can distinguish it from a typo. Never start a daemon for one.
-    let missing = channel_list_path_error(&command)?;
+    // An invalid local directory can still be a stored project key. Only
+    // consult a running registry for it.
+    let path_error = channel_list_path_error(&command)?;
     let selected = match &command {
         ChannelCommand::Spawn {
             repository,
@@ -2821,9 +2821,9 @@ fn execute_channel_with(
         } => Some(path.clone()),
         _ => None,
     };
-    let mut client = connect(mutation, missing.is_some()).map_err(|error| {
+    let mut client = connect(mutation, path_error.is_some()).map_err(|error| {
         if error.kind == "daemon_not_running" {
-            missing.unwrap_or(error)
+            path_error.unwrap_or(error)
         } else {
             error
         }
@@ -3088,8 +3088,8 @@ fn registered_project_path(path: Option<PathBuf>) -> Result<PathBuf, AppError> {
     absolute_working_directory(path).map_err(|error| AppError::new("repository", error))
 }
 
-/// Checks a local list filter before connecting. Only an absent directory can
-/// still name a removed checkout in the registry.
+/// A local filesystem error limits listing to a running registry, where an
+/// exact key can still identify a project after its checkout changes on disk.
 fn channel_list_path_error(command: &ChannelCommand) -> Result<Option<AppError>, AppError> {
     let ChannelCommand::List {
         repository: Some(path),
@@ -3101,17 +3101,14 @@ fn channel_list_path_error(command: &ChannelCommand) -> Result<Option<AppError>,
     if cagents::device::is_remote() {
         return Ok(None);
     }
-    match std::fs::metadata(&path) {
-        Ok(metadata) if metadata.is_dir() => Ok(None),
-        Ok(_) => Err(AppError::new(
+    Ok(match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_dir() => None,
+        Ok(_) => Some(AppError::new(
             "repository",
             format!("`{}` is not a directory", path.display()),
         )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            Ok(Some(AppError::new("repository", error)))
-        }
-        Err(error) => Err(AppError::new("repository", error)),
-    }
+        Err(error) => Some(AppError::new("repository", error)),
+    })
 }
 
 /// Resolves a path naming a project the registry may already hold.
@@ -5563,29 +5560,75 @@ mod tests {
     }
 
     #[test]
-    fn channel_list_validates_its_filter_without_starting_a_daemon_for_a_missing_path() {
+    fn channel_list_reports_invalid_filters_without_starting_a_daemon() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("file");
         std::fs::write(&file, "").unwrap();
-        let list = |path| ChannelCommand::List {
-            repository: Some(path),
-        };
-        let error = execute_channel_with(list(file), |_, _| panic!("file reaches the connector"))
+
+        for path in [
+            file.clone(),
+            file.join(".git"),
+            directory.path().join("missing"),
+        ] {
+            let error = execute_channel_with(
+                ChannelCommand::List {
+                    repository: Some(path),
+                },
+                |mutation, existing_only| {
+                    assert!(!mutation);
+                    assert!(existing_only);
+                    Err(AppError::new("daemon_not_running", "daemon absent"))
+                },
+            )
             .err()
             .unwrap();
-        assert_eq!(error.kind, "repository");
+            assert_eq!(error.kind, "repository");
+        }
+    }
 
-        let error = execute_channel_with(
-            list(directory.path().join("missing")),
-            |mutation, existing_only| {
-                assert!(!mutation);
-                assert!(existing_only);
-                Err(AppError::new("daemon_not_running", "daemon absent"))
-            },
-        )
-        .err()
-        .unwrap();
-        assert_eq!(error.kind, "repository");
+    #[test]
+    fn channel_list_reads_stored_keys_after_a_checkout_becomes_a_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path().canonicalize().unwrap().join("checkout");
+        std::fs::write(&checkout, "").unwrap();
+
+        for repository in [checkout.clone(), checkout.join(".git")] {
+            let id = ChannelId::new();
+            let model = model_with_channels(&repository, &[(id, "review", 1)]);
+            let expected = json!(model.channels);
+            let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+            let peer_proof = proof("session", "boot", "incarnation");
+            let server = thread::spawn(move || {
+                let hello: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+                write_frame(
+                    &mut server_stream,
+                    &connected_envelope(hello.request_id, peer_proof.clone(), peer_proof.clone()),
+                )
+                .unwrap();
+                for _ in 0..2 {
+                    let read: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+                    assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
+                    write_frame(
+                        &mut server_stream,
+                        &model_envelope(read.request_id, peer_proof.clone(), model.clone()),
+                    )
+                    .unwrap();
+                }
+            });
+            let output = execute_channel_with(
+                ChannelCommand::List {
+                    repository: Some(repository),
+                },
+                |mutation, existing_only| {
+                    assert!(!mutation);
+                    assert!(existing_only);
+                    ControlClient::from_stream(client_stream).map_err(protocol_error)
+                },
+            )
+            .unwrap();
+            server.join().unwrap();
+            assert_eq!(output.data["channels"], expected);
+        }
     }
 
     /// A `..` after a symbolic link in a path that exists climbs out of the
