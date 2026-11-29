@@ -626,15 +626,12 @@ fn remote_status_reports_a_stopped_daemon_without_starting_it() {
     );
 }
 
-#[test]
-fn remote_status_reports_a_daemon_lease_without_starting_another_daemon() {
+fn hold_remote_daemon_lease(
+    fixture: &Fixture,
+    owner_pid: Option<u32>,
+) -> cagents::instance::OwnedLock {
     use std::os::unix::fs::OpenOptionsExt;
 
-    if !user_fixture::enter() {
-        return;
-    }
-    let fixture = Fixture::new();
-    configure_remote_fixture(&fixture, false);
     let runtime = fixture
         .root
         .path()
@@ -648,7 +645,22 @@ fn remote_status_reports_a_daemon_lease_without_starting_another_daemon() {
         .mode(0o600)
         .open(runtime.join("cagentsd.lock"))
         .unwrap();
-    let _lease = cagents::instance::owned_file_lock(lease, libc::LOCK_EX).unwrap();
+    if let Some(pid) = owner_pid {
+        serde_json::to_writer(&lease, &serde_json::json!({ "pid": pid })).unwrap();
+    }
+    cagents::instance::owned_file_lock(lease, libc::LOCK_EX).unwrap()
+}
+
+#[test]
+fn remote_status_reports_a_daemon_lease_without_starting_another_daemon() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    configure_remote_fixture(&fixture, false);
+    // Startup can hold the lease before it records a PID. Keep the legacy
+    // transition answer while the probe cannot establish an owner.
+    let _lease = hold_remote_daemon_lease(&fixture, None);
     let path = format!(
         "{}:/usr/bin:/bin",
         fixture.root.path().join("bin").display()
@@ -663,6 +675,57 @@ fn remote_status_reports_a_daemon_lease_without_starting_another_daemon() {
     assert_eq!(reply["data"]["device"], "fixture", "{reply}");
     assert_eq!(reply["data"]["daemon_present"], true, "{reply}");
     assert_eq!(reply["data"]["running"], false, "{reply}");
+    assert!(!fixture.root.path().join("spawned").exists());
+}
+
+#[test]
+fn remote_status_reports_an_exited_owner_even_while_an_updater_holds_its_lease() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    configure_remote_fixture(&fixture, false);
+    let mut previous_owner = std::process::Command::new("/bin/true").spawn().unwrap();
+    let _lease = hold_remote_daemon_lease(&fixture, Some(previous_owner.id()));
+    assert!(previous_owner.wait().unwrap().success());
+
+    let bridge = fixture.output(&["--no-start", "daemon", "bridge"], false);
+    assert_eq!(
+        bridge.exit_code,
+        Some(i32::from(cagents::device::BRIDGE_TRANSITION_EXIT)),
+        "{bridge:?}"
+    );
+    assert!(bridge.stdout.is_empty(), "{bridge:?}");
+    let diagnostic = std::str::from_utf8(&bridge.stderr).unwrap();
+    assert!(
+        diagnostic
+            .lines()
+            .any(|line| line == "cagents daemon bridge: daemon_transitioning"),
+        "{diagnostic}"
+    );
+
+    let path = format!(
+        "{}:/usr/bin:/bin",
+        fixture.root.path().join("bin").display()
+    );
+    let output = fixture.run(
+        fixture
+            .command(&["--device", "fixture", "daemon", "status"])
+            .env("PATH", &path),
+    );
+    assert!(output.success, "{output:?}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["data"]["device"], "fixture", "{reply}");
+    assert_eq!(reply["data"]["running"], false, "{reply}");
+    assert_eq!(reply["data"]["daemon_present"], false, "{reply}");
+
+    let stop = fixture.run(
+        fixture
+            .command(&["--device", "fixture", "daemon", "stop"])
+            .env("PATH", &path),
+    );
+    assert_eq!(stop.exit_code, Some(1), "{stop:?}");
+    assert!(stop.stdout.is_empty(), "{stop:?}");
     assert!(!fixture.root.path().join("spawned").exists());
 }
 
