@@ -5980,26 +5980,6 @@ pub(super) fn spawn_pending_terminal(
     .map(|(descriptor, _)| descriptor)
 }
 
-pub(super) fn spawn_terminal_view(
-    shared: &SharedHost,
-    client_id: ClientId,
-    session: TerminalSession,
-    options: TerminalSpawnOptions,
-    execution_environment: Option<crate::terminal_ipc::ChatExecutionEnvironment>,
-    paired: bool,
-) -> Result<TerminalDescriptor, ProtocolError> {
-    start_terminal_view(
-        shared,
-        client_id,
-        session,
-        options,
-        execution_environment,
-        paired,
-        None,
-        None,
-    )
-}
-
 /// Returns the exact worker published with the descriptor. A subsequent lookup
 /// by ID cannot establish ownership: another caller may already have replaced it.
 pub(super) fn spawn_terminal_view_owned(
