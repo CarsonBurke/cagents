@@ -18,6 +18,8 @@ inside a marked fixture home as the session updates it sent, so
 The prompt chooses the turn, by the first of these words it contains as a
 word:
 
+  thoughts    short streamed thoughts, one of several paragraphs, between three
+              shell commands, then an answer
   tools       a plan, a shell command, a file edit with its diff, then an answer
   work        replays the Claude Code turn in FAKE_ACP_WORK as ACP messages,
               shell commands and edits: the conversation-work fixture's
@@ -739,6 +741,8 @@ class Agent:
             return no_allowance(id)
         if text.strip().startswith("/compact"):
             self.say(session, "Compacted the conversation.")
+        elif "thoughts" in words:
+            stop = self.thoughts(session)
         elif "tools" in words:
             stop = self.tools(session)
         elif "work" in words:
@@ -810,6 +814,44 @@ class Agent:
     def think(self, session, text):
         session.update({"sessionUpdate": "agent_thought_chunk",
                         "content": {"type": "text", "text": text}})
+
+    def stream_thought(self, session, text):
+        """A thought streamed in pieces, as the agent writes it."""
+        message = str(uuid.uuid4())
+        for start in range(0, len(text), 24):
+            session.update({"sessionUpdate": "agent_thought_chunk", "messageId": message,
+                            "content": {"type": "text", "text": text[start:start + 24]}})
+
+    def thoughts(self, session):
+        """Antigravity's short progress notes between its tool calls, one of
+        them several paragraphs long, then its answer."""
+        def run(title, command, output):
+            call = "call-" + uuid.uuid4().hex[:8]
+            session.update({"sessionUpdate": "tool_call", "toolCallId": call, "title": title,
+                            "kind": "execute", "status": "in_progress",
+                            "rawInput": {"command": command, "cwd": session.cwd}})
+            session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                            "status": "completed", "rawOutput": {"exitCode": 0},
+                            "content": [{"type": "content",
+                                         "content": {"type": "text", "text": output}}]})
+        self.stream_thought(session, "Looking for a prebuilt PyTorch wheel that targets ROCm 7.1 "
+                                     "before building one from source.")
+        run("Search the package index", "pip index versions torch --index-url "
+            "https://download.example.test/whl/rocm7.1", "torch (2.9.1+rocm7.1)")
+        self.stream_thought(session, "Discovered an available build targeting ROCm 7.1 in the "
+                                     "repository index. Need to verify whether it supports "
+                                     "this GPU's architecture.")
+        run("Read the GPU architecture", "rocminfo | grep -m1 gfx", "  Name: gfx1151")
+        self.stream_thought(session, "The GPU reports gfx1151, which the 2.9 wheels list among "
+                                     "their targets.\n\nThe remaining risk is the system's own "
+                                     "HIP runtime: the wheel bundles its own, so a mismatch would "
+                                     "only show at import.\n\nInstalling it into a fresh "
+                                     "environment keeps the existing one as a fallback.")
+        run("Install the wheel", "uv pip install torch==2.9.1+rocm7.1",
+            "Installed 1 package in 3.2s")
+        self.say(session, "Installed torch 2.9.1 built for ROCm 7.1. It supports gfx1151, "
+                          "so no source build is needed.")
+        return "end_turn"
 
     def tools(self, session):
         plan = [{"content": "Inspect the project", "priority": "high", "status": "in_progress"},

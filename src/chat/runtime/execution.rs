@@ -1,6 +1,10 @@
 //! Bounded prompt results, frozen before a deferred provider decision arrives.
 
-use std::{collections::BTreeMap, os::unix::process::ExitStatusExt, process::ExitStatus};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    os::unix::process::ExitStatusExt,
+    process::ExitStatus,
+};
 
 use crate::{
     agent_execution::{MAX_RESULT_BYTES, ResultSummary, State, Update},
@@ -19,6 +23,8 @@ pub(super) struct Tracker {
 struct Capture {
     order: Vec<String>,
     text: BTreeMap<String, String>,
+    /// Items known to be progress notes, whose later text is not the reply.
+    commentary: BTreeSet<String>,
     bytes: usize,
     truncated: bool,
     diagnostic: Option<String>,
@@ -118,11 +124,12 @@ impl Tracker {
             Event::Item(item) if item.role == Role::Assistant => match &item.content {
                 // The agent's progress notes between steps are not its
                 // reply. Their streamed text carries no phase, so what it
-                // added goes once the item says what it is.
+                // added goes once the item says what it is, and what an
+                // item that opened as one goes on to stream stays out.
                 ItemContent::Text {
                     phase: Phase::Commentary,
                     ..
-                } => capture.remove(&item.id),
+                } => capture.mark_commentary(&item.id),
                 ItemContent::Text {
                     text,
                     thinking: false,
@@ -135,10 +142,11 @@ impl Tracker {
                 role: Role::Assistant,
                 thinking: false,
                 delta,
-            } => capture.put(id, delta, true),
+            } if !capture.commentary.contains(id) => capture.put(id, delta, true),
             Event::ItemsRemoved { ids } => {
                 for id in ids {
                     capture.remove(id);
+                    capture.commentary.remove(id);
                 }
             }
             Event::Error { message, .. } => {
@@ -231,6 +239,19 @@ impl Capture {
         self.bytes += part.len();
     }
 
+    /// Marks `id` a progress note, leaving its text out of the reply. As
+    /// many notes are remembered as messages are kept; past that, what a
+    /// note streams later may reach the reply, which then says it is not
+    /// exactly what the agent answered.
+    fn mark_commentary(&mut self, id: &str) {
+        self.remove(id);
+        if self.commentary.len() < 1024 && id.len() <= 1024 {
+            self.commentary.insert(id.to_owned());
+        } else if !self.commentary.contains(id) {
+            self.truncated = true;
+        }
+    }
+
     fn remove(&mut self, id: &str) {
         if let Some(text) = self.text.remove(id) {
             self.bytes -= text.len();
@@ -297,6 +318,9 @@ mod tests {
                 false,
                 Phase::Commentary,
             ),
+            // An ACP agent's narration opens as a note, then streams on.
+            item("summary", "Discovered the build.", false, Phase::Commentary),
+            text("summary", " Need to verify it next."),
             text("answer", "The warning is harmless."),
             item("answer", "The warning is harmless.", false, Phase::Final),
         ] {
