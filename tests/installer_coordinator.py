@@ -1966,6 +1966,87 @@ exec /usr/bin/rm "$@"
         self.assertFalse(output.exists())
         self.assertEqual(current.readlink(), Path(f'versions/{version}'))
 
+    def test_install_local_restages_the_same_archive_after_stopped_candidate_rollback(self):
+        version, builds, _, run = self.local_install_fixture()
+        previous = self.installed_cli(guarded=True, version='9.9.8')
+        daemon = Path(self.environment['FIXTURE_DAEMON_STATE'])
+        daemon.write_text('recovered owner\n')
+        original_daemon = daemon.stat()
+        staged = run('--stage-only')
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+
+        current = self.prefix / 'current'
+        public = self.home / '.local/bin/cagents'
+        candidate = self.prefix / 'versions' / version
+        cli = candidate / 'bin/cagents'
+        original_cli = cli.stat()
+        stage = candidate / '.cagents-local-candidate-v1'
+        source = candidate / '.cagents-local-source-v1'
+        routing = candidate / '.deferred-owner.json'
+        receipt = candidate / '.cagents-local-stage-archive-v1'
+        digest = receipt.read_bytes()
+        # Reproduce the on-disk state left by publication and selector rollback.
+        selection = self.prefix / '.fixture-selection'
+        selection.symlink_to(f'versions/{version}')
+        selection.replace(current)
+        stage.rename(source)
+        selection.symlink_to('versions/9.9.8')
+        selection.replace(current)
+        self.write(routing, '{"version":1,"owner_version":"9.9.8"}\n')
+        routing.chmod(0o600)
+
+        cached = self.local_archive_cache() / version
+        archive = cached / self.archive.name
+        manifest = cached / self.checksums.name
+        original_archive, original_manifest = archive.read_bytes(), manifest.read_bytes()
+        repacked = gzip.compress(gzip.decompress(original_archive), compresslevel=1, mtime=1)
+        self.assertNotEqual(repacked, original_archive)
+        archive.write_bytes(repacked)
+        manifest.write_text(f'{hashlib.sha256(repacked).hexdigest()}  {archive.name}\n')
+        rejected = run('--stage-only')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('staged archive differs', rejected.stderr)
+        archive.write_bytes(original_archive)
+        manifest.write_bytes(original_manifest)
+
+        extra = candidate / 'unexpected'
+        extra.write_text('keep this file\n')
+        rejected = run('--stage-only')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('the prepared candidate contains unexpected entries', rejected.stderr)
+        self.assertEqual(extra.read_text(), 'keep this file\n')
+        extra.unlink()
+
+        source.chmod(0o644)
+        rejected = run('--stage-only')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('the prepared candidate contains unexpected entries', rejected.stderr)
+        source.chmod(0o600)
+
+        self.environment['FIXTURE_PENDING_RECOVERY'] = '1'
+        rejected = run('--stage-only')
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('retained recovery requires the explicit command', rejected.stderr)
+        del self.environment['FIXTURE_PENDING_RECOVERY']
+        self.assertFalse(stage.exists())
+        self.assertEqual(source.read_text(), '9.9.8\n')
+        self.assertTrue(routing.is_file())
+        self.assertEqual(public.resolve(), previous / 'cagents')
+
+        retried = run('--stage-only')
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertIn('Your current installation is still serving', retried.stdout)
+        self.assertEqual(stage.read_text(), '9.9.8\n')
+        self.assertFalse(source.exists())
+        self.assertFalse(routing.exists())
+        self.assertEqual(receipt.read_bytes(), digest)
+        self.assertTrue(os.path.samestat(original_cli, cli.stat()))
+        self.assertTrue(os.path.samestat(original_daemon, daemon.stat()))
+        self.assertEqual(public.resolve(), previous / 'cagents')
+        self.assertEqual(builds.read_text().splitlines(), [version])
+        self.assertFalse(any(event['event'] in ('daemon-start-fixture', 'daemon-stop', 'upgrade')
+                             for event in self.events()))
+
     def test_standalone_retry_can_resume_a_verified_prepared_candidate(self):
         candidate = self.prepare_candidate()
         inode = (candidate / 'bin/cagents').stat().st_ino
