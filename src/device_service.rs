@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
 /// Leave room for the response envelope without increasing the IPC frame cap.
 pub const MAX_DEVICE_IMAGE_BYTES: usize = crate::terminal::ipc::MAX_FRAME_BYTES - 4096;
+pub mod image_upload;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
     Home,
@@ -99,6 +100,10 @@ pub enum Operation {
     CloseSessions(SessionCloseScope),
     /// Refresh the owning daemon's provider discovery before reading Accounts.
     AccountsRefresh,
+    /// One part of an image a device window sends from the computer
+    /// displaying it, staged in this device's image store once whole.
+    /// Appended wire tag.
+    StageImagePart(image_upload::ImagePart),
 }
 /// Removing a project preserves independently owned sessions. Deleting a
 /// checkout closes all sessions inside the directory that is going away.
@@ -209,6 +214,12 @@ pub enum Reply {
     SessionsClosed(Option<crate::project_sessions::ProjectSessionClosure>),
     WorktreeCreated {
         path: PathBuf,
+    },
+    /// The image bytes the device holds of a [`Operation::StageImagePart`]
+    /// transfer, and the attachment it staged once the image was whole.
+    ImageStaging {
+        received: u64,
+        attachment: Option<crate::chat::Attachment>,
     },
 }
 
@@ -383,6 +394,7 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::ReadImage { root, path } => {
             read_image_file(&root, &path, MAX_DEVICE_IMAGE_BYTES).map(Reply::Image)
         }
+        Operation::StageImagePart(part) => image_upload::receive(part),
         Operation::ReadImageAsset { reference } => {
             crate::chat::attachment_assets::read(&reference, MAX_DEVICE_IMAGE_BYTES)
                 .map(Reply::Image)
@@ -3148,6 +3160,51 @@ mod wire_tests {
         assert_eq!(&decoded, value);
         let json = serde_json::to_value(value).unwrap();
         assert_eq!(serde_json::from_value::<T>(json).unwrap(), *value);
+    }
+
+    #[test]
+    fn image_parts_and_staging_replies_roundtrip_on_binary_and_json_wires() {
+        let part = Operation::StageImagePart(image_upload::ImagePart {
+            upload: uuid::Uuid::new_v4(),
+            provider: Provider::Omp,
+            name: "Screenshot · 2026.png".into(),
+            total: 3 * 1024 * 1024,
+            sha256: "a".repeat(64),
+            offset: 1024 * 1024,
+            bytes: vec![0, 1, 2, 255],
+        });
+        roundtrip(&part);
+        roundtrip(&Reply::ImageStaging {
+            received: 1024,
+            attachment: None,
+        });
+        roundtrip(&Reply::ImageStaging {
+            received: 4,
+            attachment: Some(crate::chat::Attachment {
+                path: "/device/chat-image-assets/image.png".into(),
+                reference: Some(crate::chat::ImageReference {
+                    id: uuid::Uuid::new_v4(),
+                    number: 3,
+                    device: uuid::Uuid::new_v4(),
+                    name: "Screenshot · 2026.png".into(),
+                    sha256: "b".repeat(64),
+                    extension: "png".into(),
+                }),
+            }),
+        });
+        // One full part stays within the frame the device reads from a client.
+        let mut full = postcard::to_allocvec(&Operation::StageImagePart(image_upload::ImagePart {
+            upload: uuid::Uuid::new_v4(),
+            provider: Provider::Codex,
+            name: "n".repeat(256),
+            total: u64::MAX,
+            sha256: "c".repeat(64),
+            offset: u64::MAX,
+            bytes: vec![0; image_upload::PART_BYTES],
+        }))
+        .unwrap();
+        full.extend_from_slice(&[0; 1024]);
+        assert!(full.len() < crate::terminal::ipc::MAX_CLIENT_FRAME_BYTES);
     }
 
     #[test]

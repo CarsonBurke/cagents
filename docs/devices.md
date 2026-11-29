@@ -199,13 +199,22 @@ command looks on the device's SSH PATH first, then tries
 
 The first device-window implementation uses Device files for remote filesystem
 and essential Git operations. The existing rich repository editor, language
-servers, local history resume picker, pull-request UI, advanced worktree management, and
-file attachments are not remote services yet; unsupported local operations are
+servers, local history resume picker, pull-request UI and advanced worktree management
+are not remote services yet; unsupported local operations are
 refused in device windows and tracked in [#688](https://github.com/CarsonBurke/cagents/issues/688). Run advanced Git/worktree tools
 in a remote terminal. Accounts, native provider sign-in, and managed account
 creation, linking, registration, and removal belong to the selected device.
 Codex uses device authentication so its callback need not be forwarded.
 Per-pane device switching is tracked separately in [#687](https://github.com/CarsonBurke/cagents/issues/687).
+
+Images you paste or attach in a device window come from this computer. The
+window sends each one to the device in parts over the device's connection,
+showing **Sending to DEVICE… N%** beside the composer, and the device keeps it
+in its own image store, under the same size and count limits as a local chat,
+so the transcript and the image viewer show it like any other. Other files stay
+on this computer: copy one to the device and mention its path in your message.
+A device running an older cagents can't receive images; the window says so and
+names the update that fixes it.
 
 Choose a device from the bottom-right device menu to switch the current window.
 The replacement connects successfully before the current client closes; daemon

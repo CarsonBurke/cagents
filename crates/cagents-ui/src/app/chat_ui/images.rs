@@ -593,7 +593,7 @@ pub(super) fn attachment_preview(attachment: &chat::Attachment) -> Loaded {
     }
     if crate::device::is_remote() {
         return Loaded::Failed(
-            "The image belongs to another device; local transfer is unavailable.".into(),
+            "This image is on another computer, so it can't be shown here.".into(),
         );
     }
     if let Err(error) = chat::attachment_assets::validate(attachment) {

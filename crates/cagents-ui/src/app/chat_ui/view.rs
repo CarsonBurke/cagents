@@ -4654,9 +4654,9 @@ impl Runtime {
             );
         }
         let attachment_tray = self.attachment_tray(target, transitioning);
-        if self.pastes_pending > 0 {
+        if let Some(caption) = self.attachment_loading_caption() {
             content.push(
-                design::caption("Pasting…")
+                design::caption(caption)
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             );

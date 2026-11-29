@@ -8578,6 +8578,48 @@ fn same_caret_image_pastes_follow_initiation_order_in_both_completion_orders() {
 }
 
 #[test]
+fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
+    let _admission = attachment_draft::test_admission();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.attachment_loading_caption(), None);
+    let ticket = runtime.begin_attachment_insert();
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Pasting…")
+    );
+    let _ = app.handle_chat_ui(Action::AttachmentProgress(
+        target,
+        ticket.id,
+        1 << 20,
+        4 << 20,
+    ));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Sending to the device… 25%")
+    );
+    runtime.cancel_attachment_insert(ticket.id, None);
+    assert_eq!(runtime.attachment_loading_caption(), None);
+    assert!(runtime.attachment_transfers.is_empty());
+    // A report that arrives after its attachment settled is not kept.
+    let _ = app.handle_chat_ui(Action::AttachmentProgress(
+        target,
+        ticket.id,
+        4 << 20,
+        4 << 20,
+    ));
+    assert!(
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .attachment_transfers
+            .is_empty()
+    );
+}
+
+#[test]
 fn completing_an_image_selection_cancels_an_overlapping_jobs_lease_before_its_io() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|first| {
@@ -8606,6 +8648,8 @@ fn completing_an_image_selection_cancels_an_overlapping_jobs_lease_before_its_io
             clipboard_image::stage_file_active(
                 PathBuf::from("/must-not-read-after-overlapping-paste.png"),
                 u64::MAX,
+                crate::agent::Provider::Codex,
+                &mut |_, _| {},
                 &b
             )
             .unwrap_err()
