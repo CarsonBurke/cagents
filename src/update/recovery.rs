@@ -110,18 +110,18 @@ impl std::fmt::Display for TargetRecoveryRequired {
 impl std::error::Error for TargetRecoveryRequired {}
 
 impl Census {
-    pub(super) fn replay_interrupted_retirement(&self) -> bool {
+    pub(super) fn retirement_archive_available(&self) -> bool {
         let Some(source) = &self.source else {
             return false;
         };
-        let replay = || {
+        let find_archive = || {
             let Some(store) = crate::upgrade::handoff::Store::existing()? else {
                 return Ok(false);
             };
-            crate::upgrade::recovery::replay_retirement_for_source(&store.path, source)
+            crate::upgrade::recovery::retirement_archive_available_for_source(&store.path, source)
         };
-        replay().unwrap_or_else(|error| {
-            tracing::warn!(%error, "interrupted checkpoint archival could not be completed");
+        find_archive().unwrap_or_else(|error| {
+            tracing::warn!(%error, "checkpoint archival could not be confirmed or completed");
             false
         })
     }
@@ -464,7 +464,7 @@ impl Census {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let busy = BusyPatience::shared_for(VERIFIER_BUSY_PATIENCE);
                 let mut receipt = self.verify(busy)?;
-                if retire && !receipt.usable() && self.replay_interrupted_retirement() {
+                if retire && !receipt.usable() && self.retirement_archive_available() {
                     receipt = self.verify(busy)?;
                 }
                 if retire && receipt.usable() {
@@ -1890,7 +1890,7 @@ pub fn verify_file_retiring(
     };
     let receipt = match verify() {
         Err(_)
-            if Census::load(census).is_ok_and(|census| census.replay_interrupted_retirement()) =>
+            if Census::load(census).is_ok_and(|census| census.retirement_archive_available()) =>
         {
             verify()?
         }

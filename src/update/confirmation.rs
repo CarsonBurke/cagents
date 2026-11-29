@@ -97,12 +97,17 @@ pub(super) fn now_ms() -> u64 {
 
 /// A stable, private cancellation nonce exists before the worker is spawned,
 /// independently of the previews it will later publish for approval.
-pub(super) fn initialize(state: &Path, job: &str) -> Result<(), UpdateError> {
-    let file = private_create(&state.join(format!("{job}.cancel-nonce")))?;
-    serde_json::to_writer(&file, &uuid::Uuid::new_v4().to_string())?;
-    file.sync_all()?;
-    File::open(state)?.sync_all()?;
-    Ok(())
+pub(super) fn initialize(state: &Path, job: &str) -> Result<PathBuf, UpdateError> {
+    let path = state.join(format!("{job}.cancel-nonce"));
+    let file = private_create(&path)?;
+    let result = (|| {
+        serde_json::to_writer(&file, &uuid::Uuid::new_v4().to_string())?;
+        file.sync_all()?;
+        File::open(state)?.sync_all()?;
+        Ok::<_, UpdateError>(())
+    })();
+    result.inspect_err(|_| discard_unpublished_artifact(&path))?;
+    Ok(path)
 }
 
 fn cancellation_nonce(state: &Path, job: &str) -> Result<Option<String>, UpdateError> {

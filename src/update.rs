@@ -1783,19 +1783,34 @@ fn publish_worker_job(
     let bytes = serde_json::to_vec(request)?;
     let request_path = state.join(format!("{}.request", job.id));
     let mut request_file = private_create(&request_path)?;
-    if let Err(error) = request_file
-        .write_all(&bytes)
-        .and_then(|()| request_file.sync_all())
-    {
-        let _ = fs::remove_file(&request_path);
-        return Err(error.into());
+    let staged = (|| {
+        request_file.write_all(&bytes)?;
+        request_file.sync_all()?;
+        let log = private_create(&job.log_path)?;
+        // Initializing cancellation syncs the directory entries before status
+        // can point to the request or retire the previous job's resume data.
+        let nonce = confirmation::initialize(state, &job.id)
+            .inspect_err(|_| discard_unpublished_artifact(&job.log_path))?;
+        Ok::<_, UpdateError>((log, nonce))
+    })();
+    let (log, nonce) = staged.inspect_err(|_| discard_unpublished_artifact(&request_path))?;
+    if let Err(error) = write_new_job(state, job) {
+        // A rename can succeed before the status directory fails to sync.
+        // Keep the files when status names this job or cannot be read.
+        if read_job(state).is_ok_and(|current| current.is_none_or(|current| current.id != job.id)) {
+            for path in [&request_path, &job.log_path, &nonce] {
+                discard_unpublished_artifact(path);
+            }
+        }
+        return Err(error);
     }
-    let log = private_create(&job.log_path)?;
-    // Initializing cancellation also syncs the directory entries, so the
-    // request is durable before status can point to it or retire prior data.
-    confirmation::initialize(state, &job.id)?;
-    write_new_job(state, job)?;
     Ok(log)
+}
+
+fn discard_unpublished_artifact(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        tracing::warn!(%error, path = %path.display(), "could not remove an unpublished update file");
+    }
 }
 
 fn spawn_update_worker(

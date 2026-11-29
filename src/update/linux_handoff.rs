@@ -546,6 +546,7 @@ fn settle_accepted_job(
     work: &[RecordedWork],
     finish: impl FnOnce(&mut UpdateJob, &Acceptance) -> Result<Completion, UpdateError>,
 ) -> Result<(), UpdateError> {
+    job.message.clear();
     let result = match approved.accepted_from(retained) {
         Ok(Some(accepted)) => {
             job.in_flight = work.iter().map(|record| record.outcome.clone()).collect();
@@ -556,7 +557,7 @@ fn settle_accepted_job(
     };
     job.confirmation = None;
     job.refusal = result.as_ref().err().and_then(UpdateError::refusal);
-    job.message = completion_message(&result, &job, false);
+    job.message = completion_message(&result, &job, !job.message.is_empty());
     job.phase = if result.is_ok() {
         UpdatePhase::Complete
     } else {
@@ -640,7 +641,7 @@ fn finish_windows(
         Ok(receipt)
     };
     let receipt = match verify_inventory() {
-        Err(_) if census.replay_interrupted_retirement() => verify_inventory(),
+        Err(_) if census.retirement_archive_available() => verify_inventory(),
         result => result,
     };
     // A Ready successor can prove individual outcomes even if the complete
@@ -687,10 +688,26 @@ fn finish_windows(
     let pane_notes = verified_window_restore_notes(&handoff.windows, launched, verified)
         .map_err(|error| windows::reopen_failure(state, job, error))?;
 
-    recovery::retire_current_service(source::BusyPatience::for_one_run())?;
-    let receipt = verify_inventory()?;
-    verify_target()?;
-    receipt.save(&recovery::outcome_path(state, &handoff.job))?;
+    let verify_reopened_service = || {
+        recovery::retire_current_service(source::BusyPatience::for_one_run())?;
+        let receipt = verify_inventory()?;
+        verify_target()?;
+        receipt.save(&recovery::outcome_path(state, &handoff.job))
+    };
+    complete_after_reopening(job, pane_notes, verify_reopened_service())
+}
+
+fn complete_after_reopening(
+    job: &mut UpdateJob,
+    pane_notes: Option<String>,
+    verification: Result<(), UpdateError>,
+) -> Result<Completion, UpdateError> {
+    if let Err(error) = verification {
+        if let Some(notes) = pane_notes {
+            job.message = format!("{}\n\n{notes}", error.record_message());
+        }
+        return Err(error);
+    }
     Ok(Completion {
         handoff: super::Handoff::Served,
         pane_notes,
@@ -705,6 +722,31 @@ fn record_restored_work(job: &mut UpdateJob, work: &[RecordedWork], restore: &Wo
 mod tests {
     use super::*;
     use crate::model::{HostIncarnation, HostSessionId};
+
+    #[test]
+    fn the_finisher_keeps_authenticated_pane_notes_after_daemon_verification_fails() {
+        let state = tempfile::tempdir().unwrap();
+        let worker = Process::read(std::process::id() as i32).unwrap();
+        let (job, mut approved) = saved_handoff(state.path(), worker);
+        write_state_file(state.path(), &artifact(&job.id), &approved).unwrap();
+        let retained = Handoff::read(state.path(), &job).unwrap().unwrap();
+        approved.accepted = None;
+        let error = settle_accepted_job(state.path(), job, &approved, retained, &[], |job, _| {
+            complete_after_reopening(
+                job,
+                Some("primary: A pane could not restore".into()),
+                Err(UpdateError::Timeout("Daemon inventory verification")),
+            )
+        })
+        .unwrap_err();
+        assert!(matches!(error, UpdateError::Timeout(_)));
+        let settled = read_job(state.path()).unwrap().unwrap();
+        assert_eq!(settled.phase, UpdatePhase::Failed);
+        assert_eq!(
+            settled.message,
+            "Daemon inventory verification timed out\n\nprimary: A pane could not restore"
+        );
+    }
 
     fn proof(id: &str) -> HostSessionProof {
         HostSessionProof {
