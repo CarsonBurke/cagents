@@ -304,6 +304,20 @@ async fn run_reading(
             reset.claude_usage = None;
         }
     }
+    // Only for a scheduled reading: a refresh the reader asked for, a
+    // sign-in's check or a restore wants this check's own answer, which
+    // confirms the sign-in whatever the quota read did.
+    if reuse == Reuse::Reading
+        && let Outcome::Answered { snapshot, .. } = &outcome
+        && let Some(detail) = failed_quota_read(snapshot, || {
+            cache
+                .as_ref()
+                .zip(key.as_ref())
+                .and_then(|(cache, key)| cache.load(now_ms()).remove(key))
+        })
+    {
+        outcome = Outcome::Failed(detail);
+    }
     if let (
         Outcome::Answered {
             identity,
@@ -332,6 +346,23 @@ async fn run_reading(
         .await;
     }
     outcome
+}
+
+/// Why a scheduled check is a failed one, where `snapshot` lacks figures only
+/// because Antigravity's quota read failed after its session confirmed the
+/// sign-in, while the `previous` answer has some. Those are the last known
+/// figures, not none: they are kept as they were, and the check is retried
+/// with a failure's backoff, as any other provider's would be.
+fn failed_quota_read(
+    snapshot: &UsageSnapshot,
+    previous: impl FnOnce() -> Option<Entry>,
+) -> Option<String> {
+    let detail = snapshot.detail.as_deref().filter(|detail| {
+        snapshot.windows.is_empty() && antigravity_usage::failed_to_read(detail)
+    })?;
+    previous()
+        .is_some_and(|previous| !previous.snapshot.windows.is_empty())
+        .then(|| detail.to_owned())
 }
 
 enum Prepared {
@@ -3693,6 +3724,53 @@ PATH=/fixture/bin eval "$3"
             Prepared::Done(Outcome::Answered { snapshot, .. })
                 if snapshot.source == UsageSource::Cache
         ));
+    }
+
+    #[test]
+    fn a_failed_quota_read_keeps_the_figures_read_before() {
+        let entry = |windows: Vec<crate::account::UsageWindow>| Entry {
+            identity: None,
+            snapshot: UsageSnapshot {
+                windows,
+                ..UsageSnapshot::state(UsageStatus::Ok, "", 1)
+            },
+            inventory_observed_at: Some(1),
+        };
+        let pooled = crate::account::UsageWindow {
+            key: "agy:Gemini Models:gemini-5h".into(),
+            kind: crate::account::WindowKind::Scoped,
+            label: "Gemini Models · 5-hour".into(),
+            used: 0.3,
+            resets_at: None,
+            span_secs: Some(18_000),
+            binding: false,
+        };
+        let timed_out = "Antigravity took too long to report its usage limits.";
+        let unread = UsageSnapshot::state(UsageStatus::Ok, timed_out, 2);
+        assert_eq!(
+            failed_quota_read(&unread, || Some(entry(vec![pooled.clone()]))).as_deref(),
+            Some(timed_out)
+        );
+        // With nothing read before, the confirmed sign-in stands with why
+        // there are no figures.
+        assert_eq!(failed_quota_read(&unread, || Some(entry(vec![]))), None);
+        assert_eq!(failed_quota_read(&unread, || None), None);
+        // An account that reports no quota has none to keep.
+        let none = UsageSnapshot::state(
+            UsageStatus::Ok,
+            "Antigravity didn't return any usage limits for this account.",
+            2,
+        );
+        assert_eq!(
+            failed_quota_read(&none, || Some(entry(vec![pooled.clone()]))),
+            None
+        );
+        // Nor does a check that read figures.
+        let read = UsageSnapshot {
+            windows: vec![pooled.clone()],
+            ..UsageSnapshot::state(UsageStatus::Ok, "", 2)
+        };
+        assert_eq!(failed_quota_read(&read, || Some(entry(vec![pooled]))), None);
     }
 
     /// The system Claude login's two records, as the probe reads them: the

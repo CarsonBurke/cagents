@@ -23,6 +23,13 @@ const FAILED: &str = "Antigravity couldn't get this account's usage limits.";
 const UNREADABLE: &str = "Antigravity's usage report couldn't be read.";
 const NO_QUOTA: &str = "Antigravity didn't return any usage limits for this account.";
 
+/// Whether `detail` says this check could not read the quota, rather than
+/// that the account or this version of Antigravity has none to report: a
+/// figure read before still stands as the last known one.
+pub(super) fn failed_to_read(detail: &str) -> bool {
+    [TIMED_OUT, FAILED, UNREADABLE].contains(&detail)
+}
+
 /// What `/usage` reported: each model pool's windows, and whether every
 /// pool has run out, which leaves no model to work with.
 #[derive(Debug, PartialEq)]

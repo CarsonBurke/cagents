@@ -404,6 +404,35 @@ fn model_pools(state: &State, provider: Provider) -> Vec<&str> {
     pools
 }
 
+/// Which of a group's model `pools` get a column when only `fit` do: those
+/// the group is nearest the end of, in the provider's order, so a pool
+/// running out is never the one left to the popover.
+fn tightest_pools<'s>(
+    state: &State,
+    provider: Provider,
+    mut pools: Vec<&'s str>,
+    fit: usize,
+) -> Vec<&'s str> {
+    if pools.len() <= fit {
+        return pools;
+    }
+    let used = |pool: &str| {
+        state
+            .of(provider)
+            .filter(|account| listed(state, account))
+            .filter_map(figures)
+            .flat_map(|snapshot| &snapshot.windows)
+            .filter(|window| account::model_pool(window) == Some(pool))
+            .map(|window| window.used)
+            .fold(f32::NEG_INFINITY, f32::max)
+    };
+    let mut ranked = pools.clone();
+    ranked.sort_by(|left, right| used(right).total_cmp(&used(left)));
+    ranked.truncate(fit);
+    pools.retain(|pool| ranked.contains(pool));
+    pools
+}
+
 /// How one account compares with another under `sort`, ties broken by
 /// name so the order never flickers between two equal rows.
 fn order(state: &State, sort: Sort, left: &AccountState, right: &AccountState) -> Ordering {
@@ -956,6 +985,11 @@ fn group<'a>(
         .align_y(Alignment::Center);
 
     let pools = model_pools(state, provider);
+    let fit = slots(layout, provider, pools.len())
+        .iter()
+        .filter(|slot| matches!(slot, Slot::Pool { .. }))
+        .count();
+    let pools = tightest_pools(state, provider, pools, fit);
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
     if (count > 0 || !logins.is_empty()) && !layout.stacked {
         lines.push(column_titles(layout, provider, &pools));
@@ -2086,6 +2120,16 @@ pub(in crate::app) mod tests {
                 Column::Status,
                 Column::Updated
             ]
+        );
+        // Where only one pool fits, it is the one running out.
+        assert_eq!(
+            tightest_pools(
+                &state,
+                Provider::Antigravity,
+                model_pools(&state, Provider::Antigravity),
+                1
+            ),
+            ["Claude and GPT models"]
         );
         let account = &state.accounts[0];
         // A warning from the other pool is not Gemini's.

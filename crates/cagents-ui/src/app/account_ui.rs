@@ -2163,6 +2163,20 @@ fn preview_row_name(row: &str) -> String {
         return "Extra usage".into();
     }
     let key = row.strip_prefix("window:").unwrap_or(row);
+    // Antigravity keys a window by its model pool and its own bucket id.
+    if let Some((pool, bucket)) = key
+        .strip_prefix("agy:")
+        .and_then(|rest| rest.rsplit_once(':'))
+    {
+        let period = if bucket.ends_with("5h") {
+            "5-hour".into()
+        } else if bucket.ends_with("weekly") {
+            "Weekly".into()
+        } else {
+            account::humanize(bucket)
+        };
+        return format!("{pool} · {period}");
+    }
     match key.split_once(':') {
         _ if key == "session" => "Session".into(),
         _ if key == "weekly_all" => "Weekly".into(),
@@ -2187,7 +2201,10 @@ fn preview_chips(
     if !matches!(
         snapshot.status,
         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-    ) {
+    ) || unread_limits(account.account.provider, snapshot).is_some()
+    {
+        // Nothing was read, so no saved row can be shown or called missing:
+        // the chip says why there are no figures.
         return vec![chip(account, name, now, mode)];
     }
     let provider = account.account.provider;
@@ -9695,6 +9712,29 @@ mod app_tests {
         );
         // Claude and Codex logins can have no limits at all, and say so.
         assert_eq!(unread_limits(Provider::Claude, snapshot), None);
+        // A status-bar pick of pools saved earlier says why there are none,
+        // not that each pick went unreported.
+        let picked = vec![
+            "window:agy:Gemini Models:gemini-5h".to_owned(),
+            "window:agy:Claude and GPT models:3p-weekly".to_owned(),
+        ];
+        let previews = preview_chips(
+            app.account_ui.account(&id).unwrap(),
+            "Antigravity",
+            app.account_ui.now_ms,
+            Some(&picked),
+            AccountUsageDisplay::Left,
+        );
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].text, "Limits unavailable");
+        assert!(!previews[0].tooltip.plain().contains("not reported"));
+        assert_eq!(
+            picked
+                .iter()
+                .map(|row| preview_row_name(row))
+                .collect::<Vec<_>>(),
+            ["Gemini Models · 5-hour", "Claude and GPT models · Weekly"]
+        );
 
         let now_seconds = unix_seconds(app.account_ui.now_ms);
         let pooled = |pool: &str, period: &str, used: f32, reset_in: i64| UsageWindow {

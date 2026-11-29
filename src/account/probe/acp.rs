@@ -278,6 +278,10 @@ fn probed(
             );
             snapshot.windows = quota.windows;
             snapshot.detail = None;
+            // Every allowance is one model pool's, so one with some left is
+            // what lets routing choose this login. With every pool run out,
+            // the status already says Limited, with each pool's reset.
+            snapshot.ordinary_usage_allowed = (!quota.exhausted).then_some(true);
             snapshot
         }
         Err(detail) => UsageSnapshot::state(UsageStatus::Ok, detail, observed_at),
@@ -494,6 +498,50 @@ fn opened(result: &Value, observed_at: u64) -> Opened {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Routing may choose a login with some pool left. One with every pool
+    /// run out is Limited, as Antigravity reports it, not one that may not
+    /// use its plan at all.
+    #[test]
+    fn a_pool_with_some_left_lets_routing_choose_the_login() {
+        let opened = || Opened {
+            signed_in: true,
+            session: None,
+            catalog: None,
+            tier: None,
+            version: None,
+        };
+        let pool = |used: f32| crate::account::UsageWindow {
+            key: "agy:Gemini Models:gemini-5h".into(),
+            kind: crate::account::WindowKind::Scoped,
+            label: "Gemini Models · 5-hour".into(),
+            used,
+            resets_at: None,
+            span_secs: Some(18_000),
+            binding: false,
+        };
+        let read = |used: f32, exhausted: bool| {
+            probed(
+                opened(),
+                1,
+                Ok(Observed {
+                    value: Quota {
+                        windows: vec![pool(used)],
+                        exhausted,
+                    },
+                    observed_at: 1,
+                }),
+            )
+            .snapshot
+        };
+        let some_left = read(0.4, false);
+        assert_eq!(some_left.ordinary_usage_allowed, Some(true));
+        assert!(crate::account::routing::available(&some_left, 1));
+        let run_out = read(1.0, true);
+        assert_eq!(run_out.status, UsageStatus::Limited);
+        assert_eq!(run_out.ordinary_usage_allowed, None);
+        assert!(!crate::account::routing::available(&run_out, 1));
+    }
 
     #[test]
     fn a_session_lists_its_models_levels_defaults_and_tier() {
@@ -814,6 +862,11 @@ mod tests {
         assert_eq!(snapshot.status, UsageStatus::Warning);
         assert_eq!(snapshot.windows.len(), 4);
         assert_eq!(snapshot.detail, None);
+        // Model-pool windows alone still let routing choose this login.
+        assert!(crate::account::routing::available(
+            &snapshot,
+            snapshot.observed_at
+        ));
         let remaining = crate::account::info::RemainingWindow::of(&snapshot, snapshot.observed_at);
         assert_eq!(remaining[0].window.span_secs, Some(5 * 3600));
         assert!((remaining[0].remaining_fraction - 0.65).abs() < 0.0001);
@@ -847,6 +900,8 @@ mod tests {
         assert!(unavailable.identity.is_some());
         assert!(unavailable.catalog.is_some());
         assert!(unavailable.snapshot.windows.is_empty());
+        // Quota it could not read is no evidence of an allowance.
+        assert_eq!(unavailable.snapshot.ordinary_usage_allowed, None);
         assert_eq!(
             unavailable.snapshot.detail.as_deref(),
             Some("Antigravity didn't return any usage limits for this account.")

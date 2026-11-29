@@ -27746,12 +27746,20 @@ fn a_provisional_discovery_moves_no_draft() {
     assert!(app.draft_provider_note(card).is_none());
 }
 
-/// An ACP conversation's current sign-in or no-allowance failure has the
-/// account's status chip read again, as a usage limit does for Claude and
-/// Codex; a notice from history alone does not.
+/// An ACP conversation's current sign-in or no-allowance failure, or for
+/// Antigravity a reached quota, has the account's status chip read again, as
+/// a usage limit does for Claude and Codex; a notice from history alone does
+/// not.
 #[test]
-fn an_acp_chat_s_sign_in_or_allowance_failure_refreshes_its_account() {
+fn an_acp_chat_s_sign_in_allowance_or_quota_failure_refreshes_its_account() {
     let failures = [
+        // Antigravity's chip shows its model pools' quota, which a reached
+        // limit has just changed.
+        (
+            Provider::Antigravity,
+            "Quota exceeded for Claude and GPT models. Try again later.".to_owned(),
+            chat::failure::FailureKind::AccountLimit,
+        ),
         (
             Provider::Antigravity,
             format!(
