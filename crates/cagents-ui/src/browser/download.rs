@@ -102,12 +102,12 @@ pub struct Fetched {
     cache: Option<Arc<CachedDownload>>,
 }
 
-/// Owns the files and prevents pruning by another app instance. The directory
-/// is removed while its shared lock is still held.
+/// Holds the cache lock through removal or expiry renewal.
 #[derive(Debug)]
 struct CacheDirectory {
     tempdir: tempfile::TempDir,
     lock: File,
+    handed_out: AtomicBool,
 }
 
 impl CacheDirectory {
@@ -126,7 +126,22 @@ impl CacheDirectory {
             .tempdir_in(cache)?;
         let lock = File::open(tempdir.path())?;
         lock.lock_shared()?;
-        Ok(Self { tempdir, lock })
+        Ok(Self {
+            tempdir,
+            lock,
+            handed_out: AtomicBool::new(false),
+        })
+    }
+}
+
+impl Drop for CacheDirectory {
+    fn drop(&mut self) {
+        // The desktop may outlive us. Renew before releasing the lock even
+        // when runtime shutdown cancels the queued cleanup.
+        if *self.handed_out.get_mut() {
+            self.tempdir.disable_cleanup(true);
+            let _ = self.lock.set_modified(SystemTime::now());
+        }
     }
 }
 
@@ -134,28 +149,15 @@ impl CacheDirectory {
 #[derive(Debug)]
 struct CachedDownload {
     directory: Option<CacheDirectory>,
-    handed_out: AtomicBool,
     runtime: tokio::runtime::Handle,
 }
 
 impl Drop for CachedDownload {
     fn drop(&mut self) {
-        let Some(mut directory) = self.directory.take() else {
-            return;
-        };
-        let handed_out = *self.handed_out.get_mut();
-        if handed_out {
-            directory.tempdir.disable_cleanup(true);
+        if let Some(directory) = self.directory.take() {
+            // Unlinking a large file can block the UI.
+            self.runtime.spawn_blocking(move || drop(directory));
         }
-        // Unlinking a large file can block the UI. Renew a handed-out copy's
-        // expiry while still holding its lock, since the desktop may read
-        // it after every in-process consumer has released it.
-        self.runtime.spawn_blocking(move || {
-            if handed_out {
-                let _ = directory.lock.set_modified(SystemTime::now());
-            }
-            drop(directory);
-        });
     }
 }
 
@@ -200,8 +202,9 @@ impl Drop for ExternalOpen {
     fn drop(&mut self) {
         if self.may_have_opened
             && let Some(cache) = &self.fetched.cache
+            && let Some(directory) = &cache.directory
         {
-            cache.handed_out.store(true, Ordering::Relaxed);
+            directory.handed_out.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -373,7 +376,6 @@ async fn fetch(
         is_pdf: is_pdf(&head),
         cache: Some(Arc::new(CachedDownload {
             directory: Some(directory),
-            handed_out: AtomicBool::new(false),
             runtime: tokio::runtime::Handle::current(),
         })),
     })
@@ -867,8 +869,9 @@ pub(super) mod tests {
         fs::write(&saved, b"edited").unwrap();
         assert_eq!(fs::read(&handed_out).unwrap(), b"%PDF-");
 
-        opener.finish(true);
+        // Shutdown can discard the queued release without running its worker.
         drop(runtime);
+        opener.finish(true);
         prune(&cache, now + CACHE_LIFETIME / 2);
         assert_eq!(fs::read(&handed_out).unwrap(), b"%PDF-");
         prune(&cache, now + CACHE_LIFETIME * 2);
