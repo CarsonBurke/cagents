@@ -474,10 +474,6 @@ async fn periodically(host: &Weak<HostLock>) {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-#[path = "../../../../tests/support/user_fixture.rs"]
-mod user_fixture;
-
-#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{Install, Operation, Provider, ProviderUpdateResult, run_on_path};
     use crate::account::provider_install::ProviderInstallMethod;
@@ -485,7 +481,7 @@ mod tests {
 
     #[tokio::test]
     async fn scheduled_update_does_not_run_a_shadowing_executable() {
-        if !super::user_fixture::enter() {
+        if !crate::host::user_fixture::enter() {
             return;
         }
         let root = tempfile::tempdir().unwrap();

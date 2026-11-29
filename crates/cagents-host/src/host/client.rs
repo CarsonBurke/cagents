@@ -254,7 +254,7 @@ fn serve_connection<R: Into<crate::terminal_ipc::PreparedResponse>>(
         host,
         handle,
         #[cfg(test)]
-        false,
+        |_| false,
     );
 }
 
@@ -262,12 +262,24 @@ fn serve_connection<R: Into<crate::terminal_ipc::PreparedResponse>>(
 /// kernel peer must be the test process itself to act as the synthetic user.
 #[cfg(test)]
 pub(super) fn serve_fixture_user(stream: UnixStream, client_id: ClientId, host: SharedHost) {
+    serve_with_fixture_user(stream, client_id, host, |peer| {
+        peer.pid == std::process::id()
+    });
+}
+
+#[cfg(test)]
+pub(super) fn serve_with_fixture_user(
+    stream: UnixStream,
+    client_id: ClientId,
+    host: SharedHost,
+    fixture_user: impl Fn(crate::daemon::PeerCredentials) -> bool,
+) {
     serve_connection_inner(
         stream,
         client_id,
         host,
         |host, client, request, reader| process_wire_request(host, client, request, Some(reader)),
-        true,
+        fixture_user,
     );
 }
 
@@ -281,7 +293,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
         ClientRequest,
         &UnixStream,
     ) -> Result<RequestOutcome<R>, WireFailure>,
-    #[cfg(test)] fixture_user: bool,
+    #[cfg(test)] fixture_user: impl Fn(crate::daemon::PeerCredentials) -> bool,
 ) {
     let registration = Registration::new(Arc::clone(&host), client_id);
     let delivery = Arc::clone(&registration.delivery);
@@ -339,7 +351,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 .filter(|peer| peer.uid == crate::daemon::current_uid() && peer.pid > 0);
             let requires_session_authority = peer.is_none_or(|peer| {
                 #[cfg(test)]
-                if fixture_user && peer.pid == std::process::id() {
+                if fixture_user(peer) {
                     return false;
                 }
                 crate::daemon::peer_requires_session_authority(&reader, peer)

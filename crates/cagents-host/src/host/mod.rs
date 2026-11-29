@@ -35,12 +35,22 @@ mod notifications;
 mod provider_shutdown_tests;
 mod provider_status;
 mod provider_update;
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod provider_update_contract;
 mod recovery_admission;
 mod service;
 #[cfg(all(test, target_os = "linux"))]
 mod shutdown_tests;
 mod state;
 mod update_recovery;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../../tests/support/user_fixture.rs"]
+mod user_fixture;
 mod work;
 mod workspace;
 mod worktree_removal;
@@ -194,6 +204,7 @@ fn accept_client(
     next_client_id: &AtomicU64,
     capacity: &ClientCapacity,
     clients: &mut Vec<JoinHandle<()>>,
+    #[cfg(all(test, target_os = "linux"))] fixture_user: Option<&FixtureUser>,
 ) -> io::Result<()> {
     let (stream, _peer_address) = crate::descriptor::accept(listener)?;
     match daemon::peer_uid(&stream) {
@@ -215,17 +226,27 @@ fn accept_client(
     };
     let client_id = next_client_id.fetch_add(1, Ordering::Relaxed);
     let client_host = Arc::clone(host);
-    let serve = client::serve;
     #[cfg(all(test, target_os = "linux"))]
-    let serve = if exit_drain_tests::take_fixture_client(&_peer_address) {
-        client::serve_fixture_user
-    } else {
-        serve
-    };
+    let same_process_fixture = exit_drain_tests::take_fixture_client(&_peer_address);
+    #[cfg(all(test, target_os = "linux"))]
+    let fixture_user = fixture_user.cloned();
     match thread::Builder::new()
         .name(format!("cagentsd-client-{client_id}"))
         .spawn(move || {
-            serve(stream, client_id, client_host);
+            #[cfg(all(test, target_os = "linux"))]
+            match fixture_user {
+                _ if same_process_fixture => {
+                    client::serve_fixture_user(stream, client_id, client_host)
+                }
+                Some(admits) => {
+                    client::serve_with_fixture_user(stream, client_id, client_host, |peer| {
+                        admits(peer)
+                    });
+                }
+                None => client::serve(stream, client_id, client_host),
+            }
+            #[cfg(not(all(test, target_os = "linux")))]
+            client::serve(stream, client_id, client_host);
             // Free the slot before the wake, so its next peer can be admitted.
             drop(permit);
             daemon::wake();
@@ -286,12 +307,19 @@ pub fn run_upgrade_inspection_helper() -> Option<Result<(), String>> {
     upgrade_inspect::entry()
 }
 
+#[cfg(all(test, target_os = "linux"))]
+type FixtureUser = Arc<dyn Fn(daemon::PeerCredentials) -> bool + Send + Sync>;
+
 /// Holds launch exclusion until the daemon listener is ready.
 pub struct DaemonAdmission {
     _guard: crate::instance::DaemonAdmissionGuard,
     lease: Option<std::fs::File>,
     retirement_owned_by_updater: bool,
     standby: Option<daemon::standby::Activated>,
+    #[cfg(all(test, target_os = "linux"))]
+    fixture_user: Option<FixtureUser>,
+    #[cfg(test)]
+    fixture_provider_scheduler: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -561,6 +589,10 @@ pub unsafe fn prepare_daemon_admission(
         lease,
         retirement_owned_by_updater,
         standby: None,
+        #[cfg(all(test, target_os = "linux"))]
+        fixture_user: None,
+        #[cfg(test)]
+        fixture_provider_scheduler: false,
     })
 }
 
@@ -1138,6 +1170,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     let paths = RuntimePaths::discover()?;
     let retirement_owned_by_updater = admission.retirement_owned_by_updater;
+    #[cfg(all(test, target_os = "linux"))]
+    let fixture_user = admission.fixture_user.take();
+    #[cfg(test)]
+    let provider_scheduler_enabled = admission.fixture_provider_scheduler;
+    #[cfg(not(test))]
+    let provider_scheduler_enabled = true;
     let mut standby = admission.standby.take();
     #[cfg(target_os = "macos")]
     let mut ready_admission = standby
@@ -1437,6 +1475,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 &next_client_id,
                 &client_capacity,
                 &mut clients,
+                #[cfg(all(test, target_os = "linux"))]
+                fixture_user.as_ref(),
             ) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     daemon::wait_for_activity_until(&listener, Some(deadline), &[])
@@ -1553,7 +1593,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting automation broker", None);
-    let _provider_update_scheduler = if cfg!(test) || recovery_only {
+    let _provider_update_scheduler = if !provider_scheduler_enabled || recovery_only {
         None
     } else {
         match provider_update::Scheduler::start(Arc::downgrade(&host)) {
@@ -1775,6 +1815,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             &next_client_id,
             &client_capacity,
             &mut clients,
+            #[cfg(all(test, target_os = "linux"))]
+            fixture_user.as_ref(),
         ) {
             Ok(()) => None,
             // Nothing is pending. Park until a peer connects, a client thread
