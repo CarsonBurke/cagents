@@ -1885,6 +1885,20 @@ class Evidence(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in outside.iterdir()), ["account.json"])
         self.assertIn("fixture-home: refusing", (self.task / "logs/session-after.log").read_text())
 
+    def test_fixture_cannot_create_device_home_in_another_marked_task(self) -> None:
+        self.built()
+        other = self.root / "other"
+        other.mkdir()
+        (other / ".cagents-fixture-root").touch()
+        devices = self.task / "fixture/devices"
+        devices.mkdir(parents=True)
+        (devices / "fixture-device").symlink_to(other, target_is_directory=True)
+
+        result = self.run_tool("start", "after", "--keep-state", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("fixture path must stay under its task", (self.task / "logs/session-after.log").read_text())
+        self.assertEqual(list(other.iterdir()), [other / ".cagents-fixture-root"])
+
     def test_seed_restores_identical_data_for_each_side(self) -> None:
         self.built("after")
         self.built("before")

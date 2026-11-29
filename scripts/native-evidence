@@ -668,6 +668,7 @@ prepare_fixture() {
         require_task_path 'fixture state' "$fixture/$path"
     done
     require_task_path 'fixture sign-in record' "$fixture/config/muse/auth.json"
+    require_task_path 'fixture device home' "$fixture/devices/fixture-device/home"
     mkdir -p "$fixture"/{bin,home/.claude,home/.config,avatars,data,config,cache,state,project}
     mkdir -p "$fixture/bin/lib" "$fixture/scripts"
     install -m 644 "$tool_root/tests/fixtures/lib/fixture-home.sh" "$fixture/bin/lib/fixture-home.sh"

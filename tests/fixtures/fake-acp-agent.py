@@ -131,7 +131,13 @@ for _fixture_parent in Path(__file__).resolve().parents:
     if (_fixture_parent / "scripts/fixture_home.py").is_file():
         sys.path.insert(0, str(_fixture_parent / "scripts"))
         break
-from fixture_home import atomic_fixture_write, require_fixture_home
+from fixture_home import (
+    atomic_fixture_write,
+    open_fixture_write,
+    require_fixture_home,
+    require_fixture_write_target,
+    unlink_fixture_file,
+)
 
 SHAPE = os.environ.get("FAKE_ACP_SHAPE") or (
     "muse" if os.path.basename(sys.argv[0]).startswith("muse") else "agy"
@@ -322,9 +328,7 @@ class Session:
                                 self.id, ".session.lock")
         else:
             path = os.path.join(home, ".gemini", APP_DATA, "presence", self.id + ".lock")
-        path = require_fixture_home("presence lock", path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.lock = path.open("a")
+        self.lock = open_fixture_write("presence lock", path, "a")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
 
     def release_presence(self):
@@ -333,7 +337,7 @@ class Session:
             self.lock = None
 
     def path(self):
-        return require_fixture_home("FAKE_ACP_STATE", Path(STATE) / "sessions" / (self.id + ".jsonl"))
+        return Path(STATE) / "sessions" / (self.id + ".jsonl")
 
     def update(self, update, record=True):
         path = None
@@ -341,11 +345,11 @@ class Session:
                 "user_message_chunk", "agent_message_chunk", "agent_thought_chunk",
                 "tool_call", "tool_call_update", "plan"):
             path = self.path()
+            require_fixture_write_target("FAKE_ACP_STATE", path)
         send({"jsonrpc": "2.0", "method": "session/update",
               "params": {"sessionId": self.id, "update": update}})
         if path is not None:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a") as saved:
+            with open_fixture_write("FAKE_ACP_STATE", path, "a") as saved:
                 saved.write(json.dumps(update) + "\n")
 
     def modes(self):
@@ -439,7 +443,7 @@ class Agent:
                 if not line:
                     continue
                 if LOG:
-                    with require_fixture_home("FAKE_ACP_LOG", LOG).open("a") as log:
+                    with open_fixture_write("FAKE_ACP_LOG", LOG, "a") as log:
                         log.write(line + "\n")
                 try:
                     frame = json.loads(line)
@@ -579,9 +583,9 @@ class Agent:
             brain = require_fixture_home("HOME", Path(PROBE_DATA) / "brain" / session.id)
             brain.mkdir(parents=True, exist_ok=True)
             for store, suffix in (("conversations", ".db"), ("annotations", ".pbtxt"), ("implicit", ".pb")):
-                path = require_fixture_home("HOME", Path(PROBE_DATA) / store / (session.id + suffix))
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(b"")
+                path = Path(PROBE_DATA) / store / (session.id + suffix)
+                with open_fixture_write("HOME", path, "wb"):
+                    pass
             if marked("hang-probe"):
                 # A probe that never hears back, as one that timed out.
                 while self.receive() is not None:
@@ -600,7 +604,7 @@ class Agent:
         if AUTH == "load" or logged_out():
             return signed_out(id)
         session = Session(params["sessionId"], params.get("cwd", ""))
-        path = session.path()
+        path = require_fixture_home("FAKE_ACP_STATE", session.path())
         if not path.exists():
             return fail(id, -32002, f"Session {session.id} not found")
         session.title = self.index().get(session.id, {}).get("title")
@@ -1122,27 +1126,26 @@ def command_line(arguments):
     `usage --json`, `login` and `logout`. Anything else serves ACP."""
     if SHAPE != "muse" or not arguments or arguments[0] not in ("usage", "login", "logout"):
         return None
-    marker = os.path.join(STATE, "signed-out")
+    marker = Path(STATE) / "signed-out"
     record = os.environ.get("FAKE_ACP_AUTH_FILE")
-    os.makedirs(STATE, exist_ok=True)
     if arguments[0] == "logout":
-        require_fixture_home("FAKE_ACP_STATE", marker).write_bytes(b"")
-        if record and os.path.exists(record):
-            os.remove(record)
+        if record:
+            require_fixture_home("FAKE_ACP_AUTH_FILE", record)
+        with open_fixture_write("FAKE_ACP_STATE", marker, "wb"):
+            pass
+        if record:
+            unlink_fixture_file("FAKE_ACP_AUTH_FILE", record)
         print("Logged out of Muse.")
         return 0
     if arguments[0] == "login":
         print("To log in, open https://example.invalid/device and enter the code FAKE-CODE.")
         sys.stdout.flush()
         time.sleep(float(os.environ.get("FAKE_ACP_LOGIN_SECONDS") or 2))
+        require_fixture_home("FAKE_ACP_STATE", marker)
         if record:
-            record = require_fixture_home("FAKE_ACP_AUTH_FILE", record)
-        if os.path.exists(marker):
-            os.remove(marker)
-        if record:
-            record.parent.mkdir(parents=True, exist_ok=True)
-            with record.open("w") as saved:
+            with open_fixture_write("FAKE_ACP_AUTH_FILE", record, "w") as saved:
                 json.dump({"fixture": True, "signedInAt": time.time()}, saved)
+        unlink_fixture_file("FAKE_ACP_STATE", marker)
         print("Logged in to Muse.")
         return 0
     if AUTH or os.path.exists(marker):

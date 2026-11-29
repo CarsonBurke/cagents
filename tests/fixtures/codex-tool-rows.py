@@ -69,7 +69,13 @@ for _fixture_parent in Path(__file__).resolve().parents:
     if (_fixture_parent / "scripts/fixture_home.py").is_file():
         sys.path.insert(0, str(_fixture_parent / "scripts"))
         break
-from fixture_home import atomic_fixture_write, require_fixture_home
+from fixture_home import (
+    atomic_fixture_write,
+    open_fixture_write,
+    require_fixture_home,
+    require_fixture_write_target,
+    unlink_fixture_file,
+)
 
 import copy
 import fcntl
@@ -227,10 +233,10 @@ def write_rollout(codex_home, thread, cwd):
         "id": thread, "timestamp": stamp, "cwd": cwd or str(Path(codex_home).parent),
         "originator": "codex_cli_rs", "cli_version": "0.162.0", "source": "cli",
         "model_provider": "openai"}}
-    path = require_fixture_home("CODEX_HOME", directory / f"rollout-{stamp.replace(':', '-')}-{thread}.jsonl")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(meta, separators=(",", ":")) + "\n")
-    path.chmod(0o600)
+    path = directory / f"rollout-{stamp.replace(':', '-')}-{thread}.jsonl"
+    with open_fixture_write("CODEX_HOME", path, "w", permissions=0o600) as rollout_file:
+        rollout_file.write(json.dumps(meta, separators=(",", ":")) + "\n")
+        os.fchmod(rollout_file.fileno(), 0o600)
 
 
 def fail_handoff_on_close(codex_home, thread):
@@ -244,15 +250,15 @@ def fail_handoff_on_close(codex_home, thread):
         return
     alternate = require_fixture_home("alternate Codex home", home.parent / "alt-codex")
     destination = alternate / path.relative_to(home)
-    destination = require_fixture_home("alternate Codex home", destination)
+    destination = require_fixture_write_target("alternate Codex home", destination)
     if not destination.parent.is_dir():
         return
-    path = require_fixture_home("CODEX_HOME", path)
-    require_fixture_home("CODEX_HOME", marker)
-    marker.unlink()
-    with path.open("a") as history:
+    path = require_fixture_write_target("CODEX_HOME", path)
+    unlink_fixture_file("CODEX_HOME", marker)
+    with open_fixture_write("CODEX_HOME", path, "a") as history:
         history.write('{"type":"fixture_shutdown"}\n')
-    destination.write_text('{"fixture_conflict":true}\n')
+    with open_fixture_write("alternate Codex home", destination, "w") as history:
+        history.write('{"fixture_conflict":true}\n')
 
 
 def saved_state_path(codex_home, thread):
@@ -701,7 +707,7 @@ class Scenario:
             thread = params.get("threadId", self.thread)
             refused_resume = Path(codex_home) / "fixture-refuse-thread-resume"
             if method == "thread/resume" and refused_resume.is_file():
-                with require_fixture_home("CODEX_HOME", refused_resume).open("a") as receipt:
+                with open_fixture_write("CODEX_HOME", refused_resume, "a") as receipt:
                     receipt.write(thread + "\n")
                 return [{"id": identifier, "error": {"code": -32602, "message": "Fixture refused resume"}}]
             if method == "thread/resume" and thread not in self._threads() \
@@ -738,7 +744,7 @@ class Scenario:
                 del result["model"]
             resume_audit = Path(codex_home) / "fixture-resume-audit"
             if method == "thread/resume" and resume_audit.is_file():
-                with require_fixture_home("CODEX_HOME", resume_audit).open("a") as audit:
+                with open_fixture_write("CODEX_HOME", resume_audit, "a") as audit:
                     audit.write(thread + "\n")
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
@@ -814,8 +820,7 @@ class Scenario:
             audit = Path(codex_home) / "fixture-turn-audit.json"
             if audit.is_file():
                 require_fixture_home("CODEX_HOME", audit)
-                lock_path = require_fixture_home("CODEX_HOME", audit.with_suffix(".lock"))
-                with lock_path.open("a") as lock:
+                with open_fixture_write("CODEX_HOME", audit.with_suffix(".lock"), "a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
                     records = json.loads(require_fixture_home("CODEX_HOME", audit).read_text().strip() or "[]")
                     if not isinstance(records, list):
