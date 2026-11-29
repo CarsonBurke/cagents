@@ -784,14 +784,14 @@ impl Shared {
 struct Publication {
     watchers: BTreeMap<ClientId, Weak<DeliveryQueue>>,
     revision: u64,
-    /// The last board sent, with its generation time cleared, so a pass that
-    /// changes nothing sends nothing.
+    /// The last board sent, with its generation time cleared. A successful
+    /// pin write clears it so the next board confirms the write by revision.
     sent: Option<Board>,
 }
 
 impl Publication {
     /// Makes `board` the watchers' board, sending it to all but `except` when
-    /// it differs from the last one sent.
+    /// the contents changed or a pin write needs confirmation.
     fn offer(&mut self, host: &SharedHost, board: &Board, except: Option<ClientId>) {
         let mut comparable = board.clone();
         comparable.generated_at_unix_ms = 0;
@@ -1610,7 +1610,7 @@ impl Handle {
     ) -> Result<(Item, u64), String> {
         // Watch assembly takes the same lock before reading pins. A board
         // with a later revision must have read this write or a later one.
-        let publication = self.publication();
+        let mut publication = self.publication();
         let key = item.key.storage_key();
         self.store(|store| store.set_pin(&item.project, &key, column))
             .ok_or("The Work board store is unavailable, so pins cannot be saved")?;
@@ -1623,6 +1623,9 @@ impl Handle {
             };
         }
         let through_revision = publication.revision;
+        // Several writes can restore the published board before it is read
+        // again. Watchers still need a newer revision to settle those writes.
+        publication.sent = None;
         drop(publication);
         self.0.publisher.notify();
         crate::work::place(&mut item, column, now_unix_ms(), stale_after_days);
@@ -3203,6 +3206,64 @@ mod tests {
         assert_eq!(publication.revision, 2);
         assert_eq!(received(&first), [(1, 7)]);
         assert_eq!(received(&second), [(2, 14)]);
+    }
+
+    #[test]
+    fn opposite_pin_writes_publish_a_new_revision_even_when_the_board_is_unchanged() {
+        let host = super::super::service::test_host();
+        let handle = polling_handle();
+        let directory = tempfile::tempdir().unwrap();
+        *handle.0.store.lock().unwrap() =
+            Some(store::Store::open(&directory.path().join("work.sqlite3")).unwrap());
+        let selected = vec![(PathBuf::from("/repo"), "repo".into())];
+        let now = Instant::now();
+        track_polled(
+            &mut handle.shared(),
+            vec![polled_worktree("/repo/feature", now, None)],
+            now,
+        );
+        let assemble = || {
+            let mut board = handle.assemble(&host, &selected);
+            board.generated_at_unix_ms = 0;
+            board
+        };
+        let original = assemble();
+        let item = &original.items[0];
+        assert!(!item.pinned);
+        handle.publication().offer(&host, &original, None);
+
+        let first = Arc::new(DeliveryQueue::new(1, 16));
+        let second = Arc::new(DeliveryQueue::new(2, 16));
+        {
+            let mut publication = handle.publication();
+            publication.watchers.insert(1, Arc::downgrade(&first));
+            publication.watchers.insert(2, Arc::downgrade(&second));
+        }
+        let pin = |column| {
+            handle
+                .save_pin(item.clone(), column, original.stale_after_days)
+                .unwrap()
+                .1
+        };
+        assert_eq!(pin(Some(Column::InReview)), 1);
+        assert_eq!(pin(None), 1);
+
+        let final_board = assemble();
+        assert_eq!(final_board, original);
+        {
+            let mut publication = handle.publication();
+            publication.offer(&host, &final_board, None);
+            publication.offer(&host, &final_board, None);
+            assert_eq!(publication.revision, 2);
+        }
+        for delivery in [first, second] {
+            delivery.close_after_drain();
+            assert!(matches!(
+                delivery.pop().unwrap().into_message(),
+                ServerMessage::WorkBoard { revision: 2, board } if *board == original
+            ));
+            assert!(delivery.pop().is_none());
+        }
     }
 
     #[test]
