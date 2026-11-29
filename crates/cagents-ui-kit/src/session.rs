@@ -886,7 +886,7 @@ impl SessionRuntime {
         if destination == source || destination.exists() || !source.exists() {
             return Ok(());
         }
-        StateStore::copy_snapshot(&source, &destination)?;
+        StateStore::copy_window_snapshot(&source, &destination)?;
         Ok(())
     }
     pub fn open_default() -> Result<(Self, Option<WorkspaceState>), SessionError> {

@@ -1198,9 +1198,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             |dirs| dirs.data_dir().to_path_buf(),
         );
     let mut state = HostState::new(proof);
-    state.background_chat_closes = Some(Arc::new(chat::background_close::Journal::new(
+    let (close_journal, _close_write_retry) = chat::background_close::Journal::start(
         receipt_root.join("chat-close-receipts"),
-    )));
+        Arc::clone(&state.control_gate),
+    );
+    state.background_chat_closes = Some(close_journal);
     let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
     #[cfg(target_os = "macos")]
     let mut local_publication = standby

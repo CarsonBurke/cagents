@@ -21182,13 +21182,19 @@ impl Cagents {
                 }
             }),
             Message::SessionSaveHealthChanged(event) => {
+                let chat_close_acks_waiting_for_save = !self.chat_close_acknowledgement_save_ready();
                 if let Some(health) = &mut self.save_health {
                     health.apply(event);
                 }
+                let chat_close_acks = if chat_close_acks_waiting_for_save {
+                    self.acknowledge_saved_chat_closes()
+                } else {
+                    Task::none()
+                };
                 // A recovered writer can persist a terminal handoff right
                 // away.  Waiting for RefreshUi is only the fallback for
                 // state changes that do not publish a health event.
-                self.commit_terminal_handoffs()
+                Task::batch([self.commit_terminal_handoffs(), chat_close_acks])
             }
             Message::RetrySharedViewSeeds => {
                 self.retry_view_seeds();
