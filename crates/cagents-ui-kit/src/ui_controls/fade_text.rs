@@ -47,6 +47,24 @@ pub enum FadeEdge {
     Middle,
 }
 
+impl FadeEdge {
+    /// The edge a file list's label gives way at, from the label as it is
+    /// drawn rather than the path behind it.
+    ///
+    /// A path, or a rename `old → new`, is told apart by its end, the file it
+    /// names, so it gives way at its start. A bare name, as a tree draws under
+    /// its folder, is read from its start but told from its siblings by its
+    /// end: `report_v1.md` and `report_v2.md`, a timestamp, the extension. It
+    /// keeps both and gives way in the middle.
+    pub fn for_file(label: &str) -> Self {
+        if label.contains(['/', '\\', '\u{2192}']) {
+            Self::Start
+        } else {
+            Self::Middle
+        }
+    }
+}
+
 /// One line of UI text that fades at its edge when it overflows, instead of
 /// being cut short with an ellipsis. Given [`FadeText::lines`], a few lines
 /// that wrap, the last fading at its end where there is more.
@@ -158,6 +176,15 @@ pub fn fade_text<'a>(content: impl Into<Cow<'a, str>>) -> FadeText<'a> {
         lines: 1,
         marks: Vec::new(),
     }
+}
+
+/// A file or folder's name in a file list, as body text giving way at the
+/// edge [`FadeEdge::for_file`] picks for it as drawn: a tree's bare name keeps
+/// its start and its tail, a flat list's path keeps its end.
+pub fn file_label<'a>(label: impl Into<Cow<'a, str>>) -> FadeText<'a> {
+    let label = label.into();
+    let edge = FadeEdge::for_file(&label);
+    fade_text(label).edge(edge)
 }
 
 impl<'a> FadeText<'a> {
@@ -991,6 +1018,31 @@ mod tests {
         let (narrow, width) = measure(fade_text(title).into(), 80.0);
         assert!((narrow - natural).abs() < 0.5, "measured whatever the room");
         assert!(width <= 80.0 && narrow > width + 0.5, "{narrow} in {width}");
+    }
+
+    #[test]
+    fn a_file_label_keeps_what_tells_it_apart() {
+        // A tree draws a bare name under its folder: its start is what is
+        // read, its tail what tells `run_v1.py` from `run_v2.py`.
+        for name in [
+            "sepclip_stream_intentional_v1.py",
+            "credit_assignment_1793598180.npz",
+            "README.md",
+            "Makefile",
+        ] {
+            assert_eq!(FadeEdge::for_file(name), FadeEdge::Middle, "{name}");
+        }
+        // A path and a rename are told apart by the file at their end.
+        for label in [
+            "benchmarks/sepclip_stream_intentional_v1.py",
+            "old_name.rs \u{2192} new_name.rs",
+        ] {
+            assert_eq!(FadeEdge::for_file(label), FadeEdge::Start, "{label}");
+        }
+        // The label is drawn at that edge.
+        let label = file_label("run_v1.py");
+        assert_eq!(label.edge, FadeEdge::Middle);
+        assert_eq!(label.content, "run_v1.py");
     }
 
     #[test]

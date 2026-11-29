@@ -2677,9 +2677,7 @@ impl State {
             self.context.is_some() && file.sync != ViewedSync::Pending && !modal_open,
             self.fenced(Action::ToggleViewed(row.path.clone())),
         ));
-        let name = crate::ui_controls::fade_text(&*row.label)
-            .edge(crate::ui_controls::FadeEdge::Start)
-            .width(Length::Fill);
+        let name = crate::ui_controls::file_label(&*row.label).width(Length::Fill);
         let name: Element<'a, Action> = if file.viewed {
             name.class(cosmic::theme::Text::Custom(design::muted_text))
                 .into()
@@ -2743,7 +2741,7 @@ impl State {
             widget::container(crate::file_icon::folder(!collapsed))
                 .center_x(Length::Fixed(ROW_ICON_WIDTH))
                 .into(),
-            crate::ui_controls::fade_text(&*row.label)
+            crate::ui_controls::file_label(&*row.label)
                 .width(Length::Fill)
                 .into(),
         ])
