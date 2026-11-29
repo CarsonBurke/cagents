@@ -1831,6 +1831,53 @@ move existing work. Same-UID control of another process or its files can cross
 either boundary. Treat these identities as provenance for daemon admission
 within the existing local trust model.
 
+#### macOS mutation authorization qualification
+
+[Issue #5170](https://github.com/CarsonBurke/cagents/issues/5170) tracks how to
+authorize user-scoped mutations when the transport cannot establish request
+authorship. The standalone LocalAuthentication probe applies an in-memory
+fixture operation. It derives the system prompt and the receipt from the same
+immutable operation. The native probe evaluates that operation in a fresh
+context with Touch ID reuse disabled. Its private callback can apply the
+pending request once.
+Refusal, timeout and a reply from a previous request leave it unapplied.
+
+From an external, non-root session on the Mac with the Swift toolchain:
+
+```sh
+scripts/qualify-macos-authorization.swift --self-test
+scripts/qualify-macos-authorization.swift --expect-no-interaction
+# In the logged-in desktop's Terminal, with Touch ID enrolled:
+scripts/qualify-macos-authorization.swift --expect-cancel
+scripts/qualify-macos-authorization.swift --expect-approval
+# Repeat immediately after approval in a fresh process.
+scripts/qualify-macos-authorization.swift --expect-no-interaction
+```
+
+Read the system dialog before responding. For each interactive run, check
+that the full text `Archive fixture conversation Alpha` appears in the dialog.
+Cancel the first prompt and expect `Applied: none`. Approve the second with
+Touch ID and expect `Applied: Archive fixture conversation Alpha`. The
+noninteractive run must return `LAError.notInteractive` with no receipt.
+Other errors leave the fixture untouched and the interaction check unqualified.
+Record the OS build, session, visible reason, interaction and receipt.
+
+On Apple Silicon macOS 26.6.2 (25G83), the self-test passed. Noninteractive
+runs in an Aqua launchd job and an external SSH Background session each
+returned `LAError.notInteractive` with no receipt. A GUI login was active.
+The self-test covers substitution of a different verb or target, reuse for a
+second identical request, cancellation and late callbacks.
+
+The remaining evidence is the interactive approval and cancellation, supported
+older releases, and a Background session with no GUI login. Before changing
+daemon admission, qualify context reuse within the persistent verifier and
+verify operation binding for detached work, ambiguous socket provenance and
+ordinary external CLI access. The probe evaluates Touch ID. A policy for users without enrolled
+biometry needs its own qualification. The OS authenticates the user and
+displays the supplied reason. The verifier owns the operation and its lifetime.
+[Apple LocalAuthentication](https://developer.apple.com/documentation/localauthentication/lacontext/evaluatepolicy(_:localizedreason:reply:)) ·
+[Touch ID reuse](https://developer.apple.com/documentation/localauthentication/lacontext/touchidauthenticationallowablereuseduration)
+
 ## Testing
 
 A bare `cargo test` runs only the shared CLI lane: under the default `full`
