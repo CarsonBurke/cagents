@@ -13,6 +13,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "host")]
+mod rollback;
+#[cfg(feature = "host")]
+pub use rollback::{preserve_for_downgrade, restore_after_downgrade};
+
 /// The durable limit of one source's stopped-pane record.
 pub(crate) const LIMIT: u64 = 8 * 1024 * 1024;
 
@@ -262,11 +267,15 @@ impl Record {
 
     fn write_to(&self, root: &crate::fs_safety::Root) -> Result<(), String> {
         let bytes = self.clone().encode_capture()?;
+        self.write_encoded_to(root, &bytes)
+    }
+
+    fn write_encoded_to(&self, root: &crate::fs_safety::Root, bytes: &[u8]) -> Result<(), String> {
         let name = self.file_name()?;
         let (mut file, temporary) =
             crate::fs_safety::create_temporary_in(root, 0o600).map_err(|e| e.to_string())?;
         let result = (|| {
-            file.write_all(&bytes).map_err(|e| e.to_string())?;
+            file.write_all(bytes).map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
             crate::fs_safety::rename_within(root, &temporary, OsStr::new(&name))
                 .map_err(|e| e.to_string())?;
