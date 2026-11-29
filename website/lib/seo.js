@@ -1,6 +1,6 @@
 import { SITE } from "./downloads.js";
 import { escapeHtml } from "./html.js";
-import { downloadLinks, INSTALL_GUIDE } from "./release.js";
+import { downloadLinks, INSTALL_GUIDE, releaseAssetUrl, releaseVersion } from "./release.js";
 
 const home = {
   path: "",
@@ -36,14 +36,10 @@ export function pageMetadata({ path, title, description }) {
 }
 
 function softwareApplication(release, links) {
-  const version = /^v(\d+\.\d+\.\d+)$/.exec(release?.tag_name ?? "")?.[1];
-  const archive = `cagents-${version}-x86_64-unknown-linux-gnu.tar.gz`;
-  const hasArchive = version && release.assets?.some(
-    (asset) => asset?.name === archive && (asset.state ?? "uploaded") === "uploaded",
-  );
-  const archiveUrl = hasArchive
-    ? `https://github.com/CarsonBurke/cagents/releases/download/v${version}/${archive}`
-    : undefined;
+  const version = releaseVersion(release);
+  // Releases before the AppImage offer the full portable archive.
+  const download = links.linux.direct ? links.linux.href
+    : version && releaseAssetUrl(release, `cagents-${version}-x86_64-unknown-linux-gnu.tar.gz`);
   return {
     "@type": "SoftwareApplication",
     name: "cagents",
@@ -52,8 +48,9 @@ function softwareApplication(release, links) {
     applicationCategory: "DeveloperApplication",
     offers: { "@type": "Offer", price: 0, priceCurrency: "USD" },
     installUrl: INSTALL_GUIDE,
-    downloadUrl: links.linux.direct ? links.linux.href : archiveUrl,
-    softwareVersion: version,
+    // JSON leaves out the undefined fields of an unread release.
+    downloadUrl: download || undefined,
+    softwareVersion: version ?? undefined,
   };
 }
 
@@ -62,20 +59,20 @@ function questions(links) {
     links.linux.direct && "the AppImage for Linux",
     links.mac.direct && "the disk image for macOS",
   ].filter(Boolean);
-  const platforms = "cagents runs on x86_64 Linux in a Wayland session. A preview is available for Apple Silicon Macs with macOS 11 or later. It doesn't run on Windows."
+  const platforms = "cagents runs on x86_64 Linux in a Wayland session. A preview is available for Apple Silicon Macs with macOS 11 or newer. It doesn't run on Windows."
     + (downloads.length ? ` Download ${downloads.join(" or ")} from this page.` : "");
   const android = links.android.direct
     ? "Download the APK from the Android section on this page."
     : "It isn't released yet. You can build it from source.";
   return [
-    ["What is cagents?", "cagents is a desktop app for coding agents, terminals, and Git worktrees. You can follow several conversations and review or edit their changes in the same window."],
-    ["Which agents and accounts can I use?", "cagents supports Claude Code, Codex, Antigravity, Muse, and Oh My Pi. You can add several Claude Code and Codex accounts, see their reported allowances, and choose which account to use for a conversation."],
+    ["What is cagents?", "cagents is a desktop app for coding agents, terminals and Git worktrees. You can follow several conversations and review or edit their changes in the same window."],
+    ["Which agents and accounts can I use?", "cagents supports Claude Code, Codex, Antigravity, Muse and Oh My Pi. You can add several Claude Code and Codex accounts, see their reported allowances and choose which account to use for a conversation."],
     ["Is cagents free and open source?", "Yes. cagents is free software under the MIT License. You sign in to your agents with your existing provider accounts, which may have their own costs."],
     ["Can I use cagents on Linux, macOS, or Windows?", platforms],
-    ["How do updates work?", `On Linux, ${links.linux.direct ? "installations from the AppImage or the verified installer" : "installations from the verified installer"} check for signed updates in the app. cagents verifies the release signature and the downloaded files before asking you to approve the update. Update Debian packages with your package manager. On a Mac, follow the macOS install guide to update the Apple Silicon preview.`],
+    ["How do updates work?", `On Linux, ${links.linux.direct ? "installations from the AppImage or the verified installer" : "installations from the verified installer"} check for signed updates in the app. cagents verifies the release signature and the downloaded files before asking you to approve the update. To update a Debian package, install the newer .deb with apt. On a Mac, cagents tells you when a release is out and gives you the installer command to run in Terminal.`],
     ["Do agents keep running when I close the window?", "Yes. A background process hosts your agents and terminals, so closing the cagents window leaves them running. Reopen cagents to return to them."],
-    ["Can I run agents on another computer over SSH?", "Yes. Connect a cagents window to another computer over SSH to run agents and terminals and work with that computer’s files. Use the same cagents version on both computers."],
-    ["Can I use cagents from my Android phone?", `The Android companion connects to your computer over SSH so you can follow your agents and respond from your phone. ${android}`],
+    ["Can I run agents on another computer over SSH?", "Yes. Connect a cagents window to another computer over SSH to run agents and terminals and work with that computer's files. Both computers run the same cagents version, and cagents offers to install it on the other computer when you connect."],
+    ["Can I use cagents from my Android phone?", `The Android app connects to your computer over SSH so you can follow your agents and respond from your phone. ${android}`],
   ];
 }
 
