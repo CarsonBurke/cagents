@@ -3134,44 +3134,32 @@ pub(super) fn device_worktree_name(main: &Path, path: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Deletes a device's worktree as [`delete_worktree`] does a local one, with
-/// the device's Git. The device checks first, changing nothing, that it
-/// would remove the worktree, so a refusal leaves its sessions running; it
-/// checks again as it removes it.
+/// The device checks the checkout before closing sessions and reserves it
+/// until Git finishes removing it.
 fn delete_device_worktree(target: &Target, main: &Path) -> Result<(), String> {
-    use crate::device_service::{
-        GitOperation, Operation, Reply, SessionCloseScope, request, request_for_reader,
-    };
+    use crate::device_service::{GitOperation, Operation, Reply, request, request_for_reader};
     let name = device_worktree_name(main, &target.path).ok_or(DEVICE_WORKTREE_OUTSIDE)?;
-    match device_worktree_removable(main, &name) {
-        DeviceRemoval::Removable => {}
-        DeviceRemoval::Refused(reason) | DeviceRemoval::Unasked(reason) => return Err(reason),
-    }
-    match request_for_reader(Operation::CloseSessions(SessionCloseScope::Worktree {
-        path: target.path.clone(),
-    }))? {
-        Reply::SessionsClosed(None) => {}
-        _ => return Err("Unexpected worktree session close reply".into()),
-    }
-    if let Err(error) = request(Operation::Git {
+    let error = match request_for_reader(Operation::Git {
         root: main.to_path_buf(),
-        operation: GitOperation::RemoveWorktree { name },
+        operation: GitOperation::CloseAndRemoveWorktree { name },
     }) {
-        // A lost reply may follow a removal. Reconcile before saying it
-        // failed, as a local deletion does.
-        if matches!(
-            request(Operation::ProjectNavigation {
-                repository: target.repository.clone(),
-                kind: ProjectKind::Git,
-            }),
-            Ok(Reply::ProjectNavigation(navigation))
-                if !navigation.worktrees.iter().any(|worktree| worktree.path == target.path)
-        ) {
-            return Ok(());
-        }
-        return Err(error);
+        Ok(Reply::Text(_)) => return Ok(()),
+        Ok(_) => return Err("Unexpected worktree removal reply".into()),
+        Err(error) => error,
+    };
+    // A lost reply may follow a removal. Reconcile before saying it
+    // failed, as a local deletion does.
+    if matches!(
+        request(Operation::ProjectNavigation {
+            repository: target.repository.clone(),
+            kind: ProjectKind::Git,
+        }),
+        Ok(Reply::ProjectNavigation(navigation))
+            if !navigation.worktrees.iter().any(|worktree| worktree.path == target.path)
+    ) {
+        return Ok(());
     }
-    Ok(())
+    Err(error)
 }
 
 /// Asks the device whether it would remove its worktree `name` of the

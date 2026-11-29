@@ -491,7 +491,12 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                 | ClientRequest::ChatClose { .. }
                 | ClientRequest::ChatCloseRetained { .. }
                 | ClientRequest::DeviceOperation {
-                    operation: crate::device_service::Operation::CloseSessions(_),
+                    operation: crate::device_service::Operation::CloseSessions(_)
+                        | crate::device_service::Operation::Git {
+                            operation:
+                                crate::device_service::GitOperation::CloseAndRemoveWorktree { .. },
+                            ..
+                        },
                 }
                 | ClientRequest::Agent {
                     operation: crate::agent_execution::Operation::Close(_),
@@ -1728,6 +1733,28 @@ fn process_admitted_request(
     };
     let notification_watch = matches!(&request, ClientRequest::WatchNotifications { .. });
     match request {
+        ClientRequest::DeviceOperation {
+            operation:
+                crate::device_service::Operation::Git {
+                    root,
+                    operation:
+                        operation @ (crate::device_service::GitOperation::RemoveWorktree { .. }
+                        | crate::device_service::GitOperation::CloseAndRemoveWorktree {
+                            ..
+                        }),
+                },
+        } => {
+            use crate::device_service::GitOperation;
+            drop(_shared);
+            let (name, close_sessions) = match operation {
+                GitOperation::RemoveWorktree { name } => (name, false),
+                GitOperation::CloseAndRemoveWorktree { name } => (name, true),
+                _ => unreachable!("only device worktree removal was matched"),
+            };
+            let reply =
+                project_sessions::remove_worktree(host, client_id, root, &name, close_sessions)?;
+            Ok((ServerResponse::DeviceOperation { reply }, Vec::new(), false))
+        }
         ClientRequest::DeviceOperation {
             operation: crate::device_service::Operation::CloseSessions(scope),
         } => {
