@@ -237,6 +237,24 @@ while IFS= read -r frame; do
       esac
       printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"SERVICE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
       printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
+      case "$frame" in
+        *SELF_RESUMED_TURN*)
+          attempts=0
+          while [ ! -e "$HOME/../resume-turn" ]; do
+            attempts=$((attempts + 1))
+            [ "$attempts" -lt 1000 ] || exit 1
+            sleep 0.01
+          done
+          printf '{"type":"stream_event","uuid":"resumed-start","event":{"type":"message_start","message":{"id":"resumed-message","usage":{"input_tokens":7}}}}\n'
+          attempts=0
+          while [ ! -e "$HOME/../resume-result" ]; do
+            attempts=$((attempts + 1))
+            [ "$attempts" -lt 1000 ] || exit 1
+            sleep 0.01
+          done
+          printf '{"type":"result","uuid":"resumed-result","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$session"
+          ;;
+      esac
       ;;
   esac
 done
@@ -7423,6 +7441,167 @@ fn prompts(root: &Path) -> usize {
         .unwrap_or_default()
         .lines()
         .count()
+}
+
+thread_local! {
+    static BEFORE_DISPATCH_INPUT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_dispatch_input() {
+    if let Some(action) = BEFORE_DISPATCH_INPUT.with(|slot| slot.borrow_mut().take()) {
+        action();
+    }
+}
+
+fn settled_agent_before_resume(
+    host: &SharedHost,
+    mut request: Submit,
+) -> (Run, chat::runtime::Handle) {
+    request.prompt = "SELF_RESUMED_TURN".into();
+    let accepted = submit(host, &Authority::default(), request).unwrap();
+    let first = settled(host, accepted.run.id);
+    assert_eq!(first.state, State::Succeeded);
+    let (agent, _) = status(host, &Authority::default(), first.agent).unwrap();
+    let Some(HostedSession::Chat(session)) = agent.session else {
+        panic!("expected the Claude actor");
+    };
+    let handle = live_chat(host, &session).unwrap();
+    eventually(|| handle.is_idle(), "first turn stayed busy");
+    (first, handle)
+}
+
+fn resume_provider_turn(root: &Path, handle: &chat::runtime::Handle) {
+    std::fs::write(root.join("resume-turn"), "").unwrap();
+    eventually(
+        || handle.parent_activity() == Some(State::Running),
+        "the provider's autonomous turn did not start",
+    );
+}
+
+#[test]
+fn agent_resumed_turn_is_visible_without_rewriting_the_completed_run() {
+    if isolated("agent_resumed_turn_is_visible_without_rewriting_the_completed_run").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let (first, handle) = settled_agent_before_resume(&host, request.clone());
+    let call = |operation| process(&host, Authority::default(), operation).unwrap();
+    let listed = |expected_run: RunId, expected_state: State| {
+        assert!(matches!(
+            call(Operation::List),
+            Reply::Listed(agents)
+                if agents.len() == 1 && agents[0].run == expected_run && agents[0].state == expected_state
+        ));
+    };
+    listed(first.id, State::Succeeded);
+    resume_provider_turn(root, &handle);
+    listed(first.id, State::Running);
+    assert!(matches!(call(Operation::Run(first.id)), Reply::Status { run, .. } if run == first));
+
+    let Reply::Prompted {
+        accepted,
+        start: Start::Queued { behind: None },
+    } = call(Operation::Prompt {
+        request: Submit {
+            destination: Destination::Existing(first.agent),
+            prompt: "Send after the resumed turn".into(),
+            idempotency_key: "after-resume".into(),
+            ..request
+        },
+        interrupt: false,
+    })
+    else {
+        panic!("the pending parent turn must queue the follow-up");
+    };
+    assert_eq!(prompts(root), 1);
+    let courier = mailbox::Courier::start(&host).unwrap();
+    std::fs::write(root.join("resume-result"), "").unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    eventually(|| handle.is_idle(), "the follow-up turn stayed busy");
+    assert_eq!(prompts(root), 2);
+    listed(accepted.run.id, State::Succeeded);
+    drop(courier);
+    call(Operation::Close(first.agent));
+}
+
+#[test]
+fn agent_resumed_turn_between_readiness_and_dispatch_requeues_the_exact_run() {
+    if isolated("agent_resumed_turn_between_readiness_and_dispatch_requeues_the_exact_run")
+        .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    requeue_resumed_turn(&host, request, path.parent().unwrap(), false);
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn retained_agent_resumed_turn_between_readiness_and_dispatch_requeues_the_exact_run() {
+    if retained_automation::isolated_retained() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let notifications = crate::host::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.lock().unwrap().notifications = Some(notifications.handle());
+    requeue_resumed_turn(&host, request, path.parent().unwrap(), true);
+}
+
+fn requeue_resumed_turn(host: &SharedHost, request: Submit, root: &Path, retained: bool) {
+    let (first, handle) = settled_agent_before_resume(host, request.clone());
+    assert_eq!(handle.actor_identity().is_some(), retained);
+    let registry = registry(host).unwrap();
+    let accepted = {
+        let mut store = registry.lock().unwrap();
+        let accepted = store
+            .submit_agent(
+                &Origin::User,
+                &Submit {
+                    destination: Destination::Existing(first.agent),
+                    prompt: "Wait for the actor to take this".into(),
+                    idempotency_key: "dispatch-after-resume".into(),
+                    ..request
+                },
+                now(),
+            )
+            .unwrap();
+        assert!(store.claim_agent_dispatch(&accepted, now()).unwrap());
+        accepted
+    };
+
+    let trigger = root.to_owned();
+    BEFORE_DISPATCH_INPUT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || resume_provider_turn(&trigger, &handle)));
+    });
+    dispatch(host, &accepted, None).unwrap();
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .agent_run_is_queued(accepted.run.id)
+            .unwrap(),
+        "the provider refused before taking the prompt"
+    );
+    assert_eq!(prompts(root), 1);
+
+    let courier = mailbox::Courier::start(host).unwrap();
+    std::fs::write(root.join("resume-result"), "").unwrap();
+    assert_eq!(settled(host, accepted.run.id).state, State::Succeeded);
+    assert_eq!(prompts(root), 2);
+    drop(courier);
+    close(host, &Authority::default(), first.agent).unwrap();
 }
 
 /// Starts the agent's first run on a turn the fake provider holds until

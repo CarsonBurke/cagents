@@ -2174,18 +2174,36 @@ impl Registry {
     /// The unacknowledged interruption, if it is blocking work, or the
     /// latest run.
     pub(crate) fn standing_agent_run(&self, agent: AgentId) -> Result<Run, String> {
-        let record: String = self
-            .db
-            .query_row(
-                &format!(
-                    "SELECT r.record FROM agent_runs r WHERE r.agent = ?1
-                 ORDER BY ({UNACKNOWLEDGED_INTERRUPTION}) DESC, r.rowid DESC LIMIT 1"
-                ),
-                [agent.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
+        let record: String = self.standing_agent_run_value(agent, "r.record", |row| row.get(0))?;
         decode(&record)
+    }
+
+    pub(crate) fn standing_agent_run_state(
+        &self,
+        agent: AgentId,
+    ) -> Result<(RunId, State), String> {
+        let (run, state): (String, String) =
+            self.standing_agent_run_value(agent, "r.id, r.state", |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        let run = run.parse().map_err(|_| "Stored agent run ID is invalid")?;
+        let state = State::from_key(&state).ok_or("Stored agent run state is invalid")?;
+        Ok((run, state))
+    }
+
+    fn standing_agent_run_value<T>(
+        &self,
+        agent: AgentId,
+        columns: &str,
+        read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, String> {
+        self.db
+            .prepare_cached(&format!(
+                "SELECT {columns} FROM agent_runs r WHERE r.agent = ?1
+                 ORDER BY ({UNACKNOWLEDGED_INTERRUPTION}) DESC, r.rowid DESC LIMIT 1"
+            ))
+            .and_then(|mut query| query.query_row([agent.to_string()], read))
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn agents(&self, origin: Option<&Origin>) -> Result<Vec<Agent>, String> {

@@ -7,7 +7,7 @@ use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn};
 use cagents::{
     agent_execution::{
         Accepted, Agent, Authority, Control, Destination, HostedSession, Operation, Placement,
-        Reply, Run, Spec, Submit, Summary, Surface, Target,
+        Reply, Run, Spec, State, Submit, Summary, Surface, Target,
         directory::{Member, Scope, UsageLimit},
     },
     model::{AgentId, RunId},
@@ -345,7 +345,7 @@ impl Default for Handles {
 #[derive(Debug, PartialEq)]
 struct Waited {
     /// Each run's last known status.
-    replies: Vec<Reply>,
+    statuses: Vec<ObservedStatus>,
     /// The deadline came first.
     timed_out: bool,
     /// Messages for the caller that ended the wait early.
@@ -366,73 +366,136 @@ impl Waited {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WaitTarget {
+    Run(RunId),
+    Agent { agent: AgentId, run: RunId },
+}
+
+impl WaitTarget {
+    fn run(self) -> RunId {
+        match self {
+            Self::Run(run) | Self::Agent { run, .. } => run,
+        }
+    }
+}
+
+/// Reuse one owned-agent listing for all live observations in a wait pass.
+/// The run record is read separately and can stay cached once it finishes.
+fn observe_wait_turn(
+    client: &mut ControlClient,
+    authority: &Authority,
+    target: WaitTarget,
+    status: &mut ObservedStatus,
+    summary_cache: &mut Option<Vec<Summary>>,
+    deadline: Instant,
+) -> Result<(), ControlError> {
+    let WaitTarget::Agent { agent, .. } = target else {
+        return Ok(());
+    };
+    // A running or waiting run already tracks its own provider turn. An
+    // accepted prompt can have another turn ahead of it.
+    if status.agent.closed
+        || matches!(
+            status.run.state,
+            State::Running | State::Waiting | State::Interrupted
+        )
+    {
+        return Ok(());
+    }
+    if summary_cache.is_none() {
+        let reply = client.agent_before(authority.clone(), Operation::List, Some(deadline))?;
+        let Reply::Listed(summaries) = reply else {
+            return Err(ControlError::UnexpectedResponse {
+                expected: "the owned-agent list",
+                actual: "another agent reply",
+            });
+        };
+        *summary_cache = Some(summaries);
+    }
+    status.observe_turn(
+        summary_cache
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|summary| summary.agent.id == agent),
+    );
+    Ok(())
+}
+
 trait WaitAgents {
     fn wait_agents(
         &mut self,
         authority: Authority,
-        runs: &[RunId],
+        targets: &[WaitTarget],
         any: bool,
         messages: bool,
         timeout: Duration,
-    ) -> Result<Waited, ControlError>;
+    ) -> Result<Waited, AppError>;
 }
 
 impl WaitAgents for ControlClient {
-    /// Polls `runs` until all of them, or with `any` the first, settle or ask
+    /// Polls the targets until all of them, or with `any` the first, settle or ask
     /// for input, or `timeout` passes. With `messages`, a message left for the
     /// caller also ends the wait, and is read: a session waiting here is busy,
     /// so no message would otherwise reach it until its runs finish.
     fn wait_agents(
         &mut self,
         authority: Authority,
-        runs: &[RunId],
+        targets: &[WaitTarget],
         any: bool,
         mut messages: bool,
         timeout: Duration,
-    ) -> Result<Waited, ControlError> {
+    ) -> Result<Waited, AppError> {
         let deadline = Instant::now() + timeout;
-        let mut replies = Vec::with_capacity(runs.len());
-        for run in runs {
-            match self.agent_before(authority.clone(), Operation::Run(*run), Some(deadline)) {
-                Ok(reply) => {
-                    let ready =
-                        matches!(&reply, Reply::Status { run, .. } if run.state.wait_ready());
-                    replies.push(reply);
-                    if any && ready {
-                        return Ok(Waited {
-                            replies,
-                            timed_out: false,
-                            messages: Vec::new(),
-                        });
-                    }
-                }
-                Err(error) if is_timeout_error(&error) => {
-                    return Ok(Waited {
-                        replies,
-                        timed_out: true,
-                        messages: Vec::new(),
-                    });
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        let ready =
-            |reply: &Reply| matches!(reply, Reply::Status { run, .. } if run.state.wait_ready());
-        let waited = |replies, timed_out, messages| {
+        let mut statuses = Vec::with_capacity(targets.len());
+        let waited = |statuses, timed_out, messages| {
             Ok(Waited {
-                replies,
+                statuses,
                 timed_out,
                 messages,
             })
         };
+        let mut initial_summaries = None;
+        for &target in targets {
+            let query = Operation::Run(target.run());
+            let mut status = match self.agent_before(authority.clone(), query, Some(deadline)) {
+                Ok(reply) => status_reply(reply)?,
+                Err(error) if is_timeout_error(&error) => {
+                    return waited(statuses, true, Vec::new());
+                }
+                Err(error) => return Err(protocol_error(error)),
+            };
+            match observe_wait_turn(
+                self,
+                &authority,
+                target,
+                &mut status,
+                &mut initial_summaries,
+                deadline,
+            ) {
+                Ok(()) => {}
+                Err(error) if is_timeout_error(&error) => {
+                    // Activity could not be confirmed, so this target is unresolved.
+                    return waited(statuses, true, Vec::new());
+                }
+                Err(error) => return Err(protocol_error(error)),
+            }
+            let done = any && status.state.wait_ready();
+            statuses.push(status);
+            if done {
+                return waited(statuses, false, Vec::new());
+            }
+        }
         loop {
+            let ready = |status: &ObservedStatus| status.state.wait_ready();
             let done = if any {
-                replies.iter().any(ready)
+                statuses.iter().any(ready)
             } else {
-                replies.iter().all(ready)
+                statuses.iter().all(ready)
             };
             if done {
-                return waited(replies, false, Vec::new());
+                return waited(statuses, false, Vec::new());
             }
             if messages {
                 let inbox = Operation::Inbox(cagents::agent_execution::mailbox::Inbox {
@@ -441,11 +504,11 @@ impl WaitAgents for ControlClient {
                 });
                 match self.agent_before(authority.clone(), inbox, Some(deadline)) {
                     Ok(Reply::Inbox(new)) if !new.is_empty() => {
-                        return waited(replies, false, new);
+                        return waited(statuses, false, new);
                     }
                     Ok(_) => {}
                     Err(error) if is_timeout_error(&error) => {
-                        return waited(replies, true, Vec::new());
+                        return waited(statuses, true, Vec::new());
                     }
                     // Messages are a courtesy here; the runs are the wait.
                     Err(error) => {
@@ -456,29 +519,49 @@ impl WaitAgents for ControlClient {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return waited(replies, true, Vec::new());
+                return waited(statuses, true, Vec::new());
             }
-            thread::sleep(Duration::from_millis(200).min(remaining));
+            // A settled run needs only an activity sample, which comes from
+            // a listing of all of this caller's agents.
+            let interval =
+                if !messages && statuses.iter().all(|status| status.run.state.is_terminal()) {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_millis(200)
+                };
+            thread::sleep(interval.min(remaining));
             if Instant::now() >= deadline {
-                return waited(replies, true, Vec::new());
+                return waited(statuses, true, Vec::new());
             }
-            // A waiting run may be answered and resume, so only a finished
-            // one is known for good.
-            for (run, reply) in runs.iter().zip(replies.iter_mut()) {
-                if matches!(reply, Reply::Status { run, .. } if run.state.is_terminal()) {
-                    continue;
-                }
-                match self.agent_before(authority.clone(), Operation::Run(*run), Some(deadline)) {
-                    Ok(current) => {
-                        *reply = current;
-                        if any && ready(reply) {
-                            break;
+            let mut summaries = None;
+            for (&target, status) in targets.iter().zip(statuses.iter_mut()) {
+                let mut next = None;
+                if !status.run.state.is_terminal() {
+                    let query = Operation::Run(target.run());
+                    match self.agent_before(authority.clone(), query, Some(deadline)) {
+                        Ok(reply) => next = Some(status_reply(reply)?),
+                        Err(error) if is_timeout_error(&error) => {
+                            return waited(statuses, true, Vec::new());
                         }
+                        Err(error) => return Err(protocol_error(error)),
                     }
+                }
+                let sampled = next.as_mut().unwrap_or(&mut *status);
+                match observe_wait_turn(self, &authority, target, sampled, &mut summaries, deadline)
+                {
+                    Ok(()) => {}
                     Err(error) if is_timeout_error(&error) => {
-                        return waited(replies, true, Vec::new());
+                        // A terminal record alone cannot settle an agent wait.
+                        // Keep the previous sample until its live read succeeds.
+                        return waited(statuses, true, Vec::new());
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(protocol_error(error)),
+                }
+                if let Some(next) = next {
+                    *status = next;
+                }
+                if any && ready(status) {
+                    break;
                 }
             }
         }
@@ -691,20 +774,23 @@ impl Session {
             .map_err(protocol_error)
     }
 
-    /// Waits for `runs`; an agent's wait also ends when a message arrives
+    /// Waits for the targets. An agent's wait also ends when a message arrives
     /// for it. The user's shell has `cagents inbox` and is never busy.
-    fn wait(&mut self, runs: &[RunId], any: bool, timeout: f64) -> Result<Waited, AppError> {
+    fn wait(
+        &mut self,
+        targets: &[WaitTarget],
+        any: bool,
+        timeout: f64,
+    ) -> Result<Waited, AppError> {
         let authority = self.context.authority.clone();
         let messages = authority.token().is_some();
-        self.client()?
-            .wait_agents(
-                authority,
-                runs,
-                any,
-                messages,
-                Duration::from_secs_f64(timeout),
-            )
-            .map_err(protocol_error)
+        self.client()?.wait_agents(
+            authority,
+            targets,
+            any,
+            messages,
+            Duration::from_secs_f64(timeout),
+        )
     }
 
     fn summaries(&mut self) -> Result<&[Summary], AppError> {
@@ -758,20 +844,24 @@ impl Session {
         }
     }
 
-    /// The latest run of an agent handle, or the run a run handle names. A
-    /// whole ID outside the caller's open agents is taken as an older run.
-    fn run(&mut self, handle: &str) -> Result<RunId, AppError> {
+    /// Pin the agent's standing run at resolution while continuing to observe
+    /// its live activity. A whole ID outside the list names an older run.
+    fn wait_target(&mut self, handle: &str) -> Result<WaitTarget, AppError> {
         match resolve(self.summaries()?, handle)? {
             None => handle
                 .trim()
                 .parse()
+                .map(WaitTarget::Run)
                 .map_err(|e| AppError::new("handle", format!("{handle}: {e}"))),
-            Some(Handle::Run(run)) => Ok(run),
+            Some(Handle::Run(run)) => Ok(WaitTarget::Run(run)),
             Some(Handle::Agent(agent)) => self
                 .summaries()?
                 .iter()
                 .find(|summary| summary.agent.id == agent)
-                .map(|summary| summary.run)
+                .map(|summary| WaitTarget::Agent {
+                    agent,
+                    run: summary.run,
+                })
                 .ok_or_else(|| {
                     AppError::new("handle", format!("{handle} is not one of your agents"))
                 }),
@@ -1122,17 +1212,21 @@ pub(super) fn execute_with_context(
         AgentCommand::Status { agent, show } => {
             let agent = session.agent(&agent)?;
             let reply = session.call(Operation::Status(agent))?;
-            let (agent, run) = status_reply(reply)?;
-            let handles = session.handles(&[agent.id.to_string(), run.id.to_string()]);
-            let members = session.members(&[agent.id]);
-            let member = member_of(&members, agent.id);
-            let now = super::sessions::now_ms();
-            let human = with_standing(
-                status_lines(&agent, &run, false, show, handles, true),
-                member,
-                now,
+            let mut status = status_reply(reply)?;
+            status.observe_turn(
+                session
+                    .summaries()?
+                    .iter()
+                    .find(|summary| summary.agent.id == agent && summary.run == status.run.id),
             );
-            let mut data = json!({"agent": agent, "run": run, "timed_out": false});
+            let handles =
+                session.handles(&[status.agent.id.to_string(), status.run.id.to_string()]);
+            let members = session.members(&[status.agent.id]);
+            let member = member_of(&members, status.agent.id);
+            let now = super::sessions::now_ms();
+            let human = with_standing(status.lines(false, show, handles, true), member, now);
+            let mut data = status.data();
+            data["timed_out"] = json!(false);
             standing_json(&mut data, member, now);
             Ok(CommandOutput {
                 command: "agent.status",
@@ -1177,31 +1271,27 @@ pub(super) fn execute_with_context(
             timeout,
             show,
         } => {
-            let runs = handles
+            let targets = handles
                 .iter()
-                .map(|handle| session.run(handle))
+                .map(|handle| session.wait_target(handle))
                 .collect::<Result<Vec<_>, _>>()?;
-            let waited = session.wait(&runs, any, timeout)?;
+            let waited = session.wait(&targets, any, timeout)?;
             let ended_by = waited.ended_by();
             let Waited {
-                replies,
+                statuses,
                 timed_out,
                 messages,
             } = waited;
-            let statuses = replies
-                .into_iter()
-                .map(status_reply)
-                .collect::<Result<Vec<_>, _>>()?;
             let members = session.members(
                 &statuses
                     .iter()
-                    .map(|(agent, _)| agent.id)
+                    .map(|status| status.agent.id)
                     .collect::<Vec<_>>(),
             );
             let names = session.handles(
                 &statuses
                     .iter()
-                    .flat_map(|(agent, run)| [agent.id.to_string(), run.id.to_string()])
+                    .flat_map(|status| [status.agent.id.to_string(), status.run.id.to_string()])
                     .collect::<Vec<_>>(),
             );
             let program = super::format::program();
@@ -1212,17 +1302,10 @@ pub(super) fn execute_with_context(
             let mut named = Vec::new();
             let mut human = statuses
                 .iter()
-                .map(|(agent, run)| {
+                .map(|status| {
                     with_standing_once(
-                        status_lines(
-                            agent,
-                            run,
-                            timed_out && !run.state.wait_ready(),
-                            show,
-                            names,
-                            single,
-                        ),
-                        member_of(&members, agent.id),
+                        status.lines(timed_out && !status.state.wait_ready(), show, names, single),
+                        member_of(&members, status.agent.id),
                         now,
                         &mut named,
                     )
@@ -1262,8 +1345,10 @@ pub(super) fn execute_with_context(
             }
             let mut data = wait_data(&statuses, any, timed_out, ended_by);
             data["unresolved_runs"] = json!(
-                runs.iter()
-                    .filter(|id| !statuses.iter().any(|(_, run)| run.id == **id))
+                targets
+                    .iter()
+                    .skip(statuses.len())
+                    .map(|target| target.run())
                     .collect::<Vec<_>>()
             );
             if !messages.is_empty() {
@@ -1649,16 +1734,12 @@ fn ended_run(error: &AppError) -> bool {
         .any(|prefix| error.message.starts_with(prefix))
 }
 
-/// How a follow-up's acceptance line ends: whether the prompt went to the
-/// agent now or waits, and for what.
+/// How a follow-up's acceptance line reports whether dispatch started or waits.
 fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> String {
     use cagents::agent_execution::Start;
     match start {
-        Start::Sent { resumed: false } => "; sent it to the agent now".into(),
-        Start::Sent { resumed: true } => {
-            "; the agent's process had stopped, so cagents reopened its conversation and sent it"
-                .into()
-        }
+        Start::Sent { resumed: false } => "; sending it to the agent".into(),
+        Start::Sent { resumed: true } => "; reopened the agent's conversation to send it".into(),
         Start::Queued { behind } => {
             let ahead = match behind {
                 Some(run) => format!("run {}", handles.name(*run)),
@@ -1746,20 +1827,21 @@ fn submitted(
     });
     if wait.wait {
         let waited = session
-            .wait(&[accepted.run.id], false, wait.timeout)
+            .wait(&[WaitTarget::Run(accepted.run.id)], false, wait.timeout)
             .map_err(|error| accepted_wait_error(error, &accepted, &key, device))?;
         data["ended_by"] = json!(waited.ended_by());
         let Waited {
-            mut replies,
+            mut statuses,
             timed_out,
             messages,
         } = waited;
-        let (agent, run) = match replies.pop() {
-            Some(reply) => status_reply(reply)
-                .map_err(|error| accepted_wait_error(error, &accepted, &key, device))?,
-            None => (accepted.agent.clone(), accepted.run.clone()),
-        };
-        human = status_lines(&agent, &run, timed_out, show, handles, true);
+        let status = statuses.pop().unwrap_or_else(|| ObservedStatus {
+            agent: accepted.agent.clone(),
+            run: accepted.run.clone(),
+            state: accepted.run.state,
+        });
+        human = status.lines(timed_out, show, handles, true);
+        let ObservedStatus { agent, run, .. } = status;
         human.push_str(&arrived_lines(&messages));
         let steps = arrived_steps(
             &program,
@@ -1969,31 +2051,67 @@ fn wait_outcome(
     }
 }
 
-fn wait_data(statuses: &[(Agent, Run)], any: bool, timed_out: bool, ended_by: &str) -> Value {
+fn wait_data(statuses: &[ObservedStatus], any: bool, timed_out: bool, ended_by: &str) -> Value {
     let states = statuses
         .iter()
-        .map(|(_, run)| run.state)
+        .map(|status| status.state)
         .collect::<Vec<_>>();
-    json!({
-        "results": statuses.iter().map(|(agent, run)| json!({
-            "agent": agent, "run": run, "outcome": if timed_out && !run.state.wait_ready() {
+    let results: Vec<_> = statuses
+        .iter()
+        .map(|status| {
+            let mut result = status.data();
+            result["outcome"] = json!(if timed_out && !status.state.wait_ready() {
                 WaitOutcome::TimedOut
-            } else { run_outcome(run.state) },
-        })).collect::<Vec<_>>(),
+            } else {
+                run_outcome(status.state)
+            });
+            result
+        })
+        .collect();
+    json!({
+        "results": results,
         "timed_out": timed_out,
         "ended_by": ended_by,
         "outcome": wait_outcome(&states, any, timed_out, ended_by == "messages"),
     })
 }
 
-fn status_reply(reply: Reply) -> Result<(Agent, Run), AppError> {
-    match reply {
-        Reply::Status { agent, mut run } => {
-            qualify_run_diagnostic(&mut run);
-            Ok((agent, run))
+#[derive(Debug, Clone, PartialEq)]
+struct ObservedStatus {
+    agent: Agent,
+    run: Run,
+    state: State,
+}
+
+impl ObservedStatus {
+    fn observe_turn(&mut self, summary: Option<&Summary>) {
+        self.state = self.run.state;
+        if !self.agent.closed
+            && self.run.state != State::Interrupted
+            && let Some(summary) = summary
+            && (summary.run == self.run.id || self.run.state.is_terminal())
+            && matches!(summary.state, State::Running | State::Waiting)
+        {
+            self.state = summary.state;
         }
-        _ => Err(AppError::new("agent.status", "Unexpected status response")),
     }
+
+    fn data(&self) -> Value {
+        let mut data = json!({"agent": self.agent, "run": self.run});
+        if self.state != self.run.state {
+            data["state"] = json!(self.state);
+        }
+        data
+    }
+}
+
+fn status_reply(reply: Reply) -> Result<ObservedStatus, AppError> {
+    let Reply::Status { agent, mut run } = reply else {
+        return Err(AppError::new("agent.status", "Unexpected status response"));
+    };
+    qualify_run_diagnostic(&mut run);
+    let state = run.state;
+    Ok(ObservedStatus { agent, run, state })
 }
 
 fn qualify_run_diagnostic(run: &mut Run) {
@@ -2038,52 +2156,51 @@ fn arrived_lines(messages: &[cagents::agent_execution::mailbox::Message]) -> Str
     lines.join("\n\n")
 }
 
-/// An agent's latest run in a few lines: who and where, how the run stands,
-/// and the end of its result.
-/// With `hint`, the run's next steps come before the result.
-fn status_lines(
-    agent: &Agent,
-    run: &Run,
-    timed_out: bool,
-    show: ShowArgs,
-    handles: Handles,
-    hint: bool,
-) -> String {
-    let mut lines = format!(
-        "agent {} ({}) run {} {:?}{}",
-        handles.name(agent.id),
-        agent.spec.provider.executable(),
-        handles.name(run.id),
-        run.state,
-        if timed_out { " (wait timed out)" } else { "" }
-    );
-    if let Some(diagnostic) = &run.result.diagnostic {
-        lines.push('\n');
-        lines.push_str(diagnostic);
-    }
-    // Before the result, which readers of the output take to its end.
-    let steps = if hint {
-        run_steps(
-            &super::format::program(),
-            &handles.name(agent.id),
-            agent.spec.provider,
-            run.state,
-        )
-    } else {
-        Vec::new()
-    };
-    if !steps.is_empty() {
-        lines.push('\n');
-        lines.push_str(&super::format::hint(&steps));
-    }
-    if !run.result.text.trim().is_empty() {
-        lines.push_str("\n\n");
-        lines.push_str(&show.result(&run.result.text));
-        if run.result.truncated {
-            lines.push_str("\n(result truncated by the daemon)");
+impl ObservedStatus {
+    fn lines(&self, timed_out: bool, show: ShowArgs, handles: Handles, hint: bool) -> String {
+        let Self { agent, run, state } = self;
+        let agent_name = handles.name(agent.id);
+        let run_name = handles.name(run.id);
+        let provider = agent.spec.provider.executable();
+        let mut lines = format!(
+            "agent {agent_name} ({provider}) run {run_name} {:?}",
+            run.state
+        );
+        if timed_out {
+            lines.push_str(" (wait timed out)");
         }
+        if *state != run.state {
+            lines.push_str(if *state == State::Waiting {
+                "\nThe provider is waiting for input on its current turn."
+            } else {
+                "\nThe provider is working."
+            });
+        }
+        if let Some(diagnostic) = &run.result.diagnostic {
+            lines.push('\n');
+            lines.push_str(diagnostic);
+        }
+        if hint {
+            let steps = run_steps(
+                &super::format::program(),
+                &agent_name,
+                agent.spec.provider,
+                *state,
+            );
+            if !steps.is_empty() {
+                lines.push('\n');
+                lines.push_str(&super::format::hint(&steps));
+            }
+        }
+        if !run.result.text.trim().is_empty() {
+            lines.push_str("\n\n");
+            lines.push_str(&show.result(&run.result.text));
+            if run.result.truncated {
+                lines.push_str("\n(result truncated by the daemon)");
+            }
+        }
+        lines
     }
-    lines
 }
 
 /// What to run next for an agent whose latest run is in `state`, when that
@@ -2120,15 +2237,15 @@ fn run_steps(
 /// run calls for it, and `AGENT` when several do.
 fn runs_steps(
     program: &str,
-    statuses: &[(Agent, Run)],
+    statuses: &[ObservedStatus],
     handles: Handles,
 ) -> Vec<(String, &'static str)> {
     // A placeholder no handle contains marks where each step names its agent.
     const MARK: &str = "\u{0}";
     let mut steps: Vec<(String, &'static str, Vec<String>)> = Vec::new();
-    for (agent, run) in statuses {
+    for ObservedStatus { agent, state, .. } in statuses {
         let name = handles.name(agent.id);
-        for (template, does) in run_steps(program, MARK, agent.spec.provider, run.state) {
+        for (template, does) in run_steps(program, MARK, agent.spec.provider, *state) {
             match steps.iter_mut().find(|(known, _, _)| *known == template) {
                 Some((_, _, agents)) if !agents.contains(&name) => agents.push(name.clone()),
                 Some(_) => {}
@@ -2451,7 +2568,7 @@ mod tests {
     #[test]
     fn accepted_wait_recovery_keeps_device_routing_and_original_error_details() {
         let (_, reply) = running();
-        let (agent, run) = status_reply(reply).unwrap();
+        let ObservedStatus { agent, run, .. } = status_reply(reply).unwrap();
         let accepted = Accepted {
             agent,
             run,
@@ -2532,9 +2649,10 @@ mod tests {
             (State::Waiting, false, 5, "waiting"),
         ] {
             let (_, reply) = running();
-            let (agent, mut run) = status_reply(reply).unwrap();
-            run.state = state;
-            let one = vec![(agent, run)];
+            let mut status = status_reply(reply).unwrap();
+            status.run.state = state;
+            status.state = state;
+            let one = vec![status];
             let data = wait_data(&one, false, timed_out, "runs");
             assert_eq!(data["results"][0]["outcome"], outcome);
             let two = wait_data(&[one[0].clone(), one[0].clone()], false, timed_out, "runs");
@@ -2977,7 +3095,7 @@ mod tests {
         let _budget = ordinary_budget::quick();
         let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
         let (_, reply) = running();
-        let (agent, run) = status_reply(reply).unwrap();
+        let ObservedStatus { agent, run, .. } = status_reply(reply).unwrap();
         let accepted = Accepted {
             agent,
             run,
@@ -3085,14 +3203,14 @@ mod tests {
         let waited = client
             .wait_agents(
                 Authority::default(),
-                &[run_id],
+                &[WaitTarget::Run(run_id)],
                 false,
                 false,
                 Duration::from_millis(25),
             )
             .unwrap();
         assert!(waited.timed_out);
-        assert!(waited.replies.is_empty());
+        assert!(waited.statuses.is_empty());
         let data = wait_data(&[], false, waited.timed_out, waited.ended_by());
         assert_eq!(
             CommandOutput {
@@ -3132,15 +3250,229 @@ mod tests {
         let waited = client
             .wait_agents(
                 Authority::default(),
-                &[run_id, RunId::new()],
+                &[WaitTarget::Run(run_id), WaitTarget::Run(RunId::new())],
                 true,
                 false,
                 Duration::from_secs(1),
             )
             .unwrap();
         assert!(!waited.timed_out);
-        assert_eq!(waited.replies.len(), 1);
+        assert_eq!(waited.statuses.len(), 1);
         assert_eq!(waited.ended_by(), "runs");
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn live_activity_preserves_the_stored_result_and_status_headline() {
+        let (_, reply) = running();
+        let mut status = status_reply(reply).unwrap();
+        status.run.state = State::Failed;
+        status.run.result.text = "Result from the earlier run.".into();
+        status.observe_turn(Some(&Summary {
+            agent: status.agent.clone(),
+            run: status.run.id,
+            state: State::Running,
+        }));
+        let human = status.lines(
+            false,
+            ShowArgs {
+                full: false,
+                tail: 20,
+            },
+            Handles::default(),
+            false,
+        );
+        let recorded = read_run(&human).unwrap();
+        assert_eq!(recorded.state, Some(State::Failed));
+        assert!(human.contains("The provider is working."));
+        assert_eq!(recorded.result, status.run.result.text);
+        let data = wait_data(&[status], false, true, "timeout");
+        assert_eq!(data["results"][0]["state"], "Running");
+        assert_eq!(data["results"][0]["run"]["state"], "Failed");
+        assert_eq!(data["outcome"], "timed_out");
+    }
+
+    #[test]
+    fn wait_on_agent_rechecks_a_live_turn_after_its_standing_run_settled() {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let (_, reply) = running();
+        let ObservedStatus { agent, mut run, .. } = status_reply(reply).unwrap();
+        run.state = State::Succeeded;
+        run.finished_ms = Some(2);
+        let target = WaitTarget::Agent {
+            agent: agent.id,
+            run: run.id,
+        };
+        let run_id = run.id;
+        let server = thread::spawn(move || {
+            answer(&mut server_stream, |_| true, connected());
+            answer(
+                &mut server_stream,
+                |request| {
+                    matches!(
+                        request,
+                        ClientRequest::Agent { operation: Operation::Run(id), .. } if *id == run_id
+                    )
+                },
+                ServerResponse::Agent(Reply::Status {
+                    agent: agent.clone(),
+                    run,
+                }),
+            );
+            for state in [State::Running, State::Succeeded] {
+                answer(
+                    &mut server_stream,
+                    |request| {
+                        matches!(
+                            request,
+                            ClientRequest::Agent {
+                                operation: Operation::List,
+                                ..
+                            }
+                        )
+                    },
+                    ServerResponse::Agent(Reply::Listed(vec![Summary {
+                        agent: agent.clone(),
+                        run: run_id,
+                        state,
+                    }])),
+                );
+            }
+        });
+        let mut client = ControlClient::from_stream(client_stream).unwrap();
+        let waited = client
+            .wait_agents(
+                Authority::default(),
+                &[target],
+                false,
+                false,
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert_eq!(waited.ended_by(), "runs");
+        assert!(
+            matches!(&waited.statuses[..], [ObservedStatus { run, state: State::Succeeded, .. }]
+                if run.id == run_id && run.finished_ms == Some(2))
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn agent_wait_reports_input_needed_ahead_of_an_unsent_prompt() {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let (_, response) = running();
+        let ObservedStatus { agent, mut run, .. } = status_reply(response).unwrap();
+        run.state = State::Accepted;
+        let target = WaitTarget::Agent {
+            agent: agent.id,
+            run: run.id,
+        };
+        let run_id = run.id;
+        let server = thread::spawn(move || {
+            answer(&mut server_stream, |_| true, connected());
+            answer(
+                &mut server_stream,
+                |request| matches!(request, ClientRequest::Agent { operation: Operation::Run(id), .. } if *id == run_id),
+                ServerResponse::Agent(Reply::Status {
+                    agent: agent.clone(),
+                    run,
+                }),
+            );
+            answer(
+                &mut server_stream,
+                |request| {
+                    matches!(
+                        request,
+                        ClientRequest::Agent {
+                            operation: Operation::List,
+                            ..
+                        }
+                    )
+                },
+                ServerResponse::Agent(Reply::Listed(vec![Summary {
+                    agent,
+                    run: run_id,
+                    state: State::Waiting,
+                }])),
+            );
+        });
+        let mut client = ControlClient::from_stream(client_stream).unwrap();
+        let waited = client
+            .wait_agents(
+                Authority::default(),
+                &[target],
+                false,
+                false,
+                Duration::from_secs(3),
+            )
+            .unwrap();
+        assert_eq!(waited.ended_by(), "runs");
+        assert_eq!(waited.statuses[0].run.state, State::Accepted);
+        assert_eq!(waited.statuses[0].state, State::Waiting);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn agent_wait_keeps_its_last_observation_when_the_live_read_times_out() {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let (_, reply) = running();
+        let ObservedStatus { agent, mut run, .. } = status_reply(reply.clone()).unwrap();
+        let target = WaitTarget::Agent {
+            agent: agent.id,
+            run: run.id,
+        };
+        let run_id = run.id;
+        run.state = State::Failed;
+        run.finished_ms = Some(2);
+        let server = thread::spawn(move || {
+            answer(&mut server_stream, |_| true, connected());
+            let run_request = |request: &ClientRequest| {
+                matches!(
+                    request,
+                    ClientRequest::Agent { operation: Operation::Run(id), .. } if *id == run_id
+                )
+            };
+            answer(
+                &mut server_stream,
+                run_request,
+                ServerResponse::Agent(reply),
+            );
+            answer(
+                &mut server_stream,
+                run_request,
+                ServerResponse::Agent(Reply::Status { agent, run }),
+            );
+            let request: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+            assert!(matches!(
+                request.request,
+                ClientRequest::Agent {
+                    operation: Operation::List,
+                    ..
+                }
+            ));
+            assert!(
+                read_frame::<ClientEnvelope>(&mut server_stream)
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        let mut client = ControlClient::from_stream(client_stream).unwrap();
+        let waited = client
+            .wait_agents(
+                Authority::default(),
+                &[target],
+                false,
+                false,
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        assert!(waited.timed_out);
+        assert_eq!(waited.statuses[0].run.state, State::Running);
+        assert_eq!(
+            wait_data(&waited.statuses, false, true, "timeout")["outcome"],
+            "timed_out"
+        );
         drop(client);
         server.join().unwrap();
     }
@@ -3168,7 +3500,7 @@ mod tests {
         let waited = client
             .wait_agents(
                 Authority::default(),
-                &[run_id],
+                &[WaitTarget::Run(run_id)],
                 false,
                 false,
                 Duration::from_millis(100),
@@ -3176,7 +3508,7 @@ mod tests {
             .unwrap();
         assert!(waited.timed_out);
         assert_eq!(waited.ended_by(), "timeout");
-        assert_eq!(waited.replies, vec![expected]);
+        assert_eq!(waited.statuses, vec![status_reply(expected).unwrap()]);
         assert_eq!(
             client.test_stream().read_timeout().unwrap(),
             Some(IO_TIMEOUT)
@@ -3256,7 +3588,7 @@ mod tests {
         let waited = client
             .wait_agents(
                 Authority::default(),
-                &[run_id],
+                &[WaitTarget::Run(run_id)],
                 false,
                 true,
                 Duration::from_secs(30),
@@ -4022,7 +4354,7 @@ mod tests {
 
         assert_eq!(
             start_phrase(&Start::Sent { resumed: false }, Handles::default()),
-            "; sent it to the agent now"
+            "; sending it to the agent"
         );
         assert!(
             start_phrase(&Start::Sent { resumed: true }, Handles::default()).contains("reopened")
@@ -4563,7 +4895,7 @@ mod tests {
             entry
         })
         .collect();
-        let statuses: Vec<(Agent, cagents::agent_execution::Run)> = summaries
+        let statuses: Vec<ObservedStatus> = summaries
             .iter()
             .map(|summary| {
                 let run = cagents::agent_execution::Run {
@@ -4577,7 +4909,11 @@ mod tests {
                     provider_key: None,
                     result: Default::default(),
                 };
-                (summary.agent.clone(), run)
+                ObservedStatus {
+                    agent: summary.agent.clone(),
+                    run,
+                    state: summary.state,
+                }
             })
             .collect();
         let handles = Handles::among(&summaries, &[]);
@@ -4586,9 +4922,7 @@ mod tests {
             "hint: `cagents transcript AGENT` reads its conversation; \
              `cagents agent requests 9c0d1e2f` lists what it asks"
         );
-        let status = status_lines(
-            &statuses[0].0,
-            &statuses[0].1,
+        let status = statuses[0].lines(
             false,
             ShowArgs {
                 full: false,

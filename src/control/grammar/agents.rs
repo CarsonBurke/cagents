@@ -122,7 +122,7 @@ pub enum AgentCommand {
     Wait {
         #[arg(required = true, value_name = "AGENT_OR_RUN")]
         #[arg(
-            help = "Agent handles or IDs, each standing for its latest run, or run IDs; unique ID prefixes work too"
+            help = "Agent handles or IDs wait for the standing run and any active turn. Run IDs wait for that run. Unique prefixes work."
         )]
         handles: Vec<String>,
         /// Return as soon as any of them is ready, rather than all.

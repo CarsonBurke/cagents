@@ -985,14 +985,29 @@ fn parent(
     }
 }
 
-pub(in crate::host) fn wake(host: &SharedHost) {
-    let courier = host
-        .lock()
+fn courier_handle(host: &SharedHost) -> Option<Handle> {
+    host.lock()
         .unwrap_or_else(|p| p.into_inner())
         .mailbox
-        .clone();
-    if let Some(courier) = courier {
+        .clone()
+}
+
+pub(in crate::host) fn wake(host: &SharedHost) {
+    if let Some(courier) = courier_handle(host) {
         courier.wake();
+    }
+}
+
+/// Rescan after an unsent dispatch returned to its queue. A retained cache
+/// can still look idle after the actor refused busy, so only the first
+/// retry in an interval wakes the courier immediately.
+pub(super) fn retry_queued_dispatch(host: &SharedHost) {
+    if let Some(courier) = courier_handle(host) {
+        let mut state = courier.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.dispatch_retry_at.is_none() {
+            state.dispatch_retry_at = Some(super::now().saturating_add(RETRY.as_millis() as u64));
+            courier.0.wait.wake();
+        }
     }
 }
 
@@ -1001,6 +1016,7 @@ struct WakeState {
     generation: u64,
     stopped: bool,
     update: UpdateWait,
+    dispatch_retry_at: Option<u64>,
     compactions: BTreeMap<TerminalId, compact::Pending>,
     compaction_receipts: BTreeMap<uuid::Uuid, compact::Receipt>,
 }
@@ -1405,16 +1421,20 @@ impl Handle {
             .map(|at| (at as u64).saturating_mul(1000))
             .min();
         self.forget_yields(host);
+        {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.dispatch_retry_at.take_if(|at| *at <= super::now());
+        }
         let (queued_failed, deferred) = self.start_queued(host);
         let compaction_due = self.deliver_compactions(host, &limits);
         let (released, delivery_failed) = self.deliver_messages(host, &limits)?;
-        let update = {
+        let (update, dispatch_retry) = {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
             let update = state.update;
             if update == UpdateWait::Retry {
                 state.update = UpdateWait::Open;
             }
-            update
+            (update, state.dispatch_retry_at)
         };
         // A held update fence wakes the courier when it releases.
         let retry = (queued_failed
@@ -1422,10 +1442,17 @@ impl Handle {
             || update == UpdateWait::Retry
             || !watching_accounts && !limits.is_empty())
         .then(|| super::now().saturating_add(RETRY.as_millis() as u64));
-        Ok([released, reset, retry, deferred, compaction_due]
-            .into_iter()
-            .flatten()
-            .min())
+        Ok([
+            released,
+            reset,
+            retry,
+            deferred,
+            compaction_due,
+            dispatch_retry,
+        ]
+        .into_iter()
+        .flatten()
+        .min())
     }
 
     /// Starts the prompts agents hold behind work that has since ended,
