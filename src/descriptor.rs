@@ -17,6 +17,57 @@ use std::{
     time::Instant,
 };
 
+/// Validate an inherited number before taking ownership as a UnixStream.
+#[cfg(feature = "host")]
+pub(crate) fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
+    fn option(fd: RawFd, name: libc::c_int) -> io::Result<libc::c_int> {
+        let mut value = 0;
+        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: value and its length are writable for this call.
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                name,
+                (&raw mut value).cast(),
+                &mut length,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(value)
+    }
+    #[cfg(target_os = "linux")]
+    fn domain(fd: RawFd) -> io::Result<libc::c_int> {
+        option(fd, libc::SO_DOMAIN)
+    }
+    #[cfg(target_os = "macos")]
+    fn domain(fd: RawFd) -> io::Result<libc::c_int> {
+        // Darwin has no SO_DOMAIN. The socket's own address gives its family.
+        let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut length = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        // SAFETY: address and its initialized length are writable.
+        if unsafe { libc::getsockname(fd, (&raw mut address).cast(), &mut length) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(libc::c_int::from(address.ss_family))
+    }
+    if domain(fd)? != libc::AF_UNIX || option(fd, libc::SO_TYPE)? != libc::SOCK_STREAM {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "helper control must be a connected Unix stream socket",
+        ));
+    }
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: address and its initialized length are writable.
+    if unsafe { libc::getpeername(fd, (&raw mut address).cast(), &mut length) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Wait for descriptor activity without changing the file description. Report
 /// hangup or pending errors as activity so the caller can read the actual result.
 pub(crate) fn wait_for_activity(

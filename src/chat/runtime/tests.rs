@@ -6946,6 +6946,111 @@ fn direct_provider_scope_preserves_pipes_and_process_group() {
     provider.terminate().unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_provider_bootstrap_and_detached_peer_inherit_the_confirmed_scope() {
+    use crate::daemon::{peer_credentials, peer_requires_session_authority, process_scope};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::{fd::AsFd, unix::net::UnixListener};
+
+    if process_scope::HostedScope::for_launch().unwrap().is_none() {
+        eprintln!("scope inheritance unqualified: no provable Linux user scope");
+        return;
+    }
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("observer.sock");
+    let original = UnixListener::bind(&socket).unwrap();
+    let script = r#"
+import os, socket, sys
+
+with open('/proc/self/cgroup') as groups:
+    membership = next(row[3:].strip() for row in groups if row.startswith('0::'))
+if os.fork():
+    print(membership, flush=True)
+    sys.stdin.readline()
+    sys.exit(0)
+os.setsid()
+for _ in range(2):
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(10)
+        peer.connect(sys.argv[1])
+        peer.sendall(f'{os.getppid()}\n'.encode())
+        if peer.recv(1) != b'+':
+            sys.exit(1)
+"#;
+    let spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+        program: "/usr/bin/python3".into(),
+        arguments: vec![
+            "-I".into(),
+            "-c".into(),
+            script.into(),
+            socket.to_str().unwrap().into(),
+        ],
+        working_directory: directory.path().into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    });
+    let mut provider = spawn_provider(&spec, &AtomicBool::new(false), None, false)
+        .unwrap()
+        .unwrap();
+    let pid = provider.child.id();
+    let stdout = provider.child.stdout.take().unwrap();
+    let deadline = || Some(Instant::now() + Duration::from_secs(10));
+    assert!(
+        crate::descriptor::wait_for_activity(stdout.as_fd(), libc::POLLIN, deadline()).unwrap()
+    );
+    let mut membership = String::new();
+    BufReader::new(stdout).read_line(&mut membership).unwrap();
+    let membership = membership.trim_end();
+    let scope = membership.strip_suffix("/provider").unwrap_or(membership);
+    process_scope::confirm_session_scope(pid, scope).unwrap();
+    let original_scope = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+    assert!(!original_scope.lines().any(|line| line.contains(scope)));
+    let accept = |listener: &UnixListener| {
+        assert!(
+            crate::descriptor::wait_for_activity(listener.as_fd(), libc::POLLIN, deadline())
+                .unwrap()
+        );
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let credentials = peer_credentials(&peer).unwrap();
+        process_scope::confirm_session_scope(credentials.pid, scope).unwrap();
+        assert!(peer_requires_session_authority(&peer, credentials));
+        let mut parent = String::new();
+        BufReader::new(&peer).read_line(&mut parent).unwrap();
+        let process = crate::daemon::PinnedProcess::socket_peer(&peer, credentials.pid).unwrap();
+        (
+            peer,
+            process,
+            credentials.pid,
+            parent.trim_end().parse::<u32>().unwrap(),
+        )
+    };
+    let (mut first, _, child, parent) = accept(&original);
+    assert_eq!(parent, pid);
+    provider.terminate().unwrap();
+
+    // Rebind the same address and require a fresh peer identity after the
+    // provider has exited. The detached peer cannot rely on its old ancestry.
+    drop(original);
+    std::fs::remove_file(&socket).unwrap();
+    let replacement = UnixListener::bind(&socket).unwrap();
+    first.write_all(b"+").unwrap();
+    let (mut second, process, reparented, parent) = accept(&replacement);
+    assert_eq!(child, reparented);
+    assert_ne!(parent, pid);
+    assert_ne!(parent, std::process::id());
+    second.write_all(b"+").unwrap();
+    assert!(
+        crate::descriptor::wait_for_activity(process.exit_readiness(), libc::POLLIN, deadline())
+            .unwrap()
+    );
+}
+
 /// The commands a direct provider starts leave its cgroup, so a memory
 /// kill of one ends that command alone and the conversation says so; a
 /// memory kill of the provider itself is named as one when it exits.

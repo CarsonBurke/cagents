@@ -53,15 +53,11 @@ pub(crate) fn enroll_current_process() -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn enroll_dividing_holder() -> io::Result<Option<ProviderScope>> {
-    Ok(None)
+pub(crate) fn enroll_hosted_holder() -> io::Result<()> {
+    Ok(())
 }
 
-/// `wake` is dropped: no command is ever stopped for memory here.
-pub(crate) fn enroll_provider(
-    _pid: u32,
-    _wake: Option<UnixStream>,
-) -> io::Result<Option<ProviderScope>> {
+pub(crate) fn enroll_dividing_holder() -> io::Result<Option<ProviderScope>> {
     Ok(None)
 }
 
@@ -73,8 +69,6 @@ pub fn collect_empty_scopes() -> io::Result<usize> {
 /// A provider always shares its commands' memory fate here, which is no
 /// degradation to report.
 pub(crate) fn warn_if_shared(_holder: u32, _root: u32) {}
-
-pub(crate) fn warn_if_bootstrap_shared(_root: u32) {}
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -98,12 +92,8 @@ pub(crate) mod tests {
     #[test]
     fn every_enrollment_keeps_the_existing_launch() {
         super::enroll_current_process().unwrap();
+        super::enroll_hosted_holder().unwrap();
         assert!(super::enroll_dividing_holder().unwrap().is_none());
-        assert!(
-            super::enroll_provider(std::process::id(), None)
-                .unwrap()
-                .is_none()
-        );
         assert_eq!(super::collect_empty_scopes().unwrap(), 0);
     }
 

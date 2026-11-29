@@ -97,22 +97,6 @@ struct Layout {
 }
 
 impl ProviderScope {
-    /// Divide a direct provider's scope and keep the commands `root`
-    /// starts apart from it. `scope` is the provider's confirmed unit cgroup,
-    /// relative to the cgroup2 root. A failed split leaves the scope as one
-    /// leaf, the existing layout, with its reason for the caller to report.
-    pub(crate) fn new(
-        scope: &str,
-        root: u32,
-        wake: Option<UnixStream>,
-    ) -> io::Result<(Self, Option<io::Error>)> {
-        let (mut divided, unsplit) = Self::divide(scope, root)?;
-        if unsplit.is_none() {
-            divided.keep_commands_apart(root, Vec::new(), wake)?;
-        }
-        Ok((divided, unsplit))
-    }
-
     /// A scope systemd did not delegate stays one leaf, the existing layout:
     /// its cgroups belong to systemd, not the provider's owner.
     pub(crate) fn whole(scope: &str) -> io::Result<Self> {
@@ -282,9 +266,27 @@ fn open_directory(path: &Path) -> io::Result<fs::File> {
     }
     // SAFETY: fstatfs initialized the complete statfs above.
     if unsafe { statfs.assume_init() }.f_type != libc::CGROUP2_SUPER_MAGIC {
-        return Err(io::Error::other("not a cgroup2 directory"));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "not a cgroup2 directory",
+        ));
     }
     Ok(file)
+}
+
+pub(super) fn unified_hierarchy() -> io::Result<bool> {
+    match open_directory(Path::new(ROOT)) {
+        Ok(_) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Move the scope's processes into a `provider` leaf, then enable the

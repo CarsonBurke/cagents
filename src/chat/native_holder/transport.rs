@@ -1942,10 +1942,10 @@ extern "C" fn serve_if_requested() {
         // scope enrollment before the provider's first process can exist.
         // Divided, so the commands the provider starts can get cgroups of
         // their own once its server is confirmed.
-        let scope = crate::daemon::process_scope::enroll_dividing_holder()
-            .ok()
-            .flatten();
-        let mut residence = match Residence::start(*spawn, scope, || provider_started = true) {
+        let residence = crate::daemon::process_scope::enroll_dividing_holder()
+            .map_err(|error| format!("Cannot isolate hosted provider: {error}"))
+            .and_then(|scope| Residence::start(*spawn, scope, || provider_started = true));
+        let mut residence = match residence {
             Ok(residence) => residence,
             Err(error) => {
                 // Only startup has no Started response yet. Preserve the
