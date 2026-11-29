@@ -569,11 +569,26 @@ fn the_installer_accepts_the_archive() {
     };
     let inventory = installer_function("write_archive_inventory");
     let members = installer_function("validate_version_members");
+    let marker_assignments = [
+        "PREPARED_MARKER",
+        "LOCAL_CANDIDATE_MARKER",
+        "LOCAL_SOURCE_MARKER",
+        "RETAINED_MARKER",
+        "LOCAL_STAGE_ARCHIVE_MARKER",
+        "LOCAL_FIRST_INSTALL_MARKER",
+    ]
+    .map(|name| {
+        INSTALLER
+            .lines()
+            .find(|line| line.split_once('=').is_some_and(|(key, _)| key == name))
+            .expect(name)
+    })
+    .join("\n");
     let check = format!(
         r#"set -eu
 unset TAR_OPTIONS
 fail() {{ printf '%s\n' "$*" >&2; exit 1; }}
-PREPARED_MARKER=p LOCAL_CANDIDATE_MARKER={STAGED_MARKER} LOCAL_SOURCE_MARKER=s RETAINED_MARKER=r
+{marker_assignments}
 {inventory}
 {members}
 write_archive_inventory "$1" "$2" "$3"
