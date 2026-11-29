@@ -12,6 +12,9 @@ use std::{
 
 use crate::pinned_process::PinnedProcess;
 
+#[cfg(target_os = "linux")]
+use std::{io::Read, os::fd::AsRawFd, os::unix::fs::DirEntryExt};
+
 const MAX_CENSUS_PASSES: usize = 16;
 const MAX_PROCESSES: usize = 65_536;
 
@@ -612,7 +615,7 @@ impl ProcessCensus {
     ) -> Result<bool, String> {
         // A row that vanished before classification could have forked a
         // successor after enumeration. It cannot establish absence.
-        if self.processes.len() != self.roster.pids.len() {
+        if self.processes.len() != self.roster.entries.len() {
             return Ok(false);
         }
         let current = LinuxProcessRoster::read(deadline)?;
@@ -621,7 +624,7 @@ impl ProcessCensus {
             session,
             &self.processes,
             deadline,
-            read_process,
+            LinuxProcessEntry::read_at,
             accept_changes,
         )
     }
@@ -640,6 +643,8 @@ fn census(deadline: Instant) -> Result<ProcessCensus, String> {
         return Err("injected terminal process census failure".into());
     }
     check_deadline(deadline)?;
+    #[cfg(target_os = "linux")]
+    let read_process = LinuxProcessEntry::read_at;
     census_with(deadline, read_process)
 }
 
@@ -696,20 +701,59 @@ pub(super) fn session_status(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinuxProcessEntry {
+    pid: libc::pid_t,
+    inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxProcessEntry {
+    fn read_at(self, started_before: Option<u64>) -> io::Result<CloseProcess> {
+        let process = read_process(self.pid)?;
+        // A process born before enumeration already occupied this PID.
+        // Verify the proc directory only when the clock cannot establish that.
+        if started_before.is_some_and(|before| process.start < before) {
+            return Ok(process);
+        }
+        self.read()
+    }
+
+    fn read(self) -> io::Result<CloseProcess> {
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(format!("/proc/{}", self.pid))?;
+        if directory.metadata()?.ino() != self.inode {
+            // A proc directory can be recreated, including after PID reuse.
+            // Its replacement cannot classify the enumerated PID.
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        let mut stat = Vec::new();
+        File::from(crate::descriptor::openat(
+            directory.as_raw_fd(),
+            c"stat",
+            libc::O_RDONLY | libc::O_CLOEXEC,
+            0,
+        )?)
+        .read_to_end(&mut stat)?;
+        parse_process(self.pid, &stat).ok_or_else(changed)
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct LinuxProcessRoster {
     started_before: Option<u64>,
-    pids: Vec<libc::pid_t>,
+    entries: Vec<LinuxProcessEntry>,
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxProcessRoster {
     fn read(deadline: Instant) -> Result<Self, String> {
-        let started_before = crate::process::clock::start_ticks_now().ok();
-        let pids = linux_process_ids(deadline)?;
         Ok(Self {
-            started_before,
-            pids,
+            started_before: crate::process::clock::start_ticks_now().ok(),
+            entries: linux_process_entries(deadline)?,
         })
     }
 
@@ -719,59 +763,47 @@ impl LinuxProcessRoster {
         session: libc::pid_t,
         processes: &[CloseProcess],
         deadline: Instant,
-        read_process: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+        mut read_process: impl FnMut(LinuxProcessEntry, Option<u64>) -> io::Result<CloseProcess>,
         accept_changes: impl FnOnce(&[CloseProcess]) -> bool,
     ) -> Result<bool, String> {
-        if self.pids == current.pids {
+        if self.entries == current.entries {
             return Ok(true);
         }
-        let (Some(before), Some(after)) = (self.started_before, current.started_before) else {
+        let rows = linux_census_rows(&current.entries, deadline, |entry| {
+            read_process(entry, current.started_before)
+        })?;
+        if rows.len() != current.entries.len() {
             return Ok(false);
+        }
+        // A process outside the target session could have left it with
+        // setsid, which would make it a session leader. Only a non-leader
+        // with a different session can account for an unrelated change.
+        let outside = |process: &CloseProcess| {
+            process.pid != session && process.session != session && process.session != process.pid
         };
-        let rows = linux_census_rows(&current.pids, deadline, read_process)?;
-        Ok(rows.len() == current.pids.len()
-            && linux_census_changes_are_unrelated(session, (before, processes), (after, &rows))
-            && accept_changes(&rows))
-    }
-}
-
-/// Compare the rows in PID order. A process born before its enumeration was
-/// already the occupant of that PID, even if its stat was read much later.
-/// A process outside the target session could have left it with `setsid`, in
-/// which case it would be its own session leader. Only a non-leader with a
-/// different session can account for a changed entry as an unrelated job.
-#[cfg(target_os = "linux")]
-fn linux_census_changes_are_unrelated(
-    session: libc::pid_t,
-    (before, previous): (u64, &[CloseProcess]),
-    (after, current): (u64, &[CloseProcess]),
-) -> bool {
-    let outside = |process: &CloseProcess, bound| {
-        process.start < bound
-            && process.pid != session
-            && process.session != session
-            && process.session != process.pid
-    };
-    let mut previous = previous.iter().peekable();
-    for process in current {
-        while let Some(departed) = previous.next_if(|other| other.pid < process.pid) {
-            if !outside(departed, before) {
-                return false;
+        let mut previous = processes.iter().zip(&self.entries).peekable();
+        for (process, entry) in rows.iter().zip(&current.entries) {
+            while let Some((departed, _)) = previous.next_if(|(other, _)| other.pid < process.pid) {
+                if !outside(departed) {
+                    return Ok(false);
+                }
             }
-        }
-        if let Some(other) = previous.next_if(|other| other.pid == process.pid) {
-            let touches_session = other.session == session || process.session == session;
-            if other.start >= before
-                || other.start != process.start
-                || (touches_session && !same_identity(other, process))
+            if let Some((other, old_entry)) =
+                previous.next_if(|(other, _)| other.pid == process.pid)
             {
-                return false;
+                let touches_session = other.session == session || process.session == session;
+                if entry != old_entry
+                    || other.start != process.start
+                    || (touches_session && !same_identity(other, process))
+                {
+                    return Ok(false);
+                }
+            } else if !outside(process) {
+                return Ok(false);
             }
-        } else if !outside(process, after) {
-            return false;
         }
+        Ok(previous.all(|(other, _)| outside(other)) && accept_changes(&rows))
     }
-    previous.all(|other| outside(other, before))
 }
 
 fn census_identity_changed(error: &io::Error) -> bool {
@@ -865,8 +897,8 @@ fn daemon_subtree(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_process_ids(deadline: Instant) -> Result<Vec<libc::pid_t>, String> {
-    let mut pids = Vec::new();
+fn linux_process_entries(deadline: Instant) -> Result<Vec<LinuxProcessEntry>, String> {
+    let mut entries = Vec::new();
     for entry in fs::read_dir("/proc").map_err(|error| error.to_string())? {
         check_deadline(deadline)?;
         let entry = entry.map_err(|error| error.to_string())?;
@@ -877,35 +909,42 @@ fn linux_process_ids(deadline: Instant) -> Result<Vec<libc::pid_t>, String> {
         else {
             continue;
         };
-        pids.push(pid);
-        if pids.len() >= MAX_PROCESSES {
+        entries.push(LinuxProcessEntry {
+            pid,
+            inode: entry.ino(),
+        });
+        if entries.len() >= MAX_PROCESSES {
             return Err("Process census exceeded its safety bound".into());
         }
     }
-    pids.sort_unstable();
-    Ok(pids)
+    entries.sort_unstable_by_key(|entry| entry.pid);
+    Ok(entries)
 }
 
 #[cfg(target_os = "linux")]
 fn census_with(
     deadline: Instant,
-    read_process: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+    mut read_process: impl FnMut(LinuxProcessEntry, Option<u64>) -> io::Result<CloseProcess>,
 ) -> Result<ProcessCensus, String> {
     let roster = LinuxProcessRoster::read(deadline)?;
-    let processes = linux_census_rows(&roster.pids, deadline, read_process)?;
+    let processes = linux_census_rows(&roster.entries, deadline, |entry| {
+        read_process(entry, roster.started_before)
+    })?;
     Ok(ProcessCensus { processes, roster })
 }
 
 #[cfg(target_os = "linux")]
 fn linux_census_rows(
-    pids: &[libc::pid_t],
+    entries: &[LinuxProcessEntry],
     deadline: Instant,
-    mut read_process: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+    mut read_process: impl FnMut(LinuxProcessEntry) -> io::Result<CloseProcess>,
 ) -> Result<Vec<CloseProcess>, String> {
-    let mut processes = Vec::with_capacity(pids.len());
-    for &pid in pids {
+    let mut processes = Vec::with_capacity(entries.len());
+    // Read the normally youngest (and most likely to exit) processes
+    // before walking the older ones. Keep rows in PID order for comparison.
+    for &entry in entries.iter().rev() {
         check_deadline(deadline)?;
-        match read_process(pid) {
+        match read_process(entry) {
             Ok(process) => processes.push(process),
             // A proc entry can disappear before open (ENOENT), or its task
             // can be reaped after open but before reading stat (ESRCH).
@@ -913,6 +952,7 @@ fn linux_census_rows(
             Err(error) => return Err(format!("Cannot inspect terminal jobs: {error}")),
         }
     }
+    processes.reverse();
     Ok(processes)
 }
 
@@ -1036,20 +1076,29 @@ mod tests {
         later_pids: &[libc::pid_t],
         read: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
     ) -> Result<bool, String> {
+        let entries = |pids: &[libc::pid_t]| {
+            pids.iter()
+                .map(|&pid| LinuxProcessEntry {
+                    pid,
+                    inode: pid as u64,
+                })
+                .collect()
+        };
         let before = LinuxProcessRoster {
             started_before: Some(100),
-            pids: past.iter().map(|row| row.pid).collect(),
+            entries: entries(&past.iter().map(|row| row.pid).collect::<Vec<_>>()),
         };
         let later = LinuxProcessRoster {
             started_before: Some(200),
-            pids: later_pids.to_vec(),
+            entries: entries(later_pids),
         };
+        let mut read = read;
         before.confirms(
             &later,
             10,
             past,
             Instant::now() + Duration::from_secs(2),
-            read,
+            |entry, _| read(entry.pid),
             |_| true,
         )
     }
@@ -1061,10 +1110,16 @@ mod tests {
             state: b'Z',
             ..roster_row(11, 10, 32)
         };
-        let previous = [target.clone(), roster_row(20, 2, 80)];
-        let next = [target, roster_row(21, 2, 123)];
+        // A new outsider can be born in the same clock tick as enumeration.
+        let young_outsider = roster_row(19, 2, 100);
+        let previous = [
+            target.clone(),
+            young_outsider.clone(),
+            roster_row(20, 2, 80),
+        ];
+        let next = [target, young_outsider, roster_row(21, 2, 200)];
         assert!(
-            matching_roster(&previous, &[11, 21], |pid| {
+            matching_roster(&previous, &[11, 19, 21], |pid| {
                 Ok(next.iter().find(|row| row.pid == pid).unwrap().clone())
             })
             .unwrap()
@@ -1078,18 +1133,15 @@ mod tests {
         for ambiguous in [
             roster_row(21, 10, 123), // The original session gained a member.
             roster_row(21, 21, 123), // A new session leader may have left the target.
-            roster_row(21, 2, 200),  // The occupant may have replaced an enumerated PID.
         ] {
             assert!(!matching_roster(&prior, &[21], |_| Ok(ambiguous.clone())).unwrap());
         }
-        for uncertain_departure in [roster_row(20, 20, 80), roster_row(20, 2, 100)] {
-            assert!(
-                !matching_roster(&[uncertain_departure], &[21], |_| {
-                    Ok(roster_row(21, 2, 123))
-                })
-                .unwrap()
-            );
-        }
+        assert!(
+            !matching_roster(&[roster_row(20, 20, 80)], &[21], |_| {
+                Ok(roster_row(21, 2, 123))
+            })
+            .unwrap()
+        );
         for errno in [libc::ENOENT, libc::ESRCH] {
             assert!(
                 !matching_roster(&prior, &[21], |_| {
@@ -1128,6 +1180,27 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_census_does_not_read_a_different_proc_directory() {
+        let own_pid = this_daemon();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let entry = linux_process_entries(deadline)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.pid == own_pid)
+            .unwrap();
+        assert_eq!(entry.read().unwrap().pid, own_pid);
+        let replaced = LinuxProcessEntry {
+            inode: entry.inode + 1,
+            ..entry
+        };
+        assert_eq!(
+            replaced.read().unwrap_err().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
     /// A pin of a process that is gone, which no signal reaches.
     fn reaped_pin() -> PinnedProcess {
         let mut child = std::process::Command::new("true").spawn().unwrap();
@@ -1141,15 +1214,17 @@ mod tests {
         let own_pid = std::process::id() as libc::pid_t;
         for errno in [libc::ENOENT, libc::ESRCH] {
             let mut injected = false;
-            let census = census_with(Instant::now() + Duration::from_secs(2), |pid| {
+            let mut read = |pid| {
                 if pid == own_pid {
                     injected = true;
                     Err(io::Error::from_raw_os_error(errno))
                 } else {
                     read_process(pid)
                 }
-            })
-            .unwrap();
+            };
+            #[cfg(target_os = "linux")]
+            let read = |entry: LinuxProcessEntry, _| read(entry.pid);
+            let census = census_with(Instant::now() + Duration::from_secs(2), read).unwrap();
             assert!(injected, "the census must inspect its own process");
             assert!(
                 census
@@ -1164,14 +1239,16 @@ mod tests {
     fn census_preserves_other_candidate_read_failures() {
         let own_pid = std::process::id() as libc::pid_t;
         for errno in [libc::EACCES, libc::EIO] {
-            let error = census_with(Instant::now() + Duration::from_secs(2), |pid| {
+            let read = |pid| {
                 if pid == own_pid {
                     Err(io::Error::from_raw_os_error(errno))
                 } else {
                     read_process(pid)
                 }
-            })
-            .unwrap_err();
+            };
+            #[cfg(target_os = "linux")]
+            let read = |entry: LinuxProcessEntry, _| read(entry.pid);
+            let error = census_with(Instant::now() + Duration::from_secs(2), read).unwrap_err();
             assert_eq!(
                 error,
                 format!(
@@ -1201,7 +1278,10 @@ mod tests {
                         processes: vec![root.process.clone()],
                         roster: LinuxProcessRoster {
                             started_before: None,
-                            pids: pids.clone(),
+                            entries: pids
+                                .iter()
+                                .map(|&pid| LinuxProcessEntry { pid, inode: 0 })
+                                .collect(),
                         },
                     })
                 });
