@@ -731,6 +731,89 @@ fn the_current_model_and_effort_are_checked_again_before_the_first_prompt() {
 }
 
 #[test]
+fn the_first_prompt_rechecks_effort_that_the_destination_initially_omitted() {
+    for switch_model in [false, true] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let model = if switch_model {
+            "gemini-3.8-flash"
+        } else {
+            "gemini-4-neon"
+        };
+        let mut options = agy_new()["configOptions"].clone();
+        let mut without_effort = options.as_array().unwrap().clone();
+        without_effort.remove(1);
+        let catalog = |options| {
+            update(
+                &session,
+                json!({"sessionUpdate": "config_option_update", "configOptions": options}),
+            )
+        };
+        acp.receive(catalog(json!(without_effort))).unwrap();
+        let selected = acp
+            .command(Command::SetModel {
+                model: model.into(),
+                reasoning: Some("high".into()),
+            })
+            .unwrap();
+        if switch_model {
+            without_effort[0]["currentValue"] = json!(model);
+            let confirmed = acp
+                .receive(reply(
+                    only_write(&selected),
+                    json!({"configOptions": without_effort}),
+                ))
+                .unwrap();
+            assert!(confirmed.writes.is_empty());
+        } else {
+            assert!(selected.writes.is_empty());
+        }
+        assert!(acp.accepts_turn().is_ok());
+
+        options[0]["currentValue"] = json!(model);
+        options[1]["currentValue"] = json!("low");
+        acp.receive(catalog(options.clone())).unwrap();
+        let error = acp
+            .command(Command::Prompt {
+                text: "hello".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            })
+            .err()
+            .expect("the provider has yet to confirm the requested effort");
+        assert!(error.contains("did not confirm reasoning level"), "{error}");
+
+        options[1]["currentValue"] = json!("high");
+        acp.receive(catalog(options)).unwrap();
+        assert_eq!(prompt(&mut acp, "hello")["method"], "session/prompt");
+    }
+}
+
+#[test]
+fn the_first_prompt_rechecks_standalone_launch_effort_that_was_initially_omitted() {
+    let mut acp = adapter(&["--reasoning", "high"], None);
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), agy_initialize()))
+        .unwrap();
+    let mut session = agy_new();
+    session["configOptions"].as_array_mut().unwrap().remove(1);
+    let ready = acp.receive(reply(only_write(&opened), session)).unwrap();
+    assert!(ready.writes.is_empty());
+    assert!(acp.accepts_turn().is_ok());
+
+    let mut options = agy_new()["configOptions"].clone();
+    options[1]["currentValue"] = json!("low");
+    acp.receive(update(
+        &acp.session.clone().unwrap(),
+        json!({"sessionUpdate": "config_option_update", "configOptions": options}),
+    ))
+    .unwrap();
+    let error = acp.accepts_turn().unwrap_err();
+    assert!(error.contains("did not confirm reasoning level"), "{error}");
+}
+
+#[test]
 fn an_unconfirmed_first_model_choice_retires_the_session_on_deadline() {
     let mut acp = adapter(&[], None);
     ready(&mut acp);
