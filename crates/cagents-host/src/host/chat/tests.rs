@@ -140,7 +140,9 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
             .unwrap()
             .subscribers
             .insert(client, false);
-        state.idle_adoptions.insert(chat);
+        let instance = state.chats[&chat].execution_instance;
+        let work = state.chat_work(chat, instance);
+        state.idle_adoptions.insert(chat, work);
         state.execution_registry = Some(Arc::new(Mutex::new(registry)));
     }
 
@@ -154,7 +156,7 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
         )
     };
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));
-    assert!(host.lock().unwrap().idle_adoptions.contains(&chat));
+    assert!(host.lock().unwrap().idle_adoptions.contains_key(&chat));
 
     {
         let mut state = host.lock().unwrap();
@@ -162,7 +164,7 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
         state.execution_registry = None;
     }
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));
-    assert!(host.lock().unwrap().idle_adoptions.contains(&chat));
+    assert!(host.lock().unwrap().idle_adoptions.contains_key(&chat));
     handle.close().unwrap();
 }
 

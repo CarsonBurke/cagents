@@ -3778,7 +3778,7 @@ fn start_publishing(
             else {
                 unreachable!("session_snapshot returns ChatAttached");
             };
-            if let Err(failure) = reconnect.bind(store, &mut state, session) {
+            if let Err(failure) = reconnect.bind(store, &mut state, session, execution_instance) {
                 drop(state);
                 drop(reconnect_store);
                 return Err(retryable_unavailable(failure));
@@ -5163,7 +5163,7 @@ fn chat_command(
             }
         });
     }
-    if let Some(key) = delivery {
+    let outcome = if let Some(key) = delivery {
         use chat::failure::delivery::DELIVERY_NOT_SENT;
         let deliveries = deliveries.ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;
         // Explicit resume can allocate a new chat ID for the same lineage.
@@ -5179,15 +5179,17 @@ fn chat_command(
             })?
             .map_or(chat_id, |lineage| lineage.0);
         handle.deliver(&deliveries, lineage, command, key, || {
-            super::agent_execution::given_work(host, chat_id);
+            let work = super::agent_execution::begin_work(host, chat_id, &handle);
+            move |accepted| work.finish(accepted)
+        })
+    } else if gives_work {
+        super::agent_execution::submit_work(Some(host), chat_id, &handle, || {
+            handle.try_command(command)
         })
     } else {
-        if gives_work {
-            super::agent_execution::given_work(host, chat_id);
-        }
-        handle.command(command)
-    }
-    .map_err(unavailable)?;
+        handle.try_command(command)
+    };
+    outcome.map_err(|error| unavailable(String::from(error)))?;
     Ok(ServerResponse::Accepted)
 }
 

@@ -117,19 +117,30 @@ pub(super) fn deliver_run(
         let prompt = seal.unseal_run(&text).ok_or_else(|| {
             Rejection::Refused("The queued mailbox prompt could not be verified".into())
         })?;
-        return deliver_recorded(&frames, &seal, session, handle, Some(run), prompt);
+        return deliver_recorded(
+            Some(host),
+            &frames,
+            &seal,
+            session,
+            handle,
+            Some(run),
+            prompt,
+        );
     }
-    handle.command_for_run(
-        run,
-        chat::Command::Prompt {
-            text,
-            attachments: Vec::new(),
-            mode: chat::PromptMode::Send,
-        },
-    )
+    super::submit_work(Some(host), session, handle, || {
+        handle.command_for_run(
+            run,
+            chat::Command::Prompt {
+                text,
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            },
+        )
+    })
 }
 
 fn deliver_recorded(
+    host: Option<&SharedHost>,
     frames: &DeliveredFrames,
     seal: &Seal,
     session: TerminalId,
@@ -142,7 +153,9 @@ fn deliver_recorded(
     let inserted = frames
         .record(session, &evidence)
         .map_err(|error| Rejection::Refused(format!("Cannot record mailbox delivery: {error}")))?;
-    let result = handle.deliver_mailbox(run, prompt.text, evidence);
+    let result = super::submit_work(host, session, handle, || {
+        handle.deliver_mailbox(run, prompt.text, evidence)
+    });
     // An ambiguous submission can already be in provider history.
     if matches!(result, Err(Rejection::Refused(_)))
         && inserted
@@ -1769,11 +1782,10 @@ impl Handle {
         let given = messages
             .iter()
             .filter(|message| claimed.contains(&message.id));
-        if let Some(host) = self.0.host.upgrade() {
-            super::given_work(&host, session);
-        }
+        let host = self.0.host.upgrade();
         let result = match &self.0.frames {
             Some(frames) if handle.accepts_mailbox_evidence() => deliver_recorded(
+                host.as_ref(),
                 frames,
                 &self.0.seal,
                 session,
@@ -1781,7 +1793,12 @@ impl Handle {
                 None,
                 FramedPrompt::batch(given, now),
             ),
-            _ => handle.try_idle_prompt(self.0.seal.seal_all(given, now)),
+            _ => {
+                let text = self.0.seal.seal_all(given, now);
+                super::submit_work(host.as_ref(), session, handle, || {
+                    handle.try_idle_prompt(text)
+                })
+            }
         };
         match result {
             Ok(()) => {}
