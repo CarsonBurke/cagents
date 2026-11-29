@@ -51,13 +51,20 @@ LANES = {
 APPLICATION_LANES = {"app", "browser"}
 # The targets a lane checks, when not all of them.
 LANE_TARGETS = {"daemon": ["--lib", "--bins"]}
+# Use the same cross-compilation tasks as development. On the sentinel's
+# persistent checkout Cargo keeps Darwin artifacts under the target triple.
+MACOS_CHECKS = {
+    "macos-cli": "check:macos:cli",
+    "macos-host": "check:macos:host",
+    "macos-ui": "check:macos:ui",
+}
 # Not a compile: the commit's own scripts/check-lane-isolation resolves every
 # lane's dependency graph and fails when one pulls in another lane's, such as
 # Ghostty into the UI. It counts as a lane, bisected like the others, but a
 # commit that fails only it still compiled, so it is built and tested.
 ISOLATION = "isolation"
 ISOLATION_SCRIPT = "scripts/check-lane-isolation"
-CHECKS = [*LANES, ISOLATION]
+CHECKS = [*LANES, *MACOS_CHECKS, ISOLATION]
 # Lanes whose package an older commit may not have, and the manifest that
 # says it does.
 LANE_MANIFESTS = {lane: "crates/cagents-ui/Cargo.toml" for lane in APPLICATION_LANES}
@@ -336,11 +343,20 @@ def check_commit(repository, directory, sha, lanes):
             warnings[lane] = 0
             warnings_log.write_text("")
             continue
-        if lane in LANE_MANIFESTS and not (checkout / LANE_MANIFESTS[lane]).exists():
-            continue
-        command = [str(checkout / "scripts/cargo-gate"), "clippy", "--locked",
-                   "--no-default-features", *LANE_TARGETS.get(lane, ["--all-targets"]),
-                   *present(LANES[lane], packages)]
+        if lane in MACOS_CHECKS:
+            if not (checkout / "scripts/check-macos").is_file():
+                continue
+            # Check the shipped libraries and executables. Test targets run
+            # in the native Linux lanes and cannot execute on this host for Darwin.
+            # Keep stdout as Cargo JSON regardless of the user's mise output mode.
+            command = ["/usr/bin/env", "mise", "run", "--output", "interleave",
+                       MACOS_CHECKS[lane], "--", "--lib", "--bins"]
+        else:
+            if lane in LANE_MANIFESTS and not (checkout / LANE_MANIFESTS[lane]).exists():
+                continue
+            command = [str(checkout / "scripts/cargo-gate"), "clippy", "--locked",
+                       "--no-default-features", *LANE_TARGETS.get(lane, ["--all-targets"]),
+                       *present(LANES[lane], packages)]
         print(f"main-build-sentinel: {sha} {lane}", flush=True)
         statuses[lane], warnings[lane] = check_lane(command, checkout, environment, log, warnings_log, packages)
     return statuses, warnings
@@ -394,7 +410,7 @@ def report(repository, directory, state):
     if not failed:
         if state.get("failing"):
             gh("issue", "comment", str(state["issue"]), "--body",
-               f"Recovered at `{pending['sha']}`: all-targets checks passed on fw16 in every lane, "
+               f"Recovered at `{pending['sha']}`: build checks passed on fw16 in every lane, "
                "without warnings from the workspace's crates.")
         state["failing"] = False
         return
@@ -416,7 +432,8 @@ def report(repository, directory, state):
             "in separate CLI, host, shared UI (`--features ui`), application "
             "(`-p cagents-ui`), integrated browser and dictation helper "
             "(`-p cagents-dictate --features engine`) lanes, as well as `-p ceditor` and "
-            "the daemon as it ships (the host lane with `--lib --bins`). The "
+            "the daemon as it ships (the host lane with `--lib --bins`). "
+            "The Apple Silicon lanes run `mise run check:macos:{cli,host,ui} -- --lib --bins`. The "
             "isolation lane is `scripts/check-lane-isolation`, which compiles nothing.\n\n")
     for lane, status in pending["lanes"].items():
         count = warnings.get(lane, 0)
@@ -919,15 +936,19 @@ def tick_locked(repository, directory, github_repository):
             failed = failed_lanes(pending)
             between = state.pop("between", [])
             # Only a break since a passing commit has a first failing commit.
-            if failed and between and state.get("checked") and state.get("checked") == state.get("last_good"):
+            # A state saved before the Darwin lanes ran does not establish
+            # an earlier passing Darwin build.
+            bisectable = [lane for lane in failed if lane not in MACOS_CHECKS or state.get("last_good_macos")]
+            if bisectable and between and state.get("checked") and state.get("checked") == state.get("last_good"):
                 state["bisect"] = {"after": state["checked"], "commits": [*between, pending["sha"]],
-                                   "lanes": {lane: {"good": -1, "bad": len(between)} for lane in failed}}
+                                   "lanes": {lane: {"good": -1, "bad": len(between)} for lane in bisectable}}
             state["checked"] = pending["sha"]
             if not any(status for lane, status in pending["lanes"].items() if lane != ISOLATION):
                 state["compiled"] = pending["sha"]
             # A passing commit passes every check, isolation too.
             if not failed:
                 state["last_good"] = pending["sha"]
+                state["last_good_macos"] = all(lane in pending["lanes"] for lane in MACOS_CHECKS)
             state["queue"].pop(0)
             save(path, state)
         # Before the tests, which take long enough to bundle the commit beside.
