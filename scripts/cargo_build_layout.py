@@ -57,10 +57,11 @@ def _entry_modes(path, *, parents_checked=False, skip_unsafe=False):
             if skip_unsafe:
                 continue
             raise
-        if not stat.S_ISLNK(mode):
-            yield entry, mode
-        elif not skip_unsafe:
+        if stat.S_ISLNK(mode) and not skip_unsafe:
             raise ValueError(f"symlink in build inventory: {entry}")
+        # Best-effort discovery still uses symlink names as layout markers.
+        # A linked marker must not turn a profile into a target-triple parent.
+        yield entry, mode
 
 
 def _entries(path, *, parents_checked=False):
@@ -155,12 +156,12 @@ def incremental_directories(build):
                  if _directory(profile / "incremental"))
 
 
-def fingerprinted_incremental_directories(build):
+def prunable_incremental_directories(build, *, require_fingerprints):
     """Pruning candidates, verified individually so unsafe profiles can be skipped."""
     for profile in _profile_paths(Path(build), skip_unsafe=True):
         incremental = profile / "incremental"
         try:
-            if _directory(incremental) and _has_fingerprints(profile):
+            if _directory(incremental) and (not require_fingerprints or _has_fingerprints(profile)):
                 yield incremental
         except (OSError, ValueError):
             continue
@@ -370,16 +371,17 @@ class CargoDirectories:
         return BuildProfile.read(self.target_directory / relative, self.build_directory / relative,
                                  allow_unfingerprinted=allow_unfingerprinted)
 
-    def profiles(self, *, allow_unfingerprinted=False):
+    def profiles(self, *, allow_unfingerprinted=False, skip_unsafe=False):
         """Discover profiles at Cargo's two depths, without entering their outputs.
 
         Unknown candidates remain explicit unknown snapshots. A caller must
-        not treat an empty inventory as proof that a shortcut is safe.
+        not treat an empty inventory as proof that a shortcut is safe. Retention
+        callers can opt into a partial inventory that skips unsafe entries.
         """
         try:
             return tuple(self.profile(profile.relative_to(self.build_directory),
                                       allow_unfingerprinted=allow_unfingerprinted)
-                         for profile in _profile_paths(self.build_directory))
+                         for profile in _profile_paths(self.build_directory, skip_unsafe=skip_unsafe))
         except (OSError, ValueError):
             # Do not return a partial tree as a complete inventory.
             return (BuildProfile(self.target_directory, self.build_directory),)
