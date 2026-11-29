@@ -2988,7 +2988,8 @@ fn between_turn_interrupt_ack_with_request_order(request_after_result: bool) {
                 .unwrap();
             let current = adapter.command(Command::Interrupt).unwrap();
             let current_id = current.writes[0]["request_id"].as_str().unwrap();
-            let result = json!({"type":"result","uuid":"next-result","is_error":false});
+            let result = json!({"type":"result","uuid":"next-result","subtype":"success",
+                "is_error":false,"terminal_reason":"aborted_streaming"});
             let mut events = Vec::new();
             if after_result {
                 events.extend(adapter.receive(result.clone()).unwrap().events);
@@ -10926,7 +10927,8 @@ fn interrupt_result_before_ack_cannot_cancel_the_following_turn() {
                 .is_none()
         );
         let first = adapter
-            .receive(json!({"type":"result","uuid":"first","is_error":false}))
+            .receive(json!({"type":"result","uuid":"first","subtype":"success",
+                "is_error":false,"terminal_reason":"aborted_streaming"}))
             .unwrap();
         assert!(
             !first
@@ -15672,10 +15674,22 @@ fn a_saved_stop_keeps_an_agent_start_in_a_later_turn() {
 }
 
 #[test]
-fn a_late_interrupt_reply_cannot_mark_a_completed_turn_stopped() {
-    for result in [
-        json!({"type":"result","uuid":"done","subtype":"success","is_error":false}),
-        json!({"type":"result","uuid":"done","subtype":"success","is_error":false,"stop_reason":"tool_use"}),
+fn a_late_interrupt_reply_cannot_change_a_definitive_turn_outcome() {
+    use crate::{agent_execution::ProviderEvent, notifications::Kind};
+    for (result, expected) in [
+        (
+            json!({"type":"result","uuid":"done","subtype":"success","is_error":false}),
+            Kind::Succeeded,
+        ),
+        (
+            json!({"type":"result","uuid":"done","subtype":"success","is_error":false,"stop_reason":"tool_use"}),
+            Kind::Succeeded,
+        ),
+        (
+            json!({"type":"result","uuid":"done","subtype":"error_during_execution","is_error":true,
+                "errors":["The provider rejected this request"]}),
+            Kind::Failed,
+        ),
     ] {
         const SESSION: &str = "de21a018-2647-4f02-9008-b69175d12d4a";
         let private = tempfile::tempdir().unwrap();
@@ -15685,26 +15699,75 @@ fn a_late_interrupt_reply_cannot_mark_a_completed_turn_stopped() {
             stop_marker_root: Some(private.path().into()),
             ..Claude::default()
         };
+        let run = crate::model::RunId::new();
         adapter
-            .send_prompt("Review the logs".into(), vec![], PromptMode::Send)
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Review the logs".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                },
+            )
             .unwrap();
         let interrupt = adapter.command(Command::Interrupt).unwrap();
         let settled = adapter.receive(result).unwrap();
         assert_eq!(last_status(&settled), Some((false, "Claude turn complete")));
+        assert!(!adapter.outcome_pending());
+        assert!(settled.events.iter().any(|event| matches!(
+            event,
+            Event::TurnFinished { key, outcome }
+                if key.as_deref() == Some("claude:done") && *outcome == expected
+        )));
+        assert!(settled.events.iter().any(|event| matches!(
+            event,
+            Event::Execution { run: finished, event: ProviderEvent::Finished { outcome } }
+                if *finished == run && *outcome == expected
+        )));
         let ack = adapter
             .receive(reply(
                 interrupt.writes[0]["request_id"].as_str().unwrap(),
                 json!({}),
             ))
             .unwrap();
-        assert_eq!(last_status(&ack), None);
-        assert!(last_items(&ack.events).is_empty());
+        assert!(ack.events.is_empty());
         assert!(
             stop_markers::load(private.path(), SESSION)
                 .unwrap()
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn an_explicit_completion_survives_an_earlier_interrupt_acknowledgement() {
+    let mut adapter = Claude {
+        ready: true,
+        busy: true,
+        ..Claude::default()
+    };
+    let interrupt = adapter.command(Command::Interrupt).unwrap();
+    adapter
+        .receive(reply(
+            interrupt.writes[0]["request_id"].as_str().unwrap(),
+            json!({}),
+        ))
+        .unwrap();
+    let result = adapter
+        .receive(
+            json!({"type":"result","uuid":"done","subtype":"success","is_error":false,
+            "stop_reason":"end_turn","terminal_reason":"completed"}),
+        )
+        .unwrap();
+    assert_eq!(last_status(&result), Some((false, "Claude turn complete")));
+    assert!(result.events.iter().any(|event| matches!(
+        event,
+        Event::TurnFinished {
+            outcome: crate::notifications::Kind::Succeeded,
+            ..
+        }
+    )));
+    assert!(last_items(&result.events).is_empty());
 }
 
 #[test]
