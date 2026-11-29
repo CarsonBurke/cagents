@@ -7140,10 +7140,10 @@ impl Cagents {
                 } else {
                     recover_terminal(session, explicit_retry)?
                 };
-                tracing::debug!(target: "cagents::pane_open", stage = "recovered", ?card, shared);
+                tracing::debug!(target: "cagents::pane_open", stage = "recovered", ?card, shared, terminal = %recovered.session.id);
                 let mut started = open_terminal(card, recovered, mode, config, sender, created)?;
                 started.save_failure = save_failure;
-                tracing::debug!(target: "cagents::pane_open", stage = "attached", ?card);
+                tracing::debug!(target: "cagents::pane_open", stage = "attached", ?card, terminal = %started.session.id);
                 Ok(started)
             })
             .await
@@ -21982,6 +21982,7 @@ fn open_terminal(
         Some(socket) => socket,
         None => crate::terminal::ensure_daemon_ready().map_err(|error| error.to_string())?,
     };
+    tracing::debug!(target: "cagents::pane_open", stage = "daemon_ready", ?card, terminal = %session.id);
     let handle = match mode {
         TerminalStartMode::Attach(proof) => {
             HostedTerminalHandle::connect_at(socket, session.id, Some(proof), wake)

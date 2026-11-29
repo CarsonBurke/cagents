@@ -1632,6 +1632,7 @@ impl TerminalHandle {
                     completion.mark_completed();
                     return;
                 }
+                tracing::debug!(target: "cagents::pane_open", stage = "worker_admitted", terminal = %session.id);
                 let adopting = config.adoption.is_some();
                 let parked = promotion.is_some();
                 // Preparation has not sent CommitAdoption. A panic here can
@@ -3645,6 +3646,7 @@ impl Worker {
                 );
                 #[cfg(any(test, feature = "test-support"))]
                 let reservation = published.test_holder_reservation.lock().unwrap().take();
+                tracing::debug!(target: "cagents::pane_open", stage = "holder_start", terminal = %session.id);
                 #[cfg(any(test, feature = "test-support"))]
                 let held = if let Some(reservation) = reservation {
                     holder::spawn_reserved(
@@ -3675,6 +3677,7 @@ impl Worker {
                     isolate_codex_tmp,
                     config.launch_directory.clone(),
                 )?;
+                tracing::debug!(target: "cagents::pane_open", stage = "holder_ready", terminal = %session.id);
                 (held, Vec::new(), false)
             }
         };

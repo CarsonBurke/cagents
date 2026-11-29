@@ -377,10 +377,23 @@ RUST_LOG=cagents::pane_open=trace scripts/run-development --browserless --debug 
 The `cagents::pane_open` target timestamps one pane's way onto the screen in
 the explicitly captured local debug log, keyed by card: `requested` when the card is created,
 `start_dispatched` when its terminal start is handed to the daemon,
-`recovered` and `attached` on the blocking start, `started` when the UI holds
-the terminal surface, and `visibility` for each change of mounting class.
+`recovered`, `daemon_ready` and `attached` on the blocking start, `started`
+when the UI holds the terminal surface, and `visibility` for each change of
+mounting class.
 `wake` (trace level) marks every terminal frame the UI drains, so the first one
 after `started` is the first content and the last one is the settled prompt.
+
+For a plain terminal, start native evidence with
+`--daemon-trace cagents::pane_open=trace,warn` and join the UI and daemon logs
+on the terminal ID. `recovered` to `daemon_ready` covers the readiness check.
+From there to `spawn_received` covers the worker connection and the daemon's
+request gates. The Spawn handler logs `spawn_received` after those gates.
+From there to `worker_admitted` covers the reservation, authority registration
+and entry into the PTY worker.
+`holder_start` to `holder_ready` covers holder creation, scope enrollment on
+Linux and the PTY handoff. From `holder_ready` to `spawn_reply_ready` covers
+worker activation, publication and reply preparation. From there to
+`attached` covers delivery and the UI attachment waiter.
 
 A new pane mounts in the update that creates it, at its final width, and is
 revealed through its animating slot; nothing waits for the layout transition.
