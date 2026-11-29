@@ -748,13 +748,58 @@ main > .section:has(+ .closing) {
 }
 
 .faq-answers {
-  display: grid;
-  gap: 1.5rem;
   max-width: 44rem;
+  border-top: 1px solid var(--line);
 }
 
-.faq-answers h3 {
-  margin-bottom: 0.4rem;
+.faq-answers details {
+  border-bottom: 1px solid var(--line);
+}
+
+.faq-answers summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 1rem 0;
+  cursor: pointer;
+  font-weight: 600;
+  list-style: none;
+}
+
+.faq-answers summary::-webkit-details-marker {
+  display: none;
+}
+
+.faq-answers summary::after {
+  content: "";
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-right: 2px solid var(--muted);
+  border-bottom: 2px solid var(--muted);
+  transform: translateY(-25%) rotate(45deg);
+  transition: transform 150ms ease;
+}
+
+.faq-answers details[open] summary::after {
+  transform: translateY(25%) rotate(-135deg);
+}
+
+.faq-answers summary:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+
+.faq-answers details p {
+  padding-bottom: 1rem;
+  color: var(--muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .faq-answers summary::after {
+    transition: none;
+  }
 }
 
 .feature-page {
