@@ -2645,6 +2645,75 @@ mod tests {
         assert!(!app.core.keyboard_nav());
     }
 
+    // ProjectDirs uses the isolated XDG config directory on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_RELOAD_CONFIG";
+        if std::env::var_os(CHILD).is_none() {
+            let directory = tempfile::tempdir().unwrap();
+            let config = directory.path().join("config");
+            std::fs::create_dir(&config).unwrap();
+            std::fs::write(config.join(".device-reload-fixture"), []).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::device_ui::tests::saved_device_reload_failure_keeps_selection_and_allows_retry",
+                    "--nocapture",
+                ])
+                .env(CHILD, &config)
+                .env("XDG_CONFIG_HOME", &config)
+                .env("XDG_DATA_HOME", directory.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+
+        let path = crate::device::configuration_path().unwrap();
+        let config = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        assert!(
+            path.starts_with(&config) && config.join(".device-reload-fixture").is_file(),
+            "test requires a private device registry"
+        );
+        let device = crate::device::Device {
+            name: "test-workstation".into(),
+            host: "fixture-host".into(),
+            executable: "cagents".into(),
+        };
+        crate::device::save(device.clone()).unwrap();
+        crate::device::select(Some(&device.name)).unwrap();
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.set_devices(vec![device.clone()]);
+        let before = app.device_ui.devices.clone();
+        drop(app.update(Message::Device(Action::Configure)));
+        drop(app.update(Message::Device(Action::ConfigName("new-device".into()))));
+        app.device_ui.busy = true;
+
+        std::fs::write(path, b"incomplete JSON").unwrap();
+        drop(app.update(Message::Device(Action::ConfigSaved(Ok(())))));
+
+        assert!(!app.device_ui.busy);
+        assert!(app.device_ui.open && app.device_ui.configure);
+        assert_eq!(app.device_ui.devices, before);
+        assert_eq!(crate::device::selected().unwrap().name, device.name);
+        assert_eq!(app.device_ui.config_name, "new-device");
+        assert!(
+            app.device_ui
+                .notice
+                .as_deref()
+                .unwrap()
+                .starts_with("Saved, but the device list could not be read:")
+        );
+    }
+
     #[test]
     fn remote_row_navigation_and_metadata_keep_daemon_paths() {
         const CHILD: &str = "CAGENTS_TEST_REMOTE_NAVIGATION";
