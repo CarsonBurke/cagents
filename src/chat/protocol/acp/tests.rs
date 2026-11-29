@@ -3795,6 +3795,114 @@ fn subagents_keep_competing_evidence_provisional() {
 }
 
 #[test]
+fn subagents_cannot_claim_an_earlier_childs_only_eligible_invocation() {
+    for late_evidence in [false, true] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let turn = prompt(&mut acp, "Start subagents in stages.");
+        for (id, role, task, status) in [
+            ("test", "Tester", "Run make test", "completed"),
+            ("failed", "Builder", "Build the change", "in_progress"),
+        ] {
+            acp.receive(update(&session, invoke(id, role, task, status)))
+                .unwrap();
+        }
+        let step = acp
+            .receive(update(
+                &session,
+                child_command(CHILD, "first", "pwd", "completed"),
+            ))
+            .unwrap();
+        assert_eq!(child_steps(&step)[0].0, CHILD);
+
+        for (id, role, task, status) in [
+            ("failed", "Builder", "Build the change", "failed"),
+            ("late", "Reviewer", "Review the tests", "completed"),
+        ] {
+            acp.receive(update(&session, invoke(id, role, task, status)))
+                .unwrap();
+        }
+        if late_evidence {
+            acp.receive(update(
+                &session,
+                child_command(OTHER_CHILD, "first", "pwd", "completed"),
+            ))
+            .unwrap();
+        }
+        let step = acp
+            .receive(update(
+                &session,
+                child_command(OTHER_CHILD, "test", "make test", "completed"),
+            ))
+            .unwrap();
+        assert_eq!(child_steps(&step)[0].0, OTHER_CHILD);
+        let settled = acp
+            .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert!(
+            !settled
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::SubagentMerged { .. }))
+        );
+    }
+}
+
+#[test]
+fn subagents_preserve_the_eligible_invocations_of_multiple_earlier_children() {
+    const LATE_CHILD: &str = "0f4e7b52-9a1d-4c8e-b7a3-2d6f1e9c5a04";
+    for late_evidence in [false, true] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let turn = prompt(&mut acp, "Start subagents in stages.");
+        for (id, role, task) in [
+            ("test", "Tester", "Run make test"),
+            ("build", "Builder", "Build the change"),
+        ] {
+            acp.receive(update(&session, invoke(id, role, task, "completed")))
+                .unwrap();
+        }
+        for child in [CHILD, OTHER_CHILD] {
+            let step = acp
+                .receive(update(
+                    &session,
+                    child_command(child, "first", "pwd", "completed"),
+                ))
+                .unwrap();
+            assert_eq!(child_steps(&step)[0].0, child);
+        }
+        acp.receive(update(
+            &session,
+            invoke("late", "Reviewer", "Review the tests", "completed"),
+        ))
+        .unwrap();
+        if late_evidence {
+            acp.receive(update(
+                &session,
+                child_command(LATE_CHILD, "first", "pwd", "completed"),
+            ))
+            .unwrap();
+        }
+        let step = acp
+            .receive(update(
+                &session,
+                child_command(LATE_CHILD, "test", "make test", "completed"),
+            ))
+            .unwrap();
+        assert_eq!(child_steps(&step)[0].0, LATE_CHILD);
+        let settled = acp
+            .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert!(
+            !settled
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::SubagentMerged { .. }))
+        );
+    }
+}
+
+#[test]
 fn subagents_eliminate_failed_invocations_and_ignore_later_starts() {
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);

@@ -321,12 +321,13 @@ impl Subagents {
                     .filter(|(_, call)| evidence.iter().any(|text| names(&call.prompt, text)));
                 match (named.next(), named.next()) {
                     (Some((index, call)), None)
-                        if !self.provisional.iter().any(|child| {
-                            child.eligible(call)
-                                && self.evidence(child).is_none_or(|mut evidence| {
-                                    evidence.any(|text| names(&call.prompt, &text))
-                                })
-                        }) =>
+                        if !self.would_displace(call, self.provisional.iter())
+                            && !self.provisional.iter().any(|child| {
+                                child.eligible(call)
+                                    && self.evidence(child).is_none_or(|mut evidence| {
+                                        evidence.any(|text| names(&call.prompt, &text))
+                                    })
+                            }) =>
                     {
                         Some(index)
                     }
@@ -339,6 +340,32 @@ impl Subagents {
 
     fn evidence(&self, child: &ProvisionalChild) -> Option<impl Iterator<Item = String> + '_> {
         self.children.get(&child.id)?.calls.evidence()
+    }
+
+    fn is_unmatched_child(&self, child: &ProvisionalChild) -> bool {
+        self.children
+            .get(&child.id)
+            .is_some_and(|entry| entry.subagent == child.id)
+    }
+
+    /// Children are in first-step order, so their eligible invocations are
+    /// nested prefixes. Do not take a call if a prefix would then have fewer
+    /// calls left than the children which can only use that prefix.
+    fn would_displace<'a>(
+        &self,
+        call: &Invocation,
+        waiting: impl Iterator<Item = &'a ProvisionalChild>,
+    ) -> bool {
+        let Some(oldest) = self.unmatched.first() else {
+            return false;
+        };
+        waiting
+            .filter(|child| child.eligible(oldest) && self.is_unmatched_child(child))
+            .enumerate()
+            .any(|(index, child)| {
+                child.eligible(call)
+                    && self.unmatched.partition_point(|call| child.eligible(call)) <= index + 1
+            })
     }
 
     /// Waiting until settlement keeps the child's live approval identity
@@ -370,27 +397,29 @@ impl Subagents {
             }
             candidates.push((child, named));
         }
-        candidates.retain(|(child, named)| {
+        for (child, named) in &candidates {
             let Some(sequence) = named
                 .iter()
                 .next()
                 .filter(|sequence| named.len() == 1 && mentions[sequence] == 1)
             else {
-                return true;
+                continue;
             };
             let Some(index) = self
                 .unmatched
                 .iter()
                 .position(|call| call.sequence == *sequence)
             else {
-                return true;
+                continue;
             };
-            let Some(event) = self.merge_child(&child.id, index) else {
-                return true;
-            };
-            events.push(event);
-            false
-        });
+            let waiting = candidates.iter().map(|(other, _)| other).filter(|other| {
+                other.id != child.id && other.invocation_cutoff <= child.invocation_cutoff
+            });
+            if !self.would_displace(&self.unmatched[index], waiting) {
+                events.extend(self.merge_child(&child.id, index));
+            }
+        }
+        candidates.retain(|(child, _)| self.is_unmatched_child(child));
 
         if let [(child, named)] = candidates.as_slice()
             && named.is_empty()
