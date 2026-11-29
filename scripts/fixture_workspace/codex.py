@@ -11,6 +11,7 @@ count turns by task_started; without it a thread has no turns.
 To add a record kind, add a method to `Rollout` and call it from `turn`.
 """
 
+from contextlib import ExitStack
 import fcntl
 import json
 import os
@@ -150,19 +151,20 @@ def write(codex_home, spec, stream):
     for index, prompt in enumerate(spec["prompts"]):
         rollout.turn(prompt, long=index in spec["long_turns"], ending=spec["endings"].get(index, "complete"))
     target = path(codex_home, spec["thread_id"], spec["started_at"], spec.get("archived", False))
+    target = require_fixture_home("CODEX_HOME", target)
     os.makedirs(os.path.dirname(target), exist_ok=True)
     with open(target, "w") as file:
         file.write("\n".join(rollout.lines) + "\n")
     os.utime(target, (rollout.now, rollout.now))
-    return {"path": target, "turns": rollout.turns, "ended_at": rollout.now}
+    return {"path": str(target), "turns": rollout.turns, "ended_at": rollout.now}
 
 
 def write_index(codex_home, names, modified):
     """session_index.jsonl: one line per rename, oldest first, as codex
     appends them, last modified at `modified` (Unix seconds)."""
     codex_home = str(require_fixture_home("CODEX_HOME", codex_home))
-    os.makedirs(codex_home, exist_ok=True)
-    index = os.path.join(codex_home, "session_index.jsonl")
+    index = require_fixture_home("CODEX_HOME", os.path.join(codex_home, "session_index.jsonl"))
+    index.parent.mkdir(parents=True, exist_ok=True)
     with open(index, "w") as file:
         for entry in sorted(names, key=lambda entry: entry["updated_at"]):
             file.write(json.dumps(entry, separators=(",", ":")) + "\n")
@@ -177,15 +179,17 @@ def hold_writer_locks(codex_home, thread_ids):
     """Takes each thread's writer lock, as a live codex writing that thread
     does, and returns the open files: the locks last while they stay open."""
     codex_home = str(require_fixture_home("CODEX_HOME", codex_home))
-    held = []
-    for thread_id in thread_ids:
-        target = lock_path(codex_home, thread_id)
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        file = open(target, "a+")
-        try:
-            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            file.close()
-            raise SystemExit(f"The writer lock for thread {thread_id} is already held by another process.") from None
-        held.append(file)
+    targets = [(thread_id, require_fixture_home("CODEX_HOME", lock_path(codex_home, thread_id)))
+               for thread_id in thread_ids]
+    with ExitStack() as stack:
+        held = []
+        for thread_id, target in targets:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            file = stack.enter_context(target.open("a+"))
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(f"The writer lock for thread {thread_id} is already held by another process.") from None
+            held.append(file)
+        stack.pop_all()
     return held

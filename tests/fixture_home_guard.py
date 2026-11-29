@@ -9,13 +9,14 @@ returns, before any native-evidence command or scene action can run.
 
 from __future__ import annotations
 
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import sqlite3
 import subprocess
@@ -234,8 +235,8 @@ class Home(unittest.TestCase):
     def marked(self):
         (self.home / MARKER).touch(mode=0o600)
 
-    def run_command(self, command, *, env=None, cwd=None):
-        return subprocess.run(command, input="", text=True, capture_output=True,
+    def run_command(self, command, *, env=None, cwd=None, input=""):
+        return subprocess.run(command, input=input, text=True, capture_output=True,
                               env=self.env if env is None else env,
                               cwd=self.home if cwd is None else cwd, timeout=15)
 
@@ -627,6 +628,33 @@ class NodeLookupContracts(Home):
 
 
 class SharedHelperContracts(Home):
+    def test_atomic_writer_preserves_an_existing_entry_on_failure(self):
+        self.marked()
+        target = self.home / "data/state.json"
+        target.write_text("original state\n")
+        script = """\
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from fixture_home import atomic_fixture_write
+
+target = Path(sys.argv[2])
+try:
+    with atomic_fixture_write("test state", target) as pending:
+        pending.write("partial state")
+        assert target.read_text() == "original state\\n"
+        raise ValueError("stop")
+except ValueError as error:
+    assert str(error) == "stop"
+"""
+        identity = target.stat().st_ino
+        result = self.run_command([sys.executable, "-I", "-B", "-c", script,
+                                   str(PYTHON_HELPER.parent), str(target)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.stat().st_ino, identity)
+        self.assertEqual(target.read_text(), "original state\n")
+        self.assertEqual(list(target.parent.iterdir()), [target])
+
     def command(self, language, variable="CLAUDE_CONFIG_DIR", explicit=None):
         if language == "sh":
             script = '. "$1"; shift; require_fixture_home "$@"; printf "%s\\n" "$fixture_home_resolved"'
@@ -789,6 +817,142 @@ class StateWriterContracts(Home):
 
     def test_workspace_writer_locks_accept_marked_home(self):
         self.workspace_writer("hold_writer_locks", True)
+
+    def test_workspace_lock_command_checks_all_destinations_before_opening_any(self):
+        self.marked()
+        (self.home / "plan.json").write_text(json.dumps({"home": self.env["HOME"]}))
+        command = [str(ROOT / "scripts/fixture-workspace"), "hold-writer-locks", "--root", str(self.home),
+                   "--thread", "first", "--thread", "second"]
+        directory = Path(self.env["CODEX_HOME"]) / "thread-writer-locks"
+        for redirect_parent in (True, False):
+            with self.subTest(redirect_parent=redirect_parent):
+                destination = self.account / "second.lock"
+                if redirect_parent:
+                    directory.symlink_to(self.account, target_is_directory=True)
+                    destination = self.account / "first.lock"
+                else:
+                    directory.mkdir()
+                    (directory / "second.lock").symlink_to(destination)
+                before = snapshot(self.base)
+                self.assert_refusal(self.run_command(command), "CODEX_HOME", destination)
+                self.assertEqual(snapshot(self.base), before)
+                if redirect_parent:
+                    directory.unlink()
+
+    def test_workspace_index_refuses_a_redirected_file(self):
+        self.marked()
+        destination = self.account / "credentials.json"
+        (Path(self.env["CODEX_HOME"]) / "session_index.jsonl").symlink_to(destination)
+        script = ("import sys;sys.path.insert(0,sys.argv[1]);"
+                  "from fixture_workspace import codex;codex.write_index(sys.argv[2],[],1)")
+        before = snapshot(self.base)
+        result = self.run_command([sys.executable, "-I", "-B", "-c", script,
+                                   str(ROOT / "scripts"), self.env["CODEX_HOME"]])
+        self.assert_refusal(result, "CODEX_HOME", destination)
+        self.assertEqual(snapshot(self.base), before)
+
+
+class ResolvedProviderWrites(Home):
+    @contextmanager
+    def running_acp(self, command):
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              cwd=self.home, env=self.env, text=True) as agent:
+            try:
+                agent.stdin.write(json.dumps({"id": 1, "method": "session/new", "params": {}}) + "\n")
+                agent.stdin.flush()
+                self.assertTrue(select.select([agent.stdout], [], [], 15)[0], "ACP never opened a session")
+                session = json.loads(agent.stdout.readline())["result"]["sessionId"]
+                yield agent, session
+            finally:
+                if agent.poll() is None:
+                    agent.kill()
+
+    def test_codex_peers_refuse_a_redirected_rollout_directory(self):
+        self.marked()
+        (self.home / ".cagents-reset-fixture").touch()
+        home = Path(self.env["CODEX_HOME"])
+        (home / "fixture-rollouts").touch()
+        destination = self.account / "sessions"
+        (home / "sessions").symlink_to(destination, target_is_directory=True)
+        request = json.dumps({"id": 1, "method": "thread/start", "params": {}}) + "\n"
+        for filename in ("codex-tool-rows.py", "codex-usage-resets.py", "rehearsal-codex.py"):
+            with self.subTest(peer=filename):
+                before = snapshot(self.account)
+                result = self.run_command([sys.executable, "-I", "-B", str(FIXTURES / filename),
+                                           "app-server"], input=request)
+                self.assert_refusal(result, "CODEX_HOME", destination)
+                self.assertEqual(snapshot(self.account), before)
+
+    def test_acp_refuses_a_redirected_index(self):
+        self.marked()
+        state = Path(self.env["FAKE_ACP_STATE"])
+        destination = self.account / "credentials.json"
+        (state / "index.json").symlink_to(destination)
+        request = json.dumps({"id": 1, "method": "session/new", "params": {}}) + "\n"
+        before = snapshot(self.base)
+        result = self.run_command([sys.executable, "-I", "-B", str(FIXTURES / "fake-acp-agent.py"),
+                                   "acp"], input=request)
+        self.assert_refusal(result, "FAKE_ACP_STATE", destination)
+        self.assertEqual(snapshot(self.base), before)
+
+    def test_acp_stages_each_index_replacement_in_a_new_file(self):
+        self.marked()
+        state = Path(self.env["FAKE_ACP_STATE"])
+        index = state / "index.json"
+        destination = self.account / "credentials.json"
+        staging = state / "index.json.tmp"
+        staging.symlink_to(destination)
+        index.write_text("{}")
+        with index.open() as previous:
+            before = snapshot(self.account)
+            request = json.dumps({"id": 1, "method": "session/new", "params": {}}) + "\n"
+            result = self.run_command([sys.executable, "-I", "-B", str(FIXTURES / "fake-acp-agent.py"),
+                                       "acp"], input=request)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            session = json.loads(result.stdout.splitlines()[0])["result"]["sessionId"]
+            self.assertIn(session, json.loads(index.read_text()))
+            self.assertEqual(previous.read(), "{}")
+            self.assertEqual(staging.readlink(), destination)
+            self.assertCountEqual(state.iterdir(), [index, staging])
+            self.assertEqual(snapshot(self.account), before)
+
+    def test_running_acp_checks_its_transcript_destination_on_append(self):
+        self.marked()
+        command = self.prepare_case(Case("fixture-acp.sh", "HOME", "acp", "agy"))
+        sessions = Path(self.env["FAKE_ACP_STATE"]) / "sessions"
+        for redirect_parent in (True, False):
+            with self.subTest(redirect_parent=redirect_parent), self.running_acp(command) as (agent, session):
+                destination = self.account / "sessions" / f"{session}.jsonl"
+                if redirect_parent:
+                    sessions.symlink_to(destination.parent, target_is_directory=True)
+                    link = sessions
+                else:
+                    sessions.mkdir()
+                    link = sessions / f"{session}.jsonl"
+                    link.symlink_to(destination)
+                before = snapshot(self.account)
+                params = {"sessionId": session, "prompt": [{"type": "text", "text": "Fixture prompt"}]}
+                request = json.dumps({"id": 2, "method": "session/prompt", "params": params}) + "\n"
+                stdout, stderr = agent.communicate(input=request, timeout=15)
+                self.assert_refusal(subprocess.CompletedProcess(command, agent.returncode, stdout, stderr),
+                                    "FAKE_ACP_STATE", destination)
+                self.assertEqual(snapshot(self.account), before)
+                link.unlink()
+
+    def test_running_acp_checks_its_frame_log_destination_on_append(self):
+        self.marked()
+        command = self.prepare_case(Case("fixture-acp.sh", "HOME", "acp", "agy"))
+        log = Path(self.env["FAKE_ACP_STATE"]) / "frames.log"
+        destination = self.account / "credentials.json"
+        with self.running_acp(command) as (agent, session):
+            log.unlink()
+            log.symlink_to(destination)
+            before = snapshot(self.account)
+            request = json.dumps({"id": 2, "method": "session/close", "params": {"sessionId": session}}) + "\n"
+            stdout, stderr = agent.communicate(input=request, timeout=15)
+            self.assert_refusal(subprocess.CompletedProcess(command, agent.returncode, stdout, stderr),
+                                "FAKE_ACP_LOG", destination)
+            self.assertEqual(snapshot(self.account), before)
 
 
 class NewWriterContracts(Home):

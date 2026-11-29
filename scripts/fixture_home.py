@@ -5,9 +5,11 @@ stand-ins and seeders call ``require_fixture_home`` before any state writes.
 No account-home fallback is allowed when a variable is missing or empty.
 """
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import sys
+import tempfile
 
 FIXTURE_ROOT_MARKER = ".cagents-fixture-root"
 
@@ -35,3 +37,24 @@ def require_fixture_home(variable, value=None):
     print(f"fixture-home: refusing {variable}={path}: not inside a marked fixture home",
           file=sys.stderr)
     raise SystemExit(1)
+
+
+@contextmanager
+def atomic_fixture_write(variable, path):
+    """Stage beside a checked destination, then atomically replace its entry."""
+    path = Path(path)
+    path = require_fixture_home(variable, path.parent) / path.name
+    # Validate a final symlink's target too. Replace the directory entry at
+    # the requested name, as an ordinary rename would.
+    require_fixture_home(variable, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=f".{path.name}-",
+                                         delete=False) as stream:
+            pending = Path(stream.name)
+            yield stream
+        pending.replace(path)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
