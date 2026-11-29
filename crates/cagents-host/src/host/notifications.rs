@@ -162,7 +162,7 @@ struct Pending {
     // through a journal outage even after the process that sent one has ended.
     cleared_waiting: BTreeSet<WaitingClear>,
     acknowledged: BTreeSet<Uuid>,
-    predecessor_reads: BTreeMap<Uuid, TerminalId>,
+    predecessor_reads: BTreeMap<TerminalId, i64>,
     review_updates: VecDeque<QueuedReviewUpdate>,
     started_turns: BTreeSet<TerminalId>,
     retained_turns: VecDeque<RetainedTurn>,
@@ -333,12 +333,12 @@ impl Pending {
         self.cleared_waiting.insert(clear);
     }
 
-    fn read_predecessors(&mut self, reads: BTreeMap<Uuid, TerminalId>) {
-        for (id, session) in reads {
-            if self.predecessor_reads.len() >= MAX_PENDING {
-                break;
-            }
-            self.predecessor_reads.insert(id, session);
+    fn read_predecessors(&mut self, reads: impl IntoIterator<Item = (TerminalId, i64)>) {
+        for (session, through) in reads {
+            self.predecessor_reads
+                .entry(session)
+                .and_modify(|current| *current = (*current).max(through))
+                .or_insert(through);
         }
     }
 
@@ -794,9 +794,9 @@ impl Handle {
     }
 }
 
-/// Capture the exact committed predecessor notices at authenticated read
-/// acceptance. The broker remains the only writer, and a replacement committed
-/// before it handles this batch must remain unread.
+/// Capture the exact predecessor set and committed notice boundary at
+/// authenticated read acceptance. The broker can page through that set while
+/// leaving any newer replacement unread.
 pub(super) fn acknowledge_predecessors(host: &SharedHost, session: TerminalId) {
     let (notifications, registry) = {
         let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -816,13 +816,16 @@ pub(super) fn acknowledge_predecessors(host: &SharedHost, session: TerminalId) {
         .notice_predecessors(session);
     let reads = predecessors.and_then(|predecessors| {
         if predecessors.is_empty() {
-            return Ok(BTreeMap::new());
+            return Ok(None);
         }
-        Journal::open_reader(&path)?.unread_session_ids(&predecessors)
+        let through = Journal::open_reader(&path)?
+            .latest_ordinal()
+            .map_err(|error| error.to_string())?;
+        Ok(Some((predecessors, through)))
     });
     match reads {
-        Ok(reads) if !reads.is_empty() => notifications.change(|pending| {
-            pending.read_predecessors(reads);
+        Ok(Some((predecessors, through))) => notifications.change(|pending| {
+            pending.read_predecessors(predecessors.into_iter().map(|session| (session, through)));
         }),
         Ok(_) => {}
         Err(error) => {
@@ -833,27 +836,39 @@ pub(super) fn acknowledge_predecessors(host: &SharedHost, session: TerminalId) {
 
 fn apply_predecessor_reads(
     journal: &mut Journal,
-    reads: &mut BTreeMap<Uuid, TerminalId>,
+    reads: &mut BTreeMap<TerminalId, i64>,
     delivery: &mut BTreeMap<Target, Notice>,
     mut cleared: impl FnMut(Uuid, TerminalId),
 ) -> Result<(), String> {
+    while !reads.is_empty() {
+        apply_predecessor_read_page(journal, reads, delivery, &mut cleared)?;
+    }
+    Ok(())
+}
+
+fn apply_predecessor_read_page(
+    journal: &mut Journal,
+    reads: &mut BTreeMap<TerminalId, i64>,
+    delivery: &mut BTreeMap<Target, Notice>,
+    mut cleared: impl FnMut(Uuid, TerminalId),
+) -> Result<(), String> {
+    let page: BTreeMap<_, _> = reads
+        .iter()
+        .take(journal::QUERY_BATCH)
+        .map(|(&session, &through)| (session, through))
+        .collect();
+    let exact = journal.unread_predecessor_ids(&page)?;
     // The person already read these exact notices. A failed disk write
     // must not allow a waiting desktop delivery to announce them again.
-    delivery.retain(|_, notice| !reads.contains_key(&notice.id));
-    let mut failure = None;
-    reads.retain(|&id, &mut session| match journal.acknowledge(id) {
-        Ok(acknowledged) => {
-            if acknowledged.is_some() {
-                cleared(id, session);
-            }
-            false
-        }
-        Err(error) => {
-            failure = Some(error);
-            true
-        }
-    });
-    failure.map_or(Ok(()), Err)
+    delivery.retain(|_, notice| !exact.contains_key(&notice.id));
+    journal.acknowledge_predecessor_ids(&exact)?;
+    for (id, session) in exact {
+        cleared(id, session);
+    }
+    for session in page.keys() {
+        reads.remove(session);
+    }
+    Ok(())
 }
 
 pub(super) fn predecessor_sessions(
@@ -2979,12 +2994,11 @@ mod tests {
             .record(attention_event(unrelated, "outside"), false)
             .unwrap()
             .unwrap();
-        let mut reads = Journal::open_reader(&path)
-            .unwrap()
-            .unread_session_ids(&[predecessor, replaced_predecessor].into())
-            .unwrap();
+        let mut reader = Journal::open_reader(&path).unwrap();
+        let through = reader.latest_ordinal().unwrap();
+        let mut reads = [(predecessor, through), (replaced_predecessor, through)].into();
         assert_eq!(
-            reads,
+            reader.unread_predecessor_ids(&reads).unwrap(),
             [
                 (previous.id, predecessor),
                 (replaced.id, replaced_predecessor)
@@ -3027,7 +3041,8 @@ mod tests {
             .record(attention_event(predecessor, "before"), false)
             .unwrap()
             .unwrap();
-        let mut reads = [(previous.id, predecessor)].into();
+        let through = journal.latest_ordinal().unwrap();
+        let mut reads = [(predecessor, through)].into();
         let unrelated = journal
             .record(attention_event(TerminalId::new(), "unrelated"), false)
             .unwrap()
@@ -3048,7 +3063,7 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(reads, [(previous.id, predecessor)].into());
+        assert_eq!(reads, [(predecessor, through)].into());
         assert_eq!(
             delivery,
             [(unrelated.event.target(), unrelated.clone())].into()
@@ -3085,21 +3100,20 @@ mod tests {
             .record(attention_event(second, "old:second"), false)
             .unwrap()
             .unwrap();
-        let old = journal
+        journal
             .record(attention_event(replaced, "old:replaced"), false)
             .unwrap()
             .unwrap();
+        let through = journal.latest_ordinal().unwrap();
         let later = journal
             .record(attention_event(replaced, "new:replaced"), false)
             .unwrap()
             .unwrap();
         let (shared, _receiver) = shared();
         let handle = Handle(shared.clone());
-        handle.change(|pending| {
-            pending.read_predecessors([(before_first.id, first), (old.id, replaced)].into())
-        });
+        handle.change(|pending| pending.read_predecessors([(first, through), (replaced, through)]));
         let mut in_flight = take_pending(&shared);
-        handle.change(|pending| pending.read_predecessors([(before_second.id, second)].into()));
+        handle.change(|pending| pending.read_predecessors([(second, through)]));
         shared.pending.lock().unwrap().stopped = true;
         assert!(settle_attention_at_shutdown(
             &Arc::downgrade(&shared),
@@ -3470,7 +3484,8 @@ mod tests {
             .record(attention_event(earlier_owner, "before"), false)
             .unwrap()
             .unwrap();
-        let mut reads = [(before.id, earlier_owner)].into();
+        let through = journal.latest_ordinal().unwrap();
+        let mut reads = [(earlier_owner, through)].into();
         apply_predecessor_reads(&mut journal, &mut reads, &mut BTreeMap::new(), |_, _| {}).unwrap();
         let replacement = journal
             .record(attention_event(earlier_owner, "later"), false)
