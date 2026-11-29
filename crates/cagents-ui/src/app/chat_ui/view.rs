@@ -721,8 +721,12 @@ impl FooterFit {
 /// A control in the composer's trailing group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trailing {
-    /// Sends the draft in `mode`; `slot` 0 is the primary chord's mode.
-    Submit { mode: PromptMode, slot: usize },
+    /// Sends the draft in `mode`, the primary chord's; `alternate` is the
+    /// mode the Shift chord reaches instead, if the provider offers one.
+    Submit {
+        mode: PromptMode,
+        alternate: Option<PromptMode>,
+    },
     /// Cancels the active turn.
     Stop,
     /// Starts or stops dictating into the draft.
@@ -731,12 +735,15 @@ enum Trailing {
 
 /// The composer's trailing controls, leading edge first.
 ///
-/// The submit controls appear only while there is something to send, and
-/// lead the group: whatever follows them - Stop while the agent works, then
-/// the microphone where this copy can dictate - keeps its place as a draft
-/// is typed or cleared, so a pointer resting on Stop is never moved onto
-/// Send. A disabled Send beside an empty draft said nothing a reader could
-/// act on, and while the agent works it sat where Stop belonged.
+/// A draft gets one submit control, for the first mode on offer: what Enter
+/// does. The other mode stays on its chord; a second button beside the first,
+/// with its own icon, asked the reader to tell two ways of sending apart
+/// before sending anything. With nothing to send there is no submit control,
+/// since a disabled Send said nothing a reader could act on.
+///
+/// Stop shows while the agent works and the draft is empty. Once something is
+/// written the draft's own control takes its place: what the reader is about
+/// to do is send, and Escape still cancels the turn.
 ///
 /// The microphone holds the very edge because dictation writes into the
 /// draft while it listens: Send appears mid-session, and a microphone ahead
@@ -748,12 +755,14 @@ fn composer_trailing(
     has_draft: bool,
     dictation: bool,
 ) -> Vec<Trailing> {
-    let offered = if has_draft { modes } else { &[] };
+    let offered = if has_draft { modes.first() } else { None };
     offered
-        .iter()
-        .enumerate()
-        .map(|(slot, &mode)| Trailing::Submit { mode, slot })
-        .chain(busy.then_some(Trailing::Stop))
+        .map(|&mode| Trailing::Submit {
+            mode,
+            alternate: modes.get(1).copied(),
+        })
+        .into_iter()
+        .chain((busy && !has_draft).then_some(Trailing::Stop))
         .chain(dictation.then_some(Trailing::Dictate))
         .collect()
 }
@@ -793,18 +802,15 @@ fn composer_hint(
     }
 }
 
-/// The icon and tooltip for a submit control.
-///
-/// `slot` is the control's place among the modes the provider currently
-/// allows, and `enter_sends` decides which chord the first of them answers to,
-/// so the tooltip names the key the composer is actually bound to rather than
-/// a fixed one.
 /// A submit control's icon and its tooltip, whose title is also its name.
-/// The tooltip shows the chord that presses it, or `unsendable`, why it can't
-/// be pressed in a refused conversation, where no chord sends either.
+///
+/// The tooltip shows the chord that presses it, as `enter_sends` binds it,
+/// and the Shift chord for `alternate`, the other way to send that has no
+/// button of its own. In a refused conversation, where no chord sends, it
+/// says why instead (`unsendable`).
 fn submit_control(
     mode: PromptMode,
-    slot: usize,
+    alternate: Option<PromptMode>,
     enter_sends: bool,
     unsendable: Option<blocked_recovery::Unsendable>,
 ) -> (Icon, crate::interaction::RichTip<'static>) {
@@ -814,13 +820,11 @@ fn submit_control(
     } else {
         format!("{command}+Enter")
     };
-    let alternate = format!("{command}+Shift+Enter");
-    let (name, verb, chord) = match (mode, slot) {
-        (PromptMode::Send, _) => (Icon::Send, "Send message", primary),
-        (PromptMode::Steer, 0) => (Icon::Send, "Steer the active turn", primary),
-        (PromptMode::Steer, _) => (Icon::Send, "Steer the active turn", alternate),
-        (PromptMode::Queue, 0) => (Icon::Alarm, "Queue for the next turn", primary),
-        (PromptMode::Queue, _) => (Icon::Alarm, "Queue for the next turn", alternate),
+    let alternate_chord = format!("{command}+Shift+Enter");
+    let verb = match mode {
+        PromptMode::Send => "Send message",
+        PromptMode::Steer => "Steer the active turn",
+        PromptMode::Queue => "Queue for the next turn",
     };
     let tip = crate::interaction::RichTip::new(verb);
     let tip = match unsendable {
@@ -832,9 +836,22 @@ fn submit_control(
                 format!("{}{}.", first.to_uppercase(), reason.as_str())
             }))
         }
-        None => tip.shortcut(chord),
+        None => {
+            let instead = match alternate {
+                Some(PromptMode::Queue) => Some("Queue for the next turn"),
+                Some(PromptMode::Steer) => Some("Steer the active turn"),
+                Some(PromptMode::Send) | None => None,
+            };
+            let tip = tip.shortcut(primary);
+            match instead {
+                Some(label) => {
+                    tip.row(crate::interaction::TipRow::shortcut(label, alternate_chord))
+                }
+                None => tip,
+            }
+        }
     };
-    (name, tip)
+    (Icon::Send, tip)
 }
 /// The submit mode a composer key press asks for, or `None` when the press is
 /// ordinary editing.
@@ -911,7 +928,7 @@ impl QueueTiming {
     fn mark(self) -> Option<(Icon, &'static str)> {
         Some(match self {
             Self::NextStep => (Icon::Send, "Delivered at the agent's next step"),
-            Self::NextTurn => (Icon::Alarm, "Sent when this turn ends"),
+            Self::NextTurn => (Icon::Last, "Sent when this turn ends"),
             Self::Held => (
                 Icon::AgentWaiting,
                 "Waiting for you: send a message, or Send now",
@@ -4717,11 +4734,7 @@ impl Runtime {
             .height(Length::Fill)
             .into(),
         ];
-        let has_text = self
-            .composer
-            .lines()
-            .any(|line| !line.text.trim().is_empty());
-        let has_draft = has_text || !self.attachments.is_empty();
+        let has_draft = self.composer_has_draft();
         let modes = self.submit_modes();
         // The placeholder names what the field is for. Spelling out both
         // chords on it meant the one piece of text in an empty composer was
@@ -5004,20 +5017,16 @@ impl Runtime {
         .into_iter()
         .filter_map(|control| {
             Some(match control {
-                Trailing::Submit { mode, slot } => {
+                Trailing::Submit { mode, alternate } => {
                     let shown = match mode {
                         PromptMode::Steer if !self.turn_running() => PromptMode::Send,
                         mode => mode,
                     };
-                    let (name, tooltip) = submit_control(shown, slot, enter_sends, unsendable);
+                    let (name, tooltip) = submit_control(shown, alternate, enter_sends, unsendable);
                     crate::ui_controls::icon_button(name, tooltip)
-                        .id(card_control_id(target.card, &format!("chat-submit-{slot}")))
-                        .selected(slot == 0)
-                        .tone(crate::design::Tone::Themed(if slot == 0 {
-                            design::accent_color
-                        } else {
-                            design::muted_icon_color
-                        }))
+                        .id(card_control_id(target.card, "chat-submit-0"))
+                        .selected(true)
+                        .tone(crate::design::Tone::Themed(design::accent_color))
                         .on_press_maybe(
                             (available
                                 && !self.start_blocked.is_some()
@@ -5548,9 +5557,26 @@ impl Runtime {
 
     /// While a cancel that also stops background subagents waits for its
     /// second press, what that press stops.
+    /// Whether the composer holds something to send: words or attachments.
+    fn composer_has_draft(&self) -> bool {
+        !self.attachments.is_empty()
+            || self
+                .composer
+                .lines()
+                .any(|line| !line.text.trim().is_empty())
+    }
+
     fn stop_confirmation(&self) -> Option<Element<'_, Message>> {
         let at_stake = self.interrupt_casualties();
         (self.interrupt_armed.is_some() && at_stake > 0).then(|| {
+            // A draft takes Stop's place, leaving Escape the only way to
+            // confirm; naming a button that isn't there sends the reader
+            // looking for it.
+            let again = if self.composer_has_draft() {
+                "Esc"
+            } else {
+                "Stop or Esc"
+            };
             let subagents = if at_stake == 1 {
                 "subagent"
             } else {
@@ -5558,7 +5584,7 @@ impl Runtime {
             };
             widget::container(
                 widget::text(format!(
-                    "Press Stop or Esc again to cancel the turn and stop {at_stake} background {subagents}"
+                    "Press {again} again to cancel the turn and stop {at_stake} background {subagents}"
                 ))
                 .size(design::TEXT_CAPTION)
                 .class(cosmic::theme::Text::Custom(design::destructive_text)),
