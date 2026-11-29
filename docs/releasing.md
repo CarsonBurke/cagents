@@ -695,7 +695,11 @@ because the workflow only admits commits in main's history.
    its published names, so the published build reads the same metadata names,
    signatures and bridges it will read from GitHub. A pass records the
    SHA-256 of the draft's own metadata, which names every file's digest, and
-   the release it updated from.
+   the release it updated from. For v0.2.4 to v0.2.5, the rehearsal uses the
+   stopped Linux installer path. It verifies both releases' signed metadata
+   and the installers, checksum manifests, and archives it names. It stops
+   the old daemon and checks that the replacement serves a channel saved
+   by v0.2.4.
 4. `mise run release -- publish VERSION --actions` again reads that record
    from the build host and, after you type the version (or with `--yes`),
    runs `scripts/publish-release --promote SHA256`. It refuses if the newest

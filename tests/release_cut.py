@@ -161,6 +161,11 @@ echo "$0 $command ${*:4}" >> "$FIXTURE/rehearse.log"
 echo "$root" >> "$FIXTURE/rehearse-roots.log"
 case $command in
     cleanup) rm -rf "$root" ;;
+    stopped)
+        mkdir -p "$root"
+        outcome=$(cat "$FIXTURE/rehearse-outcome" 2>/dev/null || echo PASS)
+        printf 'Outcome: %s\n' "$outcome" > "$root/report.txt"
+        [[ $outcome == PASS ]] ;;
     run)
         git -C "$(dirname "$0")" rev-parse HEAD >> "$FIXTURE/rehearse-heads.log" || exit 99
         feed=
@@ -253,6 +258,7 @@ sha256sum "${payloads[@]}" > SHA256SUMS-macos
 SIGN = r"""#!/bin/bash
 echo "ssh-keygen $*" >> "$FIXTURE/calls.log"
 [[ ! -e $FIXTURE/sign-fails ]] || exit 255
+[[ $1 != -q || $2 != -Y || $3 != verify ]] || exit 0
 touch "${@: -1}.sig"
 """
 
@@ -277,7 +283,7 @@ class ReleaseCut(unittest.TestCase):
         self.tool(self.host / "repo/scripts/main-build-sentinel", SENTINEL)
         # The repository: the release scripts under test, and stand-ins for
         # what they hand on to.
-        for name in ("release", "release-github-tags.sh", "release-metadata"):
+        for name in ("release", "release-github-tags.sh", "release-metadata", "release-signatures.sh"):
             shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
         shutil.copy2(ROOT / "scripts/release-actions", self.repo / "scripts/real-release-actions")
         self.tool(self.repo / "scripts/publish-release", PUBLISH)
@@ -1444,7 +1450,7 @@ printf '%s\n' '{pinned / "zig"}'
         self.assertIn("no rehearsal of v0.2.5's draft has passed", result.stderr)
         self.assertTrue(any(line.startswith("run list") for line in self.log("gh.log")))
 
-    def drafted(self, *, bundled_editor=False):
+    def drafted(self, *, bundled_editor=False, version="0.2.4"):
         """Tags a commit of trust generation 2 for Actions, pushes the tag as
         publish --actions does, and leaves the release the workflow would
         have signed as its draft, every file under its published name."""
@@ -1453,23 +1459,93 @@ printf '%s\n' '{pinned / "zig"}'
         feed.write_text("const GENERATION: usize = 2;\n")
         if bundled_editor:
             (self.repo / "crates/ceditor/build.rs").touch()
+        if version != "0.2.4":
+            self.set_version(version)
+            workflow = self.repo / ".github/workflows/release.yml"
+            workflow.parent.mkdir(parents=True)
+            shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
+            (feed.parent / "release-keys.pub").write_text("ssh-ed25519 Zml4dHVyZQ== fixture\n")
         sha = self.commit("feat(update): trust generations")
         self.git("push", "-q", "origin", "main")
-        dist = self.bundle(sha)
+        dist = self.bundle(sha, version=version)
         result = self.release("cut", "--actions", "--commit", sha)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.git("push", "-q", "origin", "v0.2.4")
-        draft = self.root / "drafts/v0.2.4"
+        self.git("push", "-q", "origin", f"v{version}")
+        draft = self.root / f"drafts/v{version}"
         draft.mkdir(parents=True)
         for path in dist.iterdir():
             name = "release-metadata-2.json" if path.name == "release-metadata.json" else path.name
             shutil.copyfile(path, draft / name)
-        (draft / "release-metadata-2.json.sig").write_text("signature\n")
+        (draft / "release-metadata-2.json.sig").write_text(
+            "-----BEGIN SSH SIGNATURE-----\nfixture\n-----END SSH SIGNATURE-----\n")
         # What generation 1 builds read: the release that began generation 2.
         (draft / "release-metadata.json").write_text('{"version": "0.2.4"}\n')
         (draft / "release-metadata.json.sig").write_text("bridge signature\n")
         (self.root / "release-draft").write_text("true\n")
         return draft
+
+    def test_v025_draft_requires_the_stopped_upgrade_from_published_v024(self):
+        self.git("tag", "v0.2.4", self.fix)
+        self.git("push", "-q", "origin", "v0.2.4")
+        (self.root / "published").write_text("v0.2.4\n")
+        published = self.root / "drafts/v0.2.4"
+        shutil.copytree(self.bundle(self.fix, where=self.root / "published-dist"), published)
+        (published / "release-metadata.json").rename(published / "release-metadata-2.json")
+        (published / "release-metadata-2.json.sig").write_text(
+            "-----BEGIN SSH SIGNATURE-----\nfixture\n-----END SSH SIGNATURE-----\n")
+        draft = self.drafted(version="0.2.5")
+        (self.root / "rehearse-status").write_text('{"phase": "Failed", "refusal": true}\n')
+        passed = self.host / ".cache/cagents-release-rehearsal/passed-0.2.5.txt"
+
+        (self.root / "rehearse-outcome").write_text("FAIL\n")
+        result = self.release("rehearse", "0.2.5", "--from-draft")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(passed.exists())
+        (self.root / "rehearse-outcome").unlink()
+
+        result = self.release("rehearse", "0.2.5", "--from-draft")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Rehearsing the stopped upgrade from 0.2.4 to 0.2.5", result.stdout)
+        self.assertFalse(any(" run " in line for line in self.log("rehearse.log")))
+        self.assertEqual(sum(" stopped " in line for line in self.log("rehearse.log")), 2)
+        self.assertFalse(self.log("rehearse-feed.log"))
+        digest = hashlib.sha256((draft / "release-metadata-2.json").read_bytes()).hexdigest()
+        self.assertEqual(passed.read_text().splitlines()[:2],
+                         [f"Rehearsed metadata: sha256 {digest}", "Rehearsed from: 0.2.4"])
+        result = self.release("publish", "0.2.5", "--actions", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"publish-release --version 0.2.5 --promote {digest}", self.log("calls.log"))
+        self.assertTrue(any(line.startswith("ssh-keygen -q -Y verify ") for line in self.log("calls.log")))
+
+        (self.root / "sign-fails").touch()
+        result = self.release("rehearse", "0.2.5", "--from-draft")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is not signed by a key the tagged source trusts", result.stderr)
+        self.assertEqual(sum(" stopped " in line for line in self.log("rehearse.log")), 2)
+        self.assertFalse(passed.exists())
+        (self.root / "sign-fails").unlink()
+
+        cached_signature = passed.parent / "0.2.4/release-metadata-2.json.sig"
+        cached_signature.write_text("damaged\n")
+        result = self.release("rehearse", "0.2.5", "--from-draft")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the download of 0.2.4 was damaged", result.stderr)
+        self.assertFalse(cached_signature.exists())
+        self.assertFalse(passed.exists())
+        result = self.release("rehearse", "0.2.5", "--from-draft")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(cached_signature.read_bytes(), (published / cached_signature.name).read_bytes())
+
+        # A changed installer with a matching checksum manifest is still not the draft's installer.
+        installer = draft / "install.sh"
+        installer.write_text("#!/bin/sh\nexit 9\n")
+        sums = draft / "SHA256SUMS"
+        sums.write_text(sums.read_text().splitlines()[0] + "\n"
+                        + hashlib.sha256(installer.read_bytes()).hexdigest() + "  install.sh\n")
+        result = self.release("rehearse", "0.2.5", "--from-draft")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("install.sh does not match release-metadata-2.json", result.stderr)
+        self.assertFalse(passed.exists())
 
     def test_a_draft_is_rehearsed_as_github_serves_it_and_its_pass_names_its_metadata(self):
         draft = self.drafted(bundled_editor=True)

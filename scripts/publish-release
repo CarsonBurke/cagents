@@ -8,6 +8,7 @@ ROOT_DIR=$(dirname -- "$SCRIPT_DIR")
 DIST_DIR=${CAGENTS_DIST_DIR:-"$ROOT_DIR/dist"}
 REPOSITORY=CarsonBurke/cagents
 source "$SCRIPT_DIR/release-github-tags.sh"
+source "$SCRIPT_DIR/release-signatures.sh"
 TARGET=x86_64-unknown-linux-gnu
 VERSION=
 VERIFY_ONLY=false
@@ -349,47 +350,6 @@ check_checksums() {
     fi
 }
 
-# An allowed-signers file for the trusted key lines of a release-keys.pub.
-allowed_signers() {
-    sed -n 's/^[[:space:]]*\(ssh-ed25519\|sk-ssh-ed25519@openssh\.com\) \([A-Za-z0-9+/=]*\).*$/cagents-release namespaces="cagents-release" \1 \2/p' <<< "$1"
-}
-
-# The armored signatures in a signature file, one file each under DIRECTORY.
-# A file may hold several, as during a change of keys; the updater accepts
-# one by a key it trusts, and refuses any other text and more than four.
-split_signatures() {
-    local file=$1 directory=$2 line count=0 inside=false
-    mkdir -p -- "$directory"
-    while IFS= read -r line || [[ -n $line ]]; do
-        if ! "$inside"; then
-            [[ -z ${line//[[:space:]]/} ]] && continue
-            [[ $line == '-----BEGIN SSH SIGNATURE-----' ]] || return 1
-            ((count += 1))
-            ((count <= 4)) || return 1
-            inside=true
-        fi
-        printf '%s\n' "$line" >> "$directory/$count.sig"
-        [[ $line != '-----END SSH SIGNATURE-----' ]] || inside=false
-    done < "$file"
-    ! "$inside" && ((count > 0)) || return 1
-    printf '%s\n' "$count"
-}
-
-# Whether the signature file SIG holds a signature of METADATA by a key in
-# the allowed-signers file ALLOWED.
-verify_signature() {
-    local metadata=$1 sig=$2 allowed=$3 blocks block
-    rm -rf -- "$WORK_DIR/signatures"
-    blocks=$(split_signatures "$sig" "$WORK_DIR/signatures") || return 1
-    for ((block = 1; block <= blocks; block++)); do
-        if ssh-keygen -q -Y verify -f "$allowed" -I cagents-release -n cagents-release \
-                -s "$WORK_DIR/signatures/$block.sig" < "$metadata" >/dev/null 2>&1; then
-            return 0
-        fi
-    done
-    return 1
-}
-
 # The keys a tagged source trusts, as an allowed-signers file at PATH.
 tagged_signers() {
     local keys
@@ -416,7 +376,7 @@ check_metadata() {
         || fail "$TAG has no src/update/release-keys.pub"
     tagged_signers "$SOURCE_COMMIT" "$WORK_DIR/allowed-signers" \
         || fail "$TAG trusts no release signing key; see docs/releasing.md#signing"
-    verify_signature "$1/release-metadata.json" "$1/release-metadata.json.sig" "$WORK_DIR/allowed-signers" \
+    verify_signature "$1/release-metadata.json" "$1/release-metadata.json.sig" "$WORK_DIR/allowed-signers" "$WORK_DIR/signatures" \
         || fail 'release-metadata.json.sig is not a signature by a key the tagged source trusts'
     # Every build of this generation reads this release, and so does every
     # build of the generation before when this release begins its own: each
@@ -431,7 +391,7 @@ check_metadata() {
     fi
     for reader in "${readers[@]}"; do
         tagged_signers "${EARLIER_COMMITS[$reader]}" "$WORK_DIR/reader-signers" || fail "$reader trusts no release signing key"
-        verify_signature "$1/release-metadata.json" "$1/release-metadata.json.sig" "$WORK_DIR/reader-signers" \
+        verify_signature "$1/release-metadata.json" "$1/release-metadata.json.sig" "$WORK_DIR/reader-signers" "$WORK_DIR/signatures" \
             || fail "release-metadata.json.sig is not signed by a key $reader trusts, so its users could not update"
     done
     [[ $(sed -n '/^DEFAULT_REPOSITORY=/p' "$1/install.sh") == "DEFAULT_REPOSITORY='$REPOSITORY'" ]] \
@@ -553,7 +513,7 @@ check_bridge() {
     ((${#readers[@]})) || fail "no release of generation $generation is found to check $bridge's metadata against"
     for reader in "${readers[@]}"; do
         tagged_signers "${EARLIER_COMMITS[$reader]}" "$WORK_DIR/bridge-signers" || fail "$reader trusts no release signing key"
-        verify_signature "$directory/$name" "$directory/$name.sig" "$WORK_DIR/bridge-signers" \
+        verify_signature "$directory/$name" "$directory/$name.sig" "$WORK_DIR/bridge-signers" "$WORK_DIR/signatures" \
             || fail "the bridge metadata $name is not signed by a key $reader trusts"
     done
 }

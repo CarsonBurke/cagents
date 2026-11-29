@@ -88,6 +88,8 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    rehearses the in-app update to the draft the release
                    workflow left, served as GitHub would serve it published;
                    a pass is what lets publish --actions publish that draft.
+                   From 0.2.4 to 0.2.5, rehearse the supported stopped
+                   installer upgrade instead of the live update.
   feed VERSION --feed DIR
                    Add the signed bundle to a file feed, for rehearsing the
                    update before publishing (docs/releasing.md#rehearsing).
@@ -1046,7 +1048,9 @@ rehearse() {
     [[ $previous =~ $VERSION_PATTERN && $previous != "$VERSION" \
         && $(printf '%s\n%s\n' "$previous" "$VERSION" | sort -V | tail -n1) == "$VERSION" ]] \
         || fail "the newest published release is $previous, not older than $VERSION; there is nothing to rehearse"
-    if source_supports_ended_provider "$previous"; then
+    if [[ $mode == in-app && $previous == 0.2.4 && $VERSION == 0.2.5 ]]; then
+        mode=stopped
+    elif source_supports_ended_provider "$previous"; then
         ended_provider=true
     else
         printf 'Source %s does not declare ended-provider support. Running the normal upgrade cases.\n' "$previous"
@@ -1055,8 +1059,13 @@ rehearse() {
     root=${REHEARSAL_ROOT:--}
     [[ $root =~ ^[A-Za-z0-9_./-]+$ && $REHEARSAL_PARENTS =~ ^[A-Za-z0-9_./:-]+$ ]] \
         || fail 'CAGENTS_RELEASE_REHEARSAL_ROOT and _PARENTS may hold only letters, digits and _ . / - (and : between parents)'
-    printf 'Rehearsing the %s update from %s to %s%s on %s; it takes about 12 minutes.\n' \
-        "$mode" "$previous" "$VERSION" "$([[ $source == bundle ]] || printf ' as drafted on GitHub')" "$BUILD_HOST"
+    if [[ $mode == stopped ]]; then
+        printf 'Rehearsing the stopped upgrade from %s to %s%s on %s.\n' \
+            "$previous" "$VERSION" "$([[ $source == bundle ]] || printf ' as drafted on GitHub')" "$BUILD_HOST"
+    else
+        printf 'Rehearsing the %s update from %s to %s%s on %s; it takes about 12 minutes.\n' \
+            "$mode" "$previous" "$VERSION" "$([[ $source == bundle ]] || printf ' as drafted on GitHub')" "$BUILD_HOST"
+    fi
     started=$SECONDS
     # Copied apart from any rehearsal running there; the run moves it into
     # place once it holds the lock.
@@ -1120,24 +1129,47 @@ rm -f -- "$cache/passed-$version.txt"
 rm -rf -- "$new"
 mv -- "$cache/$9" "$new"
 (cd "$new" && sha256sum --check --strict --ignore-missing --quiet SHA256SUMS)
-# The metadata the in-app update reads, whose digest a pass records; the
-# staged upgrade reads none.
+# Bind the rehearsal to the metadata promotion will verify. The stopped
+# installer reads SHA256SUMS, so also match its inputs to signed metadata.
+rehearsed_metadata_digest() {
+    /usr/bin/python3 -I - "$1" "$2" "$3" "$mode" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+path, version, commit, mode = sys.argv[1:]
+path = Path(path)
+raw = path.read_bytes()
+metadata = json.loads(raw)
+if metadata.get("version") != version or metadata.get("source_commit") != commit:
+    sys.exit(f"release: {path.name} is not {version}'s from {commit}")
+if mode == "stopped":
+    for name in ("install.sh", "SHA256SUMS", f"cagents-{version}-x86_64-unknown-linux-gnu.tar.gz"):
+        asset = path.with_name(name)
+        hasher = hashlib.sha256()
+        with asset.open("rb") as file:
+            for chunk in iter(lambda: file.read(1024 * 1024), b""):
+                hasher.update(chunk)
+        if metadata["assets"].get(name) != {"sha256": hasher.hexdigest(), "size": asset.stat().st_size}:
+            sys.exit(f"release: {name} does not match {path.name}")
+print(hashlib.sha256(raw).hexdigest())
+PY
+}
 digest=
-if [[ $mode == in-app ]]; then
-    /usr/bin/python3 -I -c '
-import json, sys
-metadata = json.load(open(sys.argv[1]))
-sys.exit(metadata.get("version") != sys.argv[2] or metadata.get("source_commit") != sys.argv[3])' \
-        "$new/$metadata" "$version" "$sha" \
-        || { echo "release: $metadata is not $version's from $sha" >&2; exit 1; }
-    digest=$(sha256sum < "$new/$metadata")
-    digest=${digest%% *}
+if [[ $mode != staged ]]; then
+    digest=$(rehearsed_metadata_digest "$new/$metadata" "$version" "$sha")
 fi
-if [[ ! -f $old/SHA256SUMS ]]; then
+local old_metadata=release-metadata-2.json old_assets=()
+if [[ $mode == stopped ]]; then
+    old_assets=(-p "$old_metadata" -p "$old_metadata.sig")
+fi
+if [[ ! -f $old/SHA256SUMS ||
+    ( $mode == stopped && ( ! -f $old/$old_metadata || ! -f $old/$old_metadata.sig ) ) ]]; then
     rm -rf -- "$old.partial"
     mkdir -p -- "$old.partial"
     gh release download "v$previous" -R "$github" -D "$old.partial" \
-        -p "cagents-$previous-x86_64-unknown-linux-gnu.tar.gz" -p SHA256SUMS -p install.sh
+        -p "cagents-$previous-x86_64-unknown-linux-gnu.tar.gz" -p SHA256SUMS -p install.sh "${old_assets[@]}"
     rm -rf -- "$old"
     mv -- "$old.partial" "$old"
 fi
@@ -1150,6 +1182,32 @@ git -C "$repository" cat-file -e "$sha^{commit}" 2>/dev/null || git -C "$reposit
 git -C "$repository" cat-file -e "$sha^{commit}" 2>/dev/null || git -C "$repository" fetch -q --no-tags origin "$sha"
 git -C "$repository" worktree add -q --detach "$harness" "$sha"
 local rehearse=$harness/scripts/rehearse-update
+if [[ $mode == stopped ]]; then
+    local previous_sha
+    previous_sha=$(git -C "$repository" ls-remote --tags origin "refs/tags/v$previous" "refs/tags/v$previous^{}" |
+        awk '/\^\{\}$/ {peeled=$1} !/\^\{\}$/ {tag=$1} END {if (peeled) print peeled; else if (tag) print tag; else exit 1}')
+    if ! rehearsed_metadata_digest "$old/$old_metadata" "$previous" "$previous_sha" >/dev/null; then
+        rm -f -- "$old/$old_metadata" "$old/$old_metadata.sig"
+        echo "release: the download of $previous was damaged; run the rehearsal again" >&2
+        exit 1
+    fi
+    source "$harness/scripts/release-signatures.sh"
+    allowed_signers "$(< "$harness/src/update/release-keys.pub")" > "$cache/$9.allowed-signers"
+    local signed
+    for signed in "$new/$metadata" "$old/$old_metadata"; do
+        if ! [[ -s $cache/$9.allowed-signers ]] || ! verify_signature "$signed" "$signed.sig" \
+            "$cache/$9.allowed-signers" "$cache/$9.signatures"; then
+            rm -rf -- "$cache/$9.allowed-signers" "$cache/$9.signatures"
+            echo "release: ${signed##*/} in ${signed%/*} is not signed by a key the tagged source trusts" >&2
+            if [[ $signed == "$old/$old_metadata" ]]; then
+                rm -f -- "$old/$old_metadata" "$old/$old_metadata.sig"
+                echo "release: the download of $previous was damaged; run the rehearsal again" >&2
+            fi
+            exit 1
+        fi
+    done
+    rm -rf -- "$cache/$9.allowed-signers" "$cache/$9.signatures"
+fi
 if [[ $mode == in-app ]]; then
     rm -rf -- "$feed"
     if [[ $source == draft ]]; then
@@ -1186,9 +1244,13 @@ before=$(git_above "$(dirname -- "$root")")
 # An interrupt stops the harness, which then stops what it started; the
 # lock stays held until it has.
 trap : TERM
-"$rehearse" --root "$root" run --old-dir "$old" --old-version "$previous" --old-installer "$old/install.sh" \
-    --new-dir "$new" --new-version "$version" --new-installer "$new/install.sh" --answer yes \
-    "${path[@]}" >/dev/null 9>&- || status=$?
+if [[ $mode == stopped ]]; then
+    "$rehearse" --root "$root" stopped "$old" "$previous" "$new" "$version" 9>&- || status=$?
+else
+    "$rehearse" --root "$root" run --old-dir "$old" --old-version "$previous" --old-installer "$old/install.sh" \
+        --new-dir "$new" --new-version "$version" --new-installer "$new/install.sh" --answer yes \
+        "${path[@]}" >/dev/null 9>&- || status=$?
+fi
 # A sandbox can leave a .git mountpoint above the root while the rehearsal
 # runs, which the product then refuses as a checkout: a failure that says
 # nothing about the cut.
@@ -1197,18 +1259,21 @@ marker=$(git_above "$(dirname -- "$root")")
 # The update worker's own record: the cut's on the staged path, the
 # published build's in the app. A failed or refused job is what reopened
 # windows report as "Update failed" or "Update not installed".
-update=$(/usr/bin/python3 -I -c '
+if [[ $mode != stopped ]]; then
+    update=$(/usr/bin/python3 -I -c '
 import json, sys
 try:
     job = json.load(open(sys.argv[1]))
     print(job.get("phase"), *(["refused"] if job.get("refusal") else []))
 except (OSError, ValueError):
     print("absent")' "$root/home/.local/share/cagents-install/.update/status.json")
-echo "Update status: $update"
-if [[ $update != Complete ]]; then
-    echo "release: the update ended $update, not Complete" >&2
+    echo "Update status: $update"
+    if [[ $update != Complete ]]; then
+        echo "release: the update ended $update, not Complete" >&2
+        [[ $status != 0 ]] || status=1
+    fi
 fi
-if ((status == 0)) && grep -qx 'Outcome: PASS' "$report" && [[ $update == Complete ]]; then
+if ((status == 0)) && grep -qx 'Outcome: PASS' "$report"; then
     # Publishing a draft requires a pass for its exact metadata and source release.
     mkdir -- "$cache/$9"
     {

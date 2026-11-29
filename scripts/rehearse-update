@@ -25,6 +25,9 @@ DIR holds one private user. Its path must be short (sockets live below it).
   install DIR VERSION INSTALLER [INSTALLER-ARGS...]
                        Run INSTALLER (an install.sh) for the archive and
                        SHA256SUMS in DIR, as the private user.
+  stopped OLD_DIR OLD_VERSION NEW_DIR NEW_VERSION
+                       Rehearse a stopped installer upgrade in a fresh root.
+                       Check the selected daemon and a saved channel.
   stage DIR VERSION INSTALLER
                        Stage a fresh candidate before seeding work; bind its
                        verified archive and printed command in a receipt.
@@ -336,6 +339,58 @@ cmd_install() {
     printf 'install %s exited %s after %ss\n' "$version" "$status" "$((SECONDS - started))" | tee -a "$logs/install.log"
     return "$status"
 }
+
+cmd_stopped() (
+    [ "$#" -eq 4 ] || die 'stopped takes OLD_DIR OLD_VERSION NEW_DIR NEW_VERSION' 2
+    [ ! -e "$root" ] || die 'stopped requires a fresh, absent root' 2
+    local old_dir=$1 old_version=$2 new_dir=$3 new_version=$4 channel phase="installing $2"
+    local cli=$user_home/.local/bin/cagents project=$user_home/src/alpha
+    local current=$user_home/.local/share/cagents-install/current
+    local title='Stopped upgrade rehearsal'
+
+    cmd_init
+    finish_stopped() {
+        local status=$?
+        if ! cmd_stop >/dev/null; then
+            printf 'Could not stop all rehearsal processes.\n' >&2
+            if [ "$status" -eq 0 ]; then
+                phase='cleaning up the rehearsal'
+                status=1
+            fi
+        fi
+        if [ "$status" -eq 0 ]; then
+            printf 'Outcome: PASS\nStopped %s before installing %s and verified the saved channel %s.\n' \
+                "$old_version" "$new_version" "$channel" >"$root/report.txt"
+        else
+            printf 'Outcome: FAIL\nRegressions:\nFailed while %s.\n\nSteps\n' "$phase" >"$root/report.txt"
+        fi
+        exit "$status"
+    }
+    trap finish_stopped EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    cmd_install "$old_dir" "$old_version" "$old_dir/install.sh"
+    phase="checking the source daemon and saving a channel"
+    user_env timeout 30 "$cli" --no-start --json daemon status |
+        jq -e --arg version "$old_version" '.data | .running == true and .daemon_version == $version' >/dev/null
+    channel=$(user_env timeout 30 "$cli" --no-start --json channel spawn --repository "$project" --title "$title" |
+        jq -er '.data.channel.id | strings | select(length > 0)')
+    phase="stopping $old_version"
+    user_env timeout 30 "$cli" --no-start daemon stop --require-empty
+    user_env timeout 30 "$cli" --no-start --json daemon status |
+        jq -e '.data | .running == false and .daemon_present == false' >/dev/null
+
+    phase="installing $new_version"
+    cmd_install "$new_dir" "$new_version" "$new_dir/install.sh"
+    phase="checking the replacement daemon and saved channel"
+    [ "$(readlink "$current")" = "versions/$new_version" ] || die 'replacement was not selected'
+    user_env timeout 30 "$cli" --no-start --json daemon status |
+        jq -e --arg version "$new_version" '.data | .running == true and .daemon_version == $version' >/dev/null
+    user_env timeout 30 "$cli" --no-start --json channel list --repository "$project" |
+        jq -e --arg id "$channel" --arg title "$title" \
+            '.data.channels | any(.id == $id and .title == $title)' >/dev/null
+)
 
 # The workload an update has to carry, created through the installed build's
 # own CLI so any build can seed it. Windows must already be open on the
@@ -930,6 +985,7 @@ command=${1:-}
 case $command in
     init) cmd_init ;;
     install) cmd_install "$@" ;;
+    stopped) cmd_stopped "$@" ;;
     feed) cmd_feed "$@" ;;
     stage) cmd_stage "$@" ;;
     update) cmd_update "$@" ;;
