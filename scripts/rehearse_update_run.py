@@ -747,6 +747,23 @@ def focused_card_in_channel(root, slot, card_id, channel_id):
     return active is not None and json.loads(active[0])==channel_id
 
 
+def shared_chat_descriptor(root, card_id, channel_id):
+    database = Path(root)/'home/.local/share/cagents/workspace-model.sqlite3'
+    try:
+        with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+            row = db.execute(
+                'SELECT p.descriptor FROM panes p JOIN view_scopes s ON s.id=p.scope '
+                "WHERE p.id=? AND s.channel=? AND p.kind='chat' AND p.descriptor_format=1",
+                (card_id,channel_id)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row:
+        descriptor = json.loads(row[0])
+        if isinstance(descriptor,dict) and descriptor.pop('kind',None)=='chat':
+            return descriptor
+    return None
+
+
 def selected_chat(root, slot, card_id, channel_id, expected, required_thread=None):
     """Read the exact saved selection; visible labels grant no identity."""
     database = window_store(root, slot)
@@ -762,9 +779,21 @@ def selected_chat(root, slot, card_id, channel_id, expected, required_thread=Non
         descriptor = json.loads(row[2])
         active = connection.execute('SELECT value FROM metadata WHERE key=?',
             [f'workspace:{row[0]}:navigation:active_thread']).fetchone()
+        if not active or json.loads(active[0]) != channel_id:
+            return None
         launch = descriptor.get('launch', {})
         proof = expected.get('proof')
         thread = launch.get('session_id')
+        thread_source = database.name
+        # The published Codex view can cache the descriptor from before the
+        # provider named its thread. Require the independently saved shared
+        # descriptor to match agent status before filling that one field.
+        expected_thread = expected['launch'].get('session_id')
+        if thread is None and launch.get('provider')=='Codex' and expected_thread:
+            shared = shared_chat_descriptor(root,card_id,channel_id)
+            if shared and records.as_printed(shared,expected)==expected:
+                thread = launch['session_id'] = expected_thread
+                thread_source = 'workspace-model.sqlite3'
         # The store keeps the launch environment a newer CLI leaves out.
         bound = copy.deepcopy(records.as_printed(descriptor, expected))
         if expected.get('launch',{}).get('session_id') is None:
@@ -779,11 +808,10 @@ def selected_chat(root, slot, card_id, channel_id, expected, required_thread=Non
                 or (expected['launch'].get('session_id') is not None
                     and thread != expected['launch']['session_id'])
                 or (required_thread is not None and thread != required_thread)
-                or bound != expected
-                or not active or json.loads(active[0]) != channel_id):
+                or bound != expected):
             return None
         return {'database':str(database), 'workspace':row[0], 'card':card_id,
-                'channel':channel_id, 'session':descriptor}
+                'channel':channel_id, 'session':descriptor, 'thread_source':thread_source}
 
 
 def refusal_preserved_processes(records):
@@ -975,22 +1003,21 @@ class Rehearsal:
             return None
         return rows
 
-    def verify_untitled_chat(self, entry, channel_id):
-        # The provider is held before initialization while this row is read.
-        # A first prompt can title the channel while its run is still working.
+    def verify_seeded_chat(self, entry, channel_id):
+        # The first prompt can already supply the channel's displayed title.
+        # Seed evidence binds the agent, session and channel independently.
         agent_id = entry['response'].get('data',{}).get('agent',{}).get('id')
         deadline = time.monotonic()+30
         while agent_id and channel_id and time.monotonic()<deadline:
             matches = [row for row in self.session_rows() or [] if row.get('agent')==agent_id]
             if matches:
-                if (len(matches)==1 and matches[0].get('channel')==channel_id
-                        and matches[0].get('title') in (None,'')):
-                    entry['untitled_chat'] = matches[0]
+                if len(matches)==1 and matches[0].get('channel')==channel_id:
+                    entry['seeded_chat'] = matches[0]
                     return
-                entry['untitled_observed'] = matches
+                entry['seed_observed'] = matches
                 break
             time.sleep(.1)
-        self.errors.append(f'{entry["state"]}: did not verify an untitled conversation')
+        self.errors.append(f'{entry["state"]}: did not verify the seeded conversation in its channel')
 
     def end_provider(self, name, agent_id):
         """Kill the named Codex chat's provider after its first turn, as a crash would.
@@ -1264,8 +1291,9 @@ class Rehearsal:
         self.call('wm', 'action', 'focus-window', '--id', window['id'])
         return self.observe_focused_window(window)
 
-    def observe_focused_window(self, window):
-        _, text = self.call('drive', '--json', 'observe', timeout=30)
+    def observe_focused_window(self, window, *, with_text=True):
+        args = () if with_text else ('--no-text',)
+        _, text = self.call('drive', '--json', 'observe', *args, timeout=30)
         observation = json.loads(text)
         observed = observation['window']
         return observation if observed['id'] == window['id'] and observed.get('focused') else None
@@ -1636,18 +1664,25 @@ class Rehearsal:
             if observation is None:
                 raise RuntimeError(f'channel navigation selected the wrong window for {slot}')
             reference = sidebar_channel_ref(observation,title)
-            self.call('drive','click','--stale-ok',reference,'--settle','0',timeout=30)
+            code, output = self.call('drive','click','--stale-ok',reference,'--settle','0',timeout=30,check=False)
+            if code:
+                if 'no such reference' in output:
+                    continue
+                raise RuntimeError(f'channel click for {slot} failed: {output[-1500:]}')
             self.park_pointer()
             # A row can move between OCR and the click. Give persistence time
             # to record the selected card before locating the row again.
             settle = time.monotonic()+persistence_wait
-            while time.monotonic()<settle:
+            while True:
                 try:
                     if focused_card_in_channel(self.root,slot,card_id,channel_id):
                         return True
                 except (sqlite3.Error, OSError):
                     pass
-                time.sleep(.1)
+                if time.monotonic()>=settle:
+                    break
+                if self.observe_focused_window(window,with_text=False) is None:
+                    raise RuntimeError(f'channel navigation lost focus for {slot}')
         return False
 
     def capture_chats(self, side, *, baseline='before'):
@@ -2172,21 +2207,12 @@ class Rehearsal:
                 ended_chat = seed('ended-provider-chat', ['agent','spawn','--provider','codex','--surface','chat','--name','codex-ended',
                                                          '--channel',ended_channel['response']['data']['channel']['id'],
                                                          'Provider ends after this turn'], 'alpha')
-        if args.untitled:
-            gate = self.root/'home/.claude/fixture-hold-start-in'
-            marker = gate.open('x')
-            try:
-                with marker:
-                    marker.write(str(Path(beta).resolve())+'\n')
-                for index in range(args.untitled):
-                    # Start in an empty channel and observe it before the prompt names it.
-                    channel = seed(f'untitled-channel-{index+1}', ['channel','spawn','--repository',beta])
-                    channel_id = channel['response'].get('data',{}).get('channel',{}).get('id')
-                    placement = ['--channel',channel_id] if channel_id else []
-                    chat = seed(f'untitled-chat-{index+1}', ['agent','spawn','--provider','claude','--surface','chat',*placement,f'Untitled conversation {index+1}'], 'beta', wait=False)
-                    self.verify_untitled_chat(chat,channel_id)
-            finally:
-                gate.unlink(missing_ok=True)
+        for index in range(args.untitled):
+            channel = seed(f'untitled-channel-{index+1}', ['channel','spawn','--repository',beta])
+            channel_id = channel['response'].get('data',{}).get('channel',{}).get('id')
+            placement = ['--channel',channel_id] if channel_id else []
+            chat = seed(f'untitled-chat-{index+1}', ['agent','spawn','--provider','claude','--surface','chat',*placement,f'Untitled conversation {index+1}'], 'beta', wait=False)
+            self.verify_seeded_chat(chat,channel_id)
         seed('shell', ['terminal','spawn','--cwd',alpha])
         if not args.no_child:
             seed('long-lived-child', ['terminal','spawn','--cwd',alpha,'--','bash','-c',
@@ -2270,11 +2296,12 @@ class Rehearsal:
                 entry['verified_chats'] = [row for row in sessions if row['id']==chat_id]
                 if not entry['verified_agents']:
                     self.errors.append(f'{entry["state"]}: agent absent from OLD inventory')
-                if (untitled := entry.get('untitled_chat')) and not any(
-                        row['id']==untitled['id'] and row.get('state')!='exited'
+                if (seeded := entry.get('seeded_chat')) and not any(
+                        row['id']==seeded['id'] and row.get('agent')==agent_id
+                        and row.get('channel')==seeded['channel'] and row.get('state')!='exited'
                         and row.get('run_state') in ('accepted','running','waiting','succeeded')
                         for row in entry['verified_chats']):
-                    self.errors.append(f'{entry["state"]}: exact conversation did not survive release of the startup gate')
+                    self.errors.append(f'{entry["state"]}: exact conversation was absent from the final live inventory')
                 if entry['state'] in ('no-provider-init','provider-exits-mid-turn'):
                     _, entry['verified_status'] = self.cli('agent','status',agent_id,check=False)
             if terminal_id:

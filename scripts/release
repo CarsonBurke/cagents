@@ -88,9 +88,9 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    rehearses the in-app update to the draft the release
                    workflow left, served as GitHub would serve it published;
                    a pass is what lets publish --actions publish that draft.
-                   --harness-commit selects a full commit SHA descended from
-                   the draft's tag for scripts/rehearse-update. It keeps the
-                   signed draft fixed and records the harness used.
+                   --harness-commit selects a full commit SHA on origin/main
+                   descended from the draft's tag for scripts/rehearse-update.
+                   It keeps the signed draft fixed and records the harness used.
   feed VERSION --feed DIR
                    Add the signed bundle to a file feed, for rehearsing the
                    update before publishing (docs/releasing.md#rehearsing).
@@ -1031,6 +1031,10 @@ rehearse() {
                 || fail "--harness-commit $HARNESS_COMMIT does not name a local commit"
             repository_git merge-base --is-ancestor "$sha" "$HARNESS_COMMIT" \
                 || fail "--harness-commit $HARNESS_COMMIT must descend from $TAG ($sha)"
+            repository_git fetch -q --no-tags origin refs/heads/main:refs/remotes/origin/main \
+                || fail 'cannot verify the harness against origin/main'
+            repository_git merge-base --is-ancestor "$HARNESS_COMMIT" refs/remotes/origin/main \
+                || fail "--harness-commit $HARNESS_COMMIT must be on origin/main"
         fi
         state=$(release_state) || exit 1
         case $state in
@@ -1108,7 +1112,7 @@ main_run() {
 local repository=$PWD sha=$2 version=$3 previous=$4 github=$5 root=$6 mode=$7 cache=~/.cache/cagents-release-rehearsal
 local new=$cache/cut-$3 old=$cache/$4 harness=$PWD/.worktrees/.rehearse-release status=0
 local feed=$cache/feed-$3 path=() parents parent report update marker before kept
-local source=${10} metadata=${11} ended_provider=${12} harness_sha=${13} digest commit
+local source=${10} metadata=${11} ended_provider=${12} harness_sha=${13} digest
 local -x GIT_NO_REPLACE_OBJECTS=1
 # The nearest .git above a path, or nothing.
 git_above() {
@@ -1165,15 +1169,17 @@ fi
 # Make a fresh checkout of the selected harness so nothing at the path can redirect Git.
 git -C "$repository" worktree remove --force "$harness" 2>/dev/null || rm -rf -- "$harness"
 git -C "$repository" worktree prune
-if ! git -C "$repository" cat-file -e "$sha^{commit}" 2>/dev/null \
-    || ! git -C "$repository" cat-file -e "$harness_sha^{commit}" 2>/dev/null; then
+if [[ $harness_sha != "$sha" ]]; then
+    git -C "$repository" fetch -q --no-tags origin refs/heads/main:refs/remotes/origin/main \
+        || { echo "release: cannot verify the harness against origin/main on $HOSTNAME" >&2; exit 1; }
+elif ! git -C "$repository" cat-file -e "$sha^{commit}" 2>/dev/null; then
     git -C "$repository" fetch -q --no-tags origin main || :
 fi
-for commit in "$sha" "$harness_sha"; do
-    git -C "$repository" cat-file -e "$commit^{commit}" 2>/dev/null \
-        || git -C "$repository" fetch -q --no-tags origin "$commit"
-done
+git -C "$repository" cat-file -e "$sha^{commit}" 2>/dev/null \
+    || git -C "$repository" fetch -q --no-tags origin "$sha"
 if [[ $harness_sha != "$sha" ]]; then
+    git -C "$repository" merge-base --is-ancestor "$harness_sha" refs/remotes/origin/main \
+        || { echo "release: harness $harness_sha must be on origin/main on $HOSTNAME" >&2; exit 1; }
     git -C "$repository" merge-base --is-ancestor "$sha" "$harness_sha" \
         || { echo "release: harness $harness_sha must descend from $sha on $HOSTNAME" >&2; exit 1; }
 fi
