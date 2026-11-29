@@ -2,6 +2,7 @@ import { defineConfig } from "vite";
 import { renderDownloads } from "./lib/downloads.js";
 import { fetchLatestRelease } from "./lib/release.js";
 import { loadScreens, renderPage } from "./lib/screens.js";
+import { renderHomeSeo } from "./lib/seo.js";
 
 const root = new URL("./", import.meta.url);
 
@@ -26,8 +27,11 @@ export default defineConfig({
       name: "cagents-page",
       transformIndexHtml: {
         order: "pre",
-        handler: async (html) =>
-          renderDownloads(renderPage(html, { screens: loadScreens(root) }), { release: await latestRelease() }),
+        handler: async (html) => {
+          const release = await latestRelease();
+          const page = renderHomeSeo(html, release);
+          return renderDownloads(renderPage(page, { screens: loadScreens(root) }), { release });
+        },
       },
     },
   ],

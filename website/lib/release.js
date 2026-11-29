@@ -30,20 +30,27 @@ function releaseTag(release) {
     : null;
 }
 
+// The release's version without the leading "v", or null without a stable tag.
+export function releaseVersion(release) {
+  return releaseTag(release)?.slice(1) ?? null;
+}
+
+// The download URL of a named, fully uploaded asset of the release, or null.
+export function releaseAssetUrl(release, name) {
+  const tag = releaseTag(release);
+  const uploaded = tag !== null && Array.isArray(release.assets) && release.assets.some(
+    (asset) => asset?.name === name && (asset.state ?? "uploaded") === "uploaded",
+  );
+  return uploaded ? `${repository}/releases/download/${tag}/${name}` : null;
+}
+
 // { linux: { href, direct }, mac: …, android: … } for a release from the
 // GitHub API, or for null when the release could not be read.
 export function downloadLinks(release) {
-  const tag = releaseTag(release);
-  const names = new Set(
-    (Array.isArray(release?.assets) ? release.assets : [])
-      .filter((asset) => (asset?.state ?? "uploaded") === "uploaded")
-      .map((asset) => asset?.name),
-  );
   return Object.fromEntries(
     Object.entries(PLATFORMS).map(([platform, { asset, fallback }]) => {
-      const direct = tag !== null && names.has(asset);
-      const href = direct ? `${repository}/releases/download/${tag}/${asset}` : fallback;
-      return [platform, { href, direct }];
+      const url = releaseAssetUrl(release, asset);
+      return [platform, { href: url ?? fallback, direct: url !== null }];
     }),
   );
 }

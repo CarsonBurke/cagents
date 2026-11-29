@@ -742,6 +742,16 @@ main > .section:has(+ .closing) {
   gap: clamp(3.5rem, 8vw, 6rem);
 }
 
+.faq-answers {
+  display: grid;
+  gap: 1.5rem;
+  max-width: 44rem;
+}
+
+.faq-answers h3 {
+  margin-bottom: 0.4rem;
+}
+
 .feature {
   display: grid;
   gap: 1.75rem;
