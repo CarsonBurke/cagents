@@ -524,7 +524,7 @@ fn located(url: &str, root: &Path, child: bool) -> Option<PathBuf> {
 }
 
 /// Reads and decodes one image on an image worker.
-fn read(url: &str, origin: Origin, known: Option<Stamp>) -> Outcome {
+fn read(url: &str, origin: Origin, known: Option<Stamp>, budget: &Budget) -> Outcome {
     let Some(shown) = located(url, &origin.root, origin.child) else {
         return Outcome::Failed {
             reason: Reason::Unavailable,
@@ -586,7 +586,7 @@ fn read(url: &str, origin: Origin, known: Option<Stamp>) -> Outcome {
             };
         }
     };
-    match bounded_handle(bytes, budget()) {
+    match bounded_handle(bytes, budget) {
         Loaded::Ready(handle) => Outcome::Ready {
             handle,
             path: shown,
@@ -629,7 +629,7 @@ pub(in crate::app::chat_ui) fn load(runtime: &mut Runtime, id: u64) -> Task<Mess
         known,
     } = request;
     cosmic::task::future(async move {
-        let outcome = run_worker(move || read(&url, origin, known))
+        let outcome = run_worker(move || read(&url, origin, known, budget()))
             .await
             .unwrap_or_else(|detail| Outcome::Failed {
                 reason: Reason::Unavailable,
