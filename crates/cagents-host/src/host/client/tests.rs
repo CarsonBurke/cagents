@@ -1133,7 +1133,11 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
         closed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(actor.is_completed());
         assert!(host.lock().unwrap().chats.is_empty());
-        let drain = super::super::begin_ordinary_exit(&host).unwrap();
+        let super::super::OrdinaryExit::Draining(drain) =
+            super::super::begin_ordinary_exit(&host, false)
+        else {
+            panic!("ordinary fixture must enter cleanup");
+        };
         let deadline = Instant::now() + Duration::from_secs(5);
         while !drain.try_seal_absence() {
             assert!(
@@ -1316,7 +1320,11 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
         send(&mut stream, &proof, 2, request);
         retired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(retention_pin_generation(&host, id), Ok(None));
-        let drain = super::super::begin_ordinary_exit(&host).unwrap();
+        let super::super::OrdinaryExit::Draining(drain) =
+            super::super::begin_ordinary_exit(&host, false)
+        else {
+            panic!("ordinary fixture must enter cleanup");
+        };
         wait_client_retirement(|| drain.try_seal_absence());
         // Actual original-child absence is already sealed: only the
         // outstanding correlated reply can block final Host registration.
@@ -3671,7 +3679,11 @@ fn agent_close_reply_drains_before_ordinary_exit_seals_delivery() {
             .state,
         crate::agent_execution::State::Cancelled
     );
-    let drain = super::super::begin_ordinary_exit(&host).unwrap();
+    let super::super::OrdinaryExit::Draining(drain) =
+        super::super::begin_ordinary_exit(&host, false)
+    else {
+        panic!("ordinary fixture must enter cleanup");
+    };
     assert!(drain.try_seal_absence());
     let mut cleanup_error = None;
     assert!(host.lock().unwrap().ordinary_exit_cleanup_blocked());

@@ -162,6 +162,20 @@ impl ControlGate {
         self.enter_shared(Counts::admits_ordinary)
     }
 
+    /// Inspection and connection teardown can proceed without admission once
+    /// ordinary exit reserves the gate.
+    pub(super) fn shared_or_exit(&self) -> Option<Shared<'_>> {
+        let mut counts = self.counts();
+        while !counts.admits_ordinary() {
+            if counts.exit_waiting {
+                return None;
+            }
+            counts = self.wait(counts);
+        }
+        counts.shared += 1;
+        Some(Shared(self))
+    }
+
     /// Shared admission for terminal I/O. Never waits behind the requests a
     /// queued exclusive request is waiting for, only for that request itself.
     pub(super) fn terminal_io(&self) -> Shared<'_> {
@@ -198,7 +212,10 @@ impl ControlGate {
         }
         let mut counts = self.counts();
         if counts.exclusive || counts.shared != 0 {
-            counts.exit_waiting = true;
+            if !counts.exit_waiting {
+                counts.exit_waiting = true;
+                self.changed.notify_all();
+            }
             return None;
         }
         counts.exit_waiting = false;

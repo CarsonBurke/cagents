@@ -222,6 +222,7 @@ fn an_ordinary_exit_leaves_the_empty_gate_for_cleanup() {
     let admitted = gate.shared();
     assert!(gate.exit_exclusive(true).is_none());
     assert!(gate.try_shared().is_none());
+    assert!(gate.shared_or_exit().is_none());
     drop(admitted);
     assert!(gate.try_shared().is_none());
     assert!(gate.try_exclusive().is_none());

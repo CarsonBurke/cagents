@@ -554,10 +554,34 @@ fn ordinary_exit_serves_inspection_while_admitted_control_is_busy() {
         inspection.request(ClientRequest::List).unwrap(),
         ServerResponse::Listed { terminals } if terminals.is_empty()
     ));
+    let refusal = inspection
+        .request(ClientRequest::AcknowledgeRedraw {
+            terminal_id: TerminalId::new(),
+            generation: 0,
+        })
+        .unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::DaemonShutdownCommitted);
+    inspection
+        .stream
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    assert!(
+        read_frame::<ServerEnvelope>(&mut inspection.stream)
+            .unwrap()
+            .is_none(),
+        "a disconnected inspector must release its delivery while control is held"
+    );
+    assert!(host.lock().unwrap().clients.is_empty());
+    drop(inspection);
+
+    let mut inspection = Rpc::from_stream(UnixStream::connect(&paths.socket).unwrap());
+    assert!(matches!(
+        inspection.request(ClientRequest::List).unwrap(),
+        ServerResponse::Listed { terminals } if terminals.is_empty()
+    ));
     assert!(completed.try_recv().is_err());
 
-    // Release only the admitted holder. The open read-only socket supplies
-    // no wake for the accept loop's handover to the exit writer.
+    // Leave the second inspector connected through the handover.
     drop(admitted);
     completed.recv_timeout(EVENTUALLY).unwrap().unwrap();
     running.join().unwrap();
@@ -751,7 +775,9 @@ fn pending_exit_keeps_actual_checked_close_and_fences_late_registration() {
     );
     let mut root_pin = OriginalPin::new(owner.root.pid as u32);
     let mut holder_pin = OriginalPin::new(owner.holder.pid as u32);
-    let drain = begin_ordinary_exit(&host).expect("ordinary fixture, no committed successor");
+    let OrdinaryExit::Draining(drain) = begin_ordinary_exit(&host, false) else {
+        panic!("ordinary fixture must enter cleanup");
+    };
     assert!(!drain.try_seal_absence());
     assert!(
         matches!(rpc.request(ClientRequest::Attach { terminal_id: source.id, after_generation: 0, after_event_sequence: 0 }).unwrap(), ServerResponse::Attached { terminal } if terminal.session.id == source.id)

@@ -2955,10 +2955,6 @@ impl HostState {
         self.shutdown_requested = true;
     }
 
-    pub(super) fn ordinary_exit_waiting_for_control(&self) -> bool {
-        self.ordinary_exit_control_pending
-    }
-
     pub(super) fn ordinary_exit_admitted(&self) -> bool {
         self.ordinary_exit_control_pending || self.ordinary_exit_cleanup_pending
     }
