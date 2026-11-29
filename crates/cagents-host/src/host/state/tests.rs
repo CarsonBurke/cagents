@@ -1670,7 +1670,7 @@ pub(super) fn native_upgrade_retains_hidden_lineage_and_restarts_final_claude_co
         chat::{Command, Launch, Session},
         model::LaunchRecipe,
         terminal_ipc::ClientRequest,
-        upgrade::handoff::Store,
+        upgrade::handoff::{ChatSource, Store, restored_chat},
     };
     use std::os::unix::fs::PermissionsExt;
     const A: &str = "12345678-1234-4234-8234-123456789abc";
@@ -1778,30 +1778,35 @@ for line in sys.stdin:
     saved.require_ready().unwrap();
     assert_eq!(saved.chats[0].source, source);
     assert_eq!(saved.chats[0].launch.session_id.as_deref(), Some(B));
+    let confirmed = restored_chat(&saved.chats[0].source, &saved.chats[0].launch).unwrap();
     let empty_proc = cwd.join("proc");
     fs::create_dir(&empty_proc).unwrap();
     let replacement = test_host_with_incarnation("replacement-incarnation");
     let replacement = Arc::new(HostLock::new(replacement));
     restore_upgrade_from(&replacement, store, &empty_proc, None).unwrap();
-    let restored = super::super::chat::resolve_upgrade(&replacement, &source).unwrap();
+    let restored = super::super::chat::resolve_upgrade(&replacement, &confirmed).unwrap();
     assert_eq!(restored.launch.session_id.as_deref(), Some(B));
     assert_ne!(restored.proof, source.proof);
-    let mut hidden = source.clone();
+    assert!(
+        super::super::chat::resolve_upgrade(&replacement, &source).is_err(),
+        "the former thread must not resolve to the confirmed conversation"
+    );
+    let mut hidden = confirmed.clone();
     hidden.launch.session_id = None;
     assert!(
         super::super::chat::resolve_upgrade(&replacement, &hidden).is_err(),
         "a known issued source cannot manufacture an unissued pre-ID alias"
     );
-    let mut changed = source.clone();
+    let mut changed = confirmed.clone();
     changed.launch.recipe.arguments = vec!["--resume".into(), B.into()];
     assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
-    changed = source.clone();
+    changed = confirmed.clone();
     changed.proof = restored.proof.clone();
     assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
-    changed = source.clone();
+    changed = confirmed.clone();
     changed.id = TerminalId::new();
     assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
-    changed = source.clone();
+    changed = confirmed.clone();
     changed.terminal = Some(Box::new(TerminalSession {
         owned_codex_listener: None,
         recovery_origin: None,
@@ -1823,8 +1828,8 @@ for line in sys.stdin:
         None,
     )
     .unwrap();
-    // The durable P1 card stays closed at P2. A second full handoff must
-    // carry its issued launch/proof, not just the most recent P2 source.
+    // A second full handoff must still prove the confirmed P1 descriptor,
+    // which may already be recorded outside the checkpoint.
     let capability = replacement
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1838,11 +1843,18 @@ for line in sys.stdin:
     finish_upgrade(&replacement).unwrap();
     let store = Store::open(&cwd.join("checkpoint")).unwrap();
     let second = store.load().unwrap().unwrap();
-    assert_eq!(second.chats[0].previous_sources[0].source, source);
-    let mut forged = second.clone();
+    assert_eq!(second.chats[0].source, restored);
+    assert_eq!(second.chats[0].launch.session_id.as_deref(), Some(B));
+    let mut inline = second.clone();
+    inline.chats[0].previous_sources = vec![ChatSource {
+        source: confirmed.clone(),
+        launch: saved.chats[0].launch.clone(),
+    }];
+    inline.validate().unwrap();
+    let mut forged = inline.clone();
     forged.chats[0].previous_sources[0].source.id = TerminalId::new();
     assert!(forged.validate().is_err());
-    let mut forged = second.clone();
+    let mut forged = inline.clone();
     forged.chats[0].previous_sources[0]
         .source
         .launch
@@ -1850,15 +1862,16 @@ for line in sys.stdin:
         .environment
         .insert("UNRELATED".into(), "1".into());
     assert!(forged.validate().is_err());
-    let mut forged = second.clone();
+    let mut forged = inline;
     forged.chats[0].previous_sources[0].source.proof = second.chats[0].source.proof.clone();
     assert!(forged.validate().is_err());
     let third = test_host_with_incarnation("third-incarnation");
     let replacement = Arc::new(HostLock::new(third));
     restore_upgrade_from(&replacement, store, &empty_proc, None).unwrap();
-    let third = super::super::chat::resolve_upgrade(&replacement, &source).unwrap();
+    let third = super::super::chat::resolve_upgrade(&replacement, &confirmed).unwrap();
     assert_eq!(third.launch.session_id.as_deref(), Some(B));
     assert_ne!(third.proof, restored.proof);
+    assert!(super::super::chat::resolve_upgrade(&replacement, &source).is_err());
     assert!(
         super::super::chat::resolve_upgrade(&replacement, &hidden).is_err(),
         "another daemon generation cannot legitimize an unissued pre-ID alias"
@@ -1868,10 +1881,10 @@ for line in sys.stdin:
         third
     );
     assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
-    let mut unrelated = source.clone();
+    let mut unrelated = confirmed.clone();
     unrelated.proof = third.proof.clone();
     assert!(super::super::chat::resolve_upgrade(&replacement, &unrelated).is_err());
-    unrelated = source.clone();
+    unrelated = confirmed.clone();
     unrelated.launch.recipe.arguments = vec!["--resume".into(), B.into()];
     assert!(super::super::chat::resolve_upgrade(&replacement, &unrelated).is_err());
     restore_upgrade_from(
