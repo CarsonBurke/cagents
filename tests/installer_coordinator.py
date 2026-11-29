@@ -1376,6 +1376,42 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
         self.assertTrue((self.home / ".local/bin/cagents").is_file())
 
+    def test_upgrade_repairs_the_marker_of_an_existing_legacy_install(self):
+        previous = "9.9.8"
+        self.package(version=previous)
+        first = self.install(version=previous)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        marker = self.prefix / ".cagents-install-root"
+        # The old comparison stripped trailing newlines and let this
+        # interrupted marker survive a successful install.
+        marker.write_text("cagents install root")
+        Path(self.environment["FIXTURE_DAEMON_STATE"]).unlink()
+        self.package()
+
+        upgrade = self.install()
+
+        self.assertEqual(upgrade.returncode, 0, upgrade.stdout + upgrade.stderr)
+        self.assertEqual(marker.read_bytes(), b"cagents install root\n")
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+        self.assertTrue((self.prefix / "versions" / previous / "bin/cagents").is_file())
+
+    def test_legacy_marker_does_not_claim_a_prefix_with_an_aliased_version(self):
+        first = self.install()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        marker = self.prefix / ".cagents-install-root"
+        marker.write_text("cagents install root")
+        selected = self.prefix / "versions" / VERSION
+        unrelated = self.directory / "another version"
+        selected.rename(unrelated)
+        selected.symlink_to(unrelated)
+
+        retry = self.install()
+
+        self.assertNotEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertIn("refusing to use non-empty unowned directory", retry.stderr)
+        self.assertEqual(marker.read_bytes(), b"cagents install root")
+        self.assertEqual(selected.readlink(), unrelated)
+
     def test_interrupted_marker_publication_leaves_a_recoverable_pending_file(self):
         move = self.tools / "mv"
         self.executable(move, '''#!/bin/sh
