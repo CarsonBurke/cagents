@@ -85,7 +85,14 @@ elif args[:2] == ['record-deferred-install', '--stage-only']:
     version_root = pathlib.Path(args[5])
     assert version_root.parent == pathlib.Path(args[3]) / 'versions'
     assert (version_root / 'bin/cagents').is_file()
-    (version_root / '.deferred-owner.json').write_text('{"version":1,"owner_version":null}\n')
+    routing = version_root / '.deferred-owner.json'
+    with routing.open('x') as marker:
+        marker.write('{"version":1,"owner_version":null}\n')
+    routing.chmod(0o600)
+    if os.environ.get('FIXTURE_INTERRUPT_AFTER_ROUTING'):
+        os.kill(os.getppid(), 9)
+elif args[:1] == ['ui']:
+    record('open-ui', executable=str(pathlib.Path(sys.argv[0]).resolve()))
 elif args[0] == 'select-install':
     assert args[1::2] == ['--prefix', '--version-root', '--expect-current']
     assert os.environ['CAGENTS_UI_UPDATE_GUARD_FD'] == 'fixture-only'
@@ -466,6 +473,123 @@ class InstallerCoordinator(unittest.TestCase):
         self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
         self.assertEqual((self.prefix / 'current').readlink(), Path(f'versions/{VERSION}'))
         self.assertFalse(any(event['event'] == 'daemon-start-fixture' for event in self.events()))
+
+    def appimage(self):
+        self.prefix = Path(self.environment['XDG_DATA_HOME']) / 'cagents-install'
+        appdir = self.directory / 'AppDir'
+        appdir.mkdir()
+        shutil.copy2(ROOT / 'packaging/appimage/AppRun', appdir)
+        shutil.copy2(ROOT / 'install.sh', appdir)
+        shutil.copy2(self.archive, appdir)
+        shutil.copy2(self.checksums, appdir)
+        (appdir / 'VERSION').write_text(VERSION + '\n')
+        return appdir / 'AppRun'
+
+    def assert_appimage_retries_first_install(self, *, after_selector):
+        appimage = self.appimage()
+        move = self.tools / 'mv'
+        if after_selector:
+            self.executable(move, '''#!/bin/sh
+/usr/bin/mv "$@" || exit
+for destination do :; done
+case "$destination" in
+    */current) kill -KILL "$PPID" ;;
+esac
+''')
+        else:
+            self.environment['FIXTURE_INTERRUPT_AFTER_ROUTING'] = '1'
+
+        def launch():
+            return subprocess.run([appimage], env=self.environment, text=True, capture_output=True,
+                                  timeout=INSTALL_TIMEOUT_SECONDS)
+
+        interrupted = launch()
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        move.unlink(missing_ok=True)
+        self.environment.pop('FIXTURE_INTERRUPT_AFTER_ROUTING', None)
+
+        current = self.prefix / 'current'
+        candidate = self.prefix / 'versions' / VERSION
+        executable = candidate / 'bin/cagents'
+        original = executable.stat()
+        public = self.home / '.local/bin/cagents'
+        self.assertEqual(current.is_symlink(), after_selector)
+        self.assertTrue((candidate / '.deferred-owner.json').is_file())
+        self.assertFalse(public.is_symlink())
+
+        if after_selector:
+            receipt = candidate / '.cagents-retained-candidate-v1.json'
+            saved = receipt.read_text()
+            marker = json.loads(saved)
+            marker['archive_sha256'] = '0' * 64
+            receipt.write_text(json.dumps(marker, separators=(',', ':')) + '\n')
+            refused = launch()
+            self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+            self.assertIn('no matching first AppImage install', refused.stderr)
+            self.assertEqual(current.readlink(), Path(f'versions/{VERSION}'))
+            self.assertFalse(any(event['event'] == 'open-ui' for event in self.events()))
+            receipt.write_text(saved)
+
+            self.write(public, 'unrelated command\n')
+            refused = launch()
+            self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+            self.assertIn('refusing to replace existing file', refused.stderr)
+            self.assertEqual(public.read_text(), 'unrelated command\n')
+            self.assertFalse(any(event['event'] == 'open-ui' for event in self.events()))
+            public.unlink()
+
+        retried = launch()
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertEqual(current.readlink(), Path(f'versions/{VERSION}'))
+        self.assertEqual(public.resolve(), executable)
+        self.assertTrue(os.path.samestat(original, executable.stat()))
+        for link in ('applications/dev.cagents.Cagents.desktop',
+                     'icons/hicolor/scalable/apps/dev.cagents.Cagents.svg',
+                     'icons/hicolor/128x128/apps/dev.cagents.Cagents.png',
+                     'metainfo/dev.cagents.Cagents.metainfo.xml'):
+            self.assertTrue((self.home / 'data' / link).is_file(), link)
+        self.assertTrue((self.home / 'config/autostart/dev.cagents.Cagents.Daemon.desktop').is_file())
+        self.assertFalse((candidate / '.cagents-retained-candidate-v1.json').exists())
+
+        self.assertEqual(self.events()[-1], {'event': 'open-ui', 'executable': str(executable)})
+        before_reopen = len(self.events())
+        reopened = launch()
+        self.assertEqual(reopened.returncode, 0, reopened.stdout + reopened.stderr)
+        self.assertEqual(self.events()[before_reopen:], [
+            {'event': 'open-ui', 'executable': str(executable)},
+        ])
+        self.assertFalse(any(event['event'] == 'daemon-start-fixture' for event in self.events()))
+
+    def test_appimage_retries_first_install_interrupted_after_routing(self):
+        self.assert_appimage_retries_first_install(after_selector=False)
+
+    def test_appimage_retries_first_install_interrupted_after_selection(self):
+        self.assert_appimage_retries_first_install(after_selector=True)
+
+    def test_appimage_can_finish_a_first_install_started_by_the_ordinary_installer(self):
+        appimage = self.appimage()
+        rmdir = self.tools / 'rmdir'
+        self.executable(rmdir, '''#!/bin/sh
+/usr/bin/rmdir "$@" || exit
+case "${1##*/}" in
+    .staging.*) kill -KILL "$PPID" ;;
+esac
+''')
+        interrupted = self.install()
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        rmdir.unlink()
+
+        candidate = self.prefix / 'versions' / VERSION
+        executable = candidate / 'bin/cagents'
+        original = executable.stat()
+        self.assertFalse((self.prefix / 'current').is_symlink())
+        self.assertTrue((candidate / '.cagents-retained-candidate-v1.json').is_file())
+        retried = subprocess.run([appimage], env=self.environment, text=True, capture_output=True,
+                                 timeout=INSTALL_TIMEOUT_SECONDS)
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertTrue(os.path.samestat(original, executable.stat()))
+        self.assertEqual((self.home / '.local/bin/cagents').resolve(), executable)
+        self.assertEqual(self.events()[-1], {'event': 'open-ui', 'executable': str(executable)})
 
     def test_staging_for_upgrade_keeps_the_public_cli_on_the_source(self):
         previous = self.installed_cli(guarded=True, version='9.9.8')
