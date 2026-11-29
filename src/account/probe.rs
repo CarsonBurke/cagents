@@ -952,7 +952,8 @@ pub async fn run_provider_command(
 ) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
     let mut captured = Vec::new();
     let status =
-        run_provider_command_with_output(command, timeout, &mut captured, 32 * 1024, false).await?;
+        run_provider_command_with_output(command, timeout, &mut captured, 32 * 1024, false, None)
+            .await?;
     Ok((status, captured))
 }
 
@@ -968,7 +969,7 @@ pub async fn run_provider_download(
     let mut file = tokio::fs::File::create(path)
         .await
         .map_err(|error| error.to_string())?;
-    run_provider_command_with_output(command, timeout, &mut file, max_bytes, true).await
+    run_provider_command_with_output(command, timeout, &mut file, max_bytes, true, None).await
 }
 
 #[cfg(feature = "host")]
@@ -978,6 +979,7 @@ async fn run_provider_command_with_output(
     output: &mut (impl tokio::io::AsyncWrite + Unpin),
     mut remaining: u64,
     reject_overflow: bool,
+    signing_out: Option<(Provider, uuid::Uuid)>,
 ) -> Result<std::process::ExitStatus, String> {
     scrub(&mut command, SHELL_SCRUBBED_ENVIRONMENT);
     command
@@ -996,7 +998,7 @@ async fn run_provider_command_with_output(
         });
     }
 
-    let mut group = Group::spawn(command).await?;
+    let mut group = Group::spawn_inner(command, false, signing_out).await?;
     let read = tokio::time::timeout(timeout, async {
         let mut stdout = group
             .child
@@ -1062,10 +1064,14 @@ impl Group {
     /// another thread is forking - is busy rather than missing, so it is
     /// tried again a few times before the start counts as failed.
     async fn spawn(command: Command) -> Result<Self, String> {
-        Self::spawn_inner(command, false).await
+        Self::spawn_inner(command, false, None).await
     }
 
-    async fn spawn_inner(mut command: Command, codex_temp: bool) -> Result<Self, String> {
+    async fn spawn_inner(
+        mut command: Command,
+        codex_temp: bool,
+        signing_out: Option<(Provider, uuid::Uuid)>,
+    ) -> Result<Self, String> {
         use crate::daemon::codex_temp::{PrivateDir, TEMP_ENV_KEYS};
 
         let mut delay = Duration::from_millis(10);
@@ -1073,8 +1079,13 @@ impl Group {
             let (returned, spawned) = tokio::task::spawn_blocking(move || {
                 // The blocking attempt can outlive its caller. Create the
                 // directory here so the spawned group's owner always has it.
-                let _account = super::registry::authorize_command(command.as_std())
-                    .map_err(|error| error.to_string())?;
+                let _account = match signing_out {
+                    Some(account) => {
+                        super::registry::authorize_sign_out_command(command.as_std(), account)
+                    }
+                    None => super::registry::authorize_command(command.as_std()),
+                }
+                .map_err(|error| error.to_string())?;
                 let mut temp_dir = if codex_temp {
                     let inherited = command
                         .as_std()
@@ -1219,7 +1230,7 @@ impl Session {
 
     async fn spawn_inner(mut command: Command, codex_temp: bool) -> Result<Self, String> {
         command.stdin(Stdio::piped());
-        let mut group = Group::spawn_inner(command, codex_temp).await?;
+        let mut group = Group::spawn_inner(command, codex_temp, None).await?;
         let stdin = group.child.stdin.take();
         let stdout = group.stdout()?;
         Ok(Self {
@@ -1310,9 +1321,9 @@ fn observed_json(bytes: &[u8], now: impl FnOnce() -> u64) -> Result<Observed<Val
 /// lives in the system keyring. A failed or unknown result cannot settle an archive.
 #[cfg(feature = "host")]
 pub(crate) async fn logout(account: Account) -> Result<(), String> {
-    if !matches!(account.home, super::AccountHome::Managed { .. }) {
+    let super::AccountHome::Managed { key, .. } = account.home else {
         return Err("Only managed accounts can be signed out by cagents".into());
-    }
+    };
     let search_path = search_path().await;
     let executable = account.provider.executable();
     let lookup_path = search_path.clone();
@@ -1326,23 +1337,16 @@ pub(crate) async fn logout(account: Account) -> Result<(), String> {
                     cli_name(account.provider)
                 )
             })?;
-    logout_with_path(&account, &program, search_path.as_deref()).await
-}
-
-#[cfg(feature = "host")]
-async fn logout_with_path(
-    account: &Account,
-    program: &Path,
-    search_path: Option<&OsStr>,
-) -> Result<(), String> {
-    let arguments: &[&str] = match account.provider {
-        Provider::Claude => &["auth", "logout"],
-        Provider::Codex => &["logout"],
-        _ => return Err("This provider manages its own logins".into()),
-    };
-    let mut command = command_with_path(account, program, search_path);
-    command.args(arguments);
-    let (status, _) = run_provider_command(command, TIMEOUT).await?;
+    let command = logout_command(&account, &program, search_path.as_deref())?;
+    let status = run_provider_command_with_output(
+        command,
+        TIMEOUT,
+        &mut tokio::io::sink(),
+        0,
+        false,
+        Some((account.provider, key)),
+    )
+    .await?;
     if !status.success() {
         return Err(format!(
             "{} could not confirm sign-out ({status})",
@@ -1350,6 +1354,22 @@ async fn logout_with_path(
         ));
     }
     Ok(())
+}
+
+#[cfg(feature = "host")]
+fn logout_command(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+) -> Result<Command, String> {
+    let arguments: &[&str] = match account.provider {
+        Provider::Claude => &["auth", "logout"],
+        Provider::Codex => &["logout"],
+        _ => return Err("This provider manages its own logins".into()),
+    };
+    let mut command = command_with_path(account, program, search_path);
+    command.args(arguments);
+    Ok(command)
 }
 
 /// Claude Code: `claude auth status --json` for the identity, and the
@@ -3299,34 +3319,20 @@ exec /bin/cat >/dev/null
     /// and never touches the system account.
     #[cfg(feature = "host")]
     #[tokio::test]
-    async fn logout_runs_the_cli_in_the_managed_home_only() {
+    async fn logout_selects_the_managed_home_and_refuses_the_system_account() {
         let directory = tempfile::tempdir().unwrap();
-        let bin = directory.path().join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let record = directory.path().join("record");
-        let script = bin.join("codex");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho \"$CODEX_HOME $*\" > '{}'\n",
-                record.display()
-            ),
-        )
-        .unwrap();
-        make_executable(&script);
         let home = directory.path().join("home");
         let account = Account::managed(Provider::Codex, uuid::Uuid::new_v4(), home.clone());
-        logout_with_path(&account, &script, None).await.unwrap();
+        let program = directory.path().join("codex");
+        let command = logout_command(&account, &program, None).unwrap();
+        let command = command.as_std();
+        assert_eq!(command.get_program(), program.as_os_str());
+        assert!(command.get_args().eq(["logout"]));
         assert_eq!(
-            std::fs::read_to_string(&record).unwrap().trim(),
-            format!("{} logout", home.display())
-        );
-        std::fs::write(&script, "#!/bin/sh\nexit 23\n").unwrap();
-        assert!(
-            logout_with_path(&account, &script, None)
-                .await
-                .unwrap_err()
-                .contains("23")
+            command
+                .get_envs()
+                .find_map(|(name, value)| (name == "CODEX_HOME").then_some(value)),
+            Some(Some(home.as_os_str()))
         );
         assert!(logout(Account::system(Provider::Codex)).await.is_err());
     }

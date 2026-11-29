@@ -283,8 +283,8 @@ pub trait Reservation {
     /// Makes `attempt` again while another process holds the account list,
     /// for as long as the daemon is patient.
     fn patiently<T>(&self, attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T>;
-    /// Saves the routing hold and advances the reservation's registry basis.
-    fn hide_before_sign_out(
+    /// Saves the pending sign-out and advances the reservation's registry basis.
+    fn record_sign_out_pending(
         &self,
         store: &super::registry::Store,
         key: uuid::Uuid,

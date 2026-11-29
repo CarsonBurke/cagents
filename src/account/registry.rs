@@ -33,13 +33,14 @@ use crate::model::ProjectId;
 
 const FILE_NAME: &str = "accounts.toml";
 const LOCK_NAME: &str = "accounts.toml.lock";
-const VERSION: u32 = 5;
+// Older writers would discard the pending sign-out marker.
+const VERSION: u32 = 6;
 /// A registry larger than this is not one cagents wrote.
 const MAX_BYTES: u64 = 256 * 1024;
 
 #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
 thread_local! {
-    static FAIL_NEXT_WRITE: std::cell::RefCell<Option<PathBuf>> =
+    static FAIL_WRITE: std::cell::RefCell<Option<(PathBuf, usize)>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -139,6 +140,15 @@ pub struct Pending {
     pub started_at: u64,
 }
 
+/// The archive state of a registration. A duplicate still admits saved launches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveState {
+    /// Includes legacy archive rows that recorded no sign-out state.
+    Duplicate,
+    SignOutPending,
+    SignedOut,
+}
+
 /// The whole registry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registry {
@@ -172,6 +182,9 @@ pub struct Registry {
     /// Hidden homes remain registered and keep their provider files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     archived: Vec<Uuid>,
+    /// Explicit archives awaiting a successful provider logout and confirmation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sign_out_pending: Vec<Uuid>,
     /// Explicit archives signed out through the provider CLI. Older duplicate
     /// archives continue to use their original login for saved sessions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -263,8 +276,7 @@ impl Registry {
         let mut keys = std::collections::BTreeSet::new();
         for account in self.accounts.iter().chain(&next.accounts) {
             if self.find(account.key) != next.find(account.key)
-                || self.is_archived(account.key) != next.is_archived(account.key)
-                || self.is_signed_out(account.key) != next.is_signed_out(account.key)
+                || self.archive_state(account.key) != next.archive_state(account.key)
             {
                 keys.insert(account.key);
             }
@@ -360,11 +372,23 @@ impl Registry {
     }
 
     pub fn is_archived(&self, key: Uuid) -> bool {
-        self.archived.contains(&key) || self.is_signed_out(key)
+        self.archive_state(key).is_some()
     }
 
     pub fn is_signed_out(&self, key: Uuid) -> bool {
-        self.signed_out.contains(&key)
+        self.archive_state(key) == Some(ArchiveState::SignedOut)
+    }
+
+    pub fn archive_state(&self, key: Uuid) -> Option<ArchiveState> {
+        if self.signed_out.contains(&key) {
+            Some(ArchiveState::SignedOut)
+        } else if self.sign_out_pending.contains(&key) {
+            Some(ArchiveState::SignOutPending)
+        } else if self.archived.contains(&key) {
+            Some(ArchiveState::Duplicate)
+        } else {
+            None
+        }
     }
 
     /// Includes preserved homes for resolving existing session recipes.
@@ -745,8 +769,7 @@ impl Registry {
                     == Some(&path)
         }) {
             let key = existing.key;
-            self.archived.retain(|archived| *archived != key);
-            self.signed_out.retain(|archived| *archived != key);
+            self.clear_archive(key);
             return Ok(key);
         }
         self.accounts.push(Registered {
@@ -851,10 +874,15 @@ impl Registry {
             .iter()
             .position(|managed| managed.key == key)?;
         let removed = self.accounts.remove(index);
-        self.archived.retain(|archived| *archived != key);
-        self.signed_out.retain(|archived| *archived != key);
+        self.clear_archive(key);
         self.clear_routing_choices(key);
         Some(removed)
+    }
+
+    fn clear_archive(&mut self, key: Uuid) {
+        self.archived.retain(|archived| *archived != key);
+        self.sign_out_pending.retain(|pending| *pending != key);
+        self.signed_out.retain(|signed_out| *signed_out != key);
     }
 
     fn clear_routing_choices(&mut self, key: Uuid) {
@@ -866,10 +894,13 @@ impl Registry {
         });
     }
 
-    /// Persists the routing change before invoking the provider. This also
-    /// keeps the account out of routing on builds that predate explicit archive.
+    /// Blocks launches before the provider can remove the credentials.
     #[cfg(feature = "host")]
-    pub fn hide_before_sign_out(&mut self, key: Uuid) {
+    pub fn record_sign_out_pending(&mut self, key: Uuid) {
+        if !self.sign_out_pending.contains(&key) {
+            self.sign_out_pending.push(key);
+        }
+        // Keep the routing flag readable to earlier clients.
         if !self.archived.contains(&key) {
             self.archived.push(key);
         }
@@ -879,6 +910,7 @@ impl Registry {
     /// Retains the registration after the managed home has been signed out.
     #[cfg(feature = "host")]
     pub(crate) fn archive_signed_out(&mut self, key: Uuid) {
+        self.sign_out_pending.retain(|pending| *pending != key);
         if !self.is_signed_out(key) {
             self.signed_out.push(key);
         }
@@ -1087,10 +1119,7 @@ pub fn authorize_spawn(
     environment: &std::collections::BTreeMap<String, String>,
     provider: Option<Provider>,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
-    match (Store::installation(), Homes::installation()) {
-        (Some(store), Some(homes)) => store.authorize_environment(&homes, environment, provider),
-        _ => Ok(None),
-    }
+    authorize_installation(|name| environment.get(name).map(Path::new), provider, None)
 }
 
 /// Commands have already selected their explicit provider home. Inspect only
@@ -1098,20 +1127,52 @@ pub fn authorize_spawn(
 pub(crate) fn authorize_command(
     command: &std::process::Command,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
-    let environment = command
-        .get_envs()
-        .filter_map(|(name, value)| {
-            let name = name.to_str()?;
-            if !Account::PROVIDERS
-                .iter()
-                .any(|provider| super::home_variable(*provider) == Some(name))
-            {
-                return None;
-            }
-            Some((name.to_owned(), value?.to_str()?.to_owned()))
-        })
-        .collect();
-    authorize_spawn(&environment, None)
+    authorize_command_for(command, None)
+}
+
+pub(super) fn authorize_sign_out_command(
+    command: &std::process::Command,
+    account: (Provider, Uuid),
+) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
+    authorize_command_for(command, Some(account))
+}
+
+fn authorize_command_for(
+    command: &std::process::Command,
+    signing_out: Option<(Provider, Uuid)>,
+) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
+    authorize_installation(
+        |name| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value)
+                .map(Path::new)
+        },
+        None,
+        signing_out,
+    )
+}
+
+fn authorize_installation<'a>(
+    home_of: impl Fn(&str) -> Option<&'a Path>,
+    provider: Option<Provider>,
+    signing_out: Option<(Provider, Uuid)>,
+) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
+    match (Store::installation(), Homes::installation()) {
+        (Some(store), Some(homes)) => {
+            store.authorize_environment(&homes, home_of, provider, signing_out)
+        }
+        _ if signing_out.is_some() => Err(sign_out_not_pending()),
+        _ => Ok(None),
+    }
+}
+
+fn sign_out_not_pending() -> LaunchAccountError {
+    LaunchAccountError::Unreadable(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "The selected managed account has no pending sign-out",
+    ))
 }
 
 impl Store {
@@ -1121,24 +1182,36 @@ impl Store {
         recipe: &crate::model::LaunchRecipe,
         provider: Option<Provider>,
     ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
-        self.authorize_environment(homes, &recipe.environment, provider)
+        self.authorize_environment(
+            homes,
+            |name| recipe.environment.get(name).map(Path::new),
+            provider,
+            None,
+        )
     }
 
-    fn authorize_environment(
+    fn authorize_environment<'a>(
         &self,
         homes: &Homes,
-        environment: &std::collections::BTreeMap<String, String>,
+        home_of: impl Fn(&str) -> Option<&'a Path>,
         provider: Option<Provider>,
+        signing_out: Option<(Provider, Uuid)>,
     ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
         let selected: Vec<_> = Account::PROVIDERS
             .into_iter()
             .filter(|candidate| provider.is_none_or(|provider| provider == *candidate))
             .filter_map(|provider| {
-                environment
-                    .get(super::home_variable(provider)?)
-                    .and_then(|path| homes.managed_identity(Path::new(path)))
+                homes.managed_identity(home_of(super::home_variable(provider)?)?)
             })
             .collect();
+        if let Some((provider, key)) = signing_out
+            && super::home_variable(provider)
+                .and_then(&home_of)
+                .and_then(|path| homes.managed_identity(path))
+                != Some((provider, key))
+        {
+            return Err(sign_out_not_pending());
+        }
         if selected.is_empty() {
             return Ok(None);
         }
@@ -1153,10 +1226,21 @@ impl Store {
             )));
         }
         for (provider, key) in selected {
-            if registry.is_signed_out(key) {
+            let archive = registry.archive_state(key);
+            if signing_out == Some((provider, key)) {
+                if archive != Some(ArchiveState::SignOutPending)
+                    || !registry.find(key).is_some_and(|account| {
+                        account.provider == provider && account.linked_home.is_none()
+                    })
+                {
+                    return Err(sign_out_not_pending());
+                }
+            } else if matches!(
+                archive,
+                Some(ArchiveState::SignOutPending | ArchiveState::SignedOut)
+            ) {
                 return Err(LaunchAccountError::Archived { provider });
-            }
-            if !registry.contains_managed_home(homes, provider, key)
+            } else if !registry.contains_managed_home(homes, provider, key)
                 && !restore_probe_active(provider, key)
             {
                 return Err(LaunchAccountError::Removed {
@@ -1433,7 +1517,12 @@ impl Store {
 
     #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
     pub fn fail_next_write_for_test(&self) {
-        FAIL_NEXT_WRITE.with(|path| *path.borrow_mut() = Some(self.path()));
+        self.fail_write_after_for_test(0);
+    }
+
+    #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
+    pub fn fail_write_after_for_test(&self, writes: usize) {
+        FAIL_WRITE.with(|failure| *failure.borrow_mut() = Some((self.path(), writes)));
     }
 
     pub fn lock(&self) -> io::Result<crate::instance::OwnedLock> {
@@ -1624,13 +1713,19 @@ fn read(path: &Path) -> io::Result<Registry> {
 /// Replaces the file at `path` with `registry`, and says when it was written.
 fn write(directory: &Path, path: &Path, registry: &Registry) -> io::Result<Written> {
     #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
-    if FAIL_NEXT_WRITE.with(|next| {
-        let mut next = next.borrow_mut();
-        if next.as_deref() == Some(path) {
-            next.take();
-            true
-        } else {
-            false
+    if FAIL_WRITE.with(|failure| {
+        let mut failure = failure.borrow_mut();
+        match failure.as_mut() {
+            Some((saved_path, writes)) if saved_path == path => {
+                if *writes == 0 {
+                    failure.take();
+                    true
+                } else {
+                    *writes -= 1;
+                    false
+                }
+            }
+            _ => false,
         }
     }) {
         return Err(io::Error::new(
@@ -1685,6 +1780,65 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn only_logout_can_spawn_in_its_exact_pending_managed_home() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("registry"));
+        let homes = Homes::at(root.path().join(std::ffi::OsStr::from_bytes(b"homes-\xff")));
+        let provider = Provider::Codex;
+        let key = Uuid::new_v4();
+        let home = homes.path(provider, key);
+        let authorize = |signing_out| {
+            store.authorize_environment(
+                &homes,
+                |name| (name == "CODEX_HOME").then_some(home.as_path()),
+                None,
+                signing_out,
+            )
+        };
+        let identity = Some((provider, key));
+
+        store
+            .update(|registry| {
+                let mut account = managed(provider, "source@example.com");
+                account.key = key;
+                registry.register(account, &[]).unwrap();
+            })
+            .unwrap();
+        assert!(authorize(None).unwrap().is_some());
+        assert!(authorize(identity).is_err());
+
+        store
+            .update(|registry| registry.record_sign_out_pending(key))
+            .unwrap();
+        assert!(matches!(
+            authorize(None),
+            Err(LaunchAccountError::Archived { .. })
+        ));
+        assert!(authorize(Some((provider, Uuid::new_v4()))).is_err());
+        assert!(
+            store
+                .authorize_environment(
+                    &homes,
+                    |name| (name == "CLAUDE_CONFIG_DIR").then_some(home.as_path()),
+                    None,
+                    identity
+                )
+                .is_err()
+        );
+        assert!(authorize(identity).unwrap().is_some());
+
+        store
+            .update(|registry| registry.archive_signed_out(key))
+            .unwrap();
+        assert!(matches!(
+            authorize(None),
+            Err(LaunchAccountError::Archived { .. })
+        ));
+        assert!(authorize(identity).is_err());
+    }
 
     #[cfg(feature = "host")]
     #[test]
@@ -2316,7 +2470,7 @@ mod tests {
             })
             .unwrap();
         let mut registry = store.load_and_sweep(&homes).unwrap();
-        assert!(registry.is_archived(key));
+        assert_eq!(registry.archive_state(key), Some(ArchiveState::Duplicate));
         assert!(registry.find(key).is_some());
         assert!(registry.contains_managed_home(&homes, Provider::Claude, key));
         assert!(!registry.accounts(Some(&homes)).contains(&duplicate));
@@ -2333,14 +2487,14 @@ mod tests {
         registry.set_project_default(&repository, &duplicate);
         assert!(registry.is_default(&retained));
         assert_eq!(fs::read_to_string(&history).unwrap(), "saved conversation");
-        let environment = [(
-            "CLAUDE_CONFIG_DIR".into(),
-            home.to_string_lossy().into_owned(),
-        )]
-        .into();
         assert!(
             store
-                .authorize_environment(&homes, &environment, Some(Provider::Claude))
+                .authorize_environment(
+                    &homes,
+                    |name| (name == "CLAUDE_CONFIG_DIR").then_some(home.as_path()),
+                    Some(Provider::Claude),
+                    None
+                )
                 .unwrap()
                 .is_some()
         );
