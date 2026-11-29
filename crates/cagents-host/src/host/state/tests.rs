@@ -1801,7 +1801,8 @@ for line in sys.stdin:
     changed.launch.recipe.arguments = vec!["--resume".into(), B.into()];
     assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
     let mut unissued = confirmed.clone();
-    unissued.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("unissued-incarnation");
+    unissued.proof.as_mut().unwrap().host_incarnation =
+        HostIncarnation::new("unissued-incarnation");
     assert!(super::super::chat::resolve_upgrade(&replacement, &unissued).is_err());
     changed = confirmed.clone();
     changed.id = TerminalId::new();
