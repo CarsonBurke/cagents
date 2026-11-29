@@ -4060,7 +4060,8 @@ impl Cagents {
             let Some(snapshot) = state.snapshot.as_mut() else {
                 continue;
             };
-            if report.apply(snapshot, observed_at, now) {
+            if report.apply_with_inventory(snapshot, observed_at, now, state.inventory_observed_at)
+            {
                 state.schedule.observe(snapshot.observed_at);
                 observed = true;
             }
