@@ -1718,7 +1718,7 @@ Three things escape it:
 
 ### Process scope isolation
 
-Optional systemd user scopes receive numeric PIDs in the OS user manager's PID
+Systemd user scopes receive numeric PIDs in the OS user manager's PID
 namespace. Before submitting one, the daemon connects to the fixed
 `/run/user/UID/systemd/private` peer and requires its kernel credentials and
 exact peer pidfd to match this caller. The pidfd's procfs fdinfo must then name
@@ -1733,14 +1733,10 @@ This relies on the existing trusted OS manager and its well-known user-bus
 service routing; it does not protect against a hostile same-user replacement
 of those OS services. The request's routing and launch authority are unchanged.
 Both namespace reports are read with `openat2` beneath one `/proc` descriptor
-verified as procfs, without crossing mounts or magic links. If the peer or its
-namespace cannot be proved, no scope request is attempted, ordinary launch is
-retained without claiming separate OOM isolation, and the refusal's reason is
-returned to the caller. An actual request or membership failure in a proved context
-still reports failure. Scope-dependent tests report unqualified isolation when
-that same proof is unavailable, and keep their strict membership assertions
-when it is available. Kernel-peer regressions use private Unix sockets without
-submitting requests to the OS manager.
+verified as procfs, without crossing mounts or magic links. Required enrollment
+reads the process's cgroup from that same mount. Scope-dependent tests
+assert exact membership when the platform qualifies. Kernel-peer regressions
+use private Unix sockets without submitting requests to the OS manager.
 
 See the [kernel pidfd fdinfo format](https://github.com/torvalds/linux/blob/master/fs/pidfs.c)
 and [systemd's numeric scope PID handling](https://github.com/systemd/systemd/blob/main/src/core/dbus-scope.c).
@@ -1779,18 +1775,15 @@ daemon and payload.
 | Apple Silicon macOS 26.6.2 (25G83) | Unique launchd job in `gui/UID` with `Aqua`, or `user/UID` with `Background` | Distinct resource coalition observed for both jobs, including on fresh connections after reparenting to PID 1 | Different resource coalition |
 | Same Mac | Direct launch without a job | Payload inherits the caller's resource coalition | Same coalition as payload |
 
-**Linux launch paths.** The PTY keeper, retained Claude actor and native
-holder already finish a best-effort enrollment attempt before they start
-their payloads. The same boundary can require confirmed scope membership on
-systems with a verified user manager and cgroup v2. The direct provider path
-in `src/chat/runtime.rs` starts the provider before moving it. A provider can
-fork during startup, before any prompt. Requiring the current move to succeed
-would still leave that child in the original cgroup. A trusted launch stage
-can enter the scope before exec, as the probe's in-place
-`systemd-run --user --scope` launch demonstrates. Production integration
-needs to preserve child custody, the process group, provider pipes, the pinned
-working directory and the account lease. A child that already inherited a
-holder's session scope still has that identity even if a later move fails.
+**Linux launch paths.** With unified cgroup v2 and a verified user manager,
+the PTY keeper, retained Claude actor and native holder confirm their unique
+session scope before creating a payload. For direct providers, the daemon
+starts a trusted copy of its own image and enrolls that child while it waits
+on a private socket. The stage verifies membership and execs the provider in
+place, preserving the child PID, process group, pipes and pinned working
+directory. The daemon retains the account lease through exec. The provider's
+first fork inherits the scope. OOM subdivision can fall back to sharing the
+scope if membership remains confirmed.
 [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) ·
 [systemd-run](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html)
 
@@ -1809,16 +1802,14 @@ socket transfer. [XNU coalitions](https://github.com/apple-oss-distributions/xnu
 [XNU process query](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info_private.h) ·
 [XNU socket peer options](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_usrreq.c)
 
-**Unavailable containment.** Current launches continue on missing or refused
-enrollment. The fallback observations show why that mode cannot prove a
-detached process is hosted. On a path that requires containment, a failure
-must prevent payload exec. The Linux probe verifies this by requesting a scope
-whose unit name is already in use and checking that the payload never runs.
-Where containment cannot be required, qualify
-explicit authorization for user-scoped mutations before changing the default.
-That proof must come from a trusted user interaction and bind the approved
-operation. An environment variable or a missing session credential supplies no
-such proof.
+**Unavailable containment.** Linux keeps the existing launch path without
+a unified cgroup mount, a user manager socket, or kernel support for verifying
+the manager in the same PID namespace. An unreachable socket, refused request
+or unconfirmed membership stops a launch before payload exec. Fallback launches
+lack durable evidence when hosted processes reparent. Before changing defaults
+where containment is unavailable, qualify explicit authorization for
+user-scoped mutations through a trusted user interaction that binds the
+approved operation.
 
 This identity distinguishes processes that stay in their launch boundary. A
 same-UID process with access to the OS manager can request a separate launch.

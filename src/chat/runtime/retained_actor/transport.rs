@@ -3165,22 +3165,10 @@ struct Server {
     detached: DetachedWork,
 }
 impl Server {
-    fn start_after_scope_enrollment(
-        startup: Startup,
-        control: &UnixStream,
-        enroll: impl FnOnce() -> std::io::Result<()>,
-        on_launch: impl FnOnce(),
-    ) -> Result<Self, String> {
-        // This is optional OOM/cgroup isolation, not launch authorization.
-        // Keep the authenticated, descriptor-sealed process-group fallback
-        // used by terminal/native holders when the user manager rejects it.
-        let _ = enroll();
-        Self::start(startup, control, on_launch)
-    }
-
     fn start(
         startup: Startup,
         control: &UnixStream,
+        enroll: impl FnOnce() -> std::io::Result<()>,
         on_launch: impl FnOnce(),
     ) -> Result<Self, String> {
         if startup.protocol != PROTOCOL
@@ -3257,6 +3245,7 @@ impl Server {
         let reported = account_reports.clone();
         let side_answers = Arc::new(Mutex::new(SideAnswers::new()));
         let answered = side_answers.clone();
+        enroll().map_err(|error| format!("Cannot isolate hosted provider: {error}"))?;
         if disconnected(control)? {
             return Err("Retained actor launch cancelled before process creation".into());
         }
@@ -5032,7 +5021,8 @@ pub(crate) fn run_helper_if_requested() -> Option<Result<(), String>> {
                 (fd > 2 && fd.to_string() == text).then_some(fd)
             })
             .ok_or("Retained actor helper control descriptor is invalid")?;
-        validate_control_descriptor(fd)?;
+        crate::descriptor::validate_connected_unix_stream(fd)
+            .map_err(|error| format!("Invalid retained helper control: {error}"))?;
         // SAFETY: the exact helper-only descriptor has been checked as a
         // connected Unix stream socket and is now owned by this dispatch.
         let control = unsafe { UnixStream::from_raw_fd(fd) };
@@ -5066,10 +5056,10 @@ pub(crate) fn run_helper_if_requested() -> Option<Result<(), String>> {
         let mut cleanup_proved = false;
         let result = (|| {
             crate::daemon::seal_inherited_descriptors().map_err(|error| error.to_string())?;
-            let mut server = Server::start_after_scope_enrollment(
+            let mut server = Server::start(
                 startup,
                 &control,
-                crate::daemon::process_scope::enroll_current_process,
+                crate::daemon::process_scope::enroll_hosted_holder,
                 || launch_attempted = true,
             )?;
             let served = control
@@ -5107,51 +5097,6 @@ pub(crate) fn run_helper_if_requested() -> Option<Result<(), String>> {
         }
         reap_orphans(detached, cleanup_proved)
     })())
-}
-fn validate_control_descriptor(fd: RawFd) -> Result<(), String> {
-    fn option(fd: RawFd, name: libc::c_int) -> Result<libc::c_int, String> {
-        let mut value = 0;
-        let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        if unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                name,
-                (&raw mut value).cast(),
-                &mut length,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        Ok(value)
-    }
-    #[cfg(target_os = "linux")]
-    fn domain(fd: RawFd) -> Result<libc::c_int, String> {
-        option(fd, libc::SO_DOMAIN)
-    }
-    /// Darwin has no `SO_DOMAIN`; a socket's own address carries its family.
-    #[cfg(target_os = "macos")]
-    fn domain(fd: RawFd) -> Result<libc::c_int, String> {
-        // SAFETY: all-zero bytes are a valid `sockaddr_storage`.
-        let mut address: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let mut length = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-        // SAFETY: the buffer is writable and `length` bytes long; an invalid
-        // `fd` only makes the call fail.
-        if unsafe { libc::getsockname(fd, (&raw mut address).cast(), &mut length) } != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
-        Ok(libc::c_int::from(address.ss_family))
-    }
-    if domain(fd)? != libc::AF_UNIX || option(fd, libc::SO_TYPE)? != libc::SOCK_STREAM {
-        return Err("Retained helper control must be a connected Unix stream socket".into());
-    }
-    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    let mut length = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
-    if unsafe { libc::getpeername(fd, (&raw mut address).cast(), &mut length) } != 0 {
-        return Err("Retained helper control socket is not connected".into());
-    }
-    Ok(())
 }
 /// The executable a retained helper runs: this daemon itself, except in tests.
 /// A test binary is no daemon, so it needs the same-head `cagentsd` the gate

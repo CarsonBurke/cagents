@@ -37,6 +37,8 @@ use crate::chat::DeliveryKey;
 pub use delivery::Deliveries;
 mod execution;
 mod handle;
+#[cfg(target_os = "linux")]
+mod provider_exec;
 pub use handle::CompactionOwner;
 pub use handle::Handle;
 pub use handle::ReadFailure;
@@ -2594,14 +2596,7 @@ fn spawn_provider(
             spec.environment
                 .iter()
                 .filter(|(name, _)| !crate::agent::is_session_variable(name)),
-        )
-        .stdin(if pipes { Stdio::piped() } else { Stdio::null() })
-        .stdout(if pipes { Stdio::piped() } else { Stdio::null() })
-        .stderr(if pipes { Stdio::piped() } else { Stdio::null() })
-        .process_group(0);
-    #[cfg(target_os = "linux")]
-    process.current_dir(&spec.working_directory);
-    crate::descriptor_limit::inherit(&mut process);
+        );
     let original = spec
         .execution
         .as_ref()
@@ -2629,12 +2624,18 @@ fn spawn_provider(
             )
         }
     };
-    {
+    let configure = |command: &mut Process| {
+        command
+            .stdin(if pipes { Stdio::piped() } else { Stdio::null() })
+            .stdout(if pipes { Stdio::piped() } else { Stdio::null() })
+            .stderr(if pipes { Stdio::piped() } else { Stdio::null() })
+            .process_group(0);
+        crate::descriptor_limit::inherit(command);
         let directory = directory.clone();
         // SAFETY: fchdir is async-signal-safe; the captured File remains open
         // across fork until the provider execs.
         unsafe {
-            process.pre_exec(move || {
+            command.pre_exec(move || {
                 if libc::fchdir(directory.as_raw_fd()) == 0 {
                     Ok(())
                 } else {
@@ -2642,7 +2643,7 @@ fn spawn_provider(
                 }
             });
         }
-    }
+    };
     let _account =
         crate::account::registry::authorize_command(&process).map_err(|e| e.to_string())?;
     if stop.load(Ordering::Acquire) {
@@ -2666,19 +2667,41 @@ fn spawn_provider(
     // registration keeps the provider's status for its ChildGuard.
     let failure = |e| format!("Cannot start {}: {e}", spec.program);
     #[cfg(target_os = "linux")]
-    let (child, registration) =
-        crate::daemon::adopted_orphans::spawn_owned(&mut process).map_err(failure)?;
+    let isolate = |error| format!("Cannot isolate hosted provider {}: {error}", spec.program);
+    #[cfg(target_os = "linux")]
+    let (child, registration, gate) =
+        match crate::daemon::process_scope::HostedScope::for_launch().map_err(isolate)? {
+            Some(scope) => {
+                let (child, registration, gate) =
+                    provider_exec::ExecGate::spawn(configure).map_err(failure)?;
+                (child, registration, Some((scope, gate)))
+            }
+            None => {
+                configure(&mut process);
+                let (child, registration) =
+                    crate::daemon::adopted_orphans::spawn_owned(&mut process).map_err(failure)?;
+                (child, registration, None)
+            }
+        };
     #[cfg(target_os = "macos")]
-    let (child, registration, descendants) = if crate::daemon::adopted_orphans::sweeping() {
-        let (child, registration, tracker) =
-            crate::daemon::adopted_orphans::spawn_tracked(process).map_err(failure)?;
-        (child, registration, Some(tracker))
-    } else {
-        let (child, registration) =
-            crate::daemon::adopted_orphans::spawn_owned(&mut process).map_err(failure)?;
-        (child, registration, None)
+    let (child, registration, descendants) = {
+        drop(wake);
+        configure(&mut process);
+        if crate::daemon::adopted_orphans::sweeping() {
+            let (child, registration, tracker) =
+                crate::daemon::adopted_orphans::spawn_tracked(process).map_err(failure)?;
+            (child, registration, Some(tracker))
+        } else {
+            let (child, registration) =
+                crate::daemon::adopted_orphans::spawn_owned(&mut process).map_err(failure)?;
+            (child, registration, None)
+        }
     };
-    if let Some(temporary) = &mut temp {
+    #[cfg(target_os = "linux")]
+    let execed = gate.is_none();
+    #[cfg(target_os = "macos")]
+    let execed = true;
+    if execed && let Some(temporary) = &mut temp {
         temporary.launched();
     }
     let mut child = ChildGuard::new(child, registration)
@@ -2690,17 +2713,27 @@ fn spawn_provider(
     }
     child.directory = Some(directory);
     child._temp = temp;
-    // Scope enrollment happens before this child is handed to the actor and
-    // therefore before any prompt/tool request. Keep the original Child, pipes,
-    // process group and account lease: systemd only relocates its cgroup.
-    match crate::daemon::process_scope::enroll_provider(child.child.id(), wake) {
-        Ok(scope) => child.scope = scope,
-        Err(error) => {
-            tracing::warn!(%error, provider = %spec.program, "provider scope isolation unavailable; using existing launch fallback");
+    #[cfg(target_os = "linux")]
+    if let Some((scope, gate)) = gate {
+        let pid = child.child.id();
+        let (membership, scope) = scope.enroll_divided(pid).map_err(isolate)?;
+        child.scope = scope;
+        if stop.load(Ordering::Acquire) {
+            return Err("Provider startup was cancelled before exec".into());
+        }
+        if let Some(temporary) = &mut child._temp {
+            temporary.launched();
+        }
+        child.stop_detached = true;
+        gate.release(&process, membership)
+            .map_err(|error| format!("Cannot start {}: {error}", spec.program))?;
+        child.stop_detached = false;
+        if let Some(scope) = &mut child.scope
+            && let Err(error) = scope.keep_commands_apart(pid, Vec::new(), wake)
+        {
+            tracing::warn!(%error, pid, "cannot monitor provider command cgroups");
         }
     }
-    crate::daemon::process_scope::warn_if_shared(child.child.id(), child.child.id());
-    crate::daemon::process_scope::warn_if_bootstrap_shared(child.child.id());
     Ok(Some(child))
 }
 

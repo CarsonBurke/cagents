@@ -31,12 +31,12 @@ fn a_late_resident_at_the_same_revision_cannot_erase_a_confirmed_turn() {
 }
 
 #[test]
-fn rejected_scope_request_still_starts_and_retires_a_real_retained_server() {
+fn required_scope_refusal_blocks_launch_and_unavailable_scope_allows_startup() {
     #[cfg(target_os = "linux")]
     if crate::retained_fixture::run_isolated() {
         return;
     }
-    const CHILD: &str = "CAGENTS_RETAINED_SCOPE_FALLBACK_TEST";
+    const CHILD: &str = "CAGENTS_RETAINED_SCOPE_POLICY_TEST";
     if std::env::var_os(CHILD).is_none() {
         let root = tempfile::tempdir_in("/var/tmp").unwrap();
         let test = thread::current().name().unwrap().to_owned();
@@ -138,13 +138,18 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
         );
         Err(error)
     };
-    let error = Server::start_after_scope_enrollment(startup(0), &control, reject, || {})
+    let error = Server::start(startup(0), &control, reject, || {})
         .err()
         .unwrap();
     assert!(error.contains("Incompatible retained Claude actor launch"));
-    assert!(!marker.exists(), "required startup failures remain fatal");
-    let server =
-        Server::start_after_scope_enrollment(startup(PROTOCOL), &control, reject, || {}).unwrap();
+    let error = Server::start(startup(PROTOCOL), &control, reject, || {
+        panic!("a required enrollment failure must prevent provider creation")
+    })
+    .err()
+    .unwrap();
+    assert!(error.contains("Cannot isolate hosted provider: user scope request failed"));
+    assert!(!marker.exists());
+    let server = Server::start(startup(PROTOCOL), &control, || Ok(()), || {}).unwrap();
     let socket = server.socket.clone();
     let record = server.identity.record.clone();
     // A helper without a mailbox key leaves inline recognition to its daemon.
@@ -329,7 +334,7 @@ while IFS= read -r frame; do :; done
         provider_directory_observed: false,
         recovery_environment: BTreeMap::new(),
     };
-    let server = Server::start_after_scope_enrollment(startup, &control, || Ok(()), || {}).unwrap();
+    let server = Server::start(startup, &control, || Ok(()), || {}).unwrap();
     let provider = server.identity.record.root.clone();
     let mut parent = Some(parent);
     let (serving, serving_thread) = std::sync::mpsc::channel();
@@ -1109,12 +1114,12 @@ exec /bin/sleep 60
 fn helper_control_rejects_regular_files_and_unconnected_listeners() {
     let root = tempfile::tempdir_in("/var/tmp").unwrap();
     let file = File::create(root.path().join("ordinary-file")).unwrap();
-    assert!(validate_control_descriptor(file.as_raw_fd()).is_err());
+    assert!(crate::descriptor::validate_connected_unix_stream(file.as_raw_fd()).is_err());
     let listener = crate::descriptor::bind(root.path().join("listener.sock")).unwrap();
-    assert!(validate_control_descriptor(listener.as_raw_fd()).is_err());
+    assert!(crate::descriptor::validate_connected_unix_stream(listener.as_raw_fd()).is_err());
     let (client, server) = UnixStream::pair().unwrap();
-    assert!(validate_control_descriptor(client.as_raw_fd()).is_ok());
-    assert!(validate_control_descriptor(server.as_raw_fd()).is_ok());
+    assert!(crate::descriptor::validate_connected_unix_stream(client.as_raw_fd()).is_ok());
+    assert!(crate::descriptor::validate_connected_unix_stream(server.as_raw_fd()).is_ok());
 }
 #[cfg(target_os = "linux")] // Beneath a private subreaper, which only Linux has.
 #[test]
