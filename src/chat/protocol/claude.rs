@@ -1869,6 +1869,21 @@ impl Claude {
                 }
             })
         }) else {
+            // The live call was already published. Update its stored output
+            // even when the adapter could not keep a copy of the call.
+            if let Some(tool) = self
+                .tools
+                .get_mut(&call)
+                .filter(|tool| tool.kind == ToolKind::Skill)
+                && let Some(status) = tool.status
+            {
+                // A failed spill read can recover, but its body predates the
+                // instructions and must never replace the transcript output.
+                let stale = std::mem::replace(&mut tool.body, Body::Unavailable);
+                self.tool_bodies.remove(stale);
+                self.loaded_skills.insert(call.clone());
+                step.events.push(call.settlement(status, None, Some(body)));
+            }
             return;
         };
         let ItemContent::Tool { name, output, .. } = &mut item.content else {

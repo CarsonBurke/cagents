@@ -17334,6 +17334,69 @@ fn a_full_spill_keeps_skill_instructions_through_replayed_call_and_ack() {
 }
 
 #[test]
+fn a_full_spill_keeps_skill_instructions_when_the_call_body_is_unavailable() {
+    skill_load_survives_unavailable_call(false);
+}
+
+#[test]
+fn an_unreadable_spill_keeps_skill_instructions_and_retires_the_old_call_body() {
+    skill_load_survives_unavailable_call(true);
+}
+
+fn skill_load_survives_unavailable_call(spill_read_fails: bool) {
+    let mut adapter = Claude::default();
+    if !spill_read_fails {
+        adapter.tool_bodies.exhaust_spill();
+    }
+    let filler_overhead = size_of::<Item>() + "filler".len() + "Read".len();
+    adapter.tool(
+        None,
+        &Item {
+            id: "filler".into(),
+            role: Role::Assistant,
+            started_at: None,
+            at: None,
+            content: ItemContent::Tool {
+                name: "Read".into(),
+                input: String::new(),
+                output: "x".repeat(tool_bodies::RESIDENT_BYTES - filler_overhead),
+                status: ToolStatus::Succeeded,
+            },
+        },
+    );
+    let call = json!({"type":"assistant","uuid":"call","message":{"content":[{"type":"tool_use","id":"skill","name":"Skill","input":{"skill":"release-notes"}}]}});
+    let opened = adapter.receive(call.clone()).unwrap();
+    assert!(opened.events.iter().any(|event| matches!(
+        event,
+        Event::Item(Item { id, content: ItemContent::Tool { name, .. }, .. })
+            if id == "skill" && name == "Skill"
+    )));
+    let key = ScopedId::new(None, "skill");
+    if spill_read_fails {
+        assert!(matches!(adapter.tools[&key].body, Body::Spilled(_)));
+        adapter.tool_bodies.truncate_spill();
+    } else {
+        assert!(matches!(adapter.tools[&key].body, Body::Unavailable));
+    }
+
+    let instructions = adapter.receive(json!({"type":"user","uuid":"instructions","isSynthetic":true,"message":{"content":[{"type":"text","text":SKILL_BODY}]}})).unwrap();
+    assert!(instructions.events.iter().any(|event| matches!(
+        event,
+        Event::ToolSettlement { parent: None, id, status: ToolStatus::Running, output: Some(output), .. }
+            if id == "skill" && output == SKILL_BODY
+    )));
+    assert!(matches!(adapter.tools[&key].body, Body::Unavailable));
+
+    adapter.receive(call).unwrap();
+    let ack = adapter.receive(json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"skill","content":"Launching skill: release-notes"}]}})).unwrap();
+    assert!(ack.events.iter().any(|event| matches!(
+        event,
+        Event::ToolSettlement { parent: None, id, status: ToolStatus::Succeeded, output: None, .. }
+            if id == "skill"
+    )));
+}
+
+#[test]
 fn a_full_spill_preserves_fresh_output_and_agent_launch_receipts() {
     let mut adapter = Claude::default();
     adapter.tool_bodies.exhaust_spill();
