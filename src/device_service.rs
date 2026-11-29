@@ -930,6 +930,9 @@ fn create_worktree_command(
 const DEVICE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(feature = "host")]
+const REMOVED_WORKTREE_HEADS: &str = "refs/cagents/removed-worktree-heads/";
+
+#[cfg(feature = "host")]
 fn git_command(root: &std::path::Path) -> crate::process::CommandSpec {
     crate::process::CommandSpec::new("git")
         .cwd(root)
@@ -973,7 +976,7 @@ fn managed_worktree_path(root: &std::path::Path, name: &str) -> Result<PathBuf, 
 fn check_removable_worktree(
     root: &std::path::Path,
     destination: &std::path::Path,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     use crate::process::CancellationToken;
     crate::secure_file::reject_symlink_components(destination)
         .map_err(|error| error.to_string())?;
@@ -1027,7 +1030,11 @@ fn check_removable_worktree(
                 .into(),
         );
     }
-    Ok(())
+    Ok(if record.detached {
+        record.head_oid.clone()
+    } else {
+        None
+    })
 }
 
 /// The checkout and administrative directory inspected before any session
@@ -1138,18 +1145,45 @@ impl PreparedWorktreeRemoval {
         // still update detached HEAD, which Git's own clean-worktree check
         // would not protect. Fence that ref before counting unique commits.
         let mut head = self.lock_head()?;
-        check_removable_worktree(&self.root, path)?;
+        let detached_head = check_removable_worktree(&self.root, path)?;
+        let time_left = || deadline.saturating_duration_since(std::time::Instant::now());
+        let too_late = "The worktree removal took too long to start. Retry to remove it.";
+        let cancellation = CancellationToken::new();
+        let run = |command: crate::process::CommandSpec| {
+            SystemProcessExecutor
+                .execute(&command, &cancellation)
+                .and_then(|output| output.require_success(&command.program))
+                .map_err(|error| error.reported_detail())
+        };
+        if let Some(oid) = detached_head {
+            self.ensure_current()?;
+            head.check()?;
+            let budget = time_left().saturating_sub(DEVICE_GIT_TIMEOUT);
+            if budget.is_zero() {
+                return Err(too_late.into());
+            }
+            // The HEAD lock protects the tip, but the branch or tag that
+            // retains it can disappear at any point. Keep one recovery ref
+            // per tip outside the worktree's own administrative directory.
+            let reference = format!("{REMOVED_WORKTREE_HEADS}{oid}");
+            run(git_command(&self.root)
+                .args([
+                    "update-ref",
+                    "--no-deref",
+                    "-m",
+                    "cagents: retain detached worktree HEAD before removal",
+                    &reference,
+                    &oid,
+                ])
+                .timeout(budget.min(DEVICE_GIT_TIMEOUT)))?;
+        }
         check_occupancy()?;
         self.ensure_current()?;
         head.check()?;
-        if deadline.saturating_duration_since(std::time::Instant::now()) < DEVICE_GIT_TIMEOUT {
-            return Err("The worktree removal took too long to start. Retry to remove it.".into());
+        if time_left() < DEVICE_GIT_TIMEOUT {
+            return Err(too_late.into());
         }
-        let command = remove_worktree_command(&self.root, path);
-        let output = SystemProcessExecutor
-            .execute(&command, &CancellationToken::new())
-            .and_then(|output| output.require_success(&command.program))
-            .map_err(|error| error.reported_detail())?;
+        let output = run(remove_worktree_command(&self.root, path))?;
         head.retired_with_directory();
         String::from_utf8(output.stdout)
             .map(Reply::Text)
@@ -2244,6 +2278,35 @@ mod tests {
                 })
                 .unwrap();
             assert!(!checkout.exists());
+
+            git_output(root, &["worktree", "add", "--detach", ".worktrees/feature"]);
+            git_output(
+                &checkout,
+                &["commit", "--allow-empty", "-m", "detached tip"],
+            );
+            let tip = git_output(&checkout, &["rev-parse", "HEAD"]);
+            let oid = std::str::from_utf8(&tip).unwrap().trim_end();
+            git_output(root, &["branch", "holds-detached-tip", oid]);
+
+            PreparedWorktreeRemoval::prepare(root.into(), "feature")
+                .unwrap()
+                .remove(Instant::now() + Duration::from_secs(60), || {
+                    // Git in a different checkout can delete the last branch
+                    // after the reachability check, even with HEAD locked.
+                    git_output(root, &["branch", "-D", "holds-detached-tip"]);
+                    assert_eq!(git_output(&checkout, &["rev-parse", "HEAD"]), tip);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!checkout.exists());
+            assert_eq!(
+                git_output(
+                    root,
+                    &["rev-parse", &format!("{REMOVED_WORKTREE_HEADS}{oid}")]
+                ),
+                tip,
+                "{format}: detached tip must be reachable from a shared ref"
+            );
         }
     }
 
