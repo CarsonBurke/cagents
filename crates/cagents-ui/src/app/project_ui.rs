@@ -3161,25 +3161,68 @@ fn delete_worktree_with(
         })
         .ok();
     close_sessions(target)?;
-    // An agent in the worktree may have committed before its session closed.
-    // Preserve the detached tip approved by the final reachability check.
-    if let Some(record) = service
-        .list_worktrees(&target.repository, &cancellation)
-        .map_err(|error| error.to_string())?
-        .iter()
-        .find(|record| record.id == id)
-    {
-        service.refuse_losing_detached_commits(&target.repository, record, &cancellation)?;
-        if record.detached
-            && let Some(head) = record.head_oid.as_deref()
-        {
-            service.preserve_detached_removal_head(
-                &target.repository,
-                head,
-                Duration::from_secs(30),
-                &cancellation,
-            )?;
+    let current = || {
+        service
+            .list_worktrees(&target.repository, &cancellation)
+            .map(|records| {
+                records
+                    .into_iter()
+                    .find(|record| record.id == id && record.path == target.path)
+            })
+            .map_err(|error| error.to_string())
+    };
+    let Some(mut record) = current()? else {
+        return Ok(removed);
+    };
+    let changed = "The worktree changed before it could be removed. Refresh and retry.";
+    // A checkout can acquire more detached work while its sessions close.
+    // Capture the final tip under the same Git ref lock as device removal.
+    let admin = if record.detached {
+        match target.path.symlink_metadata() {
+            Ok(_) => {
+                let path = service
+                    .git_dir(&target.path, &cancellation)
+                    .map_err(|error| error.to_string())?;
+                Some(cagents::fs_safety::Root::open(&path).map_err(|error| error.to_string())?)
+            }
+            // Git can still retire the registration of a missing directory.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error.to_string()),
         }
+    } else {
+        None
+    };
+    let mut head = admin
+        .as_ref()
+        .map(|admin| service.lock_worktree_head(&target.path, admin, &cancellation))
+        .transpose()?;
+    if head.is_some() {
+        record = current()?.ok_or(changed)?;
+    }
+    service.refuse_losing_detached_commits(&target.repository, &record, &cancellation)?;
+    if record.detached
+        && let Some(oid) = record.head_oid.as_deref()
+    {
+        service.preserve_detached_removal_head(
+            &target.repository,
+            oid,
+            Duration::from_secs(30),
+            &cancellation,
+        )?;
+    }
+    if let Some((head, admin)) = head.as_ref().zip(admin.as_ref()) {
+        if service
+            .git_dir(&target.path, &cancellation)
+            .map_err(|error| error.to_string())?
+            != admin.path()
+        {
+            return Err(changed.into());
+        }
+        head.check()?;
+    } else if record.detached
+        && !matches!(target.path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(changed.into());
     }
     // Confirmation authorizes discarding this worktree's changes. Git owns
     // directory removal and still refuses locked worktrees with one --force.
@@ -3187,6 +3230,11 @@ fn delete_worktree_with(
     let result = SystemProcessExecutor
         .execute(&command, &cancellation)
         .and_then(|output| output.require_success(&command.program));
+    if result.is_ok()
+        && let Some(head) = &mut head
+    {
+        head.retired_with_directory();
+    }
     if let Err(error) = result {
         // A timeout may happen after removal. Reconcile before saying it failed.
         // Git's own account is what the row and the notice report: a bare
@@ -6288,6 +6336,7 @@ pub(in crate::app) mod tests {
 
         struct DeleteRetainingBranch {
             repository: PathBuf,
+            checkout: PathBuf,
             reachability_checks: AtomicUsize,
         }
 
@@ -6306,6 +6355,27 @@ pub(in crate::app) mod tests {
                 {
                     assert_eq!(output.stdout, b"0\n");
                     git(&self.repository, &["branch", "-D", "retaining-branch"]);
+                    let attempted = std::process::Command::new("git")
+                        .arg("-C")
+                        .arg(&self.checkout)
+                        .args([
+                            "-c",
+                            "user.name=Fixture",
+                            "-c",
+                            "user.email=fixture@example.invalid",
+                            "commit",
+                            "--allow-empty",
+                            "-m",
+                            "concurrent work",
+                        ])
+                        .output()
+                        .unwrap();
+                    assert!(!attempted.status.success());
+                    let error = String::from_utf8_lossy(&attempted.stderr);
+                    assert!(
+                        error.contains("HEAD.lock") || error.contains("tables.list.lock"),
+                        "{error}"
+                    );
                 }
                 Ok(output)
             }
@@ -6325,6 +6395,7 @@ pub(in crate::app) mod tests {
         let cancellation = CancellationToken::default();
         let executor = Arc::new(DeleteRetainingBranch {
             repository: repository.clone(),
+            checkout: detached.clone(),
             reachability_checks: AtomicUsize::new(0),
         });
         let service = RepositoryService::new("git", Arc::clone(&executor));

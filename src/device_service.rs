@@ -1106,24 +1106,6 @@ impl PreparedWorktreeRemoval {
         Err(WORKTREE_CHANGED.into())
     }
 
-    fn lock_head(&self) -> Result<crate::repository::GitFileLock, String> {
-        use crate::repository::{CancellationToken, GitFileLock, RepositoryService};
-        use std::{ffi::OsStr, path::Path};
-
-        self.ensure_directories_current()?;
-        if RepositoryService::system("git")
-            .uses_files_ref_storage(self.checkout.path(), &CancellationToken::new())
-            .map_err(|error| error.to_string())?
-        {
-            return GitFileLock::acquire_beneath(&self.admin, OsStr::new("HEAD"));
-        }
-        // The linked worktree's reftable stack owns its HEAD. Its HEAD file
-        // is only a placeholder and Git writers lock the stack list instead.
-        let stack = crate::fs_safety::open_directory_beneath(&self.admin, Path::new("reftable"))
-            .map_err(|error| error.to_string())?;
-        GitFileLock::acquire_beneath(&stack, OsStr::new("tables.list"))
-    }
-
     /// The caller retains the daemon's worktree reservation through this call.
     pub fn remove(
         self,
@@ -1141,11 +1123,14 @@ impl PreparedWorktreeRemoval {
         // The device locks serialize its requests. Git in another shell can
         // still update detached HEAD, which Git's own clean-worktree check
         // would not protect. Fence that ref before counting unique commits.
-        let mut head = self.lock_head()?;
+        use crate::repository::RepositoryService;
+        self.ensure_directories_current()?;
+        let cancellation = CancellationToken::new();
+        let service = RepositoryService::system("git");
+        let mut head = service.lock_worktree_head(path, &self.admin, &cancellation)?;
         let detached_head = check_removable_worktree(&self.root, path)?;
         let time_left = || deadline.saturating_duration_since(std::time::Instant::now());
         let too_late = "The worktree removal took too long to start. Retry to remove it.";
-        let cancellation = CancellationToken::new();
         let run = |command: crate::process::CommandSpec| {
             SystemProcessExecutor
                 .execute(&command, &cancellation)
@@ -1159,7 +1144,7 @@ impl PreparedWorktreeRemoval {
             if budget.is_zero() {
                 return Err(too_late.into());
             }
-            crate::repository::RepositoryService::system("git").preserve_detached_removal_head(
+            service.preserve_detached_removal_head(
                 &self.root,
                 &oid,
                 budget.min(DEVICE_GIT_TIMEOUT),

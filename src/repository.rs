@@ -4387,6 +4387,28 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
     }
 
+    /// Hold the checkout's HEAD writer lock through the final removal check.
+    pub fn lock_worktree_head(
+        &self,
+        worktree: &Path,
+        admin: &fs_safety::Root,
+        cancellation: &CancellationToken,
+    ) -> Result<WorktreeHeadLock, String> {
+        let lock = if self
+            .uses_files_ref_storage(worktree, cancellation)
+            .map_err(|error| error.to_string())?
+        {
+            GitFileLock::acquire_beneath(admin, OsStr::new("HEAD"))?
+        } else {
+            // The linked worktree's reftable stack owns its HEAD. Git locks
+            // the stack list, while the HEAD file is only a placeholder.
+            let stack = fs_safety::open_directory_beneath(admin, Path::new("reftable"))
+                .map_err(|error| error.to_string())?;
+            GitFileLock::acquire_beneath(&stack, OsStr::new("tables.list"))?
+        };
+        Ok(WorktreeHeadLock(lock))
+    }
+
     /// The last branch or tag can disappear after the removal preflight.
     /// Keep the approved detached tip outside the checkout's administration.
     pub fn preserve_detached_removal_head(
@@ -8345,6 +8367,20 @@ fn pathspec_arguments<'a>(
     arguments
 }
 
+/// A cooperative lock for the linked checkout's HEAD.
+pub struct WorktreeHeadLock(GitFileLock);
+
+impl WorktreeHeadLock {
+    pub fn check(&self) -> Result<(), String> {
+        self.0.check()
+    }
+
+    /// Successful removal already took the containing directory.
+    pub fn retired_with_directory(&mut self) {
+        self.0.active = false;
+    }
+}
+
 /// A cooperative Git index guard. Git writers respect `index.lock`; clients
 /// that deliberately replace another writer's lock violate that protocol.
 /// Never publish index bytes or remove a foreign/stale lock. A crash leaves
@@ -8358,12 +8394,6 @@ pub(crate) struct GitFileLock {
 }
 
 impl GitFileLock {
-    /// Git removed the containing administrative directory itself.
-    #[cfg(feature = "host")]
-    pub(crate) fn retired_with_directory(&mut self) {
-        self.active = false;
-    }
-
     #[cfg(any(test, feature = "host"))]
     pub(crate) fn acquire(index: &Path) -> Result<Self, String> {
         if !index.is_absolute() {
