@@ -99,20 +99,43 @@ function wrap(text, width, limit) {
     if (current) lines.push(current);
     if (lines.length <= limit) return lines;
     const kept = lines.slice(0, limit);
-    kept[limit - 1] = `${clip(kept[limit - 1], width - 1)}…`;
+    // Make room for the ellipsis by dropping whole words where possible.
+    let last = kept[limit - 1];
+    while (last.length > width - 1 && last.includes(' ')) last = last.slice(0, last.lastIndexOf(' '));
+    kept[limit - 1] = `${last.slice(0, width - 1)}…`;
     return kept;
 }
 
-// The working directory as the banner shows it: inside the fixture, its root
-// reads as ~, so captures never show the host's home directory.
+// The working directory as the banner shows it. Inside a fixture, its root
+// stands in for ~ (a made-up home, not the fixture's HOME), so a capture reads
+// like ~/projects/acme-api. Elsewhere a path under HOME is shown from ~, and
+// any other path by its last component, so the host's home never appears.
 function shownDirectory(directory) {
+    const relative = (root) => {
+        const inside = path.relative(root, directory);
+        return inside ? `~/${inside}` : '~';
+    };
     for (let current = directory; ; current = path.dirname(current)) {
-        if (fs.existsSync(path.join(current, '.cagents-fixture-root'))) {
-            const inside = path.relative(current, directory);
-            return inside ? `~/${inside}` : '~';
+        try {
+            if (fs.lstatSync(path.join(current, '.cagents-fixture-root')).isFile()) return relative(current);
+        } catch {
+            // No marker at this level.
         }
-        if (path.dirname(current) === current) return directory;
+        if (path.dirname(current) === current) break;
     }
+    const home = process.env.HOME;
+    if (home && (directory === home || directory.startsWith(`${home}${path.sep}`))) return relative(home);
+    return path.basename(directory) || directory;
+}
+
+// A turn's text as the recap shows it: prose only. A code block is dropped,
+// ending the sentence that introduced it, and inline code loses its backticks
+// as Claude Code renders it.
+function recapText(text) {
+    return text
+        .replace(/:?\s*```[\s\S]*?(?:```|$)\s*/g, (block) => (block.startsWith(':') ? '. ' : ' '))
+        .replace(/`([^`\n]+)`/g, '$1')
+        .trim();
 }
 
 function transcriptPath(id) {
@@ -200,16 +223,15 @@ function banner() {
 function describe() {
     const messages = readTranscript(transcriptPath(session));
     if (messages === null) {
-        out(`${dim('Conversation')} ${session}\n`);
-        out(`${dim('No messages yet; its transcript is written with the first one.')}\n\n`);
+        out(`${dim('New conversation')}\n\n`);
         return;
     }
     out(`${dim('Resumed conversation')}\n\n`);
     const width = columns() - 2;
     for (const message of messages.slice(-4)) {
         const mark = message.role === 'user' ? '>' : accent('●');
-        // The recap is prose; a fenced block flattened into it reads as noise.
-        const prose = message.text.replace(/```[\s\S]*?(?:```|$)/g, ' ');
+        const prose = recapText(message.text);
+        if (!prose) continue;
         const [first, ...rest] = wrap(prose, width, 6);
         out(`${mark} ${first}\n${rest.map((line) => `  ${line}\n`).join('')}\n`);
     }
@@ -244,8 +266,7 @@ function submit(text) {
         publish();
         out('\x1b[2J\x1b[H');
         banner();
-        out(`${dim('Cleared. New conversation')} ${session}\n`);
-        out(`${dim('No messages yet; its transcript is written with the first one.')}\n\n`);
+        out(`${dim('Cleared. New conversation')}\n\n`);
         prompt();
         return;
     }
@@ -301,7 +322,7 @@ function drawPicker() {
         const pointer = index === selected ? accent('❯') : ' ';
         const title = index === selected ? bold(clip(choice.title, width)) : clip(choice.title, width);
         out(`${pointer} ${title}\n`);
-        out(`  ${dim(`${choice.count} messages · ${choice.id}`)}\n\n`);
+        out(`  ${dim(`${choice.count} messages`)}\n\n`);
     });
     out(dim('↑/↓ to select · Enter to resume · Esc to start a new conversation'));
 }
