@@ -356,7 +356,9 @@ fn load_with_request(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, String>,
 ) -> Loaded {
-    load_fit_with_request(item, origin, Fit::Full, DecodeAdmission::Defer, request)
+    // These fixtures assert the result after decoding, as the viewer does.
+    // Other tests in this process can temporarily hold the shared decoder.
+    load_fit_with_request(item, origin, Fit::Full, DecodeAdmission::Wait, request)
 }
 fn load_fit_with_request(
     item: &chat::Item,
@@ -621,7 +623,7 @@ pub(super) fn managed_thumbnail(reference: &chat::ImageReference) -> Loaded {
 
 #[cfg(test)]
 fn bytes_handle(bytes: Vec<u8>) -> Option<iced::widget::image::Handle> {
-    match bounded_handle(bytes, budget()) {
+    match bounded_handle(bytes, &Budget::new(ENCODED_BUDGET, PIXEL_BUDGET)) {
         Loaded::Ready(handle) => Some(handle),
         _ => None,
     }
@@ -760,8 +762,12 @@ pub(super) fn validate_attachment(
 }
 
 pub(super) fn thumbnail(path: &Path) -> Loaded {
+    thumbnail_with_budget(path, budget())
+}
+
+fn thumbnail_with_budget(path: &Path, budget: &Budget) -> Loaded {
     read_file(path).map_or(Loaded::Unavailable, |bytes| {
-        bounded_handle_size(bytes, budget(), Some(128))
+        bounded_handle_size(bytes, budget, Some(128))
     })
 }
 
@@ -2425,7 +2431,7 @@ mod tests {
             &path,
             &origin,
             Fit::Full,
-            DecodeAdmission::Defer,
+            DecodeAdmission::Wait,
             |operation| {
                 assert!(
                     matches!(operation, crate::device_service::Operation::ReadImage { root, path: sent }
@@ -2497,7 +2503,7 @@ mod tests {
                 &image_item("../image.png".into()),
                 &origin,
                 Fit::Full,
-                DecodeAdmission::Defer
+                DecodeAdmission::Wait
             ),
             Loaded::Ready(_)
         ));
@@ -2507,7 +2513,7 @@ mod tests {
                     &image_item(path.into()),
                     &origin,
                     Fit::Full,
-                    DecodeAdmission::Defer
+                    DecodeAdmission::Wait
                 ),
                 Loaded::Failed(_)
             ));
@@ -2778,8 +2784,9 @@ mod tests {
         let filename = std::ffi::OsString::from("image-雪.png");
         let path = directory.path().join(filename);
         std::fs::write(&path, png()).unwrap();
+        let budget = Budget::new(ENCODED_BUDGET, PIXEL_BUDGET);
         assert!(matches!(
-            thumbnail(&path),
+            thumbnail_with_budget(&path, &budget),
             Loaded::Ready(iced::widget::image::Handle::Rgba {
                 width: 1,
                 height: 1,
