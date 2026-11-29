@@ -1847,6 +1847,11 @@ offer is made once per update: what was resumed or dismissed is kept in the
 record every window shares, `update-resume.sqlite3` in the data directory,
 until the next `start` restores the seed.
 
+Use `rewritten-shots` to check how the offer handles Claude rewriting saved
+prompts. The CI conversation continues before Claude rewrites its stopped
+prompt. The Settings conversation only rewrites an older prompt. The offer
+should include Settings and omit CI.
+
 ## A refused shared-view seed
 
 [`seed-refusal-scene.sh`](../tests/fixtures/seed-refusal-scene.sh) creates an

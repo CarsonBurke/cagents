@@ -16,11 +16,13 @@
 #
 #   continued-shots  same as shots, with the CI conversation continued in
 #                    provider history before the window reads the update.
+#   rewritten-shots  adds a rewritten stopped prompt after the new CI input
+#                    and a rewritten older prompt in the Settings history.
 #
 # A session's start reopens the seeded conversations under new ids, which the
 # update names, so the update is recorded within the session that shows it.
 set -euo pipefail
-scene=${1:?usage: update-resume-scene.sh prepare|shots|continued-shots}
+scene=${1:?usage: update-resume-scene.sh prepare|shots|continued-shots|rewritten-shots}
 fx=$(evidence env sh -c 'printf %s "$CAGENTS_EVIDENCE_FIXTURE"' | tail -1)
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "$fx/home"
@@ -75,7 +77,8 @@ in_flight = [
     {'id': ids['notes'], 'label': 'Draft the release notes', 'fate': 'continued',
      'tasks': [task('toolu_notes', 'subagent', 'Collect merged PRs')]},
 ]
-if sys.argv[2] == 'continued-shots':
+scene = sys.argv[2]
+if scene in ('continued-shots', 'rewritten-shots'):
     # Append what an external Claude CLI turn leaves in provider history.
     # The resident actor is deliberately left holding its older transcript.
     config = Path(os.environ['CLAUDE_CONFIG_DIR']).resolve()
@@ -109,6 +112,21 @@ if sys.argv[2] == 'continued-shots':
             'parentUuid': tail['uuid'], 'cwd': previous['cwd'],
             'message': {'role': 'user', 'content': 'Check the release branch again.'},
         }) + '\n')
+        if scene == 'rewritten-shots':
+            stream.write(json.dumps(dict(previous, parentUuid=new_turn)) + '\n')
+    if scene == 'rewritten-shots':
+        # The Settings chat has no new input. Its older prompt is carried
+        # forward with its UUID while the resident actor still holds its
+        # original transcript.
+        path, stopped, tail = matches[2]
+        rows = path.read_text().splitlines(keepends=True)
+        first = next(index for index, line in enumerate(rows) if json.loads(line) == stopped)
+        older_turn = str(uuid.uuid5(uuid.UUID(stopped['sessionId']), 'an earlier question'))
+        older = dict(stopped, uuid=older_turn,
+                     message={'role': 'user', 'content': 'Check the legacy schema.'})
+        rows.insert(first, json.dumps(older) + '\n')
+        rows.append(json.dumps(dict(older, parentUuid=tail['uuid'])) + '\n')
+        path.write_text(''.join(rows))
 job = {
     'id': 'fixture-update-review',
     'version': '0.0.0-fixture',
@@ -142,7 +160,7 @@ prepare)
     spawn --name notes --prompt 'Draft the release notes.'
     sleep 5
     ;;
-shots|continued-shots)
+shots|continued-shots|rewritten-shots)
     record_update
     # Only this private native app receives a regular window-close request.
     evidence nested niri msg action close-window >/dev/null
@@ -153,7 +171,12 @@ shots|continued-shots)
     sleep 3
     evidence drive click "$channel_title"
     sleep 3
-    shot update-resume-offer
+    if [ "$scene" = rewritten-shots ]; then
+        shot rewritten-claude-inputs
+        evidence drive observe
+    else
+        shot update-resume-offer
+    fi
     if [ "$scene" = shots ] && evidence drive observe 2>/dev/null | grep -q 'Resume all'; then
         # The last Resume belongs to the settings conversation.
         evidence drive click "$(exact Resume)"

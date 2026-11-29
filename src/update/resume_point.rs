@@ -4,6 +4,16 @@ use crate::{
     chat::{Item, ItemContent, Role, Snapshot, TranscriptPart},
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "ui")]
+use std::{
+    collections::HashSet,
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Read},
+    os::unix::fs::{FileExt, OpenOptionsExt},
+};
+
+#[cfg(feature = "ui")]
+const CLAUDE_HISTORY_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Codex names turns directly. Claude names its root user input, which is
 /// stable across the live stream and a reload of the provider's transcript.
@@ -105,13 +115,9 @@ impl ResumePoint {
     }
 
     fn read_history(&self, launch: &crate::chat::Launch) -> Option<bool> {
-        use std::io::{BufRead, BufReader, Read};
-        use std::os::unix::fs::{FileExt, OpenOptionsExt};
-
-        const TAIL_BYTES: u64 = 4 * 1024 * 1024;
         let path = crate::agent::native_history_path(launch)?;
         crate::secure_file::reject_symlink_components(&path).ok()?;
-        let file = std::fs::OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
@@ -120,18 +126,74 @@ impl ResumePoint {
         if !metadata.is_file() {
             return None;
         }
-        if self.provider == Provider::Codex {
-            let mut header = Vec::new();
-            BufReader::new((&file).take(64 * 1024))
-                .read_until(b'\n', &mut header)
-                .ok()?;
-            let header = serde_json::from_slice::<serde_json::Value>(&header).ok()?;
-            if header["type"] != "session_meta" || header["payload"]["id"] != self.session {
-                return None;
+        match self.provider {
+            Provider::Claude => {
+                let history = file.take(metadata.len().min(CLAUDE_HISTORY_BYTES));
+                self.claude_history_advanced(BufReader::new(history))
             }
+            Provider::Codex => self.codex_history_advanced(&file, metadata.len()),
+            _ => None,
         }
-        let start = metadata.len().saturating_sub(TAIL_BYTES);
-        let mut bytes = vec![0; (metadata.len() - start) as usize];
+    }
+
+    fn claude_history_advanced(&self, mut history: impl BufRead) -> Option<bool> {
+        let mut carriers = HashSet::new();
+        let mut turns = HashSet::new();
+        let mut found_stopped = false;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            history.read_until(b'\n', &mut line).ok()?;
+            // The writer or the read budget may leave a partial record.
+            if line.last() != Some(&b'\n') {
+                return Some(false);
+            }
+            let text = std::str::from_utf8(&line).ok()?;
+            if !text.contains("\"user\"") {
+                continue;
+            }
+            let row = serde_json::from_str::<serde_json::Value>(text).ok()?;
+            let session = row["sessionId"].as_str();
+            if row["type"] != "user"
+                || session.is_some_and(|id| id != self.session)
+                || !crate::agent::claude::root_input(&row)
+            {
+                continue;
+            }
+            // Claude can append a new carrier with an old UUID. Starting
+            // at byte zero lets us retain first-occurrence order even
+            // when the original lies outside the recent tail.
+            let carrier = row["uuid"].as_str()?;
+            let new_carrier = carriers.insert(carrier.to_owned());
+            let turn = row["message"]["id"].as_str().unwrap_or(carrier);
+            let Some(turn) = Self::provider_id(turn) else {
+                continue;
+            };
+            let new_turn = turns.insert(turn.to_owned());
+            // A legacy record without a session ID can rule out novelty,
+            // but only an exact session match can establish advancement.
+            if !new_carrier || !new_turn || session.is_none() {
+                continue;
+            }
+            if found_stopped {
+                return Some(true);
+            }
+            found_stopped = turn == self.turn;
+        }
+    }
+
+    fn codex_history_advanced(&self, file: &File, len: u64) -> Option<bool> {
+        const TAIL_BYTES: u64 = 4 * 1024 * 1024;
+        let mut header = Vec::new();
+        BufReader::new(file.take(64 * 1024))
+            .read_until(b'\n', &mut header)
+            .ok()?;
+        let header = serde_json::from_slice::<serde_json::Value>(&header).ok()?;
+        if header["type"] != "session_meta" || header["payload"]["id"] != self.session {
+            return None;
+        }
+        let start = len.saturating_sub(TAIL_BYTES);
+        let mut bytes = vec![0; (len - start) as usize];
         file.read_exact_at(&mut bytes, start).ok()?;
 
         // A writer can be in the middle of appending its next record.
@@ -143,7 +205,7 @@ impl ResumePoint {
         };
         let mut seen_later = false;
         for line in bytes[first..end].rsplit(|byte| *byte == b'\n') {
-            let Some(turn) = self.saved_turn(line) else {
+            let Some(turn) = Self::saved_codex_turn(line) else {
                 continue;
             };
             if turn == self.turn {
@@ -154,42 +216,23 @@ impl ResumePoint {
         None
     }
 
-    fn saved_turn(&self, line: &[u8]) -> Option<String> {
-        let candidate = match self.provider {
-            Provider::Claude => b"\"user\"".as_slice(),
-            Provider::Codex => b"\"turn_id\"".as_slice(),
-            _ => return None,
-        };
-        if !line.windows(candidate.len()).any(|part| part == candidate) {
+    fn saved_codex_turn(line: &[u8]) -> Option<String> {
+        let key = b"\"turn_id\"";
+        if !line.windows(key.len()).any(|part| part == key) {
             return None;
         }
         let row = serde_json::from_slice::<serde_json::Value>(line).ok()?;
-        let turn = match self.provider {
-            Provider::Claude
-                if row["type"] == "user"
-                    && row["sessionId"] == self.session
-                    && crate::agent::claude::root_input(&row) =>
-            {
-                row["message"]["id"]
-                    .as_str()
-                    .or_else(|| row["uuid"].as_str())?
-            }
-            Provider::Codex if row["type"] == "event_msg" => {
-                let payload = &row["payload"];
-                if payload["type"] != "task_started" {
-                    return None;
-                }
-                let turn = payload["turn_id"].as_str()?;
-                if payload["root_turn_id"]
-                    .as_str()
-                    .is_some_and(|root| root != turn)
-                {
-                    return None;
-                }
-                turn
-            }
-            _ => return None,
-        };
+        let payload = &row["payload"];
+        if row["type"] != "event_msg" || payload["type"] != "task_started" {
+            return None;
+        }
+        let turn = payload["turn_id"].as_str()?;
+        if payload["root_turn_id"]
+            .as_str()
+            .is_some_and(|root| root != turn)
+        {
+            return None;
+        }
         Self::provider_id(turn).map(str::to_owned)
     }
 }
@@ -202,6 +245,8 @@ mod tests {
     const SESSION: &str = "d1ffb0e0-d588-478a-94e4-be7d954d3c5b";
     const BEFORE: &str = "d1ffb0e0-d588-478a-94e4-be7d954d3c5c";
     const AFTER: &str = "d1ffb0e0-d588-478a-94e4-be7d954d3c5d";
+    #[cfg(feature = "ui")]
+    const OLDER: &str = "d1ffb0e0-d588-478a-94e4-be7d954d3c5e";
 
     fn snapshot(ids: &[&str]) -> Snapshot {
         Snapshot {
@@ -269,14 +314,8 @@ mod tests {
     }
 
     #[cfg(feature = "ui")]
-    #[test]
-    fn a_paused_claude_chat_uses_the_newest_complete_root_input_from_its_private_history() {
-        use serde_json::json;
-        use std::io::Write;
-
-        let home = crate::test_fixture::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
-        let launch = launch(Provider::Claude, &home);
+    fn claude_history(home: &std::path::Path) -> (crate::chat::Launch, std::fs::File, ResumePoint) {
+        let launch = launch(Provider::Claude, home);
         let key = home
             .to_str()
             .unwrap()
@@ -285,34 +324,113 @@ mod tests {
             .collect::<String>();
         let project = home.join(".claude/projects").join(key);
         std::fs::create_dir_all(&project).unwrap();
-        let mut file = std::fs::File::create(project.join(format!("{SESSION}.jsonl"))).unwrap();
-        let user = |turn, session, text| {
-            json!({
-                "type": "user", "sessionId": session, "uuid": turn,
-                "message": {"role": "user", "content": text}
-            })
-        };
+        let file = std::fs::File::create(project.join(format!("{SESSION}.jsonl"))).unwrap();
         let point =
             ResumePoint::capture(Provider::Claude, &snapshot(&[&format!("{BEFORE}:0")])).unwrap();
-        let copied = user(AFTER, AFTER, "copied from a different conversation");
-        let mut child = user(AFTER, SESSION, "from a sidechain");
+        (launch, file, point)
+    }
+
+    #[cfg(feature = "ui")]
+    fn claude_user(turn: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "user", "sessionId": SESSION, "uuid": turn,
+            "message": {"role": "user", "content": text}
+        })
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_paused_claude_chat_uses_the_newest_complete_root_input_from_its_private_history() {
+        use std::io::Write;
+
+        let home = crate::test_fixture::tempdir().unwrap();
+        let (launch, mut file, point) = claude_history(&home.path().canonicalize().unwrap());
+        let mut copied = claude_user(AFTER, "copied from a different conversation");
+        copied["sessionId"] = AFTER.into();
+        let mut child = claude_user(AFTER, "from a sidechain");
         child["isSidechain"] = true.into();
-        let initial = user(BEFORE, SESSION, "the interrupted question");
-        let interruption = user(AFTER, SESSION, "[Request interrupted by user]");
-        let peer = user(
+        let initial = claude_user(BEFORE, "the interrupted question");
+        let interruption = claude_user(AFTER, "[Request interrupted by user]");
+        let peer = claude_user(
             AFTER,
-            SESSION,
             "Another Claude session sent a message:\n<teammate-message teammate_id=\"peer\">\nReport\n</teammate-message>",
         );
         for row in [initial, copied, child, interruption, peer] {
             writeln!(file, "{row}").unwrap();
         }
         assert!(!point.advanced_on_disk(&launch));
-        let next = user(AFTER, SESSION, "continued from the CLI");
+        let next = claude_user(AFTER, "continued from the CLI");
         write!(file, "{next}").unwrap();
         assert!(!point.advanced_on_disk(&launch));
         writeln!(file).unwrap();
         assert!(point.advanced_on_disk(&launch));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn rewriting_an_older_claude_input_does_not_advance_the_stopped_turn() {
+        use std::io::{Read, Write};
+
+        let home = crate::test_fixture::tempdir().unwrap();
+        let (launch, mut file, point) = claude_history(&home.path().canonicalize().unwrap());
+        let mut older = claude_user(OLDER, "an earlier question");
+        writeln!(file, "{older}").unwrap();
+        let stopped = claude_user(BEFORE, "the interrupted question");
+        older["parentUuid"] = SESSION.into();
+        writeln!(file, "{stopped}\n{older}").unwrap();
+        assert!(!point.advanced_on_disk(&launch));
+
+        // Put the original carriers outside the 4 MiB tail of the file.
+        std::io::copy(&mut std::io::repeat(b' ').take(4 * 1024 * 1024), &mut file).unwrap();
+        writeln!(file, "\n{stopped}\n{older}").unwrap();
+        assert!(!point.advanced_on_disk(&launch));
+        // The same carrier remains old even if its message ID changes.
+        older["message"]["id"] = "d1ffb0e0-d588-478a-94e4-be7d954d3c5f".into();
+        writeln!(file, "{older}").unwrap();
+        assert!(!point.advanced_on_disk(&launch));
+        writeln!(file, "{}", claude_user(AFTER, "a new question")).unwrap();
+        assert!(point.advanced_on_disk(&launch));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn rewriting_the_stopped_claude_input_does_not_hide_a_later_turn() {
+        use std::io::Write;
+
+        let home = crate::test_fixture::tempdir().unwrap();
+        let (launch, mut file, point) = claude_history(&home.path().canonicalize().unwrap());
+        let mut stopped = claude_user(BEFORE, "the interrupted question");
+        let later = claude_user(AFTER, "a new question");
+        writeln!(file, "{stopped}\n{later}").unwrap();
+        stopped["parentUuid"] = SESSION.into();
+        writeln!(file, "{stopped}").unwrap();
+        assert!(point.advanced_on_disk(&launch));
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_claude_offer_survives_when_the_scan_cannot_prove_advancement() {
+        use std::io::Write;
+
+        let home = crate::test_fixture::tempdir().unwrap();
+        let (launch, mut file, point) = claude_history(&home.path().canonicalize().unwrap());
+        let mut older = claude_user(OLDER, "an earlier question");
+        older.as_object_mut().unwrap().remove("sessionId");
+        let stopped = claude_user(BEFORE, "the interrupted question");
+        writeln!(file, "{older}\n{stopped}").unwrap();
+        older["sessionId"] = SESSION.into();
+        writeln!(file, "{older}").unwrap();
+        assert!(!point.advanced_on_disk(&launch));
+
+        // Place a new prompt beyond the bounded prefix.
+        std::io::copy(
+            &mut std::io::repeat(b' ').take(CLAUDE_HISTORY_BYTES),
+            &mut file,
+        )
+        .unwrap();
+        let later = claude_user(AFTER, "a new question");
+        writeln!(file, "\n{stopped}\n{later}").unwrap();
+        assert!(!point.advanced_on_disk(&launch));
     }
 
     #[cfg(feature = "ui")]
