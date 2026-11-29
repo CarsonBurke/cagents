@@ -39,14 +39,7 @@ impl Registry {
         let snapshot = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
         let identity = self.identity()?;
         let view = self.pane_view_in_snapshot(pane)?;
-        // Transfers leave a tombstone in the former scope. The current owner
-        // takes precedence and requires no scan of retired panes.
-        let retired = view.is_none()
-            && self
-                .db
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM retired_panes WHERE pane=?1)")
-                .and_then(|mut stmt| stmt.query_row([pane.to_string()], |row| row.get(0)))
-                .map_err(|e| e.to_string())?;
+        let retired = view.is_none() && views::store::is_retired(&self.db, pane)?;
         snapshot.commit().map_err(|e| e.to_string())?;
         Ok(StartView {
             identity,
