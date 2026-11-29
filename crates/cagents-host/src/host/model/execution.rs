@@ -1874,11 +1874,11 @@ impl Registry {
         read_agent(&self.db, id)
     }
 
-    /// Match durable bindings, including those outside the workspace model.
-    pub(in crate::host) fn open_agent_lineages_with_id_prefix(
+    /// Match durable agent, session and lineage IDs without loading records.
+    pub(in crate::host) fn open_agent_bindings_with_id_prefix(
         &self,
         prefix: &str,
-    ) -> Result<BTreeSet<Lineage>, String> {
+    ) -> Result<Vec<(TerminalId, Lineage)>, String> {
         // Canonical UUIDs contain only ASCII digits, hyphens and a-f.
         let upper = format!("{prefix}g");
         let mut statement = self
@@ -1893,40 +1893,28 @@ impl Registry {
                     SELECT a.session_id FROM session_lineages l JOIN agents a USING (session_id)
                         WHERE a.closed = 0 AND l.lineage >= ?1 AND l.lineage < ?2
                  )
-                 SELECT DISTINCT coalesce(l.lineage, matched.session_id)
+                 SELECT matched.session_id, coalesce(l.lineage, matched.session_id)
                  FROM matched LEFT JOIN session_lineages l USING (session_id)
                  WHERE matched.session_id IS NOT NULL",
             )
             .map_err(|error| error.to_string())?;
         let rows = statement
-            .query_map(params![prefix, upper], |row| row.get::<_, String>(0))
+            .query_map(params![prefix, upper], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(|error| error.to_string())?;
         rows.map(|row| {
-            row.map_err(|error| error.to_string())?
+            let (session, lineage) = row.map_err(|error| error.to_string())?;
+            let session = session
+                .parse()
+                .map_err(|_| "Stored agent session ID is invalid".to_owned())?;
+            let lineage = lineage
                 .parse()
                 .map(Lineage)
-                .map_err(|_| "Stored session lineage is invalid".to_owned())
+                .map_err(|_| "Stored session lineage is invalid".to_owned())?;
+            Ok((session, lineage))
         })
         .collect()
-    }
-
-    /// Match the canonical UUID prefix across all open agents, including
-    /// records older than the workspace model's bounded agent list.
-    pub(in crate::host) fn open_agents_with_id_prefix(
-        &self,
-        prefix: &str,
-    ) -> Result<Vec<Agent>, String> {
-        // Canonical UUIDs contain only ASCII digits, hyphens and a-f.
-        let upper = format!("{prefix}g");
-        let mut statement = self
-            .db
-            .prepare_cached("SELECT record FROM agents WHERE closed = 0 AND id >= ?1 AND id < ?2")
-            .map_err(|error| error.to_string())?;
-        let records = statement
-            .query_map(params![prefix, upper], |row| row.get::<_, String>(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?;
-        records.iter().map(|record| decode(record)).collect()
     }
 
     #[cfg(test)]
