@@ -538,8 +538,8 @@ impl Cagents {
         let Some(repository) = self.review_repositories.get(&project_id).cloned() else {
             return Task::none();
         };
-        let records = records.or_else(|| self.refresh_ui.git.worktrees(project_id));
-        let Some(records) = records else {
+        let inventory = self.refresh_ui.git.worktrees(project_id);
+        let Some(records) = records.or(inventory) else {
             return Task::none();
         };
         // Distinct checkouts can prove the same PR. Prefer the recent page
@@ -550,13 +550,17 @@ impl Cagents {
             .chain(recent)
             .map(|pr| (pr.number, pr))
             .collect::<HashMap<_, _>>();
-        let current_ids = records
-            .iter()
-            .map(|(record, _)| record.id)
-            .collect::<HashSet<_>>();
-        self.project_ui
-            .automatic_attempts
-            .retain(|id, attempt| attempt.project != project_id || current_ids.contains(id));
+        // Initial enrichment can offer only some rows from the project.
+        // Only its full inventory can say which prior attempts are obsolete.
+        if let Some(inventory) = inventory {
+            let current_ids = inventory
+                .iter()
+                .map(|(record, _)| record.id)
+                .collect::<HashSet<_>>();
+            self.project_ui
+                .automatic_attempts
+                .retain(|id, attempt| attempt.project != project_id || current_ids.contains(id));
+        }
         let candidate = records
             .iter()
             .filter_map(|(record, _)| {
