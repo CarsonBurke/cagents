@@ -827,7 +827,11 @@ fn a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot() {
     opt_in(true);
     let pass = ran(after_boot(&host));
     assert!(pass.resumed.is_empty() && pass.failed.is_empty());
-    assert!(stopped_in(&host, Scope::Sessions(Sessions::All)).sessions.is_empty());
+    assert!(
+        stopped_in(&host, Scope::Sessions(Sessions::All))
+            .sessions
+            .is_empty()
+    );
     {
         let state = host.lock().unwrap();
         assert!(state.chats.is_empty() && state.terminals.is_empty());
