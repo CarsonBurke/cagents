@@ -606,7 +606,11 @@ fn a_reasoning_level_is_reported_unless_a_new_model_explains_its_absence() {
     assert!(!acp.first_model_pending());
     assert!(acp.accepts_turn().is_ok());
 
-    // A failed model switch cannot apply its effort to the previous model.
+    // After the first prompt, a failed switch leaves the live chat usable
+    // and cannot apply its effort to the previous model.
+    let turn = prompt(&mut acp, "hello");
+    acp.receive(reply(&turn, json!({"stopReason": "end_turn"})))
+        .unwrap();
     let switch_to_wonder = || Command::SetModel {
         model: "muse-wonder-full-1.0".into(),
         reasoning: Some("xhigh".into()),
@@ -623,27 +627,19 @@ fn a_reasoning_level_is_reported_unless_a_new_model_explains_its_absence() {
     assert!(acp.accepts_turn().is_ok());
 
     let step = acp.command(switch_to_wonder()).unwrap();
-    let setting = only_write(&step).clone();
     let step = acp
-        .receive(reply(
-            &setting,
-            json!({"configOptions": muse_new()["configOptions"]}),
-        ))
+        .receive(reply(only_write(&step), json!({"configOptions": options})))
         .unwrap();
     assert!(step.writes.is_empty());
     assert!(acp.accepts_turn().is_ok());
-    assert!(
-        !step
-            .events
-            .iter()
-            .any(|event| matches!(event, Event::Error { .. }))
-    );
     assert!(step.events.iter().any(|event| matches!(event,
-        Event::ActiveModel(Some(model)) if model.id == "muse-wonder-full-1.0" && model.reasoning.is_none())));
+        Event::Error { message, fatal: false } if message.contains("did not confirm model"))));
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::ActiveModel(Some(model)) if model.id == "muse-spark-1.2" && model.reasoning.as_deref() == Some("xhigh"))));
 }
 
 #[test]
-fn a_modern_model_switch_without_its_model_option_cannot_set_effort() {
+fn a_modern_model_switch_without_its_model_option_blocks_the_first_prompt() {
     let mut acp = adapter(&[], None);
     ready(&mut acp);
     let step = acp
@@ -659,6 +655,79 @@ fn a_modern_model_switch_without_its_model_option_cannot_set_effort() {
         .unwrap();
     assert!(step.writes.is_empty(), "no confirmation of the destination");
     assert!(!acp.first_model_pending());
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::Error { message, fatal: true } if message.contains("did not confirm model"))));
+    assert!(acp.accepts_turn().is_err());
+}
+
+#[test]
+fn a_first_prompt_rechecks_the_model_after_the_effort_reply_and_catalog_updates() {
+    for arrives_in_effort_reply in [true, false] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let selected = acp
+            .command(Command::SetModel {
+                model: "gemini-3.8-flash".into(),
+                reasoning: Some("low".into()),
+            })
+            .unwrap();
+        let mut options = agy_new()["configOptions"].clone();
+        options[0]["currentValue"] = json!("gemini-3.8-flash");
+        let effort = acp
+            .receive(reply(
+                only_write(&selected),
+                json!({"configOptions": options}),
+            ))
+            .unwrap();
+        assert_eq!(only_write(&effort)["params"]["configId"], "thought_level");
+        options[1]["currentValue"] = json!("low");
+        if arrives_in_effort_reply {
+            options[0]["currentValue"] = json!("gemini-4-neon");
+        }
+        let step = acp
+            .receive(reply(
+                only_write(&effort),
+                json!({"configOptions": options}),
+            ))
+            .unwrap();
+        if arrives_in_effort_reply {
+            assert!(step.events.iter().any(|event| matches!(event,
+                Event::Error { message, fatal: true } if message.contains("did not confirm model"))));
+        } else {
+            assert!(acp.accepts_turn().is_ok());
+            options[0]["currentValue"] = json!("gemini-4-neon");
+            acp.receive(update(
+                &session,
+                json!({"sessionUpdate": "config_option_update", "configOptions": options}),
+            ))
+            .unwrap();
+        }
+        assert!(acp.accepts_turn().is_err());
+    }
+}
+
+#[test]
+fn the_current_model_and_effort_are_checked_again_before_the_first_prompt() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let step = acp
+        .command(Command::SetModel {
+            model: "gemini-4-neon".into(),
+            reasoning: Some("high".into()),
+        })
+        .unwrap();
+    assert!(step.writes.is_empty());
+    assert!(acp.accepts_turn().is_ok());
+
+    let mut options = agy_new()["configOptions"].clone();
+    options[1]["currentValue"] = json!("low");
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "config_option_update", "configOptions": options}),
+    ))
+    .unwrap();
+    let error = acp.accepts_turn().unwrap_err();
+    assert!(error.contains("did not confirm reasoning level"), "{error}");
 }
 
 #[test]
@@ -2182,6 +2251,20 @@ fn being_signed_out_is_a_recognisable_sign_in_failure() {
         crate::agent::Provider::Codex,
         message
     ));
+    // Authentication can also expire between opening and applying
+    // the requested model. Preserve the draft's sign-in recovery.
+    let mut acp = adapter(&["--model", "gemini-3.8-flash"], None);
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), agy_initialize()))
+        .unwrap();
+    let setting = acp.receive(reply(only_write(&opened), agy_new())).unwrap();
+    let step = signed_out(&mut acp, only_write(&setting));
+    assert!(step.writes.is_empty());
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::Error { message, fatal: true } if message.starts_with(SIGN_IN_PREFIX))));
+    assert!(acp.accepts_turn().is_err());
+
     // During a turn, it fails the turn and leaves the conversation open.
     let mut acp = adapter(&[], None);
     ready(&mut acp);

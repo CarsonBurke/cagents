@@ -18647,45 +18647,106 @@ fn a_first_message_drops_an_effort_its_conversation_lacks_from_the_draft() {
 
 #[test]
 fn a_first_message_keeps_acp_reasoning_until_the_model_switch() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Muse);
-    write(&mut app, card, "hello");
-    submit(&mut app, card);
+    for observed in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = reasoning_action_draft(&mut app, Provider::Muse);
+        write(&mut app, card, "hello");
+        submit(&mut app, card);
 
-    let attempt = chat_runtime_attempt(&app, card);
-    let handle = fixture_handle(&app, card, None);
-    handle.replace_snapshot_for_test(Snapshot {
-        models: vec![
-            fixture_model("other-model", &[]),
-            fixture_model("fixture-model", &[]),
-        ],
-        selected_model: Some("other-model".into()),
-        ready: true,
-        ..Snapshot::default()
-    });
-    answer_start(&mut app, attempt, Ok(handle));
-    assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
-    assert_eq!(
-        chat_runtime(&app, card)
-            .commands
-            .in_flight()
-            .unwrap()
-            .choice,
-        Some(commands::Choice::Model {
-            model: "fixture-model".into(),
-            reasoning: Some("high".into()),
-        })
-    );
-    settle(&mut app, card, Err("model settings timed out".into()));
-    assert_eq!(pending_step(&app, card), None);
-    let runtime = chat_runtime(&app, card);
-    assert!(runtime.is_draft());
-    assert_eq!(runtime.composer.text(), "hello");
-    assert_eq!(
-        runtime.snapshot.selected_model.as_deref(),
-        Some("fixture-model")
-    );
-    assert_eq!(runtime.snapshot.reasoning.as_deref(), Some("high"));
+        let attempt = chat_runtime_attempt(&app, card);
+        let handle = fixture_handle(&app, card, None);
+        handle.replace_snapshot_for_test(Snapshot {
+            models: vec![
+                fixture_model("other-model", &[]),
+                fixture_model("fixture-model", &[]),
+            ],
+            selected_model: Some("other-model".into()),
+            reasoning_observed_at: observed.then(|| Arc::new([("fixture-model".into(), 1)].into())),
+            ready: true,
+            ..Snapshot::default()
+        });
+        answer_start(&mut app, attempt, Ok(handle));
+        assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
+        assert_eq!(
+            chat_runtime(&app, card)
+                .commands
+                .in_flight()
+                .unwrap()
+                .choice,
+            Some(commands::Choice::Model {
+                model: "fixture-model".into(),
+                reasoning: Some("high".into()),
+            })
+        );
+        settle(&mut app, card, Err("model settings timed out".into()));
+        assert_eq!(pending_step(&app, card), None);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.is_draft());
+        assert_eq!(runtime.composer.text(), "hello");
+        assert_eq!(
+            runtime.snapshot.selected_model.as_deref(),
+            Some("fixture-model")
+        );
+        assert_eq!(
+            runtime.snapshot.reasoning.as_deref(),
+            (!observed).then_some("high")
+        );
+    }
+}
+
+#[test]
+fn a_first_message_returns_to_its_acp_draft_when_a_model_only_choice_fails() {
+    for (offered, current_model) in [
+        (false, "other-model"),
+        (true, "other-model"),
+        (true, "fixture-model"),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.observe_listed_models(
+            Provider::Muse,
+            vec![fixture_model("fixture-model", &[])],
+            None,
+        ));
+        let card = draft_chat_for_provider(&mut app, Provider::Muse);
+        let target = chat_runtime(&app, card).target;
+        drop(app.update(Message::ChatUi(Action::DraftModel(
+            target,
+            Provider::Muse,
+            Some("fixture-model".into()),
+        ))));
+        write(&mut app, card, "hello");
+        submit(&mut app, card);
+        let attempt = chat_runtime_attempt(&app, card);
+        let handle = fixture_handle(&app, card, None);
+        let mut models = vec![fixture_model("other-model", &[])];
+        if offered {
+            models.push(fixture_model("fixture-model", &[]));
+        }
+        handle.replace_snapshot_for_test(Snapshot {
+            models,
+            selected_model: Some(current_model.into()),
+            ready: true,
+            ..Snapshot::default()
+        });
+        answer_start(&mut app, attempt, Ok(handle));
+        if offered {
+            assert_eq!(pending_step(&app, card), Some(QueuedStep::Model));
+            settle(
+                &mut app,
+                card,
+                Err("Muse did not confirm the requested model.".into()),
+            );
+        }
+        assert_eq!(pending_step(&app, card), None);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.is_draft());
+        assert_eq!(runtime.composer.text(), "hello");
+        assert_eq!(
+            runtime.snapshot.selected_model.as_deref(),
+            Some("fixture-model")
+        );
+        assert_eq!(runtime.snapshot.reasoning, None);
+    }
 }
 
 #[test]

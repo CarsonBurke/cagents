@@ -243,8 +243,15 @@ impl Config {
 
     /// The agent confirmed a model chosen through `session/set_model`.
     pub fn model_changed(&mut self, model: &str) {
-        if let Some(select) = self.legacy_models.as_mut() {
+        if let Some(select) = self.legacy_models.as_mut()
+            && select.current != model
+        {
             select.current = model.to_owned();
+            if self.model.is_none() {
+                // The old reasoning option belonged to the prior model.
+                // A fresh catalog can supply the destination's option.
+                self.reasoning = None;
+            }
         }
     }
 
@@ -264,8 +271,10 @@ impl Config {
         }
     }
 
-    pub fn reasoning_option(&self) -> Option<&str> {
-        self.reasoning.as_ref().map(|select| select.id.as_str())
+    pub fn reasoning_setter(&self) -> Option<Setter> {
+        self.reasoning
+            .as_ref()
+            .map(|select| Setter::Option(select.id.clone()))
     }
 
     pub fn mode_setter(&self) -> Option<Setter> {
@@ -313,6 +322,16 @@ impl Config {
             Setter::Mode => None,
         };
         select.is_some_and(|select| select.current == model && select.name_of(model).is_some())
+    }
+
+    pub fn confirms_reasoning(&self, setter: &Setter, level: &str) -> bool {
+        let Setter::Option(id) = setter else {
+            return false;
+        };
+        self.reasoning
+            .as_ref()
+            .is_some_and(|select| select.id == *id && select.current == level)
+            && self.offers_reasoning(level)
     }
 
     pub fn confirms_mode(&self, setter: &Setter, mode: &str) -> bool {
@@ -396,6 +415,19 @@ impl Config {
         ));
         events
     }
+}
+
+pub(super) fn legacy_model_acknowledged(result: &Value, model: &str) -> bool {
+    result.is_null()
+        || result.as_object().is_some_and(|object| {
+            object.iter().all(|(key, value)| match key.as_str() {
+                "_meta" => true,
+                "configOptions" => value.is_array(),
+                "models" => value["currentModelId"] == model,
+                "currentModelId" | "modelId" => value == model,
+                _ => false,
+            })
+        })
 }
 
 /// A `modes` or `models` state, read as the select it amounts to.

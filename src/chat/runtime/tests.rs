@@ -5505,7 +5505,7 @@ fn an_antigravity_resumed_from_an_old_recipe_signs_in_without_the_locked_keyring
 }
 
 #[test]
-fn an_acp_first_model_switch_applies_reasoning_before_the_prompt() {
+fn an_acp_first_model_switch_requires_the_native_peers_confirmation() {
     use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().unwrap();
@@ -5518,84 +5518,199 @@ fn an_acp_first_model_switch_applies_reasoning_before_the_prompt() {
     )
     .unwrap();
     std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(root.join("initial-model"), "muse-wonder-1.0").unwrap();
-    std::fs::write(root.join("spark-low-reasoning"), "").unwrap();
-    let log = root.join("frames.log");
-    let launch = super::super::Launch {
-        provider: crate::agent::Provider::Muse,
-        recipe: crate::model::LaunchRecipe {
-            program: agent.to_string_lossy().into_owned(),
-            arguments: Vec::new(),
-            working_directory: root.into(),
-            environment: BTreeMap::from([
-                ("HOME".into(), root.to_string_lossy().into_owned()),
-                ("FAKE_ACP_STATE".into(), root.to_string_lossy().into_owned()),
-                ("FAKE_ACP_LOG".into(), log.to_string_lossy().into_owned()),
-            ]),
-            unset_environment: Default::default(),
-        },
-        session_id: None,
-        draft_model: None,
-    };
-    let (spec, mut adapter) = super::super::protocol::create(&launch).unwrap();
-    let mut initial = adapter.initialize().unwrap();
-    let store = preflight(&spec, &mut initial).unwrap();
-    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
-    let snapshot = until(&handle, |snapshot| snapshot.ready);
-    assert_eq!(snapshot.selected_model.as_deref(), Some("muse-wonder-1.0"));
-    let spark = snapshot
-        .models
-        .iter()
-        .find(|m| m.id == "muse-spark-1.2")
-        .unwrap();
-    assert!(spark.reasoning.is_empty());
 
-    handle
-        .command(Command::SetModel {
-            model: "muse-spark-1.2".into(),
-            reasoning: Some("xhigh".into()),
-        })
-        .unwrap();
-    assert_eq!(
-        handle.0.state.lock().unwrap().reasoning.as_deref(),
-        Some("xhigh")
-    );
-    handle
-        .command(Command::Prompt {
-            text: "Check the first prompt".into(),
-            attachments: Vec::new(),
-            mode: super::super::PromptMode::Send,
-        })
-        .unwrap();
-    until(&handle, |snapshot| {
-        !snapshot.busy
-            && snapshot
-                .items
-                .iter()
-                .any(|item| item.role == Role::Assistant)
-    });
-    let frames = std::fs::read_to_string(log).unwrap();
-    let methods: Vec<_> = frames
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-        .filter_map(|frame| match frame["method"].as_str() {
-            Some("session/set_config_option") => Some((
-                frame["params"]["configId"].as_str().unwrap().to_owned(),
-                frame["params"]["value"].as_str().unwrap().to_owned(),
-            )),
-            Some("session/prompt") => Some(("prompt".to_owned(), String::new())),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        methods,
-        [
-            ("model".into(), "muse-spark-1.2".into()),
-            ("thought_level".into(), "xhigh".into()),
-            ("prompt".into(), String::new()),
-        ]
-    );
-    handle.close().unwrap();
+    const SPARK: &str = "muse-spark-1.2";
+    const WONDER: &str = "muse-wonder-1.0";
+    for (target, legacy, marker, reasoning, effort_sent, expected_error) in [
+        (SPARK, false, None, Some("xhigh"), true, None),
+        (SPARK, false, None, Some("high"), false, None),
+        (
+            SPARK,
+            false,
+            Some(("model-reply", "reject")),
+            None,
+            false,
+            Some("Model change refused"),
+        ),
+        (
+            SPARK,
+            false,
+            Some(("model-reply", "ignore")),
+            Some("xhigh"),
+            false,
+            Some("did not confirm model"),
+        ),
+        (
+            SPARK,
+            false,
+            Some(("model-reply", "empty")),
+            None,
+            false,
+            Some("did not confirm model"),
+        ),
+        (
+            SPARK,
+            false,
+            Some(("reasoning-reply", "reject")),
+            Some("xhigh"),
+            true,
+            Some("Reasoning change refused"),
+        ),
+        (
+            SPARK,
+            false,
+            Some(("reasoning-reply", "ignore")),
+            Some("xhigh"),
+            true,
+            Some("did not confirm reasoning level"),
+        ),
+        (
+            SPARK,
+            false,
+            Some(("reasoning-reply", "empty")),
+            Some("xhigh"),
+            true,
+            Some("did not confirm reasoning level"),
+        ),
+        (
+            SPARK,
+            true,
+            Some(("model-reply", "empty")),
+            None,
+            false,
+            None,
+        ),
+        (
+            SPARK,
+            true,
+            Some(("model-reply", "ignore")),
+            None,
+            false,
+            Some("did not confirm model"),
+        ),
+        (SPARK, true, None, Some("xhigh"), true, None),
+        (SPARK, true, None, Some("high"), false, None),
+        (
+            WONDER,
+            true,
+            Some(("model-reply", "empty")),
+            Some("xhigh"),
+            false,
+            None,
+        ),
+    ] {
+        let state = tempfile::tempdir_in(root).unwrap();
+        let state = state.path();
+        let source = if target == SPARK { WONDER } else { SPARK };
+        std::fs::write(state.join("initial-model"), source).unwrap();
+        std::fs::write(state.join("spark-low-reasoning"), "").unwrap();
+        if legacy {
+            std::fs::write(state.join("legacy-models"), "").unwrap();
+        }
+        if let Some((file, value)) = marker {
+            std::fs::write(state.join(file), value).unwrap();
+        }
+        let log = state.join("frames.log");
+        let launch = super::super::Launch {
+            provider: crate::agent::Provider::Muse,
+            recipe: crate::model::LaunchRecipe {
+                program: agent.to_string_lossy().into_owned(),
+                arguments: Vec::new(),
+                working_directory: state.into(),
+                environment: BTreeMap::from([
+                    ("HOME".into(), state.to_string_lossy().into_owned()),
+                    (
+                        "FAKE_ACP_STATE".into(),
+                        state.to_string_lossy().into_owned(),
+                    ),
+                    ("FAKE_ACP_LOG".into(), log.to_string_lossy().into_owned()),
+                ]),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        };
+        let (spec, mut adapter) = super::super::protocol::create(&launch).unwrap();
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        let snapshot = until(&handle, |snapshot| snapshot.ready);
+        assert_eq!(snapshot.selected_model.as_deref(), Some(source));
+        let destination = snapshot
+            .models
+            .iter()
+            .find(|model| model.id == target)
+            .unwrap();
+        assert!(destination.reasoning.is_empty());
+
+        let selection = handle.command(Command::SetModel {
+            model: target.into(),
+            reasoning: reasoning.map(str::to_owned),
+        });
+        let send = || {
+            handle.command(Command::Prompt {
+                text: "Check the first prompt".into(),
+                attachments: Vec::new(),
+                mode: super::super::PromptMode::Send,
+            })
+        };
+        if let Some(expected) = expected_error {
+            let error = selection.unwrap_err();
+            assert!(
+                error.contains(expected),
+                "{target}, legacy={legacy}, {marker:?}: {error}"
+            );
+            assert!(send().is_err());
+            let snapshot = until(&handle, |snapshot| snapshot.exited);
+            assert!(!snapshot.ready);
+            assert!(!snapshot.items.iter().any(|item| item.role == Role::User));
+        } else {
+            selection.unwrap();
+            let snapshot = handle.snapshot(None).unwrap();
+            assert_eq!(snapshot.selected_model.as_deref(), Some(target));
+            if effort_sent {
+                assert_eq!(snapshot.reasoning.as_deref(), reasoning);
+            }
+            send().unwrap();
+            until(&handle, |snapshot| {
+                !snapshot.busy
+                    && snapshot
+                        .items
+                        .iter()
+                        .any(|item| item.role == Role::Assistant)
+            });
+        }
+        handle.close().unwrap();
+
+        let frames = std::fs::read_to_string(log).unwrap();
+        let traffic = frames
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter_map(|frame| match frame["method"].as_str() {
+                Some("session/set_model") => Some((
+                    "legacy model".to_owned(),
+                    frame["params"]["modelId"].clone(),
+                )),
+                Some("session/set_config_option") => Some((
+                    frame["params"]["configId"].as_str().unwrap().to_owned(),
+                    frame["params"]["value"].clone(),
+                )),
+                Some("session/prompt") => Some(("prompt".to_owned(), serde_json::Value::Null)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut expected = vec![(
+            if legacy { "legacy model" } else { "model" }.to_owned(),
+            serde_json::json!(target),
+        )];
+        if effort_sent {
+            expected.push(("thought_level".into(), serde_json::json!(reasoning)));
+        }
+        if expected_error.is_none() {
+            expected.push(("prompt".into(), serde_json::Value::Null));
+        }
+        assert_eq!(traffic, expected, "{target}, legacy={legacy}, {marker:?}");
+    }
 }
 
 #[test]

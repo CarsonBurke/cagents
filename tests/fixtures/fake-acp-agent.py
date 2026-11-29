@@ -101,6 +101,11 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   unavailable-mode omits the named mode from the advertised choices
   reject-mode     rejects a request to set the mode
   ignore-mode     returns its current config without changing mode
+  legacy-models   Muse advertises models through the dedicated model setter
+  model-reply     reject, ignore, or empty: refuses, keeps its model, or
+                  returns an empty settings response
+  reasoning-reply reject, ignore, or empty: refuses, keeps its effort, or
+                  returns an empty settings response
 
 Run with `--app-data-dir DIR`, as cagents' Antigravity probe runs `agy acp`,
 it saves each new session's files under ~/.gemini/DIR the way agy does
@@ -275,6 +280,11 @@ def marked(name):
     return os.path.exists(os.path.join(MARKS, name))
 
 
+def setting_reply(setting):
+    path = Path(MARKS) / f"{setting}-reply"
+    return path.read_text().strip() if path.is_file() else None
+
+
 def no_allowance(id):
     """A prompt refused as Muse refuses one from a login with no subscription
     allowance. Muse's own reply was not captured: its service answered 402
@@ -351,15 +361,15 @@ class Session:
                  "currentValue": self.model,
                  "options": [{"value": v, "name": n} for v, n in models]}
         if SHAPE == "muse":
+            options = [mode] if marked("legacy-models") else [mode, model]
             levels = MUSE_LEVELS.get(self.model)
             if not levels:
-                return [mode, model]
+                return options
             if self.model == "muse-spark-1.2" and marked("spark-low-reasoning"):
                 levels = [("low", "Use this for quick replies."), *levels]
             if self.level not in [v for v, _ in levels]:
                 self.level = levels[0][0]
-            return [mode, model,
-                    {"id": "thought_level", "name": "Reasoning effort",
+            return [*options, {"id": "thought_level", "name": "Reasoning effort",
                      "category": "thought_level", "type": "select", "currentValue": self.level,
                      "options": [{"value": v, "name": n} for v, n in levels]}]
         level = {"id": "thought_level", "name": "Thinking Level", "category": "thought_level",
@@ -395,6 +405,11 @@ class Session:
             # The tier a paid Antigravity login reports, so its plan badge
             # reads as it does for a real reader.
             result["_meta"] = {"antigravity": {"tier": {"name": "Google AI Pro", "id": "g1-pro-tier"}}}
+        elif marked("legacy-models"):
+            result["models"] = {
+                "currentModelId": self.model,
+                "availableModels": [{"modelId": v, "name": n} for v, n in MUSE_MODELS],
+            }
         if session_id:
             result["sessionId"] = self.id
         return result
@@ -625,6 +640,15 @@ class Agent:
         known = {o["id"]: [c["value"] for c in o["options"]] for o in session.config_options()}
         if option not in known or value not in known[option]:
             return fail(id, -32602, f"Invalid value {value!r} for {option!r}")
+        setting = {"model": "model", "thought_level": "reasoning"}.get(option)
+        if setting:
+            behavior = setting_reply(setting)
+            if behavior == "reject":
+                return fail(id, -32603, f"{setting.capitalize()} change refused by fixture")
+            if behavior == "ignore":
+                return reply(id, {"configOptions": session.config_options()})
+            if behavior == "empty":
+                return reply(id, {})
         if option == "mode":
             if marked("reject-mode"):
                 return fail(id, -32603, "Mode change refused by fixture")
@@ -637,6 +661,23 @@ class Agent:
         if SHAPE == "muse" and option == "model":
             # The options a model offers change with it.
             session.level = None
+        reply(id, {"configOptions": session.config_options()})
+
+    def on_session_set_model(self, id, params):
+        session = self.sessions.get(params.get("sessionId"))
+        if session is None:
+            return fail(id, -32002, "Unknown session")
+        value = params["modelId"]
+        if SHAPE != "muse" or not marked("legacy-models") or value not in dict(MUSE_MODELS):
+            return fail(id, -32602, f"Invalid legacy model {value!r}")
+        behavior = setting_reply("model")
+        if behavior == "reject":
+            return fail(id, -32603, "Model change refused by fixture")
+        if behavior == "ignore":
+            return reply(id, {"models": {"currentModelId": session.model}})
+        session.model, session.level = value, None
+        if behavior == "empty":
+            return reply(id, {})
         reply(id, {"configOptions": session.config_options()})
 
     def on_session_set_mode(self, id, params):
