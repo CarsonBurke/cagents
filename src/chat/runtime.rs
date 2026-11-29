@@ -1050,8 +1050,9 @@ impl LocalHandle {
                 // The actor has stopped answering commands, yet teardown below can
                 // take seconds. Reject commands now so a caller is told the provider
                 // exited instead of waiting out an acknowledgement nobody will send.
+                let cancelled = actor.stop.load(Ordering::Acquire);
                 draining.store(true, Ordering::Release);
-                let unexpected_loss = result.is_err() && !actor.stop.load(Ordering::Acquire);
+                let unexpected_loss = result.is_err() && !cancelled;
                 let preserve_holder = actor
                     .native_holder
                     .as_ref()
@@ -1208,11 +1209,7 @@ impl LocalHandle {
                     .unwrap_or_else(|p| p.into_inner())
                     .usage
                     .clone();
-                for (run, update) in
-                    actor
-                        .execution
-                        .ended(actor.stop.load(Ordering::Acquire), exit, usage)
-                {
+                for (run, update) in actor.execution.ended(cancelled, exit, usage) {
                     (actor.notify)(Update::Execution { run, update });
                 }
                 actor.publish_activity();

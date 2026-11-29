@@ -6947,6 +6947,8 @@ fn a_signalled_direct_provider_fails_its_unsettled_run() {
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let (finished, result) = crossbeam_channel::bounded(1);
+    let closing = Arc::new(std::sync::OnceLock::<std::sync::Weak<Inner>>::new());
+    let during_notification = closing.clone();
     let handle = LocalHandle::start(
         spec,
         Box::new(adapter),
@@ -6954,6 +6956,14 @@ fn a_signalled_direct_provider_fails_its_unsettled_run() {
         store,
         None,
         move |update| {
+            // Close normally waits for teardown. Request its stop at this
+            // notification while the run still awaits a durable outcome.
+            if matches!(&update, Update::FailureChanged)
+                && let Some(inner) = during_notification.get().and_then(std::sync::Weak::upgrade)
+                && inner.draining.load(Ordering::Acquire)
+            {
+                inner.stop.store(true, Ordering::Release);
+            }
             if let Update::Execution {
                 run,
                 update: ExecutionUpdate::Finished { state, result },
@@ -6964,6 +6974,7 @@ fn a_signalled_direct_provider_fails_its_unsettled_run() {
         },
     )
     .unwrap();
+    assert!(closing.set(Arc::downgrade(&handle.0)).is_ok());
     until(&handle, |snapshot| snapshot.ready);
     let run = RunId::new();
     handle
@@ -6977,6 +6988,7 @@ fn a_signalled_direct_provider_fails_its_unsettled_run() {
         )
         .unwrap();
     let (settled, state, result) = result.recv_timeout(crate::test_timing::EVENTUALLY).unwrap();
+    assert!(handle.0.stop.load(Ordering::Acquire));
     handle.close().unwrap();
     assert_eq!(settled, run);
     assert_eq!(state, State::Failed);
