@@ -54,9 +54,18 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
         .iter()
         .filter_map(|(id, launch)| Some((*id, launch.session_id.clone()?)))
         .collect();
+    let bound_consoles: HashSet<_> = listing
+        .members()
+        .filter(|member| member.session.surface == DirectorySurface::Terminal)
+        .map(|member| member.session.id)
+        .filter(|id| durable_consoles.contains(id))
+        .collect();
     {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         for (id, record) in &state.chats {
+            if bound_consoles.contains(id) {
+                continue;
+            }
             if let Some(conversation) = record
                 .handle
                 .confirmed_session_id()
@@ -195,7 +204,8 @@ fn resolve(
                 || matches(&entry.lineage)
                 || conversations
                     .get(&entry.id)
-                    .is_some_and(|conversation| matches(conversation))
+                    .and_then(|conversation| conversation.get(..handle.len()))
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&handle))
                 || entry
                     .delegation
                     .as_ref()
@@ -244,7 +254,7 @@ fn resolve(
     }
 }
 
-/// Add stopped consoles and their agent aliases from the durable bindings.
+/// Add stopped consoles and their aliases from the durable bindings.
 fn add_saved_consoles(
     host: &SharedHost,
     authority: &Authority,
@@ -253,11 +263,7 @@ fn add_saved_consoles(
 ) -> Result<HashSet<TerminalId>, String> {
     let mut durable_consoles = HashSet::new();
     let prefix = handle.to_ascii_lowercase();
-    if !(MIN_HANDLE..=36).contains(&prefix.len())
-        || !prefix
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
-    {
+    if handle == "parent" || prefix.len() < MIN_HANDLE {
         return Ok(durable_consoles);
     }
     let (origin, _) = match super::checked_caller(host, authority) {
@@ -268,8 +274,18 @@ fn add_saved_consoles(
     };
     let registry = super::registry(host)?;
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut bindings = store.open_agent_console_bindings_with_provider_prefix(&prefix)?;
+    if prefix.len() <= 36
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        bindings.extend(store.open_agent_bindings_with_id_prefix(&prefix)?);
+        bindings.sort_unstable();
+        bindings.dedup();
+    }
     let mut consoles = Vec::new();
-    for (id, lineage) in store.open_agent_bindings_with_id_prefix(&prefix)? {
+    for (id, lineage) in bindings {
         let Some(agent) = store.agent_for_session(id)? else {
             continue;
         };
@@ -542,6 +558,7 @@ struct CachedRollout {
 }
 
 const BATCH_BYTES: u64 = 256 * 1024;
+const MAX_EXACT_ID_HINTS: usize = 64 * 1024;
 
 type Items = Arc<Vec<Item>>;
 type BatchCache = Mutex<Option<Items>>;
@@ -586,12 +603,10 @@ impl HintIndex {
         batch: &Batch,
         index: usize,
     ) -> std::io::Result<Arc<IdHints>> {
-        const MAX_HINTS: usize = 64 * 1024;
-
         Ok(match self.batches.entry(index) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let hints = rollout.id_hints(batch, MAX_HINTS - self.count)?;
+                let hints = rollout.id_hints(batch, MAX_EXACT_ID_HINTS - self.count)?;
                 self.count += hints.cached_hint_count();
                 entry.insert(Arc::new(hints)).clone()
             }
@@ -1041,6 +1056,17 @@ mod tests {
         }
         drop(file);
         let whole = Arc::new(Rollout::open(&path).unwrap().read().0);
+        let over_budget = Snapshot::Indexed(Arc::new(Index {
+            batches: Rollout::open(&path)
+                .unwrap()
+                .batches(BATCH_BYTES, true)
+                .unwrap(),
+            hints: Mutex::new(HintIndex {
+                count: MAX_EXACT_ID_HINTS,
+                batches: HashMap::new(),
+            }),
+            replayed: Replayed::default(),
+        }));
         for before in [
             None,
             Some(cursor("line-9")),
@@ -1059,6 +1085,15 @@ mod tests {
             };
             assert_eq!(actual(), expected);
             assert_eq!(actual(), expected);
+
+            let overflow_page = || {
+                let rollout = Rollout::open(&path).unwrap();
+                let revision = FileRevision::of(rollout.metadata()).unwrap();
+                let mut history = over_budget.history(rollout, revision);
+                page(&mut *history, &query, |_| None)
+            };
+            assert_eq!(overflow_page(), expected);
+            assert_eq!(overflow_page(), expected);
         }
     }
 

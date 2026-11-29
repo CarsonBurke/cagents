@@ -111,6 +111,48 @@ fn earlier_history_refuses_changed_session_and_can_retry_the_original_source() {
 }
 
 #[test]
+fn earlier_history_retry_matches_a_fresh_read_after_replay_fails() {
+    let fixture = Fixture::of(103, |index| match index {
+        0 => json!({"type":"user","message":{"role":"user","content":
+            "<task-notification><task-id>worker</task-id><status>completed</status><summary>Agent finished</summary><result>Original report</result></task-notification>"}}),
+        1 => {
+            json!({"type":"user","isMeta":true,"origin":{"kind":"peer","senderTaskId":"worker","handback":true,"body":"Later hand-back"},
+            "message":{"role":"user","content":"Later hand-back"}})
+        }
+        2 => json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"read","name":"Read","input":{"file_path":"/fixture"}}
+        ]}}),
+        _ => json!({"type":"user","message":{"role":"user","content":"Saved prompt"}}),
+    });
+    let (_, mut adapter) = create(&fixture.launch).unwrap();
+    adapter.initialize().unwrap();
+
+    // Keep the indexed offsets valid. The malformed tool follows both
+    // deliveries and has no result that would make it an indexed dependency.
+    let damaged = String::from_utf8(fixture.bytes.clone())
+        .unwrap()
+        .replace("\"name\":\"Read\"", "\"name\":null  ");
+    assert_eq!(damaged.len(), fixture.bytes.len());
+    std::fs::write(&fixture.path, damaged).unwrap();
+    let error = adapter.command(Command::LoadEarlier).unwrap_err();
+    assert!(error.contains("missing name"), "{error}");
+
+    std::fs::write(&fixture.path, &fixture.bytes).unwrap();
+    let retry = adapter.command(Command::LoadEarlier).unwrap();
+    let (_, mut fresh) = create(&fixture.launch).unwrap();
+    fresh.initialize().unwrap();
+    let first_read = fresh.command(Command::LoadEarlier).unwrap();
+    let [Event::History { items, .. }] = first_read.events.as_slice() else {
+        panic!("expected the repaired history page");
+    };
+    assert!(matches!(&items[0].content,
+        ItemContent::Delivery { kind: DeliveryKind::Report, body, .. }
+            if body == "Original report"
+    ));
+    assert_eq!(retry.events, first_read.events);
+}
+
+#[test]
 fn initialize_refuses_a_changed_off_page_tool_dependency() {
     let mut fixture = Fixture::new();
     let mut frames: Vec<Value> = String::from_utf8(fixture.bytes.clone())

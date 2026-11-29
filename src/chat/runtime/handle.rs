@@ -400,26 +400,27 @@ impl Handle {
     pub fn command(&self, command: Command) -> Result<(), String> {
         self.try_command(command).map_err(String::from)
     }
-    pub(crate) fn try_command(&self, command: Command) -> Result<(), Rejection> {
+    pub fn try_command(&self, command: Command) -> Result<(), Rejection> {
         match &self.0 {
             Owner::Local(local) => local.try_command(command),
             Owner::Remote(remote) => remote.submit(None, command),
         }
     }
     /// Delivers work through the daemon's ledger, which outlives this owner.
-    pub fn deliver(
+    /// The callback starts only on a fresh attempt and reports whether the
+    /// work was accepted or may already have reached the provider.
+    pub fn deliver<F: FnOnce(bool)>(
         &self,
         deliveries: &super::Deliveries,
         chat: crate::model::TerminalId,
         command: Command,
         key: chat::DeliveryKey,
-        given_work: impl FnOnce(),
-    ) -> Result<(), String> {
+        begin_work: impl FnOnce() -> F,
+    ) -> Result<(), Rejection> {
         match &self.0 {
-            Owner::Local(local) => local.deliver(deliveries, chat, command, key, given_work),
-            Owner::Remote(remote) => remote.deliver(deliveries, chat, command, key, given_work),
+            Owner::Local(local) => local.deliver(deliveries, chat, command, key, begin_work),
+            Owner::Remote(remote) => remote.deliver(deliveries, chat, command, key, begin_work),
         }
-        .map_err(String::from)
     }
     pub fn try_idle_prompt(&self, text: String) -> Result<(), Rejection> {
         match &self.0 {

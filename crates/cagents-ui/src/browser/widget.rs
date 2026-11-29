@@ -1,4 +1,8 @@
-use std::{collections::BTreeSet, marker::PhantomData, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    marker::PhantomData,
+    sync::Arc,
+};
 
 use cosmic::iced::{
     Event, Length, Point, Rectangle, Size,
@@ -22,11 +26,10 @@ use super::{
 
 #[derive(Default)]
 struct WidgetState {
-    shortcut_keys: Vec<keyboard::key::Physical>,
     focused: bool,
     focus_requested: bool,
     cursor_inside: bool,
-    pointer_capture: u8,
+    pointer_capture: HashSet<Button>,
     touch_capture: BTreeSet<u64>,
     last_cursor: Option<Point>,
     last_geometry: Option<(PhysicalViewport, SurfacePlacement)>,
@@ -242,8 +245,15 @@ impl<'a, Message> BrowserWidget<'a, Message> {
             // A pointer press can request model focus one message before the
             // model grants it. Covering that pending request must release its
             // capture even if the browser had not become focused yet.
+            if !state.focused
+                && (state.focus_requested
+                    || !state.pointer_capture.is_empty()
+                    || !state.touch_capture.is_empty())
+            {
+                self.handle.abandon_input();
+            }
             state.focus_requested = false;
-            state.pointer_capture = 0;
+            state.pointer_capture.clear();
             state.touch_capture.clear();
             state.preedit = None;
         }
@@ -256,7 +266,7 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         self.handle.set_focused(focused)?;
         state.focused = focused;
         if !focused {
-            state.pointer_capture = 0;
+            state.pointer_capture.clear();
             state.touch_capture.clear();
             state.preedit = None;
         }
@@ -379,7 +389,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             Event::Mouse(cosmic::iced::mouse::Event::CursorMoved { position }) => {
                 state.last_cursor = Some(*position);
                 let inside = bounds.contains(*position);
-                if inside || state.pointer_capture != 0 {
+                if inside || !state.pointer_capture.is_empty() {
                     self.send(
                         BrowserInput::MouseMove {
                             point: self.device_point(bounds, *position),
@@ -406,7 +416,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                         state.focus_requested = true;
                         shell.publish(message);
                     }
-                    state.pointer_capture |= button_bit(*button);
+                    state.pointer_capture.insert(*button);
                     state.last_cursor =
                         Some(Point::new(bounds.x + position.x, bounds.y + position.y));
                     self.send(
@@ -424,9 +434,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 }
             }
             Event::Mouse(cosmic::iced::mouse::Event::ButtonReleased(button))
-                if state.pointer_capture & button_bit(*button) != 0 =>
+                if state.pointer_capture.remove(button) =>
             {
-                state.pointer_capture &= !button_bit(*button);
                 if let Some(position) = state.last_cursor {
                     self.send(
                         BrowserInput::MouseButton {
@@ -487,7 +496,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 self.send(
                     BrowserInput::Touch {
                         state: touch_state,
-                        id: id.min(i32::MAX as u64) as i32,
+                        // Wayland finger IDs are signed i32 values carried as u64 by iced.
+                        id: id as i32,
                         point: self.device_point(bounds, position),
                     },
                     shell,
@@ -508,8 +518,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                     };
                     callback(event.clone())
                 }) {
-                    if !state.shortcut_keys.contains(physical_key) {
-                        state.shortcut_keys.push(*physical_key);
+                    if !repeat {
+                        self.handle.shortcut_pressed(*physical_key);
                     }
                     shell.publish(message);
                     shell.capture_event();
@@ -536,15 +546,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 modifiers,
                 ..
             }) if self.model_focused => {
-                if let Some(index) = state
-                    .shortcut_keys
-                    .iter()
-                    .position(|key| key == physical_key)
-                {
-                    state.shortcut_keys.swap_remove(index);
-                    shell.capture_event();
-                    return;
-                }
                 self.send(
                     iced_key(
                         ButtonState::Released,
@@ -592,7 +593,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             }
             Event::Window(window::Event::Unfocused) if state.focused => {
                 state.focused = false;
-                state.pointer_capture = 0;
+                state.pointer_capture.clear();
                 state.touch_capture.clear();
                 state.preedit = None;
                 if let Err(error) = self.handle.set_focused(false) {
@@ -632,18 +633,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
         _viewport: &Rectangle,
     ) {
         // Servo renders directly into the positioned Wayland child surface.
-    }
-}
-
-fn button_bit(button: Button) -> u8 {
-    match button {
-        Button::Left => 1,
-        Button::Right => 2,
-        Button::Middle => 4,
-        Button::Back => 8,
-
-        Button::Forward => 16,
-        Button::Other(_) => 32,
     }
 }
 
@@ -722,7 +711,7 @@ mod tests {
         // outside the browser or inside the portion clipped by the workspace.
         let state = tree.state.downcast_mut::<WidgetState>();
         state.cursor_inside = true;
-        state.pointer_capture = 1;
+        state.pointer_capture.insert(Button::Left);
         state.last_cursor = Some(Point::new(60.0, 80.0));
         for cursor in [
             mouse::Cursor::Available(Point::new(250.0, 80.0)),
@@ -757,7 +746,12 @@ mod tests {
         let commands = handle.mailbox.drain_coalesced();
         assert_eq!(commands.presented, Some(false));
         assert!(commands.wheel.is_none());
-        assert_eq!(tree.state.downcast_ref::<WidgetState>().pointer_capture, 0);
+        assert!(
+            tree.state
+                .downcast_ref::<WidgetState>()
+                .pointer_capture
+                .is_empty()
+        );
     }
 
     #[test]
@@ -770,7 +764,7 @@ mod tests {
             state.geometry_presented = true;
             state.last_presented = Some(true);
             state.focused = true;
-            state.pointer_capture = 1;
+            state.pointer_capture.insert(Button::Left);
             state.touch_capture.insert(7);
             state.preedit = Some(Preedit::new());
         }
@@ -781,7 +775,7 @@ mod tests {
         assert_eq!(commands.focused, Some(false));
         let state = tree.state.downcast_ref::<WidgetState>();
         assert!(!state.focused);
-        assert_eq!(state.pointer_capture, 0);
+        assert!(state.pointer_capture.is_empty());
         assert!(state.touch_capture.is_empty());
         assert!(state.preedit.is_none());
         covered.diff(&mut tree);

@@ -267,6 +267,7 @@ fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
     drop(app.finish_update(
         task,
         UpdateEntry {
+            channel_cleanup_paused: false,
             notice_control: None,
             timed: false,
             settled_projection: Task::none(),
@@ -512,6 +513,7 @@ fn a_nested_message_that_changes_attention_scope_resets_the_activation() {
         drop(app.finish_update(
             task,
             UpdateEntry {
+                channel_cleanup_paused: false,
                 notice_control: None,
                 timed: false,
                 settled_projection: Task::none(),
@@ -555,6 +557,7 @@ fn an_update_run_during_admission_leaves_the_message_its_scope_change() {
     drop(app.finish_update(
         task,
         UpdateEntry {
+            channel_cleanup_paused: false,
             notice_control: None,
             timed: false,
             settled_projection: Task::none(),

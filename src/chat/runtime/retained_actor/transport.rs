@@ -2653,22 +2653,25 @@ impl RemoteActor {
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
             .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
     }
-    pub fn deliver(
+    pub fn deliver<F: FnOnce(bool)>(
         &self,
         deliveries: &super::super::Deliveries,
         chat: crate::model::TerminalId,
         command: Command,
         key: chat::DeliveryKey,
-        given_work: impl FnOnce(),
+        begin_work: impl FnOnce() -> F,
     ) -> Result<(), Rejection> {
-        deliveries.deliver(
+        deliveries.deliver_observed(
             chat,
             key,
             ACKNOWLEDGEMENT_WAIT,
             || Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()),
             || {
-                given_work();
-                self.enqueue(None, command).map_err(Rejection::Refused)
+                let settled = begin_work();
+                (
+                    self.enqueue(None, command).map_err(Rejection::Refused),
+                    settled,
+                )
             },
         )
     }

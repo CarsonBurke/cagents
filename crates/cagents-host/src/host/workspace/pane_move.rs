@@ -11,8 +11,7 @@
 //! gives it a new pane in the destination instead: the same conversation,
 //! with no provider started or replayed.
 use super::{
-    super::agent_execution::terminals, Registry, edit_then, edit_then_guarded, snapshot,
-    unavailable,
+    super::agent_execution::terminals, Registry, edit_then_guarded, snapshot, unavailable,
 };
 use crate::{
     host::state::{ClientId, SharedHost},
@@ -23,7 +22,10 @@ use crate::{
         views::{Change, Pane, Scope, View},
     },
 };
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
+};
 
 /// Conflicting edits a move re-reads and re-authorizes before it gives up.
 const ATTEMPTS: usize = 3;
@@ -46,6 +48,7 @@ struct Made {
     registry: uuid::Uuid,
     channel: ModelChannel,
     view_revision: u64,
+    edited: Arc<AtomicBool>,
 }
 
 pub(in crate::host) fn move_pane(
@@ -83,8 +86,8 @@ pub(in crate::host) fn move_pane(
                 expected_view_revision: made.view_revision,
             },
             None,
-            |_, db| Registry::guard_unchanged_channel(db, &made.channel),
-            |_| Ok(()),
+            |_, db| Registry::guard_unchanged_channel(db, &made.channel, &made.edited),
+            |_, _| Ok(()),
         );
     }
     moved
@@ -250,7 +253,7 @@ fn attempt(
                 }
                 Ok(Some(state))
             },
-            |registry| Ok(registry.model().ok()),
+            |registry, _| Ok(registry.model().ok()),
         ) {
             Err(error)
                 if error.code == ProtocolErrorCode::ViewConflict && conflicts + 1 < ATTEMPTS =>
@@ -328,7 +331,18 @@ fn make_channel(
         title_source: crate::model::ChannelTitleSource::Manual,
         checkout: None,
     };
-    let (applied, ()) = edit_then(host, origin, edit, |_| Ok(()))?;
+    let (applied, edited) = edit_then_guarded(
+        host,
+        origin,
+        edit,
+        None,
+        |_, _| Ok(()),
+        |registry, applied| {
+            Ok(applied
+                .changed
+                .then(|| registry.watch_provisional_channel(id)))
+        },
+    )?;
     // The registry does not make a deleted channel's id again.
     let channel = applied
         .receipt
@@ -346,10 +360,11 @@ fn make_channel(
         .find(|view| view.scope == scope)
         .and_then(|view| view.after)
         .unwrap_or(0);
-    Ok(applied.changed.then_some(Made {
+    Ok(edited.map(|edited| Made {
         registry: applied.receipt.identity,
         channel,
         view_revision,
+        edited,
     }))
 }
 

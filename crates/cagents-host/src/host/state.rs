@@ -433,11 +433,12 @@ pub(crate) struct HostState {
     /// reopened for them, so a retry or a racing delivery still reports the
     /// reopening. Bounded, and lost with the daemon.
     pub(super) reopened_runs: std::collections::VecDeque<crate::model::RunId>,
-    /// Resume successors that took over their agent when they started and
-    /// have been given no work since. Ending one gives the agent back stopped,
-    /// for the next resume to take over, rather than retiring it: until then
-    /// the successor is only a reopening its card may still give up.
-    pub(super) idle_adoptions: BTreeSet<TerminalId>,
+    /// Exact work receipts retained for adopted restarts. Closing a restart
+    /// that took no work leaves its agent stopped for a later resume.
+    pub(super) idle_adoptions: BTreeMap<TerminalId, super::agent_execution::ChatWork>,
+    /// Work sent to each resident instance, including before agent adoption.
+    pub(super) chat_work_instances:
+        BTreeMap<TerminalId, (uuid::Uuid, super::agent_execution::ChatWork)>,
     pub(super) execution_startups: BTreeMap<
         crate::model::AgentId,
         (
@@ -677,7 +678,8 @@ impl HostState {
             execution_gates: BTreeMap::new(),
             execution_starts: BTreeMap::new(),
             reopened_runs: std::collections::VecDeque::new(),
-            idle_adoptions: BTreeSet::new(),
+            idle_adoptions: BTreeMap::new(),
+            chat_work_instances: BTreeMap::new(),
             execution_startups: BTreeMap::new(),
             model_watchers: BTreeSet::new(),
             client_peers: BTreeMap::new(),
@@ -1092,6 +1094,7 @@ impl HostState {
 
     pub(super) fn remove_chat(&mut self, id: TerminalId) -> Option<super::chat::Record> {
         let record = self.chats.remove(&id)?;
+        self.chat_work_instances.remove(&id);
         self.direct_chat_resumes.remove(&id);
         self.exited_queue_archive
             .forget_resident(record.execution_instance);
@@ -5978,26 +5981,6 @@ pub(super) fn spawn_pending_terminal(
         None,
     )
     .map(|(descriptor, _)| descriptor)
-}
-
-pub(super) fn spawn_terminal_view(
-    shared: &SharedHost,
-    client_id: ClientId,
-    session: TerminalSession,
-    options: TerminalSpawnOptions,
-    execution_environment: Option<crate::terminal_ipc::ChatExecutionEnvironment>,
-    paired: bool,
-) -> Result<TerminalDescriptor, ProtocolError> {
-    start_terminal_view(
-        shared,
-        client_id,
-        session,
-        options,
-        execution_environment,
-        paired,
-        None,
-        None,
-    )
 }
 
 /// Returns the exact worker published with the descriptor. A subsequent lookup

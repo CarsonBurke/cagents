@@ -1113,25 +1113,33 @@ impl ExecutionEvidence {
     /// Classify execution independently of adoption capabilities. Missing
     /// listener ownership or continuity is not evidence of a surviving writer.
     fn classify_codex(&self, source: &Session) -> SavedExecution {
-        saved_codex_execution(self.codex_retirement(source))
+        saved_codex_execution(self.codex_retirement(source, None))
     }
 
     fn codex_execution(&self, source: &Session) -> CodexExecution {
-        self.inspect_codex_execution(source, false)
+        self.inspect_codex_execution(source, CodexInspection::Writers)
             .unwrap_or_else(|reason| CodexExecution::Unproved { reason })
     }
 
     // Saved-source inspection and lost Close can retire authority. They
     // require the old source's exact proof when Darwin observes no writer.
-    fn codex_retirement(&self, source: &Session) -> CodexExecution {
-        self.inspect_codex_execution(source, true)
+    fn codex_retirement(
+        &self,
+        source: &Session,
+        owned_startup: Option<&Session>,
+    ) -> CodexExecution {
+        let (source, inspection) = match owned_startup {
+            Some(issued) => (issued, CodexInspection::StartupTeardown),
+            None => (source, CodexInspection::Retirement),
+        };
+        self.inspect_codex_execution(source, inspection)
             .unwrap_or_else(|reason| CodexExecution::Unproved { reason })
     }
 
     fn inspect_codex_execution(
         &self,
         source: &Session,
-        require_receipt: bool,
+        inspection: CodexInspection,
     ) -> Result<CodexExecution, String> {
         use crate::daemon::holder_registry::{self, Kind};
         let native_holders = self.native_holders.as_ref().map_err(Clone::clone)?;
@@ -1247,9 +1255,9 @@ impl ExecutionEvidence {
             self.deadline,
         );
         #[cfg(target_os = "linux")]
-        let _ = require_receipt;
+        let _ = inspection;
         #[cfg(target_os = "macos")]
-        let scan = if require_receipt
+        let scan = if inspection != CodexInspection::Writers
             && self.processes == Path::new("/proc")
             && !earlier_boot
             && matches!(scan, Ok(CodexExecution::Ended))
@@ -1259,7 +1267,8 @@ impl ExecutionEvidence {
                 || source.recorded_codex_socket().is_some()
                 || holders.iter().any(Option::is_some))
             && !(holders.iter().all(Option::is_none)
-                && crate::chat::native_holder::inspect_closed_source(source, &self.boot)?)
+                && (inspection == CodexInspection::StartupTeardown
+                    || crate::chat::native_holder::inspect_closed_source(source, &self.boot)?))
         {
             Ok(CodexExecution::Unproved {
                 reason: "No exact retirement proves the prior Darwin Codex writer is gone".into(),
@@ -1284,6 +1293,13 @@ impl ExecutionEvidence {
             (result, _, _) => result,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodexInspection {
+    Writers,
+    Retirement,
+    StartupTeardown,
 }
 
 pub(super) const CODEX_PROCESS_STARTING: &str = "A process has not published its arguments yet";
@@ -1381,6 +1397,7 @@ pub(super) fn execution_end(
     source: &Session,
     boot: &crate::model::BootId,
     owners: Result<Vec<(crate::daemon::holder_registry::Record, bool)>, String>,
+    owned_startup: Option<&Session>,
 ) -> ExecutionEnd {
     let census = owners.as_ref().map_err(Clone::clone).map(|owners| {
         owners
@@ -1406,7 +1423,7 @@ pub(super) fn execution_end(
         ..ExecutionEvidence::codex(boot)
     };
     let saved = if source.launch.provider == crate::agent::Provider::Codex {
-        match evidence.codex_retirement(source) {
+        match evidence.codex_retirement(source, owned_startup) {
             CodexExecution::Unproved { reason } if reason == CODEX_PROCESS_STARTING => {
                 return ExecutionEnd::Starting;
             }

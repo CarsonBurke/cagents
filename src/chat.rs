@@ -3314,6 +3314,23 @@ pub struct FileChange {
     pub lines: LineOrigin,
 }
 
+#[cfg(feature = "host")]
+impl FileChange {
+    pub(crate) fn confirm(&mut self, updated: bool, diff: Option<String>) -> bool {
+        let kind_changed = updated && self.kind != ChangeKind::Updated;
+        if kind_changed {
+            self.kind = ChangeKind::Updated;
+        }
+        let patch_changed = diff.is_some_and(|diff| {
+            let changed = self.lines != LineOrigin::File || self.diff != diff;
+            self.diff = diff;
+            self.lines = LineOrigin::File;
+            changed
+        });
+        kind_changed || patch_changed
+    }
+}
+
 /// As derived, except that a client from before [`LineOrigin`] is sent the
 /// fields it decodes.
 impl Serialize for FileChange {
@@ -3814,13 +3831,13 @@ impl Item {
         TranscriptPart::parse(&self.id).is_some()
     }
 
-    /// Settle an existing tool row without replacing its input or output.
+    /// Settle an existing tool row using the authoritative parts of its result.
     #[cfg(feature = "host")]
     pub(crate) fn settle_tool(
         &mut self,
         status: ToolStatus,
         exit_code: Option<i32>,
-        output: Option<String>,
+        detail: Option<ToolSettlementDetail>,
         at: Option<u64>,
     ) -> bool {
         let Some(current) = self.content.status_mut() else {
@@ -3837,18 +3854,67 @@ impl Item {
             *current = exit_code;
             changed = true;
         }
-        if let Some(output) = output
-            && let ItemContent::Command {
-                output: current, ..
+        changed |= match (detail, &mut self.content) {
+            (
+                Some(ToolSettlementDetail::Output(output)),
+                ItemContent::Command {
+                    output: current, ..
+                }
+                | ItemContent::Tool {
+                    output: current, ..
+                },
+            ) if *current != output => {
+                *current = output;
+                true
             }
-            | ItemContent::Tool {
-                output: current, ..
-            } = &mut self.content
-            && *current != output
-        {
-            *current = output;
-            changed = true;
-        }
+            (
+                Some(ToolSettlementDetail::CommandSummary(summary)),
+                ItemContent::Command {
+                    action: CommandAction::Run,
+                    output,
+                    ..
+                },
+            ) if output.is_empty() && !summary.is_empty() => {
+                *output = summary;
+                true
+            }
+            (
+                Some(ToolSettlementDetail::EditApplied { updated, diff }),
+                ItemContent::Changes { changes, .. },
+            ) => {
+                if let [change] = changes.as_mut_slice() {
+                    change.confirm(updated, diff)
+                } else {
+                    false
+                }
+            }
+            (
+                Some(ToolSettlementDetail::EditFailed {
+                    name,
+                    input,
+                    output,
+                }),
+                content @ ItemContent::Changes { .. },
+            ) => {
+                let input = input.unwrap_or_else(|| {
+                    let ItemContent::Changes { changes, .. } = content else {
+                        unreachable!();
+                    };
+                    serde_json::json!({
+                        "file_path": changes.first().map(|change| change.path.as_str())
+                    })
+                    .to_string()
+                });
+                *content = ItemContent::Tool {
+                    name,
+                    input,
+                    output,
+                    status,
+                };
+                true
+            }
+            _ => false,
+        };
         if changed {
             self.started_at = self.started_at.or(self.at).or(at);
             self.at = at;
@@ -4592,13 +4658,29 @@ pub enum Event {
         id: String,
         status: ToolStatus,
         exit_code: Option<i32>,
-        output: Option<String>,
+        detail: Option<ToolSettlementDetail>,
     },
     /// The answer to a [`Command::SideQuestion`]. The runtime hands it to the
     /// surfaces and keeps it out of the snapshot and the store, so it is
     /// never serialized.
     #[serde(skip)]
     SideAnswer(SideAnswer),
+}
+
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolSettlementDetail {
+    Output(String),
+    CommandSummary(String),
+    EditApplied {
+        updated: bool,
+        diff: Option<String>,
+    },
+    EditFailed {
+        name: String,
+        input: Option<String>,
+        output: String,
+    },
 }
 
 #[cfg(feature = "host")]

@@ -1388,6 +1388,7 @@ impl OwedProjection {
 /// What `update` notes before dispatching its message, for the projection
 /// and the postlude that follow it.
 struct UpdateEntry {
+    channel_cleanup_paused: bool,
     notice_control: Option<NoticeSeverity>,
     /// The update's workspace pipeline timing is on, so its chrome
     /// projection times its phases too.
@@ -5239,6 +5240,10 @@ pub enum Message {
         result: Result<Box<LoadedRepository>, String>,
     },
     PassiveWorktreeOwners(Box<worktree_ui::PassiveWorktreeOwners>),
+    InitialWorktreeProtection {
+        request: u64,
+        read: Arc<std::sync::Mutex<Option<crate::worktree_cleanup::InitialWindowProtection>>>,
+    },
     AttachedWorktreePrsResolved {
         project_id: ProjectId,
         generation: u64,
@@ -9981,7 +9986,8 @@ impl Cagents {
     /// the state as it now stands. This is the `Full` projection, which every
     /// narrower one must agree with.
     fn project_workspace(&mut self, reconcile_row_selection: bool) -> Task<Message> {
-        projection_stage!("worktree_protections", self.sync_worktree_protections());
+        let protections =
+            projection_stage!("worktree_protections", self.sync_worktree_protections());
         projection_stage!("sidebar_selection", self.synchronize_sidebar_selection());
         projection_stage!("sidebar_channels", self.refresh_sidebar_channels());
         projection_stage!(
@@ -10030,7 +10036,7 @@ impl Cagents {
         // Another project shown, or a review or the workspace switcher closed.
         let approval =
             projection_stage!("automation_requests", self.read_owed_automation_requests());
-        Task::batch([binding, chrome, terminal_probes, approval, git])
+        Task::batch([protections, binding, chrome, terminal_probes, approval, git])
     }
 
     /// Builds chrome for cards that appeared or were renamed, drops entries for
@@ -17639,7 +17645,6 @@ impl Application for Cagents {
             .apply_project_order(&app.durable.project_order);
         app.sidebar_state
             .set_worktree_sort(app.settings.worktree_sort);
-        app.sync_worktree_protections();
         app.sidebar_state
             .set_sidebar_worktrees(app.settings.sidebar_worktrees);
         app.sidebar_state
@@ -17690,7 +17695,8 @@ impl Application for Cagents {
             app.pane_inspectors = pane_inspector::PaneInspectors::default();
             app.sync_refresh_reconciliation_deadline();
             let chrome = app.sync_chrome();
-            return (app, chrome);
+            let protections = app.sync_worktree_protections();
+            return (app, Task::batch([chrome, protections]));
         }
         let scope = app.restore_window_view(window_view, scope_project);
         // Closed/exited replacements can still owe a lost durable acknowledgement.
@@ -17710,6 +17716,7 @@ impl Application for Cagents {
         app.start_notifications();
         let mut tasks = vec![
             scope,
+            app.sync_worktree_protections(),
             app.commit_terminal_handoffs(),
             Self::editor_discovery_task(),
             app.rehydrate_worktree_operations(),
@@ -17721,6 +17728,9 @@ impl Application for Cagents {
             app.update_update_ui(update_ui::Action::InspectInstallation),
             app.load_accounts(),
         ];
+        if let Some(cache) = crate::browser_cache::directory() {
+            tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());
+        }
         // Unused default chats are never saved. Recreate the active scope's
         // placeholder only after restored runtimes have been initialized.
         tasks.push(app.ensure_default_pane());
@@ -18660,6 +18670,8 @@ impl Application for Cagents {
         // An update can run inside another's admission, before that one's
         // handler: its postlude answers only for its own messages.
         let enclosing_scope_changed = std::mem::take(&mut self.attention_scope_changed);
+        let channel_cleanup_paused =
+            self.update_prepared || self.workspace.pending_close().is_some();
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
@@ -18667,6 +18679,7 @@ impl Application for Cagents {
         let task = self.finish_update(
             task,
             UpdateEntry {
+                channel_cleanup_paused,
                 notice_control,
                 timed: _workspace_timing.is_some(),
                 settled_projection,
@@ -19207,6 +19220,9 @@ impl Cagents {
                 handled!(task)
             }
             Message::PassiveWorktreeOwners(owners) => self.apply_passive_owners(*owners),
+            Message::InitialWorktreeProtection { request, read } => {
+                self.finish_initial_protection(request, &read)
+            }
             Message::AttachedWorktreePrsResolved {
                 project_id,
                 generation,
@@ -21373,6 +21389,7 @@ impl Cagents {
     /// behind: notices, the close queue, attention and keyboard focus.
     fn finish_update(&mut self, task: Task<Message>, entry: UpdateEntry) -> Task<Message> {
         let UpdateEntry {
+            channel_cleanup_paused,
             notice_control,
             timed,
             settled_projection,
@@ -21396,11 +21413,18 @@ impl Cagents {
         let settings_due = self.settings_blur_pending();
         let settings = self.flush_settings_on_blur();
         let (close, advanced) = self.settle_close_queue();
-        let task = Task::batch([task, settings, close]);
+        let channels = if channel_cleanup_paused {
+            self.resume_project_channel_deletions()
+        } else {
+            None
+        };
+        let resumed = channels.is_some();
+        let task = Task::batch([task, settings, close].into_iter().chain(channels));
         // The shared tail can change the workspace of a repaint or camera
         // update too. A close that is still waiting owes no extra work.
         if settings_due
             || advanced
+            || resumed
             || scoped_source.is_some_and(|source| source.as_ptr() != Arc::as_ptr(&self.durable))
         {
             projection = Projection::Full;
@@ -21468,8 +21492,7 @@ impl Cagents {
             // worktree or repository binding. A frame can end an animation
             // that releases a pane, so its worktree protection is kept.
             Projection::Full if camera_only => {
-                projection_stage!("worktree_protections", self.sync_worktree_protections());
-                Task::none()
+                projection_stage!("worktree_protections", self.sync_worktree_protections())
             }
             Projection::Full => {
                 #[cfg(test)]

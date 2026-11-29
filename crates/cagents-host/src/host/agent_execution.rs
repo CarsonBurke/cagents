@@ -1369,7 +1369,6 @@ fn dispatch(
         // still requires its explicitly selected account to be registered.
         selected_account(&accepted.agent.spec).map_err(before)?;
     }
-    given_work(host, session.id);
     // Once command submission begins an absent acknowledgement is ambiguous.
     // Only the adapter's exact correlated result may declare success.
     let run = accepted.run.id;
@@ -1379,14 +1378,16 @@ fn dispatch(
     {
         mailbox::deliver_run(host, session.id, run, &handle, request.prompt)
     } else {
-        handle.command_for_run(
-            run,
-            Command::Prompt {
-                text: request.prompt,
-                attachments: Vec::new(),
-                mode: PromptMode::Send,
-            },
-        )
+        submit_work(Some(host), session.id, &handle, || {
+            handle.command_for_run(
+                run,
+                Command::Prompt {
+                    text: request.prompt,
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
+        })
     };
     submission.map_err(|rejection| match rejection {
         chat::runtime::Rejection::Refused(error) => before(error),
@@ -1618,12 +1619,12 @@ pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
 }
 
 pub(super) fn retired(host: &SharedHost, session: &chat::Session) -> Result<(), String> {
-    if host
+    let adoption = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .idle_adoptions
-        .remove(&session.id)
-    {
+        .remove(&session.id);
+    if adoption.is_some_and(|work| work.is_idle()) {
         return stopped(host, session);
     }
     // Normal interactive sessions still work without the optional registry.
@@ -1657,13 +1658,92 @@ pub(super) fn stopped(host: &SharedHost, session: &chat::Session) -> Result<(), 
     Ok(())
 }
 
-/// The conversation `chat` is being given work, so it no longer only reopens
-/// its agent's conversation: ending it from now on retires that agent.
-pub(in crate::host) fn given_work(host: &SharedHost, chat: TerminalId) {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .idle_adoptions
-        .remove(&chat);
+#[derive(Default)]
+struct WorkState {
+    pending: usize,
+    accepted: bool,
+}
+
+#[derive(Default, Clone)]
+pub(super) struct ChatWork(Arc<Mutex<WorkState>>);
+
+impl ChatWork {
+    pub(super) fn is_idle(&self) -> bool {
+        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        // A close may beat the dispatcher's receipt. Until the attempt
+        // reports a refusal, the actor might already have taken the work.
+        !state.accepted && state.pending == 0
+    }
+}
+
+impl HostState {
+    pub(super) fn chat_work(&mut self, chat: TerminalId, instance: uuid::Uuid) -> ChatWork {
+        let entry = self
+            .chat_work_instances
+            .entry(chat)
+            .or_insert_with(|| (instance, ChatWork::default()));
+        if entry.0 != instance {
+            *entry = (instance, ChatWork::default());
+        }
+        entry.1.clone()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct WorkAttempt(Option<ChatWork>);
+
+impl WorkAttempt {
+    pub(super) fn finish(mut self, accepted: bool) {
+        self.settle(accepted);
+    }
+
+    fn settle(&mut self, accepted: bool) {
+        if let Some(work) = self.0.take() {
+            let mut work = work.0.lock().unwrap_or_else(|p| p.into_inner());
+            work.pending -= 1;
+            work.accepted |= accepted;
+        }
+    }
+}
+
+impl Drop for WorkAttempt {
+    fn drop(&mut self) {
+        // Losing the dispatch outcome cannot prove that nothing was sent.
+        self.settle(true);
+    }
+}
+
+/// Track submissions on the exact attachment even before a managed agent is
+/// bound to it. Callers settle a known refusal without leaving work behind.
+pub(super) fn begin_work(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+) -> WorkAttempt {
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(record) = state
+        .chats
+        .get(&chat)
+        .filter(|record| record.handle.same_attachment(handle))
+    else {
+        return WorkAttempt::default();
+    };
+    let instance = record.execution_instance;
+    let work = state.chat_work(chat, instance);
+    work.0.lock().unwrap_or_else(|p| p.into_inner()).pending += 1;
+    WorkAttempt(Some(work))
+}
+
+pub(super) fn submit_work(
+    host: Option<&SharedHost>,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+    submit: impl FnOnce() -> Result<(), chat::runtime::Rejection>,
+) -> Result<(), chat::runtime::Rejection> {
+    let work = host.map_or_else(WorkAttempt::default, |host| begin_work(host, chat, handle));
+    let result = submit();
+    work.finish(!matches!(result, Err(chat::runtime::Rejection::Refused(_))));
+    result
 }
 
 /// A restart candidate identifies one resident actor, and for a window
@@ -1827,8 +1907,8 @@ fn adopt_successor(
         // Closes outside the dispatch gate reserve the chat before taking
         // this registry lock for retirement preflight.
         let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let work = {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             // The attachment may have closed while we waited for the gate,
             // or a same-ID replacement may have installed a different actor.
             if !restart.is_current(&state) {
@@ -1842,17 +1922,18 @@ fn adopt_successor(
             {
                 return Err("The predecessor is still running in this daemon".into());
             }
-        }
+            state.chat_work(successor.id, restart.instance)
+        };
         if predecessor_ended {
             store.stop_agent_process(&HostedSession::Chat(predecessor.clone()), now())?;
         }
         let changed = store.adopt_successor(predecessor, successor)?;
         if changed {
-            // Close and dispatch must see the idle marker with the new binding.
+            // The successor may have taken work before the durable binding.
             host.lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .idle_adoptions
-                .insert(successor.id);
+                .insert(successor.id, work);
         }
         changed
     };

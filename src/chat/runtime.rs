@@ -1416,26 +1416,27 @@ impl LocalHandle {
         })
     }
 
-    fn deliver(
+    fn deliver<F: FnOnce(bool)>(
         &self,
         deliveries: &Deliveries,
         chat: crate::model::TerminalId,
         command: Command,
         key: DeliveryKey,
-        given_work: impl FnOnce(),
+        begin_work: impl FnOnce() -> F,
     ) -> Result<(), Rejection> {
-        deliveries.deliver(
+        deliveries.deliver_observed(
             chat,
             key,
             COMMAND_ACKNOWLEDGEMENT,
             unacknowledged_command,
             || {
-                given_work();
-                self.enqueue_actor_command(ActorCommand::Provider {
+                let settled = begin_work();
+                let reply = self.enqueue_actor_command(ActorCommand::Provider {
                     run: None,
                     command,
                     decline_only: false,
-                })
+                });
+                (reply, settled)
             },
         )
     }
@@ -5566,10 +5567,10 @@ fn apply_projected_event(
             id,
             status,
             exit_code,
-            output,
+            detail,
         } => {
             let settle = |item: &mut Arc<Item>| {
-                Arc::make_mut(item).settle_tool(status, exit_code, output, observed_at());
+                Arc::make_mut(item).settle_tool(status, exit_code, detail, observed_at());
             };
             if let Some(parent) = parent {
                 if let Some(agent) = state.subagents.iter_mut().find(|agent| agent.id == parent)

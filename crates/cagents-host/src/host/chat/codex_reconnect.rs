@@ -180,6 +180,7 @@ impl Managed {
         registry: &mut Registry,
         state: &mut HostState,
         session: &Session,
+        instance: uuid::Uuid,
     ) -> Result<(), String> {
         if !chat::is_upgrade_recovery(&self.previous, session)
             || !registry.adopt_successor(&self.previous, session)?
@@ -198,7 +199,8 @@ impl Managed {
                 source: issued,
                 launch: self.previous.launch.clone(),
             });
-        state.idle_adoptions.insert(session.id);
+        let work = state.chat_work(session.id, instance);
+        state.idle_adoptions.insert(session.id, work);
         Ok(())
     }
 }

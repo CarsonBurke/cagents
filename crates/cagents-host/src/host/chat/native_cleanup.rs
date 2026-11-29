@@ -533,7 +533,7 @@ fn close_retained_inner(
             notifications.retire(source.id);
         }
         drop(state);
-        if let Some(startup) = local_startup {
+        if let Some(super::retained_actor::ClosedStartup { startup, .. }) = local_startup {
             super::retained_actor::forget_startup(host, &startup.source, &startup.context);
         }
         super::super::state::retire_unattached_upgrade_chat(host, source.id);

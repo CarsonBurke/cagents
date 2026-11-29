@@ -4,7 +4,7 @@
 //! contend on the same file description, including across daemon restarts.
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
 };
@@ -428,6 +428,28 @@ impl Protection {
         self._locks.len() + self._directories.len()
     }
 
+    #[cfg(feature = "ui")]
+    fn retain_displaced_directory(&mut self, mut previous: Self) {
+        use std::os::unix::fs::MetadataExt;
+        let same_directories =
+            self._directories.len() == previous._directories.len()
+                && self._directories.iter().zip(&previous._directories).all(
+                    |(current, previous)| {
+                        let (Ok(current), Ok(previous)) = (current.metadata(), previous.metadata())
+                        else {
+                            return false;
+                        };
+                        (current.dev(), current.ino()) == (previous.dev(), previous.ino())
+                    },
+                );
+        if !same_directories {
+            // An editor can still be using a directory moved away from its
+            // admitted pathname. Keep its original leases with that scope.
+            self._locks.append(&mut previous._locks);
+            self._directories.append(&mut previous._directories);
+        }
+    }
+
     /// Worker-side proof that this already-acquired lease protects the exact
     /// model-open root; lexical path equality is insufficient after replacement.
     pub(crate) fn protects_root(&self, root: &crate::fs_safety::Root) -> io::Result<bool> {
@@ -486,19 +508,32 @@ fn lock_path(runtime: &Path, directory: &Path) -> io::Result<PathBuf> {
 }
 
 fn acquire(runtime: &Path, directory: &Path, exclusive: bool) -> io::Result<Protection> {
+    acquire_with_directory_pin(runtime, directory, exclusive, pin_directory)
+}
+
+fn pin_directory(path: &Path) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    acquire_with_directory_pin(runtime, directory, exclusive, |path| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+}
+
+fn worktree_ancestors(directory: &Path) -> impl Iterator<Item = io::Result<&Path>> {
+    directory.ancestors().skip(1).filter_map(|ancestor| {
+        match crate::git_marker::present(&ancestor.join(".git")) {
+            Ok(true) => Some(Ok(ancestor)),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        }
     })
 }
+
 fn acquire_with_directory_pin(
     runtime: &Path,
     directory: &Path,
     exclusive: bool,
-    pin: impl Fn(&Path) -> io::Result<std::fs::File>,
+    mut pin: impl FnMut(&Path) -> io::Result<std::fs::File>,
 ) -> io::Result<Protection> {
     use std::os::unix::fs::MetadataExt;
     // A removal names the checkout by the physical path Git registered, and
@@ -516,20 +551,18 @@ fn acquire_with_directory_pin(
     let directory = directory.canonicalize()?;
     // A nested folder or submodule editor also protects containing Git worktrees.
     // Ordinary folder ancestors do not consume a descriptor each.
-    let mut roots = vec![directory.clone()];
+    let mut roots = vec![directory.as_path()];
     if !exclusive {
-        for ancestor in directory.ancestors().skip(1) {
-            if crate::git_marker::present(&ancestor.join(".git"))? {
-                roots.push(ancestor.to_owned());
-            }
+        for ancestor in worktree_ancestors(&directory) {
+            roots.push(ancestor?);
         }
     }
     let mut locks = Vec::with_capacity(roots.len() * 2);
     let mut directories = Vec::with_capacity(roots.len());
     for root in roots {
-        let held_directory = pin(&root)?;
+        let held_directory = pin(root)?;
         let identity = held_directory.metadata()?;
-        let path = lock_path(runtime, &root)?;
+        let path = lock_path(runtime, root)?;
         let inode_path = path.with_file_name(format!(
             "directory-{:x}-{:x}.lock",
             identity.dev(),
@@ -691,13 +724,88 @@ pub fn fixture_protection(
 pub struct WindowProtections {
     directories: BTreeMap<PathBuf, Protection>,
     resolved: BTreeMap<PathBuf, PathBuf>,
-    requested: std::collections::BTreeSet<PathBuf>,
+    requested: BTreeSet<PathBuf>,
     ready: Option<crate::instance::OwnedLock>,
     retry_after: Option<std::time::Instant>,
     last_failure: Option<String>,
-    missing: std::collections::BTreeSet<PathBuf>,
+    missing: BTreeSet<PathBuf>,
     #[cfg(any(test, feature = "test-support"))]
     fixture_runtime: Option<PathBuf>,
+}
+
+/// The filesystem part of a window's first protection pass. A read owns its
+/// new pathname leases but cannot certify the window ready for cleanup.
+#[cfg(feature = "ui")]
+#[derive(Debug)]
+pub struct InitialWindowProtection {
+    leases: BTreeMap<PathBuf, PreparedWindowLease>,
+}
+
+#[cfg(feature = "ui")]
+#[derive(Debug)]
+struct PreparedWindowLease {
+    lease: Protection,
+    roots: Vec<PathBuf>,
+}
+
+#[cfg(feature = "ui")]
+impl PreparedWindowLease {
+    fn covers_current_roots(&self, root: &crate::fs_safety::Root) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let directory = self.lease.directory();
+        let mut required = std::iter::once(Ok(directory)).chain(worktree_ancestors(directory));
+        // Capture used the same order as acquisition, one descriptor per root.
+        for (expected, pinned) in self.roots.iter().zip(&self.lease._directories) {
+            if required.next().transpose()? != Some(expected.as_path()) {
+                return Ok(false);
+            }
+            let Ok(relative) = expected.strip_prefix("/") else {
+                return Ok(false);
+            };
+            let Ok(named) = crate::fs_safety::open_directory_beneath(root, relative) else {
+                return Ok(false);
+            };
+            let pinned = pinned.metadata()?;
+            let named = named.metadata()?;
+            if (pinned.dev(), pinned.ino()) != (named.dev(), named.ino()) {
+                return Ok(false);
+            }
+        }
+        Ok(required.next().transpose()?.is_none())
+    }
+}
+
+#[cfg(feature = "ui")]
+impl InitialWindowProtection {
+    pub fn read(paths: BTreeSet<PathBuf>) -> Option<Self> {
+        if crate::device::selected().is_some() {
+            return None;
+        }
+        Self::read_in_runtime(paths, &crate::instance::runtime_directory().ok()?)
+    }
+
+    fn read_in_runtime(paths: BTreeSet<PathBuf>, runtime: &Path) -> Option<Self> {
+        let mut leases = BTreeMap::new();
+        for path in paths {
+            let mut roots = Vec::new();
+            let lease = acquire_with_directory_pin(runtime, &path, false, |root| {
+                roots.push(root.to_owned());
+                pin_directory(root)
+            })
+            .ok()?;
+            // Aliases need the ordinary synchronous pass because their
+            // spelling is not covered by the physical pathname lease.
+            if lease.directory() != path {
+                return None;
+            }
+            leases.insert(path, PreparedWindowLease { lease, roots });
+        }
+        Some(Self { leases })
+    }
+
+    pub fn matches(&self, paths: &BTreeSet<PathBuf>) -> bool {
+        self.leases.keys().eq(paths)
+    }
 }
 
 impl WindowProtections {
@@ -740,6 +848,57 @@ impl WindowProtections {
             .get(directory)
             .is_some_and(|held| held == physical)
             && self.directories.contains_key(physical)
+    }
+
+    #[cfg(feature = "ui")]
+    pub fn can_prepare_initial_sync(&self) -> bool {
+        crate::instance::window_is_initialized()
+            && crate::device::selected().is_none()
+            && self.requested.is_empty()
+            && self.ready.is_none()
+            && self.retry_after.is_none()
+    }
+
+    /// Apply a current startup read, publishing the readiness marker only
+    /// after every required lease has been accounted for on this window.
+    #[cfg(feature = "ui")]
+    pub fn install_initial_sync(&mut self, read: InitialWindowProtection) -> io::Result<bool> {
+        self.install_initial_sync_with(read, crate::instance::window_protection_ready)
+    }
+
+    #[cfg(feature = "ui")]
+    fn install_initial_sync_with(
+        &mut self,
+        InitialWindowProtection { leases }: InitialWindowProtection,
+        ready: impl FnOnce() -> io::Result<crate::instance::OwnedLock>,
+    ) -> io::Result<bool> {
+        if !self.requested.is_empty() || self.ready.is_some() || self.retry_after.is_some() {
+            return Ok(false);
+        }
+        let root = crate::fs_safety::Root::open_local(Path::new("/"))?;
+        for lease in leases.values() {
+            if !lease.covers_current_roots(&root)? {
+                return Ok(false);
+            }
+        }
+        let mut paths = Vec::with_capacity(leases.len());
+        for (path, mut prepared) in leases {
+            // Restoring the current scope may have admitted a different
+            // directory at the same path before preparation began.
+            if let Some(previous) = self.directories.remove(&path) {
+                prepared.lease.retain_displaced_directory(previous);
+            }
+            self.directories.insert(path.clone(), prepared.lease);
+            paths.push(path);
+        }
+        self.sync_with(
+            paths,
+            std::time::Instant::now(),
+            |path| Ok(path.to_owned()),
+            |_| Err(io::Error::other("directory lease was not prepared")),
+            ready,
+        )?;
+        Ok(true)
     }
 
     pub fn sync(&mut self, directories: impl IntoIterator<Item = PathBuf>) -> io::Result<()> {
@@ -868,6 +1027,170 @@ impl WindowProtections {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn initial_window_protection_keeps_cleanup_fenced_until_the_read_is_installed() {
+        let fixture = tempfile::tempdir().unwrap();
+        let runtime = fixture.path().join("runtime");
+        let worktree = fixture.path().join("worktree");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::create_dir(&worktree).unwrap();
+        let worktree = worktree.canonicalize().unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../metadata\n").unwrap();
+        let nested = worktree.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let marker = runtime.join("window-ready.lock");
+        let read =
+            InitialWindowProtection::read_in_runtime(BTreeSet::from([nested.clone()]), &runtime)
+                .unwrap();
+        assert!(!marker.exists());
+        assert!(
+            acquire(&runtime, &worktree, true)
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        );
+
+        let ready = || crate::instance::owned_lock(&marker, libc::LOCK_EX | libc::LOCK_NB);
+        let mut protection = WindowProtections::default();
+        assert!(protection.install_initial_sync_with(read, ready).unwrap());
+        assert!(protection.protects_path(&nested, &nested));
+        assert!(ready().is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock));
+        assert!(
+            acquire(&runtime, &worktree, true)
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        );
+        drop(protection);
+        assert!(ready().is_ok());
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn initial_window_protection_reresolves_aliases_before_publishing_readiness() {
+        let fixture = tempfile::tempdir().unwrap();
+        let worktree = fixture.path().join("worktree");
+        let alias = fixture.path().join("alias");
+        std::fs::create_dir(&worktree).unwrap();
+        std::os::unix::fs::symlink(&worktree, &alias).unwrap();
+        let read =
+            InitialWindowProtection::read_in_runtime(BTreeSet::from([alias]), fixture.path());
+        assert!(read.is_none());
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn initial_window_protection_can_follow_explicit_scope_admission() {
+        let fixture = tempfile::tempdir().unwrap();
+        let runtime = fixture.path().canonicalize().unwrap();
+        let selected = runtime.join("selected");
+        let moved = runtime.join("moved");
+        let restored = runtime.join("restored");
+        std::fs::create_dir(&selected).unwrap();
+        std::fs::create_dir(&restored).unwrap();
+        let mut protections = WindowProtections::default();
+        protections.use_fixture_runtime(runtime.clone());
+        protections.protect_next(&selected).unwrap();
+        assert!(protections.protects_path(&selected, &selected));
+        std::fs::rename(&selected, &moved).unwrap();
+        std::fs::create_dir(&selected).unwrap();
+        let read = InitialWindowProtection::read_in_runtime(
+            BTreeSet::from([selected.clone(), restored.clone()]),
+            &runtime,
+        )
+        .unwrap();
+        let marker = runtime.join("window-ready.lock");
+        assert!(
+            protections
+                .install_initial_sync_with(read, || {
+                    for path in [&selected, &moved, &restored] {
+                        assert!(
+                            acquire(&runtime, path, true)
+                                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                        );
+                    }
+                    crate::instance::owned_lock(&marker, libc::LOCK_EX | libc::LOCK_NB)
+                })
+                .unwrap()
+        );
+        assert!(protections.ready.is_some());
+        assert!(protections.protects_path(&restored, &restored));
+        assert!(
+            acquire(&runtime, &moved, true)
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn initial_window_protection_rejects_paths_changed_after_preparation() {
+        for redirect in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            let runtime = fixture.path().canonicalize().unwrap();
+            let parent = runtime.join("parent");
+            let renamed = runtime.join("renamed");
+            let worktree = parent.join("worktree");
+            std::fs::create_dir_all(&worktree).unwrap();
+            let read = InitialWindowProtection::read_in_runtime(
+                BTreeSet::from([worktree.clone()]),
+                &runtime,
+            )
+            .unwrap();
+            std::fs::rename(&parent, &renamed).unwrap();
+            if redirect {
+                // The endpoint still has the same inode. The physical
+                // pathname for it has changed behind an intermediate link.
+                std::os::unix::fs::symlink(&renamed, &parent).unwrap();
+            } else {
+                std::fs::create_dir_all(&worktree).unwrap();
+            }
+
+            let mut protection = WindowProtections::default();
+            assert!(
+                !protection
+                    .install_initial_sync_with(read, || panic!(
+                        "a stale lease cannot certify readiness"
+                    ))
+                    .unwrap()
+            );
+            assert!(protection.ready.is_none());
+        }
+    }
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn initial_window_protection_rejects_git_ancestors_added_after_preparation() {
+        let fixture = tempfile::tempdir().unwrap();
+        let runtime = fixture.path().canonicalize().unwrap();
+        let worktree = runtime.join("worktree");
+        let nested = worktree.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let read =
+            InitialWindowProtection::read_in_runtime(BTreeSet::from([nested.clone()]), &runtime)
+                .unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../metadata\n").unwrap();
+
+        let mut protection = WindowProtections::default();
+        assert!(
+            !protection
+                .install_initial_sync_with(read, || panic!("the Git ancestor is unprotected"))
+                .unwrap()
+        );
+        assert!(protection.ready.is_none());
+        let marker = runtime.join("window-ready.lock");
+        protection
+            .sync_with(
+                [nested],
+                std::time::Instant::now(),
+                |path| path.canonicalize(),
+                |path| acquire(&runtime, path, false),
+                || crate::instance::owned_lock(&marker, libc::LOCK_EX | libc::LOCK_NB),
+            )
+            .unwrap();
+        assert!(protection.ready.is_some());
+        assert!(
+            acquire(&runtime, &worktree, true)
+                .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
 
     /// A plain `File` holding a lock releases it only when every copy closes, and
     /// a sibling test's fork holds a copy until its exec. That is inferred: the test

@@ -3536,7 +3536,13 @@ impl Cagents {
     }
 
     pub(super) fn reconcile_shared_views(&mut self) -> Task<Message> {
-        self.reconcile_shared_views_in(None)
+        let projected = self.reconcile_shared_views_in(None);
+        // Acknowledging a move releases the blocker before projecting its
+        // destination. Cleanup must use membership after that projection.
+        match self.resume_project_channel_deletions() {
+            Some(resumed) => Task::batch([projected, resumed]),
+            None => projected,
+        }
     }
 
     /// Called only after the presentation-only proof has established unchanged

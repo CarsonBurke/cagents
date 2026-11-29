@@ -91,14 +91,10 @@ pub(crate) fn iced_key(
         keyboard::Key::Character(character) => character.to_string(),
         keyboard::Key::Unidentified => "Unidentified".into(),
     };
-    let code = match physical {
-        keyboard::key::Physical::Code(code) => format!("{code:?}"),
-        keyboard::key::Physical::Unidentified(_) => "Unidentified".into(),
-    };
     BrowserInput::Key {
         state,
         key,
-        code,
+        physical_key: physical,
         location: match location {
             keyboard::Location::Standard => BrowserKeyLocation::Standard,
             keyboard::Location::Left => BrowserKeyLocation::Left,
@@ -166,7 +162,7 @@ pub(crate) fn to_servo(input: BrowserInput) -> servo::InputEvent {
         BrowserInput::Key {
             state,
             key,
-            code,
+            physical_key,
             location,
             modifiers,
             repeat,
@@ -179,6 +175,13 @@ pub(crate) fn to_servo(input: BrowserInput) -> servo::InputEvent {
             servo_modifiers.set(keyboard_types::Modifiers::META, modifiers.meta);
             servo_modifiers.set(keyboard_types::Modifiers::CAPS_LOCK, modifiers.caps_lock);
             servo_modifiers.set(keyboard_types::Modifiers::NUM_LOCK, modifiers.num_lock);
+            let servo_code = match physical_key {
+                keyboard::key::Physical::Code(code) => {
+                    keyboard_types::Code::from_str(&format!("{code:?}"))
+                        .unwrap_or(keyboard_types::Code::Unidentified)
+                }
+                keyboard::key::Physical::Unidentified(_) => keyboard_types::Code::Unidentified,
+            };
             servo::InputEvent::Keyboard(servo::KeyboardEvent::new_without_event(
                 match state {
                     ButtonState::Pressed => keyboard_types::KeyState::Down,
@@ -187,7 +190,7 @@ pub(crate) fn to_servo(input: BrowserInput) -> servo::InputEvent {
                 keyboard_types::Key::from_str(&key).unwrap_or(keyboard_types::Key::Named(
                     keyboard_types::NamedKey::Unidentified,
                 )),
-                keyboard_types::Code::from_str(&code).unwrap_or(keyboard_types::Code::Unidentified),
+                servo_code,
                 match location {
                     BrowserKeyLocation::Standard => keyboard_types::Location::Standard,
                     BrowserKeyLocation::Left => keyboard_types::Location::Left,
@@ -285,7 +288,7 @@ mod tests {
         let mapped = to_servo(BrowserInput::Key {
             state: ButtonState::Pressed,
             key: "a".into(),
-            code: "KeyA".into(),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyA),
             location: BrowserKeyLocation::Standard,
             modifiers: BrowserModifiers {
                 control: true,

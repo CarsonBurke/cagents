@@ -155,7 +155,14 @@ fn edit_then<T>(
     edit: ModelEdit,
     then: impl FnOnce(&Registry) -> Result<T, ProtocolError>,
 ) -> Result<(DeltaApplied, T), ProtocolError> {
-    edit_then_guarded(host, origin, edit, None, |_, _| Ok(()), then)
+    edit_then_guarded(
+        host,
+        origin,
+        edit,
+        None,
+        |_, _| Ok(()),
+        |registry, _| then(registry),
+    )
 }
 
 fn edit_then_guarded<T, G>(
@@ -164,7 +171,7 @@ fn edit_then_guarded<T, G>(
     edit: ModelEdit,
     resumed: Option<(&crate::workspace_model::views::Pane, &crate::chat::Session)>,
     guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
-    then: impl FnOnce(&Registry) -> Result<T, ProtocolError>,
+    then: impl FnOnce(&mut Registry, &DeltaApplied) -> Result<T, ProtocolError>,
 ) -> Result<(DeltaApplied, T), ProtocolError> {
     let edit = edit
         .canonicalized()
@@ -284,7 +291,7 @@ fn edit_then_guarded<T, G>(
             "Published a workspace model edit"
         );
     }
-    let then = then(&registry)?;
+    let then = then(&mut registry, &applied)?;
     Ok((applied, then))
 }
 

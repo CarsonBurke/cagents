@@ -66,6 +66,12 @@ fn removal_device_key() -> Option<(String, String, String)> {
     })
 }
 
+fn report_protection_error(result: std::io::Result<()>) {
+    if let Err(error) = result {
+        tracing::debug!(%error, "automatic worktree cleanup unavailable until window scopes are protected");
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct State {
     owners: HashMap<OwnerKey, Option<iced::advanced::image::Handle>>,
@@ -105,6 +111,7 @@ pub struct State {
     /// Numbers each device check a deletion dialog asks, for its answer.
     next_device_check: u64,
     editors: Vec<crate::external_editor::Editor>,
+    startup_protection: Option<u64>,
 }
 
 /// A confirmed deletion. It runs behind the worktree's row, not a dialog.
@@ -409,12 +416,10 @@ impl Cagents {
         }).map(|owner| owner.state.id).collect()
     }
 
-    pub(super) fn sync_worktree_protections(&mut self) {
-        #[cfg(test)]
-        super::terminal_output_tests::record_protection();
-        let mut paths = Vec::new();
+    fn worktree_protection_paths(&self) -> BTreeSet<PathBuf> {
+        let mut paths = BTreeSet::new();
         if let Some(path) = &self.active_workspace {
-            paths.push(path.clone());
+            paths.insert(path.clone());
         }
         for card in self
             .durable
@@ -430,31 +435,88 @@ impl Cagents {
                     .get(&card.id)
                     .or_else(|| self.durable.card_scopes.get(&card.id))
             {
-                paths.push(scope.clone());
+                paths.insert(scope.clone());
             }
             if let CardKind::Repository(view) = &card.kind {
                 if view.selected_file.is_some() {
-                    paths.push(view.worktree.clone());
+                    paths.insert(view.worktree.clone());
                 }
                 if let Some(navigation) = self.durable.repository_navigation.get(&card.id)
                     && navigation.selected_file.is_some()
                 {
-                    paths.push(navigation.worktree.clone());
+                    paths.insert(navigation.worktree.clone());
                 }
             }
             if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card.id)
                 && runtime.selected_path().is_some()
             {
-                paths.push(runtime.descriptor.worktree.clone());
+                paths.insert(runtime.descriptor.worktree.clone());
             }
         }
+        paths
+    }
+
+    pub(super) fn sync_worktree_protections(&mut self) -> Task<Message> {
+        #[cfg(test)]
+        super::terminal_output_tests::record_protection();
+        let paths = self.worktree_protection_paths();
         #[cfg(any(test, feature = "development"))]
         if super::projection_oracle::enabled() {
-            self.projected_protections = paths.iter().cloned().collect();
+            self.projected_protections.clone_from(&paths);
         }
-        if let Err(error) = self.worktree_protections.sync(paths) {
-            tracing::debug!(%error, "automatic worktree cleanup unavailable until window scopes are protected");
+        if self.project_ui.startup_protection.is_some() {
+            return Task::none();
         }
+        if !paths.is_empty() && self.worktree_protections.can_prepare_initial_sync() {
+            let request = crate::revision::next_revision();
+            self.project_ui.startup_protection = Some(request);
+            return cosmic::task::future(async move {
+                let read = tokio::task::spawn_blocking(move || {
+                    crate::worktree_cleanup::InitialWindowProtection::read(paths)
+                })
+                .await
+                .ok()
+                .flatten();
+                Message::InitialWorktreeProtection {
+                    request,
+                    read: Arc::new(std::sync::Mutex::new(read)),
+                }
+            });
+        }
+        self.apply_worktree_protection_paths(paths);
+        Task::none()
+    }
+
+    fn apply_worktree_protection_paths(&mut self, paths: BTreeSet<PathBuf>) {
+        report_protection_error(self.worktree_protections.sync(paths));
+    }
+
+    pub(super) fn finish_initial_protection(
+        &mut self,
+        request: u64,
+        read: &std::sync::Mutex<Option<crate::worktree_cleanup::InitialWindowProtection>>,
+    ) -> Task<Message> {
+        if self.project_ui.startup_protection != Some(request) {
+            return Task::none();
+        }
+        self.project_ui.startup_protection = None;
+        let current = self.worktree_protection_paths();
+        let read = read
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        match read {
+            Some(read) if !read.matches(&current) || crate::device::selected().is_some() => {
+                return self.sync_worktree_protections();
+            }
+            Some(read) => match self.worktree_protections.install_initial_sync(read) {
+                Ok(true) => {}
+                Ok(false) => self.apply_worktree_protection_paths(current),
+                Err(error) => report_protection_error(Err(error)),
+            },
+            None => self.apply_worktree_protection_paths(current),
+        }
+        Task::none()
     }
 
     /// Sidebar discovery may notify about a merged checkout. Automatic checks

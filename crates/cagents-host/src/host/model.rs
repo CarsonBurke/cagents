@@ -10,10 +10,14 @@
 //! the runtime directory is deliberately swept when the session ends.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs, io,
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -71,7 +75,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 37;
+const SCHEMA_VERSION: u32 = 38;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -143,6 +147,7 @@ pub(crate) struct Registry {
     db: Connection,
     path: PathBuf,
     reserved_terminal_ids: std::collections::VecDeque<crate::model::TerminalId>,
+    provisional_channels: HashMap<ChannelId, Weak<AtomicBool>>,
     /// The agent concurrency limits, shared by every connection opened from
     /// this one.
     concurrency: std::sync::Arc<crate::agent_execution::concurrency::Setting>,
@@ -251,6 +256,7 @@ impl Registry {
             db,
             path: path.to_owned(),
             reserved_terminal_ids: Default::default(),
+            provisional_channels: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 Default::default(),
             )),
@@ -414,13 +420,28 @@ impl Registry {
         channel_row(&self.db, id)
     }
 
-    /// A provisional channel cannot be rolled back after another edit changes
-    /// its metadata. Check under the same SQL writer admission as retirement.
+    /// Called by the workspace writer immediately after it creates a move's
+    /// provisional channel. The move owns the watch until it returns.
+    pub(super) fn watch_provisional_channel(&mut self, id: ChannelId) -> Arc<AtomicBool> {
+        self.provisional_channels
+            .retain(|_, watch| watch.strong_count() > 0);
+        let edited = Arc::new(AtomicBool::new(false));
+        self.provisional_channels
+            .insert(id, Arc::downgrade(&edited));
+        edited
+    }
+
+    /// A provisional channel cannot be rolled back after a committed edit,
+    /// even if another edit restores the original row. Check under the same
+    /// workspace writer and SQL writer admission as retirement.
     pub(super) fn guard_unchanged_channel(
         db: &Connection,
         expected: &ModelChannel,
+        edited: &AtomicBool,
     ) -> Result<(), EditError> {
-        if channel_row(db, expected.id)?.as_ref() != Some(expected) {
+        if edited.load(Ordering::Relaxed)
+            || channel_row(db, expected.id)?.as_ref() != Some(expected)
+        {
             return Err(EditError::ChangeRefused(
                 "The channel metadata changed before retirement".into(),
             ));
@@ -953,6 +974,22 @@ impl Registry {
         pause(Pause::BeforeCommit);
         transaction.commit().map_err(|error| error.to_string())?;
         drop(resident_guard);
+        if changed && !self.provisional_channels.is_empty() {
+            for channel in effects
+                .channels
+                .iter()
+                .map(|channel| channel.id)
+                .chain(effects.removed_channels.iter().copied())
+            {
+                if let Some(edited) = self
+                    .provisional_channels
+                    .remove(&channel)
+                    .and_then(|watch| watch.upgrade())
+                {
+                    edited.store(true, Ordering::Relaxed);
+                }
+            }
+        }
         #[cfg(test)]
         pause(Pause::AfterCommit);
         Ok(DeltaApplied {
@@ -1466,6 +1503,10 @@ fn migrate_through(
     if version < 37 && target >= 37 {
         execution::migrate_agent_continuations(tx)?;
         schema::migration_checkpoint(37)?;
+    }
+    if version < 38 && target >= 38 {
+        execution::migrate_console_provider_aliases(tx)?;
+        schema::migration_checkpoint(38)?;
     }
     Ok(())
 }

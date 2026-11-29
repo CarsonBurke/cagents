@@ -1165,7 +1165,7 @@ fn projection_tail_timing() {
         },
     );
     timed("  worktree_protections", &mut app, &mut |app| {
-        app.sync_worktree_protections()
+        drop(app.sync_worktree_protections())
     });
     timed("  notice_popup", &mut app, &mut |app| {
         drop(app.reconcile_notice_popup())

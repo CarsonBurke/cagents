@@ -177,6 +177,7 @@ fn pending_converted_cleanup_preserves_independent_terminal_worker() {
         id,
         retained_actor::Startup {
             local: false,
+            owned_codex: None,
             source: source.clone(),
             requested: source.clone(),
             context: context.clone(),

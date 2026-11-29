@@ -293,6 +293,7 @@ fn cleanup_after_publication(installed: bool, unknown_installed: bool) {
         id,
         retained_actor::Startup {
             local: false,
+            owned_codex: None,
             source: source.clone(),
             requested: source.clone(),
             context: context.clone(),

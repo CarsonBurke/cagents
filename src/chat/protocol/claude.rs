@@ -710,12 +710,25 @@ impl ScopedId {
         exit_code: Option<i32>,
         output: Option<String>,
     ) -> Event {
+        self.settlement_with(
+            status,
+            exit_code,
+            output.map(chat::ToolSettlementDetail::Output),
+        )
+    }
+
+    fn settlement_with(
+        self,
+        status: ToolStatus,
+        exit_code: Option<i32>,
+        detail: Option<chat::ToolSettlementDetail>,
+    ) -> Event {
         Event::ToolSettlement {
             parent: self.parent,
             id: self.id,
             status,
             exit_code,
-            output,
+            detail,
         }
     }
 }
@@ -893,6 +906,182 @@ struct DeferredAttention {
     session: Option<String>,
     stop: StopReceipt,
     abort_diagnostic: Option<String>,
+}
+
+/// The fields that can make a projected message fail validation. Preparing
+/// these borrows the frame and leaves transcript and correlation state alone.
+struct PreparedMessage<'a> {
+    frame: &'a Value,
+    carrier: &'a str,
+    indexed: Option<&'a HistoryRecord>,
+    role: Role,
+    content: MessageContent<'a>,
+}
+
+enum MessageContent<'a> {
+    Stop,
+    Hidden,
+    Skill {
+        directory: &'a str,
+        body: String,
+    },
+    Visible {
+        content: VisibleContent<'a>,
+        context: bool,
+    },
+}
+
+enum VisibleContent<'a> {
+    Deliveries(Vec<ItemContent>),
+    Text(&'a str),
+    Blocks {
+        values: &'a [Value],
+        tools: Vec<PreparedTool<'a>>,
+    },
+    Empty,
+}
+
+enum PreparedTool<'a> {
+    Call {
+        id: &'a str,
+        call: PreparedToolCall<'a>,
+    },
+    Result {
+        id: &'a str,
+        call: Option<PreparedToolCall<'a>>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct PreparedToolCall<'a> {
+    name: &'a str,
+    input: &'a Value,
+    cache_input: bool,
+}
+
+impl<'a> PreparedToolCall<'a> {
+    fn prepare(block: &'a Value) -> Result<Self, String> {
+        let name = required(block, "name")?;
+        let input = &block["input"];
+        Ok(Self {
+            name,
+            input,
+            cache_input: cacheable_tool_input(input)?,
+        })
+    }
+}
+
+impl<'a> PreparedMessage<'a> {
+    fn prepare(
+        frame: &'a Value,
+        carrier: &'a str,
+        indexed: Option<&'a HistoryRecord>,
+        history: bool,
+        indexed_calls: &mut HashMap<*const Value, PreparedToolCall<'a>>,
+    ) -> Result<Self, String> {
+        let role = if string(frame, "type") == "user" {
+            Role::User
+        } else {
+            Role::Assistant
+        };
+        let content = Self::content(frame, role, indexed, history, indexed_calls)?;
+        Ok(Self {
+            frame,
+            carrier,
+            indexed,
+            role,
+            content,
+        })
+    }
+
+    fn content(
+        frame: &'a Value,
+        role: Role,
+        indexed: Option<&'a HistoryRecord>,
+        history: bool,
+        indexed_calls: &mut HashMap<*const Value, PreparedToolCall<'a>>,
+    ) -> Result<MessageContent<'a>, String> {
+        if role == Role::User && stop_record(&frame["message"]) {
+            return Ok(MessageContent::Stop);
+        }
+        // Peer deliveries take the place of the original content, including
+        // hand-backs Claude marks as meta.
+        if role == Role::User && !model_only(frame) {
+            let delivered = delivery(frame);
+            if !delivered.is_empty() {
+                return Ok(MessageContent::Visible {
+                    content: VisibleContent::Deliveries(delivered),
+                    context: false,
+                });
+            }
+        }
+        let meta = frame["isMeta"].as_bool() == Some(true);
+        if meta && (role != Role::User || !saved_context_shown(frame)) {
+            return Ok(MessageContent::Hidden);
+        }
+        let context = role == Role::User
+            && (meta
+                || [
+                    "isSynthetic",
+                    "isCompactSummary",
+                    "isVisibleInTranscriptOnly",
+                ]
+                .iter()
+                .any(|key| frame[*key].as_bool() == Some(true)));
+        let value = &frame["message"]["content"];
+        if context && frame["isCompactSummary"].as_bool() != Some(true) {
+            match injected(value) {
+                Injected::Skill { directory, body } => {
+                    return Ok(MessageContent::Skill { directory, body });
+                }
+                Injected::ModelOnly => return Ok(MessageContent::Hidden),
+                Injected::Other => {}
+            }
+        }
+        let content = if let Some(text) = value.as_str() {
+            VisibleContent::Text(text)
+        } else if let Some(values) = value.as_array() {
+            let mut tools = Vec::new();
+            for (index, block) in values.iter().enumerate() {
+                // Untyped saved blocks are skipped. Live frames stay strict.
+                let kind = if history {
+                    string(block, "type")
+                } else {
+                    required(block, "type")?
+                };
+                match kind {
+                    "tool_use" | "server_tool_use" => tools.push(PreparedTool::Call {
+                        id: required(block, "id")?,
+                        call: PreparedToolCall::prepare(block)?,
+                    }),
+                    "tool_result" => {
+                        let id = required(block, "tool_use_id")?;
+                        let call = if let Some(call) =
+                            indexed.and_then(|record| record.tool_calls.get(&index))
+                        {
+                            // The page can share a large call across results.
+                            // Count its serialized input once for this page.
+                            use std::collections::hash_map::Entry;
+                            Some(match indexed_calls.entry(std::sync::Arc::as_ptr(call)) {
+                                Entry::Occupied(entry) => *entry.get(),
+                                Entry::Vacant(entry) => {
+                                    *entry.insert(PreparedToolCall::prepare(call)?)
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        tools.push(PreparedTool::Result { id, call });
+                    }
+                    _ => {}
+                }
+            }
+            VisibleContent::Blocks { values, tools }
+        } else {
+            VisibleContent::Empty
+        };
+        Ok(MessageContent::Visible { content, context })
+    }
 }
 
 /// What became of a side question Claude answered. Claude Code marks an
@@ -1921,15 +2110,7 @@ impl Claude {
             .filter(|id| self.visible_task_rows.remove(id))
             .collect()
     }
-    fn remember_tool_input(
-        &mut self,
-        parent: Option<&str>,
-        id: &str,
-        input: &Value,
-    ) -> Result<(), String> {
-        if !input.is_object() || encoded_len(input)? > chat::PermissionDenial::INPUT_LIMIT {
-            return Ok(());
-        }
+    fn remember_tool_input(&mut self, parent: Option<&str>, id: &str, input: &Value) {
         let key = ScopedId::new(parent, id);
         if !self.tool_inputs.contains_key(&key) {
             self.tool_input_order.push_back(key.clone());
@@ -1940,7 +2121,6 @@ impl Claude {
                 self.tool_inputs.remove(&expired);
             }
         }
-        Ok(())
     }
     fn send_prompt(
         &mut self,
@@ -2557,37 +2737,83 @@ impl Claude {
         self.skills.contains(name) || self.authored.contains(name)
     }
     fn message(&mut self, frame: &Value, step: &mut Step) -> Result<(), String> {
-        self.message_with_tools(frame, step, None, false)
+        self.message_with_tools(frame, step, false)
     }
-    fn history_message(&mut self, record: &HistoryRecord, step: &mut Step) -> Result<(), String> {
-        if let Some(gap) = record.gap {
-            step.events.push(Event::Item(gap_item(gap)));
-            return Ok(());
+    fn replay_history_page(&mut self, records: &[HistoryRecord]) -> Result<Step, String> {
+        // An indexed page already accounts for superseded records and strips
+        // `supersedes` from its frames. Validate every message before replay
+        // can update correlation or overwrite cached tool bodies.
+        let mut indexed_calls = HashMap::new();
+        let messages = records
+            .iter()
+            .map(|record| {
+                if record.gap.is_some() {
+                    return Ok(None);
+                }
+                let carrier = required(&record.frame, "uuid")?;
+                if self.retracted.contains(carrier) {
+                    return Ok(None);
+                }
+                PreparedMessage::prepare(
+                    &record.frame,
+                    carrier,
+                    Some(record),
+                    true,
+                    &mut indexed_calls,
+                )
+                .map(Some)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut step = Step::default();
+        for (record, message) in records.iter().zip(messages) {
+            if let Some(gap) = record.gap {
+                step.events.push(Event::Item(gap_item(gap)));
+                continue;
+            }
+            if let Some(message) = message {
+                self.apply_message(message, &mut step, true, false);
+            }
+            step.events.extend(
+                record
+                    .stop_markers
+                    .iter()
+                    .map(|id| Event::Item(chat::stopped_notice(id.clone()))),
+            );
         }
-        self.message_with_tools(&record.frame, step, Some(record), true)?;
-        step.events.extend(
-            record
-                .stop_markers
-                .iter()
-                .map(|id| Event::Item(chat::stopped_notice(id.clone()))),
-        );
-        Ok(())
+        Ok(step)
     }
     fn message_with_tools(
         &mut self,
         frame: &Value,
         step: &mut Step,
-        indexed: Option<&HistoryRecord>,
         history: bool,
     ) -> Result<(), String> {
         let carrier = required(frame, "uuid")?;
         if self.retracted.contains(carrier) {
             return Ok(());
         }
-        // Capture provenance before this carrier updates correlation state.
-        // Replaying an old answer is not evidence that a blocked child resumed.
+        // Capture provenance before retractions. A replayed answer is not
+        // evidence that a blocked child resumed.
         let fresh_live_carrier = !history && !self.carrier_items.contains_key(carrier);
         self.retract(&frame["supersedes"], step)?;
+        let message = PreparedMessage::prepare(frame, carrier, None, history, &mut HashMap::new())?;
+        self.apply_message(message, step, history, fresh_live_carrier);
+        Ok(())
+    }
+    fn apply_message(
+        &mut self,
+        message: PreparedMessage<'_>,
+        step: &mut Step,
+        history: bool,
+        fresh_live_carrier: bool,
+    ) {
+        let PreparedMessage {
+            frame,
+            carrier,
+            indexed,
+            role,
+            mut content,
+        } = message;
         let child = frame["parent_tool_use_id"]
             .as_str()
             .filter(|id| !id.is_empty());
@@ -2596,12 +2822,7 @@ impl Claude {
         let track_refusals = !history || child.is_some();
         let event_start = step.events.len();
         let mut global_task_removals = Vec::new();
-        let role = if string(frame, "type") == "user" {
-            Role::User
-        } else {
-            Role::Assistant
-        };
-        if role == Role::User && stop_record(&frame["message"]) {
+        if matches!(content, MessageContent::Stop) {
             let id = frame["message"]["id"].as_str().unwrap_or(carrier);
             let marker = chat::stopped_notice(format!("{id}:0"));
             self.track_carrier(carrier, vec![marker.id.clone()], child);
@@ -2615,7 +2836,7 @@ impl Claude {
                 None if !history => self.stop_marked = true,
                 None => {}
             }
-            return Ok(());
+            return;
         }
         // Claude Code answers each call of a parallel batch in a message of
         // its own, so the refusals a stop leaves span the results that run
@@ -2695,56 +2916,35 @@ impl Claude {
             // A provider may deliver a complete answer without partial events.
             self.confirm_root_message(frame, id, step);
         }
-        // Another agent's delivery is shown as one, including the hand-backs
-        // Claude marks as meta.
-        let delivered = if role == Role::User && !model_only(frame) {
-            self.deliveries(frame)
-                .into_iter()
-                .map(|content| self.deduplicate(content))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        if let MessageContent::Visible {
+            content: VisibleContent::Deliveries(delivered),
+            ..
+        } = &mut content
+        {
+            self.enrich_deliveries(frame, delivered);
+            for delivery in delivered {
+                self.deduplicate(delivery);
+            }
+        }
         if fresh_live_carrier && role == Role::User && child.is_none() && !model_only(frame) {
             self.settle_live_notifications(frame, step);
         }
-        // What Claude Code put in front of the model itself. The wire marks
-        // what it streams isSynthetic; the transcript marks that and more
-        // isMeta, or with the more specific summary/transcript-only flags.
-        // Both are read by what they say, and of the meta only what Claude
-        // Code also streams is shown (see `saved_context_shown`), so a chat
-        // reads the same live and reopened.
-        let meta = delivered.is_empty() && frame["isMeta"].as_bool() == Some(true);
-        if meta && (role != Role::User || !saved_context_shown(frame)) {
-            self.track_carrier(carrier, Vec::new(), child);
-            return Ok(());
-        }
-        let context = role == Role::User
-            && (meta
-                || [
-                    "isSynthetic",
-                    "isCompactSummary",
-                    "isVisibleInTranscriptOnly",
-                ]
-                .iter()
-                .any(|key| frame[*key].as_bool() == Some(true)));
-        if context && delivered.is_empty() && frame["isCompactSummary"].as_bool() != Some(true) {
-            match injected(&frame["message"]["content"]) {
-                Injected::Skill { directory, body } => {
-                    self.skill_loaded(frame, child, directory, body, step);
-                    if let Some(parent) = child {
-                        route_subagent_events(&mut step.events, event_start, parent);
-                    }
-                    self.track_carrier(carrier, Vec::new(), child);
-                    return Ok(());
-                }
-                Injected::ModelOnly => {
-                    self.track_carrier(carrier, Vec::new(), child);
-                    return Ok(());
-                }
-                Injected::Other => {}
+        let (content, context) = match content {
+            MessageContent::Hidden => {
+                self.track_carrier(carrier, Vec::new(), child);
+                return;
             }
-        }
+            MessageContent::Skill { directory, body } => {
+                self.skill_loaded(frame, child, directory, body, step);
+                if let Some(parent) = child {
+                    route_subagent_events(&mut step.events, event_start, parent);
+                }
+                self.track_carrier(carrier, Vec::new(), child);
+                return;
+            }
+            MessageContent::Visible { content, context } => (content, context),
+            MessageContent::Stop => unreachable!(),
+        };
         // The transcript names its compaction summary; the wire folds that
         // flag away, so there the summary is the context that follows a
         // compaction boundary.
@@ -2761,11 +2961,8 @@ impl Claude {
         };
         let content_role = if context { Role::System } else { role };
         let message = &frame["message"];
-        let id = message["id"]
-            .as_str()
-            .or_else(|| frame["uuid"].as_str())
-            .ok_or("Claude message is missing its stable identifier")?;
-        if !delivered.is_empty() {
+        let id = message["id"].as_str().unwrap_or(carrier);
+        if let VisibleContent::Deliveries(delivered) = content {
             for (index, content) in delivered.into_iter().enumerate() {
                 step.events.push(Event::Item(Item {
                     id: format!("{id}:{index}"),
@@ -2775,7 +2972,7 @@ impl Claude {
                     at: None,
                 }));
             }
-        } else if let Some(content) = message["content"].as_str() {
+        } else if let VisibleContent::Text(content) = content {
             let local = (!context && role == Role::User)
                 .then(|| local_command_output(content))
                 .flatten();
@@ -2799,7 +2996,11 @@ impl Claude {
                 ))
             };
             step.events.extend(item.map(Event::Item));
-        } else if let Some(content) = message["content"].as_array() {
+        } else if let VisibleContent::Blocks {
+            values: content,
+            tools,
+        } = content
+        {
             let message_key = ScopedId::new(child, id);
             let base = frame["_cagents_block_base"]
                 .as_u64()
@@ -2847,13 +3048,13 @@ impl Claude {
                     }
                 }
             }
+            let mut tools = tools.into_iter();
             for (index, block) in content.iter().enumerate() {
                 if synthetic.contains(&index) {
                     continue;
                 }
                 let reference = references.get(&index).cloned();
                 let unavailable = unverified.get(&index);
-                let correlated_call = indexed.and_then(|record| record.tool_calls.get(&index));
                 let stopped = indexed.is_some_and(|record| record.stopped_tools.contains(&index));
                 let position = index;
                 let index = self
@@ -2892,17 +3093,9 @@ impl Claude {
                     .map(|((_, index), _)| *index as usize)
                     .min()
                     .unwrap_or(base + index);
-                let block_type = match required(block, "type") {
-                    Ok(block_type) => block_type,
-                    // One damaged saved block must not make the whole
-                    // conversation unreadable. Live frames stay strict.
-                    Err(_) if history => {
-                        self.warn_unknown("content", "<untyped>");
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
+                let block_type = string(block, "type");
                 match block_type {
+                    "" => self.warn_unknown("content", "<untyped>"),
                     "text" | "thinking" | "redacted_thinking" => {
                         let text = match block_type {
                             "redacted_thinking" => "[Redacted thinking]",
@@ -2939,15 +3132,19 @@ impl Claude {
                         }));
                     }
                     "tool_use" | "server_tool_use" => {
-                        let tool_id = required(block, "id")?.to_owned();
+                        let Some(PreparedTool::Call { id: tool_id, call }) = tools.next() else {
+                            unreachable!("tool calls are prepared in content order")
+                        };
+                        let tool_id = tool_id.to_owned();
+                        let PreparedToolCall {
+                            name,
+                            input,
+                            cache_input,
+                        } = call;
                         let item = Item {
                             id: tool_id.clone(),
                             role: Role::Assistant,
-                            content: tool_content(
-                                required(block, "name")?,
-                                &block["input"],
-                                &self.cwd,
-                            ),
+                            content: tool_content(name, input, &self.cwd),
                             started_at: None,
                             at: None,
                         };
@@ -2970,8 +3167,10 @@ impl Claude {
                         }
                         // Replayed assistant envelopes must not reset a completed tool result.
                         if !self.completed_tool(child, &item.id) {
-                            self.remember_tool_input(child, &tool_id, &block["input"])?;
-                            if string(block, "name") == "Agent" {
+                            if cache_input {
+                                self.remember_tool_input(child, &tool_id, input);
+                            }
+                            if name == "Agent" {
                                 global_task_removals
                                     .extend(self.task_rows_for_agent(child, &tool_id));
                                 let background = child.is_none().then(|| {
@@ -3001,12 +3200,10 @@ impl Claude {
                                 });
                             }
                             if matches!(item.content, ItemContent::Changes { .. }) {
-                                self.edit_tools.insert(
-                                    ScopedId::new(child, &tool_id),
-                                    string(block, "name").into(),
-                                );
+                                self.edit_tools
+                                    .insert(ScopedId::new(child, &tool_id), name.into());
                             }
-                            if string(block, "name") == "Skill" {
+                            if name == "Skill" {
                                 let call = ScopedId::new(child, &tool_id);
                                 if self.loaded_skills.contains(&call) {
                                     // A repeated call keeps what it loaded.
@@ -3045,7 +3242,10 @@ impl Claude {
                         }
                     }
                     "tool_result" => {
-                        let tool_id = required(block, "tool_use_id")?.to_owned();
+                        let Some(PreparedTool::Result { id: tool_id, call }) = tools.next() else {
+                            unreachable!("tool results are prepared in content order")
+                        };
+                        let tool_id = tool_id.to_owned();
                         let key = ScopedId::new(child, &tool_id);
                         let previous = self.tool_item(&key);
                         let failed = block["is_error"].as_bool() == Some(true);
@@ -3059,10 +3259,16 @@ impl Claude {
                         let kind = self.tools.get(&key).map(|tool| tool.kind);
                         let needs_call = previous.is_none() || kind == Some(ToolKind::Placeholder);
                         let recovered = if needs_call {
-                            if let Some(call) = correlated_call {
-                                self.remember_tool_input(child, &tool_id, &call["input"])?;
-                                let name = required(call, "name")?;
-                                let content = tool_content(name, &call["input"], &self.cwd);
+                            if let Some(PreparedToolCall {
+                                name,
+                                input,
+                                cache_input,
+                            }) = call
+                            {
+                                if cache_input {
+                                    self.remember_tool_input(child, &tool_id, input);
+                                }
+                                let content = tool_content(name, input, &self.cwd);
                                 if matches!(&content, ItemContent::Changes { .. }) {
                                     self.edit_tools
                                         .insert(ScopedId::new(child, &tool_id), name.into());
@@ -3178,14 +3384,19 @@ impl Claude {
                         {
                             self.skill_loads.push_back(load);
                         }
-                        if let Some(task) = structured["backgroundTaskId"].as_str() {
-                            self.foreground_tasks.retain(|known| known != task);
-                            self.background_launch(&tool_id, history, &mut item.content);
-                            if item.content.status() == Some(ToolStatus::Running) {
-                                self.launched(ScopedId::new(child, &tool_id));
-                                self.command_task_call(task, &tool_id);
-                            }
-                        }
+                        let background_settled =
+                            if let Some(task) = structured["backgroundTaskId"].as_str() {
+                                self.foreground_tasks.retain(|known| known != task);
+                                let settled =
+                                    self.background_launch(&tool_id, history, &mut item.content);
+                                if item.content.status() == Some(ToolStatus::Running) {
+                                    self.launched(ScopedId::new(child, &tool_id));
+                                    self.command_task_call(task, &tool_id);
+                                }
+                                settled
+                            } else {
+                                false
+                            };
                         if matches!(&item.content, ItemContent::Tool { name, .. } if name == "Agent")
                         {
                             // A nested agent's progress never reaches this
@@ -3284,24 +3495,61 @@ impl Claude {
                             self.refused_calls.push(ScopedId::new(child, &item.id));
                         }
                         if patch_only {
+                            use chat::ToolSettlementDetail as Detail;
                             let status = item.content.status().unwrap_or(ToolStatus::Succeeded);
-                            if let Some(tool) = self.tools.get_mut(&key) {
-                                tool.status = Some(status);
-                            }
                             let exit_code = match &item.content {
                                 ItemContent::Command { exit_code, .. } => *exit_code,
                                 _ => None,
                             };
-                            let output = if keep_instructions || (!history && !fresh_live_carrier) {
+                            let detail = if keep_instructions || (!history && !fresh_live_carrier) {
                                 None
                             } else {
                                 match item.content {
+                                    ItemContent::Tool { name, output, .. }
+                                        if kind == Some(ToolKind::Changes) =>
+                                    {
+                                        Some(Detail::EditFailed {
+                                            name,
+                                            input: self.tool_inputs.get(&key).cloned(),
+                                            output,
+                                        })
+                                    }
+                                    ItemContent::Changes { .. } => {
+                                        let (updated, diff) =
+                                            super::claude_edits::applied_detail(structured);
+                                        (updated || diff.is_some())
+                                            .then_some(Detail::EditApplied { updated, diff })
+                                    }
+                                    ItemContent::Command { output, .. } if background_settled => {
+                                        // A late acknowledgement must preserve any result
+                                        // already projected, even if its summary no longer
+                                        // fits in this adapter's optional cache.
+                                        Some(Detail::CommandSummary(output))
+                                    }
                                     ItemContent::Command { output, .. }
-                                    | ItemContent::Tool { output, .. } => Some(output),
+                                    | ItemContent::Tool { output, .. } => {
+                                        Some(Detail::Output(output))
+                                    }
                                     _ => None,
                                 }
                             };
-                            step.events.push(key.settlement(status, exit_code, output));
+                            if let Some(tool) = self.tools.get_mut(&key) {
+                                tool.status = Some(status);
+                                if matches!(
+                                    detail,
+                                    Some(Detail::EditFailed { .. } | Detail::EditApplied { .. })
+                                ) {
+                                    self.tool_bodies.remove(std::mem::replace(
+                                        &mut tool.body,
+                                        Body::Unavailable,
+                                    ));
+                                    if matches!(detail, Some(Detail::EditFailed { .. })) {
+                                        tool.kind = ToolKind::Tool;
+                                    }
+                                }
+                            }
+                            step.events
+                                .push(key.settlement_with(status, exit_code, detail));
                         } else {
                             self.tool(child, &item);
                             step.events.push(Event::Item(item));
@@ -3435,7 +3683,6 @@ impl Claude {
                 ids: global_task_removals,
             });
         }
-        Ok(())
     }
     /// Enrich a notification with the original Bash description and command,
     /// when its unambiguous tool-use identity still names that call.
@@ -3486,8 +3733,7 @@ impl Claude {
         }
     }
 
-    fn deliveries(&self, frame: &Value) -> Vec<ItemContent> {
-        let mut delivered = delivery(frame);
+    fn enrich_deliveries(&self, frame: &Value, delivered: &mut [ItemContent]) {
         if let Some(content) = recorded_notification(frame) {
             for (delivery, head) in delivered.iter_mut().zip(notification_heads(&content)) {
                 self.command_delivery(
@@ -3498,7 +3744,6 @@ impl Claude {
                 );
             }
         }
-        delivered
     }
 
     /// The one call, in any transcript, a task's `tool_use_id` names, unless
@@ -3524,7 +3769,9 @@ impl Claude {
     /// the model's to use. The command has not finished: it runs until its
     /// task's notification settles it, which a replayed history may already
     /// hold.
-    fn background_launch(&self, tool: &str, history: bool, content: &mut ItemContent) {
+    ///
+    /// Returns whether a prior completion already settled the command.
+    fn background_launch(&self, tool: &str, history: bool, content: &mut ItemContent) -> bool {
         let ItemContent::Command {
             output,
             status: status @ ToolStatus::Succeeded,
@@ -3532,7 +3779,7 @@ impl Claude {
             ..
         } = content
         else {
-            return;
+            return false;
         };
         output.clear();
         *status = ToolStatus::Running;
@@ -3546,7 +3793,10 @@ impl Claude {
                 summary: self.tool_bodies.load(&outcome.summary).unwrap_or_default(),
             });
         match outcome.as_ref().or_else(|| self.history_outcomes.get(tool)) {
-            Some(outcome) => outcome.settle(content),
+            Some(outcome) => {
+                outcome.settle(content);
+                true
+            }
             // A history that never recorded the outcome cannot be waited on:
             // the Claude Code process that ran the command ended, and its
             // background commands with it. How the command went is unknown,
@@ -3554,8 +3804,9 @@ impl Claude {
             None if history => {
                 *status = ToolStatus::Stopped;
                 output.push_str(UNRECORDED_BACKGROUND_RESULT);
+                false
             }
-            None => {}
+            None => false,
         }
     }
 
@@ -3578,8 +3829,11 @@ impl Claude {
             if let Some(tool) = self.tools.get_mut(&key) {
                 tool.status = Some(outcome.status);
             }
-            step.events
-                .push(key.settlement(outcome.status, outcome.exit_code, None));
+            step.events.push(key.settlement_with(
+                outcome.status,
+                outcome.exit_code,
+                Some(chat::ToolSettlementDetail::CommandSummary(outcome.summary)),
+            ));
             return;
         };
         let before = item.content.clone();
@@ -4400,14 +4654,14 @@ impl Claude {
     /// that already handed its report back to a notice, so the report is
     /// shown once. A hand-back is the one report without a summary; a
     /// notification's always has one.
-    fn deduplicate(&mut self, mut delivery: ItemContent) -> ItemContent {
+    fn deduplicate(&mut self, delivery: &mut ItemContent) {
         if let ItemContent::Delivery {
             kind,
             from,
             sender,
             summary,
             body,
-        } = &mut delivery
+        } = delivery
             && *kind == DeliveryKind::Report
             && !sender.is_empty()
         {
@@ -4428,7 +4682,6 @@ impl Claude {
                 body.clear();
             }
         }
-        delivery
     }
 
     /// Keep a replay of a retracted carrier hidden. The oldest are forgotten
@@ -4598,11 +4851,9 @@ impl Adapter for Claude {
             );
             let from = history.offset;
             let frames = history.page_for_start()?;
-            let mut history_step = Step::default();
-            for frame in frames {
-                self.history_message(&frame, &mut history_step)
-                    .map_err(super::SetupError::Invalid)?;
-            }
+            let mut history_step = self
+                .replay_history_page(&frames)
+                .map_err(super::SetupError::Invalid)?;
             let mut calls = history.agent_addresses.iter().collect::<Vec<_>>();
             calls.sort_by_key(|(tool, _)| history.agent_tools.get(*tool));
             for (tool, agent) in calls {
@@ -4653,7 +4904,7 @@ impl Adapter for Claude {
                     self.observe_nested(&frame);
                     let mut child_step = Step::default();
                     if self
-                        .message_with_tools(&frame, &mut child_step, None, true)
+                        .message_with_tools(&frame, &mut child_step, true)
                         .is_ok()
                     {
                         history_step.events.extend(child_step.events);
@@ -4988,24 +5239,19 @@ impl Adapter for Claude {
                 // An earlier page replays launches whose agents settled long
                 // ago; which agents are still running is already known.
                 let running = self.background_agents.clone();
-                let replay = history.page().and_then(|frames| {
-                    let mut step = Step::default();
-                    for frame in frames {
-                        self.history_message(&frame, &mut step)?;
-                    }
-                    Ok(step)
-                });
-                self.background_agents = running;
+                let replay = history
+                    .page()
+                    .and_then(|frames| self.replay_history_page(&frames));
                 let step = match replay {
                     Ok(step) => step,
                     Err(error) => {
-                        // No page was published. Retry must read these same
-                        // records, including the ones replayed before the error.
+                        // Validation refused the page. Retry reads the same records.
                         history.offset = from;
                         self.history = Some(history);
                         return Err(error);
                     }
                 };
+                self.background_agents = running;
                 let mut items = settled(step.events);
                 self.stop_earlier_steps(&mut items);
                 let has_earlier = history.offset > 0;
@@ -7859,11 +8105,11 @@ fn settled(events: Vec<Event>) -> Vec<Item> {
                 id,
                 status,
                 exit_code,
-                output,
+                detail,
             } => {
                 if let Some(&position) = positions.get(&id) {
                     let item = &mut page[position];
-                    item.settle_tool(status, exit_code, output, item.at);
+                    item.settle_tool(status, exit_code, detail, item.at);
                 }
             }
             _ => {}
@@ -8381,6 +8627,10 @@ fn attachment_block(cwd: &Path, path: &Path) -> Result<Value, String> {
     }
 }
 
+fn cacheable_tool_input(input: &Value) -> Result<bool, String> {
+    Ok(input.is_object() && encoded_len(input)? <= chat::PermissionDenial::INPUT_LIMIT)
+}
+
 /// Count encoded bytes without allocating another copy of a large attachment.
 fn encoded_len(value: &impl serde::Serialize) -> Result<usize, String> {
     struct Counter(usize);
@@ -8668,7 +8918,9 @@ impl Claude {
                         // accumulate as a plain tool call and the richer
                         // mapping happens here rather than against a prefix.
                         let content = tool_content(name, &parsed, &self.cwd);
-                        self.remember_tool_input(Some(&parent), &item.id, &parsed)?;
+                        if cacheable_tool_input(&parsed)? {
+                            self.remember_tool_input(Some(&parent), &item.id, &parsed);
+                        }
                         if matches!(content, ItemContent::Changes { .. }) {
                             self.edit_tools
                                 .insert(ScopedId::new(Some(&parent), &item.id), name.clone());
@@ -9224,7 +9476,7 @@ impl Claude {
                             string(frame, "status"),
                             string(frame, "summary"),
                         );
-                        let content = self.deduplicate(content);
+                        self.deduplicate(&mut content);
                         step.events.push(Event::Item(Item {
                             id: format!("claude-notification:{task}:{}", string(frame, "uuid")),
                             role: Role::User,

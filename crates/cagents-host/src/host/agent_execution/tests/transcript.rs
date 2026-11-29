@@ -172,7 +172,12 @@ fn transcript_reads_the_saved_provider_of_a_stopped_managed_console() {
     assert_eq!(abbreviated.entries, page.entries);
     let session_handle = page.session.session.id.to_string();
     assert_ne!(session_handle, handle);
-    for alias in [session_handle.as_str(), &session_handle[..8]] {
+    for alias in [
+        session_handle.as_str(),
+        &session_handle[..8],
+        confirmed.as_str(),
+        &confirmed[..8],
+    ] {
         let by_session = read(&host, &Authority::default(), query(alias, None, 10)).unwrap();
         assert_eq!(by_session.session.session.id, console);
         assert_eq!(by_session.entries, page.entries);
@@ -189,7 +194,7 @@ fn transcript_reads_the_saved_provider_of_a_stopped_managed_console() {
     assert_eq!(paged, page.entries);
 
     let unregistered = Authority::session(uuid::Uuid::new_v4().to_string());
-    for alias in [&handle, &session_handle] {
+    for alias in [&handle, &session_handle, &confirmed] {
         let denied = read(&host, &unregistered, query(alias, None, 10)).unwrap_err();
         assert!(denied.contains("No session"), "{denied}");
     }
