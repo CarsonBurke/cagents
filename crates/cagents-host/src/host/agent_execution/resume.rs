@@ -162,20 +162,25 @@ fn listed(
                 ListingPurpose::Requested => open_agent(&agents, id),
                 ListingPurpose::Boot => None,
             };
-            let bound;
-            let agent = if listed_agent.is_some() {
-                listed_agent
-            } else {
-                // A saved pane can outlast the bounded open-agent list.
-                // Check its exact binding before offering or starting it.
-                bound = match store.agent_for_session(id) {
+            // The caller's resume authority still comes from the same
+            // snapshot as explicit resume. Consult the exact binding for the
+            // boot pass and to keep a missing console out of a person's list.
+            let bound = if matches!(purpose, ListingPurpose::Boot)
+                || (listed_agent.is_none() && may_resume(&origin, None))
+            {
+                match store.agent_for_session(id) {
                     Ok(agent) => agent,
                     Err(error) => {
                         unreadable.push((id, error));
                         return Candidate::Ends;
                     }
-                };
-                bound.as_ref()
+                }
+            } else {
+                None
+            };
+            let agent = match purpose {
+                ListingPurpose::Requested => listed_agent,
+                ListingPurpose::Boot => bound.as_ref(),
             };
             if !may_resume(&origin, agent) {
                 return Candidate::NotTheirs;
@@ -183,7 +188,9 @@ fn listed(
             let read = descriptor_in(host, &store, id, agent);
             drop(store);
             if let Ok(Some(source)) = &read
-                && agent.is_some_and(|agent| needs_saved_console(host, source, agent))
+                && agent
+                    .or(bound.as_ref())
+                    .is_some_and(|agent| needs_saved_console(host, source, agent))
             {
                 return match purpose {
                     ListingPurpose::Boot => {
