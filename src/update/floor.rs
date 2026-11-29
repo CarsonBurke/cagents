@@ -872,7 +872,7 @@ fn quiesce_source(
     // Normal partial failures still publish the chats that already stopped.
     // Finish their optional queue evidence before the worker records that result.
     if let Some(census) = source.final_queue_census()
-        && census.has_confirmed_text()
+        && census.has_confirmed_exit()
         && let Err(error) = census.save(state, &job.id)
     {
         tracing::warn!(%error, "could not retain optional final update resume data");

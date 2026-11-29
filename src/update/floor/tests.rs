@@ -58,6 +58,7 @@ struct FakeSource {
     cancel_on_capture: Option<PathBuf>,
     cancel_after_close: Option<PathBuf>,
     queue_census: Option<super::super::resume_census::Capture>,
+    final_queue_empty: bool,
     interrupt_polls: usize,
     never_confirm_interrupts: bool,
     interrupt_pending: Vec<TerminalId>,
@@ -300,11 +301,14 @@ impl FloorSource for FakeSource {
             "save the stopped pane before sampling its queue"
         );
         self.event("attest the closed queue");
-        let (_, snapshot) = queued_fixture(chat);
         let exit = crate::chat::ExitedQueue {
             account_scope: Some([1; 32]),
             confirmed_session: chat.launch.session_id.clone(),
-            messages: snapshot.queued_messages,
+            messages: if self.final_queue_empty {
+                Vec::new()
+            } else {
+                queued_fixture(chat).1.queued_messages
+            },
         };
         assert!(census.confirm_exit(chat, &exit));
         self.queue_census = Some(census);
@@ -530,6 +534,7 @@ fn fixture() -> FakeSource {
         cancel_on_capture: None,
         cancel_after_close: None,
         queue_census: None,
+        final_queue_empty: false,
         interrupt_polls: 0,
         never_confirm_interrupts: false,
         interrupt_pending: Vec::new(),
@@ -1905,6 +1910,15 @@ fn queued_fixture(
 
 #[test]
 fn a_later_close_failure_flushes_the_earlier_attested_queues_once() {
+    check_partial_close_queue_census(false);
+}
+
+#[test]
+fn a_later_close_failure_replaces_captured_text_with_confirmed_empty_queues() {
+    check_partial_close_queue_census(true);
+}
+
+fn check_partial_close_queue_census(final_queue_empty: bool) {
     use super::super::in_flight::{Fate, Outcome};
 
     let directory = tempfile::tempdir().unwrap();
@@ -1912,6 +1926,7 @@ fn a_later_close_failure_flushes_the_earlier_attested_queues_once() {
     source.prepare_refusals = 0;
     source.fail_close_at = Some(3);
     source.queue_census = Some(super::super::resume_census::Capture::new());
+    source.final_queue_empty = final_queue_empty;
     for _ in 0..3 {
         add_chat(&mut source, impact::Disposition::Blocked, true);
     }
@@ -1946,11 +1961,7 @@ fn a_later_close_failure_flushes_the_earlier_attested_queues_once() {
     super::super::resume_census::enrich(directory.path(), &mut completed);
     for (outcome, chat) in completed.in_flight.iter().zip(&original) {
         let ended = outcome.fate == Fate::Ended;
-        assert_eq!(
-            outcome.resume.matches_exited_source(&chat.launch, [1; 32]),
-            ended
-        );
-        if ended {
+        if ended && !final_queue_empty {
             let [message] = outcome.resume.queued_text.as_slice() else {
                 panic!("the closed conversation lost its queued text");
             };
@@ -1959,6 +1970,10 @@ fn a_later_close_failure_flushes_the_earlier_attested_queues_once() {
         } else {
             assert!(outcome.resume.queued_text.is_empty());
         }
+        assert_eq!(
+            outcome.resume.matches_exited_source(&chat.launch, [1; 32]),
+            ended
+        );
     }
     let events = source.events.lock().unwrap();
     let retained = events
