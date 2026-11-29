@@ -520,13 +520,17 @@ mod tests {
 
         let second = prepare(&install, stage.path(), &v2, SECOND);
         install.activate(stage.path(), &second).unwrap();
-        assert_eq!(launch(), b"second\n");
-        assert_eq!(Command::new(first).output().unwrap().stdout, b"first\n");
+        // Publication hard-links the verified file, so a new install attempt
+        // needs its own stage and must leave the published inode alone.
+        drop(stage);
+        let stage = install.stage().unwrap();
         let conflicting = prepare(&install, stage.path(), &v1, SECOND);
         assert_eq!(
             conflicting.publish().unwrap_err().kind(),
             io::ErrorKind::AlreadyExists,
         );
+        assert_eq!(launch(), b"second\n");
+        assert_eq!(Command::new(first).output().unwrap().stdout, b"first\n");
     }
 
     #[test]
