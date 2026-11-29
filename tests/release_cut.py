@@ -1635,6 +1635,27 @@ printf '%s\n' '{pinned / "zig"}'
         self.assertIn("no rehearsal", self.release("publish", "0.2.4", "--actions", "--yes").stderr)
         self.assertFalse(any(line.startswith("publish-release") for line in self.log("calls.log")))
 
+    def test_publish_requires_the_tag_or_a_rehearsed_descendant_on_main(self):
+        self.drafted()
+        self.assertEqual(self.release("rehearse", "0.2.4", "--from-draft").returncode, 0)
+        receipt = self.host / ".cache/cagents-release-rehearsal/passed-0.2.4.txt"
+        lines = receipt.read_text().splitlines()
+        self.assertIn("Outcome: PASS", lines)
+        (self.repo / "unmerged-harness").write_text("not on main\n")
+        unmerged = self.commit("fix(rehearsal): unmerged harness")
+        for harness, error in (
+            (self.fix, "must descend from v0.2.4"),
+            (unmerged, "must be on origin/main"),
+            ("f" * 40, "does not name a local commit"),
+            ("invalid", "has an invalid harness commit"),
+        ):
+            with self.subTest(harness=harness):
+                receipt.write_text("\n".join([*lines[:2], f"Rehearsed harness: {harness}", *lines[3:]]) + "\n")
+                result = self.release("publish", "0.2.4", "--actions", "--yes")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertFalse(any(line.startswith("publish-release") for line in self.log("calls.log")))
+
     def test_rehearsing_a_draft_needs_the_draft_and_the_in_app_update(self):
         self.bundle(self.fix)
         self.assertEqual(self.release("cut", "--actions").returncode, 0)

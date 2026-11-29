@@ -1012,6 +1012,18 @@ source_supports_ended_provider() {
     [[ $'\n'$capabilities$'\n' == *$'\nended-provider\n'* ]]
 }
 
+require_draft_harness_on_main() {
+    local tag_sha=$1 harness_sha=$2 subject=$3
+    repository_git fetch -q --no-tags origin refs/heads/main:refs/remotes/origin/main \
+        || fail 'cannot verify the harness against origin/main'
+    [[ $(repository_git cat-file -t "$harness_sha" 2>/dev/null) == commit ]] \
+        || fail "$subject $harness_sha does not name a local commit"
+    repository_git merge-base --is-ancestor "$tag_sha" "$harness_sha" \
+        || fail "$subject $harness_sha must descend from $TAG ($tag_sha)"
+    repository_git merge-base --is-ancestor "$harness_sha" refs/remotes/origin/main \
+        || fail "$subject $harness_sha must be on origin/main"
+}
+
 # The version is updated from what is published now to the bytes cut, copied
 # to the build host. By default the published build updates itself as a
 # person does, from a file feed of the signed cut; --staged runs the cut's
@@ -1027,14 +1039,7 @@ rehearse() {
         sha=$(repository_git rev-parse --verify --quiet "refs/tags/$TAG^{commit}") \
             || fail "tag $TAG does not exist here; fetch it: git fetch origin tag $TAG"
         if [[ -n $HARNESS_COMMIT ]]; then
-            [[ $(repository_git cat-file -t "$HARNESS_COMMIT" 2>/dev/null) == commit ]] \
-                || fail "--harness $HARNESS_COMMIT does not name a local commit"
-            repository_git merge-base --is-ancestor "$sha" "$HARNESS_COMMIT" \
-                || fail "--harness $HARNESS_COMMIT must descend from $TAG ($sha)"
-            repository_git fetch -q --no-tags origin refs/heads/main:refs/remotes/origin/main \
-                || fail 'cannot verify the harness against origin/main'
-            repository_git merge-base --is-ancestor "$HARNESS_COMMIT" refs/remotes/origin/main \
-                || fail "--harness $HARNESS_COMMIT must be on origin/main"
+            require_draft_harness_on_main "$sha" "$HARNESS_COMMIT" '--harness'
         fi
         state=$(release_state) || exit 1
         case $state in
@@ -1312,6 +1317,7 @@ record_fw16_tests() {
 # workflow. A later invocation publishes the rehearsed draft.
 publish_in_actions() {
     local tag_object sha answer state admitted variables pushed status=0
+    local -x GIT_NO_REPLACE_OBJECTS=1
     tag_object=$(repository_git rev-parse --verify --quiet "refs/tags/$TAG") \
         || fail "tag $TAG does not exist here; make it with scripts/release cut --actions"
     sha=$(repository_git rev-parse --verify "$tag_object^{commit}") || fail "$TAG does not tag a commit"
@@ -1380,7 +1386,7 @@ publish_in_actions() {
 # metadata it updated to, and publication verifies the draft again and
 # refuses it unless its metadata has that digest.
 publish_draft() {
-    local record digest from latest answer reason harness_sha=$1 harness_line
+    local record digest from latest answer reason tag_sha=$1 harness_sha=$1 harness_line
     reason=$(draft_not_ready)
     [[ -z $reason ]] || fail "$reason"
     record=$(on_host "$VERSION" <<'HOST'
@@ -1395,6 +1401,9 @@ HOST
     if [[ $harness_line == 'Rehearsed harness:'* ]]; then
         harness_sha=${harness_line#Rehearsed harness: }
         [[ $harness_sha =~ ^[0-9a-f]{40}$ ]] || fail 'the rehearsal pass has an invalid harness commit'
+    fi
+    if [[ $harness_sha != "$tag_sha" ]]; then
+        require_draft_harness_on_main "$tag_sha" "$harness_sha" 'Rehearsed harness'
     fi
     # The update rehearsed is from what every installed cagents runs now.
     latest=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName) \
