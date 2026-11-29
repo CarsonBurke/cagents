@@ -855,11 +855,10 @@ impl Runtime {
                     item,
                     cached,
                     CopyPart::Input,
-                    if working_directory.is_empty() {
-                        "Command"
-                    } else {
-                        working_directory
-                    },
+                    &turn::command_caption(
+                        working_directory,
+                        &self.session.launch.recipe.working_directory,
+                    ),
                     Some(Self::OUTPUT_HEIGHT),
                 ));
                 if output.is_empty() {

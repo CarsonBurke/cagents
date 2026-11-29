@@ -2429,7 +2429,7 @@ impl Runtime {
 }
 
 #[cfg(test)]
-fn contains_text(content: &ItemContent, query: &str) -> bool {
+fn contains_text(content: &ItemContent, directory: &str, query: &str) -> bool {
     match content {
         ItemContent::Text { text, .. } => find::contains(text, query),
         ItemContent::Command {
@@ -2442,7 +2442,8 @@ fn contains_text(content: &ItemContent, query: &str) -> bool {
             find::contains(command, query)
                 || find::contains(output, query)
                 || find::contains(label, query)
-                || find::contains(working_directory, query)
+                || turn::command_directory(working_directory, std::path::Path::new(directory))
+                    .is_some_and(|shown| find::contains(&shown, query))
         }
         ItemContent::Changes { changes, .. } => changes.iter().any(|change| {
             find::contains(&change.diff, query) || find::contains(&change.path, query) || matches!(&change.kind, chat::ChangeKind::Renamed { from } if find::contains(from, query))

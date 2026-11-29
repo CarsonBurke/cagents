@@ -4621,15 +4621,29 @@ fn find_matches_displayed_command_labels_directories_and_changed_paths() {
     let command = ItemContent::Command {
         label: "Verify RELEASE".into(),
         command: "true".into(),
-        working_directory: "/Workspace/Project".into(),
+        working_directory: "/Workspace/Project/Crates".into(),
         action: chat::CommandAction::Run,
         status: chat::ToolStatus::Succeeded,
         exit_code: Some(0),
         duration_ms: None,
         output: String::new(),
     };
-    assert!(contains_text(&command, "release"));
-    assert!(contains_text(&command, "workspace"));
+    assert!(contains_text(&command, "/Workspace/Project", "release"));
+    // The directory matches as its caption reads: relative to the
+    // conversation's, and not at all when the command ran in it.
+    assert!(contains_text(&command, "/Workspace/Project", "crates"));
+    assert!(!contains_text(&command, "/Workspace/Project", "workspace"));
+    assert!(!contains_text(
+        &command,
+        "/Workspace/Project/Crates",
+        "crates"
+    ));
+    assert!(!contains_text(
+        &command,
+        "/Workspace/Project/Crates",
+        "command"
+    ));
+    assert!(contains_text(&command, "/Other", "workspace/project"));
     let change = ItemContent::Changes {
         changes: vec![chat::FileChange {
             lines: crate::chat::LineOrigin::File,
@@ -4639,8 +4653,8 @@ fn find_matches_displayed_command_labels_directories_and_changed_paths() {
         }],
         status: chat::ToolStatus::Succeeded,
     };
-    assert!(contains_text(&change, "ÜBER"));
-    assert!(!contains_text(&change, ""));
+    assert!(contains_text(&change, "/", "ÜBER"));
+    assert!(!contains_text(&change, "/", ""));
 }
 
 #[test]
