@@ -148,35 +148,74 @@ impl Rollout {
         let lines = batch.start.line..batch.end.line;
         match &batch.explicit {
             ExplicitIds::Known(ids) => {
-                return Ok(IdHints::captured(ids.clone(), lines, max_hints));
+                let digests = if lines.len() <= max_hints {
+                    let mut digests: Vec<_> = lines.clone().map(line_hint).collect();
+                    digests.sort_unstable();
+                    GeneratedDigests::Exact(digests.into_boxed_slice())
+                } else {
+                    // Only item-bearing records can supply a generated ID.
+                    // Remember their digest membership once at a fixed cost
+                    // per batch. A positive hint still requires normal replay.
+                    let mut filter = Box::<DigestFilter>::default();
+                    if self.visit_id_hints(batch, |hint| {
+                        filter.insert(hint);
+                        true
+                    })? {
+                        GeneratedDigests::Filter(filter)
+                    } else {
+                        GeneratedDigests::Unknown
+                    }
+                };
+                return Ok(IdHints {
+                    possible: Some(ids.clone()),
+                    generated: Some(GeneratedIds { lines, digests }),
+                });
             }
             ExplicitIds::Unknown => return Ok(IdHints::default()),
             ExplicitIds::Unscanned => {}
         }
+        let mut hints = Vec::new();
+        let complete = self.visit_id_hints(batch, |hint| {
+            if hints.len() == max_hints {
+                return false;
+            }
+            hints.push(hint);
+            true
+        })?;
+        Ok(if complete {
+            IdHints::known(hints)
+        } else {
+            IdHints::default()
+        })
+    }
+
+    fn visit_id_hints(
+        &self,
+        batch: &Batch,
+        mut accept: impl FnMut(IdHint) -> bool,
+    ) -> std::io::Result<bool> {
         let mut reader =
             BufReader::with_capacity(64 * 1024, self.span(batch.start.byte, batch.bytes()));
-        let mut hints = Vec::new();
         let mut head = Vec::new();
-        for line in lines {
+        for line in batch.start.line..batch.end.line {
             head.clear();
             let (_, complete) = read_record(&mut reader, ID_RECORD_BYTES, &mut head)?;
             let Some(record) = complete
                 .then(|| serde_json::from_slice::<IdentityRecord<'_>>(&head).ok())
                 .flatten()
             else {
-                return Ok(IdHints::default());
+                return Ok(false);
             };
-            if let Some(hint) = record.hint(line) {
-                if hints.len() == max_hints {
-                    return Ok(IdHints::default());
-                }
-                hints.push(hint);
+            if let Some(hint) = record.hint(line)
+                && !accept(hint)
+            {
+                return Ok(false);
             }
         }
         if !reader.fill_buf()?.is_empty() || reader.into_inner().limit() != 0 {
             return Err(short_read());
         }
-        Ok(IdHints::known(hints))
+        Ok(true)
     }
 
     /// The descriptor and the batch table must have the same revision.
@@ -268,14 +307,47 @@ pub struct IdHints {
 
 struct GeneratedIds {
     lines: Range<usize>,
-    digests: Option<Box<[IdHint]>>,
+    digests: GeneratedDigests,
+}
+
+enum GeneratedDigests {
+    Exact(Box<[IdHint]>),
+    Filter(Box<DigestFilter>),
+    Unknown,
+}
+
+/// Three disjoint 11-bit positions from the existing 40-bit cursor digest.
+/// False positives only nominate a batch for exact replay.
+#[derive(Default)]
+struct DigestFilter([u64; 32]);
+
+impl DigestFilter {
+    fn positions(hint: IdHint) -> [usize; 3] {
+        let digest =
+            u64::from_str_radix(std::str::from_utf8(&hint.0).expect("hex cursor digits"), 16)
+                .expect("hex cursor digits");
+        [0, 11, 22].map(|shift| ((digest >> shift) & 2047) as usize)
+    }
+
+    fn insert(&mut self, hint: IdHint) {
+        for position in Self::positions(hint) {
+            self.0[position / 64] |= 1 << (position % 64);
+        }
+    }
+
+    fn may_contain(&self, hint: IdHint) -> bool {
+        Self::positions(hint)
+            .into_iter()
+            .all(|position| self.0[position / 64] & (1 << (position % 64)) != 0)
+    }
 }
 
 impl GeneratedIds {
     fn may_have_digest(&self, hint: IdHint) -> bool {
         match &self.digests {
-            Some(digests) => digests.binary_search(&hint).is_ok(),
-            None => self.lines.clone().any(|line| line_hint(line) == hint),
+            GeneratedDigests::Exact(digests) => digests.binary_search(&hint).is_ok(),
+            GeneratedDigests::Filter(filter) => filter.may_contain(hint),
+            GeneratedDigests::Unknown => true,
         }
     }
 }
@@ -290,26 +362,10 @@ impl IdHints {
         }
     }
 
-    fn captured(ids: Arc<[IdHint]>, lines: Range<usize>, max_hints: usize) -> Self {
-        // Absolute line IDs are possible for all records in this batch.
-        // When the digest cache fills, keep the range and check it on demand.
-        let digests = (lines.len() <= max_hints).then(|| {
-            let mut digests: Vec<_> = lines.clone().map(line_hint).collect();
-            digests.sort_unstable();
-            digests.into_boxed_slice()
-        });
-        Self {
-            possible: Some(ids),
-            generated: Some(GeneratedIds { lines, digests }),
-        }
-    }
-
     pub fn cached_hint_count(&self) -> usize {
-        match &self.generated {
-            Some(generated) => generated
-                .digests
-                .as_ref()
-                .map_or(0, |digests| digests.len()),
+        match self.generated.as_ref().map(|generated| &generated.digests) {
+            Some(GeneratedDigests::Exact(digests)) => digests.len(),
+            Some(GeneratedDigests::Filter(_) | GeneratedDigests::Unknown) => 0,
             None => self.possible.as_ref().map_or(0, |possible| possible.len()),
         }
     }
@@ -354,7 +410,14 @@ fn generated_line(id: &str) -> Option<usize> {
 }
 
 fn line_hint(line: usize) -> IdHint {
+    #[cfg(test)]
+    LINE_HASHES.with(|hashes| hashes.set(hashes.get() + 1));
     IdHint::new(&line_id(line))
+}
+
+#[cfg(test)]
+thread_local! {
+    static LINE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A cursor can name an exact ID or the digest of an ID.
@@ -1319,8 +1382,6 @@ mod tests {
             assert!(hints.may_match_cursor(CursorHints::new("escaped")));
             assert!(!hints.may_match_cursor(CursorHints::new("unrelated")));
             if capture_ids {
-                let generated = crate::agent_execution::transcript::cursor("line-1");
-                assert!(hints.may_match_cursor(CursorHints::new(&generated)));
                 assert!(hints.may_have_id(IdHint::new("line-1"), "line-1"));
                 assert!(!hints.may_have_id(IdHint::new("line-3"), "line-3"));
             }
@@ -1336,6 +1397,61 @@ mod tests {
             );
             assert_eq!(rollout.replay(&batches[2]).unwrap()[0].id, "line-5");
         }
+    }
+
+    #[test]
+    fn cursor_hints_stop_hashing_physical_lines_after_the_cache_fills() {
+        use crate::agent_execution::transcript::cursor;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rollout.jsonl");
+        let turn = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let meta = json!({"type":"session_meta","payload":{"id":"thread"}});
+        let output = json!({"type":"response_item","payload":{"type":"function_call_output","output":"text"}});
+        std::fs::write(
+            &path,
+            lines(&[
+                turn.clone(),
+                meta.clone(),
+                message("user", "start"),
+                turn.clone(),
+                meta.clone(),
+                output.clone(),
+                message("assistant", "middle"),
+                turn,
+                meta,
+                output,
+                message("assistant", "end"),
+            ]),
+        )
+        .unwrap();
+        let rollout = Rollout::open(&path).unwrap();
+        let batches = rollout.batches(1, true).unwrap();
+        assert_eq!(batches.len(), 3);
+        LINE_HASHES.set(0);
+        let first = rollout.id_hints(&batches[0], 3).unwrap();
+        assert_eq!(first.cached_hint_count(), 3);
+        let middle = rollout.id_hints(&batches[1], 0).unwrap();
+        let last = rollout.id_hints(&batches[2], 0).unwrap();
+        assert_eq!(middle.cached_hint_count() + last.cached_hint_count(), 0);
+        assert_eq!(LINE_HASHES.get(), 5, "overflow hashes only potential items");
+        for (batch, hints, line) in [
+            (&batches[0], &first, "line-2"),
+            (&batches[1], &middle, "line-6"),
+            (&batches[2], &last, "line-10"),
+        ] {
+            let items = rollout.replay(batch).unwrap();
+            assert_eq!(items[0].id, line);
+            assert!(hints.may_match_cursor(CursorHints::new(line)));
+            for _ in 0..4 {
+                assert!(hints.may_match_cursor(CursorHints::new(&cursor(line))));
+                assert!(!hints.may_match_cursor(CursorHints::new(&cursor("missing"))));
+            }
+        }
+        assert_eq!(
+            LINE_HASHES.get(),
+            5,
+            "repeated lookups reuse digest membership"
+        );
     }
 
     fn lines(records: &[Value]) -> String {
