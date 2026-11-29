@@ -6527,6 +6527,57 @@ fn row_actions_distinguish_colliding_ids_and_refuse_a_replacement() {
 }
 
 #[test]
+fn row_actions_survive_unique_appends_at_the_live_edge() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = history_fixture(&mut app);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items = vec![presentation_text("original", "Original answer")];
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    let original_action = runtime.row_target(&runtime.snapshot.items[0]);
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    Arc::make_mut(&mut snapshot.items[0]).at = Some(1_000);
+    snapshot
+        .items
+        .push(presentation_text("appended", "New row"));
+    handle.publish_delta_snapshot_for_test(snapshot);
+    runtime.refresh();
+    assert_eq!(
+        runtime
+            .inline_copy_text(&original_action, CopyPart::Text)
+            .as_deref(),
+        Some("Original answer")
+    );
+    let current_action = runtime.row_target(&runtime.snapshot.items[0]);
+    drop(app.handle_chat_ui(Action::Copy(target, current_action.clone(), CopyPart::Text)));
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot
+        .items
+        .push(presentation_text("next", "Another new row"));
+    handle.publish_delta_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.action_item(&current_action).is_some());
+    assert!(runtime.row_copy_note_shown(&runtime.snapshot.items[0]));
+
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot
+        .items
+        .push(presentation_text("original", "Different row"));
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    assert!(runtime.action_item(&current_action).is_none());
+}
+
+#[test]
 fn copy_and_disclosures_stay_with_their_row_across_separate_history_windows() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, target, handle) = history_fixture(&mut app);

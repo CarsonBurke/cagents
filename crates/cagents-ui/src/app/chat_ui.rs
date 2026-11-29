@@ -7749,6 +7749,7 @@ impl Runtime {
         mut snapshot: Arc<Snapshot>,
         source_clock: Option<chat::client::SourceClock>,
     ) {
+        let page_requested = self.page_request.is_some();
         if snapshot.history.unfetched != self.snapshot.history.unfetched {
             self.earlier_page_failed = false;
         }
@@ -7998,8 +7999,14 @@ impl Runtime {
         {
             self.row_owners.clear();
         } else {
+            let follows_latest = !page_requested
+                && !before.has_later
+                && !before.history_loading
+                && !snapshot.history_loading
+                && before.history.before == snapshot.history.before;
             let rows = match (previous_selected, selected) {
-                (Some(old), Some(next)) if same_child => Some((
+                (Some(old), Some(next)) => Some((
+                    same_child,
                     old.items.as_slice(),
                     next.items.as_slice(),
                     before
@@ -8013,7 +8020,8 @@ impl Runtime {
                         .get(&next.id)
                         .map(Vec::as_slice),
                 )),
-                (None, None) if same_parent => Some((
+                (None, None) => Some((
+                    same_parent,
                     before.items.as_slice(),
                     snapshot.items.as_slice(),
                     Some(before.text_copy_sources.conversation.as_slice()),
@@ -8021,7 +8029,9 @@ impl Runtime {
                 )),
                 _ => None,
             };
-            if let Some((old, next, old_sources, next_sources)) = rows {
+            if let Some((same_order, old, next, old_sources, next_sources)) = rows
+                && (same_order || follows_latest && row_owners::is_tail_extension(old, next))
+            {
                 let handle = self.handle().cloned();
                 self.row_owners.observe(
                     old,
