@@ -28216,6 +28216,71 @@ fn a_close_the_exit_does_not_hear_is_reported_at_the_next_launch() {
     }
 }
 
+#[test]
+fn an_applied_chat_close_retries_its_acknowledgement_after_window_exit() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("window.sqlite3");
+    let boot = crate::model::BootId::new("close-acknowledgement");
+    let (writer, _) = crate::session::SessionRuntime::open(&database, boot.clone()).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.session = Some(writer);
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let _ = app.update(Message::CloseCard(card));
+    let target = retired(&mut app, card);
+    let receipt = app.durable.stopping_chats[0].close_receipt.unwrap();
+
+    let acknowledgement = app.update(Message::ChatUi(Action::ChatCloseOutcome(
+        target,
+        receipt,
+        Ok(crate::terminal::ipc::ChatCloseOutcome::Finished(Ok(()))),
+    )));
+    assert!(app.durable.stopping_chats.is_empty());
+    assert_eq!(
+        app.durable.pending_chat_close_acknowledgements,
+        [receipt].into()
+    );
+    app.session
+        .as_ref()
+        .unwrap()
+        .request_flush()
+        .unwrap()
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    // The applied outcome was saved, but the receipt was never acknowledged.
+    drop(acknowledgement);
+    drop(app);
+
+    let (writer, restored) = crate::session::SessionRuntime::open(&database, boot).unwrap();
+    let mut next = crate::app::tests::context_inspector_test_app(false);
+    next.durable = Arc::new(restored.unwrap());
+    next.session = Some(writer);
+    let retry = next.resume_stopping_chats();
+    assert!(retry.units() > 0);
+    assert!(next.chat_ui.chat_close_acknowledgements_pending);
+    assert!(!next.chat_ui.closing_in_background());
+    assert!(!next.has_close_failure_notices());
+
+    let _ = next.update(Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+        attempted: [receipt].into(),
+        acknowledged: Vec::new(),
+        retry: true,
+    }));
+    assert_eq!(
+        next.durable.pending_chat_close_acknowledgements,
+        [receipt].into()
+    );
+    let retry = next.update(Message::ChatUi(Action::RetryChatCloseAcknowledgements));
+    assert!(retry.units() > 0);
+
+    let _ = next.update(Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+        attempted: [receipt].into(),
+        acknowledged: vec![receipt],
+        retry: false,
+    }));
+    assert!(next.durable.pending_chat_close_acknowledgements.is_empty());
+}
+
 /// A shared view that never heard a chat close, because the window closed
 /// first, brings its pane back at the next launch. The pane does not attach
 /// to the conversation being stopped: it waits for the launch's answer and

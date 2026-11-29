@@ -1905,6 +1905,9 @@ pub struct WorkspaceState {
     /// stopped, or refused to stop, oldest first.
     #[serde(default)]
     pub stopping_chats: Vec<StoppingChat>,
+    /// Close outcomes this window applied and still owes the daemon an acknowledgement for.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub pending_chat_close_acknowledgements: BTreeSet<Uuid>,
     /// Returned panes still to close, keyed by pane identity and bound to the
     /// conversation they held. The conversation may already have reopened.
     #[serde(default)]
@@ -1965,6 +1968,7 @@ impl Default for WorkspaceState {
             kept_chat_drafts: HashMap::new(),
             returned_chat_queues: BTreeMap::new(),
             stopping_chats: Vec::new(),
+            pending_chat_close_acknowledgements: BTreeSet::new(),
             pending_chat_pane_removals: Default::default(),
             pending_pane_closes: Default::default(),
             agent_updates: BTreeMap::new(),

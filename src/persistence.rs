@@ -294,6 +294,7 @@ pub struct WorkspaceManifest {
     pub chat_waiting_messages: HashMap<CardId, crate::model::SavedQueue>,
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
     pub stopping_chats: Vec<crate::model::StoppingChat>,
+    pub pending_chat_close_acknowledgements: BTreeSet<uuid::Uuid>,
     pub pending_chat_pane_removals: HashMap<CardId, crate::chat::Session>,
     pub pending_pane_closes: HashMap<CardId, crate::workspace_model::views::PendingPaneClose>,
     pub agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
@@ -852,6 +853,13 @@ pub struct StateStore {
 }
 
 impl StateStore {
+    /// Publishes a named-window snapshot without racing release of a close
+    /// receipt that the new window may inherit from its source.
+    pub fn copy_window_snapshot(source: &Path, destination: &Path) -> Result<()> {
+        let _copy = lock_window_snapshots(libc::LOCK_SH)?;
+        Self::copy_snapshot(source, destination)
+    }
+
     /// Copies a live store through SQLite's transactionally consistent VACUUM
     /// snapshot. The source is never startup-reconciled or checkpointed here.
     pub fn copy_snapshot(source: &Path, destination: &Path) -> Result<()> {
@@ -2418,6 +2426,7 @@ impl StateStore {
             kept_chat_drafts: manifest.kept_chat_drafts,
             returned_chat_queues,
             stopping_chats: manifest.stopping_chats,
+            pending_chat_close_acknowledgements: manifest.pending_chat_close_acknowledgements,
             pending_chat_pane_removals: manifest.pending_chat_pane_removals,
             pending_pane_closes: manifest.pending_pane_closes,
             agent_updates: manifest.agent_updates,
@@ -2992,6 +3001,73 @@ pub fn transcript_name(path: &Path) -> Option<&str> {
         .to_str()?
         .strip_suffix(TRANSCRIPT_SUFFIX)
         .filter(|name| !name.is_empty())
+}
+
+fn lock_window_snapshots(operation: i32) -> Result<crate::instance::OwnedLock> {
+    let primary = crate::instance::window_database_path(crate::instance::PRIMARY_WINDOW)?;
+    let directory = primary
+        .parent()
+        .ok_or_else(|| invalid_state!("window database has no parent"))?;
+    prepare_private_directory(directory)?;
+    Ok(crate::instance::owned_lock(
+        &directory.join("window-snapshot-copy.lock"),
+        operation,
+    )?)
+}
+
+/// An applied close can be acknowledged when no saved window still needs to
+/// read its outcome. Exclude snapshot copies until the inventory is complete.
+/// A later copy cannot inherit one of the remaining IDs, and new closes use
+/// fresh IDs. The client checks this on the machine that owns the windows,
+/// including when their daemon runs on another device.
+pub fn releasable_chat_close_receipts(
+    mut receipts: BTreeSet<uuid::Uuid>,
+) -> Result<BTreeSet<uuid::Uuid>> {
+    let _scan = lock_window_snapshots(libc::LOCK_EX | libc::LOCK_NB)?;
+    for path in crate::instance::window_database_paths()? {
+        if receipts.is_empty() {
+            break;
+        }
+        exclude_claimed_chat_close_receipts(&path, &mut receipts)?;
+    }
+    Ok(receipts)
+}
+
+fn exclude_claimed_chat_close_receipts(
+    path: &Path,
+    candidates: &mut BTreeSet<uuid::Uuid>,
+) -> Result<()> {
+    if let Err(error) = std::fs::symlink_metadata(path) {
+        return match error.kind() {
+            io::ErrorKind::NotFound => Ok(()),
+            _ => Err(error.into()),
+        };
+    }
+    let connection = Connection::open_with_flags(
+        crate::secure_file::sqlite_path(path),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    // A contended store defers the ACK. Avoid holding up named-window
+    // publication behind the ordinary writer's much longer busy timeout.
+    connection.busy_timeout(Duration::from_millis(100))?;
+    let mut statement = connection.prepare(
+        "SELECT value FROM metadata WHERE key GLOB 'workspace:*:navigation:stopping_chats'",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    #[derive(serde::Deserialize)]
+    struct PendingClose {
+        close_receipt: Option<uuid::Uuid>,
+    }
+    for row in rows {
+        let closes: Vec<PendingClose> = from_json("closed chats still stopping", &row?)?;
+        for receipt in closes.into_iter().filter_map(|close| close.close_receipt) {
+            candidates.remove(&receipt);
+        }
+        if candidates.is_empty() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// The transcript names a window database still claims, read without opening
@@ -4978,6 +5054,11 @@ fn save_workspace_transaction(
         transaction,
         &format!("workspace:{workspace_id}:navigation:stopping_chats"),
         &to_json(&state.stopping_chats)?,
+    )?;
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:pending_chat_close_acknowledgements"),
+        &to_json(&state.pending_chat_close_acknowledgements)?,
     )?;
     set_metadata(
         transaction,
@@ -7185,6 +7266,13 @@ fn load_workspace_manifest_connection(
         .map(|value| from_json("closed chats still stopping", &value))
         .transpose()?
         .unwrap_or_default(),
+        pending_chat_close_acknowledgements: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:pending_chat_close_acknowledgements"),
+        )?
+        .map(|value| from_json("pending chat close acknowledgements", &value))
+        .transpose()?
+        .unwrap_or_default(),
         pending_chat_pane_removals: metadata(
             connection,
             &format!("workspace:{id}:navigation:pending_chat_pane_removals"),
@@ -7917,6 +8005,7 @@ mod tests {
             kept_chat_drafts: HashMap::new(),
             returned_chat_queues: Default::default(),
             stopping_chats: Vec::new(),
+            pending_chat_close_acknowledgements: Default::default(),
             pending_chat_pane_removals: Default::default(),
             pending_pane_closes: Default::default(),
             agent_updates: BTreeMap::new(),
@@ -9532,6 +9621,58 @@ mod tests {
         let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
         assert!(restored.stopping_chats.is_empty());
         assert!(restored.pending_chat_pane_removals.is_empty());
+    }
+
+    #[test]
+    fn a_named_window_snapshot_keeps_a_chat_close_receipt_needed() {
+        use crate::model::StoppingChat;
+        let directory = tempdir().unwrap();
+        let primary = directory.path().join("primary.sqlite3");
+        let copy = directory.path().join("named.sqlite3");
+        let store = StateStore::open(&primary, boot("chat-boot")).unwrap();
+        let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Claude);
+        let receipt = uuid::Uuid::new_v4();
+        workspace.stopping_chats.push(StoppingChat {
+            session: chat,
+            card: CardId::new(),
+            title: String::new(),
+            close_receipt: Some(receipt),
+            refused: None,
+            dismissed: false,
+            stopped: false,
+        });
+        let mut lane = SaveLane::default();
+        let before_copy = lane.save(&store, &workspace).unwrap();
+        StateStore::copy_snapshot(&primary, &copy).unwrap();
+
+        workspace.stopping_chats.clear();
+        workspace
+            .pending_chat_close_acknowledgements
+            .insert(receipt);
+        lane.save(&store, &workspace).unwrap();
+        let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
+        assert!(restored.stopping_chats.is_empty());
+        assert_eq!(
+            restored.pending_chat_close_acknowledgements,
+            [receipt].into()
+        );
+
+        let other = uuid::Uuid::new_v4();
+        let mut candidates = [receipt, other].into();
+        exclude_claimed_chat_close_receipts(&primary, &mut candidates).unwrap();
+        assert_eq!(candidates, [receipt, other].into());
+        exclude_claimed_chat_close_receipts(&copy, &mut candidates).unwrap();
+        assert_eq!(candidates, [other].into());
+
+        let copy_store = StateStore::open(&copy, boot("chat-boot")).unwrap();
+        let mut copy_lane = SaveLane {
+            workspace: before_copy.generation,
+            cards: before_copy.card_generations,
+        };
+        copy_lane.save(&copy_store, &workspace).unwrap();
+        let mut candidates = [receipt].into();
+        exclude_claimed_chat_close_receipts(&copy, &mut candidates).unwrap();
+        assert_eq!(candidates, [receipt].into());
     }
 
     #[test]

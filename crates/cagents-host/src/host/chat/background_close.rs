@@ -12,14 +12,19 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
-use super::super::control_gate::OwnedShared;
+use super::super::{
+    control_gate::{ControlGate, OwnedShared},
+    service,
+};
 
 const MAX_RUNNING: usize = 32;
 const ACKNOWLEDGED_LIMIT: usize = 256;
+const WRITE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 // Shorter than the control client's read timeout. The worker wakes readers
 // immediately, so no polling delay is added to an ordinary reopen.
 const READ_WAIT: Duration = Duration::from_secs(2);
@@ -29,6 +34,22 @@ pub(in crate::host) struct Journal {
     directory: PathBuf,
     state: Mutex<Receipts>,
     changed: Condvar,
+    retry: crossbeam_channel::Sender<()>,
+}
+
+/// Joins storage writes before the serving daemon can release its state claim.
+pub(in crate::host) struct WriteRetry {
+    stop: crossbeam_channel::Sender<()>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for WriteRetry {
+    fn drop(&mut self) {
+        let _ = self.stop.try_send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -53,12 +74,49 @@ pub(in crate::host) fn journal(host: &SharedHost) -> Result<Arc<Journal>, Protoc
 }
 
 impl Journal {
-    pub(in crate::host) fn new(directory: PathBuf) -> Self {
-        Self {
+    pub(in crate::host) fn start(
+        directory: PathBuf,
+        gate: Arc<ControlGate>,
+    ) -> (Arc<Self>, WriteRetry) {
+        let (retry, wake) = crossbeam_channel::bounded(1);
+        let (stop, stopping) = crossbeam_channel::bounded(1);
+        let journal = Arc::new(Self {
             directory,
             state: Mutex::default(),
             changed: Condvar::new(),
-        }
+            retry,
+        });
+        let weak = Arc::downgrade(&journal);
+        let mut pending = false;
+        let worker = match service::spawn("chat-close-storage", WRITE_RETRY_INTERVAL, move || {
+            if !pending {
+                crossbeam_channel::select! {
+                    recv(stopping) -> _ => return service::Next::Stop,
+                    recv(wake) -> request => {
+                        if request.is_err() {
+                            return service::Next::Stop;
+                        }
+                    }
+                }
+            }
+            if stopping.recv_timeout(WRITE_RETRY_INTERVAL).is_ok() {
+                return service::Next::Stop;
+            }
+            let Some(journal) = weak.upgrade() else {
+                return service::Next::Stop;
+            };
+            pending = gate
+                .try_shared()
+                .is_none_or(|_admission| journal.retry_unwritten());
+            service::Next::Continue
+        }) {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                tracing::warn!(%error, "could not start chat close storage retries");
+                None
+            }
+        };
+        (journal, WriteRetry { stop, worker })
     }
 
     pub(in crate::host) fn begin(
@@ -90,6 +148,14 @@ impl Journal {
         if state.missing.contains(&id) {
             return Err(invalid("A window already settled this close as unaccepted").not_admitted());
         }
+        // When storage is back, one successful write frees an admission
+        // without waiting for the background retry or an old receipt reader.
+        if state.running.len() + state.unwritten.len() >= MAX_RUNNING
+            && let Some((&id, receipt)) = state.unwritten.first_key_value()
+            && Self::save_at(&self.directory, id, receipt).is_ok()
+        {
+            state.unwritten.remove(&id);
+        }
         if state.running.len() + state.unwritten.len() >= MAX_RUNNING
             || state.running.values().any(|chat| *chat == session.id)
         {
@@ -113,7 +179,11 @@ impl Journal {
             .not_admitted());
         }
         let chat = session.id;
-        Self::save_at(&self.directory, id, &Receipt { chat, result: None })?;
+        Self::publish_at(&self.directory, id, &Receipt { chat, result: None })?;
+        // A published pending receipt cannot be reported as a failed admission.
+        if let Err(error) = sync_directory(&self.directory) {
+            tracing::warn!(%id, %error, "could not sync the pending chat close receipt");
+        }
         state.running.insert(id, chat);
         self.changed.notify_all();
 
@@ -150,9 +220,22 @@ impl Journal {
         if let Err(error) = Self::save_at(&self.directory, id, &receipt) {
             tracing::error!(%id, error = %error.message, "could not record a chat close outcome");
             state.unwritten.insert(id, receipt);
+            let _ = self.retry.try_send(());
         }
         state.running.remove(&id);
         self.changed.notify_all();
+    }
+
+    fn retry_unwritten(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let before = state.unwritten.len();
+        state
+            .unwritten
+            .retain(|id, receipt| Self::save_at(&self.directory, *id, receipt).is_err());
+        if state.unwritten.len() != before {
+            self.changed.notify_all();
+        }
+        !state.unwritten.is_empty()
     }
 
     pub(in crate::host) fn read(&self, id: Uuid) -> Result<ChatCloseOutcome, ProtocolError> {
@@ -205,20 +288,39 @@ impl Journal {
         if state.running.contains_key(&id) {
             return Err(invalid("The chat close is still pending"));
         }
-        let stored = Self::load_at(&self.directory, id)?;
-        let Some(receipt) = state.unwritten.get(&id).or(stored.as_ref()) else {
-            return Ok(());
-        };
-        // A named window can copy another window's snapshot while that window
-        // still holds the receipt. Keep a bounded recent history of consumed
-        // outcomes so either copy can ask for the same answer.
+        // Keep a bounded history for copies made by earlier windows that
+        // could acknowledge before checking whether another copy needed it.
         let acknowledged = self.directory.join("acknowledged");
-        Self::save_at(&acknowledged, id, receipt)?;
+        let stored;
+        let receipt = if let Some(receipt) = state.unwritten.get(&id) {
+            Some(receipt)
+        } else {
+            stored = Self::load_at(&self.directory, id)?;
+            if stored
+                .as_ref()
+                .is_some_and(|receipt| receipt.result.is_some())
+            {
+                stored.as_ref()
+            } else if Self::load_at(&acknowledged, id)?.is_some() {
+                // A previous attempt may have published the exact outcome
+                // while leaving a pending active name. Finish its move.
+                sync_directory(&acknowledged).map_err(store_error)?;
+                None
+            } else if stored.is_none() {
+                return Ok(());
+            } else {
+                stored.as_ref()
+            }
+        };
+        if let Some(receipt) = receipt {
+            Self::save_at(&acknowledged, id, receipt)?;
+        }
         match fs::remove_file(self.directory.join(id.to_string())) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(store_error(error)),
         }
+        sync_directory(&self.directory).map_err(store_error)?;
         state.unwritten.remove(&id);
         if let Err(error) = prune_acknowledged(&acknowledged) {
             tracing::warn!(%error, "could not trim acknowledged chat close outcomes");
@@ -227,10 +329,16 @@ impl Journal {
     }
 
     fn load(&self, id: Uuid) -> Result<Option<Receipt>, ProtocolError> {
-        if let Some(receipt) = Self::load_at(&self.directory, id)? {
-            return Ok(Some(receipt));
+        let active = Self::load_at(&self.directory, id)?;
+        if active
+            .as_ref()
+            .is_some_and(|receipt| receipt.result.is_some())
+        {
+            return Ok(active);
         }
-        Self::load_at(&self.directory.join("acknowledged"), id)
+        // A still-present pending name must not shadow a durable outcome
+        // after an acknowledgement was interrupted during removal.
+        Ok(Self::load_at(&self.directory.join("acknowledged"), id)?.or(active))
     }
 
     fn load_at(directory: &Path, id: Uuid) -> Result<Option<Receipt>, ProtocolError> {
@@ -242,29 +350,32 @@ impl Journal {
     }
 
     fn save_at(directory: &Path, id: Uuid, receipt: &Receipt) -> Result<(), ProtocolError> {
+        Self::publish_at(directory, id, receipt)?;
+        sync_directory(directory).map_err(store_error)
+    }
+
+    fn publish_at(directory: &Path, id: Uuid, receipt: &Receipt) -> Result<(), ProtocolError> {
         match fs::create_dir(directory) {
-            Ok(()) => {
-                if let Some(parent) = directory.parent() {
-                    fs::File::open(parent)
-                        .and_then(|directory| directory.sync_all())
-                        .map_err(store_error)?;
-                }
-            }
+            Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(store_error(error)),
+        }
+        // Also sync a directory that a previous attempt may have created
+        // before its parent could be synced.
+        if let Some(parent) = directory.parent() {
+            sync_directory(parent).map_err(store_error)?;
         }
         let mut file = tempfile::NamedTempFile::new_in(directory).map_err(store_error)?;
         serde_json::to_writer(file.as_file_mut(), receipt).map_err(store_error)?;
         file.as_file().sync_all().map_err(store_error)?;
         file.persist(directory.join(id.to_string()))
             .map_err(store_error)?;
-        // The rename publishes the record to readers. A later syncing error
-        // cannot turn this into a refusal with a published pending receipt.
-        if let Err(error) = fs::File::open(directory).and_then(|directory| directory.sync_all()) {
-            tracing::warn!(%id, %error, "could not sync the chat close receipt directory");
-        }
         Ok(())
     }
+}
+
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    fs::File::open(directory)?.sync_all()
 }
 
 fn prune_acknowledged(directory: &Path) -> io::Result<()> {
@@ -374,14 +485,16 @@ mod tests {
     };
     use std::{os::unix::net::UnixStream, thread};
 
-    fn host(root: &std::path::Path) -> (SharedHost, Session) {
+    fn host(root: &std::path::Path) -> (SharedHost, Session, WriteRetry) {
         let proof = HostSessionProof {
             host_session_id: HostSessionId::new("chat-close"),
             boot_id: BootId::new("boot"),
             host_incarnation: HostIncarnation::new("incarnation"),
         };
         let mut state = HostState::new(proof.clone());
-        state.background_chat_closes = Some(Arc::new(Journal::new(root.join("receipts"))));
+        let (journal, retry) =
+            Journal::start(root.join("receipts"), Arc::clone(&state.control_gate));
+        state.background_chat_closes = Some(journal);
         let source = Session {
             id: TerminalId::new(),
             native_continuity: Default::default(),
@@ -401,7 +514,7 @@ mod tests {
             proof: Some(proof),
             terminal: None,
         };
-        (Arc::new(HostLock::new(state)), source)
+        (Arc::new(HostLock::new(state)), source, retry)
     }
 
     fn install(host: &SharedHost, session: Session, handle: Handle) {
@@ -454,7 +567,7 @@ mod tests {
         }
 
         let root = tempfile::tempdir().unwrap();
-        let (host, source) = host(root.path());
+        let (host, source, _retry) = host(root.path());
         let spec = ProcessSpec::from(&source.launch.recipe);
         let mut initial = Step::default();
         let store = runtime::preflight(&spec, &mut initial).unwrap();
@@ -524,9 +637,98 @@ mod tests {
     }
 
     #[test]
+    fn a_full_unwritten_queue_recovers_without_any_receipt_reader() {
+        let root = tempfile::tempdir().unwrap();
+        let (host, source, _retry) = host(root.path());
+        let journal = journal(&host).unwrap();
+        let pending = (0..MAX_RUNNING)
+            .map(|_| (Uuid::new_v4(), TerminalId::new()))
+            .collect::<Vec<_>>();
+        for &(id, chat) in &pending {
+            Journal::save_at(&journal.directory, id, &Receipt { chat, result: None }).unwrap();
+            journal.state.lock().unwrap().running.insert(id, chat);
+        }
+
+        let displaced = root.path().join("displaced");
+        fs::rename(&journal.directory, &displaced).unwrap();
+        fs::write(&journal.directory, "").unwrap();
+        for &(id, chat) in &pending {
+            journal.finish(id, chat, Ok(()));
+        }
+        let state = journal.state.lock().unwrap();
+        assert!(state.running.is_empty());
+        assert_eq!(state.unwritten.len(), MAX_RUNNING);
+        fs::remove_file(&journal.directory).unwrap();
+        fs::rename(displaced, &journal.directory).unwrap();
+
+        let (state, _) = journal
+            .changed
+            .wait_timeout_while(state, WRITE_RETRY_INTERVAL * 3, |state| {
+                !state.unwritten.is_empty()
+            })
+            .unwrap();
+        assert!(state.unwritten.is_empty());
+        drop(state);
+
+        let fresh = Uuid::new_v4();
+        let (mut client, server) = connect(&host, 1);
+        client.begin_chat_close(fresh, source).unwrap();
+        assert_eq!(
+            client.read_chat_close(fresh).unwrap(),
+            ChatCloseOutcome::Finished(Ok(()))
+        );
+        drop(client);
+        server.join().unwrap();
+
+        // A successor can read the actual persisted results. Reading from the
+        // first journal could repair unwritten receipts and mask a regression.
+        let (next, _, _next_retry) = self::host(root.path());
+        let next = self::journal(&next).unwrap();
+        for (id, chat) in pending {
+            let saved = next.load(id).unwrap().unwrap();
+            assert_eq!(saved.chat, chat);
+            assert_eq!(saved.result, Some(Ok(())));
+        }
+    }
+
+    #[test]
+    fn repeating_an_interrupted_acknowledgement_keeps_the_finished_outcome() {
+        let root = tempfile::tempdir().unwrap();
+        let (host, source, _retry) = host(root.path());
+        let journal = journal(&host).unwrap();
+        let id = Uuid::new_v4();
+        Journal::save_at(
+            &journal.directory,
+            id,
+            &Receipt {
+                chat: source.id,
+                result: None,
+            },
+        )
+        .unwrap();
+        Journal::save_at(
+            &journal.directory.join("acknowledged"),
+            id,
+            &Receipt {
+                chat: source.id,
+                result: Some(Ok(())),
+            },
+        )
+        .unwrap();
+
+        journal.acknowledge(id).unwrap();
+        journal.acknowledge(id).unwrap();
+        assert!(!journal.directory.join(id.to_string()).exists());
+        assert_eq!(
+            journal.read(id).unwrap(),
+            ChatCloseOutcome::Finished(Ok(()))
+        );
+    }
+
+    #[test]
     fn a_missing_read_and_a_disconnected_submitter_each_fence_a_late_close() {
         let root = tempfile::tempdir().unwrap();
-        let (host, source) = host(root.path());
+        let (host, source, _retry) = host(root.path());
         let journal = journal(&host).unwrap();
         let receipt = Uuid::new_v4();
         let gate = Arc::clone(&host.lock().unwrap().control_gate);
@@ -564,7 +766,7 @@ mod tests {
     #[test]
     fn a_close_does_not_report_success_while_another_client_starts_the_chat() {
         let root = tempfile::tempdir().unwrap();
-        let (host, source) = host(root.path());
+        let (host, source, _retry) = host(root.path());
         host.lock()
             .unwrap()
             .chat_spawning
@@ -585,7 +787,7 @@ mod tests {
     #[test]
     fn an_exact_source_refusal_can_be_read_after_the_daemon_is_replaced() {
         let root = tempfile::tempdir().unwrap();
-        let (original, mut source) = host(root.path());
+        let (original, mut source, _original_retry) = host(root.path());
         install(&original, source.clone(), Handle::fixture_waiting_remote());
         source.launch.session_id = Some("a different provider conversation".into());
         let receipt = Uuid::new_v4();
@@ -598,7 +800,7 @@ mod tests {
             if reason.contains("hosted chat changed")));
         assert!(original.lock().unwrap().chats.contains_key(&source.id));
 
-        let (successor, _) = host(root.path());
+        let (successor, _, _successor_retry) = host(root.path());
         let (mut next, server) = connect(&successor, 2);
         assert_eq!(next.read_chat_close(receipt).unwrap(), expected);
         assert_eq!(next.read_chat_close(receipt).unwrap(), expected);
@@ -608,7 +810,7 @@ mod tests {
         drop(next);
         server.join().unwrap();
 
-        let (other, _) = host(root.path());
+        let (other, _, _other_retry) = host(root.path());
         assert_eq!(journal(&other).unwrap().read(receipt).unwrap(), expected);
     }
 }

@@ -463,6 +463,12 @@ pub enum Action {
         uuid::Uuid,
         Result<crate::terminal::ipc::ChatCloseOutcome, String>,
     ),
+    ChatCloseAcknowledgementsFinished {
+        attempted: BTreeSet<uuid::Uuid>,
+        acknowledged: Vec<uuid::Uuid>,
+        retry: bool,
+    },
+    RetryChatCloseAcknowledgements,
     /// A chat card with no daemon handoff to take has given up its actor, so
     /// a terminal can take its place.
     ReturnedLocally(Target, Result<(), ReturnRefused>),
@@ -1036,6 +1042,8 @@ impl Action {
             Self::PreparationAvailable
             | Self::FlowAvailable
             | Self::FindAvailable
+            | Self::ChatCloseAcknowledgementsFinished { .. }
+            | Self::RetryChatCloseAcknowledgements
             | Self::UpdateRecoveryAnswered(..)
             | Self::UpdateRecoveryDue => {
                 Some(LocalScope::Visible)
@@ -1089,6 +1097,8 @@ impl Action {
             Self::Retired(..) => "Retired",
             Self::ChatCloseAccepted(..) => "ChatCloseAccepted",
             Self::ChatCloseOutcome(..) => "ChatCloseOutcome",
+            Self::ChatCloseAcknowledgementsFinished { .. } => "ChatCloseAcknowledgementsFinished",
+            Self::RetryChatCloseAcknowledgements => "RetryChatCloseAcknowledgements",
             Self::ReturnedLocally(..) => "ReturnedLocally",
             Self::Wake(..) => "Wake",
             Self::OpeningName(..) => "OpeningName",
@@ -1343,6 +1353,8 @@ impl Action {
                 | Self::Retired(..)
                 | Self::ChatCloseAccepted(..)
                 | Self::ChatCloseOutcome(..)
+                | Self::ChatCloseAcknowledgementsFinished { .. }
+                | Self::RetryChatCloseAcknowledgements
                 | Self::DispatchQueued(..)
                 | Self::ClearCopied(..)
                 | Self::DisarmInterrupt(..)
@@ -1690,6 +1702,7 @@ pub(super) struct State {
     retiring: HashSet<Target>,
     /// Conversations the reader closed, still stopping after their pane left.
     background_closes: HashMap<Target, background_close::Closing>,
+    chat_close_acknowledgements_pending: bool,
     /// Conversations whose last close was refused. Their next close waits on
     /// its pane for the daemon, so a refusal stays where it can be acted on.
     close_refused: HashSet<TerminalId>,
@@ -1810,6 +1823,7 @@ impl Default for State {
             abandoned: HashMap::new(),
             retiring: HashSet::new(),
             background_closes: HashMap::new(),
+            chat_close_acknowledgements_pending: false,
             close_refused: HashSet::new(),
             refusals_to_show: HashMap::new(),
             stopped_closes: HashMap::new(),
@@ -17138,6 +17152,17 @@ impl Cagents {
             }
             Action::ChatCloseOutcome(target, receipt, outcome) => {
                 return self.background_close_outcome(target, receipt, outcome);
+            }
+            Action::ChatCloseAcknowledgementsFinished {
+                attempted,
+                acknowledged,
+                retry,
+            } => {
+                return self.chat_close_acknowledgements_finished(attempted, acknowledged, retry);
+            }
+            Action::RetryChatCloseAcknowledgements => {
+                self.chat_ui.chat_close_acknowledgements_pending = false;
+                return self.acknowledge_saved_chat_closes();
             }
             Action::Retired(target, result) => {
                 if self.chat_ui.background_closes.contains_key(&target) {

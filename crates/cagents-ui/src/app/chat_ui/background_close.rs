@@ -334,6 +334,7 @@ impl Cagents {
             });
         }
         tasks.push(self.hide_returned_closes());
+        tasks.push(self.acknowledge_saved_chat_closes());
         Task::batch(tasks)
     }
 
@@ -406,32 +407,110 @@ impl Cagents {
                 };
             }
         };
+        // The acknowledgement and the applied outcome must enter the same
+        // snapshot, including when applying the outcome removes the stop.
+        Arc::make_mut(&mut self.durable)
+            .pending_chat_close_acknowledgements
+            .insert(receipt);
         let apply = self.background_close_finished(target, result);
-        let Some(flush) = self
-            .session
-            .as_ref()
-            .and_then(|writer| writer.request_flush().ok())
-        else {
-            return apply;
+        Task::batch([apply, self.acknowledge_saved_chat_closes()])
+    }
+
+    pub(in crate::app) fn chat_close_acknowledgement_save_ready(&self) -> bool {
+        self.save_health.as_ref().is_none_or(|health| {
+            matches!(
+                health.health,
+                SessionSaveHealth::Healthy | SessionSaveHealth::Recovered { .. }
+            ) && !health.window_state_refused()
+        })
+    }
+
+    pub(in crate::app) fn acknowledge_saved_chat_closes(&mut self) -> Task<Message> {
+        if self.chat_ui.chat_close_acknowledgements_pending
+            || self.durable.pending_chat_close_acknowledgements.is_empty()
+            || self.exit.is_some()
+            || !self.chat_close_acknowledgement_save_ready()
+        {
+            return Task::none();
+        }
+        let Some(writer) = &self.session else {
+            return Task::none();
         };
-        // An accepted close's projection must survive a window exit before the
-        // daemon can forget the receipt. A failed flush leaves it readable.
-        let acknowledge = iced::Task::future(async move {
+        let flush = writer.request_flush();
+        let receipts = self.durable.pending_chat_close_acknowledgements.clone();
+        self.chat_ui.chat_close_acknowledgements_pending = true;
+        cosmic::task::future(async move {
+            let attempted = receipts.clone();
             let result = close_observer(move || {
-                flush
+                flush?
                     .recv_timeout(Duration::from_secs(20))
                     .map_err(|error| error.to_string())??;
-                connect_close_daemon(false)?
-                    .acknowledge_chat_close(receipt)
-                    .map_err(|error| error.reason())
+                let releasable = crate::persistence::releasable_chat_close_receipts(receipts)
+                    .map_err(|error| error.to_string())?;
+                if releasable.is_empty() {
+                    // Another window still needs the answer. When it applies
+                    // the close, it can acknowledge the same receipt.
+                    return Ok((Vec::new(), false));
+                }
+                let count = releasable.len();
+                let mut client = connect_close_daemon(false)?;
+                let mut acknowledged = Vec::new();
+                for receipt in releasable {
+                    match client.acknowledge_chat_close(receipt) {
+                        Ok(()) => acknowledged.push(receipt),
+                        Err(error) => {
+                            tracing::warn!(%receipt, %error, "could not acknowledge the saved chat close outcome");
+                            if !matches!(error, ControlError::Remote { .. }) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let retry = acknowledged.len() != count;
+                Ok((acknowledged, retry))
             })
             .await;
-            if let Err(error) = result {
-                tracing::warn!(%error, "could not acknowledge the saved chat close outcome");
-            }
+            let (acknowledged, retry) = result.unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not acknowledge saved chat close outcomes");
+                (Vec::new(), true)
+            });
+            Message::ChatUi(Action::ChatCloseAcknowledgementsFinished {
+                attempted,
+                acknowledged,
+                retry,
+            })
         })
-        .discard();
-        Task::batch([apply, acknowledge])
+    }
+
+    pub(super) fn chat_close_acknowledgements_finished(
+        &mut self,
+        attempted: BTreeSet<Uuid>,
+        acknowledged: Vec<Uuid>,
+        retry: bool,
+    ) -> Task<Message> {
+        if !acknowledged.is_empty() {
+            let pending = &mut Arc::make_mut(&mut self.durable).pending_chat_close_acknowledgements;
+            for receipt in acknowledged {
+                pending.remove(&receipt);
+            }
+            self.save_snapshot();
+        }
+        if retry && self.exit.is_none() {
+            return cosmic::task::future(async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Message::ChatUi(Action::RetryChatCloseAcknowledgements)
+            });
+        }
+        self.chat_ui.chat_close_acknowledgements_pending = false;
+        if self
+            .durable
+            .pending_chat_close_acknowledgements
+            .iter()
+            .any(|receipt| !attempted.contains(receipt))
+        {
+            return self.acknowledge_saved_chat_closes();
+        }
+        Task::none()
     }
 
     /// The daemon's answer to a background close.
