@@ -753,8 +753,12 @@ main > .section:has(+ .closing) {
 }
 
 .feature-page {
-  width: min(var(--page), 58rem);
+  width: var(--page);
   padding-bottom: var(--section-space);
+}
+
+.feature-page > .shot:not(.portrait) {
+  max-width: 58rem;
 }
 
 .feature-page .actions {

@@ -14,7 +14,7 @@ export const features = {
   ceditor: {
     path: "ceditor/",
     label: "Ceditor",
-    title: "Ceditor · Code editor for cagents and standalone use",
+    title: "Ceditor code editor for coding agents · cagents",
     description: "Edit files and review working-tree changes beside your agent in cagents. Ceditor also runs as a standalone code editor on Linux.",
     screenshots: ["editor"],
   },
@@ -32,6 +32,7 @@ export function renderFeature(html, name, screens) {
   const displayed = Object.fromEntries(feature.screenshots.map((key) => [key, screens[key]]));
   // A tall capture would fill the column at several times its size.
   const figures = feature.screenshots.map((key, index) => {
+    if (!screens[key]) throw new Error(`the ${name} page lists screenshot ${key}, which screens.json does not list`);
     const portrait = screens[key].height > screens[key].width ? " portrait" : "";
     return `<figure class="shot pane${portrait}"><!--screenshot:${key}${index === 0 ? ":eager" : ""}--></figure>`;
   });
