@@ -8601,18 +8601,25 @@ fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
         runtime.attachment_loading_caption().as_deref(),
         Some("Sending to the device… 25%")
     );
-    // A second image starts; the first finishing doesn't pull the share back.
+    // A second image starting adds bytes to send; the share holds rather
+    // than fall back, then rises as the first finishing catches it up.
     let second = runtime.begin_attachment_insert();
     let _ = app.handle_chat_ui(Action::AttachmentProgress(target, second.id, 0, 4 << 20));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(
         runtime.attachment_loading_caption().as_deref(),
-        Some("Sending to the device… 12%")
+        Some("Sending to the device… 25%")
     );
     assert!(runtime.finish_attachment_insert(second.id, "", Vec::new()));
     assert_eq!(
         runtime.attachment_loading_caption().as_deref(),
         Some("Sending to the device… 62%")
+    );
+    // Send pressed while it loads says the message waits for the image.
+    runtime.submit_after_paste = Some(PromptMode::Send);
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Sending to the device… 62%. Your message sends once it arrives.")
     );
     runtime.cancel_attachment_insert(ticket.id, None);
     assert_eq!(runtime.attachment_loading_caption(), None);

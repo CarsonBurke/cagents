@@ -65,7 +65,8 @@ mod receive {
     /// An upload whose next part has not come by then was abandoned, though
     /// its connection stayed open. Longer than a part may take to arrive,
     /// the client's whole deadline for one request.
-    const IDLE: Duration = crate::control::DEVICE_OPERATION_DEADLINE;
+    pub(super) const IDLE: Duration =
+        crate::control::DEVICE_OPERATION_DEADLINE.saturating_add(Duration::from_secs(30));
 
     const INTERRUPTED: &str = "The image transfer was interrupted. Attach the image again.";
 
@@ -90,12 +91,30 @@ mod receive {
     pub(super) enum Received {
         /// The device holds this many of the image's bytes.
         Part(u64),
-        /// The whole image, checked against its digest.
+        /// The whole image and the digest it was sent with; see
+        /// [`Received::checked`].
         Image {
             bytes: Vec<u8>,
             name: String,
+            sha256: String,
             max_bytes: u64,
         },
+    }
+
+    impl Received {
+        /// The image only if its bytes match the digest it was sent with.
+        /// Hashing waits for no lock, so other uploads go on meanwhile.
+        pub(super) fn checked(self) -> Result<Self, String> {
+            use sha2::Digest;
+            if let Self::Image { bytes, sha256, .. } = &self
+                && format!("{:x}", sha2::Sha256::digest(bytes)) != *sha256
+            {
+                return Err(
+                    "The image changed on its way to the device. Attach the image again.".into(),
+                );
+            }
+            Ok(self)
+        }
     }
 
     static UPLOADS: Mutex<Option<Uploads>> = Mutex::new(None);
@@ -114,7 +133,7 @@ mod receive {
                 Instant::now(),
             )?
         };
-        Ok(match received {
+        Ok(match received.checked()? {
             Received::Part(received) => crate::device_service::Reply::ImageStaging {
                 received,
                 attachment: None,
@@ -123,6 +142,7 @@ mod receive {
                 bytes,
                 name,
                 max_bytes,
+                ..
             } => crate::device_service::Reply::ImageStaging {
                 received: bytes.len() as u64,
                 attachment: Some(stage(&bytes, &name, max_bytes)?),
@@ -182,7 +202,7 @@ mod receive {
             if part.total == 0 || part.total > max_bytes {
                 self.0.remove(&key);
                 return Err(format!(
-                    "The image is larger than this conversation takes ({} MiB at most).",
+                    "This conversation takes images of up to {} MiB.",
                     max_bytes / (1024 * 1024)
                 ));
             }
@@ -207,7 +227,12 @@ mod receive {
                 // A whole image in one part needs nothing held between parts.
                 if part.bytes.len() as u64 == part.total {
                     self.0.remove(&key);
-                    return whole(part.bytes, &part.sha256, part.name, max_bytes);
+                    return Ok(Received::Image {
+                        bytes: part.bytes,
+                        name: part.name,
+                        sha256: part.sha256,
+                        max_bytes,
+                    });
                 }
                 let buffered = self
                     .0
@@ -261,7 +286,12 @@ mod receive {
                 return Ok(Received::Part(upload.bytes.len() as u64));
             }
             let upload = self.0.remove(&key).expect("the upload was just found");
-            whole(upload.bytes, &upload.sha256, upload.name, max_bytes)
+            Ok(Received::Image {
+                bytes: upload.bytes,
+                name: upload.name,
+                sha256: upload.sha256,
+                max_bytes,
+            })
         }
 
         #[cfg(test)]
@@ -273,25 +303,6 @@ mod receive {
         pub(super) fn capacity(&self) -> usize {
             self.0.values().map(|upload| upload.bytes.capacity()).sum()
         }
-    }
-
-    fn whole(
-        bytes: Vec<u8>,
-        sha256: &str,
-        name: String,
-        max_bytes: u64,
-    ) -> Result<Received, String> {
-        use sha2::Digest;
-        if format!("{:x}", sha2::Sha256::digest(&bytes)) != sha256 {
-            return Err(
-                "The image changed on its way to the device. Attach the image again.".into(),
-            );
-        }
-        Ok(Received::Image {
-            bytes,
-            name,
-            max_bytes,
-        })
     }
 }
 
@@ -472,7 +483,12 @@ mod tests {
         let now = Instant::now();
         let mut answers = Vec::new();
         for part in parts(&bytes, Provider::Codex) {
-            answers.push(uploads.receive(1, part, now).unwrap());
+            answers.push(
+                uploads
+                    .receive(1, part, now)
+                    .and_then(Received::checked)
+                    .unwrap(),
+            );
         }
         let last = answers.pop().unwrap();
         assert_eq!(
@@ -482,6 +498,7 @@ mod tests {
         assert_eq!(
             last,
             Received::Image {
+                sha256: digest(&bytes),
                 bytes,
                 name: "screenshot.png".into(),
                 max_bytes: crate::chat::attachment_assets::MAX_IMAGE_BYTES,
@@ -521,7 +538,7 @@ mod tests {
             .receive(
                 1,
                 sent.next().unwrap(),
-                start + crate::control::DEVICE_OPERATION_DEADLINE + Duration::from_secs(1),
+                start + IDLE + Duration::from_secs(1),
             )
             .unwrap_err();
         assert!(error.contains("interrupted"), "{error}");
@@ -604,7 +621,7 @@ mod tests {
         sent.last_mut().unwrap().bytes[0] ^= 1;
         let mut result = Ok(Received::Part(0));
         for part in sent {
-            result = uploads.receive(1, part, now);
+            result = uploads.receive(1, part, now).and_then(Received::checked);
         }
         assert!(result.unwrap_err().contains("changed on its way"));
         assert_eq!(uploads.held(), 0);
@@ -650,20 +667,29 @@ mod tests {
                         panic!("only image parts are sent");
                     };
                     assert!(part.bytes.len() <= PART_BYTES);
-                    Ok(match uploads.receive(1, part, Instant::now()).unwrap() {
-                        Received::Part(received) => crate::device_service::Reply::ImageStaging {
-                            received,
-                            attachment: None,
+                    Ok(
+                        match uploads
+                            .receive(1, part, Instant::now())
+                            .and_then(Received::checked)
+                            .unwrap()
+                        {
+                            Received::Part(received) => {
+                                crate::device_service::Reply::ImageStaging {
+                                    received,
+                                    attachment: None,
+                                }
+                            }
+                            Received::Image {
+                                bytes,
+                                name,
+                                max_bytes,
+                                ..
+                            } => crate::device_service::Reply::ImageStaging {
+                                received: bytes.len() as u64,
+                                attachment: Some(stage(&bytes, &name, max_bytes).unwrap()),
+                            },
                         },
-                        Received::Image {
-                            bytes,
-                            name,
-                            max_bytes,
-                        } => crate::device_service::Reply::ImageStaging {
-                            received: bytes.len() as u64,
-                            attachment: Some(stage(&bytes, &name, max_bytes).unwrap()),
-                        },
-                    })
+                    )
                 },
             )
             .unwrap();
@@ -683,7 +709,7 @@ mod tests {
         };
         let remote = |code| ControlError::Remote {
             code,
-            message: "The image is larger than this conversation takes (5 MiB at most).".into(),
+            message: "This conversation takes images of up to 5 MiB.".into(),
             retryable: false,
         };
         for code in [

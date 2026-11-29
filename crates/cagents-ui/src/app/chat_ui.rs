@@ -4040,9 +4040,8 @@ pub(super) struct Runtime {
     /// Clipboard reads and image writes still destined for this draft.
     pastes_pending: usize,
     attachment_bookmarks: HashMap<uuid::Uuid, attachment_draft::Bookmark>,
-    /// In a device window, how much of each loading attachment the device
-    /// holds, of how many bytes, once its transfer has begun.
-    attachment_transfers: HashMap<uuid::Uuid, (u64, u64)>,
+    /// In a device window, how far the loading attachments have reached it.
+    attachment_transfers: AttachmentTransfers,
     attachment_jobs: HashMap<uuid::Uuid, attachment_draft::Lease>,
     attachment_order: Vec<uuid::Uuid>,
     image_pastes_saving: usize,
@@ -4287,6 +4286,76 @@ type StagingProgress = Box<dyn Fn(u64, u64) + Send + Sync>;
 /// Runs the staging `stage` builds around a progress report. Each report
 /// reaches the composer as an [`Action::AttachmentProgress`], dropping any it
 /// can't keep up with, and the staging's own message follows the last one.
+/// How far a device window's loading attachments have reached the device,
+/// shown as one share of their bytes.
+#[derive(Default)]
+struct AttachmentTransfers {
+    /// Bytes the device holds of each, of how many.
+    sent: HashMap<uuid::Uuid, (u64, u64)>,
+    /// The share last shown. A transfer that starts while others run adds
+    /// bytes still to send; the caption holds its share rather than fall
+    /// back, until the bytes sent catch up.
+    shown: u64,
+}
+
+impl AttachmentTransfers {
+    fn report(&mut self, id: uuid::Uuid, received: u64, total: u64) {
+        self.sent.insert(id, (received, total));
+        self.show();
+    }
+
+    /// A sent image counts as whole until every image loading beside it
+    /// settles.
+    fn settle(&mut self, id: uuid::Uuid, pending: usize) {
+        if let Some((received, total)) = self.sent.get_mut(&id) {
+            *received = *total;
+        }
+        self.show();
+        self.end_unless(pending);
+    }
+
+    /// A cancelled image no longer belongs to what is being sent.
+    fn forget(&mut self, id: uuid::Uuid, pending: usize) {
+        self.sent.remove(&id);
+        self.end_unless(pending);
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.sent.is_empty()
+    }
+
+    fn end_unless(&mut self, pending: usize) {
+        if pending == 0 || self.sent.is_empty() {
+            self.clear();
+        }
+    }
+
+    fn show(&mut self) {
+        let (received, total) =
+            self.sent
+                .values()
+                .fold((0u64, 0u64), |(r, t), (received, total)| {
+                    (
+                        r.saturating_add(*received.min(total)),
+                        t.saturating_add(*total),
+                    )
+                });
+        let percent = (received.saturating_mul(100))
+            .checked_div(total)
+            .unwrap_or(0);
+        self.shown = self.shown.max(percent);
+    }
+
+    fn percent(&self) -> Option<u64> {
+        (!self.sent.is_empty()).then_some(self.shown)
+    }
+}
+
 fn staging_task<F>(
     target: Target,
     id: uuid::Uuid,
@@ -4840,11 +4909,11 @@ impl Runtime {
         self.attachment_order.retain(|other| *other != id);
         self.attachment_jobs.remove(&id);
         let Some(bookmark) = self.attachment_bookmarks.remove(&id) else {
-            self.attachment_transfers.remove(&id);
+            self.attachment_transfers.forget(id, self.pastes_pending);
             return false;
         };
         self.pastes_pending = self.pastes_pending.saturating_sub(1);
-        self.settle_attachment_transfer(id);
+        self.attachment_transfers.settle(id, self.pastes_pending);
         if !bookmark.valid {
             self.composer_note = Some("The image insertion point changed while loading. Attach the image again at the new caret.".into());
             self.submit_after_paste = None;
@@ -4936,40 +5005,23 @@ impl Runtime {
         if self.pastes_pending == 0 {
             return None;
         }
-        let (count, received, total) = self.attachment_transfers.values().copied().fold(
-            (0, 0u64, 0u64),
-            |(n, r, t), (received, total)| {
-                (n + 1, r.saturating_add(received), t.saturating_add(total))
-            },
-        );
-        if count == 0 {
+        let Some(percent) = self.attachment_transfers.percent() else {
             return Some("Pasting…".into());
-        }
+        };
         let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
-        let percent = (received.min(total) * 100).checked_div(total).unwrap_or(0);
-        Some(format!("Sending to {device}… {percent}%"))
-    }
-
-    /// A sent image counts as whole toward the caption until every paste
-    /// still loading beside it settles, so the percentage never falls back.
-    fn settle_attachment_transfer(&mut self, id: uuid::Uuid) {
-        if self.pastes_pending == 0 {
-            self.attachment_transfers.clear();
-        } else if let Some((received, total)) = self.attachment_transfers.get_mut(&id) {
-            *received = *total;
-        }
+        Some(if self.submit_after_paste.is_some() {
+            format!("Sending to {device}… {percent}%. Your message sends once it arrives.")
+        } else {
+            format!("Sending to {device}… {percent}%")
+        })
     }
 
     fn cancel_attachment_insert(&mut self, id: uuid::Uuid, notice: Option<String>) {
         self.attachment_order.retain(|other| *other != id);
         self.attachment_jobs.remove(&id);
-        // A cancelled image no longer belongs to what is being sent.
-        self.attachment_transfers.remove(&id);
         if self.attachment_bookmarks.remove(&id).is_some() {
             self.pastes_pending = self.pastes_pending.saturating_sub(1);
-            if self.pastes_pending == 0 {
-                self.attachment_transfers.clear();
-            }
+            self.attachment_transfers.forget(id, self.pastes_pending);
             self.submit_after_paste = None;
             if let Some(notice) = notice {
                 self.composer_note = Some(notice);
@@ -5985,7 +6037,7 @@ impl Runtime {
             thumbnails: thumbnails::Cache::default(),
             pastes_pending: 0,
             attachment_bookmarks: HashMap::new(),
-            attachment_transfers: HashMap::new(),
+            attachment_transfers: AttachmentTransfers::default(),
             attachment_jobs: HashMap::new(),
             attachment_order: Vec::new(),
             image_pastes_saving: 0,
@@ -17785,7 +17837,7 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && runtime.attachment_bookmarks.contains_key(&id)
                 {
-                    runtime.attachment_transfers.insert(id, (received, total));
+                    runtime.attachment_transfers.report(id, received, total);
                 }
             }
             Action::AttachmentsPrepared(target, id, result) => {
@@ -19608,7 +19660,14 @@ impl Cagents {
                 // device; the chooser shows this computer, whose images are
                 // what it can send there.
                 let dialog = if crate::device::is_remote() {
-                    file_chooser::open::Dialog::new().title("Attach images from this computer")
+                    let images = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+                        .into_iter()
+                        .fold(file_chooser::FileFilter::new("Images"), |filter, mime| {
+                            filter.mimetype(mime)
+                        });
+                    file_chooser::open::Dialog::new()
+                        .title("Attach images from this computer")
+                        .filter(images)
                 } else {
                     file_chooser::open::Dialog::new()
                         .title("Attach files to chat")
