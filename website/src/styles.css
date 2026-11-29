@@ -463,6 +463,11 @@ kbd + kbd {
   width: 100%;
 }
 
+/* Captures of one session in two views stack, chat above terminal. */
+.stage .shot + .shot {
+  margin-top: clamp(1rem, 2.5vw, 1.5rem);
+}
+
 .feature:nth-child(even) .stage {
   padding: clamp(1rem, 3vw, 2.25rem);
 }

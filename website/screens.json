@@ -9,6 +9,9 @@
   "agents": {
     "alt": "A Claude Code chat with its cargo test command expanded to show that 14 tests passed."
   },
+  "agents-terminal": {
+    "alt": "The same token refresh conversation resumed in Claude Code's terminal, ending with the fix and 14 passing auth tests."
+  },
   "worktrees": {
     "alt": "The Work board, with active branches from several projects in one column and lanes for work in progress and in review."
   },
