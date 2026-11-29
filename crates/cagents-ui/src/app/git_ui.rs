@@ -1087,7 +1087,7 @@ impl Cagents {
                                     .as_ref()
                                     .and_then(|binding| binding.resolved.as_ref())
                                     .is_some_and(|resolved| {
-                                        !pending.repository.same_repository(resolved)
+                                        !pending.repository.same_repository(&resolved.key)
                                     })
                         })
                 {
