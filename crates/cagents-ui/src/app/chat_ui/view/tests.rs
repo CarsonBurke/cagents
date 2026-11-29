@@ -6746,7 +6746,7 @@ fn fixture_accounts() -> ChatAccounts<'static> {
 fn composer_offers_one_submit_for_a_draft_and_stop_only_without_one() {
     let send = Trailing::Submit {
         mode: PromptMode::Send,
-        slot: 0,
+        alternate: None,
     };
     assert_eq!(
         composer_trailing(&[PromptMode::Send], false, false, false),
@@ -6765,7 +6765,7 @@ fn composer_offers_one_submit_for_a_draft_and_stop_only_without_one() {
         composer_trailing(&working, true, true, false),
         [Trailing::Submit {
             mode: PromptMode::Steer,
-            slot: 0
+            alternate: Some(PromptMode::Queue),
         }]
     );
 }
@@ -6847,6 +6847,18 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
         assert!(!says(&first));
         assert!(says(&second), "{:?}", second.text);
     }
+    // With a draft, Send stands where Stop was, so only Escape confirms.
+    runtime.composer = text_editor::Content::with_text("Run the tests again");
+    runtime.interrupt_armed = Some(Instant::now());
+    let laid = lay_out(&runtime, 900.0, None, &roles);
+    assert!(!laid.controls.contains_key("chat-stop"));
+    assert!(
+        laid.text.iter().any(|text| {
+            text == "Press Esc again to cancel the turn and stop 2 background subagents"
+        }),
+        "{:?}",
+        laid.text
+    );
 }
 
 /// While a message is only on its way, there is no turn in view: the
@@ -11402,31 +11414,53 @@ fn a_bare_enter_submits_only_when_the_preference_asks() {
     );
 }
 
-/// Every submit control's tooltip has to name the chord bound to it, or the
-/// keyboard path stays invisible.
+/// The submit control's tooltip names the chord bound to it and, while a
+/// turn runs, the Shift chord for the other way of sending, which has no
+/// button of its own; otherwise that keyboard path stays invisible.
 #[test]
 fn submit_tooltips_name_the_chord_the_preference_bound() {
     let primary = crate::settings::ModifierNames::CURRENT.primary;
-    for (mode, slot, enter_sends, chord) in [
-        (PromptMode::Send, 0, true, "Enter".to_owned()),
-        (PromptMode::Send, 0, false, format!("{primary}+Enter")),
-        (PromptMode::Steer, 0, true, "Enter".to_owned()),
-        (PromptMode::Queue, 0, false, format!("{primary}+Enter")),
-        (PromptMode::Steer, 1, true, format!("{primary}+Shift+Enter")),
+    let shifted = format!("{primary}+Shift+Enter");
+    for (mode, alternate, enter_sends, chord, instead) in [
+        (PromptMode::Send, None, true, "Enter".to_owned(), None),
+        (
+            PromptMode::Send,
+            None,
+            false,
+            format!("{primary}+Enter"),
+            None,
+        ),
+        (
+            PromptMode::Steer,
+            Some(PromptMode::Queue),
+            true,
+            "Enter".to_owned(),
+            Some("Queue for the next turn"),
+        ),
         (
             PromptMode::Queue,
-            1,
+            Some(PromptMode::Steer),
             false,
-            format!("{primary}+Shift+Enter"),
+            format!("{primary}+Enter"),
+            Some("Steer the active turn"),
         ),
+        (PromptMode::Queue, None, true, "Enter".to_owned(), None),
     ] {
-        let (_, tip) = submit_control(mode, slot, enter_sends, None);
+        let (_, tip) = submit_control(mode, alternate, enter_sends, None);
         assert_eq!(
             tip.shortcut_chord(),
             Some(&crate::interaction::KeyChord::new(chord.as_str())),
-            "{mode:?} in slot {slot} is bound to {chord} but reads {:?}",
+            "{mode:?} is bound to {chord} but reads {:?}",
             tip.plain()
         );
+        let plain = tip.plain();
+        match instead {
+            Some(label) => assert!(
+                plain.contains(label) && plain.contains(&shifted),
+                "{mode:?} names {label} on {shifted}: {plain:?}"
+            ),
+            None => assert!(!plain.contains(&shifted), "{plain:?}"),
+        }
     }
 }
 
