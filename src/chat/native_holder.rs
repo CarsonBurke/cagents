@@ -462,6 +462,34 @@ mod tests {
             assert!(status.success());
             return;
         }
+
+        {
+            let mut oversized = recovery();
+            oversized.archive_enabled = true;
+            oversized
+                .source
+                .launch
+                .recipe
+                .environment
+                .insert("FIXTURE_LARGE".into(), "x".repeat(8 * 1024 * 1024));
+            let original = oversized.source.clone();
+            let error = oversized
+                .confirm(
+                    "exact-thread".into(),
+                    server_identity(),
+                    crate::daemon::holder_registry::Process { pid: 42, start: 1 },
+                )
+                .unwrap_err();
+            assert_eq!(error, "One upgrade lineage page exceeds its byte limit");
+            assert!(
+                oversized.source == original,
+                "the rejected page must leave the native source untouched"
+            );
+            assert!(oversized.archive_head.is_none());
+            assert!(oversized.previous_sources.is_empty());
+            assert!(!oversized.is_durable());
+        }
+
         let mut recovery = recovery();
         recovery.archive_enabled = true;
         recovery
@@ -837,29 +865,5 @@ mod tests {
         assert_eq!(recovery.paired_holder, Some(reopened_holder));
         assert!(recovery.previous_sources.contains(&unpaired));
         assert_eq!(recovery.source, successor);
-    }
-
-    #[test]
-    fn large_recipe_cannot_multiply_unbounded_retained_lineage() {
-        let mut recovery = recovery();
-        recovery
-            .source
-            .launch
-            .recipe
-            .environment
-            .insert("FIXTURE_LARGE".into(), "x".repeat(2 * 1024 * 1024));
-        let original = recovery.source.clone();
-        assert!(
-            recovery
-                .confirm(
-                    "exact-thread".into(),
-                    server_identity(),
-                    crate::daemon::holder_registry::Process { pid: 42, start: 1 },
-                )
-                .is_err()
-        );
-        assert_eq!(recovery.source, original);
-        assert!(recovery.previous_sources.is_empty());
-        assert!(!recovery.is_durable());
     }
 }
