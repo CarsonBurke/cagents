@@ -1386,6 +1386,40 @@ mod tests {
     }
 
     #[test]
+    fn a_long_unnamed_child_task_stays_searchable_after_the_tab_cuts_it() {
+        use chat::ToolStatus::Running;
+
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+        let mut child = named("unnamed", "", Running, false);
+        child.description = format!(
+            "{}rollback receipt",
+            "Review the release checklist and verify its evidence. ".repeat(512),
+        );
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents = vec![child];
+        let children = &runtime.snapshot.subagents;
+        runtime.child_ordinals.observe(children);
+
+        let tabs = mounted_tabs(&runtime);
+        let [(_, label)] = tabs.as_slice() else {
+            panic!("expected one subagent tab: {tabs:?}");
+        };
+        assert!(label.starts_with("Review the release checklist"));
+        assert!(label.contains(" · Working · "));
+        assert!(!label.contains("rollback receipt"));
+
+        let mut picker = Picker::new(children);
+        picker.query = "rollback receipt".into();
+        assert_eq!(
+            ids(picker.rows(children, &runtime.child_ordinals, &runtime.agent_work)),
+            ["unnamed"],
+        );
+        assert_eq!(
+            Runtime::selected_task(&children[0]),
+            Some(children[0].description.as_str()),
+        );
+    }
+
+    #[test]
     fn the_finished_control_opens_the_chooser_on_finished_subagents() {
         use chat::ToolStatus::*;
         use iced::advanced::clipboard;
