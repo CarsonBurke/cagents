@@ -174,6 +174,7 @@ fn may_release_retention(request: &ClientRequest) -> bool {
         request,
         ClientRequest::List
             | ClientRequest::ListPage { .. }
+            | ClientRequest::ReadTerminalLineage { .. }
             | ClientRequest::ListResidentTerminals
             | ClientRequest::Input { .. }
             | ClientRequest::Key { .. }
@@ -670,6 +671,7 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
             | ClientRequest::StartupState
             | ClientRequest::List
             | ClientRequest::ListPage { .. }
+            | ClientRequest::ReadTerminalLineage { .. }
             | ClientRequest::ListResidentTerminals
             | ClientRequest::Attach { .. }
             | ClientRequest::Detach { .. }
@@ -2488,6 +2490,13 @@ fn process_admitted_request(
                 Vec::new(),
                 false,
             ))
+        }
+        ClientRequest::ReadTerminalLineage { lineage, source } => {
+            let evidence = host
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .terminal_lineage(lineage, &source)?;
+            Ok((ServerResponse::TerminalLineage(evidence), Vec::new(), false))
         }
         ClientRequest::ListResidentTerminals => {
             let (terminals, transcripts) = host

@@ -487,6 +487,16 @@ impl Client {
             .map_err(|error| invalid(error.to_string()))
     }
 
+    pub(crate) fn read_terminal_lineage<'a>(
+        &mut self,
+        inventory: &mut [crate::terminal_ipc::TerminalDescriptor],
+        sources: impl IntoIterator<Item = &'a crate::model::TerminalSession>,
+    ) -> Result<(), UpdateError> {
+        self.verified()?
+            .read_terminal_lineage(inventory, sources, Instant::now() + Duration::from_secs(30))
+            .map_err(|error| invalid(error.to_string()))
+    }
+
     /// The capability a service stop confirms. Preflight only issues an
     /// expiring capability, and a busy source refuses it before issuing
     /// anything, so it is asked again while busy.
@@ -762,6 +772,16 @@ pub const LIFECYCLE_SINCE: &[(&str, &str, u16)] = &[
     ),
     ("ClientRequest", "ChatListPage", 236),
     ("ServerResponse", "chat_listed_page", 236),
+    (
+        "ClientRequest",
+        "ReadTerminalLineage",
+        crate::terminal_ipc::TERMINAL_LINEAGE_PROTOCOL,
+    ),
+    (
+        "ServerResponse",
+        "terminal_lineage",
+        crate::terminal_ipc::TERMINAL_LINEAGE_PROTOCOL,
+    ),
 ];
 
 /// An installed build a live update may start from.
@@ -1048,6 +1068,10 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
     (
         244,
         "the intermediate protocol from #5203 has no release qualified for live update",
+    ),
+    (
+        245,
+        "the intermediate protocol from #5202 has no release qualified for live update",
     ),
 ];
 

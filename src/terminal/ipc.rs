@@ -431,7 +431,11 @@ use crate::{
 ///
 /// Version 245 distinguishes a terminal handoff refusal after closing its
 /// source when the same conversation can be resumed in chat.
-pub const PROTOCOL_VERSION: u16 = 245;
+///
+/// Version 250 keeps historical terminal recipes out of routine descriptors
+/// and provides a source-scoped, read-only lineage request.
+pub const PROTOCOL_VERSION: u16 = 250;
+pub const TERMINAL_LINEAGE_PROTOCOL: u16 = 250;
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
@@ -1069,6 +1073,11 @@ pub enum ClientRequest {
         source: TerminalId,
         terminal: TerminalSession,
     },
+    ReadTerminalLineage {
+        /// The lineage token from the current inventory row.
+        lineage: uuid::Uuid,
+        source: Box<TerminalSession>,
+    },
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
@@ -1648,6 +1657,7 @@ pub enum ServerResponse {
     },
     ChatCloseOutcome(ChatCloseOutcome),
     ChatListedPage(ChatInventoryPage),
+    TerminalLineage(TerminalLineageEvidence),
 }
 
 /// Part of the immutable inventory captured by the first ChatList request.
@@ -2066,6 +2076,7 @@ pub enum ProtocolErrorCode {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct TerminalDescriptor {
     /// The process survived an unplanned daemon loss, but its old screen did not.
     #[serde(default)]
@@ -2082,7 +2093,8 @@ pub struct TerminalDescriptor {
     pub activity: Option<TerminalOutputActivity>,
     #[serde(serialize_with = "crate::agent::absent_where_unknown")]
     pub agent_activity: Option<crate::agent::Activity>,
-    /// Authenticated former daemon identities retained by durable upgrade restore.
+    /// Historical evidence from an older peer, local recovery, or a scoped
+    /// proof read. Routine inventory from a matched daemon leaves it empty.
     #[serde(default)]
     pub upgrade_sources: Vec<TerminalSession>,
     #[serde(default)]
@@ -2091,6 +2103,118 @@ pub struct TerminalDescriptor {
     /// This display metadata never authorizes process/session recovery.
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "before_terminal_lineage")]
+    pub lineage: Option<TerminalLineage>,
+}
+
+fn before_terminal_lineage(_: &Option<TerminalLineage>) -> bool {
+    encoding_before(TERMINAL_LINEAGE_PROTOCOL)
+}
+
+impl Serialize for TerminalDescriptor {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TerminalDescriptor {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if decoding_before(TERMINAL_LINEAGE_PROTOCOL) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 1));
+        }
+        Self::deserialize(deserializer)
+    }
+}
+
+/// Changes whenever the host publishes a different lineage for this allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalLineage {
+    pub token: uuid::Uuid,
+    pub relaunched: bool,
+    /// Binds durable recovery witnesses to the exact history this token names.
+    pub digest: [u8; 32],
+}
+
+impl TerminalLineage {
+    pub fn from_history(
+        token: uuid::Uuid,
+        sources: &[TerminalSession],
+        relaunches: &[UpgradeRelaunch],
+    ) -> Result<Self, postcard::Error> {
+        use sha2::{Digest, Sha256};
+        let digest = encoding_for(TERMINAL_LINEAGE_PROTOCOL, || {
+            postcard::to_io(&(sources, relaunches), Sha256::new())
+        })?
+        .finalize();
+        Ok(Self {
+            token,
+            relaunched: !relaunches.is_empty(),
+            digest: digest.into(),
+        })
+    }
+}
+
+/// The closest matching issued source and its accepted current launch, if any.
+/// The authenticated request identifies one source and one current allocation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminalLineageEvidence {
+    pub source: Option<TerminalSession>,
+    pub relaunch: Option<UpgradeRelaunch>,
+}
+
+impl TerminalLineageEvidence {
+    /// These checks grow weaker from exact evidence to saved-pane recovery,
+    /// which relies on launch identity and complete prior ownership.
+    pub fn source_match(query: &TerminalSession, issued: &TerminalSession) -> Option<u8> {
+        let proof = query.continuity.live_proof()?;
+        if query.id != issued.id
+            || !issued.continuity.can_resume_live(&proof)
+            || query.launch != issued.launch
+        {
+            return None;
+        }
+        if query == issued {
+            return Some(4);
+        }
+        if query.owned_codex_listener != issued.owned_codex_listener
+            || query.recovery_origin != issued.recovery_origin
+            || query.predecessor != issued.predecessor
+        {
+            return Some(0);
+        }
+        if query.transcript_path != issued.transcript_path {
+            return Some(1);
+        }
+        if query.resume_hint != issued.resume_hint {
+            return Some(2);
+        }
+        Some(3)
+    }
+
+    pub fn apply(self, inventory: &mut TerminalDescriptor, source: &TerminalSession) -> bool {
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|issued| Self::source_match(source, issued).is_none())
+            || self.relaunch.as_ref().is_some_and(|accepted| {
+                Self::source_match(source, &accepted.source).is_none()
+                    || accepted.recipe != inventory.session.launch
+            })
+        {
+            return false;
+        }
+        if let Some(issued) = self.source
+            && !inventory.upgrade_sources.contains(&issued)
+        {
+            inventory.upgrade_sources.push(issued);
+        }
+        if let Some(accepted) = self.relaunch
+            && !inventory.upgrade_relaunches.contains(&accepted)
+        {
+            inventory.upgrade_relaunches.push(accepted);
+        }
+        true
+    }
 }
 
 /// Explicitly accepted resume-picker or fresh agent launches, bound to the
@@ -2102,6 +2226,37 @@ pub struct UpgradeRelaunch {
 }
 
 impl TerminalDescriptor {
+    /// A current row by itself carries no historical source authority.
+    pub fn read_lineage<E>(
+        inventory: &mut [Self],
+        sources: impl IntoIterator<Item = impl std::borrow::Borrow<TerminalSession>>,
+        mut request: impl FnMut(ClientRequest) -> Result<ServerResponse, E>,
+        invalid: impl Fn() -> E,
+    ) -> Result<(), E> {
+        let mut rows: std::collections::BTreeMap<_, _> = inventory
+            .iter_mut()
+            .filter(|row| row.lineage.is_some())
+            .map(|row| (row.session.id, row))
+            .collect();
+        for source in sources {
+            let source = source.borrow();
+            let Some(current) = rows.get_mut(&source.id) else {
+                continue;
+            };
+            let response = request(ClientRequest::ReadTerminalLineage {
+                lineage: current.lineage.expect("rows with lineage").token,
+                source: Box::new(source.clone()),
+            })?;
+            let ServerResponse::TerminalLineage(evidence) = response else {
+                return Err(invalid());
+            };
+            if !evidence.apply(current, source) {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
     pub fn relaunchable(
         terminal_id: TerminalId,
         recipe: LaunchRecipe,
@@ -2131,6 +2286,7 @@ impl TerminalDescriptor {
             agent_activity: None,
             upgrade_sources: Vec::new(),
             upgrade_relaunches: Vec::new(),
+            lineage: None,
             title: None,
         }
     }

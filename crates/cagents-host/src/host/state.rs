@@ -95,6 +95,7 @@ pub(crate) struct TerminalRecord {
     /// The actual validated worker command, independent of its issued pane.
     execution_recipe: Option<crate::model::LaunchRecipe>,
     options: TerminalSpawnOptions,
+    lineage: Option<crate::terminal_ipc::TerminalLineage>,
     upgrade_sources: Vec<TerminalSession>,
     upgrade_relaunches: Vec<crate::terminal_ipc::UpgradeRelaunch>,
     running: bool,
@@ -1713,9 +1714,20 @@ impl HostState {
     }
 
     pub(crate) fn list(&self, client_id: ClientId) -> Vec<TerminalDescriptor> {
+        self.list_descriptors(|id| self.descriptor(client_id, id))
+    }
+
+    pub(crate) fn list_with_lineage(&self, client_id: ClientId) -> Vec<TerminalDescriptor> {
+        self.list_descriptors(|id| self.descriptor_with_lineage(client_id, id))
+    }
+
+    fn list_descriptors(
+        &self,
+        project: impl Fn(TerminalId) -> Result<TerminalDescriptor, ProtocolError>,
+    ) -> Vec<TerminalDescriptor> {
         self.terminals
             .keys()
-            .filter_map(|terminal_id| self.descriptor(client_id, *terminal_id).ok())
+            .filter_map(|&terminal_id| project(terminal_id).ok())
             .collect()
     }
 
@@ -1886,6 +1898,59 @@ impl HostState {
         )
     }
 
+    pub(super) fn descriptor_with_lineage(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+    ) -> Result<TerminalDescriptor, ProtocolError> {
+        let mut descriptor = self.descriptor(client_id, terminal_id)?;
+        let record = &self.terminals[&terminal_id];
+        descriptor
+            .upgrade_sources
+            .clone_from(&record.upgrade_sources);
+        descriptor
+            .upgrade_relaunches
+            .clone_from(&record.upgrade_relaunches);
+        Ok(descriptor)
+    }
+
+    pub(super) fn terminal_lineage(
+        &self,
+        token: uuid::Uuid,
+        source: &TerminalSession,
+    ) -> Result<crate::terminal_ipc::TerminalLineageEvidence, ProtocolError> {
+        use crate::terminal_ipc::TerminalLineageEvidence;
+        let record = self
+            .terminals
+            .get(&source.id)
+            .filter(|record| record.lineage.is_some_and(|lineage| lineage.token == token))
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ProtocolErrorCode::NotAdmitted,
+                    crate::terminal_ipc::TERMINAL_INVENTORY_CHANGED,
+                    true,
+                )
+            })?;
+        let best = |issued| TerminalLineageEvidence::source_match(source, issued);
+        let matched = record
+            .upgrade_sources
+            .iter()
+            .filter_map(|issued| best(issued).map(|rank| (rank, issued)))
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, issued)| issued.clone());
+        let relaunch = record
+            .upgrade_relaunches
+            .iter()
+            .filter_map(|accepted| best(&accepted.source).map(|rank| (rank, accepted)))
+            .filter(|(_, accepted)| accepted.recipe == record.session.launch)
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, accepted)| accepted.clone());
+        Ok(TerminalLineageEvidence {
+            source: matched,
+            relaunch,
+        })
+    }
+
     /// Typed recovery projects this already authenticated paired worker before
     /// installing the native-console association. Subscription state does not
     /// grant or remove the worker's current daemon ownership.
@@ -1976,8 +2041,9 @@ impl HostState {
                 record.session.transcript_path.as_deref(),
                 record.handle.transcript_location(),
             ),
-            upgrade_sources: record.upgrade_sources.clone(),
-            upgrade_relaunches: record.upgrade_relaunches.clone(),
+            upgrade_sources: Vec::new(),
+            upgrade_relaunches: Vec::new(),
+            lineage: record.lineage,
             title: record.display_title.clone(),
         }
     }
@@ -2244,12 +2310,30 @@ impl HostState {
         previous_sources: &[TerminalSession],
         relaunches: &[crate::terminal_ipc::UpgradeRelaunch],
     ) -> Result<(), ProtocolError> {
+        // Source-scoped lookups address the current row by the stable terminal ID.
+        if previous_sources
+            .iter()
+            .any(|previous| previous.id != source.id)
+            || relaunches
+                .iter()
+                .any(|accepted| accepted.source.id != source.id)
+        {
+            return Err(upgrade_error("Terminal lineage names another terminal"));
+        }
         let record = self
             .terminals
             .get_mut(&source.id)
             .ok_or_else(|| not_found(source.id))?;
-        record.upgrade_sources = previous_sources.to_vec();
-        record.upgrade_sources.push(source.clone());
+        let mut sources = previous_sources.to_vec();
+        sources.push(source.clone());
+        let lineage = crate::terminal_ipc::TerminalLineage::from_history(
+            uuid::Uuid::new_v4(),
+            &sources,
+            relaunches,
+        )
+        .map_err(|error| upgrade_error(error.to_string()))?;
+        record.lineage = Some(lineage);
+        record.upgrade_sources = sources;
         record.upgrade_relaunches = relaunches.to_vec();
         self.inventory_changed();
         self.detach(0, source.id)
@@ -2364,6 +2448,7 @@ impl HostState {
                 options: TerminalSpawnOptions::default(),
                 execution_environment,
                 execution_recipe,
+                lineage: None,
                 upgrade_sources: Vec::new(),
                 upgrade_relaunches: Vec::new(),
                 running: true,
@@ -4541,7 +4626,8 @@ impl HostState {
                         "Terminal {id} no longer has its original live holder"
                     ));
                 }
-                self.descriptor(0, *id).map_err(|error| error.message)
+                self.descriptor_with_lineage(0, *id)
+                    .map_err(|error| error.message)
             })
             .collect()
     }
@@ -4731,13 +4817,18 @@ pub(super) fn parked_native_roster_matches(
         else {
             return Ok(false);
         };
-        let (held, exited) = crate::chat::native_holder::inspect(&record, proof)?;
+        let (held, exited) = crate::chat::native_holder::inspect_sources(
+            &record,
+            proof,
+            std::slice::from_ref(&chat.source),
+        )?;
         if exited
             || held.confirmed_thread != chat.source.launch.session_id
             || !held
                 .server_process
+                .as_ref()
                 .is_some_and(|server| server.is_current())
-            || (held.source != chat.source && !held.previous_sources.contains(&chat.source))
+            || !held.recognizes(&chat.source)
         {
             return Ok(false);
         }

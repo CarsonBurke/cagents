@@ -178,7 +178,7 @@ pub(super) fn prepare(
                     return Ok(None);
                 }
                 let aliases = state
-                    .descriptor(0, terminal.id)
+                    .descriptor_with_lineage(0, terminal.id)
                     .ok()
                     .map(|d| d.upgrade_sources)
                     .unwrap_or_default();

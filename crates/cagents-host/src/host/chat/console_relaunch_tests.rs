@@ -560,7 +560,7 @@ while True:
     );
     assert!(
         state
-            .descriptor(0, id)
+            .descriptor_with_lineage(0, id)
             .unwrap()
             .upgrade_sources
             .iter()

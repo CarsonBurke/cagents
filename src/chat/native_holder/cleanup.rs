@@ -197,13 +197,14 @@ impl Detached {
         if self.receipt(retain, detached)? || self.retire_exited()? {
             return Ok(());
         }
-        let (recovery, _) = super::transport::inspect(&self.record, &self.proof)?;
+        let (recovery, _) = super::transport::inspect_sources(&self.record, &self.proof, &[])?;
         // A retained source is lineage evidence, not authority over a new
         // daemon owner. Adoption may not silently rotate a successor backwards.
         if recovery.source.proof.as_ref() != Some(&self.proof) {
             return Err("Native cleanup belongs to a different daemon owner".into());
         }
-        let (mut holder, _) = super::transport::adopt(&self.record, &self.source, &self.proof)?;
+        let mut holder =
+            super::transport::adopt_for_close(&self.record, &self.source, &self.proof)?;
         holder.close_inner(retain, detached)
     }
 

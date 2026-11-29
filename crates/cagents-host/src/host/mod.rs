@@ -338,7 +338,7 @@ fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPub
         let recovered = publication
             .recovered
             .ok_or("The replacement did not settle the original checkpoint")?;
-        let terminals = state.list(0);
+        let terminals = state.list_with_lineage(0);
         match &recovered {
             InstalledRestoration::Prepared(record) => {
                 let chats = update_recovery::live_chat_descriptors(&state);
@@ -464,7 +464,7 @@ fn activate_parked_terminals(
     let deadline = std::time::Instant::now() + wait_budget;
     let (mut state, terminals, completed) = loop {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let terminals = state.list(0);
+        let terminals = state.list_with_lineage(0);
         if let Some(completed) = state.parked_terminal_results()? {
             break (state, terminals, completed);
         }
@@ -1640,7 +1640,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     });
                     crate::update::CutoverLiveInventory {
                         completed: state.retained_terminal_results(),
-                        terminals: state.list(0),
+                        terminals: state.list_with_lineage(0),
                         chats,
                         adopted_sources: state.upgrade_chats.clone(),
                     }

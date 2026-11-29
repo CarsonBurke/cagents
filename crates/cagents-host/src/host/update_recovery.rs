@@ -268,7 +268,7 @@ fn publish_ready_effects(
                 session
             })
             .collect::<Vec<_>>();
-        (state.proof().clone(), state.list(0), chats)
+        (state.proof().clone(), state.list_with_lineage(0), chats)
     };
     let executable = crate::process::current_executable().map_err(|error| error.to_string())?;
     #[cfg(all(test, target_os = "linux"))]
@@ -392,7 +392,7 @@ pub(super) fn publish_archived_proof(host: &SharedHost) {
             (
                 state.proof().clone(),
                 state
-                    .list(0)
+                    .list_with_lineage(0)
                     .into_iter()
                     .map(recovery::proof_terminal_descriptor)
                     .collect::<Vec<_>>(),
@@ -470,7 +470,7 @@ fn restore_recovered(
         (
             state.proof().clone(),
             state
-                .list(0)
+                .list_with_lineage(0)
                 .into_iter()
                 .map(recovery::proof_terminal_descriptor)
                 .collect::<Vec<_>>(),
@@ -647,7 +647,10 @@ pub(super) fn restore(host: &SharedHost) -> Result<Option<recovery::RecoveryReco
         .iter()
         .map(|entry| entry.replacement.clone())
         .collect();
-    record.adopted_terminal_descriptors = host.lock().unwrap_or_else(|p| p.into_inner()).list(0);
+    record.adopted_terminal_descriptors = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .list_with_lineage(0);
     // The superseding record preserves Prepared byte-for-byte. It records this
     // one adoption's result; it never grants a later plain start new authority.
     record.finish(&successor).map(Some)

@@ -136,7 +136,8 @@ fn ensure_no_detached_holders(
             crate::chat::runtime::Handle::inspect_remote(&record, proof.clone())
                 .map(|inspection| inspection.source)
         } else {
-            crate::chat::native_holder::inspect(&record, proof).map(|(recovery, _)| recovery.source)
+            crate::chat::native_holder::inspect_sources(&record, proof, &[])
+                .map(|(recovery, _)| recovery.source)
         }
         .map_err(inspect_failed)?;
         let kind = CardKind::Chat(session);
@@ -156,8 +157,8 @@ fn ensure_no_detached_holders(
             continue;
         }
         let socket = holder_registry::socket(&directory, record.terminal);
-        let (recovery, _) =
-            crate::terminal::inspect_holder(&socket, &record, proof).map_err(inspect_failed)?;
+        let (recovery, _) = crate::terminal::inspect_current_holder(&socket, &record, proof)
+            .map_err(inspect_failed)?;
         let recipe = recovery
             .execution_recipe
             .as_ref()

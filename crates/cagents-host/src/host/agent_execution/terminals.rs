@@ -45,6 +45,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ProviderStatus
         | R::List
         | R::ListPage { .. }
+        | R::ReadTerminalLineage { .. }
         | R::ListResidentTerminals
         | R::WatchTerminals
         | R::WatchMobile { .. }

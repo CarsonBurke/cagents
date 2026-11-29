@@ -377,34 +377,56 @@ fn restore_reserved(
     if source.launch.provider == Provider::Claude {
         return Err("The retained Claude owner uses an unsupported private protocol; its owner and evidence were preserved".into());
     }
+    let execution_registry =
+        super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
+    let retained = execution_registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retained_agent_sources(source.id)
+        .map_err(SetupError::Unavailable)?;
+    let mut requested = vec![source.clone()];
+    for retained in retained {
+        if let crate::agent_execution::HostedSession::Chat(session) = retained
+            && !requested.contains(&session)
+        {
+            requested.push(session);
+        }
+    }
     // This private RPC still exposes operational failures as strings. Keep
     // Retry conservatively; the explicit descriptor/holder checks below are
     // permanent refusals and no failure authorizes a replacement provider.
-    let (recovery, exited) =
-        chat::native_holder::inspect(&record, proof).map_err(SetupError::Unavailable)?;
+    let (recovery, exited) = chat::native_holder::inspect_sources(&record, proof, &requested)
+        .map_err(SetupError::Unavailable)?;
     if exited {
         return Err("The retained native server exited; explicitly resume the conversation to start another server".into());
     }
-    if &recovery.source != source && !recovery.previous_sources.contains(source) {
+    if !recovery.recognizes(source) {
         return Err("Native holder does not recognize this exact issued descriptor".into());
     }
-    // Only the authenticated holder's complete issued descriptors can retrieve
-    // this failure. An unrecognized caller cannot replace another card's reason.
-    let sources = recovery
-        .previous_sources
-        .iter()
-        .chain(std::iter::once(&recovery.source))
-        .filter_map(AdoptionFailures::source_key)
-        .collect();
-    let result = restore_authenticated(host, client, source, proof, record, recovery);
+    let result = restore_authenticated(host, client, source, proof, &record, &recovery);
+    let failure_sources = result.as_ref().err().map(|_| {
+        // A failure should remain visible to panes that hold any exact issued
+        // alias. Read that list only after a refusal, as it can be large.
+        let all = chat::native_holder::inspect(&record, proof)
+            .ok()
+            .map(|(all, _)| all)
+            .filter(|all| all.recognizes(source));
+        let issued = all.as_ref().unwrap_or(&recovery);
+        issued
+            .previous_sources
+            .iter()
+            .chain(std::iter::once(&issued.source))
+            .filter_map(AdoptionFailures::source_key)
+            .collect()
+    });
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     match &result {
         Ok(_) => state.native_adoption_failures.clear(source.id),
-        Err(reason) => {
-            state
-                .native_adoption_failures
-                .remember(source.id, sources, &reason.to_string())
-        }
+        Err(reason) => state.native_adoption_failures.remember(
+            source.id,
+            failure_sources.unwrap_or_default(),
+            &reason.to_string(),
+        ),
     }
     drop(state);
     if result.is_ok() {
@@ -418,8 +440,8 @@ fn restore_authenticated(
     client: ClientId,
     source: &Session,
     proof: &HostSessionProof,
-    record: registry::Record,
-    recovery: chat::native_holder::Recovery,
+    record: &registry::Record,
+    recovery: &chat::native_holder::Recovery,
 ) -> Result<ServerResponse, SetupError> {
     let mut retained: Vec<_> = recovery
         .previous_sources
@@ -435,7 +457,7 @@ fn restore_authenticated(
         .unwrap_or_else(|p| p.into_inner())
         .retained_agent_directory(&retained)
         .map_err(SetupError::Unavailable)?;
-    let (mut spec, mut adapter) = chat::protocol::codex::create_restored_for_start(&recovery)?;
+    let (mut spec, mut adapter) = chat::protocol::codex::create_restored_for_start(recovery)?;
     spec.environment = recovery.execution_environment.0.clone();
     spec.execution =
         directory.map(|identity| Arc::new(chat::protocol::ExecutionContext::restored(identity)));
@@ -443,8 +465,10 @@ fn restore_authenticated(
     let execution_context = spec.execution.clone();
     let mut initial = adapter.initialize_for_start()?;
     let store = chat::runtime::preflight_retained_for_start(&spec, &mut initial)?;
+    // Import the full authenticated lineage once for publication. Some aliases
+    // can be newer than the last recovered checkpoint after a daemon crash.
     let (holder, recovery) =
-        chat::native_holder::adopt(&record, source, proof).map_err(SetupError::Unavailable)?;
+        chat::native_holder::adopt(record, source, proof).map_err(SetupError::Unavailable)?;
     let mut session = recovery.source.clone();
     let execution_console = recovery.execution_console.clone();
     let paired_holder = recovery.paired_holder.clone();
@@ -762,7 +786,7 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
                 )
             })
         } else {
-            chat::native_holder::inspect(&record, &proof).and_then(|(recovery, _)| {
+            chat::native_holder::inspect_sources(&record, &proof, &[]).and_then(|(recovery, _)| {
                 restore_with_policy(
                     host,
                     0,

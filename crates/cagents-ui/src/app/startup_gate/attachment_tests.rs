@@ -49,6 +49,7 @@ fn descriptor(session: &TerminalSession) -> TerminalDescriptor {
         agent_activity: None,
         upgrade_sources: Vec::new(),
         upgrade_relaunches: Vec::new(),
+        lineage: None,
         title: None,
         oldest_event_sequence: 1,
         attached: true,

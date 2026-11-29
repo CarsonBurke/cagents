@@ -496,7 +496,8 @@ impl Cagents {
                     if let Some(session) = current_host_attachment(&source, &terminals, &proof)? {
                         if surface_attachment_allowed(&session).is_err() {
                             client.daemon_version().map_err(|error| error.to_string())?;
-                            let refreshed = client.list().map_err(|error| error.to_string())?;
+                            let refreshed =
+                                daemon_recovery::list_terminals_for_source(&mut client, &source)?;
                             confirm_disconnected(&source, Some(&session), &refreshed, &proof)?;
                             return Ok(None);
                         }
@@ -532,7 +533,10 @@ impl Cagents {
                         {
                             if surface_attachment_allowed(&recovered.session).is_err() {
                                 client.daemon_version().map_err(|error| error.to_string())?;
-                                let refreshed = client.list().map_err(|error| error.to_string())?;
+                                let refreshed = daemon_recovery::list_terminals_for_source(
+                                    &mut client,
+                                    &source,
+                                )?;
                                 confirm_disconnected(
                                     &source,
                                     Some(&recovered.session),
@@ -550,7 +554,8 @@ impl Cagents {
                         // Confirm admission readiness on the same proof-pinned
                         // client while the existing recovery lease is held.
                         client.daemon_version().map_err(|error| error.to_string())?;
-                        let refreshed = client.list().map_err(|error| error.to_string())?;
+                        let refreshed =
+                            daemon_recovery::list_terminals_for_source(&mut client, &source)?;
                         confirm_disconnected(&source, None, &refreshed, &proof)?;
                         // This is an unused, normally authorized replay plan.
                         // Retain the ORIGINAL descriptor, never its derived ID,
@@ -561,7 +566,7 @@ impl Cagents {
                     }
                     let selected = inspect_inventory(&source, &terminals, &proof, || {
                         client.daemon_version().map_err(|error| error.to_string())?;
-                        client.list().map_err(|error| error.to_string())
+                        daemon_recovery::list_terminals_for_source(&mut client, &source)
                     })?;
                     let Some(session) = selected else {
                         return Ok(None);

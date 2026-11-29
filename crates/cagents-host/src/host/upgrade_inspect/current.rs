@@ -106,6 +106,7 @@ impl Client {
             ClientRequest::Connect { .. }
                 | ClientRequest::List
                 | ClientRequest::ListPage { .. }
+                | ClientRequest::ReadTerminalLineage { .. }
                 | ClientRequest::ChatList
                 | ClientRequest::ChatListPage { .. }
                 | ClientRequest::ResolveUpgradeChat { .. }
@@ -241,6 +242,19 @@ impl Client {
                 return Ok(terminals);
             }
         }
+    }
+
+    pub(super) fn read_terminal_lineage<'a>(
+        &mut self,
+        inventory: &mut [ipc::TerminalDescriptor],
+        sources: impl IntoIterator<Item = &'a crate::model::TerminalSession>,
+    ) -> Result<(), String> {
+        ipc::TerminalDescriptor::read_lineage(
+            inventory,
+            sources,
+            |request| self.request(request, true),
+            || "Source did not authenticate the terminal lineage".into(),
+        )
     }
 
     pub(super) fn resolve(&mut self, source: &Session) -> Result<Session, String> {
@@ -604,6 +618,9 @@ impl<'de> serde::Deserialize<'de> for InspectionResponse {
                     }
                     61 if !ipc::decoding_before(ipc::CHAT_INVENTORY_PAGES_PROTOCOL) => {
                         ServerResponse::ChatListedPage(variant.newtype_variant()?)
+                    }
+                    62 if !ipc::decoding_before(ipc::TERMINAL_LINEAGE_PROTOCOL) => {
+                        ServerResponse::TerminalLineage(variant.newtype_variant()?)
                     }
                     18 => {
                         let value: Resolved = variant.newtype_variant()?;
@@ -1133,6 +1150,29 @@ mod tests {
         let oversized = (ipc::MAX_FRAME_BYTES as u32 + 1).to_be_bytes();
         assert!(read_response(100, &mut oversized.as_slice()).is_err());
         assert!(read_response(100, &mut [0, 0].as_slice()).is_err());
+    }
+
+    #[test]
+    fn terminal_lineage_reply_is_admitted_only_on_its_protocol() {
+        let (_, terminal) = populated_inventory();
+        let envelope = ServerEnvelope {
+            version: ipc::TERMINAL_LINEAGE_PROTOCOL,
+            request_id: Some(1),
+            proof: proof(),
+            message: ServerMessage::Response {
+                response: ServerResponse::TerminalLineage(ipc::TerminalLineageEvidence {
+                    source: terminal.upgrade_sources.into_iter().next(),
+                    relaunch: terminal.upgrade_relaunches.into_iter().next(),
+                }),
+            },
+        };
+        let mut frame = Vec::new();
+        ipc::write_frame(&mut frame, &envelope).unwrap();
+        assert_eq!(
+            read_response(ipc::TERMINAL_LINEAGE_PROTOCOL, &mut frame.as_slice()).unwrap(),
+            envelope
+        );
+        assert!(read_response(245, &mut frame.as_slice()).is_err());
     }
 
     #[test]

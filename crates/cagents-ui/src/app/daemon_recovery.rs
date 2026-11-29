@@ -235,6 +235,15 @@ pub(super) fn list_terminals(
     client.list().map_err(|error| error.to_string())
 }
 
+pub(super) fn list_terminals_for_source(
+    client: &mut ControlClient,
+    source: &TerminalSession,
+) -> Result<Vec<TerminalDescriptor>, String> {
+    client
+        .list_for_terminal_sources([source])
+        .map_err(|error| error.to_string())
+}
+
 /// What a shared pane attaches to: its terminal if the daemon hosts it, and
 /// otherwise what Retry will find, once an absence can be shown.
 pub(super) fn hosted_proving_absence(
@@ -429,7 +438,7 @@ fn reconcile_on<'a>(
     let mut client = connect()?;
     let client = client.client_mut();
     let proof = client.proof().clone();
-    let mut terminals = client.list().map_err(|error| error.to_string())?;
+    let mut terminals = list_terminals_for_source(client, &session)?;
     // A daemon still restoring lists and attaches, so a terminal it lists is
     // reached as before. One it doesn't list may be among those still being
     // restored, and the replacement a press would go on to ask for is refused
@@ -437,7 +446,7 @@ fn reconcile_on<'a>(
     // the daemon is ready.
     if explicit_retry && reached(&session, &expected, &proof, &terminals)?.is_none() {
         ensure_admitted(client)?;
-        terminals = client.list().map_err(|error| error.to_string())?;
+        terminals = list_terminals_for_source(client, &session)?;
     }
     match reached(&session, &expected, &proof, &terminals)? {
         Some(Reached::Live(terminal)) => {
@@ -783,7 +792,7 @@ fn prove_not_hosted_with<T>(
     // inventory can be partial. This request is refused until it admits work.
     client.daemon_version().map_err(|_| UNREACHABLE)?;
     let basis = capture(&mut client)?;
-    let terminals = client.list().map_err(|_| UNREACHABLE)?;
+    let terminals = list_terminals_for_source(&mut client, session).map_err(|_| UNREACHABLE)?;
     let chats = client.list_chats().map_err(|_| UNREACHABLE)?;
     let (_, agents) = client.read_workspace_agents().map_err(|_| UNREACHABLE)?;
     if terminals

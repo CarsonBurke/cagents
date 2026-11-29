@@ -127,6 +127,9 @@ enum Request {
     /// terminal over. Answered with [`Report::Attached`].
     Inspect {
         proof: crate::model::HostSessionProof,
+        /// An observation of current custody does not import earlier owners.
+        #[serde(default)]
+        omit_history: bool,
     },
     Attach {
         protocol: u32,
@@ -617,7 +620,7 @@ fn attach_with_replay_protection(
             .continuity
             .live_proof()
             .ok_or("Cross-role adoption has no successor proof")?;
-        let (original, _) = inspect(socket, record, &proof)?;
+        let (original, _) = inspect_current(socket, record, &proof)?;
         if next.execution_recipe != original.execution_recipe
             || next.execution_environment != original.execution_environment
             || next.source.launch != original.source.launch
@@ -1995,12 +1998,29 @@ fn hand_over(
     )
     .map_err(io::Error::other)?;
     let (proposed, protective) = match Some(request) {
-        Some((Request::Inspect { proof }, _)) => {
+        Some((
+            Request::Inspect {
+                proof,
+                omit_history,
+            },
+            _,
+        )) => {
             let (Some(record), Some(recovery)) = (record, recovery.as_ref()) else {
                 return Err(io::ErrorKind::InvalidData.into());
             };
             authorize_successor(peer.pid as libc::pid_t, &proof)?;
-            let mut recovery = recovery.clone();
+            let mut recovery = if omit_history {
+                Recovery {
+                    source: recovery.source.clone(),
+                    previous_sources: Vec::new(),
+                    relaunches: Vec::new(),
+                    options: recovery.options.clone(),
+                    execution_environment: recovery.execution_environment.clone(),
+                    execution_recipe: recovery.execution_recipe.clone(),
+                }
+            } else {
+                recovery.clone()
+            };
             // Size belongs to the live PTY, not the original spawn recipe.
             let mut size: libc::winsize = unsafe { std::mem::zeroed() };
             // SAFETY: master is this holder's live PTY and size is writable.
@@ -2129,7 +2149,16 @@ pub fn inspect(
     expected: &Record,
     proof: &crate::model::HostSessionProof,
 ) -> Result<(Recovery, bool), String> {
-    inspect_replay(socket, expected, proof).map(|(recovery, lost, _)| (recovery, lost))
+    inspect_replay(socket, expected, proof, false).map(|(recovery, lost, _)| (recovery, lost))
+}
+
+/// Reads only the immediate issuing owner and its execution settings.
+pub fn inspect_current(
+    socket: &Path,
+    expected: &Record,
+    proof: &crate::model::HostSessionProof,
+) -> Result<(Recovery, bool), String> {
+    inspect_replay(socket, expected, proof, true).map(|(recovery, lost, _)| (recovery, lost))
 }
 
 #[cfg(target_os = "macos")]
@@ -2138,13 +2167,14 @@ pub fn protects_replay(
     expected: &Record,
     proof: &crate::model::HostSessionProof,
 ) -> Result<bool, String> {
-    inspect_replay(socket, expected, proof).map(|(_, _, supported)| supported)
+    inspect_replay(socket, expected, proof, true).map(|(_, _, supported)| supported)
 }
 
 fn inspect_replay(
     socket: &Path,
     expected: &Record,
     proof: &crate::model::HostSessionProof,
+    omit_history: bool,
 ) -> Result<(Recovery, bool, bool), String> {
     let control =
         crate::daemon::holder_registry::connect(socket).map_err(|error| error.to_string())?;
@@ -2165,6 +2195,7 @@ fn inspect_replay(
         &control,
         &Request::Inspect {
             proof: proof.clone(),
+            omit_history,
         },
         &[],
     )
@@ -2185,7 +2216,13 @@ fn inspect_replay(
         return Err("holder discovery evidence changed".into());
     }
     recovery.validate(&record.boot, record.terminal)?;
-    Ok((*recovery, screen_lost, protects_replay))
+    let mut recovery = *recovery;
+    // An older holder ignores the selector and returns its legacy response.
+    if omit_history {
+        recovery.previous_sources.clear();
+        recovery.relaunches.clear();
+    }
+    Ok((recovery, screen_lost, protects_replay))
 }
 
 fn authorize_successor(pid: i32, proof: &crate::model::HostSessionProof) -> io::Result<()> {
@@ -3682,12 +3719,21 @@ mod tests {
         let lease = crate::daemon::HostLease::acquire(&paths, &third).unwrap();
         let (mut next, _) = inspect(&socket, &record, &third).unwrap();
         assert_eq!(next.previous_sources, vec![original.clone()]);
+        let (current_only, _) = inspect_current(&socket, &record, &third).unwrap();
+        assert_eq!(current_only.source, next.source);
+        assert!(current_only.previous_sources.is_empty());
+        assert!(current_only.relaunches.is_empty());
         next.previous_sources.push(next.source.clone());
         next.source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
             host_session_id: crate::model::HostSessionId::new("third"),
             boot_id: boot.clone(),
             host_incarnation: crate::model::HostIncarnation::new("third"),
         };
+        let mut without_immediate_source = next.clone();
+        without_immediate_source.previous_sources.pop();
+        let (exits, _) = crossbeam_channel::bounded(1);
+        assert!(adopt_recoverable(&socket, exits, Some(without_immediate_source)).is_err());
+        assert!(record.root.is_current());
         // The same successor can retry the identical allocation under its
         // existing lease, without fabricating a self-alias after a lost ACK.
         let retry_source = next.source.clone();
