@@ -940,8 +940,14 @@ fn streamed_text_and_thought_keep_one_item_each_until_a_tool_intervenes() {
         json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "After"}}),
     ] {
         for event in acp.receive(update(&session, frame)).unwrap().events {
-            if let Event::TextDelta { id, thinking, .. } = event {
-                ids.push((id, thinking));
+            match event {
+                Event::TextDelta { id, thinking, .. } => ids.push((id, thinking)),
+                Event::Item(Item {
+                    id,
+                    content: ItemContent::Text { thinking, .. },
+                    ..
+                }) => ids.push((id, thinking)),
+                _ => {}
             }
         }
     }
@@ -970,12 +976,43 @@ fn streamed_text_and_thought_keep_one_item_each_until_a_tool_intervenes() {
             .unwrap()
             .events
         {
-            if let Event::TextDelta { id, .. } = event {
-                resumed.push(id);
+            match event {
+                Event::TextDelta { id, .. } => resumed.push(id),
+                Event::Item(item) => resumed.push(item.id),
+                _ => {}
             }
         }
     }
     assert_eq!(resumed, ["acp-message:m1:2", "acp-message:m1:2"]);
+}
+
+/// Copy needs the transcript to hold the whole message, and ACP never sends a
+/// closing item, so the first chunk must open the message as an item.
+#[test]
+fn a_streamed_message_is_opened_by_an_item_and_extended_by_deltas() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "hello");
+    let mut events = Vec::new();
+    for text in ["Hel", "lo"] {
+        events.extend(
+            acp.receive(update(
+                &session,
+                json!({"sessionUpdate": "agent_message_chunk", "messageId": "m1",
+                "content": {"type": "text", "text": text}}),
+            ))
+            .unwrap()
+            .events,
+        );
+    }
+    events.retain(|event| matches!(event, Event::Item(_) | Event::TextDelta { .. }));
+    assert!(
+        matches!(&events[..], [
+            Event::Item(Item { id, content: ItemContent::Text { text, .. }, .. }),
+            Event::TextDelta { id: next, delta, .. },
+        ] if id == "acp-message:m1" && text == "Hel" && next == id && delta == "lo"),
+        "{events:?}"
+    );
 }
 
 #[test]
@@ -1182,7 +1219,7 @@ fn stopping_answers_open_approvals_cancelled_and_waits_for_the_prompt_reply() {
     assert!(
         step.events
             .iter()
-            .any(|event| matches!(event, Event::TextDelta { .. }))
+            .any(|event| matches!(event, Event::TextDelta { .. } | Event::Item(_)))
     );
     let step = acp
         .receive(reply(&request, json!({"stopReason": "cancelled"})))
@@ -2207,7 +2244,7 @@ fn a_resumed_conversation_replays_into_one_bounded_history() {
     assert!(
         step.events
             .iter()
-            .any(|event| matches!(event, Event::TextDelta { .. }))
+            .any(|event| matches!(event, Event::TextDelta { .. } | Event::Item(_)))
     );
 }
 
