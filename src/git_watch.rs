@@ -1019,6 +1019,38 @@ struct Configuration {
 }
 
 impl Pending {
+    fn replace_projects(
+        &mut self,
+        projects: &BTreeMap<ProjectId, Arc<Project>>,
+    ) -> BTreeMap<ProjectId, Arc<Project>> {
+        self.changes.retain(|id, _| projects.contains_key(id));
+        self.watched_files.retain(|id, _| projects.contains_key(id));
+        self.roots.clear();
+        for (&id, project) in projects {
+            self.roots
+                .entry(project.common_dir.clone())
+                .or_default()
+                .insert(id);
+            for worktree in &project.worktrees {
+                self.roots
+                    .entry(worktree.root.clone())
+                    .or_default()
+                    .insert(id);
+                // Git can resolve a linked worktree's administrative directory
+                // outside both roots. Its direct watch reports that path.
+                if !worktree.git_dir.starts_with(&project.common_dir)
+                    && !worktree.git_dir.starts_with(&worktree.root)
+                {
+                    self.roots
+                        .entry(worktree.git_dir.clone())
+                        .or_default()
+                        .insert(id);
+                }
+            }
+        }
+        std::mem::replace(&mut self.projects, projects.clone())
+    }
+
     fn event(&mut self, event: notify::Result<Event>) -> bool {
         if event.as_ref().is_ok_and(access_only) {
             return false;
@@ -1465,29 +1497,10 @@ impl Monitor {
                     if watcher.is_err() {
                         watcher = create_watcher();
                     }
-                    let old = {
-                        let mut pending = state.lock().unwrap_or_else(|p| p.into_inner());
-                        pending.changes.retain(|id, _| projects.contains_key(id));
-                        pending
-                            .watched_files
-                            .retain(|id, _| projects.contains_key(id));
-                        pending.roots.clear();
-                        for (&id, project) in &projects {
-                            pending
-                                .roots
-                                .entry(project.common_dir.clone())
-                                .or_default()
-                                .insert(id);
-                            for worktree in &project.worktrees {
-                                pending
-                                    .roots
-                                    .entry(worktree.root.clone())
-                                    .or_default()
-                                    .insert(id);
-                            }
-                        }
-                        std::mem::replace(&mut pending.projects, projects.clone())
-                    };
+                    let old = state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .replace_projects(&projects);
                     let Registrations {
                         mut desired,
                         metadata,
@@ -2875,23 +2888,35 @@ mod tests {
     }
 
     #[test]
+    fn events_from_external_linked_administration_reach_its_worktree() {
+        let mut project = project(Path::new("/repo"));
+        let linked = &mut project.worktrees[1];
+        linked.git_dir = PathBuf::from("/external/linked-admin");
+        linked.interest = Interest::Metadata;
+        linked.census = Arc::default();
+        let linked_id = linked.id;
+        let event = modified(linked.git_dir.join("locked"));
+        let id = project.id;
+        let mut pending = Pending::default();
+        pending.replace_projects(&BTreeMap::from([(id, Arc::new(project))]));
+
+        assert!(pending.event(Ok(event)));
+        let change = &pending.changes[&id];
+        assert_eq!(change.worktrees, BTreeSet::from([linked_id]));
+        assert!(change.topology && change.membership);
+    }
+
+    #[test]
     fn bursts_coalesce_and_closing_a_project_removes_its_routing() {
         let project = project(Path::new("/repo"));
         let mut pending = Pending::default();
-        pending
-            .projects
-            .insert(project.id, Arc::new(project.clone()));
-        pending.roots.insert(
-            project.worktrees[0].root.clone(),
-            BTreeSet::from([project.id]),
-        );
+        pending.replace_projects(&BTreeMap::from([(project.id, Arc::new(project.clone()))]));
         for _ in 0..10_000 {
             pending.event(Ok(modified(project.worktrees[0].root.join("src/main.rs"))));
         }
         assert_eq!(pending.changes.len(), 1);
         assert_eq!(pending.changes[&project.id].worktrees.len(), 1);
-        pending.projects.clear();
-        pending.changes.clear();
+        pending.replace_projects(&BTreeMap::new());
         pending.event(Ok(modified(project.worktrees[0].root.join("src/main.rs"))));
         assert!(pending.changes.is_empty());
     }
