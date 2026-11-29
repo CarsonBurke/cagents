@@ -710,12 +710,25 @@ impl ScopedId {
         exit_code: Option<i32>,
         output: Option<String>,
     ) -> Event {
+        self.settlement_with(
+            status,
+            exit_code,
+            output.map(chat::ToolSettlementDetail::Output),
+        )
+    }
+
+    fn settlement_with(
+        self,
+        status: ToolStatus,
+        exit_code: Option<i32>,
+        detail: Option<chat::ToolSettlementDetail>,
+    ) -> Event {
         Event::ToolSettlement {
             parent: self.parent,
             id: self.id,
             status,
             exit_code,
-            output,
+            detail,
         }
     }
 }
@@ -3284,24 +3297,55 @@ impl Claude {
                             self.refused_calls.push(ScopedId::new(child, &item.id));
                         }
                         if patch_only {
+                            use chat::ToolSettlementDetail as Detail;
                             let status = item.content.status().unwrap_or(ToolStatus::Succeeded);
-                            if let Some(tool) = self.tools.get_mut(&key) {
-                                tool.status = Some(status);
-                            }
                             let exit_code = match &item.content {
                                 ItemContent::Command { exit_code, .. } => *exit_code,
                                 _ => None,
                             };
-                            let output = if keep_instructions || (!history && !fresh_live_carrier) {
+                            let detail = if keep_instructions || (!history && !fresh_live_carrier) {
                                 None
                             } else {
                                 match item.content {
+                                    ItemContent::Tool { name, output, .. }
+                                        if kind == Some(ToolKind::Changes) =>
+                                    {
+                                        Some(Detail::EditFailed {
+                                            name,
+                                            input: self.tool_inputs.get(&key).cloned(),
+                                            output,
+                                        })
+                                    }
+                                    ItemContent::Changes { .. } => {
+                                        let (updated, diff) =
+                                            super::claude_edits::applied_detail(structured);
+                                        (updated || diff.is_some())
+                                            .then_some(Detail::EditApplied { updated, diff })
+                                    }
                                     ItemContent::Command { output, .. }
-                                    | ItemContent::Tool { output, .. } => Some(output),
+                                    | ItemContent::Tool { output, .. } => {
+                                        Some(Detail::Output(output))
+                                    }
                                     _ => None,
                                 }
                             };
-                            step.events.push(key.settlement(status, exit_code, output));
+                            if let Some(tool) = self.tools.get_mut(&key) {
+                                tool.status = Some(status);
+                                if matches!(
+                                    detail,
+                                    Some(Detail::EditFailed { .. } | Detail::EditApplied { .. })
+                                ) {
+                                    self.tool_bodies.remove(std::mem::replace(
+                                        &mut tool.body,
+                                        Body::Unavailable,
+                                    ));
+                                    if matches!(detail, Some(Detail::EditFailed { .. })) {
+                                        tool.kind = ToolKind::Tool;
+                                    }
+                                }
+                            }
+                            step.events
+                                .push(key.settlement_with(status, exit_code, detail));
                         } else {
                             self.tool(child, &item);
                             step.events.push(Event::Item(item));
@@ -3578,8 +3622,11 @@ impl Claude {
             if let Some(tool) = self.tools.get_mut(&key) {
                 tool.status = Some(outcome.status);
             }
-            step.events
-                .push(key.settlement(outcome.status, outcome.exit_code, None));
+            step.events.push(key.settlement_with(
+                outcome.status,
+                outcome.exit_code,
+                Some(chat::ToolSettlementDetail::CommandSummary(outcome.summary)),
+            ));
             return;
         };
         let before = item.content.clone();
@@ -7859,11 +7906,11 @@ fn settled(events: Vec<Event>) -> Vec<Item> {
                 id,
                 status,
                 exit_code,
-                output,
+                detail,
             } => {
                 if let Some(&position) = positions.get(&id) {
                     let item = &mut page[position];
-                    item.settle_tool(status, exit_code, output, item.at);
+                    item.settle_tool(status, exit_code, detail, item.at);
                 }
             }
             _ => {}
