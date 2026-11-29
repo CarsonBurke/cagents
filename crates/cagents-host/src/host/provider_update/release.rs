@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 use crate::account::{
-    probe::{find_executable, run_provider_command},
+    probe::{find_executable, run_provider_command, run_provider_download},
     provider_install::claude_storage::parse_version,
 };
 
@@ -137,22 +137,16 @@ impl Source {
             .arg(seconds.to_string())
             .args(["--connect-timeout", "5", "--max-filesize"])
             .arg(max_bytes.to_string())
-            .arg("--output")
-            .arg(output)
             .arg(format!("{RELEASES}/{release_path}"));
-        let (status, _) = run_provider_command(command, Duration::from_secs(seconds + 1)).await?;
+        let status =
+            run_provider_download(command, Duration::from_secs(seconds + 1), output, max_bytes)
+                .await
+                .map_err(|error| {
+                    format!("Could not download Claude Code {release_path}: {error}")
+                })?;
         if !status.success() {
             return Err(format!(
                 "Could not download Claude Code {release_path} ({status})"
-            ));
-        }
-        if fs::metadata(output)
-            .map_err(|error| error.to_string())?
-            .len()
-            > max_bytes
-        {
-            return Err(format!(
-                "Claude Code {release_path} exceeded its download size limit"
             ));
         }
         Ok(())
@@ -219,6 +213,43 @@ impl Artifact {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_download_cannot_write_past_its_limit() {
+        let stage = tempfile::tempdir().unwrap();
+        let curl = stage.path().join("curl");
+        let body = stage.path().join("body");
+        let output = stage.path().join("download");
+        // Model curl without a known transfer size. The fixture accepts both
+        // the old explicit output path and the new stdout stream.
+        fs::write(
+            &curl,
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = --output ]; then
+        exec /bin/cat "${0%/*}/body" > "$2"
+    fi
+    shift
+done
+exec /bin/cat "${0%/*}/body"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o700)).unwrap();
+        let source = Source {
+            curl,
+            gpgv: PathBuf::new(),
+            target: "linux-x64",
+        };
+        fs::write(&body, b"1234").unwrap();
+        source.fetch("stable", &output, 4, 2).await.unwrap();
+        assert_eq!(fs::read(&output).unwrap(), b"1234");
+
+        fs::write(&body, b"12345").unwrap();
+        let error = source.fetch("stable", &output, 4, 2).await.unwrap_err();
+        assert!(fs::metadata(&output).unwrap().len() <= 4);
+        assert!(error.contains("exceeded its size limit"), "{error}");
+    }
 
     #[test]
     fn manifest_binds_the_requested_version_platform_and_bytes() {

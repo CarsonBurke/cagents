@@ -947,10 +947,38 @@ fn version_number(word: &str) -> Option<&str> {
 /// Its process group is killed and reaped before an updater can roll back.
 #[cfg(feature = "host")]
 pub async fn run_provider_command(
-    mut command: Command,
+    command: Command,
     timeout: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
-    const CAPTURE_LIMIT: usize = 32 * 1024;
+    let mut captured = Vec::new();
+    let status =
+        run_provider_command_with_output(command, timeout, &mut captured, 32 * 1024, false).await?;
+    Ok((status, captured))
+}
+
+/// Streams a maintenance download into a private staging directory. An
+/// oversized reply stops the command before the extra bytes reach disk.
+#[cfg(feature = "host")]
+pub async fn run_provider_download(
+    command: Command,
+    timeout: Duration,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<std::process::ExitStatus, String> {
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .map_err(|error| error.to_string())?;
+    run_provider_command_with_output(command, timeout, &mut file, max_bytes, true).await
+}
+
+#[cfg(feature = "host")]
+async fn run_provider_command_with_output(
+    mut command: Command,
+    timeout: Duration,
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    mut remaining: u64,
+    reject_overflow: bool,
+) -> Result<std::process::ExitStatus, String> {
     scrub(&mut command, SHELL_SCRUBBED_ENVIRONMENT);
     command
         .stdin(Stdio::null())
@@ -975,7 +1003,6 @@ pub async fn run_provider_command(
             .stdout
             .take()
             .ok_or("The CLI's output could not be read")?;
-        let mut captured = Vec::new();
         let mut buffer = [0; 8192];
         loop {
             let count = stdout
@@ -985,13 +1012,23 @@ pub async fn run_provider_command(
             if count == 0 {
                 break;
             }
-            let capture = count.min(CAPTURE_LIMIT - captured.len());
-            captured.extend_from_slice(&buffer[..capture]);
+            if reject_overflow && count as u64 > remaining {
+                return Err("The download exceeded its size limit".into());
+            }
+            let capture = remaining.min(count as u64) as usize;
+            if capture != 0 {
+                output
+                    .write_all(&buffer[..capture])
+                    .await
+                    .map_err(|error| error.to_string())?;
+                remaining -= capture as u64;
+            }
         }
+        output.flush().await.map_err(|error| error.to_string())?;
         while !group.leader_exited() {
             tokio::time::sleep(EXIT_POLL).await;
         }
-        Ok::<_, String>(captured)
+        Ok::<_, String>(())
     })
     .await;
     group.kill();
@@ -1000,13 +1037,13 @@ pub async fn run_provider_command(
         .wait()
         .await
         .map_err(|error| error.to_string())?;
-    let captured = read.map_err(|_| {
+    read.map_err(|_| {
         format!(
             "The CLI did not finish within {} seconds",
             timeout.as_secs()
         )
     })??;
-    Ok((status, captured))
+    Ok(status)
 }
 
 /// A spawned CLI and the process group it leads, which goes with it: when
