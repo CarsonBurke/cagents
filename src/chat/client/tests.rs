@@ -5386,7 +5386,17 @@ fn paused_wire_publication(visibility: Option<bool>) {
             loop {
                 let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
                 match request.request {
-                    ClientRequest::ChatVisibility { .. } => {}
+                    ClientRequest::ChatVisibility { visible: true, .. } => {
+                        // A read deferred while the daemon sees the chat as
+                        // hidden resumes on its presentation notification.
+                        respond(
+                            &mut codec,
+                            &mut server,
+                            None,
+                            ServerMessage::ChatChanged { chat_id },
+                        );
+                    }
+                    ClientRequest::ChatVisibility { visible: false, .. } => {}
                     ClientRequest::ChatRead {
                         after_generation, ..
                     } => {
@@ -5666,7 +5676,15 @@ fn second_hide_reveal_fences_full_hydration_derived_from_metadata() {
         loop {
             let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
             match request.request {
-                ClientRequest::ChatVisibility { .. } => {}
+                ClientRequest::ChatVisibility { visible: true, .. } => {
+                    respond(
+                        &mut codec,
+                        &mut server,
+                        None,
+                        ServerMessage::ChatChanged { chat_id },
+                    );
+                }
+                ClientRequest::ChatVisibility { visible: false, .. } => {}
                 ClientRequest::ChatRead {
                     after_generation, ..
                 } => {
