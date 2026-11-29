@@ -133,13 +133,19 @@ struct CanonicalRoots {
 #[derive(Debug, Clone)]
 pub struct PassiveWorktreeOwners {
     request: u64,
+    selection: Option<PassiveOwnerSelection>,
+    model: uuid::Uuid,
+    owners_revision: u64,
+    aliases: Option<HashMap<PathBuf, Option<PathBuf>>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PassiveOwnerSelection {
     project: ProjectId,
     repository_generation: u64,
     active: PathBuf,
     view_generation: u64,
     model: uuid::Uuid,
-    owners_revision: u64,
-    aliases: Option<HashMap<PathBuf, Option<PathBuf>>>,
 }
 
 impl KnownWorktreeRoots {
@@ -1040,8 +1046,11 @@ impl Cagents {
         selected.map(resolve)
     }
 
-    fn passive_ownership_paths(&self, active: &Path) -> HashSet<PathBuf> {
-        let mut paths = HashSet::from([active.to_owned()]);
+    fn passive_ownership_paths(&self, active: Option<&Path>) -> HashSet<PathBuf> {
+        let mut paths = active
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect::<HashSet<_>>();
         paths.extend(
             self.durable
                 .cards
@@ -1067,11 +1076,29 @@ impl Cagents {
         if crate::device::is_remote() {
             return self.select_worktree(active, false);
         }
+        let selection = PassiveOwnerSelection {
+            project,
+            repository_generation,
+            active,
+            view_generation: self.workspace_view_generation,
+            model: self.workspace_model.identity,
+        };
+        if self.channel_ui.pending_worktree_owners.is_some() {
+            self.channel_ui.queued_worktree_owners = Some(selection);
+            return Task::none();
+        }
+        self.start_passive_owner_read(Some(selection))
+    }
+
+    fn start_passive_owner_read(
+        &mut self,
+        selection: Option<PassiveOwnerSelection>,
+    ) -> Task<Message> {
         self.refresh_known_worktree_roots();
-        let paths = self.passive_ownership_paths(&active);
+        let paths =
+            self.passive_ownership_paths(selection.as_ref().map(|scope| scope.active.as_path()));
         let request = crate::revision::next_revision();
         self.channel_ui.pending_worktree_owners = Some(request);
-        let view_generation = self.workspace_view_generation;
         let model = self.workspace_model.identity;
         let owners_revision = crate::revision::Revisioned::revision(&self.worktree_owners);
         cosmic::task::future(async move {
@@ -1087,10 +1114,7 @@ impl Cagents {
             .await;
             Message::PassiveWorktreeOwners(Box::new(PassiveWorktreeOwners {
                 request,
-                project,
-                repository_generation,
-                active,
-                view_generation,
+                selection,
                 model,
                 owners_revision,
                 aliases: aliases.ok(),
@@ -1098,65 +1122,91 @@ impl Cagents {
         })
     }
 
+    fn current_passive_selection(&self, scope: &PassiveOwnerSelection) -> Option<u64> {
+        if self.workspace_view_generation != scope.view_generation
+            || self.workspace_model.identity != scope.model
+            || self.durable.active_channel.is_some()
+            || self.active_workspace.as_ref() != Some(&scope.active)
+            || !self.project_owns_active_scope(scope.project, &scope.active)
+            || crate::device::is_remote()
+        {
+            return None;
+        }
+        self.repository_generations.get(&scope.project).copied()
+    }
+
     pub(super) fn apply_passive_owners(&mut self, read: PassiveWorktreeOwners) -> Task<Message> {
         if self.channel_ui.pending_worktree_owners != Some(read.request) {
             return Task::none();
         }
         self.channel_ui.pending_worktree_owners = None;
-        let Some((generation, aliases)) = self
-            .repository_generations
-            .get(&read.project)
-            .copied()
-            .zip(read.aliases)
-        else {
-            return self.recover_strip_adoption();
-        };
-        if self.workspace_view_generation != read.view_generation
-            || self.workspace_model.identity != read.model
-            || self.durable.active_channel.is_some()
-            || self.active_workspace.as_ref() != Some(&read.active)
-            || !self.project_owns_active_scope(read.project, &read.active)
-            || crate::device::is_remote()
+        // Keep one physical census in flight. Repeated reloads replace a
+        // queued selection while the worker finishes its current read.
+        if let Some(mut queued) = self.channel_ui.queued_worktree_owners.take()
+            && let Some(generation) = self.current_passive_selection(&queued)
         {
-            return self.recover_strip_adoption();
+            queued.repository_generation = generation;
+            if read.selection.as_ref() != Some(&queued) {
+                return self.start_passive_owner_read(Some(queued));
+            }
         }
-        if generation != read.repository_generation {
-            return self.read_passive_owners(read.project, generation, read.active);
+        let selection_requested = read.selection.is_some();
+        let selection = read.selection.and_then(|scope| {
+            self.current_passive_selection(&scope)
+                .map(|generation| (scope, generation))
+        });
+        if selection.is_none() && !self.channel_ui.strip_adoption_pending {
+            return Task::none();
         }
+        let Some(aliases) = read.aliases else {
+            // A failed worker can be retried once for adoption. A failed
+            // adoption read leaves the pending work for the next reload.
+            return if selection_requested && self.channel_ui.strip_adoption_pending {
+                self.start_passive_owner_read(None)
+            } else {
+                Task::none()
+            };
+        };
+        if read.model != self.workspace_model.identity {
+            return self.start_passive_owner_read(None);
+        }
+        let selected = selection.as_ref().map(|(scope, _)| scope.active.as_path());
         self.refresh_known_worktree_roots();
-        if read.owners_revision != crate::revision::Revisioned::revision(&self.worktree_owners)
+        if selection
+            .as_ref()
+            .is_some_and(|(scope, generation)| scope.repository_generation != *generation)
+            || read.owners_revision != crate::revision::Revisioned::revision(&self.worktree_owners)
             || self
-                .passive_ownership_paths(&read.active)
+                .passive_ownership_paths(selected)
                 .iter()
                 .any(|path| !aliases.contains_key(path))
         {
-            // The owners changed, or a pane or root appeared during the read.
-            return self.read_passive_owners(read.project, read.repository_generation, read.active);
+            return self.start_passive_owner_read(selection.map(|(mut scope, generation)| {
+                scope.repository_generation = generation;
+                scope
+            }));
         }
         let local_alias = |path: &Path| aliases.get(path).cloned().flatten();
         self.known_worktree_roots
             .resolve_new_with(&self.worktree_paths, false, &local_alias);
-        let active = self
-            .apply_worktree_owners(Some(&read.active), local_alias)
-            .expect("selected scope");
-        let protected = active == read.active
-            && aliases
-                .get(&read.active)
-                .and_then(Option::as_deref)
-                .is_some_and(|physical| self.worktree_protections.protects_path(&active, physical));
-        let task = self
-            .show_resolved_worktree(active, false, DurableChange::Content, protected)
-            .1;
+        // Aliases from a stale selection can still file strip panes. They
+        // cannot change the active view or take the keyboard from its channel.
+        let resolved = self.apply_worktree_owners(selected, local_alias);
+        let task = selected
+            .zip(resolved)
+            .map_or_else(Task::none, |(selected, active)| {
+                let protected = active == selected
+                    && aliases
+                        .get(selected)
+                        .and_then(Option::as_deref)
+                        .is_some_and(|physical| {
+                            self.worktree_protections.protects_path(&active, physical)
+                        });
+                self.show_resolved_worktree(active, false, DurableChange::Content, protected)
+                    .1
+            });
         self.adopt_strip_cards();
         task
-    }
-
-    fn recover_strip_adoption(&mut self) -> Task<Message> {
-        if self.channel_ui.strip_adoption_pending {
-            self.refresh_worktree_owners(None);
-            self.adopt_strip_cards();
-        }
-        Task::none()
     }
 
     /// Rebuilds the index of the paths Projects lists, and places each
@@ -3021,13 +3071,71 @@ mod tests {
         assert_eq!(app.active_workspace.as_ref(), Some(&nested));
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![shell.id]);
 
-        let read = app.read_passive_owners(project, 1, nested);
+        let read = app.read_passive_owners(project, 1, nested.clone());
+        let first = app.channel_ui.pending_worktree_owners;
+        for generation in [2, 3] {
+            app.repository_generations.insert(project, generation);
+            let reload = app.read_passive_owners(project, generation, nested.clone());
+            assert!(iced::runtime::task::into_stream(reload).is_none());
+            assert_eq!(app.channel_ui.pending_worktree_owners, first);
+        }
+        let Message::PassiveWorktreeOwners(read) = result(read).await else {
+            unreachable!();
+        };
+        let next = app.apply_passive_owners(*read);
+        assert_ne!(app.channel_ui.pending_worktree_owners, first);
+        assert!(app.channel_ui.queued_worktree_owners.is_none());
+        let Message::PassiveWorktreeOwners(latest) = result(next).await else {
+            unreachable!();
+        };
+        assert_eq!(latest.selection.as_ref().unwrap().repository_generation, 3);
+        drop(app.update(Message::PassiveWorktreeOwners(latest)));
+
+        let channel = ChannelId::new();
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(crate::model::ProjectChannel {
+                id: channel,
+                project_id: project,
+                ordinal: 0,
+                title: "Investigation".into(),
+                title_source: Default::default(),
+                shared: false,
+                checkout: None,
+                cards: Vec::new(),
+                focused: None,
+            });
+        let read = app.read_passive_owners(project, 3, nested.clone());
+        app.channel_ui.strip_adoption_pending = true;
+        drop(app.select_channel(channel));
+        let late_directory = nested.join("late");
+        std::fs::create_dir(&late_directory).unwrap();
+        let late = terminal(late_directory.to_str().unwrap());
+        Arc::make_mut(&mut app.durable).cards.push(late.clone());
+        let Message::PassiveWorktreeOwners(stale) = result(read).await else {
+            unreachable!();
+        };
+        let adoption = app.apply_passive_owners(*stale);
+        assert!(app.channel_ui.pending_worktree_owners.is_some());
+        assert!(app.channel_ui.strip_adoption_pending);
+        assert!(!app.worktree_owners.contains_key(&late.id));
+        drop(app.update(result(adoption).await));
+        assert_eq!(app.durable.active_channel, Some(channel));
+        assert_eq!(app.worktree_owners[&late.id], nested);
+        assert!(app.channel_ui.pending_worktree_owners.is_none());
+        assert!(!app.channel_ui.strip_adoption_pending);
+
+        drop(app.select_worktree(nested.clone(), false));
+        let read = app.read_passive_owners(project, 3, nested);
         app.channel_ui.strip_adoption_pending = true;
         let Message::PassiveWorktreeOwners(mut failed) = result(read).await else {
             unreachable!();
         };
         failed.aliases = None;
-        drop(app.update(Message::PassiveWorktreeOwners(failed)));
+        let adoption = app.apply_passive_owners(*failed);
+        assert!(app.channel_ui.pending_worktree_owners.is_some());
+        assert!(app.channel_ui.strip_adoption_pending);
+        drop(app.update(result(adoption).await));
         assert!(app.channel_ui.pending_worktree_owners.is_none());
         assert!(!app.channel_ui.strip_adoption_pending);
     }
