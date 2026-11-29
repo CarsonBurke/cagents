@@ -218,6 +218,23 @@ impl Detached {
         Ok(())
     }
 
+    fn owns_cleanup_record(&self) -> bool {
+        let record = &self.record;
+        record.kind == Kind::Native
+            && record.terminal == self.source.id
+            && record.boot == self.proof.boot_id
+            && (record.application == crate::instance::APPLICATION_ID
+                || self
+                    .original_role
+                    .as_ref()
+                    .is_some_and(|role| role.matches(record, &self.proof)))
+    }
+
+    fn retire_discovery(&self) -> Result<(), String> {
+        self.require_cleanup_lease()?;
+        retire_stopped_discovery(&self.record)
+    }
+
     #[cfg(target_os = "linux")]
     pub(in crate::chat) fn retire_after_transport_loss(&self) -> Result<super::NativeExit, String> {
         use super::NativeExit;
@@ -225,16 +242,13 @@ impl Detached {
         let Some(server) = self.server_process.as_ref() else {
             return Ok(NativeExit::Unobservable);
         };
-        let record = &self.record;
-        if record.application != crate::instance::APPLICATION_ID
-            || record.boot != self.proof.boot_id
-        {
+        if !self.owns_cleanup_record() {
             return Ok(NativeExit::Unobservable);
         }
+        let record = &self.record;
         let exit = crate::chat::runtime::native_holder_exit(&record.holder, &record.root, server)?;
         if matches!(exit, NativeExit::Exited) {
-            self.require_cleanup_lease()?;
-            record.remove(&registry::directory(Kind::Native)?);
+            self.retire_discovery()?;
         }
         Ok(exit)
     }
@@ -242,18 +256,10 @@ impl Detached {
     /// Retire this authenticated Codex owner after its holder, launcher and
     /// known server have exited. A paired terminal needs its own close proof.
     pub fn retire_exited(&self) -> Result<bool, String> {
-        let record = &self.record;
-        if record.kind != Kind::Native
-            || record.terminal != self.source.id
-            || record.boot != self.proof.boot_id
-            || (record.application != crate::instance::APPLICATION_ID
-                && !self
-                    .original_role
-                    .as_ref()
-                    .is_some_and(|role| role.matches(record, &self.proof)))
-        {
+        if !self.owns_cleanup_record() {
             return Err("Native cleanup lacks authority over this exact holder".into());
         }
+        let record = &self.record;
         if !crate::chat::runtime::codex_owner_abandoned(
             &record.holder,
             &record.root,
@@ -261,8 +267,7 @@ impl Detached {
         )? {
             return Ok(false);
         }
-        self.require_cleanup_lease()?;
-        retire_stopped_discovery(record)?;
+        self.retire_discovery()?;
         Ok(true)
     }
 
@@ -757,26 +762,32 @@ mod tests {
         use std::os::unix::process::CommandExt;
 
         const STAGE: &str = "CAGENTS_NATIVE_RECEIPTLESS_RETIREMENT_TEST";
-        if std::env::var_os(STAGE).is_none() {
-            let directory = crate::test_fixture::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "chat::native_holder::cleanup::tests::receiptless_retirement_uses_original_role_and_preserves_same_id_successor",
-                    "--nocapture",
-                ])
-                .env(STAGE, "1")
-                .env("XDG_RUNTIME_DIR", directory.path())
-                .process_group(0)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            return;
-        }
+        let transport_loss = match std::env::var(STAGE).as_deref() {
+            Ok("close") => false,
+            Ok("transport-loss") => true,
+            _ => {
+                for stage in ["close", "transport-loss"] {
+                    let directory = crate::test_fixture::tempdir().unwrap();
+                    let output = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "chat::native_holder::cleanup::tests::receiptless_retirement_uses_original_role_and_preserves_same_id_successor",
+                            "--nocapture",
+                        ])
+                        .env(STAGE, stage)
+                        .env("XDG_RUNTIME_DIR", directory.path())
+                        .process_group(0)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{stage}: {}",
+                        String::from_utf8_lossy(&output.stdout)
+                    );
+                }
+                return;
+            }
+        };
 
         let current = Process::read(std::process::id() as i32).unwrap();
         assert_eq!(unsafe { libc::getpgrp() }, current.pid);
@@ -799,9 +810,16 @@ mod tests {
             application: application.into(),
             boot: proof.boot_id.clone(),
             terminal: source.id,
-            holder: Process {
-                pid: current.pid,
-                start: current.start - 1,
+            holder: if transport_loss {
+                Process {
+                    pid: i32::MAX,
+                    start: 1,
+                }
+            } else {
+                Process {
+                    pid: current.pid,
+                    start: current.start - 1,
+                }
             },
             root: Process {
                 pid: i32::MAX - 1,
@@ -826,12 +844,23 @@ mod tests {
             source,
             proof: proof.clone(),
             original_role: None,
-            server_process: None,
+            server_process: transport_loss.then(|| old.root.clone()),
             receipt_proof: proof,
         };
-        assert!(!retire_abandoned(&old).unwrap());
+        let retire = |owner: &Detached| {
+            if transport_loss {
+                owner
+                    .retire_after_transport_loss()
+                    .map(|exit| matches!(exit, super::super::NativeExit::Exited))
+            } else {
+                owner.retire_exited()
+            }
+        };
+        if !transport_loss || original_role.is_some() {
+            assert!(!retire_abandoned(&old).unwrap());
+        }
         if original_role.is_some() {
-            assert!(owner.retire_exited().is_err());
+            assert!(!matches!(retire(&owner), Ok(true)));
             assert_eq!(
                 registry::execution_record(&socket).unwrap(),
                 Some(old.clone())
@@ -842,7 +871,7 @@ mod tests {
         fs::remove_file(&socket).unwrap();
         let starting = registry::bind(&socket).unwrap();
         assert!(
-            owner.retire_exited().is_err(),
+            retire(&owner).is_err(),
             "a successor can bind before publishing"
         );
         assert_eq!(
@@ -852,7 +881,7 @@ mod tests {
         assert!(socket.exists());
         drop(starting);
 
-        assert!(owner.retire_exited().unwrap());
+        assert!(retire(&owner).unwrap());
         assert!(registry::execution_record(&socket).unwrap().is_none());
         assert!(!socket.exists());
 
@@ -864,7 +893,7 @@ mod tests {
             ..old
         };
         successor.create(&directory).unwrap();
-        assert!(owner.retire_exited().unwrap());
+        assert!(retire(&owner).unwrap());
         assert_eq!(
             registry::execution_record(&socket).unwrap(),
             Some(successor)
