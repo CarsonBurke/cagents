@@ -4298,13 +4298,20 @@ fn adopt_relaunched_agent(
             retained.push(HostedSession::Chat(issued));
         }
     }
-    // This daemon issued the provider's capability as it started, before a
-    // relaunched paired view replaced the descriptor's terminal.
+    // This daemon issued the fresh capability before a paired terminal had
+    // been restored or a new Claude helper had committed installation.
     if let Some(HostedSession::Chat(started)) =
         registry.retained_agent_authority_source(successor.id)?
         && started.proof == successor.proof
+        && (started.native_continuity == successor.native_continuity
+            || (started.native_continuity == crate::chat::NativeContinuity::ReconnectOnly
+                && matches!(
+                    successor.native_continuity,
+                    crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
+                )))
         && (crate::chat::Session {
             terminal: successor.terminal.clone(),
+            native_continuity: successor.native_continuity.clone(),
             ..started.clone()
         }) == successor
     {
@@ -4506,7 +4513,7 @@ fn restart_or_stop(
     if crate::daemon::termination_requested() {
         return Err(RESTORE_TERMINATED.to_owned());
     }
-    super::chat::stop_failed_upgrade_restore(host, chat).map_err(|stop| {
+    super::chat::stop_failed_upgrade_restore(host, chat, false).map_err(|stop| {
         format!("{reason}; stopping that restart could not be confirmed: {stop}")
     })?;
     tracing::warn!(session = %chat.source.id, %reason,
@@ -5241,12 +5248,42 @@ fn restore_upgrade_checkpoint(
         store.record_unattached(&unattached, &reattached)?;
         Ok::<_, String>(())
     })();
-    if let Err(error) = restored {
+    if let Err(mut error) = restored {
+        let mut unproved_restart = false;
+        // A retained helper started by this restore is provisional until the
+        // checkpoint is accepted. On abort, release it without touching the
+        // old agent binding or the original holders adopted above.
+        for chat in &checkpoint.chats {
+            if ChatRestore::of(chat) == ChatRestore::Retained {
+                continue;
+            }
+            let id = chat.source.id;
+            let provisional = {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                state
+                    .chats
+                    .get(&id)
+                    .is_some_and(|record| record.handle.actor_identity().is_some())
+                    || state
+                        .native_actor_startups
+                        .get(&id)
+                        .is_some_and(|startup| startup.local_source().is_none())
+            };
+            if provisional
+                && let Err(stop) = super::chat::stop_failed_upgrade_restore(host, chat, true)
+            {
+                unproved_restart = true;
+                error.push_str(&format!(
+                    "; could not prove teardown of restarted chat {id}: {stop}"
+                ));
+            }
+        }
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state
-            .terminals
-            .values()
-            .any(|record| !record.handle.is_completed())
+        if unproved_restart
+            || state
+                .terminals
+                .values()
+                .any(|record| !record.handle.is_completed())
             || state.chats.values().any(|record| record.handle.owns_work())
         {
             let message = format!(

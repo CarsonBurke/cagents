@@ -2954,6 +2954,220 @@ fn undisplayed_codex_agent_saves_confirmed_thread_before_restart() {
     server.join().unwrap();
 }
 
+/// The source runs the legacy local Claude transport. The successor uses the
+/// real retained helper and must recover the same agent and conversation.
+#[cfg(target_os = "linux")]
+#[test]
+fn updated_claude_agent_answers_through_its_relaunched_actor() {
+    claude_upgrade_relaunch(ClaudeUpgradeRelaunch::Confirm);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rejected_claude_upgrade_relaunch_keeps_the_saved_agent() {
+    claude_upgrade_relaunch(ClaudeUpgradeRelaunch::Refuse);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelled_claude_upgrade_relaunch_leaves_the_checkpoint_ready() {
+    claude_upgrade_relaunch(ClaudeUpgradeRelaunch::Cancel);
+}
+
+#[cfg(target_os = "linux")]
+enum ClaudeUpgradeRelaunch {
+    Confirm,
+    Refuse,
+    Cancel,
+}
+
+#[cfg(target_os = "linux")]
+fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
+    use crate::host::fixture_test;
+    use crate::process::CommandSpec;
+    use crate::upgrade::handoff::{Phase, Store};
+
+    if retained_automation::isolated_retained() {
+        return;
+    }
+    const SOURCE: &str = "CAGENTS_TEST_CLAUDE_RELAUNCH_SOURCE";
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    if std::env::var_os(SOURCE).is_some() {
+        let (host, request, path) = fixture();
+        let proof = host.lock().unwrap().proof().clone();
+        let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let accepted = submit(&host, &Authority::default(), request).unwrap();
+        let run = settled(&host, accepted.run.id);
+        assert_eq!(run.state, State::Succeeded, "{run:?}");
+        resume::confirmed_conversation(&host, &path, &accepted);
+        let control_gate = host.lock().unwrap().control_gate.clone();
+        let control = control_gate.exclusive();
+        let capability = host
+            .lock()
+            .unwrap()
+            .shutdown_preflight(Instant::now())
+            .unwrap()
+            .capability;
+        crate::host::state::prepare_upgrade(&host, capability, false).unwrap();
+        drop(control);
+        let (terminals, _) = host.lock().unwrap().graceful_shutdown();
+        assert!(terminals.is_empty());
+        super::super::finish_chat_shutdown(&host).unwrap();
+        return;
+    }
+
+    let thread = std::thread::current();
+    let source = fixture_test::exact(
+        CommandSpec::new(std::env::current_exe().unwrap()),
+        thread.name().unwrap(),
+    )
+    .env(SOURCE, "1")
+    .env_remove("CAGENTS_RETAINED_ACTOR_FIXTURE")
+    .timeout(Duration::from_secs(60));
+    fixture_test::run(&source);
+
+    let checkpoint = Store::discover().unwrap().load().unwrap().unwrap();
+    assert_eq!(checkpoint.phase, Phase::Ready);
+    let [saved] = checkpoint.chats.as_slice() else {
+        panic!("expected one saved Claude conversation");
+    };
+    assert_eq!(
+        saved.source.native_continuity,
+        chat::NativeContinuity::ReconnectOnly
+    );
+    let model = Registry::at(&root.join("registry.sqlite3")).unwrap();
+    let agents = model.agents(None).unwrap();
+    let [agent] = agents.as_slice() else {
+        panic!("expected one saved agent");
+    };
+    let response = match outcome {
+        ClaudeUpgradeRelaunch::Confirm => None,
+        ClaudeUpgradeRelaunch::Refuse => Some("printf 'fixture refused to resume\\n' >&2\nexit 1"),
+        ClaudeUpgradeRelaunch::Cancel => Some("exec /bin/cat >/dev/null"),
+    };
+    if let Some(response) = response {
+        std::fs::write(
+            root.join("bin/claude"),
+            format!("#!/bin/sh\nprintf 'spawn\\n' >> \"$HOME/../spawns\"\n{response}\n"),
+        )
+        .unwrap();
+    }
+    let proof = HostSessionProof {
+        host_session_id: checkpoint.proof.host_session_id,
+        boot_id: checkpoint.proof.boot_id,
+        host_incarnation: HostIncarnation::new("claude-relaunch-successor"),
+    };
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut state = HostState::new(proof.clone());
+    state.install_model(model);
+    let host = Arc::new(crate::host::state::HostLock::new(state));
+    let notifications = crate::host::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.lock().unwrap().notifications = Some(notifications.handle());
+    // The source child has exited. No unrelated workstation processes belong
+    // to this fixture's recovery census.
+    let processes = root.join("processes");
+    std::fs::create_dir(&processes).unwrap();
+    let cancelled = matches!(outcome, ClaudeUpgradeRelaunch::Cancel);
+    let id = saved.source.id;
+    let unattached = std::thread::scope(|scope| {
+        if cancelled {
+            crate::daemon::install_signal_handlers().unwrap();
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !host.lock().unwrap().chats.contains_key(&id) {
+                    assert!(
+                        Instant::now() < deadline,
+                        "replacement helper did not install"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // SAFETY: SIGTERM is valid and the handler is installed on
+                // this isolated successor process before the thread starts.
+                assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            });
+        }
+        crate::host::state::restore_upgrade_with_process_fixture(&host, &processes).unwrap()
+    });
+    assert_eq!(
+        std::fs::read_to_string(root.join("spawns")).unwrap(),
+        "spawn\nspawn\n"
+    );
+    let (adopted, _) = status(&host, &Authority::default(), agent.id).unwrap();
+    if !matches!(outcome, ClaudeUpgradeRelaunch::Confirm) {
+        if cancelled {
+            assert!(unattached.is_empty(), "{unattached:?}");
+            let ready = Store::discover().unwrap().load().unwrap().unwrap();
+            assert_eq!(ready.phase, Phase::Ready);
+        } else {
+            assert_eq!(unattached, vec![id]);
+        }
+        assert_eq!(&adopted, agent);
+        assert!(!host.lock().unwrap().chats.contains_key(&saved.source.id));
+        assert!(!crate::host::chat::has_native_owner(&saved.source).unwrap());
+        assert_eq!(
+            registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .retained_agent_authority_source(saved.source.id)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("prompts")).unwrap(),
+            "prompt\n"
+        );
+        return;
+    }
+    assert!(unattached.is_empty(), "{unattached:?}");
+    let Some(HostedSession::Chat(relaunched)) = adopted.session else {
+        panic!("the updated agent lost its hosted conversation");
+    };
+    assert_eq!(relaunched.id, saved.source.id);
+    assert_eq!(relaunched.proof.as_ref(), Some(&proof));
+    assert_eq!(relaunched.launch.session_id, saved.launch.session_id);
+    assert_eq!(
+        relaunched.native_continuity,
+        chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
+    );
+    assert!(
+        host.lock().unwrap().chats[&relaunched.id]
+            .handle
+            .actor_identity()
+            .is_some()
+    );
+
+    let (followup, _) = prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent.id),
+            prompt: "after the Claude upgrade".into(),
+            idempotency_key: "after-upgrade".into(),
+        },
+        false,
+    )
+    .unwrap();
+    let after = settled(&host, followup.run.id);
+    assert_eq!(after.state, State::Succeeded, "{after:?}");
+    assert_eq!(after.result.text, "SERVICE_RESULT_1");
+    close(&host, &Authority::default(), agent.id).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("spawns")).unwrap(),
+        "spawn\nspawn\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("prompts")).unwrap(),
+        "prompt\nprompt\n"
+    );
+}
+
 /// An unverified Codex (ReconnectOnly) agent is not carried through an update:
 /// the successor daemon relaunches its server and resumes the saved thread.
 /// The agent must then follow its relaunched conversation instead of refusing

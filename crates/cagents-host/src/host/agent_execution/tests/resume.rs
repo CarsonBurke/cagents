@@ -74,7 +74,7 @@ fn show_in_a_channel(host: &SharedHost, path: &Path, accepted: &Accepted) -> Str
 
 /// The agent's chat with the conversation its provider confirmed, whose
 /// history Claude saved, and that conversation.
-fn confirmed_conversation(
+pub(super) fn confirmed_conversation(
     host: &SharedHost,
     path: &Path,
     accepted: &Accepted,
