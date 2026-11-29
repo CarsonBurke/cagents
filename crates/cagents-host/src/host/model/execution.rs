@@ -1878,19 +1878,33 @@ impl Registry {
         &self,
         id: AgentId,
     ) -> Result<Option<crate::model::TerminalId>, String> {
-        Ok(self
-            .open_agent(id)?
-            .and_then(|agent| agent.session.map(|session| session.id())))
-    }
-
-    pub(in crate::host) fn open_agent(&self, id: AgentId) -> Result<Option<Agent>, String> {
         let record: Option<String> = self
             .db
             .prepare_cached("SELECT record FROM agents WHERE id = ?1 AND closed = 0")
             .and_then(|mut query| query.query_row([id.to_string()], |row| row.get(0)))
             .optional()
             .map_err(|error| error.to_string())?;
-        record.as_deref().map(decode).transpose()
+        let agent = record.as_deref().map(decode::<Agent>).transpose()?;
+        Ok(agent.and_then(|agent| agent.session.map(|session| session.id())))
+    }
+
+    /// Match the canonical UUID prefix across all open agents, including
+    /// records older than the workspace model's bounded agent list.
+    pub(in crate::host) fn open_agents_with_id_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<Agent>, String> {
+        // Canonical UUIDs contain only ASCII digits, hyphens and a-f.
+        let upper = format!("{prefix}g");
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT record FROM agents WHERE closed = 0 AND id >= ?1 AND id < ?2")
+            .map_err(|error| error.to_string())?;
+        let records = statement
+            .query_map(params![prefix, upper], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        records.iter().map(|record| decode(record)).collect()
     }
 
     #[cfg(test)]

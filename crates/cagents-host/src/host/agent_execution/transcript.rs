@@ -21,7 +21,7 @@ use crate::{
         self, Item, ItemContent, Launch,
         protocol::codex::rollout::{Batch, Rollout},
     },
-    model::{AgentId, TerminalId},
+    model::TerminalId,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -39,13 +39,14 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
     if query.limit == 0 || query.limit > MAX_LIMIT {
         return Err(format!("A page holds between 1 and {MAX_LIMIT} messages"));
     }
-    let listing = directory::list(
+    let mut listing = directory::list(
         host,
         authority,
         directory::Wanted::Scope(Scope::All),
         true,
         true,
     )?;
+    add_saved_consoles(host, authority, &mut listing, &query.session)?;
     // A conversation is also named by its provider's own ID, as the
     // provider's files and resume commands show it.
     let mut conversations: HashMap<TerminalId, String> = listing
@@ -65,16 +66,16 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
             }
         }
     }
-    let (mut session, source) = if let Some(member) =
-        resolve(&listing, &conversations, &query.session)?
-    {
-        let id = member.session.id;
-        (member, source(host, id, true, listing.saved.get(&id))?)
-    } else {
-        saved_console(host, authority, &query.session)?.ok_or_else(|| {
-            let handle = query.session.to_ascii_lowercase();
-            format!("No session with a conversation matches {handle}; list them with `cagents ls --channel` or `cagents ls --all`")
-        })?
+    let mut session = resolve(&listing, &conversations, &query.session)?;
+    let id = session.session.id;
+    let saved = listing.saved.get(&id);
+    let source = match saved.filter(|_| session.session.surface == DirectorySurface::Terminal) {
+        // The durable binding selected this launch, even if the daemon
+        // attaches a runtime while the read is in progress.
+        Some(launch) => Source {
+            launch: launch.clone(),
+        },
+        None => source(host, id, true, saved)?,
     };
     let recognizer = super::mailbox::recognizer(host, session.session.id);
     let rollouts = host
@@ -152,7 +153,7 @@ fn resolve(
     listing: &directory::Listing,
     conversations: &HashMap<TerminalId, String>,
     handle: &str,
-) -> Result<Option<Member>, String> {
+) -> Result<Member, String> {
     if handle == "parent" {
         // A parent relaunched in its card leaves the exited original listed
         // beside it; the live one is the parent now.
@@ -168,7 +169,7 @@ fn resolve(
         let chosen = if live.is_empty() { parents } else { live };
         let mut parents = chosen.into_iter();
         return match (parents.next(), parents.next()) {
-            (Some(parent), None) => Ok(Some(parent.clone())),
+            (Some(parent), None) => Ok(parent.clone()),
             (None, _) if listing.caller.is_none() => {
                 Err("Not running inside a cagents session, so there is no parent".into())
             }
@@ -200,10 +201,22 @@ fn resolve(
         .collect();
     // A relaunched session shares its lineage with the exited one it
     // replaced; a session ID names one exactly, otherwise the live one wins.
+    // A session prefix must not hide a stopped console whose agent shares
+    // that prefix. A full session ID still names that session directly.
+    let includes_saved_console = found.iter().any(|member| {
+        member.session.surface == DirectorySurface::Terminal
+            && listing.saved.contains_key(&member.session.id)
+    });
     let by_id: Vec<&Member> = found
         .iter()
         .copied()
-        .filter(|member| matches(&member.session.id))
+        .filter(|member| {
+            if includes_saved_console {
+                member.session.id.to_string() == handle
+            } else {
+                matches(&member.session.id)
+            }
+        })
         .collect();
     let live: Vec<&Member> = found
         .iter()
@@ -211,15 +224,17 @@ fn resolve(
         .filter(|member| !member.exited)
         .collect();
     match (found.as_slice(), by_id.as_slice(), live.as_slice()) {
-        ([only], _, _) | (_, [only], _) => Ok(Some((*only).clone())),
+        ([only], _, _) | (_, [only], _) => Ok((*only).clone()),
         (many, _, [only])
             if many
                 .iter()
                 .all(|member| member.session.lineage == only.session.lineage) =>
         {
-            Ok(Some((**only).clone()))
+            Ok((**only).clone())
         }
-        ([], _, _) => Ok(None),
+        ([], _, _) => Err(format!(
+            "No session with a conversation matches {handle}; list them with `cagents ls --channel` or `cagents ls --all`"
+        )),
         (many, _, _) => Err(format!(
             "{} sessions match {handle}; give more of the ID",
             many.len()
@@ -227,94 +242,105 @@ fn resolve(
     }
 }
 
-/// An exact agent ID can name a console after its terminal and provider have
-/// left the directory. Read the provider history from that durable binding.
-fn saved_console(
+/// A managed console with no hosted session or saved chat pane can still
+/// name its provider history through the open agent's durable binding.
+fn add_saved_consoles(
     host: &SharedHost,
     authority: &Authority,
+    listing: &mut directory::Listing,
     handle: &str,
-) -> Result<Option<(Member, Source)>, String> {
-    let Ok(id) = handle.parse::<AgentId>() else {
-        return Ok(None);
+) -> Result<(), String> {
+    let prefix = handle.to_ascii_lowercase();
+    if !(MIN_HANDLE..=36).contains(&prefix.len())
+        || !prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    {
+        return Ok(());
+    }
+    let (origin, _) = match super::checked_caller(host, authority) {
+        Ok(caller) => caller,
+        // The regular directory can still answer using its usual rules.
+        Err(crate::host::model::AuthorityError::Denied(_)) => return Ok(()),
+        Err(error) => return Err(error.to_string()),
     };
-    let (origin, _) = super::caller(host, authority)?;
     let registry = super::registry(host)?;
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(agent) = store.open_agent(id)? else {
-        return Ok(None);
-    };
-    let (Some(HostedSession::Chat(session)), Some(console)) = (&agent.session, &agent.console)
-    else {
-        return Ok(None);
-    };
-    if !super::resume::may_resume(&origin, Some(&agent))
-        || agent.spec.surface != Surface::Terminal
-        || session.launch.provider != agent.spec.provider
-        || session.id != console.id
-        || crate::agent_execution::console_agent(&console.launch) != Some(id)
-        || session.launch.session_id.is_none()
-    {
-        return Ok(None);
-    }
-    let lineage = store
-        .session_lineage(session.id)?
-        .unwrap_or(Lineage(session.id));
-    let run = store.latest_agent_run(id)?;
-    drop(store);
-    if host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .is_live(&session.id)
-    {
-        return Ok(None);
-    }
-    let channel = agent.channel();
-    let worktree = match &agent.placement {
-        Placement::Worktree { path, .. } => Some(path.clone()),
-        Placement::Channel(_) => None,
-    };
-    let member = Member {
-        session: DirectoryEntry {
-            id: session.id,
-            surface: DirectorySurface::Terminal,
-            provider: Some(session.launch.provider),
-            title: agent.name,
-            channel,
-            view_scope: Some(agent.placement),
-            channel_repository: channel.map(|_| agent.spec.target.repository.clone()),
-            lineage_channel: None,
-            state: crate::agent::ActivityState::Idle,
-            directory: Some(session.launch.recipe.working_directory.clone()),
-            worktree,
-            project: Some(agent.spec.target.repository),
-            project_name: None,
-            delegation: Some(Delegation {
-                agent: id,
-                owner: Owner::from(&agent.origin),
-                run: Some(run.id),
-                run_state: Some(run.state),
-            }),
-            relation: if agent.origin == origin {
-                Relation::Child
-            } else {
-                Relation::Peer
+    let mut consoles = Vec::new();
+    for agent in store.open_agents_with_id_prefix(&prefix)? {
+        let (Some(HostedSession::Chat(session)), Some(console)) = (&agent.session, &agent.console)
+        else {
+            continue;
+        };
+        if !super::resume::may_resume(&origin, Some(&agent))
+            || agent.spec.surface != Surface::Terminal
+            || session.launch.provider != agent.spec.provider
+            || session.id != console.id
+            || crate::agent_execution::console_agent(&console.launch) != Some(agent.id)
+            || session.launch.session_id.is_none()
+            || listing
+                .members()
+                .any(|member| member.session.id == console.id)
+        {
+            continue;
+        }
+        let lineage = store
+            .session_lineage(session.id)?
+            .unwrap_or(Lineage(session.id));
+        let run = store.latest_agent_run(agent.id)?;
+        let channel = agent.channel();
+        let worktree = match &agent.placement {
+            Placement::Worktree { path, .. } => Some(path.clone()),
+            Placement::Channel(_) => None,
+        };
+        let member = Member {
+            session: DirectoryEntry {
+                id: session.id,
+                surface: DirectorySurface::Terminal,
+                provider: Some(session.launch.provider),
+                title: agent.name,
+                channel,
+                view_scope: Some(agent.placement),
+                channel_repository: channel.map(|_| agent.spec.target.repository.clone()),
+                lineage_channel: None,
+                state: crate::agent::ActivityState::Idle,
+                directory: Some(session.launch.recipe.working_directory.clone()),
+                worktree,
+                project: Some(agent.spec.target.repository),
+                project_name: None,
+                delegation: Some(Delegation {
+                    agent: agent.id,
+                    owner: Owner::from(&agent.origin),
+                    run: Some(run.id),
+                    run_state: Some(run.state),
+                }),
+                relation: if agent.origin == origin {
+                    Relation::Child
+                } else {
+                    Relation::Peer
+                },
+                lineage,
             },
-            lineage,
-        },
-        exited: true,
-        failure: None,
-        active_at: None,
-        limit: None,
-        account: None,
-        cache: None,
-        context: None,
-    };
-    Ok(Some((
-        member,
-        Source {
-            launch: session.launch.clone(),
-        },
-    )))
+            exited: true,
+            failure: None,
+            active_at: None,
+            limit: None,
+            account: None,
+            cache: None,
+            context: None,
+        };
+        consoles.push((member, session.launch.clone()));
+    }
+    drop(store);
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    for (member, launch) in consoles {
+        let id = member.session.id;
+        if !state.is_live(&id) {
+            listing.saved.insert(id, launch);
+            listing.sessions.push(member);
+        }
+    }
+    Ok(())
 }
 
 /// What locates a session's saved provider history.
@@ -1049,20 +1075,19 @@ mod tests {
         ]);
         let id = |handle| {
             resolve(&relaunched, &HashMap::new(), handle)
-                .map(|member| member.map(|member| member.session.id.to_string()))
+                .map(|member| member.session.id.to_string())
         };
-        assert_eq!(id("parent").unwrap().as_deref(), Some(RELAUNCH));
-        assert_eq!(id("2222").unwrap().as_deref(), Some(RELAUNCH));
-        assert_eq!(id("3333").unwrap().as_deref(), Some(OTHER));
+        assert_eq!(id("parent").unwrap(), RELAUNCH);
+        assert_eq!(id("2222").unwrap(), RELAUNCH);
+        assert_eq!(id("3333").unwrap(), OTHER);
         // A session ID names that exact session, even an exited one.
-        assert_eq!(id("1111").unwrap().as_deref(), Some(ORIGINAL));
+        assert_eq!(id("1111").unwrap(), ORIGINAL);
         assert!(id("111").unwrap_err().contains("at least 4"));
-        assert!(id("4444").unwrap().is_none());
+        assert!(id("4444").unwrap_err().contains("cagents ls --channel"));
 
         let exited_only = listing(vec![member(ORIGINAL, ORIGINAL, Relation::Parent, true)]);
         assert_eq!(
             resolve(&exited_only, &HashMap::new(), "parent")
-                .unwrap()
                 .unwrap()
                 .session
                 .id
@@ -1078,6 +1103,44 @@ mod tests {
             resolve(&twins, &HashMap::new(), "3333")
                 .unwrap_err()
                 .contains("2 sessions match")
+        );
+    }
+
+    #[test]
+    fn a_saved_console_agent_prefix_can_collide_with_a_live_session_prefix() {
+        let mut console = member(ORIGINAL, ORIGINAL, Relation::Child, true);
+        console.session.surface = Surface::Terminal;
+        console.session.delegation = Some(Delegation {
+            agent: "33334444-0000-4000-8000-000000000004".parse().unwrap(),
+            owner: Owner::User,
+            run: None,
+            run_state: None,
+        });
+        let console_id = console.session.id;
+        let mut listed = listing(vec![console, member(OTHER, OTHER, Relation::Peer, false)]);
+        let home = tempfile::tempdir().unwrap();
+        let (source, _) = codex_source(home.path());
+        listed.saved.insert(console_id, source.launch);
+        let conversations = HashMap::new();
+        assert!(
+            resolve(&listed, &conversations, "3333")
+                .unwrap_err()
+                .contains("2 sessions match")
+        );
+        assert_eq!(
+            resolve(&listed, &conversations, "33334")
+                .unwrap()
+                .session
+                .id,
+            console_id
+        );
+        assert_eq!(
+            resolve(&listed, &conversations, OTHER)
+                .unwrap()
+                .session
+                .id
+                .to_string(),
+            OTHER
         );
     }
 
