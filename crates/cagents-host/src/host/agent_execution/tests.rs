@@ -1065,7 +1065,7 @@ while IFS= read -r frame; do
       case "$frame" in
         *'"subtype":"interrupt"'*)
           printf 'interrupt\n' >> "$HOME/../interrupts"
-          printf '{"type":"result","uuid":"interrupted-result","is_error":false}\n'
+          printf '{"type":"result","uuid":"interrupted-result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"}\n'
           ;;
       esac
       id=${frame#*'"request_id":"'}
@@ -4683,7 +4683,7 @@ while IFS= read -r frame; do
             printf 'received\n' > "$HOME/../idle-interrupt"
           else
             current=$id
-            printf '{"type":"result","uuid":"next-result","is_error":false}\n'
+            printf '{"type":"result","uuid":"next-result","subtype":"success","is_error":false,"terminal_reason":"aborted_streaming"}\n'
             printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$old"
             # Observing this request proves the reader consumed the preceding
             # result and stale ACK; a filesystem marker alone would not.
