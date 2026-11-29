@@ -14451,16 +14451,17 @@ impl Cagents {
         }
         let waited = queued.since.get_or_insert_with(Instant::now).elapsed();
         if let Some((model, reasoning)) = queued.model.clone() {
-            if snapshot.selected_model.as_ref() == Some(&model) && snapshot.reasoning == reasoning {
+            // ACP checks its current selection in the actor, where provider
+            // updates can arrive ahead of the prompt.
+            if !provider.speaks_acp()
+                && snapshot.selected_model.as_ref() == Some(&model)
+                && snapshot.reasoning == reasoning
+            {
                 queued.model = None;
             } else if let Some(listed) = snapshot.models.iter().find(|listed| listed.id == model) {
-                // ACP can report a model's levels only after selecting it.
-                // Send the whole choice so the adapter can validate it then.
-                let reasoning_reported = snapshot
-                    .reasoning_observed_at
-                    .as_ref()
-                    .is_some_and(|observed| observed.contains_key(&model));
-                let reasoning = if provider.speaks_acp() && !reasoning_reported {
+                // The ACP actor checks effort against the destination's
+                // current catalog, which can change as it selects the model.
+                let reasoning = if provider.speaks_acp() {
                     reasoning
                 } else {
                     let reasoning =
@@ -14479,6 +14480,12 @@ impl Cagents {
                     LatestReader::Follow,
                 );
             } else if !snapshot.models.is_empty() || waited >= MODEL_PATIENCE {
+                if provider.speaks_acp() {
+                    return self.revert_chat_draft(
+                        target,
+                        Some(format!("This conversation does not offer {model}.")),
+                    );
+                }
                 queued.model = None;
                 // A draft this message goes back to offers what it ran on.
                 queued.chosen = (None, None);
@@ -14517,12 +14524,9 @@ impl Cagents {
 
     /// Carries on after a step of a queued first message was answered.
     ///
-    /// The provider was ready when the step was sent, so a refusal is its
-    /// answer, not a sign to try again: a message sent twice is worse than
-    /// one returned. A model that could not be chosen is given up and the
-    /// message sent anyway. A message the conversation did not take sends the
-    /// card back to its draft, with the message where it was written; one
-    /// its transcript shows arriving was taken, whatever the answer said.
+    /// ACP requires the chosen model before sending. If dispatch fails,
+    /// return the message to its draft unless the transcript already shows
+    /// the provider took it.
     fn queued_step_finished(
         &mut self,
         target: Target,
@@ -14542,13 +14546,7 @@ impl Cagents {
                 queued.model = None;
                 None
             }
-            (QueuedStep::Model, Err(error))
-                if provider.speaks_acp()
-                    && queued
-                        .model
-                        .as_ref()
-                        .is_some_and(|(_, effort)| effort.is_some()) =>
-            {
+            (QueuedStep::Model, Err(error)) if provider.speaks_acp() => {
                 return self.revert_chat_draft(target, Some(error));
             }
             (QueuedStep::Model, Err(error)) => {

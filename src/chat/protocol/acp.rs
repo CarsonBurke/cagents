@@ -271,8 +271,18 @@ enum Setting {
     Mode(String),
 }
 
-struct ConfirmedMode {
-    mode: String,
+impl Setting {
+    fn choice(&self) -> (&str, &str) {
+        match self {
+            Self::Model { model, .. } => ("model", model),
+            Self::Reasoning(level) => ("reasoning level", level),
+            Self::Mode(mode) => ("mode", mode),
+        }
+    }
+}
+
+struct ConfirmedChoice {
+    value: String,
     setter: config::Setter,
 }
 
@@ -364,9 +374,11 @@ struct Acp {
     setting_in_flight: bool,
     first_model_deadline: Option<Instant>,
     first_prompt_started: bool,
+    first_model: Option<ConfirmedChoice>,
+    first_reasoning: Option<ConfirmedChoice>,
     /// A mode update can arrive after readiness and before dispatch reaches
     /// this actor. Check the launch's mode again at the first correlated turn.
-    first_run_mode: Option<ConfirmedMode>,
+    first_run_mode: Option<ConfirmedChoice>,
     commands: Vec<SlashCommand>,
     replay: Option<history::Replay>,
     calls: tools::Calls,
@@ -408,6 +420,8 @@ impl Acp {
             setting_in_flight: false,
             first_model_deadline: None,
             first_prompt_started: false,
+            first_model: None,
+            first_reasoning: None,
             first_run_mode: None,
             commands: Vec::new(),
             replay: None,
@@ -605,7 +619,9 @@ impl Acp {
         while !self.setting_in_flight && self.stage != Stage::Failed {
             let Some(mut setting) = self.settings.pop_front() else {
                 self.first_model_deadline = None;
-                if self.stage == Stage::Configuring {
+                if let Some(message) = self.unconfirmed_first_selection() {
+                    self.fail_settings(message, step);
+                } else if self.stage == Stage::Configuring {
                     self.become_ready(step);
                 }
                 return;
@@ -620,37 +636,32 @@ impl Acp {
                 *model = base;
                 reasoning.get_or_insert(level);
             }
-            let (setter, value, offered, what) = match &setting {
-                Setting::Model { model, .. } => (
-                    self.config.model_setter(),
-                    model,
-                    self.config.offers_model(model),
-                    "model",
-                ),
+            let (what, value) = setting.choice();
+            let (setter, offered) = match &setting {
+                Setting::Model { model, .. } => {
+                    (self.config.model_setter(), self.config.offers_model(model))
+                }
                 Setting::Reasoning(level) => (
-                    self.config
-                        .reasoning_option()
-                        .map(|id| config::Setter::Option(id.to_owned())),
-                    level,
+                    self.config.reasoning_setter(),
                     self.config.offers_reasoning(level),
-                    "reasoning level",
                 ),
-                Setting::Mode(mode) => (
-                    self.config.mode_setter(),
-                    mode,
-                    self.config.offers_mode(mode),
-                    "mode",
-                ),
+                Setting::Mode(mode) => (self.config.mode_setter(), self.config.offers_mode(mode)),
             };
             let Some(setter) = setter.filter(|_| offered) else {
-                self.setting_failed(
-                    &setting,
-                    format!(
-                        "{} does not offer the {what} {value:?} in this conversation.",
-                        self.profile.label
-                    ),
-                    step,
+                let message = format!(
+                    "{} does not offer the {what} {value:?} in this conversation.",
+                    self.profile.label
                 );
+                if matches!(setting, Setting::Reasoning(_)) {
+                    // An unavailable level is a catalog limitation. Only a
+                    // level we could ask the provider to set needs a receipt.
+                    step.events.push(Event::Error {
+                        message,
+                        fatal: false,
+                    });
+                } else {
+                    self.setting_failed(&setting, message, step);
+                }
                 continue;
             };
             let session = self.session_id().to_owned();
@@ -674,14 +685,171 @@ impl Acp {
         }
     }
 
+    fn choosing_first_model(&self) -> bool {
+        self.resume.is_none() && !self.first_prompt_started
+    }
+
+    /// A current catalog can confirm a choice without sending a setter.
+    /// Keep the choice so dispatch can check for later catalog updates.
+    fn confirm_current_first_selection(&mut self, model: &str, reasoning: Option<&str>) -> bool {
+        let Some(setter) = self.config.model_setter() else {
+            return false;
+        };
+        if !self.config.confirms_model(&setter, model) {
+            return false;
+        }
+        let effort =
+            if let Some(level) = reasoning.filter(|level| self.config.offers_reasoning(level)) {
+                let Some(setter) = self.config.reasoning_setter() else {
+                    return false;
+                };
+                if !self.config.confirms_reasoning(&setter, level) {
+                    return false;
+                }
+                Some(ConfirmedChoice {
+                    value: level.to_owned(),
+                    setter,
+                })
+            } else {
+                None
+            };
+        self.first_model = Some(ConfirmedChoice {
+            value: model.to_owned(),
+            setter,
+        });
+        self.first_reasoning = effort;
+        true
+    }
+
     fn setting_failed(&mut self, setting: &Setting, message: String, step: &mut Step) {
-        if self.stage == Stage::Configuring && matches!(setting, Setting::Mode(_)) {
-            self.fail(message, step);
+        let required = match setting {
+            Setting::Mode(_) => self.stage == Stage::Configuring,
+            _ => self.choosing_first_model(),
+        };
+        if required {
+            self.fail_settings(message, step);
         } else {
             step.events.push(Event::Error {
                 message,
                 fatal: false,
             });
+        }
+    }
+
+    fn fail_settings(&mut self, message: String, step: &mut Step) {
+        self.first_model_deadline = None;
+        if self.stage == Stage::Ready {
+            step.events.push(Event::Ready(false));
+        }
+        self.fail(message, step);
+    }
+
+    fn unconfirmed_first_selection(&self) -> Option<String> {
+        if let Some(ConfirmedChoice { value, setter }) = &self.first_model
+            && !self.config.confirms_model(setter, value)
+        {
+            return Some(self.unconfirmed_setting("model", value));
+        }
+        if let Some(ConfirmedChoice { value, setter }) = &self.first_reasoning
+            && !self.config.confirms_reasoning(setter, value)
+        {
+            return Some(self.unconfirmed_setting("reasoning level", value));
+        }
+        None
+    }
+
+    fn unconfirmed_setting(&self, what: &str, value: &str) -> String {
+        format!("{} did not confirm {what} {value:?}.", self.profile.label)
+    }
+
+    fn setting_applied(
+        &mut self,
+        setting: &Setting,
+        setter: config::Setter,
+        result: &Value,
+        step: &mut Step,
+    ) {
+        let options = result["configOptions"].as_array();
+        // The legacy setter acknowledges with an empty result. Some agents
+        // also return the current model or a refreshed options catalog.
+        let legacy_model_ack = if setter == config::Setter::Model
+            && let Setting::Model { model, .. } = setting
+        {
+            let accepted = config::legacy_model_acknowledged(result, model);
+            if accepted {
+                // Attribute any returned effort options to the new model.
+                self.config.model_changed(model);
+            }
+            accepted
+        } else {
+            false
+        };
+        if let Some(options) = options {
+            self.config.learn_options(options);
+            self.config.retain_models(self.profile.offers_model);
+        }
+        let choice = |value: &String| ConfirmedChoice {
+            value: value.clone(),
+            setter: setter.clone(),
+        };
+        let confirmed = match setting {
+            Setting::Model { model, reasoning } => {
+                let replied = match setter {
+                    config::Setter::Option(_) => options.is_some(),
+                    _ => legacy_model_ack,
+                };
+                let confirmed = replied && self.config.confirms_model(&setter, model);
+                if confirmed {
+                    if self.choosing_first_model() {
+                        self.first_model = Some(choice(model));
+                        self.first_reasoning = None;
+                    }
+                    // The destination catalog may replace the effort option
+                    // and its values, as it does in Muse.
+                    if let Some(level) = reasoning
+                        && self.config.offers_reasoning(level)
+                    {
+                        self.settings.push_front(Setting::Reasoning(level.clone()));
+                    }
+                }
+                confirmed
+            }
+            Setting::Reasoning(level) => {
+                let confirmed = options.is_some() && self.config.confirms_reasoning(&setter, level);
+                if confirmed && self.choosing_first_model() {
+                    self.first_reasoning = Some(choice(level));
+                }
+                confirmed
+            }
+            Setting::Mode(mode) => {
+                let replied = match setter {
+                    config::Setter::Option(_) => options.is_some(),
+                    config::Setter::Mode => {
+                        let accepted = result.is_null()
+                            || result.as_object().is_some_and(|object| object.is_empty());
+                        if accepted {
+                            self.config.mode_changed(mode);
+                        }
+                        accepted
+                    }
+                    config::Setter::Model => false,
+                };
+                let confirmed = replied && self.config.confirms_mode(&setter, mode);
+                if confirmed && self.stage == Stage::Configuring {
+                    self.first_run_mode = Some(choice(mode));
+                }
+                confirmed
+            }
+        };
+        self.configuration_changed(step, options.is_some());
+        if !confirmed {
+            let (what, value) = setting.choice();
+            let what = if matches!(setting, Setting::Mode(_)) {
+                "permission mode"
+            } else {
+                what
+            };
+            self.setting_failed(setting, self.unconfirmed_setting(what, value), step);
         }
     }
 
@@ -716,6 +884,9 @@ impl Acp {
                 self.profile.label
             ));
         }
+        if let Some(message) = self.unconfirmed_first_selection() {
+            return Err(message);
+        }
         Ok(())
     }
 
@@ -731,6 +902,8 @@ impl Acp {
         let (id, frame) = self.request("session/prompt", params, Pending::Prompt);
         step.writes.push(frame);
         self.first_prompt_started = true;
+        self.first_model = None;
+        self.first_reasoning = None;
         self.first_run_mode = None;
         self.segment = None;
         self.turn = Some(Turn {
@@ -1113,84 +1286,20 @@ impl Acp {
             Pending::Setting { setting, setter } => {
                 self.setting_in_flight = false;
                 match outcome {
-                    Ok(result) => {
-                        // The reply's options describe the model after the
-                        // switch, even when the legacy setter names it.
-                        if setter == config::Setter::Model
-                            && let Setting::Model { model, .. } = &setting
-                        {
-                            self.config.model_changed(model);
-                        }
-                        let options = result["configOptions"].as_array();
-                        if let Some(options) = options {
-                            self.config.learn_options(options);
-                            self.config.retain_models(self.profile.offers_model);
-                        }
-                        match &setting {
-                            Setting::Model { model, reasoning } => {
-                                // A model switch can replace the effort option
-                                // and its values, as it does in Muse.
-                                if let Some(level) = reasoning
-                                    && self.config.confirms_model(&setter, model)
-                                    && (options.is_none() || self.config.offers_reasoning(level))
-                                {
-                                    self.settings.push_front(Setting::Reasoning(level.clone()));
-                                }
-                            }
-                            Setting::Mode(mode) => {
-                                let replied = match setter {
-                                    config::Setter::Option(_) => options.is_some(),
-                                    // The dedicated method acknowledges the change
-                                    // with an empty result. It has no mode field.
-                                    config::Setter::Mode => {
-                                        let accepted = result.is_null()
-                                            || result
-                                                .as_object()
-                                                .is_some_and(|object| object.is_empty());
-                                        if accepted {
-                                            self.config.mode_changed(mode);
-                                        }
-                                        accepted
-                                    }
-                                    config::Setter::Model => false,
-                                };
-                                if replied && self.config.confirms_mode(&setter, mode) {
-                                    if self.stage == Stage::Configuring {
-                                        self.first_run_mode = Some(ConfirmedMode {
-                                            mode: mode.clone(),
-                                            setter,
-                                        });
-                                    }
-                                } else {
-                                    self.setting_failed(
-                                        &setting,
-                                        format!(
-                                            "{} did not confirm permission mode {mode:?}.",
-                                            self.profile.label
-                                        ),
-                                        step,
-                                    );
-                                }
-                            }
-                            Setting::Reasoning(_) => {}
-                        }
-                        self.configuration_changed(step, options.is_some());
-                    }
+                    Ok(result) => self.setting_applied(&setting, setter, result, step),
                     Err(error) => {
-                        let (what, value) = match &setting {
-                            Setting::Model { model, .. } => ("model", model),
-                            Setting::Reasoning(level) => ("reasoning level", level),
-                            Setting::Mode(mode) => ("mode", mode),
-                        };
-                        self.setting_failed(
-                            &setting,
-                            format!(
-                                "{} did not change its {what} to {value:?}: {}",
-                                self.profile.label,
+                        let (what, value) = setting.choice();
+                        let message =
+                            if (self.profile.sign_in_required)(error) || no_allowance(error) {
                                 self.failure(error)
-                            ),
-                            step,
-                        );
+                            } else {
+                                format!(
+                                    "{} did not change its {what} to {value:?}: {}",
+                                    self.profile.label,
+                                    rpc::error_message(error)
+                                )
+                            };
+                        self.setting_failed(&setting, message, step);
                     }
                 }
                 self.advance_settings(step);
@@ -1882,12 +1991,10 @@ impl Adapter for Acp {
     fn refresh_metadata(&mut self) -> Option<Step> {
         self.first_model_deadline
             .filter(|at| *at <= Instant::now())?;
-        self.first_model_deadline = None;
         let mut step = Step::default();
-        step.events.push(Event::Ready(false));
         // A late reply could apply the settings after a prompt. Retire the
         // session so the draft can retry with a fresh one.
-        self.fail(
+        self.fail_settings(
             format!(
                 "{} did not confirm the first message's model settings in time.",
                 self.profile.label
@@ -1941,7 +2048,10 @@ impl Adapter for Acp {
                 self.profile.label
             ));
         }
-        if let Some(ConfirmedMode { mode, setter }) = &self.first_run_mode
+        if let Some(ConfirmedChoice {
+            value: mode,
+            setter,
+        }) = &self.first_run_mode
             && (self.setting_in_flight || !self.config.confirms_mode(setter, mode))
         {
             return Err(format!(
@@ -2145,7 +2255,12 @@ impl Adapter for Acp {
                 if self.first_model_pending() {
                     return Err(format!("{label} is still applying the first model choice."));
                 }
-                if self.resume.is_none() && !self.first_prompt_started && reasoning.is_some() {
+                if self.choosing_first_model() {
+                    if !self.setting_in_flight
+                        && self.confirm_current_first_selection(&model, reasoning.as_deref())
+                    {
+                        return Ok(Step::default());
+                    }
                     self.first_model_deadline = Some(Instant::now() + FIRST_MODEL_SETTINGS_TIMEOUT);
                 }
                 self.settings.push_back(Setting::Model { model, reasoning });
