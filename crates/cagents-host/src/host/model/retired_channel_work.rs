@@ -321,6 +321,7 @@ mod tests {
             "session_lineage_predecessors",
             "project_order",
             "chat_pane_successions",
+            "agent_run_continuations",
         ] {
             assert_eq!(rows.remove(table), Some(Vec::new()), "{table}");
         }

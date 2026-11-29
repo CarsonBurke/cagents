@@ -2286,7 +2286,14 @@ fn permission_denials_are_bounded_deduplicated_and_dismissible() {
     apply_event(&mut state, &mut indices, Event::TurnStarted);
     assert_eq!(state.permission_denials.len(), 1);
     let encoded = postcard::to_stdvec(&state).unwrap();
-    assert_eq!(postcard::from_bytes::<Snapshot>(&encoded).unwrap(), state);
+    assert!(state.parent_turn_active);
+    assert_eq!(
+        postcard::from_bytes::<Snapshot>(&encoded).unwrap(),
+        Snapshot {
+            parent_turn_active: false,
+            ..state.clone()
+        }
+    );
     apply_event(
         &mut state,
         &mut indices,
