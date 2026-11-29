@@ -46,6 +46,10 @@ pub struct Settings {
 
     /// Whether the application is a daemon
     pub is_daemon: bool,
+
+    /// Whether Wayland should ask widgets for a content-driven window size
+    /// after each batch of events. Enabled by default for autosizing widgets.
+    pub request_resize_events: bool,
 }
 
 impl Default for Settings {
@@ -59,6 +63,7 @@ impl Default for Settings {
             antialiasing: false,
             exit_on_close_request: false,
             is_daemon: false,
+            request_resize_events: true,
         }
     }
 }

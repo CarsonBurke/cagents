@@ -692,6 +692,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         default_text_size: iced::Pixels(14.0),
         antialiasing: true,
         is_daemon: false,
+        request_resize_events: false,
         ..iced::Settings::default()
     };
     let activation_rx = activation.as_ref().map(|(_, rx)| rx.clone());
