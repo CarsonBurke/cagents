@@ -178,6 +178,48 @@ impl Memory {
         *self.0.borrow_mut() = Anchor::default();
         *self.1.borrow_mut() = block::Positions::default();
     }
+    pub(super) fn move_child(&self, from: &str, into: &str) {
+        let mut state = self.0.borrow_mut();
+        let active = state
+            .active
+            .and_then(|index| state.contexts.get(index))
+            .map(|context| context.subagent.clone());
+        state.contexts.retain_mut(|context| {
+            if context.subagent.as_deref() == Some(into) {
+                return false;
+            }
+            if context.subagent.as_deref() == Some(from) {
+                context.subagent = Some(into.to_owned());
+            }
+            true
+        });
+        // Layout must restore the renamed anchor before accepting geometry
+        // from the native scrollable under its new scope.
+        let moved = |id: Option<&str>| id == Some(from) || id == Some(into);
+        state.active = active.filter(|id| !moved(id.as_deref())).and_then(|id| {
+            state
+                .contexts
+                .iter()
+                .position(|context| context.subagent == id)
+        });
+        if state
+            .reported
+            .as_ref()
+            .is_some_and(|report| moved(report.subagent.as_deref()))
+        {
+            state.reported = None;
+        }
+        let mut positions = self.1.borrow_mut();
+        positions
+            .entries
+            .retain(|(id, _), _| id.as_deref() != Some(into));
+        let moved: Vec<_> = positions
+            .entries
+            .extract_if(|(id, _), _| id.as_deref() == Some(from))
+            .map(|((_, block), saved)| ((Some(into.to_owned()), block), saved))
+            .collect();
+        positions.entries.extend(moved);
+    }
     pub fn retain_children(&self, children: &[chat::Subagent]) {
         let mut state = self.0.borrow_mut();
         let active = state
