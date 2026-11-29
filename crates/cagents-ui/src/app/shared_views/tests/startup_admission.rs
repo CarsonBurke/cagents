@@ -2252,6 +2252,10 @@ fn retained_copy_stays_readable_and_closable_after_its_pane_retires() {
     let check_copy = |app: &mut Cagents| {
         assert!(app.workspace.card(copy).is_some());
         assert!(!app.waits_on_update_recovery());
+        let status = app
+            .activity_status(copy, app.card_state(copy).unwrap())
+            .unwrap();
+        assert_eq!(status.label, "Saved draft");
         let visible = visible_text(app, copy);
         assert!(
             visible.contains(chat_ui::RETAINED_COPY_TITLE)
