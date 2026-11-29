@@ -58,21 +58,37 @@ pub(super) fn stopped(
     authority: &Authority,
     scope: Scope,
 ) -> Result<StoppedSessions, String> {
-    listed(host, authority, scope).map(|listing| listing.found)
+    listed(host, authority, scope, ListingPurpose::Requested).map(|listing| listing.found)
+}
+
+enum ListingPurpose {
+    Requested,
+    Boot,
 }
 
 /// What [`stopped`] found, with what it read on the way.
 struct Listing {
     found: StoppedSessions,
     /// The saved descriptor of each listed session.
-    sources: std::collections::HashMap<TerminalId, Session>,
+    sources: std::collections::HashMap<TerminalId, ListedSource>,
+    successions: Successions,
     /// Stopped chats with nothing saved to reopen, with why.
     unreadable: Vec<(TerminalId, String)>,
     /// The stopped chats `found` counts as reopened only from their panes.
     in_app: Vec<Session>,
 }
 
-fn listed(host: &SharedHost, authority: &Authority, scope: Scope) -> Result<Listing, String> {
+struct ListedSource {
+    session: Session,
+    lineage: Lineage,
+}
+
+fn listed(
+    host: &SharedHost,
+    authority: &Authority,
+    scope: Scope,
+    purpose: ListingPurpose,
+) -> Result<Listing, String> {
     let (origin, _) = caller(host, authority)?;
     let wanted = match scope {
         Scope::Sessions(scope) => directory::Wanted::Scope(scope),
@@ -139,15 +155,39 @@ fn listed(host: &SharedHost, authority: &Authority, scope: Scope) -> Result<List
             let Some(provider) = member.session.provider else {
                 return Candidate::Ends;
             };
-            let agent = open_agent(&agents, member.session.id);
+            let id = member.session.id;
+            let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let bound;
+            let agent = match purpose {
+                ListingPurpose::Requested => open_agent(&agents, id),
+                ListingPurpose::Boot => {
+                    // A saved pane can outlast the bounded open-agent list.
+                    // Capture the same exact binding the boot start will check.
+                    bound = match store.agent_for_session(id) {
+                        Ok(agent) => agent,
+                        Err(error) => {
+                            unreadable.push((id, error));
+                            return Candidate::Ends;
+                        }
+                    };
+                    bound.as_ref()
+                }
+            };
             if !may_resume(&origin, agent) {
                 return Candidate::NotTheirs;
             }
-            let read = descriptor(host, &registry, member.session.id, agent);
+            let read = descriptor_in(host, &store, id, agent);
+            drop(store);
             // What the boot pass needs of each one, read once here.
             match &read {
                 Ok(Some(source)) if resumable(source) => {
-                    sources.insert(member.session.id, source.clone());
+                    sources.insert(
+                        member.session.id,
+                        ListedSource {
+                            session: source.clone(),
+                            lineage: member.session.lineage,
+                        },
+                    );
                 }
                 Ok(Some(source)) => in_app.push(source.clone()),
                 Err(error) => unreadable.push((member.session.id, error.clone())),
@@ -196,7 +236,13 @@ fn listed(host: &SharedHost, authority: &Authority, scope: Scope) -> Result<List
         {
             continue;
         }
-        sources.insert(session.id, session.clone());
+        sources.insert(
+            session.id,
+            ListedSource {
+                session: session.clone(),
+                lineage,
+            },
+        );
         found.sessions.push(Stopped {
             id: session.id,
             provider: session.launch.provider,
@@ -208,6 +254,7 @@ fn listed(host: &SharedHost, authority: &Authority, scope: Scope) -> Result<List
     Ok(Listing {
         found,
         sources,
+        successions: lineages,
         unreadable,
         in_app,
     })
@@ -233,6 +280,10 @@ impl Successions {
                     .lineage_succession(lineage)?,
             ),
         })
+    }
+
+    fn recorded(&self, lineage: Lineage) -> &[TerminalId] {
+        self.0.get(&lineage).map_or(&[], Vec::as_slice)
     }
 
     /// Whether any read session of `lineage` runs on this daemon now.
@@ -364,15 +415,6 @@ pub(super) fn resume(
     authority: &Authority,
     handle: &str,
 ) -> Result<Resumed, String> {
-    resume_as(host, authority, handle, Basis::Explicit).map(|(resumed, _)| resumed)
-}
-
-fn resume_as(
-    host: &SharedHost,
-    authority: &Authority,
-    handle: &str,
-    basis: Basis,
-) -> Result<(Resumed, Option<BootStart>), String> {
     let (origin, _) = caller(host, authority)?;
     let listing = directory::list(
         host,
@@ -399,39 +441,32 @@ fn resume_as(
         |id| may_resume(&origin, open_agent(&agents, id)),
     )? {
         Resolved::Running(member) => {
-            let repaired = if basis == Basis::Boot {
-                None
-            } else {
-                retry_codex_pair(host, &registry, &origin, &agents, member)?
-            };
+            let repaired = retry_codex_pair(host, &registry, &origin, &agents, member)?;
             let id = member.session.id;
-            return Ok((
-                Resumed {
-                    stopped: repaired.as_ref().map_or(id, |(stopped, _)| *stopped),
-                    session: id,
-                    provider: member
-                        .session
-                        .provider
-                        .ok_or("That session runs no provider")?,
-                    title: member.session.title.clone(),
-                    agent: registry
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .agent_for_session(id)?
-                        .filter(|agent| !agent.closed)
-                        .map(|agent| agent.id),
-                    already_running: true,
-                    starting: repaired
-                        .as_ref()
-                        .is_some_and(|(_, reopened)| reopened.starting == Some(true)),
-                    note: repaired.and_then(|(_, reopened)| {
-                        reopened
-                            .note
-                            .or_else(|| Some("Reopened its paired terminal.".into()))
-                    }),
-                },
-                None,
-            ));
+            return Ok(Resumed {
+                stopped: repaired.as_ref().map_or(id, |(stopped, _)| *stopped),
+                session: id,
+                provider: member
+                    .session
+                    .provider
+                    .ok_or("That session runs no provider")?,
+                title: member.session.title.clone(),
+                agent: registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .agent_for_session(id)?
+                    .filter(|agent| !agent.closed)
+                    .map(|agent| agent.id),
+                already_running: true,
+                starting: repaired
+                    .as_ref()
+                    .is_some_and(|(_, reopened)| reopened.starting == Some(true)),
+                note: repaired.and_then(|(_, reopened)| {
+                    reopened
+                        .note
+                        .or_else(|| Some("Reopened its paired terminal.".into()))
+                }),
+            });
         }
         Resolved::Stopped(id, title) => (id, title),
     };
@@ -457,19 +492,16 @@ fn resume_as(
             .get(&id)
             .map(|record| record.session.launch.provider);
         return match session {
-            Some(provider) => Ok((
-                Resumed {
-                    stopped: id,
-                    session: id,
-                    provider,
-                    title,
-                    agent: agent.map(|agent| agent.id),
-                    already_running: true,
-                    starting: false,
-                    note: None,
-                },
-                None,
-            )),
+            Some(provider) => Ok(Resumed {
+                stopped: id,
+                session: id,
+                provider,
+                title,
+                agent: agent.map(|agent| agent.id),
+                already_running: true,
+                starting: false,
+                note: None,
+            }),
             None => Err(format!(
                 "Session {id} has no saved conversation to resume; it may have been closed"
             )),
@@ -478,33 +510,98 @@ fn resume_as(
     // This request already holds the shared control admission; taking it
     // again could wait behind a queued exclusive request that waits on it.
     open_for_work(host)?;
-    let reopened = reopen(host, &source, basis)?;
+    let reopened = reopen(host, &source, Basis::Explicit)?;
     drop(starting_gate);
-    let started = reopened.session;
+    let starting = match reopened.starting {
+        Some(starting) => starting,
+        None => settle(host, &reopened.session)?,
+    };
     let mut resumed = Resumed {
         stopped: id,
-        session: started.id,
-        provider: started.launch.provider,
+        session: reopened.session.id,
+        provider: reopened.session.launch.provider,
         title,
         agent: None,
-        already_running: basis == Basis::Boot && reopened.boot.is_none(),
-        starting: reopened.starting.unwrap_or(false),
+        already_running: false,
+        starting,
         note: reopened.note,
     };
-    // Once a boot start owns a worker, deliver its receipt before reading
-    // reporting data. A registry error cannot release its startup admission.
-    if let Some(boot) = reopened.boot {
-        return Ok((resumed, Some(boot)));
+    describe_agent_binding(&registry, &mut resumed, agent.map(|agent| agent.id))?;
+    Ok(resumed)
+}
+
+/// The boot pass already selected one saved session per lineage. Recheck
+/// that exact selection before starting it instead of resolving an alias
+/// through a fresh directory.
+fn resume_for_boot(
+    host: &SharedHost,
+    stopped: &Stopped,
+    source: &ListedSource,
+    succession: &[TerminalId],
+) -> Result<Option<(Resumed, BootStart)>, String> {
+    let registry = registry(host)?;
+    let gate = stopped.agent.map(|id| start_gate(host, id));
+    let starting_gate = gate
+        .as_ref()
+        .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
+    let current = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let agent = store.agent_for_session(stopped.id)?;
+        let lineage = store
+            .session_lineage(stopped.id)?
+            .unwrap_or(Lineage(stopped.id));
+        if agent.as_ref().map(|agent| agent.id) != stopped.agent
+            || lineage != source.lineage
+            || store.lineage_succession(lineage)? != succession
+        {
+            return Ok(None);
+        }
+        // Preparation can predate discovery. A previously unpresented
+        // successor can gain a pane or hosted record with no lineage write.
+        let mut newer = succession.iter().take_while(|id| **id != stopped.id);
+        for &id in newer.clone() {
+            if store
+                .chat_pane_descriptor(id)?
+                .is_some_and(|pane| !pane.is_unstarted())
+            {
+                return Ok(None);
+            }
+        }
+        {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.is_live(&stopped.id)
+                || state.any_live(succession)
+                || newer.any(|id| state.chats.contains_key(id))
+            {
+                return Ok(None);
+            }
+        }
+        let Some(current) = descriptor_in(host, &store, stopped.id, agent.as_ref())? else {
+            return Ok(None);
+        };
+        current
+    };
+    if current != source.session {
+        return Ok(None);
     }
-    if reopened.starting.is_none() {
-        resumed.starting = settle(host, &started)?;
-    }
-    describe_agent_binding(
-        &registry,
-        &mut resumed,
-        agent.as_ref().map(|agent| agent.id),
-    )?;
-    Ok((resumed, None))
+    open_for_work(host)?;
+    let reopened = reopen(host, &current, Basis::Boot)?;
+    drop(starting_gate);
+    let Some(start) = reopened.boot else {
+        return Ok(None);
+    };
+    // Deliver the exact receipt without a fallible lookup after launch.
+    let resumed = Resumed {
+        stopped: stopped.id,
+        session: reopened.session.id,
+        provider: reopened.session.launch.provider,
+        title: stopped.title.clone(),
+        agent: None,
+        already_running: false,
+        starting: true,
+        note: reopened.note,
+    };
+    Ok(Some((resumed, start)))
 }
 
 fn describe_agent_binding(
@@ -550,15 +647,18 @@ pub(super) fn reopen(
     let registry = registry(host)?;
     // An agent's record keeps the descriptor it launched; the window showing
     // it saves the conversation its provider confirmed into the pane.
-    let learned = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chat_pane_descriptor(source.id)?
-        .filter(|pane| {
-            source.launch.session_id.is_none()
-                && pane.launch.session_id.is_some()
-                && crate::agent_execution::same_chat_process(pane, source)
-        });
+    let learned = if source.launch.session_id.is_none() {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chat_pane_descriptor(source.id)?
+            .filter(|pane| {
+                pane.launch.session_id.is_some()
+                    && crate::agent_execution::same_chat_process(pane, source)
+            })
+    } else {
+        None
+    };
     let source = learned.as_ref().unwrap_or(source);
     let earlier_boot = super::super::chat::from_earlier_boot(host, source);
     if basis == Basis::Boot && !earlier_boot {
@@ -936,6 +1036,16 @@ fn descriptor(
     id: TerminalId,
     agent: Option<&Agent>,
 ) -> Result<Option<Session>, String> {
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    descriptor_in(host, &store, id, agent)
+}
+
+fn descriptor_in(
+    host: &SharedHost,
+    store: &crate::host::model::Registry,
+    id: TerminalId,
+    agent: Option<&Agent>,
+) -> Result<Option<Session>, String> {
     let reader = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         match state.chats.get(&id) {
@@ -945,10 +1055,7 @@ fn descriptor(
             None => None,
         }
     };
-    let pane = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chat_pane_descriptor(id)?;
+    let pane = store.chat_pane_descriptor(id)?;
     match (reader, pane) {
         (Some(reader), Some(pane))
             if Session {
@@ -1302,7 +1409,12 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
     let Some(shared) = host.upgrade() else {
         return interrupted();
     };
-    let listing = match listed(&shared, &person, Scope::Sessions(Sessions::All)) {
+    let listing = match listed(
+        &shared,
+        &person,
+        Scope::Sessions(Sessions::All),
+        ListingPurpose::Boot,
+    ) {
         Ok(listing) => listing,
         Err(error) => {
             tracing::warn!(%error, "the sessions to resume could not be listed");
@@ -1312,6 +1424,7 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
     let Listing {
         found,
         mut sources,
+        successions,
         unreadable,
         mut in_app,
     } = listing;
@@ -1339,16 +1452,17 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
             continue;
         };
         if source
+            .session
             .proof
             .as_ref()
             .is_none_or(|proof| !proof.is_complete())
         {
             tracing::info!(session = %stopped.id, "not resumed: its saved record cannot prove its process ended");
-            pass.left.push(source);
+            pass.left.push(source.session);
             continue;
         }
         // Run by this boot already, as by a window that opened first.
-        if ran_this_boot(&host, &source) {
+        if ran_this_boot(&host, &source.session) {
             tracing::info!(session = %stopped.id, "not resumed: this boot already ran it");
             continue;
         }
@@ -1360,21 +1474,26 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
         // Under the daemon's control admission, as every other start, so an
         // update's checkpoint or a shutdown sees the provider it starts.
         let Some(outcome) = mailbox::with_control(&host, || {
-            resume_as(&host, &person, &stopped.id.to_string(), Basis::Boot)
+            resume_for_boot(
+                &host,
+                &stopped,
+                &source,
+                successions.recorded(source.lineage),
+            )
         }) else {
             pass.interrupted = true;
             break;
         };
         match outcome {
-            Ok((resumed, Some(start))) => {
+            Ok(Some((resumed, start))) => {
                 pending.push(PendingBoot {
                     stopped,
                     resumed,
                     start,
                 });
             }
-            Ok((_, None)) => {
-                tracing::info!(session = %stopped.id, "not resumed: another action reopened it");
+            Ok(None) => {
+                tracing::info!(session = %stopped.id, "not resumed: ownership or saved session changed");
             }
             // Not this session's failure: the next daemon of this boot
             // tries again.
@@ -1383,12 +1502,12 @@ fn pass(host: &std::sync::Weak<crate::host::state::HostLock>) -> Pass {
                 break;
             }
             // A window started it first; the daemon refused a second writer.
-            Err(reason) if conversation_runs(&host, &source) => {
+            Err(reason) if conversation_runs(&host, &source.session) => {
                 tracing::info!(session = %stopped.id, %reason, "not resumed: a window reopened it");
             }
             Err(reason) => {
                 tracing::warn!(session = %stopped.id, %reason, "could not resume now that this computer started");
-                announce_failure(&host, &source, &stopped, &reason);
+                announce_failure(&host, &source.session, &stopped, &reason);
                 pass.failed.push((stopped, reason));
             }
         }
@@ -1726,6 +1845,158 @@ mod tests {
             owned_codex_listener: None,
             native_continuity: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_newer_lineage_member_invalidates_the_boot_selection() {
+        const NAME: &str = "host::agent_execution::resume::tests::a_newer_lineage_member_invalidates_the_boot_selection";
+        if super::super::tests::isolated(NAME).is_some() {
+            return;
+        }
+        use crate::{
+            model::{CardId, CardKind, ChannelId},
+            workspace_model::{
+                ModelEdit,
+                views::{Change, Pane},
+            },
+        };
+
+        let (host, _, path) = super::super::tests::fixture();
+        let project = path.parent().unwrap().join("project");
+        let mut session = conversation(Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
+        session.launch.provider = crate::agent::Provider::Claude;
+        session.launch.recipe.program = "claude".into();
+        session.launch.recipe.working_directory = project.join("removed");
+        let store = registry(&host).unwrap();
+        store
+            .lock()
+            .unwrap()
+            .apply(&ModelEdit::SeedView {
+                scope: Placement::Worktree {
+                    repository: project.clone(),
+                    path: project.clone(),
+                },
+                closed: Vec::new(),
+                panes: vec![Pane {
+                    id: CardId::new(),
+                    title: "Saved conversation".into(),
+                    user_title: None,
+                    pending_terminal_start: false,
+                    width_fraction: 1.0,
+                    kind: CardKind::Chat(session.clone()),
+                    scope: Some(project.clone()),
+                }],
+            })
+            .unwrap();
+        let listing = listed(
+            &host,
+            &Authority::default(),
+            Scope::Sessions(Sessions::All),
+            ListingPurpose::Boot,
+        )
+        .unwrap();
+        let stopped = &listing.found.sessions[0];
+        assert_eq!(stopped.id, session.id);
+        let source = &listing.sources[&stopped.id];
+        let succession = listing.successions.recorded(source.lineage);
+
+        // Another control request prepared a successor after discovery.
+        let next = TerminalId::new();
+        store
+            .lock()
+            .unwrap()
+            .succeed(next, session.id, None, |_| false)
+            .unwrap();
+        assert!(
+            resume_for_boot(&host, stopped, source, succession)
+                .unwrap()
+                .is_none()
+        );
+        // A draft is outside the saved inventory, even for a successor that
+        // already has a lineage record.
+        let listing = listed(
+            &host,
+            &Authority::default(),
+            Scope::Sessions(Sessions::All),
+            ListingPurpose::Boot,
+        )
+        .unwrap();
+        let stopped = &listing.found.sessions[0];
+        assert_eq!(stopped.id, session.id);
+        let source = &listing.sources[&stopped.id];
+        let succession = listing.successions.recorded(source.lineage);
+        let channel = ChannelId::new();
+        let scope = Placement::Channel(channel);
+        let draft = Pane {
+            id: CardId::new(),
+            title: "Newer conversation".into(),
+            user_title: None,
+            pending_terminal_start: false,
+            width_fraction: 1.0,
+            kind: CardKind::Chat(Session {
+                id: next,
+                proof: None,
+                launch: chat::Launch {
+                    session_id: None,
+                    ..session.launch.clone()
+                },
+                ..session.clone()
+            }),
+            scope: Some(project.clone()),
+        };
+        {
+            let mut store = store.lock().unwrap();
+            store
+                .apply(&ModelEdit::CreateChannel {
+                    id: channel,
+                    repository: project.clone(),
+                    title: "Recovery".into(),
+                    title_source: Default::default(),
+                    checkout: None,
+                })
+                .unwrap();
+            store
+                .apply(&ModelEdit::SeedView {
+                    scope: scope.clone(),
+                    closed: Vec::new(),
+                    panes: vec![draft.clone()],
+                })
+                .unwrap();
+        }
+        let Err(reason) = resume_for_boot(&host, stopped, source, succession) else {
+            panic!("an unstarted draft must leave the selected session eligible");
+        };
+        assert!(reason.contains("working directory"), "{reason}");
+
+        // Publishing its saved conversation invalidates the same selection,
+        // even though the lineage record did not change.
+        {
+            let mut store = store.lock().unwrap();
+            let expected_revision = store.view_revision(&scope).unwrap();
+            store
+                .apply(&ModelEdit::ChangeView {
+                    scope,
+                    expected_revision,
+                    operation: uuid::Uuid::new_v4(),
+                    change: Change::Update {
+                        before: draft.clone(),
+                        pane: Pane {
+                            kind: CardKind::Chat(Session {
+                                id: next,
+                                ..session
+                            }),
+                            ..draft
+                        },
+                    },
+                })
+                .unwrap();
+        }
+        assert!(
+            resume_for_boot(&host, stopped, source, succession)
+                .unwrap()
+                .is_none()
+        );
+        assert!(host.lock().unwrap().chats.is_empty());
     }
 
     #[test]

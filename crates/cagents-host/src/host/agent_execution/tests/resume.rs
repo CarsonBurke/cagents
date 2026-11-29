@@ -589,6 +589,79 @@ fn stopped_ids(host: &SharedHost) -> Vec<crate::model::TerminalId> {
         .collect()
 }
 
+/// Timed as one ordinary boot pass over a saved inventory. Missing worktrees
+/// keep provider launch time out of the measurement.
+#[test]
+fn boot_pass_checks_a_large_saved_inventory() {
+    if in_child("boot_pass_checks_a_large_saved_inventory") {
+        return;
+    }
+    use crate::{agent_execution::Placement, model::CardId, workspace_model::views::Pane};
+
+    const SESSIONS: usize = 96;
+    opt_in(true);
+    let (host, _, path) = fixture();
+    let project = path.parent().unwrap().join("project");
+    let mut earlier = host.lock().unwrap().proof().clone();
+    earlier.boot_id = BootId::new("earlier-boot");
+    let account = crate::account::Account::system(Provider::Claude);
+    let panes = (0..SESSIONS)
+        .map(|index| {
+            let mut session = chat::fresh_session(
+                Provider::Claude,
+                TerminalId::new(),
+                project.join(format!("removed-{index}")),
+                &account,
+            )
+            .unwrap();
+            session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+            session.proof = Some(earlier.clone());
+            Pane {
+                id: CardId::new(),
+                title: format!("Stopped session {index}"),
+                user_title: None,
+                pending_terminal_start: false,
+                width_fraction: 1.0,
+                kind: CardKind::Chat(session),
+                scope: Some(project.clone()),
+            }
+        })
+        .collect();
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::SeedView {
+            scope: Placement::Worktree {
+                repository: project.clone(),
+                path: project,
+            },
+            closed: Vec::new(),
+            panes,
+        })
+        .unwrap();
+
+    let listings = super::super::directory::full_listing_count();
+    let started = Instant::now();
+    let pass = ran(after_boot(&host));
+    eprintln!(
+        "Boot pass over {SESSIONS} saved sessions took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !pass.interrupted && pass.left.is_empty() && pass.resumed.is_empty(),
+        "{pass:?}"
+    );
+    assert_eq!(super::super::directory::full_listing_count() - listings, 1);
+    assert_eq!(pass.failed.len(), SESSIONS);
+    assert!(
+        pass.failed
+            .iter()
+            .all(|(_, reason)| reason.contains("working directory"))
+    );
+    assert!(host.lock().unwrap().chats.is_empty());
+}
+
 /// The first daemon after a reboot reopens, by itself, what the earlier boot
 /// ran, as `cagents resume --all` would; the agent follows, and the boot is
 /// recorded as resumed.
@@ -615,6 +688,54 @@ fn after_a_reboot_the_daemon_resumes_what_an_earlier_boot_ran() {
     assert_eq!(after.proof.as_ref(), Some(host.lock().unwrap().proof()));
     assert!(stopped_ids(&host).is_empty());
     assert_eq!(handled_boot().as_deref(), Some("a-later-boot"));
+}
+
+#[test]
+fn boot_resumes_a_pane_whose_agent_is_outside_the_open_agent_list() {
+    if in_child("boot_resumes_a_pane_whose_agent_is_outside_the_open_agent_list") {
+        return;
+    }
+    opt_in(true);
+    let (host, accepted, conversation) = stopped_agent(BootId::new("a-later-boot"));
+    let before = session_of(&host, accepted.agent.id);
+    let store = registry(&host).unwrap();
+    let path = store.lock().unwrap().path().to_owned();
+    // Seed newer open agents without starting any more providers.
+    let inserted = rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "WITH RECURSIVE numbers(n) AS (
+                VALUES(1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 1024
+             ), newer(id) AS (
+                SELECT printf('00000000-0000-4000-8000-%012x', n) FROM numbers
+             )
+             INSERT INTO agents(id, origin, record, closed)
+             SELECT newer.id, agents.origin,
+                    json_set(agents.record, '$.id', newer.id, '$.session', NULL, '$.name', NULL), 0
+             FROM agents CROSS JOIN newer WHERE agents.id = ?1",
+            [accepted.agent.id.to_string()],
+        )
+        .unwrap();
+    assert_eq!(inserted, 1024);
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .agents(None)
+            .unwrap()
+            .iter()
+            .all(|agent| agent.id != accepted.agent.id)
+    );
+
+    let pass = ran(after_boot(&host));
+    assert!(pass.failed.is_empty(), "{pass:?}");
+    assert_eq!(pass.resumed.len(), 1, "{pass:?}");
+    assert_eq!(pass.resumed[0].stopped, before.id);
+    assert_eq!(pass.resumed[0].agent, Some(accepted.agent.id));
+    assert_eq!(
+        session_of(&host, accepted.agent.id).launch.session_id,
+        Some(conversation)
+    );
 }
 
 /// An agent started from a shell, which no pane shows, resumes too.

@@ -1050,24 +1050,12 @@ pub(super) fn chat_pane_session(
     db: &Connection,
     id: crate::model::TerminalId,
 ) -> Result<Option<crate::chat::Session>, String> {
-    let Some(pane) = store::chat_pane(db, id)? else {
-        return Ok(None);
-    };
-    let Some(scope) = owner(db, pane)? else {
-        return Ok(None);
-    };
-    let view = read(db, &scope)?;
-    if view.retired.contains(&pane) {
-        return Ok(None);
-    }
-    Ok(view
-        .panes
-        .into_iter()
-        .find(|candidate| candidate.id == pane)
-        .and_then(|candidate| match candidate.kind {
+    Ok(
+        store::saved_chat_pane(db, id)?.and_then(|pane| match pane.kind {
             crate::model::CardKind::Chat(session) => Some(session),
             _ => None,
-        }))
+        }),
+    )
 }
 
 /// Saves the provider-confirmed conversation ID to the pane presenting

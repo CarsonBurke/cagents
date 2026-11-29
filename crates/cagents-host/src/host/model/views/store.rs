@@ -659,6 +659,27 @@ pub(in crate::host::model) fn chat_pane(
         .transpose()
 }
 
+/// Read just the open pane presenting the chat, using its resource key.
+pub(in crate::host::model) fn saved_chat_pane(
+    db: &Connection,
+    id: crate::model::TerminalId,
+) -> Result<Option<Pane>, String> {
+    db.prepare_cached(&format!(
+        "SELECT {ROW_COLUMNS} FROM panes p WHERE p.kind = 'chat' AND p.resource = ?1
+         AND NOT EXISTS (
+             SELECT 1 FROM retired_panes r WHERE r.scope = p.scope AND r.pane = p.id
+         )"
+    ))
+    .and_then(|mut statement| {
+        statement
+            .query_row([id.to_string()], |r| row(r, 0))
+            .optional()
+    })
+    .map_err(sql)?
+    .map(Row::pane)
+    .transpose()
+}
+
 /// Whether a pane presents chat `id` without its provider's conversation ID:
 /// the one indexed read callers make before reading the pane's view.
 pub(in crate::host::model) fn chat_pane_lacks_identity(
