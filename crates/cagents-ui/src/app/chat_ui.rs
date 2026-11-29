@@ -10846,7 +10846,7 @@ impl Cagents {
     }
 
     /// Moves a private draft whose CLI is missing if the window can establish
-    /// that it has no text, attachments, explicit model choice, or pending start.
+    /// that it has no text, attachments, explicit options, or pending start.
     fn move_draft_off_missing_provider(&mut self, card: CardId) -> Task<Message> {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return Task::none();
@@ -11108,11 +11108,12 @@ impl Cagents {
     }
 
     /// An empty draft that has not been made this card's own: nothing typed
-    /// or attached, and no model or effort picked for it.
+    /// or attached, and no model, effort or Muse approval mode picked for it.
     pub(super) fn chat_is_unused(&self, card: CardId) -> bool {
         self.chat_draft_is_empty(card)
             && matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
-                if !runtime.draft_model_chosen)
+                if !runtime.draft_model_chosen
+                    && !runtime.session.launch.has_explicit_muse_approval_mode())
     }
 
     /// A draft with nothing to send yet. A model or effort pick alone is a
@@ -13072,10 +13073,18 @@ impl Cagents {
         let Some(session) = self.chat_return_session(card) else {
             return Task::none();
         };
-        let mode = match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime)) => runtime.snapshot.permission_mode.as_deref(),
+        let snapshot = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) if session.launch.provider == Provider::Muse => {
+                // The displayed mode can still be the draft preview. The
+                // recorded recipe carries explicit choices until Muse reports.
+                runtime.handle().map(|handle| handle.snapshot())
+            }
+            Some(CardRuntime::Chat(runtime)) => Some(runtime.snapshot.clone()),
             _ => None,
         };
+        let mode = snapshot
+            .as_deref()
+            .and_then(|snapshot| snapshot.permission_mode.as_deref());
         let launch = match local_return_launch(&session, mode) {
             Ok(launch) => launch,
             Err(error) => {

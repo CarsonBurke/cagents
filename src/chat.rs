@@ -293,6 +293,21 @@ mod acp_permission_tests {
     }
 
     #[test]
+    fn choosing_muses_default_pins_it_in_the_launch_recipe() {
+        let mut launch = recipe(&["--approval-mode=never", "--disable-write"]);
+        launch.program = "muse".into();
+        assert!(apply_acp_permission_mode(
+            &mut launch,
+            Provider::Muse,
+            "auto"
+        ));
+        assert_eq!(
+            launch.arguments,
+            ["--disable-write", "--approval-mode", "on-request"]
+        );
+    }
+
+    #[test]
     fn muse_terminal_handoff_requires_a_representable_approval_mode() {
         let id = "98608bab-5eb6-4cf5-8f9b-46019bf29df7";
         let mut launch = Launch {
@@ -353,11 +368,9 @@ mod acp_permission_tests {
             assert!(launch.resumes_in_terminal(&terminal));
         }
         let mut issued_by_older_daemon = launch.terminal_recipe().unwrap();
-        assert!(apply_acp_permission_mode(
-            &mut issued_by_older_daemon,
-            Provider::Muse,
-            "auto"
-        ));
+        issued_by_older_daemon.arguments = ["resume", id, "--disable-write", "--model", "m"]
+            .map(str::to_owned)
+            .into();
         assert!(launch.resumes_in_terminal(&issued_by_older_daemon));
         issued_by_older_daemon
             .arguments
@@ -550,6 +563,17 @@ impl<'de> Deserialize<'de> for Launch {
 }
 
 impl Launch {
+    /// Whether the Muse launch names an approval policy in its arguments.
+    #[cfg(feature = "ui")]
+    pub fn has_explicit_muse_approval_mode(&self) -> bool {
+        self.provider == Provider::Muse
+            && self.provider.acp().is_some_and(|acp| {
+                named_acp_permission_modes(&self.recipe, acp)
+                    .next()
+                    .is_some()
+            })
+    }
+
     /// Claude's exact saved transcript remains readable after its working
     /// directory is removed, without starting a provider in another directory.
     pub fn needs_read_only_history(&self) -> bool {
@@ -611,7 +635,9 @@ impl Launch {
         // already issued that way while emitting the corrected argv.
         if mode.as_deref() == Some("auto") {
             return self.terminal_recipe().is_some_and(|mut legacy| {
-                apply_acp_permission_mode(&mut legacy, self.provider, "auto") && legacy == *recipe
+                let acp = self.provider.acp().expect("Muse has an ACP adapter");
+                write_acp_permission_mode(&mut legacy, self.provider, acp, None);
+                legacy == *recipe
             });
         }
         confirmed.is_ok_and(|mut legacy| {
@@ -744,12 +770,10 @@ pub fn apply_acp_permission_mode(
     if !acp.modes.iter().any(|(mode, _)| *mode == own) {
         return false;
     }
-    write_acp_permission_mode(
-        recipe,
-        provider,
-        acp,
-        (own != acp.default_mode).then_some(own),
-    );
+    // Muse accepts an explicit default, which pins the chosen policy over
+    // configuration and switches. Antigravity's CLI requires it to be omitted.
+    let mode = (provider == Provider::Muse || own != acp.default_mode).then_some(own);
+    write_acp_permission_mode(recipe, provider, acp, mode);
     true
 }
 
