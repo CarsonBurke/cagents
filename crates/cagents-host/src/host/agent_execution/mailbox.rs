@@ -28,7 +28,7 @@ mod wait;
 use super::{SharedHost, SharedRegistry, caller, directory, registry};
 use crate::{
     agent_execution::{
-        AcceptanceError, Accepted, Agent, Authority, Lineage, Origin,
+        AcceptanceError, Accepted, Authority, Lineage, Origin,
         directory::{Member, Scope, UsageLimit},
         mailbox::{
             Delivery, FramedPrompt, Handed, Handoff, Inbox, Message, Outgoing, Party, Reach,
@@ -37,7 +37,7 @@ use crate::{
     },
     chat::{self, runtime::Rejection},
     host::model::{DeliveredFrames, MessageHandoff},
-    model::{AgentId, MessageId, RunId, TerminalId},
+    model::{MessageId, RunId, TerminalId},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -545,7 +545,7 @@ fn leave(
     let (message, reach, recipient) = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let model = registry.model()?;
-        let lineages = routing_lineages(&registry, &model.agents, &live, session)?;
+        let lineages = routing_lineages(&registry, &live, session)?;
         let lineage_of = |id: TerminalId| lineages.get(&id).copied().unwrap_or(Lineage(id));
         // As in a directory listing, a delegated agent without a title of its
         // own is named by the channel its prompt titled.
@@ -574,7 +574,7 @@ fn leave(
         };
         let (to, reply_to) = match &outgoing.to {
             To::Session(handle) => {
-                let lineage = resolve(&registry, &model.agents, &live, &lineage_of, &origin, handle)?
+                let lineage = resolve(&registry, &live, &lineage_of, &origin, handle)?
                     .ok_or_else(|| {
                         stopped(&listing, &registry, &origin, &model.agents, handle)
                             .unwrap_or_else(|| {
@@ -833,43 +833,26 @@ fn terminal_attention(
 
 fn routing_lineages(
     registry: &super::Registry,
-    agents: &[crate::agent_execution::Agent],
     live: &[directory::Live],
     caller: Option<TerminalId>,
 ) -> Result<BTreeMap<TerminalId, Lineage>, String> {
-    // An agent's session can be named while its process is stopped.
-    let bound = agents
-        .iter()
-        .filter_map(|agent| agent.session.as_ref().map(|session| session.id()));
-    registry.session_lineages(live.iter().map(|entry| entry.id).chain(caller).chain(bound))
+    registry.session_lineages(live.iter().map(|entry| entry.id).chain(caller))
 }
 
 /// Resolve a mailbox recipient under the same registry lock that posts the
 /// message. The name and ID forms must agree if both match.
 fn resolve(
     registry: &super::Registry,
-    agents: &[Agent],
     live: &[directory::Live],
     lineage_of: &impl Fn(TerminalId) -> Lineage,
     origin: &Origin,
     handle: &str,
 ) -> Result<Option<Lineage>, String> {
     let handle = handle.trim().to_ascii_lowercase();
-    let id_match = resolve_id(agents, live, lineage_of, &handle)?;
-    let registered_lineage = |id| Ok(registry.session_lineage(id)?.unwrap_or(Lineage(id)));
-    // Whole UUIDs are reserved. A full agent ID remains usable even when its
-    // agent is outside the bounded workspace model.
-    if handle.len() == 36
-        && let Ok(id) = handle.parse::<AgentId>()
-    {
-        return if id_match.is_some() {
-            Ok(id_match)
-        } else {
-            registry
-                .open_agent_session(id)?
-                .map(registered_lineage)
-                .transpose()
-        };
+    let id_match = resolve_id(registry, live, lineage_of, &handle)?;
+    // Agent names cannot be whole UUIDs.
+    if handle.len() == 36 && uuid::Uuid::parse_str(&handle).is_ok() {
+        return Ok(id_match);
     }
 
     let named = registry.agents_named(&handle)?;
@@ -896,7 +879,8 @@ fn resolve(
             agent.id
         ));
     };
-    let lineage = registered_lineage(session.id())?;
+    let id = session.id();
+    let lineage = registry.session_lineage(id)?.unwrap_or(Lineage(id));
     if let Some(other) = id_match
         && other != lineage
     {
@@ -911,12 +895,12 @@ fn resolve(
 /// A whole ID or prefix can reach a live provider session or an open agent
 /// whose provider has stopped. Multiple sessions of one lineage count once.
 fn resolve_id(
-    agents: &[Agent],
+    registry: &super::Registry,
     live: &[directory::Live],
     lineage_of: &impl Fn(TerminalId) -> Lineage,
     handle: &str,
 ) -> Result<Option<Lineage>, String> {
-    if handle.len() < MIN_HANDLE
+    if !(MIN_HANDLE..=36).contains(&handle.len())
         || !handle
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
@@ -924,26 +908,10 @@ fn resolve_id(
         return Ok(None);
     }
     let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(handle);
-    let mut found = BTreeSet::new();
+    let mut found = registry.open_agent_lineages_with_id_prefix(handle)?;
     for entry in live.iter().filter(|entry| entry.provider.is_some()) {
         let lineage = lineage_of(entry.id);
-        let agent = agents.iter().find(|agent| {
-            agent
-                .session
-                .as_ref()
-                .is_some_and(|session| session.id() == entry.id)
-        });
-        if matches(&entry.id) || matches(&lineage) || agent.is_some_and(|agent| matches(&agent.id))
-        {
-            found.insert(lineage);
-        }
-    }
-    for agent in agents.iter().filter(|agent| !agent.closed) {
-        let Some(session) = agent.session.as_ref().map(|session| session.id()) else {
-            continue;
-        };
-        let lineage = lineage_of(session);
-        if matches(&session) || matches(&lineage) || matches(&agent.id) {
+        if matches(&entry.id) || matches(&lineage) {
             found.insert(lineage);
         }
     }
@@ -1897,28 +1865,30 @@ mod tests {
                 )
                 .unwrap()
         };
-        let id: TerminalId = "face0000-0000-4000-8000-000000000001".parse().unwrap();
+        let id: TerminalId = "fade0000-0000-4000-8000-000000000001".parse().unwrap();
+        let original: TerminalId = "face0000-0000-4000-8000-000000000001".parse().unwrap();
         let other = bind(&mut store, &request, id);
-        request.name = Some("face".into());
+        assert_eq!(
+            store.succeed(id, original, None, |_| false).unwrap(),
+            Lineage(original)
+        );
+        request.name = Some("face0000-0000".into());
         request.idempotency_key = "named".into();
-        let named_session = TerminalId::new();
+        let named_session = "87650000-0000-4000-8000-000000000001".parse().unwrap();
         let named = bind(&mut store, &request, named_session);
-        let error = resolve(&store, &[other], &[], &Lineage, &Origin::User, "face").unwrap_err();
+        let resolve = |handle: &str| resolve(&store, &[], &Lineage, &Origin::User, handle);
+        let error = resolve("face0000-0000").unwrap_err();
         assert!(
             error.contains("by name") && error.contains("by ID"),
             "{error}"
         );
-        // A full agent ID still works when the workspace snapshot omits it.
+        assert_eq!(resolve("fade0000-0000").unwrap(), Some(Lineage(original)));
         assert_eq!(
-            resolve(
-                &store,
-                &[],
-                &[],
-                &Lineage,
-                &Origin::User,
-                &named.id.to_string()
-            )
-            .unwrap(),
+            resolve(&other.id.to_string()).unwrap(),
+            Some(Lineage(original))
+        );
+        assert_eq!(
+            resolve(&named.id.to_string()).unwrap(),
             Some(Lineage(named_session))
         );
     }
