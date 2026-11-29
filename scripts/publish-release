@@ -796,9 +796,19 @@ Installed builds verify the release signature before offering an update.
 EOF
     if [[ $VERSION == 0.2.5 ]]; then
         cat <<'EOF'
-If you installed v0.2.4 with `install.sh` or `install-macos.sh`, update using
-the terminal instructions for your platform below. Save your work, finish or
-close every hosted session, and quit all cagents windows. Run
+If you installed the full Linux v0.2.4 build with `install.sh`, you can
+update in the app or use the stopped terminal procedure below.
+EOF
+        if "$MACOS"; then
+            cat <<'EOF'
+If you installed v0.2.4 with `install-macos.sh`, use the stopped terminal
+update below.
+EOF
+        fi
+        cat <<'EOF'
+
+Before a stopped update, save your work, finish or close every hosted
+session, and quit all cagents windows. Run
 `cagents --no-start daemon stop --require-empty` in a system terminal and
 confirm that `cagents --no-start daemon status` reports stopped before
 installing. If you used a custom `--prefix`, pass the same path when updating.

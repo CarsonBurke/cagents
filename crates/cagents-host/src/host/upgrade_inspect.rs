@@ -2700,6 +2700,7 @@ mod tests {
                 203,
                 208,
                 209,
+                218,
                 crate::terminal_ipc::PROTOCOL_VERSION
             ]
         );
