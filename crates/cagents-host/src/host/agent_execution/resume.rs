@@ -158,21 +158,24 @@ fn listed(
             };
             let id = member.session.id;
             let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let bound;
-            let agent = match purpose {
+            let listed_agent = match purpose {
                 ListingPurpose::Requested => open_agent(&agents, id),
-                ListingPurpose::Boot => {
-                    // A saved pane can outlast the bounded open-agent list.
-                    // Capture the same exact binding the boot start will check.
-                    bound = match store.agent_for_session(id) {
-                        Ok(agent) => agent,
-                        Err(error) => {
-                            unreadable.push((id, error));
-                            return Candidate::Ends;
-                        }
-                    };
-                    bound.as_ref()
-                }
+                ListingPurpose::Boot => None,
+            };
+            let bound;
+            let agent = if listed_agent.is_some() {
+                listed_agent
+            } else {
+                // A saved pane can outlast the bounded open-agent list.
+                // Check its exact binding before offering or starting it.
+                bound = match store.agent_for_session(id) {
+                    Ok(agent) => agent,
+                    Err(error) => {
+                        unreadable.push((id, error));
+                        return Candidate::Ends;
+                    }
+                };
+                bound.as_ref()
             };
             if !may_resume(&origin, agent) {
                 return Candidate::NotTheirs;
@@ -180,8 +183,7 @@ fn listed(
             let read = descriptor_in(host, &store, id, agent);
             drop(store);
             if let Ok(Some(source)) = &read
-                && agent.is_some_and(|agent| agent.console.is_some())
-                && super::super::chat::from_earlier_boot(host, source)
+                && agent.is_some_and(|agent| needs_saved_console(host, source, agent))
             {
                 return match purpose {
                     ListingPurpose::Boot => {
@@ -234,7 +236,7 @@ fn listed(
         if hosted.contains(&session.id)
             || !in_scope(&agent.placement)
             || !resumable(session)
-            || (agent.console.is_some() && super::super::chat::from_earlier_boot(host, session))
+            || needs_saved_console(host, session, agent)
             || !may_resume(&origin, Some(agent))
         {
             continue;
@@ -701,13 +703,11 @@ pub(super) fn reopen(
     // A chat descriptor can omit the terminal while the registry still
     // binds the original console to its agent. A chat-only start would
     // take over that agent and lose the console binding.
-    if (earlier_boot || super::super::chat::from_earlier_boot(host, saved))
-        && registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .agent_for_session(saved.id)?
-            .is_some_and(|agent| agent.console.is_some())
-    {
+    let bound = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(saved.id)?;
+    if bound.is_some_and(|agent| needs_saved_console(host, saved, &agent)) {
         return Err(
             "This managed agent console must reopen with its saved terminal; the provider was not started"
                 .into(),
@@ -1059,6 +1059,15 @@ fn open_for_work(host: &SharedHost) -> Result<(), String> {
 fn resumable(session: &Session) -> bool {
     !has_managed_console(session)
         && (session.launch.session_id.is_some() || session.native_continuity.retains_provider())
+}
+
+fn needs_saved_console(host: &SharedHost, session: &Session, agent: &Agent) -> bool {
+    agent.console.is_some()
+        && (super::super::chat::from_earlier_boot(host, session)
+            // Paused upgrade history can carry this daemon's proof even
+            // when the last provider and its console belonged to a prior boot.
+            || matches!(&agent.session, Some(HostedSession::Chat(saved))
+                if super::super::chat::from_earlier_boot(host, saved)))
 }
 
 fn has_managed_console(session: &Session) -> bool {
