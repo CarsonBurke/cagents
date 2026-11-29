@@ -71,7 +71,7 @@ test("the built home page has a canonical preview and structured data matching i
   assert.equal(faq.mainEntity.length, 8);
   const section = html.match(/<section[^>]+id="faq"[\s\S]*?<\/section>/)?.[0];
   assert.ok(section);
-  const visible = [...section.matchAll(/<h3>([^<]+)<\/h3><p>([^<]+)<\/p>/g)].map(([, ...entry]) => entry);
+  const visible = [...section.matchAll(/<details><summary>([^<]+)<\/summary><p>([^<]+)<\/p><\/details>/g)].map(([, ...entry]) => entry);
   assert.deepEqual(visible, faq.mainEntity.map((entry) => {
     assert.equal(entry["@type"], "Question");
     assert.equal(entry.acceptedAnswer["@type"], "Answer");

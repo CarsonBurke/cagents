@@ -59,7 +59,7 @@ function questions(links) {
     links.linux.direct && "the AppImage for Linux",
     links.mac.direct && "the disk image for macOS",
   ].filter(Boolean);
-  const platforms = "cagents runs on x86_64 Linux in a Wayland session. A preview is available for Apple Silicon Macs with macOS 11 or newer. It doesn't run on Windows."
+  const platforms = "cagents runs on x86_64 Linux and on Apple silicon Macs with macOS 11 or newer. It doesn't run on Windows."
     + (downloads.length ? ` Download ${downloads.join(" or ")} from this page.` : "");
   const android = links.android.direct
     ? "Download the APK from the Android section on this page."
@@ -97,6 +97,6 @@ export function renderHomeSeo(html, release) {
   return html
     .replace("<!--page-metadata-->", () => `${pageMetadata(home)}\n    <script type="application/ld+json">${json}</script>`)
     .replace("<!--faq-answers-->", () => faq.map(([question, answer]) =>
-      `<div><h3>${escapeHtml(question)}</h3><p>${escapeHtml(answer)}</p></div>`,
+      `<details><summary>${escapeHtml(question)}</summary><p>${escapeHtml(answer)}</p></details>`,
     ).join("\n          "));
 }
