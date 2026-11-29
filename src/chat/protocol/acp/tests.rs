@@ -3513,6 +3513,245 @@ fn subagents_reconcile_the_last_pair_after_an_ambiguous_child_asks_first() {
 }
 
 #[test]
+fn subagents_use_later_tool_evidence_even_if_another_child_is_silent() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let turn = prompt(&mut acp, "Start a reviewer and a tester.");
+    let mut snapshot = crate::chat::Snapshot::default();
+    for (id, role, task) in [
+        ("review", "Reviewer", "Review the implementation."),
+        ("test", "Tester", "Run `make test` and report."),
+    ] {
+        let step = acp
+            .receive(update(&session, invoke(id, role, task, "completed")))
+            .unwrap();
+        crate::chat::runtime::project_events_for_test(&mut snapshot, step.events);
+    }
+
+    let command = child_command(CHILD, "test-step", "make test", "pending");
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call_update",
+                "toolCallId": command["toolCallId"], "status": "pending"}),
+        ))
+        .unwrap();
+    assert_eq!(child_steps(&step)[0].0, CHILD);
+    crate::chat::runtime::project_events_for_test(&mut snapshot, step.events);
+
+    // The request supplies the command missing from the earlier tool update.
+    // Its display and reply still refer to the same provisional child.
+    let step = acp.receive(asks(&session, "1", command.clone())).unwrap();
+    let asked = request(&step);
+    assert_eq!(asked.title, "Subagent: make test");
+    assert_eq!(listed(&step), [(CHILD, "", None, Some(true))]);
+    crate::chat::runtime::project_events_for_test(&mut snapshot, step.events);
+    let step = acp
+        .command(Command::Answer {
+            request_id: asked.id,
+            action: "allow".into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(step.writes[0]["id"], "1");
+    assert_eq!(step.writes[0]["result"]["outcome"]["optionId"], "allow");
+    assert_eq!(listed(&step), [(CHILD, "", None, Some(false))]);
+    crate::chat::runtime::project_events_for_test(&mut snapshot, step.events);
+
+    let mut done = command;
+    done["sessionUpdate"] = json!("tool_call_update");
+    done["status"] = json!("completed");
+    let step = acp.receive(update(&session, done)).unwrap();
+    crate::chat::runtime::project_events_for_test(&mut snapshot, step.events);
+    let step = acp
+        .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(
+        step.writes
+            .iter()
+            .all(|write| write["method"] == "session/list"),
+        "only the parent title refresh can send a request at settlement"
+    );
+    crate::chat::runtime::project_events_for_test(&mut snapshot, step.events);
+    assert_eq!(
+        prompt(&mut acp, "Now summarize the checks.")["params"]["sessionId"],
+        session
+    );
+
+    let [review, test] = snapshot.subagents.as_slice() else {
+        panic!("expected two subagents, got {:?}", snapshot.subagents);
+    };
+    assert_eq!((&*review.id, &*review.kind), ("tool:review", "Reviewer"));
+    assert!(review.items.is_empty());
+    assert_eq!((&*test.id, &*test.kind), ("tool:test", "Tester"));
+    assert_eq!(test.items[0].id, format!("tool:{CHILD}:test-step"));
+    assert!(!test.waiting);
+}
+
+#[test]
+fn subagents_reconcile_multiple_provisional_children_with_distinct_evidence() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let turn = prompt(&mut acp, "Start two subagents together.");
+    for (id, role, command) in [
+        ("review", "Reviewer", "git diff --check"),
+        ("test", "Tester", "make test"),
+    ] {
+        acp.receive(update(&session, invoke(id, role, command, "completed")))
+            .unwrap();
+    }
+    for child in [OTHER_CHILD, CHILD] {
+        let step = acp
+            .receive(update(
+                &session,
+                json!({"sessionUpdate": "tool_call", "toolCallId": format!("{child}:first"),
+                    "kind": "execute", "status": "completed"}),
+            ))
+            .unwrap();
+        assert_eq!(child_steps(&step)[0].0, child);
+    }
+    let step = acp
+        .receive(update(
+            &session,
+            child_command(OTHER_CHILD, "second", "make test", "completed"),
+        ))
+        .unwrap();
+    assert_eq!(child_steps(&step)[0].0, OTHER_CHILD);
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call_update",
+                "toolCallId": format!("{CHILD}:first"), "title": "git diff --check"}),
+        ))
+        .unwrap();
+    assert_eq!(child_steps(&step)[0].0, CHILD);
+    let settled = acp
+        .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(settled.events.contains(&Event::SubagentMerged {
+        from: OTHER_CHILD.into(),
+        into: "tool:test".into(),
+    }));
+    assert!(settled.events.contains(&Event::SubagentMerged {
+        from: CHILD.into(),
+        into: "tool:review".into(),
+    }));
+}
+
+#[test]
+fn subagents_do_not_match_a_title_that_disagrees_with_the_command() {
+    let tool_call_id = format!("{CHILD}:first");
+    let command = child_command(CHILD, "first", "pwd", "completed");
+    let title = json!({"sessionUpdate": "tool_call_update",
+        "toolCallId": tool_call_id, "title": "make test"});
+    let sparse = json!({"sessionUpdate": "tool_call",
+        "toolCallId": tool_call_id, "kind": "execute", "status": "completed"});
+    let input = json!({"sessionUpdate": "tool_call_update",
+        "toolCallId": tool_call_id, "rawInput": command["rawInput"]});
+    for frames in [vec![command, title.clone()], vec![sparse, title, input]] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let turn = prompt(&mut acp, "Start two subagents together.");
+        for (id, role, command) in [
+            ("review", "Reviewer", "git diff --check"),
+            ("test", "Tester", "make test"),
+        ] {
+            acp.receive(update(&session, invoke(id, role, command, "completed")))
+                .unwrap();
+        }
+        for frame in frames {
+            acp.receive(update(&session, frame)).unwrap();
+        }
+        let settled = acp
+            .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert!(
+            !settled
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::SubagentMerged { .. }))
+        );
+    }
+}
+
+#[test]
+fn subagents_keep_competing_evidence_provisional() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let turn = prompt(&mut acp, "Start two subagents together.");
+    for (id, role, command) in [
+        ("review", "Reviewer", "git diff --check"),
+        ("test", "Tester", "make test"),
+    ] {
+        acp.receive(update(&session, invoke(id, role, command, "completed")))
+            .unwrap();
+    }
+    acp.receive(update(
+        &session,
+        child_command(CHILD, "first", "pwd", "completed"),
+    ))
+    .unwrap();
+    for child in [CHILD, OTHER_CHILD] {
+        let step = acp
+            .receive(update(
+                &session,
+                child_command(child, "test", "make test", "completed"),
+            ))
+            .unwrap();
+        assert_eq!(child_steps(&step)[0].0, child);
+    }
+    let settled = acp
+        .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(
+        !settled
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::SubagentMerged { .. }))
+    );
+}
+
+#[test]
+fn subagents_eliminate_failed_invocations_and_ignore_later_starts() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let turn = prompt(&mut acp, "Start subagents in stages.");
+    for (id, role, command, status) in [
+        ("review", "Reviewer", "Review the changes", "completed"),
+        ("test", "Tester", "Run make test", "in_progress"),
+    ] {
+        acp.receive(update(&session, invoke(id, role, command, status)))
+            .unwrap();
+    }
+    for (id, command) in [("first", "pwd"), ("second", "make test")] {
+        let step = acp
+            .receive(update(
+                &session,
+                child_command(CHILD, id, command, "completed"),
+            ))
+            .unwrap();
+        assert_eq!(child_steps(&step)[0].0, CHILD);
+    }
+    acp.receive(update(
+        &session,
+        invoke("test", "Tester", "Run make test", "failed"),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        invoke("late", "Builder", "Run make all", "completed"),
+    ))
+    .unwrap();
+    let settled = acp
+        .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(settled.events.contains(&Event::SubagentMerged {
+        from: CHILD.into(),
+        into: "tool:review".into(),
+    }));
+}
+
+#[test]
 fn subagents_do_not_merge_a_child_with_a_call_started_after_its_first_step() {
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);
@@ -3524,7 +3763,12 @@ fn subagents_do_not_merge_a_child_with_a_call_started_after_its_first_step() {
     .unwrap();
     acp.receive(update(
         &session,
-        invoke("late", "Tester", "Run the tests.", "completed"),
+        invoke("late", "Tester", "Run `git diff --stat`.", "completed"),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        child_command(CHILD, "other-early-step", "git diff --stat", "completed"),
     ))
     .unwrap();
     let step = acp

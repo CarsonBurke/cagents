@@ -42,6 +42,7 @@ struct Call {
 pub(super) struct Calls {
     calls: HashMap<String, Call>,
     order: VecDeque<String>,
+    evicted: bool,
 }
 
 impl Calls {
@@ -59,6 +60,7 @@ impl Calls {
                 && let Some(oldest) = self.order.pop_front()
             {
                 self.calls.remove(&oldest);
+                self.evicted = true;
             }
             self.order.push_back(id.to_owned());
         }
@@ -183,6 +185,21 @@ impl Calls {
             .get(id)
             .map(|call| call.title.as_str())
             .filter(|title| !title.is_empty())
+    }
+
+    /// Evidence from the latest version of each call. Missing older calls
+    /// could hide contrary evidence.
+    pub fn evidence(&self) -> Option<impl Iterator<Item = String> + '_> {
+        (!self.evicted).then(|| {
+            self.calls.values().flat_map(|call| {
+                let paths = call
+                    .locations
+                    .iter()
+                    .map(String::as_str)
+                    .chain(call.diffs.iter().flatten().map(|diff| diff.path.as_str()));
+                evidence_from(&call.input, &call.kind, &call.title, paths)
+            })
+        })
     }
 }
 
@@ -332,27 +349,39 @@ fn diff(block: &Value) -> Option<FileChange> {
 /// as Antigravity's `CommandLine` or another agent's `command`, and the files
 /// it reads or changes, by path and by name.
 pub(super) fn evidence(update: &Value) -> Vec<String> {
-    let input = &update["rawInput"];
-    let mut named: Vec<String> = [
-        input["CommandLine"].as_str().map(str::to_owned),
-        command_line(input),
-        (update["kind"] == "execute")
-            .then(|| update["title"].as_str().map(str::to_owned))
-            .flatten(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
     let locations = update["locations"].as_array().into_iter().flatten();
     let diffs = update["content"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|block| block["type"] == "diff");
-    for path in locations
-        .chain(diffs)
-        .filter_map(|entry| entry["path"].as_str())
-    {
+    evidence_from(
+        &update["rawInput"],
+        update["kind"].as_str().unwrap_or_default(),
+        update["title"].as_str().unwrap_or_default(),
+        locations
+            .chain(diffs)
+            .filter_map(|entry| entry["path"].as_str()),
+    )
+}
+
+fn evidence_from<'a>(
+    input: &Value,
+    kind: &str,
+    title: &str,
+    paths: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    // The display title can describe a different command than the tool ran.
+    // Use it only if the arguments don't supply a command line.
+    let mut named: Vec<String> = input["CommandLine"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| command_line(input).filter(|text| !text.trim().is_empty()))
+        .or_else(|| (kind == "execute").then(|| title.to_owned()))
+        .into_iter()
+        .collect();
+    for path in paths {
         named.push(path.to_owned());
         if let Some(name) = std::path::Path::new(path)
             .file_name()
