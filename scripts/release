@@ -74,7 +74,7 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    installed cagents shows; by default they are the features,
                    fixes and speedups since the highest earlier release tag here.
                    --macos-host and --android-assets add assets as for cut.
-  rehearse VERSION [--staged | --from-draft] [--build-host HOST]
+  rehearse VERSION [--staged | --from-draft [--harness-commit SHA]] [--build-host HOST]
                    Rehearse installed cagents updating from the newest
                    published release to the signed cut VERSION, on HOST,
                    with that commit's scripts/rehearse-update: a private user
@@ -88,6 +88,9 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    rehearses the in-app update to the draft the release
                    workflow left, served as GitHub would serve it published;
                    a pass is what lets publish --actions publish that draft.
+                   --harness-commit selects a full commit SHA descended from
+                   the draft's tag for scripts/rehearse-update. It keeps the
+                   signed draft fixed and records the harness used.
   feed VERSION --feed DIR
                    Add the signed bundle to a file feed, for rehearsing the
                    update before publishing (docs/releasing.md#rehearsing).
@@ -133,18 +136,19 @@ ANDROID_ASSETS=
 WAIT=false
 STAGED=false
 FROM_DRAFT=false
+HARNESS_COMMIT=
 ACTIONS=false
 YES=false
 MACOS_FLAG=false
 DRY_RUN=false
 while (($#)); do
     case $1 in
-        --notes|--build-host|--macos-host|--android-assets|--feed|--commit|--key)
+        --notes|--build-host|--macos-host|--android-assets|--feed|--commit|--key|--harness-commit)
             (($# >= 2)) && [[ -n $2 ]] || fail "$1 requires a value"
             case $1 in
                 --notes) NOTES=$2 ;; --build-host) BUILD_HOST=$2 ;; --macos-host) MACOS_HOST=$2; MACOS_FLAG=true ;;
                 --android-assets) ANDROID_ASSETS=$2 ;; --feed) FEED=$2 ;;
-                --commit) COMMIT=$2 ;; --key) KEY=$2 ;;
+                --commit) COMMIT=$2 ;; --key) KEY=$2 ;; --harness-commit) HARNESS_COMMIT=$2 ;;
             esac
             shift 2
             ;;
@@ -183,6 +187,10 @@ fi
 [[ -z $COMMIT || $WAIT == false ]] || fail "--wait releases main's tip; --commit releases another bundle"
 [[ $COMMAND == rehearse || ( $STAGED == false && $FROM_DRAFT == false ) ]] || fail '--staged and --from-draft are for rehearse'
 [[ $STAGED == false || $FROM_DRAFT == false ]] || fail "--from-draft rehearses the in-app update, which publication requires; drop --staged"
+if [[ -n $HARNESS_COMMIT ]]; then
+    [[ $COMMAND == rehearse && $FROM_DRAFT == true ]] || fail '--harness-commit requires rehearse --from-draft'
+    [[ $HARNESS_COMMIT =~ ^[0-9a-f]{40}$ ]] || fail '--harness-commit requires a full commit SHA'
+fi
 
 repository_git() (
     unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
@@ -1012,10 +1020,18 @@ source_supports_ended_provider() {
 rehearse() {
     local bundle=$BUNDLES/$VERSION sha previous root started mode=in-app files=() incoming status
     local source=bundle metadata=release-metadata.json generation state reason ended_provider=false
+    local harness_sha
+    local -x GIT_NO_REPLACE_OBJECTS=1
     if [[ $FROM_DRAFT == true ]]; then
         source=draft
         sha=$(repository_git rev-parse --verify --quiet "refs/tags/$TAG^{commit}") \
             || fail "tag $TAG does not exist here; fetch it: git fetch origin tag $TAG"
+        if [[ -n $HARNESS_COMMIT ]]; then
+            [[ $(repository_git cat-file -t "$HARNESS_COMMIT" 2>/dev/null) == commit ]] \
+                || fail "--harness-commit $HARNESS_COMMIT does not name a local commit"
+            repository_git merge-base --is-ancestor "$sha" "$HARNESS_COMMIT" \
+                || fail "--harness-commit $HARNESS_COMMIT must descend from $TAG ($sha)"
+        fi
         state=$(release_state) || exit 1
         case $state in
             published) fail "$TAG is published already; there is no draft to rehearse" ;;
@@ -1040,6 +1056,7 @@ rehearse() {
         fi
         sha=$(jq -er .source_commit "$bundle/release-metadata.json") || fail "$bundle names no source commit"
     fi
+    harness_sha=${HARNESS_COMMIT:-$sha}
     previous=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName) \
         || fail 'cannot read the newest published release'
     previous=${previous#v}
@@ -1057,6 +1074,7 @@ rehearse() {
         || fail 'CAGENTS_RELEASE_REHEARSAL_ROOT and _PARENTS may hold only letters, digits and _ . / - (and : between parents)'
     printf 'Rehearsing the %s update from %s to %s%s on %s; it takes about 12 minutes.\n' \
         "$mode" "$previous" "$VERSION" "$([[ $source == bundle ]] || printf ' as drafted on GitHub')" "$BUILD_HOST"
+    printf 'Using harness %s for release commit %s.\n' "$harness_sha" "$sha"
     started=$SECONDS
     # Copied apart from any rehearsal running there; the run moves it into
     # place once it holds the lock.
@@ -1075,7 +1093,7 @@ HOST
     fi
     status=0
     on_host "$sha" "$VERSION" "$previous" "$GITHUB_REPOSITORY" "$root" "$mode" "$REHEARSAL_PARENTS" "$incoming" \
-        "$source" "$metadata" "$ended_provider" <<'HOST' || status=$?
+        "$source" "$metadata" "$ended_provider" "$harness_sha" <<'HOST' || status=$?
 # Parsed whole before it runs, so nothing it starts reads the rest of it.
 main() {
 set -euo pipefail
@@ -1090,7 +1108,8 @@ main_run() {
 local repository=$PWD sha=$2 version=$3 previous=$4 github=$5 root=$6 mode=$7 cache=~/.cache/cagents-release-rehearsal
 local new=$cache/cut-$3 old=$cache/$4 harness=$PWD/.worktrees/.rehearse-release status=0
 local feed=$cache/feed-$3 path=() parents parent report update marker before kept
-local source=${10} metadata=${11} ended_provider=${12} digest
+local source=${10} metadata=${11} ended_provider=${12} harness_sha=${13} digest commit
+local -x GIT_NO_REPLACE_OBJECTS=1
 # The nearest .git above a path, or nothing.
 git_above() {
     local ancestor=$1
@@ -1143,12 +1162,22 @@ if [[ ! -f $old/SHA256SUMS ]]; then
 fi
 (cd "$old" && sha256sum --check --strict --ignore-missing --quiet SHA256SUMS) \
     || { rm -rf -- "$old"; echo "release: the download of $previous was damaged; run the rehearsal again" >&2; exit 1; }
-# Make a fresh checkout of the cut so nothing already at the path can redirect Git.
+# Make a fresh checkout of the selected harness so nothing at the path can redirect Git.
 git -C "$repository" worktree remove --force "$harness" 2>/dev/null || rm -rf -- "$harness"
 git -C "$repository" worktree prune
-git -C "$repository" cat-file -e "$sha^{commit}" 2>/dev/null || git -C "$repository" fetch -q --no-tags origin main || :
-git -C "$repository" cat-file -e "$sha^{commit}" 2>/dev/null || git -C "$repository" fetch -q --no-tags origin "$sha"
-git -C "$repository" worktree add -q --detach "$harness" "$sha"
+if ! git -C "$repository" cat-file -e "$sha^{commit}" 2>/dev/null \
+    || ! git -C "$repository" cat-file -e "$harness_sha^{commit}" 2>/dev/null; then
+    git -C "$repository" fetch -q --no-tags origin main || :
+fi
+for commit in "$sha" "$harness_sha"; do
+    git -C "$repository" cat-file -e "$commit^{commit}" 2>/dev/null \
+        || git -C "$repository" fetch -q --no-tags origin "$commit"
+done
+if [[ $harness_sha != "$sha" ]]; then
+    git -C "$repository" merge-base --is-ancestor "$sha" "$harness_sha" \
+        || { echo "release: harness $harness_sha must descend from $sha on $HOSTNAME" >&2; exit 1; }
+fi
+git -C "$repository" worktree add -q --detach "$harness" "$harness_sha"
 local rehearse=$harness/scripts/rehearse-update
 if [[ $mode == in-app ]]; then
     rm -rf -- "$feed"
@@ -1167,9 +1196,8 @@ if [[ $mode == in-app ]]; then
     # Then a reboot: the windows must still read the update as good.
     path=(--feed "$feed" --empty-window --restart-after-update)
 fi
-# This build script was introduced with the bundled editor and its
-# rehearsal check. Older cuts use their own harness without this option.
-if [[ -f $harness/crates/ceditor/build.rs ]]; then
+# The bundled editor capability belongs to the release commit.
+if git -C "$repository" cat-file -e "$sha:crates/ceditor/build.rs" 2>/dev/null; then
     path+=(--bundled-ceditor)
 fi
 if [[ $ended_provider == true ]]; then
@@ -1213,6 +1241,7 @@ if ((status == 0)) && grep -qx 'Outcome: PASS' "$report" && [[ $update == Comple
     mkdir -- "$cache/$9"
     {
         [[ -z $digest ]] || printf 'Rehearsed metadata: sha256 %s\nRehearsed from: %s\n' "$digest" "$previous"
+        printf 'Rehearsed harness: %s\n' "$harness_sha"
         cat -- "$report"
     } > "$cache/$9/passed.txt"
     mv -- "$cache/$9/passed.txt" "$cache/passed-$version.txt"
@@ -1287,7 +1316,7 @@ publish_in_actions() {
     fi
     "$ROOT_DIR/scripts/release-actions" require-desktop-source "$sha" "$VERSION" || return 1
     if [[ $state == draft ]]; then
-        publish_draft
+        publish_draft "$sha"
         return
     fi
     pushed=$(repository_git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" \
@@ -1345,22 +1374,28 @@ publish_in_actions() {
 # metadata it updated to, and publication verifies the draft again and
 # refuses it unless its metadata has that digest.
 publish_draft() {
-    local record digest from latest answer reason
+    local record digest from latest answer reason harness_sha=$1 harness_line
     reason=$(draft_not_ready)
     [[ -z $reason ]] || fail "$reason"
     record=$(on_host "$VERSION" <<'HOST'
-head -n2 ~/.cache/cagents-release-rehearsal/passed-"$2".txt 2>/dev/null || :
+head -n3 ~/.cache/cagents-release-rehearsal/passed-"$2".txt 2>/dev/null || :
 HOST
     ) || fail "cannot read the rehearsal of $VERSION on $BUILD_HOST"
     digest=$(sed -n '1s/^Rehearsed metadata: sha256 \([0-9a-f]\{64\}\)$/\1/p' <<< "$record")
     from=$(sed -n '2s/^Rehearsed from: \(.*\)$/\1/p' <<< "$record")
     [[ -n $digest && -n $from ]] \
         || fail "no rehearsal of $TAG's draft has passed on $BUILD_HOST, so it is not published; rehearse it: scripts/release rehearse $VERSION --from-draft"
+    harness_line=$(sed -n '3p' <<< "$record")
+    if [[ $harness_line == 'Rehearsed harness:'* ]]; then
+        harness_sha=${harness_line#Rehearsed harness: }
+        [[ $harness_sha =~ ^[0-9a-f]{40}$ ]] || fail 'the rehearsal pass has an invalid harness commit'
+    fi
     # The update rehearsed is from what every installed cagents runs now.
     latest=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName) \
         || fail 'cannot read the newest published release'
     [[ ${latest#v} == "$from" ]] \
         || fail "$TAG's draft was rehearsed updating from $from, but the newest published release is now ${latest#v}; rehearse it again: scripts/release rehearse $VERSION --from-draft"
+    printf 'Rehearsal used harness %s.\n' "$harness_sha"
     if [[ $YES == false ]]; then
         printf 'Publishing %s makes its rehearsed draft the update every installed cagents offers.\n' "$TAG"
         read -r -p "Type $VERSION to publish: " answer
