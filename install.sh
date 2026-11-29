@@ -1829,8 +1829,8 @@ install_root_marker_published() {
     [ "$published_bytes" = "$marker_expected" ]
 }
 
-private_install_root() {
-    [ "$(find "$PREFIX" -maxdepth 0 -type d -uid "$marker_uid" ! -perm /022 -print)" = "$PREFIX" ]
+private_install_directory() {
+    [ "$(find "$1" -maxdepth 0 -type d -uid "$marker_uid" ! -perm /022 -print 2>/dev/null)" = "$1" ]
 }
 
 recoverable_install_root_marker() {
@@ -1841,6 +1841,28 @@ recoverable_install_root_marker() {
     return 1
 }
 
+legacy_install_root_marker() {
+    recoverable_install_root_marker "$marker" || return 1
+    # Older installers ignored the final newline and could publish a version
+    # while leaving the interrupted marker in place. Repair those bytes only
+    # when the prefix still selects a complete, privately owned version.
+    [ "$partial_bytes" = "$marker_without_newline" ] || return 1
+    [ -L "$PREFIX/current" ] || return 1
+    marker_selection=$(readlink "$PREFIX/current") || return 1
+    case $marker_selection in versions/[0-9]*) ;; *) return 1 ;; esac
+    case ${marker_selection#versions/} in *..*|*[!0-9A-Za-z.+~-]*) return 1 ;; esac
+    marker_version_root=$PREFIX/$marker_selection
+    for marker_directory in "$PREFIX/versions" "$marker_version_root" "$marker_version_root/bin"; do
+        private_install_directory "$marker_directory" || return 1
+    done
+    [ "$PREFIX/current" -ef "$marker_version_root" ] || return 1
+    for marker_binary in cagents cagentsd cagents-ui; do
+        marker_program=$marker_version_root/bin/$marker_binary
+        [ -x "$marker_program" ] && [ "$(find "$marker_program" -maxdepth 0 \
+            -type f -uid "$marker_uid" ! -perm /022 -print 2>/dev/null)" = "$marker_program" ] || return 1
+    done
+}
+
 publish_install_root_marker() {
     if [ -e "$marker" ] || [ -L "$marker" ]; then
         [ -f "$marker" ] && [ ! -L "$marker" ] || fail "unsafe installation marker at $PREFIX"
@@ -1848,11 +1870,11 @@ publish_install_root_marker() {
         recoverable_install_root_marker "$marker" || fail "unrecognized installation marker at $PREFIX"
     fi
     mkdir -p "$PREFIX" || fail "cannot create the installation directory at $PREFIX"
-    private_install_root || fail 'refusing to initialize an installation marker in a directory you do not privately own'
+    private_install_directory "$PREFIX" || fail 'refusing to initialize an installation marker in a directory you do not privately own'
     entries=$(find "$PREFIX" -mindepth 1 -maxdepth 1 \
         ! -name "${marker##*/}" ! -name "${marker##*/}.pending.$marker_suffix" -print -quit) \
         || fail "cannot inspect $PREFIX"
-    if [ -n "$entries" ]; then
+    if [ -n "$entries" ] && ! legacy_install_root_marker; then
         # Another installer may have published the marker and begun staging.
         install_root_marker_published || fail "refusing to use non-empty unowned directory $PREFIX"
         return 0
@@ -1883,6 +1905,7 @@ prepare_install_root_marker() (
     marker_limit=$((${#marker_text} + 1))
     marker_expected=$(printf '%s' "$marker_text" | install_root_marker_bytes) \
         || fail 'cannot prepare installation marker bytes'
+    marker_without_newline=${marker_expected% 0a}
     marker_uid=$(id -u) || fail 'cannot determine the installer user'
     alphanumeric='[0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]'
     marker_suffix=$alphanumeric$alphanumeric$alphanumeric$alphanumeric$alphanumeric$alphanumeric
@@ -1891,7 +1914,7 @@ prepare_install_root_marker() (
     # Once the canonical marker exists, remove only known staging residue.
     for pending in "$marker".pending.$marker_suffix; do
         [ -e "$pending" ] || continue
-        private_install_root || break
+        private_install_directory "$PREFIX" || break
         if recoverable_install_root_marker "$pending"; then
             rm -f "$pending" || :
         fi
