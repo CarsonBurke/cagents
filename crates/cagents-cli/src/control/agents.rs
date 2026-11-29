@@ -1651,11 +1651,7 @@ fn ended_run(error: &AppError) -> bool {
 
 /// How a follow-up's acceptance line ends: whether the prompt went to the
 /// agent now or waits, and for what.
-fn start_phrase(
-    start: &cagents::agent_execution::Start,
-    interrupted: bool,
-    handles: Handles,
-) -> String {
+fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> String {
     use cagents::agent_execution::Start;
     match start {
         Start::Sent { resumed: false } => "; sent it to the agent now".into(),
@@ -1668,11 +1664,7 @@ fn start_phrase(
                 Some(run) => format!("run {}", handles.name(*run)),
                 None => "the agent's current turn".into(),
             };
-            if interrupted {
-                format!("; interrupted {ahead}, and it starts once that has stopped")
-            } else {
-                format!("; it waits, unsent, until {ahead} ends, then starts")
-            }
+            format!("; it waits, unsent, until {ahead} ends, then starts")
         }
     }
 }
@@ -1729,7 +1721,7 @@ fn submitted(
         handles.name(accepted.run.id)
     );
     if let Some(start) = &start {
-        human.push_str(&start_phrase(start, interrupt == Some(true), handles));
+        human.push_str(&start_phrase(start, handles));
     }
     let steps = run_steps(
         &program,
@@ -4029,28 +4021,23 @@ mod tests {
         assert!(interrupt);
 
         assert_eq!(
-            start_phrase(&Start::Sent { resumed: false }, false, Handles::default()),
+            start_phrase(&Start::Sent { resumed: false }, Handles::default()),
             "; sent it to the agent now"
         );
         assert!(
-            start_phrase(&Start::Sent { resumed: true }, false, Handles::default())
-                .contains("reopened")
+            start_phrase(&Start::Sent { resumed: true }, Handles::default()).contains("reopened")
         );
         let run = cagents::model::RunId::new();
         assert_eq!(
-            start_phrase(
-                &Start::Queued { behind: Some(run) },
-                false,
-                Handles::default()
-            ),
+            start_phrase(&Start::Queued { behind: Some(run) }, Handles::default()),
             format!(
                 "; it waits, unsent, until run {} ends, then starts",
                 Handles::default().name(run)
             )
         );
         assert_eq!(
-            start_phrase(&Start::Queued { behind: None }, true, Handles::default()),
-            "; interrupted the agent's current turn, and it starts once that has stopped"
+            start_phrase(&Start::Queued { behind: None }, Handles::default()),
+            "; it waits, unsent, until the agent's current turn ends, then starts"
         );
     }
 

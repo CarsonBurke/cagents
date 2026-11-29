@@ -597,6 +597,7 @@ enum AcceptedWait {
     Disconnect,
     WrongStatus,
     Running,
+    QueuedInterrupt,
 }
 
 fn accepted_wait_output(
@@ -660,6 +661,7 @@ fn accepted_wait_output(
         },
         created: supplied_key.is_none(),
     };
+    let queued_interrupt = matches!(behavior, AcceptedWait::QueuedInterrupt);
     let done = Arc::new(AtomicBool::new(false));
     let peer_done = done.clone();
     let peer = thread::spawn(move || {
@@ -678,7 +680,7 @@ fn accepted_wait_output(
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if peer_done.load(Ordering::Acquire) {
                         assert_eq!(submits, 1, "post-accept failure must never resubmit");
-                        assert!(run_reads > 0);
+                        assert_eq!(run_reads > 0, !queued_interrupt);
                         return receipt.expect("original acceptance");
                     }
                     assert!(Instant::now() < deadline, "bounded private accept");
@@ -744,6 +746,9 @@ fn accepted_wait_output(
                 let ClientRequest::Agent { operation, .. } = request.request else {
                     panic!("request outside private agent contract");
                 };
+                if let Operation::Prompt { interrupt, .. } = &operation {
+                    assert_eq!(*interrupt, queued_interrupt);
+                }
                 let reply = match operation {
                     Operation::Context {
                         standing: false, ..
@@ -767,8 +772,7 @@ fn accepted_wait_output(
                     }
                     Operation::List => Reply::Listed(vec![]),
                     Operation::Inbox(_) | Operation::PeekInbox(_) => Reply::Inbox(vec![]),
-                    // A spawn submits; a follow-up asks for a prompt, which
-                    // this agent takes now.
+                    // A spawn submits; a follow-up asks for a prompt.
                     Operation::Submit(submit)
                     | Operation::Prompt {
                         request: submit, ..
@@ -796,7 +800,11 @@ fn accepted_wait_output(
                         if prompted {
                             Reply::Prompted {
                                 accepted: accepted.clone(),
-                                start: agent_execution::Start::Sent { resumed: false },
+                                start: if queued_interrupt {
+                                    agent_execution::Start::Queued { behind: None }
+                                } else {
+                                    agent_execution::Start::Sent { resumed: false }
+                                },
                             }
                         } else {
                             Reply::Accepted(accepted.clone())
@@ -828,6 +836,9 @@ fn accepted_wait_output(
                                     run,
                                 }
                             }
+                            AcceptedWait::QueuedInterrupt => {
+                                panic!("a queued receipt should not wait for its run")
+                            }
                         }
                     }
                     _ => panic!("operation outside private accepted-wait contract"),
@@ -849,8 +860,12 @@ fn accepted_wait_output(
     } else {
         command = command.args(["send", &agent_id.to_string()]);
     }
+    command = if queued_interrupt {
+        command.arg("--interrupt")
+    } else {
+        command.args(["--wait", "--timeout", "0.15"])
+    };
     command = command
-        .args(["--wait", "--timeout", "0.15"])
         .arg("private accepted-wait fixture")
         .cwd(root.path())
         .env("HOME", root.path())
@@ -870,6 +885,20 @@ fn accepted_wait_output(
     done.store(true, Ordering::Release);
     let receipt = peer.join().unwrap();
     (result.unwrap(), receipt)
+}
+
+#[test]
+fn a_queued_interrupt_receipt_reports_only_that_the_follow_up_waits() {
+    for key in [None, Some("existing acceptance")] {
+        let (output, _) = accepted_wait_output(false, key, false, AcceptedWait::QueuedInterrupt);
+        assert_eq!(output.exit_code, Some(0));
+        let text = String::from_utf8(output.stdout).unwrap();
+        let receipt = text.lines().next().unwrap();
+        assert!(
+            receipt.ends_with("it waits, unsent, until the agent's current turn ends, then starts"),
+            "{receipt}"
+        );
+    }
 }
 
 #[test]
