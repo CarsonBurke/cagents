@@ -816,7 +816,12 @@ pub fn stored_schema() -> Result<Option<u32>, String> {
 /// Refuses while a daemon runs. Returns the schema it converted from, or
 /// `None` if there was nothing to do.
 pub fn downgrade_store(target: u32) -> Result<Option<u32>, String> {
-    with_store_stopped(|| model::Registry::downgrade(target))
+    with_store_stopped(|| {
+        crate::upgrade::floor::preserve_for_downgrade().map_err(|error| {
+            format!("Cannot protect captured chat history before downgrade: {error}")
+        })?;
+        model::Registry::downgrade(target)
+    })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1322,6 +1327,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(target_os = "macos")]
     if _durable_workspace && let Some(ready) = &ready_admission {
         ready.finish_workspace_initialization()?;
+    }
+    if saved_state_claim.is_some()
+        && let Err(error) = model::floor::restore_rollback_history(&host)
+    {
+        tracing::warn!(%error, "Cannot restore protected chat history after downgrade");
     }
     let mut recovered_prepared = false;
     #[cfg(target_os = "macos")]

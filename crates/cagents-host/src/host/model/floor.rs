@@ -186,6 +186,18 @@ pub(in crate::host) fn restore_presentations(
     Ok(())
 }
 
+pub(in crate::host) fn restore_rollback_history(
+    host: &crate::host::SharedHost,
+) -> Result<(), String> {
+    crate::upgrade::floor::restore_after_downgrade(|| {
+        let registry = crate::host::agent_execution::registry(host)?;
+        registry
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .session_inventory(true)
+    })
+}
+
 /// Pruning is maintenance, never a condition for opening the app. If a saved
 /// store cannot be inspected, keep the evidence until its next successful read.
 fn prune_history(recovering: Option<&HostSessionProof>) {

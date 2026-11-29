@@ -526,6 +526,11 @@ keeping every view, pane, retired id and applied pane change. Both commands
 run the matched `cagentsd --stored-schema` or `--downgrade-store`, and both
 refuse while a daemon runs.
 
+`daemon downgrade-store` also protects captured chat pages from older daemons
+that prune history for closed conversations. It saves the pages before
+converting the store. A newer daemon restores them on startup so a closed
+conversation can still show its captured history after you upgrade again.
+
 The installer only asks through the replacement's command line, and only when
 its `--help` shows these commands. It never gives a daemon an option it may
 not know: released daemons through v0.1.3 ignore their arguments and would start
