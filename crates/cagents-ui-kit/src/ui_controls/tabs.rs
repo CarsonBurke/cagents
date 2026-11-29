@@ -81,8 +81,8 @@ fn tab_row<'a, Message: Clone + 'a>(
 
 /// One tab of a [`quiet_tab`] strip.
 pub struct QuietTab<'a, Message> {
-    /// The visible name. Past [`QuietTab::limit`] characters it fades out
-    /// rather than ending in an ellipsis; the accessible name keeps it whole.
+    /// The single-line visible name. It fades past [`QuietTab::limit`].
+    /// [`QuietTab::description`] provides the accessible name.
     pub label: Cow<'a, str>,
     /// How many characters of `label` the tab shows.
     pub limit: Option<usize>,
@@ -124,14 +124,7 @@ pub fn quiet_tab<'a, Message: Clone + 'a>(
     if let Some(leading) = leading {
         content = content.push(leading);
     }
-    // The label takes its colour from the tab, so it follows hover and
-    // selection; only its drawing is cut, never its name.
-    let mut label =
-        crate::ui_controls::FadeText::caption(label).class(cosmic::theme::Text::Default);
-    if let Some(limit) = limit {
-        label = label.limit(limit);
-    }
-    content = content.push(label);
+    content = content.push(crate::ui_controls::FadeText::control_caption(label, limit));
     if let Some(suffix) = suffix {
         content =
             content.push(design::caption(suffix).wrapping(iced::widget::text::Wrapping::None));
@@ -395,6 +388,45 @@ mod tests {
             .collect();
         assert_eq!(sizes[0], sizes[1]);
         assert_eq!(sizes[0].height, design::COMPACT_CONTROL_SIZE);
+    }
+
+    #[test]
+    fn a_task_named_tab_exposes_only_its_existing_accessible_description() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+        let task = "Review the evidence used to approve this release. ".repeat(512);
+        let description =
+            "Review the evidence used to approve this release… · Working · Codex subagent";
+        let mut tab: Element<'_, ()> = quiet_tab(
+            QuietTab {
+                label: task.as_str().into(),
+                limit: Some(24),
+                suffix: None,
+                description: description.into(),
+                selected: false,
+                id: None,
+                on_press: Some(()),
+            },
+            None,
+        );
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(tab.as_widget());
+        let node = tab.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 80.0)),
+        );
+        let accessible =
+            tab.as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let labels = accessible
+            .root()
+            .iter()
+            .chain(accessible.children())
+            .filter_map(|node| node.node().label())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, [description]);
     }
 
     use crate::ui_controls::{accessibility_probe::headless_renderer, activity_spinner};
