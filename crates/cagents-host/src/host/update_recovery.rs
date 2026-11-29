@@ -576,9 +576,10 @@ pub(super) fn restore(host: &SharedHost) -> Result<Option<recovery::RecoveryReco
     // Preserve every original pane. A paused native owner opens as recorded
     // history through the existing stop ledger; neither the crash scanner nor
     // a pane reattachment may launch its provider behind the user's back.
+    let (census, fallback_pages) = record.recovery_census()?;
     let mut paused = paused_record(
         record.source.clone(),
-        record.recovery_census()?.as_ref(),
+        census.as_ref(),
         &record.paused_chats,
         record.paused_terminals.clone(),
     )?;
@@ -589,7 +590,7 @@ pub(super) fn restore(host: &SharedHost) -> Result<Option<recovery::RecoveryReco
     {
         paused.protocol = previous.protocol;
     }
-    paused.save()?;
+    paused.save_with_page_fallbacks(&fallback_pages)?;
     // A close performed by the already-approved floor can retire its managed
     // pane in the old registry. Restore that saved presentation, never its run.
     super::model::floor::restore_presentations(Some(&record.source))?;

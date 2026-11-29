@@ -106,12 +106,18 @@ impl Record {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        self.save_with_page_fallbacks(&[])
+    }
+
+    /// Save recovery placeholders only when the ledger has no page for the
+    /// same exact source conversation.
+    pub fn save_with_page_fallbacks(&self, fallback_pages: &[TerminalId]) -> Result<(), String> {
         let directory = directory()?;
         crate::secure_file::prepare_private_directory(&directory).map_err(|e| e.to_string())?;
         let root = crate::fs_safety::Root::open(&directory).map_err(|e| e.to_string())?;
         let mut record = self.clone();
         if let Some(previous) = record_for_source(&record.source)? {
-            record.absorb(previous);
+            record.absorb(previous, fallback_pages);
         }
         if !record.source.is_complete()
             || record
@@ -126,8 +132,9 @@ impl Record {
     }
 
     /// Join evidence retained earlier for the same source, as saving does.
-    /// This record's own entries win over earlier ones for the same owner.
-    fn absorb(&mut self, previous: Record) {
+    /// This record's own entries win for each owner unless the page is a
+    /// recovery placeholder and the earlier page has the same exact source.
+    fn absorb(&mut self, previous: Record, fallback_pages: &[TerminalId]) {
         self.service_stopped |= previous.service_stopped;
         for alias in previous.aliases {
             if !self.aliases.contains(&alias) {
@@ -135,12 +142,20 @@ impl Record {
             }
         }
         for snapshot in previous.snapshots {
-            if !self
+            let current = self
                 .snapshots
-                .iter()
-                .any(|current| current.source.id == snapshot.source.id)
-            {
-                self.snapshots.push(snapshot);
+                .iter_mut()
+                .find(|current| current.source.id == snapshot.source.id);
+            match current {
+                Some(current)
+                    if fallback_pages.contains(&current.source.id)
+                        && current.source == snapshot.source
+                        && previous.chats.contains(&snapshot.source) =>
+                {
+                    *current = snapshot;
+                }
+                Some(_) => {}
+                None => self.snapshots.push(snapshot),
             }
         }
         for chat in previous.chats {
@@ -167,10 +182,13 @@ impl Record {
     /// The bytes this record needs once saved beside the evidence already
     /// retained for its source, with every transcript page empty. Saving
     /// shortens pages to fit around that evidence and never shortens it.
-    pub(crate) fn retained_identity_size(&self) -> Result<usize, String> {
+    pub(crate) fn retained_identity_size(
+        &self,
+        fallback_pages: &[TerminalId],
+    ) -> Result<usize, String> {
         let mut record = self.clone();
         if let Some(previous) = record_for_source(&record.source)? {
-            record.absorb(previous);
+            record.absorb(previous, fallback_pages);
         }
         record.identity_size()
     }

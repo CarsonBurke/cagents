@@ -1685,7 +1685,7 @@ fn fit_long_transcripts(chats: usize, page: fn(usize) -> (usize, usize)) -> usiz
     let source = preparation.authority.source.clone();
     let reviewed = preparation.authority.reviewed.clone().unwrap();
     census.fit_pages(&source, &reviewed, &[]).unwrap();
-    census.validate_capture(&source).unwrap();
+    census.validate_capture(&source, &[]).unwrap();
     preparation.authority.census = census.clone().into();
     preflight_preparation_size(&preparation.authority).unwrap();
     // Recovery saves these pages without shortening them any further.
@@ -1846,7 +1846,7 @@ fn pages_retained_by_ending_chats_leave_the_census_fit() {
         retained + encoded_size(&census, usize::MAX).unwrap() > SNAPSHOT_LIMIT,
         "the retained pages and the census exceed one budget together"
     );
-    census.validate_capture(&source).unwrap();
+    census.validate_capture(&source, &[]).unwrap();
     let fitted = census.clone();
     census.fit_pages(&source, &reviewed, &[]).unwrap();
     assert_eq!(
@@ -1901,7 +1901,7 @@ fn one_huge_entry_does_not_starve_other_pages() {
     let source = preparation.authority.source.clone();
     let reviewed = preparation.authority.reviewed.clone().unwrap();
     census.fit_pages(&source, &reviewed, &[]).unwrap();
-    census.validate_capture(&source).unwrap();
+    census.validate_capture(&source, &[]).unwrap();
     assert!(census.snapshots[0].snapshot.items.is_empty());
     assert!(census.snapshots[0].snapshot.has_earlier);
     assert!(
@@ -3430,7 +3430,8 @@ fn historical_prepared_missing_page_keeps_exact_manual_census() {
         &files.target,
     )
     .unwrap();
-    let paused_view = files.record.recovery_census().unwrap();
+    let (paused_view, fallback_pages) = files.record.recovery_census().unwrap();
+    assert_eq!(fallback_pages, [chat.id]);
     assert_eq!(paused_view.snapshots.len(), 2);
     assert_eq!(paused_view.snapshots[0], captured_page);
     let page = paused_view.snapshots[1].clone();
@@ -3453,6 +3454,81 @@ fn historical_prepared_missing_page_keeps_exact_manual_census() {
         files.record.census.snapshots = pages;
         assert!(files.record.recovery_census().is_err());
     }
+}
+
+#[test]
+fn historical_recovery_keeps_the_exact_page_already_on_disk() {
+    if rerun_with_private_data() {
+        return;
+    }
+    let root = crate::test_fixture::tempdir().unwrap();
+    let preparation = preparation(root.path());
+    let proof = preparation.authority.source.clone();
+    let (missing, mut saved_page, _, _) = scale_chat(&preparation, 0, 1, 8);
+    saved_page.title = Some("saved title ".repeat(80));
+    let (other, other_page, _, _) = scale_chat(&preparation, 1, 1, 8);
+    let (current, current_page, _, _) = scale_chat(&preparation, 2, 1, 8);
+    let mut different = other.clone();
+    different.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+
+    let mut previous = super::super::floor::Record::new(
+        proof.clone(),
+        vec![missing.clone(), different.clone(), current.clone()],
+        Vec::new(),
+    );
+    let mut pages = SnapshotCapture::default();
+    pages.push(missing.clone(), saved_page.clone()).unwrap();
+    pages
+        .push(
+            different.clone(),
+            crate::chat::Snapshot {
+                session_id: different.launch.session_id.clone(),
+                ..other_page
+            },
+        )
+        .unwrap();
+    pages
+        .push(
+            current.clone(),
+            crate::chat::Snapshot {
+                title: Some("Older page".into()),
+                ..current_page.clone()
+            },
+        )
+        .unwrap();
+    previous.snapshots = pages.finish();
+    previous.save().unwrap();
+
+    let mut captured = SnapshotCapture::default();
+    captured.push(current.clone(), current_page).unwrap();
+    let stored = Census {
+        chats: vec![missing.clone(), other.clone(), current.clone()],
+        snapshots: captured.finish(),
+        ..Default::default()
+    };
+    let (census, fallback_pages) = stored.with_historical_pages();
+    assert_eq!(fallback_pages, [missing.id, other.id]);
+    let paused = census.record(&proof);
+    assert!(
+        paused.retained_identity_size(&fallback_pages).unwrap()
+            > paused.retained_identity_size(&[]).unwrap(),
+        "the preflight budget includes the earlier page's title"
+    );
+    paused.save_with_page_fallbacks(&fallback_pages).unwrap();
+
+    let saved = super::super::floor::record_for_source(&proof)
+        .unwrap()
+        .unwrap();
+    let page = |source: &Session| {
+        saved
+            .snapshots
+            .iter()
+            .find(|page| page.source == *source)
+            .unwrap()
+    };
+    assert_eq!(page(&missing), &previous.snapshots[0]);
+    assert!(page(&other).snapshot.items.is_empty());
+    assert_eq!(page(&current), &stored.snapshots[0]);
 }
 
 fn complete_files(files: &SettledFiles) {
