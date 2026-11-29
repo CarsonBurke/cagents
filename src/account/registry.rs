@@ -1792,20 +1792,58 @@ mod tests {
 
     #[test]
     fn ordinary_account_writes_remain_readable_by_v024() {
+        // The tagged reader checks this version before authorizing a managed
+        // launch. These are its persisted fields, with the tagged defaults.
+        #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+        #[serde(default)]
+        struct ReleasedRegistry {
+            version: u32,
+            revision: u64,
+            defaults: BTreeMap<String, String>,
+            project_defaults: BTreeMap<String, BTreeMap<String, String>>,
+            system_labels: BTreeMap<String, String>,
+            #[serde(rename = "account")]
+            accounts: Vec<Registered>,
+            archived: Vec<Uuid>,
+            pending: Vec<Pending>,
+            released: Vec<Uuid>,
+        }
+
         let root = tempfile::tempdir().unwrap();
         let store = Store::at(root.path().join("registry"));
         let homes = Homes::at(root.path().join("homes"));
+        let managed = managed(Provider::Codex, "managed@example.com");
+        let read_released = || {
+            let text = fs::read_to_string(store.path()).unwrap();
+            let registry: ReleasedRegistry = toml::from_str(&text).unwrap();
+            assert!(registry.version <= 5, "v0.2.4 refuses newer registries");
+            registry
+        };
 
         store
-            .update(|registry| registry.set_default(&Account::system(Provider::Claude)))
+            .update(|registry| {
+                registry.register(managed.clone(), &[]).unwrap();
+                registry.set_default(&Account::system(Provider::Claude));
+            })
             .unwrap();
-        assert_eq!(store.load().unwrap().version, 5);
+        let released = read_released();
+        assert_eq!(released.accounts.as_slice(), std::slice::from_ref(&managed));
+        assert_eq!(released.defaults.get("claude").unwrap(), "system");
 
-        store
+        let (key, _) = store
             .create_pending(&homes, Provider::Claude, 1, || {
                 homes.create(Provider::Claude, None)
             })
             .unwrap();
+        let released = read_released();
+        assert_eq!(
+            released.pending,
+            [Pending {
+                key,
+                provider: Provider::Claude,
+                started_at: 1,
+            }]
+        );
         let mut saved = store.load().unwrap();
         assert_eq!(saved.version, 5);
 
