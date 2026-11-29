@@ -170,10 +170,13 @@ impl Column {
     /// line of dashes.
     fn shows(self, account: &AccountState) -> bool {
         let window = |kind| figures(account).and_then(|snapshot| window_of(snapshot, kind));
+        // Model pools take the room of the session and weekly columns, the
+        // periods their own allowances run over.
+        let pooled = !model_pools_of(account).is_empty();
         match self {
             Self::Plan => account.plan().is_some(),
-            Self::Session => window(account::WindowKind::Session).is_some(),
-            Self::Weekly => window(account::WindowKind::Weekly).is_some(),
+            Self::Session => pooled || window(account::WindowKind::Session).is_some(),
+            Self::Weekly => pooled || window(account::WindowKind::Weekly).is_some(),
             Self::Model => window(account::WindowKind::Scoped).is_some(),
             Self::Credits => figures(account).is_some_and(|snapshot| snapshot.credits.is_some()),
             Self::Status | Self::Updated => true,
@@ -270,34 +273,46 @@ fn layout_of(width: f32, shown: &[Column]) -> Layout {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Slot {
     Column(Column),
-    /// The usage columns of a provider that reports no usage, as one cell
-    /// that says so.
-    Unreported {
+    /// The usage columns as one cell, for a provider that reports no usage
+    /// or reports it by model pool while it has no figures: the cell says
+    /// what the dashes it replaces could not.
+    Usage {
+        width: f32,
+    },
+    /// The usage columns' room shared between model pools: the figures of
+    /// the group's `index`th pool.
+    Pool {
+        index: usize,
         width: f32,
     },
 }
 
 impl Slot {
-    fn title(self) -> &'static str {
+    /// The title over this cell, for a group whose model pools are `pools`.
+    fn title<'a>(self, pools: &[&'a str]) -> &'a str {
         match self {
             Self::Column(column) => column.title(),
-            Self::Unreported { .. } => "Usage",
+            Self::Usage { .. } => "Usage",
+            Self::Pool { index, .. } => pools.get(index).copied().unwrap_or("Usage"),
         }
     }
 
     fn width(self, layout: &Layout) -> f32 {
         match self {
             Self::Column(column) => column.width(layout.usage),
-            Self::Unreported { width } => width,
+            Self::Usage { width } | Self::Pool { width, .. } => width,
         }
     }
 }
 
-/// The cells `provider`'s lines are laid out in: the layout's columns, with
-/// the usage columns of a provider that reports no usage joined into one,
-/// so its plan and status still line up with every other provider's.
-fn slots(layout: &Layout, provider: Provider) -> Vec<Slot> {
-    if account::reports_usage_limits(provider) {
+/// The cells `provider`'s lines are laid out in, for a group whose model
+/// pools are `pools`: the layout's columns, with the usage columns of a
+/// provider that reports no usage joined into one, and those of one that
+/// reports it by model pool shared among its pools, so its plan and status
+/// still line up with every other provider's.
+fn slots(layout: &Layout, provider: Provider, pools: usize) -> Vec<Slot> {
+    let pooled = account::limits_expected(provider);
+    if account::reports_usage_limits(provider) && !pooled {
         return layout.columns.iter().copied().map(Slot::Column).collect();
     }
     let mut slots = Vec::with_capacity(layout.columns.len());
@@ -308,11 +323,34 @@ fn slots(layout: &Layout, provider: Provider) -> Vec<Slot> {
         }
         let width = column.width(layout.usage);
         match slots.last_mut() {
-            Some(Slot::Unreported { width: joined }) => *joined += COLUMN_SPACING + width,
-            _ => slots.push(Slot::Unreported { width }),
+            Some(Slot::Usage { width: joined }) => *joined += COLUMN_SPACING + width,
+            _ => slots.push(Slot::Usage { width }),
         }
     }
+    if !pooled || pools == 0 {
+        return slots;
+    }
+    // As many pools as fit at the narrowest a usage cell is drawn, sharing
+    // the room evenly; the rest are in the popover, with every window.
     slots
+        .into_iter()
+        .flat_map(|slot| match slot {
+            Slot::Usage { width } => {
+                let fit = ((width + COLUMN_SPACING) / (NARROW_USAGE_WIDTH + COLUMN_SPACING))
+                    .floor()
+                    .max(1.0) as usize;
+                let count = pools.min(fit);
+                let share = (width - COLUMN_SPACING * (count - 1) as f32) / count as f32;
+                (0..count)
+                    .map(|index| Slot::Pool {
+                        index,
+                        width: share,
+                    })
+                    .collect()
+            }
+            slot => vec![slot],
+        })
+        .collect()
 }
 
 /// An account's figures, while they are figures rather than a state such
@@ -326,9 +364,73 @@ fn figures(account: &AccountState) -> Option<&UsageSnapshot> {
     })
 }
 
-/// The tightest of an account's windows of `kind`.
+/// The tightest of an account's windows of `kind`. A model pool's windows
+/// have cells of their own, under the pool's name.
 fn window_of(snapshot: &UsageSnapshot, kind: account::WindowKind) -> Option<&UsageWindow> {
-    account::tightest(snapshot.windows.iter().filter(|window| window.kind == kind))
+    account::tightest(
+        snapshot
+            .windows
+            .iter()
+            .filter(|window| window.kind == kind && account::model_pool(window).is_none()),
+    )
+}
+
+/// The model pools an account's figures name, in the provider's order.
+fn model_pools_of(account: &AccountState) -> Vec<&str> {
+    let mut pools: Vec<&str> = Vec::new();
+    for pool in figures(account)
+        .into_iter()
+        .flat_map(|snapshot| &snapshot.windows)
+        .filter_map(account::model_pool)
+    {
+        if !pools.contains(&pool) {
+            pools.push(pool);
+        }
+    }
+    pools
+}
+
+/// The model pools any of a group's accounts names, each once: the group's
+/// columns, where its provider reports allowances by pool.
+fn model_pools(state: &State, provider: Provider) -> Vec<&str> {
+    let mut pools: Vec<&str> = Vec::new();
+    for account in state.of(provider).filter(|account| listed(state, account)) {
+        for pool in model_pools_of(account) {
+            if !pools.contains(&pool) {
+                pools.push(pool);
+            }
+        }
+    }
+    pools
+}
+
+/// Which of a group's model `pools` get a column when only `fit` do: those
+/// the group is nearest the end of, in the provider's order, so a pool
+/// running out is never the one left to the popover.
+fn tightest_pools<'s>(
+    state: &State,
+    provider: Provider,
+    mut pools: Vec<&'s str>,
+    fit: usize,
+) -> Vec<&'s str> {
+    if pools.len() <= fit {
+        return pools;
+    }
+    let used = |pool: &str| {
+        state
+            .of(provider)
+            .filter(|account| listed(state, account))
+            .filter_map(figures)
+            .flat_map(|snapshot| &snapshot.windows)
+            .filter(|window| account::model_pool(window) == Some(pool))
+            .map(|window| window.used)
+            .fold(f32::NEG_INFINITY, f32::max)
+    };
+    let mut ranked = pools.clone();
+    ranked.sort_by(|left, right| used(right).total_cmp(&used(left)));
+    ranked.truncate(fit);
+    pools.retain(|pool| ranked.contains(pool));
+    pools
 }
 
 /// How one account compares with another under `sort`, ties broken by
@@ -882,13 +984,19 @@ fn group<'a>(
         .spacing(space::S)
         .align_y(Alignment::Center);
 
+    let pools = model_pools(state, provider);
+    let fit = slots(layout, provider, pools.len())
+        .iter()
+        .filter(|slot| matches!(slot, Slot::Pool { .. }))
+        .count();
+    let pools = tightest_pools(state, provider, pools, fit);
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
     if (count > 0 || !logins.is_empty()) && !layout.stacked {
-        lines.push(column_titles(layout, provider));
+        lines.push(column_titles(layout, provider, &pools));
     }
     for account in &rows {
         lines.push(design::horizontal_rule());
-        lines.push(row(app, account, layout, project));
+        lines.push(row(app, account, layout, &pools, project));
     }
     for login in logins {
         lines.push(design::horizontal_rule());
@@ -991,12 +1099,12 @@ fn line<'a>(
     .into()
 }
 
-fn column_titles<'a>(layout: &Layout, provider: Provider) -> Element<'a, Message> {
+fn column_titles<'a>(layout: &Layout, provider: Provider, pools: &[&str]) -> Element<'a, Message> {
     line(
         design::caption("Account").into(),
-        slots(layout, provider)
+        slots(layout, provider, pools.len())
             .into_iter()
-            .map(|slot| (slot.width(layout), design::caption(slot.title()).into()))
+            .map(|slot| (slot.width(layout), slot_title(slot, pools)))
             .collect(),
         iced::widget::Space::new().into(),
         design::ROW_HEIGHT,
@@ -1026,10 +1134,52 @@ fn dash<'a>() -> Element<'a, Message> {
     design::caption("—").into()
 }
 
+/// A cell's title: a pool's name, which the provider chooses, fades where
+/// it does not fit rather than running into the next title.
+fn slot_title<'a>(slot: Slot, pools: &[&str]) -> Element<'a, Message> {
+    match slot {
+        Slot::Pool { .. } => {
+            crate::ui_controls::FadeText::caption(slot.title(pools).to_owned()).into()
+        }
+        _ => design::caption(slot.title(pools).to_owned()).into(),
+    }
+}
+
+/// A model pool's cell: the window of it with least left, and every one of
+/// its windows behind it.
+fn pool_cell<'a>(
+    pool: &str,
+    snapshot: Option<&UsageSnapshot>,
+    now: Millis,
+    account: &AccountState,
+    mode: AccountUsageDisplay,
+) -> Element<'a, Message> {
+    let windows: Vec<&UsageWindow> = snapshot
+        .into_iter()
+        .flat_map(|snapshot| &snapshot.windows)
+        .filter(|window| account::model_pool(window) == Some(pool))
+        .collect();
+    let Some(lead) = account::tightest(windows.iter().copied()) else {
+        return dash();
+    };
+    let now_seconds = unix_seconds(now);
+    let tip = windows
+        .iter()
+        .fold(RichTip::new(pool.to_owned()), |tip, window| {
+            let named = UsageWindow {
+                label: account::window_name(window).to_owned(),
+                ..(*window).clone()
+            };
+            tip.row(super::window_row(&named, mode, now_seconds))
+        });
+    crate::interaction::tooltip(usage_cell(Some(lead), now, account, mode), tip)
+}
+
 fn row<'a>(
     app: &'a Cagents,
     account: &'a AccountState,
     layout: &Layout,
+    pools: &[&str],
     project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
 ) -> Element<'a, Message> {
     let state = &app.account_ui;
@@ -1037,12 +1187,27 @@ fn row<'a>(
     let snapshot = figures(account);
     let stale =
         account.failure.is_some() || snapshot.is_some_and(|snapshot| is_stale(snapshot, now));
-    let cells = slots(layout, account.account.provider)
+    let unread = snapshot.and_then(|snapshot| unread_limits(account.account.provider, snapshot));
+    let cells = slots(layout, account.account.provider, pools.len())
         .into_iter()
         .map(|slot| {
             let column = match slot {
                 Slot::Column(column) => column,
-                Slot::Unreported { .. } => {
+                Slot::Pool { index, .. } => {
+                    let cell = pools.get(index).map_or_else(dash, |pool| {
+                        pool_cell(pool, snapshot, now, account, app.settings.account_usage_display)
+                    });
+                    return (slot, (slot.width(layout), cell));
+                }
+                // Why there are no figures is said in full beneath the row.
+                Slot::Usage { .. } if unread.is_some() => {
+                    let cell = crate::ui_controls::FadeText::caption("Unavailable").into();
+                    return (slot, (slot.width(layout), cell));
+                }
+                Slot::Usage { .. } if account::reports_usage_limits(account.account.provider) => {
+                    return (slot, (slot.width(layout), dash()));
+                }
+                Slot::Usage { .. } => {
                     // Under the "Usage" title, this says what the five
                     // dashes it replaces could not.
                     let cell = crate::interaction::tooltip(
@@ -1123,6 +1288,7 @@ fn row<'a>(
         stacked_row(
             account_cell(app, account, project),
             cells,
+            pools,
             actions(app, account, now, project),
         )
     } else {
@@ -1141,6 +1307,13 @@ fn row<'a>(
     let mut details: Vec<Element<'a, Message>> = Vec::new();
     if let Some(resets) = app.usage_reset_controls(account) {
         details.push(resets.on_surface("accounts").view());
+    }
+    if let Some(reason) = unread {
+        details.push(
+            design::caption(reason)
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .into(),
+        );
     }
     // The group explains a missing CLI once, with the way to install it.
     if let Some(reason) = failure_caption(account, now)
@@ -1177,10 +1350,11 @@ fn row<'a>(
 fn stacked_row<'a>(
     account: Element<'a, Message>,
     cells: Vec<(Slot, (f32, Element<'a, Message>))>,
+    pools: &[&str],
     actions: Element<'a, Message>,
 ) -> Element<'a, Message> {
     let figures = cells.into_iter().map(|(slot, (_, cell))| {
-        widget::column::with_children(vec![design::caption(slot.title()).into(), cell])
+        widget::column::with_children(vec![slot_title(slot, pools), cell])
             .spacing(space::XS)
             .width(Length::Fill)
             .into()
@@ -1820,7 +1994,7 @@ pub(in crate::app) mod tests {
     #[test]
     fn a_provider_that_reports_no_usage_has_one_usage_cell_in_line_with_the_rest() {
         let layout = layout(1_400.0);
-        let claude = slots(&layout, Provider::Claude);
+        let claude = slots(&layout, Provider::Claude, 0);
         assert_eq!(
             claude,
             layout
@@ -1830,18 +2004,23 @@ pub(in crate::app) mod tests {
                 .map(Slot::Column)
                 .collect::<Vec<_>>()
         );
+        let usage = Column::USAGE
+            .iter()
+            .map(|column| column.width(layout.usage))
+            .sum::<f32>()
+            + COLUMN_SPACING * (Column::USAGE.len() - 1) as f32;
+        let total = |slots: &[Slot]| {
+            slots.iter().map(|slot| slot.width(&layout)).sum::<f32>()
+                + COLUMN_SPACING * slots.len() as f32
+        };
+        // Muse reports none; Antigravity, until its pools have figures.
         for provider in [Provider::Antigravity, Provider::Muse] {
-            let joined = slots(&layout, provider);
-            let usage = Column::USAGE
-                .iter()
-                .map(|column| column.width(layout.usage))
-                .sum::<f32>()
-                + COLUMN_SPACING * (Column::USAGE.len() - 1) as f32;
+            let joined = slots(&layout, provider, 0);
             assert_eq!(
                 joined,
                 [
                     Slot::Column(Column::Plan),
-                    Slot::Unreported { width: usage },
+                    Slot::Usage { width: usage },
                     Slot::Column(Column::Status),
                     Slot::Column(Column::Updated),
                 ],
@@ -1849,18 +2028,115 @@ pub(in crate::app) mod tests {
             );
             // The same total width as Claude's cells, so Status and Updated
             // sit under the same titles in every group.
-            let total = |slots: &[Slot]| {
-                slots.iter().map(|slot| slot.width(&layout)).sum::<f32>()
-                    + COLUMN_SPACING * slots.len() as f32
-            };
             assert_eq!(total(&joined), total(&claude), "{provider:?}");
         }
+        // Antigravity's pools share that room, a cell each.
+        let pooled = slots(&layout, Provider::Antigravity, 2);
+        let share = (usage - COLUMN_SPACING) / 2.0;
+        assert_eq!(
+            pooled,
+            [
+                Slot::Column(Column::Plan),
+                Slot::Pool {
+                    index: 0,
+                    width: share
+                },
+                Slot::Pool {
+                    index: 1,
+                    width: share
+                },
+                Slot::Column(Column::Status),
+                Slot::Column(Column::Updated),
+            ]
+        );
+        assert!((total(&pooled) - total(&claude)).abs() < 0.01);
+        assert_eq!(
+            pooled[1].title(&["Gemini Models", "Claude and GPT models"]),
+            "Gemini Models"
+        );
+        // Muse's cell stays one cell whatever it is given.
+        assert_eq!(slots(&layout, Provider::Muse, 2).len(), 4);
+        // A pool too many for the room is left to the popover.
+        let narrow = layout_of(520.0, &Column::ORDER);
+        let fitted = slots(&narrow, Provider::Antigravity, 3);
+        assert_eq!(
+            fitted
+                .iter()
+                .filter(|slot| matches!(slot, Slot::Pool { .. }))
+                .count(),
+            2
+        );
+        assert!(
+            fitted
+                .iter()
+                .all(|slot| slot.width(&narrow) >= NARROW_USAGE_WIDTH)
+        );
         // With no usage column left there is no usage cell either.
         let bare = layout_of(1_400.0, &[Column::Plan, Column::Status]);
         assert_eq!(
-            slots(&bare, Provider::Muse),
+            slots(&bare, Provider::Muse, 0),
             [Slot::Column(Column::Plan), Slot::Column(Column::Status)]
         );
+        assert_eq!(
+            slots(&bare, Provider::Antigravity, 2),
+            [Slot::Column(Column::Plan), Slot::Column(Column::Status)]
+        );
+    }
+
+    #[test]
+    fn model_pools_take_the_session_and_weekly_columns_and_head_their_own() {
+        let mut agy = account_with(Provider::Antigravity, 1, Some((0.86, 500)));
+        let snapshot = agy.snapshot.as_mut().unwrap();
+        let pooled = |pool: &str, period: &str, used: f32| UsageWindow {
+            key: format!("agy:{pool}:{period}"),
+            kind: account::WindowKind::Scoped,
+            label: format!("{pool} · {period}"),
+            used,
+            resets_at: None,
+            span_secs: None,
+            binding: false,
+        };
+        snapshot.windows = vec![
+            pooled("Gemini Models", "5-hour", 0.35),
+            pooled("Gemini Models", "Weekly", 0.19),
+            pooled("Claude and GPT models", "5-hour", 0.86),
+        ];
+        snapshot.status = UsageStatus::Warning;
+        let state = State {
+            accounts: vec![agy],
+            ..State::default()
+        };
+        assert_eq!(
+            model_pools(&state, Provider::Antigravity),
+            ["Gemini Models", "Claude and GPT models"]
+        );
+        // No "Model weekly" column of a pool's figures: they are the
+        // pools' own, under their names.
+        assert_eq!(
+            shown_columns(&state, &[Provider::Antigravity]),
+            [
+                Column::Session,
+                Column::Weekly,
+                Column::Status,
+                Column::Updated
+            ]
+        );
+        // Where only one pool fits, it is the one running out.
+        assert_eq!(
+            tightest_pools(
+                &state,
+                Provider::Antigravity,
+                model_pools(&state, Provider::Antigravity),
+                1
+            ),
+            ["Claude and GPT models"]
+        );
+        let account = &state.accounts[0];
+        // A warning from the other pool is not Gemini's.
+        let gemini = &account.snapshot.as_ref().unwrap().windows[0];
+        assert_eq!(account.usage_tone(gemini, 1_000), ChipTone::Current);
+        let tight = &account.snapshot.as_ref().unwrap().windows[2];
+        assert_eq!(account.usage_tone(tight, 1_000), ChipTone::Low);
     }
 
     #[test]
@@ -2234,6 +2510,7 @@ pub(in crate::app) mod tests {
                 app,
                 app.account_ui.account(id).unwrap(),
                 &layout(width),
+                &[],
                 None,
             );
             let mut tree = Tree::new(element.as_widget());
@@ -2425,6 +2702,131 @@ pub(in crate::app) mod tests {
                 .iter()
                 .any(|(text, _)| text.contains("last known usage"))
         );
+    }
+
+    /// What a row reads, laid out at `width`: each text it draws.
+    fn row_texts(app: &Cagents, id: &AccountId, width: f32) -> Vec<String> {
+        use iced::advanced::{
+            Layout as WidgetLayout, layout,
+            widget::{Operation, Tree},
+        };
+
+        #[derive(Default)]
+        struct Texts(Vec<String>);
+        impl Operation for Texts {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let renderer = crate::app::tests::headless_renderer();
+        let state = &app.account_ui;
+        let account = state.account(id).unwrap();
+        let pools = model_pools(state, account.account.provider);
+        let layout = layout_of(width, &shown_columns(state, &[account.account.provider]));
+        let mut element: Element<'_, Message> = widget::column::with_children(vec![
+            column_titles(&layout, account.account.provider, &pools),
+            row(app, account, &layout, &pools, None),
+        ])
+        .into();
+        let mut tree = Tree::new(element.as_widget());
+        let available = width.min(MAX_WIDTH) - 2.0 * GUTTER;
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(available, 900.0)),
+        );
+        let mut texts = Texts::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, WidgetLayout::new(&node), &renderer, &mut texts);
+        texts.0
+    }
+
+    #[test]
+    fn an_antigravity_row_shows_each_model_pool_or_why_it_has_none() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let id = app
+            .account_ui
+            .add_managed_fixture(Provider::Antigravity, 3906);
+        let now = app.account_ui.now_ms;
+        let now_seconds = unix_seconds(now);
+        let pooled = |pool: &str, period: &str, used: f32, reset_in: i64| UsageWindow {
+            key: format!("agy:{pool}:{period}"),
+            kind: account::WindowKind::Scoped,
+            label: format!("{pool} · {period}"),
+            used,
+            resets_at: Some(now_seconds + reset_in),
+            span_secs: None,
+            binding: false,
+        };
+        let answer = |app: &mut crate::app::Cagents, snapshot: UsageSnapshot| {
+            let now = app.account_ui.now_ms;
+            let (owner, ticket) = app
+                .account_ui
+                .begin_probe_for_test(&id, Trigger::Focus, now);
+            drop(app.update(Message::AccountUi(Action::Probed {
+                owner,
+                id: id.clone(),
+                ticket,
+                outcome: Outcome::Answered {
+                    identity: None,
+                    catalog: None,
+                    snapshot: Box::new(snapshot),
+                },
+            })));
+        };
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Warning, "", now);
+        snapshot.detail = None;
+        snapshot.windows = vec![
+            pooled("Gemini Models", "5-hour", 0.35, 2 * 3600),
+            pooled("Gemini Models", "Weekly", 0.19, 4 * 86_400),
+            pooled("Claude and GPT models", "5-hour", 0.86, 3 * 3600),
+            pooled("Claude and GPT models", "Weekly", 0.58, 5 * 86_400),
+        ];
+        answer(&mut app, snapshot);
+        for width in [1_400.0, 520.0, 360.0] {
+            let texts = row_texts(&app, &id, width);
+            // Each pool under its own name, at the window it has least of.
+            for text in [
+                "Gemini Models",
+                "Claude and GPT models",
+                "65% left",
+                "14% left",
+            ] {
+                assert!(
+                    texts.iter().any(|shown| shown == text),
+                    "{width}: {texts:?}"
+                );
+            }
+            assert!(
+                !texts
+                    .iter()
+                    .any(|shown| shown == "Not reported" || shown == "Model weekly"),
+                "{width}: {texts:?}"
+            );
+        }
+
+        let reason = "Antigravity took too long to report its usage limits.";
+        answer(
+            &mut app,
+            UsageSnapshot::state(UsageStatus::Ok, reason, now + 1),
+        );
+        for width in [1_400.0, 520.0, 360.0] {
+            let texts = row_texts(&app, &id, width);
+            assert!(
+                texts.iter().any(|shown| shown == reason),
+                "{width}: {texts:?}"
+            );
+        }
+        // Signed in all the same, so it can still be used.
+        let wide = row_texts(&app, &id, 1_400.0);
+        assert!(wide.iter().any(|shown| shown == "Available"), "{wide:?}");
+        // With no figures anywhere there are no usage columns: the line
+        // beneath says why.
+        assert!(!wide.iter().any(|shown| shown == "Usage"), "{wide:?}");
     }
 
     #[test]

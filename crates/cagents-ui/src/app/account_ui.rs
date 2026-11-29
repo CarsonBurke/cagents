@@ -1509,7 +1509,16 @@ impl AccountState {
                         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
                     ) =>
             {
-                ChipTone::of_usage(snapshot.status, window.used)
+                // A warning from elsewhere is not this model's: its own
+                // allowance stands apart, and its figure speaks for it.
+                let status = if snapshot.status == UsageStatus::Warning
+                    && window.kind == account::WindowKind::Scoped
+                {
+                    UsageStatus::Ok
+                } else {
+                    snapshot.status
+                };
+                ChipTone::of_usage(status, window.used)
             }
             _ => ChipTone::Stale,
         }
@@ -2091,6 +2100,37 @@ fn headline_window(snapshot: &UsageSnapshot) -> Option<&UsageWindow> {
     )
 }
 
+/// Why a working account of a provider that always reports limits has none
+/// to show, as a sentence for the reader: its last check confirmed the
+/// sign-in, plan and models, but could not read what is left.
+fn unread_limits(provider: Provider, snapshot: &UsageSnapshot) -> Option<String> {
+    if !account::limits_expected(provider)
+        || !snapshot.windows.is_empty()
+        || !matches!(
+            snapshot.status,
+            UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
+        )
+    {
+        return None;
+    }
+    let name = provider.label();
+    Some(match snapshot.detail.as_deref().map(str::trim) {
+        // Saved before cagents read Antigravity's quota, by a check that
+        // did not ask for it.
+        Some(detail) if detail == format!("{name} does not report usage limits") => {
+            format!("{name}'s usage limits haven't been checked yet.")
+        }
+        Some(detail) if !detail.is_empty() => {
+            let mut detail = detail.to_owned();
+            if !detail.ends_with(['.', '!', '?']) {
+                detail.push('.');
+            }
+            detail
+        }
+        _ => format!("{name} didn't return any usage limits for this account."),
+    })
+}
+
 /// The status-bar row `window` is saved as: `window:` and its key, under the
 /// name that outlasts the provider's renames of it.
 fn preview_window_key(provider: Provider, window: &UsageWindow) -> String {
@@ -2123,6 +2163,20 @@ fn preview_row_name(row: &str) -> String {
         return "Extra usage".into();
     }
     let key = row.strip_prefix("window:").unwrap_or(row);
+    // Antigravity keys a window by its model pool and its own bucket id.
+    if let Some((pool, bucket)) = key
+        .strip_prefix("agy:")
+        .and_then(|rest| rest.rsplit_once(':'))
+    {
+        let period = if bucket.ends_with("5h") {
+            "5-hour".into()
+        } else if bucket.ends_with("weekly") {
+            "Weekly".into()
+        } else {
+            account::humanize(bucket)
+        };
+        return format!("{pool} · {period}");
+    }
     match key.split_once(':') {
         _ if key == "session" => "Session".into(),
         _ if key == "weekly_all" => "Weekly".into(),
@@ -2147,7 +2201,10 @@ fn preview_chips(
     if !matches!(
         snapshot.status,
         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-    ) {
+    ) || unread_limits(account.account.provider, snapshot).is_some()
+    {
+        // Nothing was read, so no saved row can be shown or called missing:
+        // the chip says why there are no figures.
         return vec![chip(account, name, now, mode)];
     }
     let provider = account.account.provider;
@@ -2213,7 +2270,7 @@ fn preview_chips(
     // A selection the account no longer reports - a limit the provider
     // dropped or renamed - leaves its headline in the bar rather than none.
     if chips.is_empty() {
-        let mut summary = chip(account, name, now, mode);
+        let mut summary = chip_with_window(account, name, now, headline_window, mode);
         if let Some(window) = headline_window(snapshot) {
             summary.text = format!("{}: {}", window.label, summary.text);
         }
@@ -2228,7 +2285,18 @@ fn preview_chips(
 }
 
 fn chip(account: &AccountState, name: &str, now: Millis, mode: AccountUsageDisplay) -> Chip {
-    chip_with_window(account, name, now, headline_window, mode)
+    let mut summary = chip_with_window(account, name, now, headline_window, mode);
+    // An account-wide figure needs no name. One model's allowance leads only
+    // where the account has nothing else, as Antigravity's pools are, and
+    // then which models it is for is half of what it says.
+    if summary.usage_fraction.is_some()
+        && let Some(window) = account
+            .headline()
+            .filter(|window| window.kind == account::WindowKind::Scoped)
+    {
+        summary.text = format!("{}: {}", window.label, summary.text);
+    }
+    summary
 }
 
 /// Account choices compare the same weekly allowance, regardless of which
@@ -2254,7 +2322,7 @@ fn chip_with_window(
         return match &account.failure {
             // Whether an ACP agent is signed in is not known, which its
             // popover offers to settle with Sign in.
-            Some(failure) if !account::reports_usage_limits(account.account.provider) => Chip {
+            Some(failure) if account.account.provider.speaks_acp() => Chip {
                 text: "Check failed".into(),
                 usage_fraction: None,
                 tone: ChipTone::Stale,
@@ -2332,6 +2400,15 @@ fn chip_with_window(
         }
         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited => {
             let Some(window) = window_of(snapshot) else {
+                if let Some(reason) = unread_limits(account.account.provider, snapshot) {
+                    return Chip {
+                        text: "Limits unavailable".into(),
+                        usage_fraction: None,
+                        tone: ChipTone::Stale,
+                        essential: false,
+                        tooltip: RichTip::new(name.to_owned()).note(reason),
+                    };
+                }
                 return if account::reports_usage_limits(account.account.provider) {
                     Chip {
                         text: "No limits".into(),
@@ -2379,12 +2456,23 @@ fn chip_with_window(
                 } else {
                     lead
                 });
-            // A model's own allowance binding is worth knowing, but it is not
-            // what the account as a whole has left.
-            if let Some(scoped) = snapshot
+            if window.kind == account::WindowKind::Scoped {
+                // Model allowances lead only where there is nothing
+                // account-wide, so every other model's is listed with it:
+                // the one with least left may not be the one in use.
+                for other in snapshot
+                    .windows
+                    .iter()
+                    .filter(|other| other.key != window.key)
+                {
+                    tooltip = tooltip.row(window_row(other, mode, now_seconds));
+                }
+            } else if let Some(scoped) = snapshot
                 .binding_window()
                 .filter(|binding| binding.key != window.key)
             {
+                // A model's own allowance binding is worth knowing, but it is
+                // not what the account as a whole has left.
                 tooltip = tooltip.row(window_row(scoped, mode, now_seconds));
             }
             if snapshot.status == UsageStatus::Limited {
@@ -7536,24 +7624,32 @@ impl Cagents {
                         )
                     }));
                     if snapshot.windows.is_empty() {
-                        rows.push(if account::reports_usage_limits(account.account.provider) {
-                            design::caption("No usage limits are reported for this account.").into()
-                        } else {
-                            // It has limits all the same; what is known is
-                            // what its own check said, such as a login with
-                            // no allowance at all.
-                            let limited = snapshot.status == UsageStatus::Limited;
-                            design::caption(snapshot.detail.clone().unwrap_or_else(|| {
-                                format!("{} does not report its usage limits.", account.name())
-                            }))
-                            .class(if limited {
-                                cosmic::theme::Text::Custom(design::warning_text)
+                        rows.push(
+                            if let Some(reason) = unread_limits(account.account.provider, snapshot)
+                            {
+                                design::caption(reason)
+                                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                                    .into()
+                            } else if account::reports_usage_limits(account.account.provider) {
+                                design::caption("No usage limits are reported for this account.")
+                                    .into()
                             } else {
-                                cosmic::theme::Text::Default
-                            })
-                            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                            .into()
-                        });
+                                // It has limits all the same; what is known is
+                                // what its own check said, such as a login with
+                                // no allowance at all.
+                                let limited = snapshot.status == UsageStatus::Limited;
+                                design::caption(snapshot.detail.clone().unwrap_or_else(|| {
+                                    format!("{} does not report its usage limits.", account.name())
+                                }))
+                                .class(if limited {
+                                    cosmic::theme::Text::Custom(design::warning_text)
+                                } else {
+                                    cosmic::theme::Text::Default
+                                })
+                                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                                .into()
+                            },
+                        );
                     }
                     if let Some(credits) = &snapshot.credits {
                         rows.push(
@@ -9551,21 +9647,27 @@ mod tests {
 
 #[cfg(test)]
 mod app_tests {
-    /// Antigravity's probe answers a working sign-in with its plan and no
-    /// limits. That system login is listed, with its plan, and its chip says
-    /// it reports no limits; signed out, it asks for sign-in again.
+    /// Antigravity's probe answers a working sign-in with its plan and each
+    /// model pool's quota. That system login is listed, with its plan; its
+    /// chip names the pool with least left, and says why when the quota
+    /// could not be read. Signed out, it asks for sign-in again.
     #[test]
-    fn a_signed_in_antigravity_login_is_listed_with_its_plan_and_unreported_limits() {
+    fn a_signed_in_antigravity_login_shows_its_model_pools_or_why_it_cannot() {
+        const TIMED_OUT: &str = "Antigravity took too long to report its usage limits.";
         let mut app = context_inspector_test_app(false);
         let provider = Provider::Antigravity;
         let id = Account::system(provider).id();
         app.account_ui.installed.insert(provider, true);
         assert!(!table::row_ids_for_test(&app.account_ui, provider).contains(&id));
-        let answer = |app: &mut Cagents, status, plan: Option<&str>| {
+        let answer = |app: &mut Cagents, status, plan: Option<&str>, windows: Vec<UsageWindow>| {
             let now = app.account_ui.now_ms;
             let (owner, ticket) = admit_actual_ticket(app, &id, now);
-            let mut snapshot = UsageSnapshot::state(status, "probed", now);
+            let mut snapshot = UsageSnapshot::state(status, TIMED_OUT, now);
             snapshot.plan_display_name = plan.map(str::to_owned);
+            if !windows.is_empty() {
+                snapshot.detail = None;
+            }
+            snapshot.windows = windows;
             drop(app.update(Message::AccountUi(Action::Probed {
                 owner,
                 id: id.clone(),
@@ -9581,20 +9683,124 @@ mod app_tests {
             })));
             app.account_ui.now_ms = now + schedule::MANUAL_DEBOUNCE + 1;
         };
-        answer(&mut app, UsageStatus::Ok, Some("Google AI Pro"));
+        let shown = |app: &Cagents| {
+            chip(
+                app.account_ui.account(&id).unwrap(),
+                "Antigravity",
+                app.account_ui.now_ms,
+                AccountUsageDisplay::Left,
+            )
+        };
+
+        answer(&mut app, UsageStatus::Ok, Some("Google AI Pro"), Vec::new());
         assert!(table::row_ids_for_test(&app.account_ui, provider).contains(&id));
         let state = app.account_ui.account(&id).unwrap();
         let snapshot = state.snapshot.as_ref().unwrap();
         assert_eq!(snapshot.plan_display_name.as_deref(), Some("Google AI Pro"));
-        let shown = chip(
-            state,
+        let unread = shown(&app);
+        assert_eq!(unread.text, "Limits unavailable");
+        assert_eq!(unread.usage_fraction, None);
+        assert_eq!(unread.tone, ChipTone::Stale);
+        assert!(
+            unread.tooltip.plain().contains(TIMED_OUT),
+            "{}",
+            unread.tooltip.plain()
+        );
+        assert_eq!(
+            unread_limits(provider, snapshot).as_deref(),
+            Some(TIMED_OUT)
+        );
+        // Claude and Codex logins can have no limits at all, and say so.
+        assert_eq!(unread_limits(Provider::Claude, snapshot), None);
+        // A status-bar pick of pools saved earlier says why there are none,
+        // not that each pick went unreported.
+        let picked = vec![
+            "window:agy:Gemini Models:gemini-5h".to_owned(),
+            "window:agy:Claude and GPT models:3p-weekly".to_owned(),
+        ];
+        let previews = preview_chips(
+            app.account_ui.account(&id).unwrap(),
             "Antigravity",
             app.account_ui.now_ms,
-            Default::default(),
+            Some(&picked),
+            AccountUsageDisplay::Left,
         );
-        assert_eq!(shown.text, "Limits not reported");
-        answer(&mut app, UsageStatus::NeedsLogin, None);
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[0].text, "Limits unavailable");
+        assert!(!previews[0].tooltip.plain().contains("not reported"));
+        assert_eq!(
+            picked
+                .iter()
+                .map(|row| preview_row_name(row))
+                .collect::<Vec<_>>(),
+            ["Gemini Models · 5-hour", "Claude and GPT models · Weekly"]
+        );
+
+        let now_seconds = unix_seconds(app.account_ui.now_ms);
+        let pooled = |pool: &str, period: &str, used: f32, reset_in: i64| UsageWindow {
+            key: format!("agy:{pool}:{period}"),
+            kind: account::WindowKind::Scoped,
+            label: format!("{pool} · {period}"),
+            used,
+            resets_at: Some(now_seconds + reset_in),
+            span_secs: None,
+            binding: false,
+        };
+        answer(
+            &mut app,
+            UsageStatus::Warning,
+            Some("Google AI Pro"),
+            vec![
+                pooled("Gemini Models", "5-hour", 0.35, 2 * 3600),
+                pooled("Gemini Models", "Weekly", 0.19, 4 * 86_400),
+                pooled("Claude and GPT models", "5-hour", 0.86, 3 * 3600),
+                pooled("Claude and GPT models", "Weekly", 0.58, 5 * 86_400),
+            ],
+        );
+        let quota = shown(&app);
+        assert!(
+            quota
+                .text
+                .starts_with("Claude and GPT models · 5-hour: 14% left · "),
+            "{}",
+            quota.text
+        );
+        assert_eq!(quota.tone, ChipTone::Low);
+        // Every pool's windows are behind it, with what is left of each.
+        let tip = quota.tooltip.plain();
+        for row in [
+            "Gemini Models · 5-hour",
+            "Gemini Models · Weekly",
+            "Claude and GPT models · Weekly",
+        ] {
+            assert!(tip.contains(row), "{tip}");
+        }
+        assert!(!tip.contains("Limits"), "{tip}");
+
+        answer(&mut app, UsageStatus::NeedsLogin, None, Vec::new());
         assert_eq!(app.account_ui.provider_status(provider), "Sign in again");
+    }
+
+    /// A check saved before cagents read Antigravity's quota does not
+    /// claim Antigravity cannot report one.
+    #[test]
+    fn a_saved_check_from_before_quota_says_it_is_not_checked_yet() {
+        let mut snapshot = UsageSnapshot::state(
+            UsageStatus::Ok,
+            "Antigravity does not report usage limits",
+            1,
+        );
+        assert_eq!(
+            unread_limits(Provider::Antigravity, &snapshot).as_deref(),
+            Some("Antigravity's usage limits haven't been checked yet.")
+        );
+        snapshot.detail = None;
+        assert_eq!(
+            unread_limits(Provider::Antigravity, &snapshot).as_deref(),
+            Some("Antigravity didn't return any usage limits for this account.")
+        );
+        snapshot.status = UsageStatus::NeedsLogin;
+        assert_eq!(unread_limits(Provider::Antigravity, &snapshot), None);
     }
 
     #[test]

@@ -734,9 +734,8 @@ impl State {
         (!episode.is_empty()).then_some(episode)
     }
 
-    /// The current incidents a provider that reports no usage limits tells
-    /// the account's chip about: a sign-in it needs, or an allowance the
-    /// login lacks.
+    /// The current incidents an ACP provider tells the account's chip
+    /// about: a sign-in it needs, or an allowance the login lacks.
     fn active_account_attention(&self) -> Option<LimitEpisode> {
         let episode = self
             .incidents
@@ -1422,8 +1421,7 @@ impl Runtime {
 
     /// Asks for the account to be read again when the conversation newly
     /// reports something the account's chip should show: a usage limit, or
-    /// for a provider that reports no usage, a sign-in it needs or an
-    /// allowance it lacks.
+    /// for an ACP provider, a sign-in it needs or an allowance it lacks.
     pub(super) fn observe_visible_limit(&mut self) {
         if !self.visible.load(Ordering::Relaxed) {
             return;
@@ -1432,7 +1430,21 @@ impl Runtime {
         let episode = if matches!(provider, Provider::Claude | Provider::Codex) {
             self.failure_ui.active_limit_episode()
         } else if provider.speaks_acp() {
-            self.failure_ui.active_account_attention()
+            let attention = self.failure_ui.active_account_attention();
+            // Antigravity's chip reads its quota too, which a reached limit
+            // has just changed.
+            if crate::account::limits_expected(provider) {
+                let episode: LimitEpisode = self
+                    .failure_ui
+                    .active_limit_episode()
+                    .into_iter()
+                    .chain(attention)
+                    .flatten()
+                    .collect();
+                (!episode.is_empty()).then_some(episode)
+            } else {
+                attention
+            }
         } else {
             return;
         };
