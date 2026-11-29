@@ -12,7 +12,7 @@ use crate::chat::protocol::SetupError;
 use crate::{
     account::{
         Account,
-        registry::{Registry, Store},
+        registry::{ArchiveState, Registry, Store},
     },
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
@@ -306,7 +306,7 @@ pub(crate) struct Reservation {
     accounts: Vec<Account>,
     create: Option<(crate::agent::Provider, uuid::Uuid)>,
     store: Store,
-    hidden_for_sign_out: Mutex<Option<uuid::Uuid>>,
+    sign_out_pending: Mutex<Option<uuid::Uuid>>,
     /// How long each step asks again for an account-list lock another
     /// process holds. See [`crate::account::registry::patiently`].
     patience: std::time::Duration,
@@ -316,8 +316,7 @@ pub(crate) struct Reservation {
         uuid::Uuid,
         Option<crate::account::registry::Registered>,
         Option<crate::account::registry::Pending>,
-        bool,
-        bool,
+        Option<ArchiveState>,
     )>,
 }
 impl Drop for Reservation {
@@ -432,8 +431,7 @@ impl Reservation {
                         .iter()
                         .find(|pending| pending.key == key)
                         .cloned(),
-                    registry.is_archived(key),
-                    registry.is_signed_out(key),
+                    registry.archive_state(key),
                 )
             })
             .collect();
@@ -490,7 +488,7 @@ impl Reservation {
             create: None,
             registered,
             store,
-            hidden_for_sign_out: Default::default(),
+            sign_out_pending: Default::default(),
             patience,
         };
         // No effects have happened. Refuse any filesystem/registration change
@@ -994,15 +992,19 @@ impl Reservation {
         for home in &current.homes {
             home.verify()?;
         }
-        let hidden_for_sign_out = *self
-            .hidden_for_sign_out
+        let sign_out_pending = *self
+            .sign_out_pending
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        for (key, account, pending, archived, signed_out) in &self.registered {
+        for (key, account, pending, archive) in &self.registered {
+            let expected_archive = if sign_out_pending == Some(*key) {
+                Some(ArchiveState::SignOutPending)
+            } else {
+                *archive
+            };
             if registry.find(*key) != account.as_ref()
                 || registry.pending().iter().find(|value| value.key == *key) != pending.as_ref()
-                || registry.is_archived(*key) != (*archived || hidden_for_sign_out == Some(*key))
-                || registry.is_signed_out(*key) != *signed_out
+                || registry.archive_state(*key) != expected_archive
             {
                 return Err(
                     "The affected account registration changed; reload accounts before retrying"
@@ -1048,16 +1050,16 @@ impl crate::account::remote::Reservation for Reservation {
         Reservation::patiently(self, attempt)
     }
 
-    fn hide_before_sign_out(
+    fn record_sign_out_pending(
         &self,
         store: &Store,
         key: uuid::Uuid,
     ) -> Result<(), crate::account::remote::LifecycleError> {
         self.commit(|| {
-            store.try_update_reserved(self, |registry| registry.hide_before_sign_out(key))
+            store.try_update_reserved(self, |registry| registry.record_sign_out_pending(key))
         })?;
         *self
-            .hidden_for_sign_out
+            .sign_out_pending
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(key);
         Ok(())

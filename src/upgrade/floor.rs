@@ -240,10 +240,43 @@ impl Ledger {
             .find(|source| source.id == id)
     }
 
+    /// Locate stopped evidence for display or routing. Execution and attachment
+    /// use `resolve_resume_source` so projections cannot choose an owner.
     pub fn resume_source<'a>(&'a self, session: &'a Session) -> Option<&'a Session> {
-        // Prefer the exact issued descriptor when the same allocation has
-        // survived more than one source epoch. Directory enumeration order
-        // must not choose an older snapshot for a newer stopped reader.
+        self.issued_resume_source(session)
+            .or_else(|| self.history_projection_sources(session).next())
+            .or_else(|| self.stopped_service_source(session))
+    }
+
+    /// Resolve a stopped source for attachment or execution. An issued source
+    /// takes precedence over a display projection, which can omit ownership.
+    #[cfg(feature = "host")]
+    pub fn resolve_resume_source<'a>(
+        &'a self,
+        session: &'a Session,
+        mounted_source: impl FnOnce() -> Option<Session>,
+    ) -> Result<Option<&'a Session>, &'static str> {
+        if let Some(source) = self.issued_resume_source(session) {
+            return Ok(Some(source));
+        }
+        let mut projections = self.history_projection_sources(session);
+        let Some(first) = projections.next() else {
+            return Ok(self.stopped_service_source(session));
+        };
+        if let Some(mounted) = mounted_source() {
+            return std::iter::once(first)
+                .chain(projections)
+                .find(|source| **source == mounted)
+                .map(Some)
+                .ok_or("The saved source of this paused history has changed");
+        }
+        if projections.any(|source| source != first) {
+            return Err("More than one stopped update source matches this paused history");
+        }
+        Ok(Some(first))
+    }
+
+    fn issued_resume_source<'a>(&'a self, session: &Session) -> Option<&'a Session> {
         self.records
             .iter()
             .flat_map(|record| &record.chats)
@@ -265,20 +298,25 @@ impl Ledger {
                         .find(|source| record.earlier_form(source, session))
                 })
             })
-            .or_else(|| {
-                self.records
-                    .iter()
-                    .flat_map(|record| &record.chats)
-                    .find(|source| Self::is_history_replacement(source, session))
+    }
+
+    fn history_projection_sources<'a>(
+        &'a self,
+        session: &'a Session,
+    ) -> impl Iterator<Item = &'a Session> {
+        self.records
+            .iter()
+            .flat_map(|record| &record.chats)
+            .filter(move |source| {
+                source.id == session.id && Self::is_history_replacement(source, session)
             })
-            .or_else(|| {
-                self.records
-                    .iter()
-                    .any(|record| {
-                        record.service_stopped && session.proof.as_ref() == Some(&record.source)
-                    })
-                    .then_some(session)
-            })
+    }
+
+    fn stopped_service_source<'a>(&self, session: &'a Session) -> Option<&'a Session> {
+        self.records
+            .iter()
+            .any(|record| record.service_stopped && session.proof.as_ref() == Some(&record.source))
+            .then_some(session)
     }
 
     pub fn history_replacement(&self, source: &Session, replacement: &Session) -> bool {

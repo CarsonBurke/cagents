@@ -22,6 +22,7 @@ const ABANDONED: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 
 pub struct Staged {
     source: PathBuf,
     destination: PathBuf,
+    accept_extension: bool,
     /// The copy, until it is renamed into place or removed.
     temporary: Option<Temporary>,
 }
@@ -196,7 +197,12 @@ fn read_transcript(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 /// How much of `bytes` the open file already holds, or None if it diverges.
-fn existing_prefix(file: &mut fs::File, bytes: &[u8]) -> io::Result<Option<usize>> {
+/// A pending archive may accept an exact copy that the target has extended.
+fn existing_prefix(
+    file: &mut fs::File,
+    bytes: &[u8],
+    accept_extension: bool,
+) -> io::Result<Option<usize>> {
     let mut previous = file.take(MAX_TRANSCRIPT + 1);
     let mut buffer = [0; 16 * 1024];
     let mut length = 0;
@@ -208,9 +214,13 @@ fn existing_prefix(file: &mut fs::File, bytes: &[u8]) -> io::Result<Option<usize
         if count == 0 {
             return Ok(Some(length));
         }
-        let end = length + count;
-        if bytes.get(length..end) != Some(&buffer[..count]) {
+        let matched = count.min(bytes.len() - length);
+        let end = length + matched;
+        if bytes[length..end] != buffer[..matched] {
             return Ok(None);
+        }
+        if matched < count {
+            return Ok(accept_extension.then_some(end));
         }
         length = end;
     }
@@ -219,18 +229,20 @@ fn existing_prefix(file: &mut fs::File, bytes: &[u8]) -> io::Result<Option<usize
 enum Destination {
     Missing,
     Prefix,
-    Identical(fs::File),
+    Complete(fs::File),
 }
 
-/// A divergent or longer destination belongs to the alternate account and
-/// is kept intact.
-fn destination_status(file: io::Result<fs::File>, bytes: &[u8]) -> io::Result<Destination> {
+fn destination_status(
+    file: io::Result<fs::File>,
+    bytes: &[u8],
+    accept_extension: bool,
+) -> io::Result<Destination> {
     match file.and_then(|file| {
         bounded_transcript(&file)?;
         Ok(file)
     }) {
-        Ok(mut file) => match existing_prefix(&mut file, bytes)? {
-            Some(length) if length == bytes.len() => Ok(Destination::Identical(file)),
+        Ok(mut file) => match existing_prefix(&mut file, bytes, accept_extension)? {
+            Some(length) if length == bytes.len() => Ok(Destination::Complete(file)),
             Some(_) => Ok(Destination::Prefix),
             None => Err(io::Error::other(
                 "Alternate account has divergent conversation history; refusing to overwrite it",
@@ -243,29 +255,37 @@ fn destination_status(file: io::Result<fs::File>, bytes: &[u8]) -> io::Result<De
 
 enum Staging {
     Active,
-    Idle { clean: bool },
+    Idle { clean: bool, accept_extension: bool },
 }
 
 fn stage_transcript(source: PathBuf, destination: PathBuf, staging: Staging) -> io::Result<Staged> {
     let bytes = read_transcript(&source)?;
-    let identical = matches!(
-        destination_status(open_transcript(&destination), &bytes)?,
-        Destination::Identical(_)
+    let accept_extension = matches!(
+        staging,
+        Staging::Idle {
+            accept_extension: true,
+            ..
+        }
     );
-    let temporary = match (identical, staging) {
+    let complete = matches!(
+        destination_status(open_transcript(&destination), &bytes, accept_extension)?,
+        Destination::Complete(_)
+    );
+    let temporary = match (complete, staging) {
         (true, Staging::Idle { .. }) => None,
         // A live provider can write during shutdown. Stage a copy when
         // possible so a final append does not need space for the full history.
         // Matching history already works on a read-only destination.
         (true, Staging::Active) => write_stage(&destination, &bytes, false).ok(),
         (false, staging) => {
-            let clean = matches!(staging, Staging::Active | Staging::Idle { clean: true });
+            let clean = matches!(staging, Staging::Active | Staging::Idle { clean: true, .. });
             Some(write_stage(&destination, &bytes, clean)?)
         }
     };
     Ok(Staged {
         source,
         destination,
+        accept_extension,
         temporary,
     })
 }
@@ -329,9 +349,11 @@ fn commit_transcript(
     sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
 ) -> io::Result<Publication> {
     let bytes = read_transcript(&staged.source)?;
-    if let Destination::Identical(file) =
-        destination_status(open_transcript(&staged.destination), &bytes)?
-    {
+    if let Destination::Complete(file) = destination_status(
+        open_transcript(&staged.destination),
+        &bytes,
+        staged.accept_extension,
+    )? {
         let parent = open_read_parent(&staged.destination)?;
         return sync_existing(file, &parent, &staged.destination, sync_directory);
     }
@@ -364,7 +386,7 @@ fn commit_transcript(
     };
     // Reuse a matching prefix on the held descriptor. A shortened or rewritten
     // source replaces the staged bytes on that same descriptor.
-    let written = match existing_prefix(&mut file, &bytes)? {
+    let written = match existing_prefix(&mut file, &bytes, false)? {
         Some(written) => written,
         None => {
             file.set_len(0)?;
@@ -379,6 +401,7 @@ fn commit_transcript(
         &parent,
         &staged.destination,
         &bytes,
+        staged.accept_extension,
         sync_directory,
     )?;
     staged.temporary = None;
@@ -390,6 +413,7 @@ fn publish(
     parent: &fs_safety::Root,
     destination: &Path,
     bytes: &[u8],
+    accept_extension: bool,
     sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
 ) -> io::Result<Publication> {
     let name = destination
@@ -404,8 +428,8 @@ fn publish(
             io::Error::other(error)
         }
     });
-    let rename = match destination_status(existing, bytes)? {
-        Destination::Identical(file) => {
+    let rename = match destination_status(existing, bytes, accept_extension)? {
+        Destination::Complete(file) => {
             return sync_existing(file, parent, destination, sync_directory);
         }
         Destination::Missing => fs_safety::rename_new_within,
@@ -428,7 +452,7 @@ fn sync_existing(
     sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
 ) -> io::Result<Publication> {
     // A previous attempt may have published these bytes just before its
-    // directory sync failed. Sync the exact file we compared and its link.
+    // directory sync failed. Sync the file we compared and its link.
     let matched = identity(&file.metadata()?);
     let result = file.sync_all().and_then(|()| sync_directory(parent));
     if !destination
@@ -722,7 +746,7 @@ mod tests {
         let target = directory.path().join("target.jsonl");
         let bytes = b"original history\n";
         assert!(matches!(
-            destination_status(open_transcript(&target), bytes).unwrap(),
+            destination_status(open_transcript(&target), bytes, false).unwrap(),
             Destination::Missing
         ));
         let temporary = write_stage(&target, bytes, false).unwrap();
@@ -734,12 +758,31 @@ mod tests {
             &parent,
             &target,
             bytes,
+            true,
             fs_safety::sync_directory,
         ) else {
             panic!("Divergent destination was published");
         };
         assert!(error.to_string().contains("divergent conversation history"));
-        assert_eq!(fs::read(target).unwrap(), b"another writer\n");
+        assert_eq!(fs::read(&target).unwrap(), b"another writer\n");
+
+        let extension = b"original history\na later event\n";
+        fs::write(&target, extension).unwrap();
+        let unchanged = identity(&fs::metadata(&target).unwrap());
+        assert!(matches!(
+            publish(
+                &temporary,
+                &parent,
+                &target,
+                bytes,
+                true,
+                fs_safety::sync_directory,
+            )
+            .unwrap(),
+            Publication::Synced
+        ));
+        assert_eq!(identity(&fs::metadata(&target).unwrap()), unchanged);
+        assert_eq!(fs::read(target).unwrap(), extension);
     }
 
     #[test]
@@ -753,7 +796,10 @@ mod tests {
             stage_transcript(
                 source.clone(),
                 target.clone(),
-                Staging::Idle { clean: true },
+                Staging::Idle {
+                    clean: true,
+                    accept_extension: false,
+                },
             )
             .unwrap()
         };
@@ -797,7 +843,7 @@ mod tests {
         fs::write(&target, bytes).unwrap();
         let published = identity(&fs::metadata(&target).unwrap());
 
-        let outcome = publish(&temporary, &parent, &target, bytes, |_| {
+        let outcome = publish(&temporary, &parent, &target, bytes, false, |_| {
             Err(io::Error::other("injected directory sync failure"))
         })
         .unwrap();

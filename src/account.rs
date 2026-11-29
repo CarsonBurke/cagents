@@ -1310,19 +1310,33 @@ impl LiveReport {
     /// newer figures take precedence unless the clock was set back. Codex
     /// plans are ordered separately from usage figures.
     pub fn apply(self, current: &mut UsageSnapshot, observed_at: u64, now: u64) -> bool {
+        self.apply_with_inventory(current, observed_at, now, None)
+    }
+
+    /// When the last complete inventory is known, let Claude's tracked
+    /// reset windows advance independently of unrelated live account figures.
+    pub fn apply_with_inventory(
+        self,
+        current: &mut UsageSnapshot,
+        observed_at: u64,
+        now: u64,
+        inventory_observed_at: Option<u64>,
+    ) -> bool {
         match self {
             Self::Claude(mut update) => {
-                if current.observed_at > observed_at
-                    && current.observed_at <= now.saturating_add(schedule::CLOCK_SLACK)
-                {
-                    return false;
-                }
-                update.discard_older_reset_windows(current, observed_at, now);
+                let inventory_at = inventory_observed_at
+                    .filter(|at| *at != 0)
+                    .unwrap_or(current.observed_at);
+                let keep_account_status =
+                    update.discard_older_evidence(current, inventory_at, observed_at, now);
                 if update.windows.is_empty() && update.status.is_none() {
                     return false;
                 }
-                if claude::merge_live(current, update, observed_at) {
+                let previous_status = current.status;
+                if claude::merge_live_at(current, update, observed_at, now) {
                     current.observed_at = observed_at;
+                } else if keep_account_status {
+                    current.status = previous_status;
                 }
                 true
             }

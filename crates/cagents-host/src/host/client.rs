@@ -1367,9 +1367,8 @@ fn admission(
 
 /// Inspect the connection without consuming a pipelined frame. A full
 /// hangup can accompany readable input. For an automatic switch only, EOF
-/// also withdraws the pending request: the device bridge forwards the caller's
-/// departure by closing its write half, and a caller can keep reading for the
-/// correlated refusal.
+/// also withdraws the pending request. Its caller can close the write half
+/// and keep reading for the correlated refusal.
 fn request_abandoned(stream: &UnixStream, cancel_on_eof: bool) -> bool {
     #[cfg(target_os = "linux")]
     let eof_event = libc::POLLRDHUP;

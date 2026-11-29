@@ -89,7 +89,11 @@ impl Inventory {
         self.transcripts.len()
     }
 
-    pub(crate) fn stage_to(&self, target: &Self) -> Result<Vec<Staged>, String> {
+    pub(crate) fn stage_to(
+        &self,
+        target: &Self,
+        accept_extension: bool,
+    ) -> Result<Vec<Staged>, String> {
         if self.provider != target.provider
             || self.home.starts_with(&target.home)
             || target.home.starts_with(&self.home)
@@ -105,7 +109,7 @@ impl Inventory {
                 }
                 let destination = target.home.join(relative);
                 let clean = destination.parent().is_some_and(|parent| cleaned.insert(parent.to_owned()));
-                stage_transcript(self.home.join(relative), destination, Staging::Idle { clean })
+                stage_transcript(self.home.join(relative), destination, Staging::Idle { clean, accept_extension })
                     .map_err(|error| format!("Could not prepare a transcript on the target account: {error}"))
             })
             .collect()
@@ -139,7 +143,7 @@ mod tests {
         let original = Inventory::read(Provider::Claude, &source).unwrap();
         let destination = Inventory::read(Provider::Claude, &target).unwrap();
         assert!(
-            matches!(original.stage_to(&destination), Err(error) if error.contains("different path"))
+            matches!(original.stage_to(&destination, false), Err(error) if error.contains("different path"))
         );
         assert!(
             !target
@@ -177,13 +181,13 @@ mod tests {
         let inventory = Inventory::read(Provider::Claude, &source).unwrap();
         assert_eq!(inventory.count(), 1);
         for copy in inventory
-            .stage_to(&Inventory::read(Provider::Claude, &target).unwrap())
+            .stage_to(&Inventory::read(Provider::Claude, &target).unwrap(), false)
             .unwrap()
         {
             copy.commit().unwrap();
         }
         let identical = inventory
-            .stage_to(&Inventory::read(Provider::Claude, &target).unwrap())
+            .stage_to(&Inventory::read(Provider::Claude, &target).unwrap(), false)
             .unwrap();
         assert_eq!(identical.len(), 1);
         assert!(identical[0].temporary.is_none());
@@ -225,7 +229,7 @@ mod tests {
         assert_eq!(inventory.count(), 3);
         assert!(
             inventory
-                .stage_to(&Inventory::read(Provider::Codex, &target).unwrap())
+                .stage_to(&Inventory::read(Provider::Codex, &target).unwrap(), false)
                 .is_err()
         );
         assert!(!target.join(archive).join(&archived).exists());
@@ -236,7 +240,7 @@ mod tests {
 
         fs::remove_file(target.join(archive).join(&active)).unwrap();
         for copy in inventory
-            .stage_to(&Inventory::read(Provider::Codex, &target).unwrap())
+            .stage_to(&Inventory::read(Provider::Codex, &target).unwrap(), false)
             .unwrap()
         {
             copy.commit().unwrap();

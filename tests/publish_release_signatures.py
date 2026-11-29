@@ -372,25 +372,101 @@ class PublisherSignatures(unittest.TestCase):
                                "--promote", digest], cwd=self.checkout, text=True, capture_output=True,
                               env=environment, timeout=HANG_GUARD)
 
-    def drafted(self, macos: bool = False, android: bool = False, appimage: bool = False,
-                disk_image: bool = False) -> Path:
-        """0.2.5 left as a verified draft after 0.2.3 and 0.2.4, as the
-        release workflow leaves it; its bundle."""
+    def historical_draft(self, *, android=False, appimage=False, disk_image=False):
         self.published("0.2.3", self.bundle("0.2.3", ["old"]), {})
-        self.bridge = self.bundle("0.2.4", ["old"])
-        self.published("0.2.4", self.bridge, {"release-metadata.json": "release-metadata.json",
-                                              "release-metadata.json.sig": "release-metadata.json.sig"})
-        release = self.bundle("0.2.5", ["new"], macos=macos or disk_image, android=android, appimage=appimage)
+        release = self.bundle("0.2.4", ["old"], macos=android or disk_image, android=android, appimage=appimage)
         if disk_image:
-            self.add_disk_images(release, "0.2.5", ["new"])
-        result = self.publish("0.2.5", release, "--draft")
+            self.add_disk_images(release, "0.2.4", ["old"])
+        return self.leave_draft("0.2.4", release)
+
+    def drafted(self):
+        self.publish_draft_predecessors()
+        return self.leave_draft("0.2.5", self.desktop_bundle())
+
+    def leave_draft(self, version: str, release: Path):
+        result = self.publish(version, release, "--draft")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Verified v0.2.5 as a draft", result.stdout)
+        self.assertIn(f"Verified v{version} as a draft", result.stdout)
         return release
 
     def assertRefused(self, result: subprocess.CompletedProcess, reason: str):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(reason, result.stderr)
+
+    def publish_draft_predecessors(self):
+        self.published("0.2.3", self.bundle("0.2.3", ["old"]), {})
+        names = ("release-metadata.json", "release-metadata.json.sig")
+        self.published("0.2.4", self.bundle("0.2.4", ["old"]), {name: name for name in names})
+
+    def desktop_bundle(self, version="0.2.5", *, appimage=True, macos=True, dmg=True, variant=""):
+        dist = self.bundle(version, ["new"], variant=variant, macos=macos, appimage=appimage)
+        if dmg:
+            self.add_disk_images(dist, version, ["new"])
+        return dist
+
+    def test_modern_drafts_require_desktop_assets_even_from_a_pre_integration_source(self):
+        # The tag in this fixture predates the combined workflow.
+        self.publish_draft_predecessors()
+        candidate = self.desktop_bundle()
+        digest = hashlib.sha256((candidate / "release-metadata.json").read_bytes()).hexdigest()
+        created = self.publish("0.2.5", candidate, "--draft", "--expect-metadata", digest)
+        self.assertEqual(created.returncode, 0, created.stderr)
+        draft = self.directory / "github/releases/v0.2.5"
+        served = draft / "assets"
+        original_assets = {path.name: path.read_bytes() for path in served.iterdir()}
+        for name in ("Cagents-0.2.5-arm64.dmg", "Cagents-arm64.dmg", "cagents-0.2.5-x86_64.AppImage",
+                     "cagents-x86_64.AppImage", "SHA256SUMS-macos", "SHA256SUMS"):
+            self.assertEqual((served / name).read_bytes(), (candidate / name).read_bytes())
+        self.assertEqual((served / "release-metadata-2.json.sig").read_bytes(),
+                         (candidate / "release-metadata.json.sig").read_bytes())
+
+        for omit, expected in (({"appimage": False}, "cagents-x86_64.AppImage"),
+                               ({"dmg": False}, "Cagents-arm64.dmg"),
+                               ({"macos": False, "dmg": False}, "SHA256SUMS-macos"),
+                               ({"appimage": False, "macos": False, "dmg": False}, "missing assets")):
+            with self.subTest(omission=expected):
+                incomplete = self.desktop_bundle(**omit)
+                incomplete_digest = hashlib.sha256((incomplete / "release-metadata.json").read_bytes()).hexdigest()
+                refused = self.publish("0.2.5", incomplete, "--draft", "--expect-metadata", incomplete_digest)
+                self.assertRefused(refused, expected)
+                for path in served.iterdir():
+                    if not path.name.startswith("release-metadata"):
+                        path.unlink()
+                for path in incomplete.iterdir():
+                    name = path.name.replace("release-metadata.json", "release-metadata-2.json")
+                    shutil.copyfile(path, served / name)
+                self.assertRefused(self.promote("0.2.5", incomplete_digest), expected)
+                self.assertTrue(json.loads((draft / "release.json").read_text())["draft"])
+
+        for name, content in original_assets.items():
+            (served / name).write_bytes(content)
+        promoted = self.promote("0.2.5", digest)
+        self.assertEqual(promoted.returncode, 0, promoted.stderr)
+        self.assertEqual({path.name: path.read_bytes() for path in served.iterdir()}, original_assets)
+
+    def test_actions_draft_rejects_a_different_signed_bundle_or_swapped_signature(self):
+        self.publish_draft_predecessors()
+        original = self.desktop_bundle()
+        alternative = self.desktop_bundle(variant="another build of the same source")
+        digest = hashlib.sha256((original / "release-metadata.json").read_bytes()).hexdigest()
+        alternative_digest = hashlib.sha256((alternative / "release-metadata.json").read_bytes()).hexdigest()
+        self.assertRefused(self.publish("0.2.5", alternative, "--draft", "--expect-metadata", digest),
+                           "release metadata digest differs from the signed Actions bundle")
+
+        shutil.copyfile(original / "release-metadata.json.sig", alternative / "release-metadata.json.sig")
+        self.assertRefused(self.publish("0.2.5", alternative, "--draft", "--expect-metadata", alternative_digest),
+                           "not a signature by a key the tagged source trusts")
+        self.assertFalse((self.directory / "github/releases/v0.2.5").exists())
+
+    def test_historical_linux_only_draft_can_still_be_promoted(self):
+        release = self.historical_draft()
+        digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
+        result = self.promote("0.2.4", digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        served = self.directory / "github/releases/v0.2.4/assets"
+        self.assertCountEqual((path.name for path in served.iterdir()),
+                              [path.name for path in release.iterdir()]
+                              + ["release-metadata-2.json", "release-metadata-2.json.sig"])
 
     def test_the_bridge_release_is_signed_once_by_a_key_the_previous_release_trusts(self):
         result = self.verify("0.2.4", self.bundle("0.2.4", ["old"]))
@@ -477,14 +553,14 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.publish("0.2.7", candidate, "--draft"), "needs the Apple Silicon build")
         draft = self.directory / "github/releases/v0.2.7"
         self.assertFalse(draft.exists())
-        candidate = self.bundle("0.2.7", ["new"], macos=True)
+        candidate = self.desktop_bundle("0.2.7")
         accepted = self.publish("0.2.7", candidate, "--draft")
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         carried = draft / "assets/release-metadata-2.json"
         self.assertEqual(carried.read_bytes(), (candidate / "release-metadata.json").read_bytes())
 
     def test_a_macos_release_published_during_bridge_validation_keeps_the_draft(self):
-        self.drafted(macos=True)
+        self.drafted()
         self.release("0.2.6", ["new", "next"], generation=3)
         pending = self.directory / "github/publish-after-download/v0.2.6"
         pending.parent.mkdir(parents=True)
@@ -692,7 +768,7 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.verify("0.2.4", dist), "stable macOS disk image differs")
 
     def test_a_draft_with_the_macos_build_is_promoted_whole(self):
-        release = self.drafted(macos=True)
+        release = self.drafted()
         served = self.directory / "github/releases/v0.2.5/assets"
         self.assertTrue((served / "cagents-0.2.5-aarch64-apple-darwin.tar.gz").is_file())
         digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
@@ -700,11 +776,13 @@ class PublisherSignatures(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((served / "SHA256SUMS-macos").read_bytes(), (release / "SHA256SUMS-macos").read_bytes())
 
-    def android_tools(self):
+    def android_tools(self, version="0.2.5"):
         tools = self.directory / "android-tools"
         tools.mkdir()
         fingerprint = "a" * 64
-        aapt = "#!/bin/sh\necho \"package: name='dev.cagents.mobile' versionCode='2005' versionName='0.2.5'\"\n"
+        major, minor, patch = map(int, version.split("."))
+        code = major * 1_000_000 + minor * 1_000 + patch
+        aapt = f"#!/bin/sh\necho \"package: name='dev.cagents.mobile' versionCode='{code}' versionName='{version}'\"\n"
         apksigner = f"#!/bin/sh\necho 'Signer #1 certificate SHA-256 digest: {fingerprint}'\n"
         for name, script in (("aapt", aapt), ("apksigner", apksigner)):
             (tools / name).write_text(script)
@@ -723,32 +801,32 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.verify("0.2.5", dist, "--bridge", str(bridge)), "expected assets")
 
     def test_a_draft_with_both_platforms_carries_the_stable_android_alias(self):
-        self.android_tools()
-        release = self.drafted(macos=True, android=True)
-        served = self.directory / "github/releases/v0.2.5/assets"
-        names = ("cagents-android-0.2.5.apk", "cagents-android.apk", "SHA256SUMS-android")
+        self.android_tools("0.2.4")
+        release = self.historical_draft(android=True)
+        served = self.directory / "github/releases/v0.2.4/assets"
+        names = ("cagents-android-0.2.4.apk", "cagents-android.apk", "SHA256SUMS-android")
         for name in names:
             self.assertEqual((served / name).read_bytes(), (release / name).read_bytes())
         digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
-        result = self.promote("0.2.5", digest)
+        result = self.promote("0.2.4", digest)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((served / "cagents-android.apk").read_bytes(), b"fixture APK")
 
     def test_a_draft_with_macos_disk_images_retains_both_names_on_promotion(self):
-        self.android_tools()
-        release = self.drafted(disk_image=True, android=True, appimage=True)
-        draft = self.directory / "github/releases/v0.2.5"
-        image = "Cagents-0.2.5-arm64.dmg"
+        self.android_tools("0.2.4")
+        release = self.historical_draft(disk_image=True, android=True, appimage=True)
+        draft = self.directory / "github/releases/v0.2.4"
+        image = "Cagents-0.2.4-arm64.dmg"
         alias = "Cagents-arm64.dmg"
-        self.assertIn(f"/releases/download/v0.2.5/{image}", (draft / "release.json").read_text())
+        self.assertIn(f"/releases/download/v0.2.4/{image}", (draft / "release.json").read_text())
         digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
-        result = self.promote("0.2.5", digest)
+        result = self.promote("0.2.4", digest)
         self.assertEqual(result.returncode, 0, result.stderr)
         for name in (image, alias, "SHA256SUMS-macos", "cagents-android.apk", "cagents-x86_64.AppImage"):
             self.assertEqual((draft / "assets" / name).read_bytes(), (release / name).read_bytes())
 
     def test_macos_terminal_notes_stop_when_the_download_directory_exists(self):
-        self.drafted(disk_image=True)
+        self.drafted()
         path = self.directory / "github/releases/v0.2.5/release.json"
         notes = json.loads(path.read_text())["body"].split("## macOS\n", 1)[1]
         snippet = notes.split("```sh\n", 1)[1].split("\n```", 1)[0]
@@ -814,7 +892,7 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.verify("0.2.4", dist), "expected assets")
 
     def test_the_appimage_draft_retains_both_names_on_promotion(self):
-        bundle = self.drafted(appimage=True)
+        bundle = self.drafted()
         draft = self.directory / "github/releases/v0.2.5"
         image = "cagents-0.2.5-x86_64.AppImage"
         alias = "cagents-x86_64.AppImage"
@@ -826,7 +904,7 @@ class PublisherSignatures(unittest.TestCase):
             self.assertEqual((draft / "assets" / name).read_bytes(), (bundle / name).read_bytes())
 
     def test_terminal_install_notes_stop_when_checksums_fail(self):
-        self.drafted(appimage=True)
+        self.drafted()
         path = self.directory / "github/releases/v0.2.5/release.json"
         notes = json.loads(path.read_text())["body"]
         snippet = notes.split("```sh\n", 1)[1].split("\n```", 1)[0]
@@ -844,7 +922,7 @@ class PublisherSignatures(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
 
     def test_terminal_install_notes_stop_after_the_first_failed_transfer(self):
-        self.drafted(macos=True)
+        self.drafted()
         path = self.directory / "github/releases/v0.2.5/release.json"
         linux, macos = json.loads(path.read_text())["body"].split("## macOS\n", 1)
         for notes, manifest, installer in (
@@ -876,7 +954,7 @@ class PublisherSignatures(unittest.TestCase):
                 self.assertFalse((destination / installer).exists(), result.stderr)
 
     def test_macos_terminal_notes_stop_at_the_first_failed_step(self):
-        self.drafted(macos=True)
+        self.drafted()
         path = self.directory / "github/releases/v0.2.5/release.json"
         notes = json.loads(path.read_text())["body"].split("## macOS\n", 1)[1]
         snippet = notes.split("```sh\n", 1)[1].split("\n```", 1)[0]

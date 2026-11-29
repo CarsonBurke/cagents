@@ -166,7 +166,7 @@ done
 [[ $ACTIONS == false || -z $KEY ]] || fail '--actions signs in GitHub Actions; drop --key'
 [[ $DRY_RUN == false || ( $COMMAND == cut && $ACTIONS == false && -z $KEY ) ]] \
     || fail '--dry-run is for local cuts without --key'
-[[ $MACOS_FLAG == false || $ACTIONS == false ]] || fail 'GitHub Actions builds no macOS release yet; cut it here with --macos-host'
+[[ $MACOS_FLAG == false || $ACTIONS == false ]] || fail 'GitHub Actions builds macOS on its runner; drop --macos-host'
 [[ $MACOS_FLAG == false || $COMMAND == cut || $COMMAND == build || $COMMAND == prepare-macos ]] \
     || fail '--macos-host is for cut, build and prepare-macos'
 [[ -z $ANDROID_ASSETS || ( $ACTIONS == false && ( $COMMAND == cut || $COMMAND == build ) ) ]] \
@@ -176,7 +176,7 @@ if [[ $COMMAND == cut && $ACTIONS == false ]] || [[ $COMMAND == build || $COMMAN
     [[ -z $MACOS_HOST || $MACOS_HOST =~ ^[A-Za-z0-9][-A-Za-z0-9_.@]*$ ]] || fail "unsafe --macos-host: $MACOS_HOST"
 else
     if [[ -n $MACOS_HOST && $COMMAND == cut ]]; then
-        printf 'release: GitHub Actions builds no macOS release yet; this release will be Linux only (CAGENTS_RELEASE_MACOS_HOST is not used).\n' >&2
+        printf 'release: GitHub Actions builds macOS on its runner (CAGENTS_RELEASE_MACOS_HOST is not used).\n' >&2
     fi
     MACOS_HOST=
 fi
@@ -801,6 +801,9 @@ cut_release() {
     fi
     VERSION=$(version_at "$sha")
     TAG=v$VERSION
+    if "$ACTIONS"; then
+        "$ROOT_DIR/scripts/release-actions" require-desktop-source "$sha" "$VERSION" || return 1
+    fi
     lock_release_bundle
     if jq -e --arg v "$VERSION" 'index($v)' <<< "$released" >/dev/null; then
         # publish pushes the tag just before it publishes; a failure between
@@ -1282,6 +1285,7 @@ publish_in_actions() {
         printf '%s is published already.\n' "$TAG"
         return
     fi
+    "$ROOT_DIR/scripts/release-actions" require-desktop-source "$sha" "$VERSION" || return 1
     if [[ $state == draft ]]; then
         publish_draft
         return
@@ -1329,7 +1333,7 @@ publish_in_actions() {
         return 1
     fi
     repository_git push --quiet origin "$tag_object:refs/tags/$TAG" || fail "cannot push $TAG to origin"
-    printf 'Pushed %s. The release workflow reuses its prepared Linux bundle when available, or builds and smoke-tests the tag. It leaves a signed draft:\n' "$TAG"
+    printf 'Pushed %s. The release workflow qualifies the Linux and Apple Silicon packages for the tag and leaves a signed draft:\n' "$TAG"
     printf '  https://github.com/%s/actions/workflows/release.yml\n' "$GITHUB_REPOSITORY"
     printf 'Then rehearse its update, and publish it:\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
         "$VERSION" "$VERSION"

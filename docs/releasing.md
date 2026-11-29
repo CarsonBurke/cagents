@@ -261,8 +261,9 @@ brings the macOS assets into the bundle before writing and signing the metadata.
 The Mac removes the staged source and keeps the shared Cargo target in
 `~/Library/Caches/cagents-release/target` for later builds. The publisher
 then checks the asset set, `SHA256SUMS-macos`, and the archive's members. It
-adds a macOS section to the release notes. GitHub Actions builds
-no macOS release yet.
+adds a macOS section to the release notes. Releases signed in
+Actions build their Apple Silicon packages on a hosted runner. See
+[Signing in GitHub Actions](#signing-in-github-actions).
 
 To build and smoke-test macOS while fw16 prepares Linux, run
 `scripts/release prepare-macos --commit SHA --macos-host macbook`. Use the
@@ -670,8 +671,13 @@ because the workflow only admits commits in main's history.
    `mise run release -- cut --actions --commit SHA` to tag that commit
    `vVERSION` locally, even if main has moved. The cut requires the exact
    passing fw16 verdict and asks the sentinel to test that SHA if no verdict
-   exists. A cut without `--commit` selects the commit as above. The cut
-   copies and signs nothing.
+   exists. From 0.2.5, the source must include the workflow that builds both
+   desktop packages. A cut without `--commit` selects the commit as above.
+   The cut copies and signs nothing.
+
+   Add `-f verify_macos=true` to the workflow command to also build the
+   Apple Silicon archive and mount and verify its disk image before cutting
+   the tag.
 2. `mise run release -- publish VERSION --actions` checks the tag as the
    workflow's admission will. If eligible, it requires the tagged commit's
    passing test verdict on fw16 and records it as the `cagents/fw16-tests`
@@ -719,24 +725,30 @@ The workflow's jobs:
 - **build** has no signing secrets. It uses the qualified bundle of a
   successful manual Release run from this repository's `main` branch at the
   exact tagged commit. It selects the unexpired artifact of that run attempt
-  by ID, verifies the files, and generates the notes from the current tags.
-  When no prepared bundle matches, it builds, packages and smoke-tests the
-  tag with `scripts/build-release-linux`, as fw16 does. That cold build and
-  smoke took 96 minutes in a workflow rehearsal. Prepare the bundle before
-  pushing the tag to move that time off the signing path.
+  by ID, checks all Linux assets and checksums, including both AppImage names,
+  and generates notes from the current tags. When the prepared artifact is
+  missing or fails verification, it builds, packages and smoke-tests the
+  admitted commit with `scripts/build-release-linux`. A cold build and smoke
+  took 96 minutes in a workflow rehearsal. Prepare Linux before pushing the
+  tag to move that time off the signing path.
   [November 24 rehearsal](https://github.com/CarsonBurke/cagents/actions/runs/45322015183)
-- **sign** is the only job that can read the key: the environment secret
-  `RELEASE_SIGNING_KEY` of the `release` environment, which deploys only from
-  `v*` tags. It checks this run's bundle against its metadata, version and
-  commit, signs the metadata in memory-backed storage, and checks the signature
-  against `RELEASE_SIGNING_PUBLIC_KEY`.
-- **publish** runs `scripts/publish-release --draft` with the workflow's
-  token. It repeats every check, including the keys of every build that reads
-  the release and the bridges it carries, uploads the release as a draft,
-  compares the bytes GitHub serves, and publishes nothing.
+- **build-macos** exports the same admitted commit on an Apple Silicon runner,
+  builds and smoke-tests the archive and verifies the disk image. Its artifact
+  contains the archive, installer, checksums, and both disk image names. The app
+  bundle uses macOS ad hoc code signing.
+- **sign** takes both artifacts by ID and verifies them as one inventory before
+  signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
+  to this job's signing step on `v*` tags. The step uses memory-backed storage
+  and checks the result against `RELEASE_SIGNING_PUBLIC_KEY`. The job uploads
+  the combined bundle with its signature in one artifact.
+- **publish** downloads that signed artifact by ID and pins its metadata digest
+  to the signing job's output. It checks the files, trust history and bridges,
+  then creates a draft and compares what GitHub serves against the verified
+  bytes. Draft verification and promotion require that same desktop inventory
+  from 0.2.5 onward. Earlier drafts retain their original asset contract.
 
-Manual Release runs build and smoke-test without signing. Only a run on
-`refs/heads/main` can supply a bundle for a later release tag.
+Manual Release runs qualify unsigned packages. A run on `refs/heads/main`
+can supply its Linux bundle for a later release tag.
 
 One-time setup, by the repository owner. First make a fine-grained personal
 access token at <https://github.com/settings/personal-access-tokens/new>:

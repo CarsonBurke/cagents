@@ -94,12 +94,14 @@ fn an_image_names_the_file_a_link_in_the_answer_would_open() {
 fn a_local_image_is_read_once_then_only_checked_until_its_file_changes() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("mockup.png");
+    let budget = Budget::new(1024, 1024);
+    let read = |url: &str, known| super::read(url, origin(directory.path()), known, &budget);
     std::fs::write(&path, png(3, 2)).unwrap();
     let Outcome::Ready {
         handle,
         path: shown,
         stamp,
-    } = read("mockup.png", origin(directory.path()), None)
+    } = read("mockup.png", None)
     else {
         panic!("a readable image decodes");
     };
@@ -113,15 +115,12 @@ fn a_local_image_is_read_once_then_only_checked_until_its_file_changes() {
         }
     ));
     assert!(matches!(
-        read(path.to_str().unwrap(), origin(directory.path()), stamp),
+        read(path.to_str().unwrap(), stamp),
         Outcome::Unchanged
     ));
     std::fs::write(&path, png(4, 4)).unwrap();
     assert!(
-        matches!(
-            read(path.to_str().unwrap(), origin(directory.path()), stamp),
-            Outcome::Ready { .. }
-        ),
+        matches!(read(path.to_str().unwrap(), stamp), Outcome::Ready { .. }),
         "a file rewritten under the same name is decoded again"
     );
 }
@@ -129,6 +128,8 @@ fn a_local_image_is_read_once_then_only_checked_until_its_file_changes() {
 #[test]
 fn images_that_cannot_be_shown_say_why() {
     let directory = tempfile::tempdir().unwrap();
+    let budget = Budget::new(1024, 1024);
+    let read = |url: &str, origin, known| super::read(url, origin, known, &budget);
     std::fs::write(directory.path().join("notes.png"), b"not an image").unwrap();
     let reason = |path: &str, origin: Origin| match read(path, origin, None) {
         Outcome::Failed { reason, .. } => reason,
@@ -179,6 +180,8 @@ fn an_unreadable_image_is_retried_after_permissions_change_without_a_content_cha
 
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("mockup.png");
+    let budget = Budget::new(1024, 1024);
+    let read = |known| super::read("mockup.png", origin(directory.path()), known, &budget);
     std::fs::write(&path, png(3, 2)).unwrap();
     let before = std::fs::metadata(&path).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -187,7 +190,7 @@ fn an_unreadable_image_is_retried_after_permissions_change_without_a_content_cha
     if std::fs::read(&path).is_ok() {
         return;
     }
-    let Outcome::Failed { stamp, .. } = read("mockup.png", origin(directory.path()), None) else {
+    let Outcome::Failed { stamp, .. } = read(None) else {
         panic!("the unreadable image reports its failed read");
     };
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -195,12 +198,22 @@ fn an_unreadable_image_is_retried_after_permissions_change_without_a_content_cha
     assert_eq!(before.modified().unwrap(), after.modified().unwrap());
     assert_eq!(before.len(), after.len());
     assert!(
-        matches!(
-            read("mockup.png", origin(directory.path()), stamp),
-            Outcome::Ready { .. }
-        ),
+        matches!(read(stamp), Outcome::Ready { .. }),
         "read errors retry even when the file's content stamp is unchanged"
     );
+}
+
+#[test]
+fn a_file_read_defers_until_the_decoder_has_room() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("mockup.png"), png(3, 2)).unwrap();
+    let budget = Budget::new(1024, 1024);
+    let read = || super::read("mockup.png", origin(directory.path()), None, &budget);
+
+    let decoder = budget.block_decoder();
+    assert!(matches!(read(), Outcome::Deferred(_)));
+    drop(decoder);
+    assert!(matches!(read(), Outcome::Ready { .. }));
 }
 
 #[test]
