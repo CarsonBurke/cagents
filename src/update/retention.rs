@@ -197,6 +197,7 @@ fn job_artifact(name: &str) -> Option<&str> {
             | "recovery.json"
             | "settled.json"
             | "linux-handoff.json"
+            | "linux-handoff-work.json"
             | "saved-windows.json"
             | "cutover.json"
             | "cutover-start-failed.json"

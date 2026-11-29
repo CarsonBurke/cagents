@@ -1911,7 +1911,6 @@ pub mod handoff {
         Stopped,
     }
 
-    #[cfg(any(feature = "host", test))]
     #[derive(Debug, Clone, Serialize, Deserialize)]
     pub struct UnattachedChat {
         #[serde(flatten)]
@@ -2384,6 +2383,29 @@ pub mod handoff {
             Ok(self
                 .read_unattached::<UnattachedSummary>()?
                 .unwrap_or_default())
+        }
+
+        /// Only the immediate source of a restore can tell this update
+        /// what it left unattached. Older entries and ancestry are history.
+        #[cfg(target_os = "linux")]
+        pub(crate) fn unattached_from(
+            &self,
+            source: &HostSessionProof,
+        ) -> Result<Vec<UnattachedSummary>, String> {
+            Ok(self
+                .read_unattached::<UnattachedChat>()?
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| {
+                    let chat = &entry.evidence;
+                    chat.source.proof.as_ref() == Some(source)
+                        && chat.source.id == entry.summary.id
+                        && chat.launch.provider == entry.summary.provider
+                        && chat.launch.session_id == entry.summary.conversation
+                        && chat.launch.recipe.working_directory == entry.summary.working_directory
+                })
+                .map(|entry| entry.summary)
+                .collect())
         }
 
         fn read_unattached<T: serde::de::DeserializeOwned>(

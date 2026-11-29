@@ -1074,6 +1074,37 @@ fn census_work_in_flight_is_optional_and_names_only_its_own_conversations() {
     let bytes = serde_json::to_vec(&census).unwrap();
     assert_eq!(serde_json::from_slice::<Census>(&bytes).unwrap(), census);
 
+    #[cfg(target_os = "linux")]
+    {
+        let checkpoint = &preparation.authority.checkpoint_path;
+        let hash = "a".repeat(64);
+        let job = &preparation.authority.job;
+        let request = &preparation.authority.job_request_hash;
+        let load =
+            |job, request| acknowledged_conversation_census(checkpoint, &hash, proof, job, request);
+        assert!(
+            load(job, request).unwrap().is_none(),
+            "legacy Ready has no bound capture"
+        );
+        let capture = CapturedCensus {
+            producer: Some(CaptureProducer::Acknowledged {
+                job: job.clone(),
+                request_hash: request.clone(),
+            }),
+            source: proof.clone(),
+            checkpoint_hash: Some(hash.clone()),
+            census: census.clone().into(),
+            windows: Vec::new(),
+        };
+        persist_bound_capture(checkpoint, &capture).unwrap();
+        assert_eq!(
+            load(job, request).unwrap().unwrap().in_flight,
+            [working.clone()]
+        );
+        assert!(load("a different job", request).is_err());
+        assert!(load(job, "a different request").is_err());
+    }
+
     for invalid in [
         vec![InFlight {
             id: TerminalId::new(),

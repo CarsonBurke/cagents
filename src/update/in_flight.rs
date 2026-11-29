@@ -253,6 +253,10 @@ pub struct Outcome {
     /// only in the terminal job so the legacy rollback census keeps its bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_point: Option<ResumePoint>,
+    /// The outcome is known, but the source conversation has no verified
+    /// provider identity to which a resume offer could be addressed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_unverified: bool,
     /// What the update review called the conversation.
     #[serde(default)]
     pub label: String,
@@ -264,6 +268,10 @@ impl Outcome {
     /// Whether its work is gone and the person may want to resume it.
     pub fn lost(&self) -> bool {
         self.fate.lost()
+    }
+
+    pub fn resumable(&self) -> bool {
+        self.lost() && !self.resume_unverified
     }
 }
 
@@ -550,6 +558,7 @@ mod tests {
         let round_trip = Outcome {
             resume: ResumeData::default(),
             resume_point: None,
+            resume_unverified: false,
             work: InFlight {
                 id,
                 turn: true,

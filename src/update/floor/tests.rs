@@ -1934,6 +1934,7 @@ fn a_later_close_failure_flushes_the_earlier_attested_queues_once() {
             work: queued_fixture(chat).0,
             resume: Default::default(),
             resume_point: None,
+            resume_unverified: false,
             label: String::new(),
             fate: if source.ledger().blocks_chat(chat) {
                 Fate::Ended
@@ -3164,7 +3165,7 @@ fn fates_follow_what_was_prepared_and_restored() {
     survivors.successor_serving = true;
     survivors.recovery_outcome = Some(crate::upgrade::recovery::RecoveryOutcome {
         paused_chats: vec![paused],
-        paused_terminals: Vec::new(),
+        ..Default::default()
     });
     let fates: BTreeMap<_, _> = survivors
         .in_flight_outcomes(Vec::new)

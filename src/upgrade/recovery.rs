@@ -914,10 +914,11 @@ pub(crate) struct Receipt {
     authority: Authority,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct RecoveryOutcome {
     pub paused_terminals: Vec<TerminalId>,
     pub paused_chats: Vec<TerminalId>,
+    pub adopted_chats: Vec<TerminalId>,
 }
 
 #[cfg(any(target_os = "linux", feature = "host"))]
@@ -980,6 +981,34 @@ fn capture_path(checkpoint: &Path, source: &HostSessionProof) -> Result<PathBuf,
 
 fn bound_capture_path(checkpoint: &Path, hash: &str) -> PathBuf {
     checkpoint.with_file_name(format!("daemon-upgrade.capture-checkpoint.{hash}.json"))
+}
+
+/// Reporting-only evidence for an earlier worker that did not record its
+/// dispositions. The Accepted handoff supplies the exact original scope.
+#[cfg(target_os = "linux")]
+pub(crate) fn acknowledged_conversation_census(
+    checkpoint: &Path,
+    checkpoint_hash: &str,
+    source: &HostSessionProof,
+    job: &str,
+    request_hash: &str,
+) -> Result<Option<StoredCensus>, String> {
+    if !valid_hash(checkpoint_hash) {
+        return Err("Invalid acknowledged checkpoint hash".into());
+    }
+    let Some(bytes) = read_checkpoint(&bound_capture_path(checkpoint, checkpoint_hash))? else {
+        return Ok(None);
+    };
+    let capture: CapturedCensus = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if capture.source != *source
+        || capture.checkpoint_hash.as_deref() != Some(checkpoint_hash)
+        || !matches!(capture.producer, Some(CaptureProducer::Acknowledged {job: captured, request_hash: hash})
+            if captured == job && hash == request_hash)
+    {
+        return Err("The original conversation census belongs to a different update".into());
+    }
+    capture.census.validate_capture(source)?;
+    Ok(Some(capture.census))
 }
 
 fn persist_bound_capture(checkpoint: &Path, capture: &CapturedCensus) -> Result<(), String> {
@@ -2431,6 +2460,7 @@ impl Receipt {
         Ok(RecoveryOutcome {
             paused_terminals: record.paused_terminals,
             paused_chats: record.paused_chats,
+            adopted_chats: record.adopted_chats,
         })
     }
 }

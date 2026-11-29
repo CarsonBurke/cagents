@@ -613,7 +613,15 @@ pub(super) fn perform(
             startup_owned = true;
             #[cfg(target_os = "linux")]
             if handoff.is_some() {
-                linux_handoff::arm(state, job, &daemon, &recovery, &guard, Some(&before))?;
+                linux_handoff::arm(
+                    state,
+                    job,
+                    &daemon,
+                    &recovery,
+                    &guard,
+                    Some(&before),
+                    survivors,
+                )?;
             }
             let activate = |standby: &mut crate::daemon::standby::Parked, job: &mut UpdateJob| {
                 standby.activate(&daemon, handoff.as_ref(), receipt, timeout, || {
