@@ -2608,7 +2608,8 @@ fi
 # commands is asked. Its daemon is never run directly: releases before the
 # options ignore arguments and would start serving. A replacement without
 # them predates every conversion, so it has nothing to undo.
-if [ "$HAD_CURRENT" -eq 1 ] && [ "$RESTART_DAEMON" -eq 1 ] && [ "$DAEMON_DEFERRED" -eq 0 ] \
+if [ "$HAD_CURRENT" -eq 1 ] && [ "$DAEMON_DEFERRED" -eq 0 ] \
+    && { [ "$RESTART_DAEMON" -eq 1 ] || [ "$OLD_DAEMON_WAS_RUNNING" -eq 0 ]; } \
     && supports_store_conversion "$NEW_VERSION_DIR/bin/cagents"; then
     STORE_SCHEMA_BEFORE=$(installer_lease_tool "$NEW_VERSION_DIR/bin/cagents" daemon store-schema) \
         || fail 'cannot read the shared-model store schema; installation was not changed'

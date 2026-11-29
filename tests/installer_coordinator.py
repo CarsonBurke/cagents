@@ -143,7 +143,10 @@ elif args[:2] in (['daemon', 'verify-update-census'], ['daemon', 'inspect-update
     else:
         flags = set(args[6:])
     assert flags <= {'--allow-absent', '--require-original', '--require-absent', '--validate-only'}
-    ready = pathlib.Path(os.environ['FIXTURE_DAEMON_STATE']).exists()
+    daemon_state = pathlib.Path(os.environ['FIXTURE_DAEMON_STATE'])
+    if args[1] == 'verify-update-census' and not flags and os.environ.get('FIXTURE_EXIT_BEFORE_FINAL_CENSUS'):
+        daemon_state.unlink(missing_ok=True)
+    ready = daemon_state.exists()
     if '--require-absent' in flags:
         state, accepted = ('no_source', True) if not ready and census['checkpoint_before'] is None else ('unverified', False)
     elif args[1] == 'inspect-update-recovery':
@@ -249,6 +252,9 @@ if args == ['--stored-schema']:
     # Empty when there is no store yet.
     print(os.environ.get('FIXTURE_STORED_SCHEMA', '22'))
 elif args[:1] == ['--downgrade-store']:
+    selection = os.environ.get('FIXTURE_SELECTION_AT_DOWNGRADE')
+    if selection:
+        assert pathlib.Path(selection).resolve() == pathlib.Path(sys.argv[0]).resolve().parents[1]
     record('downgrade-store', target=args[1])
     if os.environ.get('FIXTURE_DOWNGRADE_FAILS'):
         sys.exit(1)
@@ -1350,6 +1356,20 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertEqual(os.readlink(self.prefix / "current"), "versions/old")
         self.assertTrue((self.prefix / "versions" / VERSION).exists(),
                         "unverified service availability must retain its recovery target")
+
+    def test_stopped_upgrade_restores_the_store_schema_if_the_candidate_disappears(self):
+        self.installed_cli(guarded=True)
+        self.environment.update(FIXTURE_STORED_SCHEMA="34", FIXTURE_EXIT_BEFORE_FINAL_CENSUS="1",
+                                FIXTURE_SELECTION_AT_DOWNGRADE=str(self.prefix / "current"))
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the installation did not prove that the terminal service", result.stderr)
+        conversion = [(event["event"], event.get("source"), event.get("target")) for event in self.events()
+                      if event["event"] in ("stored-schema", "daemon-start-fixture", "downgrade-store")]
+        self.assertEqual(conversion, [("stored-schema", "candidate", None), ("daemon-start-fixture", None, None),
+                                      ("downgrade-store", "candidate", "34")])
+        self.assertEqual(os.readlink(self.prefix / "current"), "versions/old")
 
     def test_failed_update_converts_a_store_the_replacement_created_back_to_the_oldest_schema(self):
         _, conversion = self.failed_update(FIXTURE_STORED_SCHEMA="")
