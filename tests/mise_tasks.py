@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "mise.toml"
@@ -40,18 +41,11 @@ SENTINEL_LANES = {"cli": "cli", "host": "host", "daemon": "host", "ui": "ui", "a
                   "browser": "browser", "dictate": "dictate", "editor": "editor"}
 
 
-def sentinel_lanes():
+def load_sentinel():
     loader = importlib.machinery.SourceFileLoader("main_build_sentinel", str(ROOT / "scripts/main-build-sentinel"))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
-    return module.LANES
-
-
-def sentinel_test_lanes():
-    loader = importlib.machinery.SourceFileLoader("main_build_sentinel", str(ROOT / "scripts/main-build-sentinel"))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module.TEST_LANES
+    return module
 
 
 def load():
@@ -107,7 +101,7 @@ class Structure(unittest.TestCase):
 
     def test_the_check_lanes_cover_every_lane_of_mains_build_check(self):
         # What main's build check compiles, an author's lane checks first.
-        lanes = sentinel_lanes()
+        lanes = load_sentinel().LANES
         self.assertEqual(set(SENTINEL_LANES), set(lanes))
         variables = self.config["vars"]
         for sentinel, lane in SENTINEL_LANES.items():
@@ -123,7 +117,7 @@ class Structure(unittest.TestCase):
 
     def test_mains_test_lanes_run_every_lanes_tests(self):
         # The verdict a release requires runs at least what each lane task tests.
-        lanes = sentinel_test_lanes()
+        lanes = load_sentinel().TEST_LANES
         variables = self.config["vars"]
         for lane in LANES:
             with self.subTest(lane=lane):
@@ -347,6 +341,27 @@ class Behavior(unittest.TestCase):
              "--all-targets"],
             ["cargo-lane", "clippy", "--locked", "--package", "ceditor", "--bin=ceditor"],
         ])
+
+    def test_macos_sentinel_forwards_cargo_json_format_through_mise(self):
+        sentinel = load_sentinel()
+        (self.checkout / "Cargo.toml").write_text('[package]\nname = "cagents"\n')
+        for script in ("check-macos", "cargo-lane", "cargo_warnings.py"):
+            shutil.copy(ROOT / "scripts" / script, self.checkout / "scripts" / script)
+        gate = self.checkout / "scripts/cargo-gate"
+        gate.write_text(RECORDER)
+        gate.chmod(0o755)
+        self.git("add", ".")
+        self.git("commit", "-qm", "macOS tasks fixture")
+
+        with patch.dict(os.environ, self.environment, clear=True):
+            statuses, warnings = sentinel.check_commit(self.checkout, self.root, "HEAD", sentinel.MACOS_CHECKS)
+        self.assertEqual(statuses, dict.fromkeys(sentinel.MACOS_CHECKS, 0))
+        self.assertEqual(warnings, statuses)
+        calls = self.calls()
+        self.assertEqual(len(calls), 3)
+        for call in calls:
+            self.assertEqual(call[:4], ["cargo-gate", "clippy", "--target", "aarch64-apple-darwin"])
+            self.assertEqual(call[-4:], ["--lib", "--bins", "--message-format", "json"])
 
     def test_a_failure_keeps_its_exit_status(self):
         result = self.mise_run("check:cli", status=7)

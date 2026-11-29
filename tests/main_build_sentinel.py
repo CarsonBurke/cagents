@@ -111,8 +111,8 @@ if sys.argv[1] == 'test':
         print('    `--lib`')
         sys.exit(101)
     sys.exit(0)
-assert sys.argv[-1] == '--message-format=json', sys.argv
-arguments = sys.argv[sys.argv.index('--no-default-features') + 1:-1]
+assert sys.argv[-2:] == ['--message-format', 'json'], sys.argv
+arguments = sys.argv[sys.argv.index('--no-default-features') + 1:-2]
 targets = json.loads(os.environ['SENTINEL_LANE_TARGETS'])
 lane = next(name for name, value in json.loads(os.environ['SENTINEL_LANES']).items()
             if arguments == [*targets.get(name, ['--all-targets']), *value])
@@ -255,7 +255,7 @@ task = sys.argv[4]
 assert task in (
     'check:macos:cli', 'check:macos:host', 'check:macos:ui'
 ), sys.argv
-assert sys.argv[5:] == ['--', '--lib', '--bins', '--message-format=json'], sys.argv
+assert sys.argv[5:] == ['--', '--lib', '--bins', '--message-format', 'json'], sys.argv
 assert Path.cwd() == Path(os.environ['SENTINEL_WORKTREE'])
 sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 lane = task.removeprefix('check:').replace(':', '-')
@@ -323,7 +323,7 @@ if Path('warning-' + lane).exists():
             targets = sentinel.LANE_TARGETS.get(entry[1], ['--all-targets'])
             self.assertEqual(entry[2][:3 + len(targets)],
                              ['clippy', '--locked', '--no-default-features', *targets])
-            self.assertEqual(entry[2][-1], '--message-format=json')
+            self.assertEqual(entry[2][-2:], ['--message-format', 'json'])
             self.assertEqual(entry[3], 'fw16')
 
     def test_commit_before_the_application_package_skips_only_its_lanes(self):
