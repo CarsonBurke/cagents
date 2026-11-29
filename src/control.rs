@@ -236,6 +236,22 @@ pub fn remote_display(code: ProtocolErrorCode, message: &str, retryable: bool) -
 }
 
 impl ControlError {
+    /// Whether an established socket closed while sending or receiving a frame.
+    pub fn is_connection_closed(&self) -> bool {
+        match self {
+            Self::ConnectionClosed => true,
+            Self::Frame(FrameError::Io(error)) => matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::UnexpectedEof
+            ),
+            _ => false,
+        }
+    }
+
     /// Whether the daemon refused an exclusive request only because another
     /// operation held it past the request's deadline. Nothing was admitted,
     /// so the same request may be sent again.
@@ -486,18 +502,35 @@ impl ControlClient {
     }
 
     /// Let a blocking observer hand its owner the cancellation handle before
-    /// the daemon handshake starts.
+    /// the daemon handshake starts. Report pre-handshake capacity refusals so
+    /// the observer can wait for a slot on the same socket.
     pub fn connect_with_hangup(
         socket_path: &Path,
         connected: impl FnOnce(Hangup) -> io::Result<()>,
     ) -> Result<Self, ControlError> {
-        Self::connect_observing_socket(socket_path, |stream| connected(Hangup(stream.try_clone()?)))
+        Self::connect_with_policy(
+            socket_path,
+            |stream| connected(Hangup(stream.try_clone()?)),
+            HandshakePolicy::ReportCapacity,
+        )
     }
 
     /// Make the socket available for cancellation before the handshake.
     pub(crate) fn connect_observing_socket(
         socket_path: &Path,
         connected: impl FnOnce(&UnixStream) -> io::Result<()>,
+    ) -> Result<Self, ControlError> {
+        Self::connect_with_policy(
+            socket_path,
+            connected,
+            HandshakePolicy::Correlated(PROTOCOL_VERSION),
+        )
+    }
+
+    fn connect_with_policy(
+        socket_path: &Path,
+        connected: impl FnOnce(&UnixStream) -> io::Result<()>,
+        policy: HandshakePolicy,
     ) -> Result<Self, ControlError> {
         #[cfg(feature = "ui")]
         let health_request = crate::daemon_health::begin();
@@ -510,14 +543,24 @@ impl ControlClient {
             )
             .map_err(ControlError::Connect)?;
             connected(&stream).map_err(ControlError::Configure)?;
-            Self::from_stream_inner(
+            Self::from_stream_at(
                 stream,
                 deadline,
                 deadline.min(Instant::now() + io_timeout()),
+                policy,
+                None::<fn() -> Instant>,
             )
         })();
+        // A capacity close can race with Connect. Repeated observer attempts
+        // must not report a live daemon as unreachable on that evidence.
         #[cfg(feature = "ui")]
-        crate::daemon_health::connection(socket_path, &result, health_request);
+        if !matches!(policy, HandshakePolicy::ReportCapacity)
+            || !result
+                .as_ref()
+                .is_err_and(ControlError::is_connection_closed)
+        {
+            crate::daemon_health::connection(socket_path, &result, health_request);
+        }
         result
     }
 
@@ -572,7 +615,7 @@ impl ControlClient {
             stream,
             now + Self::handshake_timeout(),
             now + io_timeout(),
-            PROTOCOL_VERSION,
+            HandshakePolicy::Correlated(PROTOCOL_VERSION),
             Some(startup_deadline),
         )
     }
@@ -599,7 +642,7 @@ impl ControlClient {
             stream,
             deadline,
             deadline,
-            protocol,
+            HandshakePolicy::Correlated(protocol),
             None::<fn() -> Instant>,
         )
     }
@@ -613,7 +656,7 @@ impl ControlClient {
             stream,
             deadline,
             write_deadline,
-            PROTOCOL_VERSION,
+            HandshakePolicy::Correlated(PROTOCOL_VERSION),
             None::<fn() -> Instant>,
         )
     }
@@ -622,7 +665,7 @@ impl ControlClient {
         stream: UnixStream,
         deadline: Instant,
         write_deadline: Instant,
-        protocol: u16,
+        policy: HandshakePolicy,
         extend: Option<impl FnOnce() -> Instant>,
     ) -> Result<Self, ControlError> {
         crate::descriptor::keep_options_after_shutdown(std::os::fd::AsFd::as_fd(&stream))
@@ -636,7 +679,7 @@ impl ControlClient {
         let mut client = HandshakeClient {
             stream,
             next_request_id: 1,
-            protocol,
+            policy,
         };
         let proof = client.handshake(deadline, write_deadline, extend)?;
         client
@@ -650,7 +693,7 @@ impl ControlClient {
         Ok(Self {
             stream: client.stream,
             proof,
-            protocol,
+            protocol: policy.protocol(),
             next_request_id: client.next_request_id,
             observed: VecDeque::new(),
             observed_model: VecDeque::new(),
@@ -3230,10 +3273,25 @@ impl<F: FnOnce() -> Instant> Read for HandshakeReplyReader<'_, F> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HandshakePolicy {
+    Correlated(u16),
+    ReportCapacity,
+}
+
+impl HandshakePolicy {
+    fn protocol(self) -> u16 {
+        match self {
+            Self::Correlated(protocol) => protocol,
+            Self::ReportCapacity => PROTOCOL_VERSION,
+        }
+    }
+}
+
 struct HandshakeClient {
     stream: UnixStream,
     next_request_id: u64,
-    protocol: u16,
+    policy: HandshakePolicy,
 }
 
 impl HandshakeClient {
@@ -3245,8 +3303,9 @@ impl HandshakeClient {
     ) -> Result<HostSessionProof, ControlError> {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
+        let protocol = self.policy.protocol();
         let request = ClientEnvelope {
-            version: self.protocol,
+            version: protocol,
             request_id,
             proof: None,
             request: ClientRequest::Connect {
@@ -3266,7 +3325,7 @@ impl HandshakeClient {
             reader: DeadlineReader::new(&mut self.stream, deadline),
             extend,
         };
-        let envelope: ServerEnvelope = read_server_frame_from(self.protocol, &mut reader)
+        let envelope: ServerEnvelope = read_server_frame_from(protocol, &mut reader)
             .map_err(|error| {
                 reply_error(
                     error,
@@ -3274,7 +3333,22 @@ impl HandshakeClient {
                 )
             })?
             .ok_or(ControlError::ConnectionClosed)?;
-        validate_handshake(&envelope, self.protocol, request_id)
+        // The accept loop can reject a client before reading Connect. Only
+        // observers opt into handling this separate, uncorrelated reply.
+        if matches!(self.policy, HandshakePolicy::ReportCapacity)
+            && envelope.version == protocol
+            && envelope.request_id.is_none()
+            && envelope.proof.is_complete()
+            && let ServerMessage::Error(error) = &envelope.message
+            && error.code == ProtocolErrorCode::QueueFull
+        {
+            return Err(ControlError::ConnectionRejected {
+                code: error.code,
+                message: error.message.clone(),
+                retryable: error.retryable,
+            });
+        }
+        validate_handshake(&envelope, protocol, request_id)
             .cloned()
             .map_err(|error| match error {
                 HandshakeError::InvalidReply(ReplyError::UnsupportedVersion { actual }) => {
@@ -4603,6 +4677,91 @@ mod tests {
                         actual: "response",
                     }
                 ));
+            }
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn handshake_reports_uncorrelated_capacity_only_when_requested() {
+        for (policy, version, complete, code) in [
+            (
+                HandshakePolicy::ReportCapacity,
+                PROTOCOL_VERSION,
+                true,
+                ProtocolErrorCode::QueueFull,
+            ),
+            (
+                HandshakePolicy::Correlated(PROTOCOL_VERSION),
+                PROTOCOL_VERSION,
+                true,
+                ProtocolErrorCode::QueueFull,
+            ),
+            (
+                HandshakePolicy::ReportCapacity,
+                PROTOCOL_VERSION + 1,
+                true,
+                ProtocolErrorCode::QueueFull,
+            ),
+            (
+                HandshakePolicy::ReportCapacity,
+                PROTOCOL_VERSION,
+                false,
+                ProtocolErrorCode::QueueFull,
+            ),
+            (
+                HandshakePolicy::ReportCapacity,
+                PROTOCOL_VERSION,
+                true,
+                ProtocolErrorCode::InvalidRequest,
+            ),
+        ] {
+            let (client, mut daemon) = UnixStream::pair().unwrap();
+            let server = thread::spawn(move || {
+                let _: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+                write_frame(
+                    &mut daemon,
+                    &ServerEnvelope {
+                        version,
+                        request_id: None,
+                        proof: proof(if complete { "session" } else { "" }, "boot", "incarnation"),
+                        message: ServerMessage::Error(ProtocolError::new(code, "refused", false)),
+                    },
+                )
+                .unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let error = ControlClient::from_stream_at(
+                client,
+                deadline,
+                deadline,
+                policy,
+                None::<fn() -> Instant>,
+            )
+            .unwrap_err();
+            match (policy, version, complete, code) {
+                (
+                    HandshakePolicy::ReportCapacity,
+                    PROTOCOL_VERSION,
+                    true,
+                    ProtocolErrorCode::QueueFull,
+                ) => {
+                    assert!(
+                        matches!(error, ControlError::ConnectionRejected { code: ProtocolErrorCode::QueueFull, retryable: false, ref message } if message == "refused")
+                    );
+                }
+                (_, PROTOCOL_VERSION, _, _) => {
+                    assert!(matches!(
+                        error,
+                        ControlError::RequestIdMismatch {
+                            expected: 1,
+                            actual: None
+                        }
+                    ));
+                }
+                _ => assert!(
+                    matches!(error, ControlError::UnsupportedVersion { actual } if actual == version)
+                ),
             }
             server.join().unwrap();
         }

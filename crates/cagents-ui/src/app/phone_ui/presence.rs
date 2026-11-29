@@ -22,6 +22,7 @@ use cagents::control::{
     ControlClient, ControlError, Hangup, is_timeout_error, watch_control_directory,
 };
 use cagents::daemon::{HostLease, RuntimePaths};
+use cagents::terminal_ipc::ProtocolErrorCode;
 use cosmic::iced::futures::{SinkExt, Stream};
 use tokio::sync::watch;
 
@@ -220,24 +221,7 @@ fn wait_for_daemon(
         };
         let delay = match connect(&paths.socket, stop) {
             Ok(client) => return Ok(Some(client)),
-            // bind publishes the path before listen, which emits no edge.
-            // A starting daemon holds the lease even if it pauses there.
-            Err(ControlError::Connect(error)) => (matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
-            ) && HostLease::is_held(paths).unwrap_or(false))
-            .then_some(Duration::from_millis(250)),
-            // A live daemon can become ready without replacing its socket.
-            Err(
-                ControlError::Remote {
-                    retryable: true, ..
-                }
-                | ControlError::ConnectionRejected {
-                    retryable: true, ..
-                },
-            ) => Some(Duration::from_secs(2)),
-            Err(error) if is_timeout_error(&error) => Some(Duration::from_secs(2)),
-            Err(_) => None,
+            Err(error) => reconnect_delay(&error, paths),
         };
         let descriptors = [
             canceled.as_raw_fd(),
@@ -249,6 +233,33 @@ fn wait_for_daemon(
         wait_for_socket_edge(descriptors, delay)?;
     }
     Ok(None)
+}
+
+fn reconnect_delay(error: &ControlError, paths: &RuntimePaths) -> Option<Duration> {
+    const RETRY: Duration = Duration::from_secs(2);
+    match error {
+        // bind publishes the path before listen, which emits no edge.
+        // A starting daemon holds the lease even if it pauses there.
+        ControlError::Connect(error) => (matches!(
+            error.kind(),
+            io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut
+        ) && HostLease::is_held(paths).unwrap_or(false))
+        .then_some(Duration::from_millis(250)),
+        // Client capacity can free up without a filesystem edge. The daemon
+        // may close before the client can send Connect and read the refusal.
+        ControlError::ConnectionRejected {
+            code: ProtocolErrorCode::QueueFull,
+            ..
+        }
+        | ControlError::Remote {
+            retryable: true, ..
+        }
+        | ControlError::ConnectionRejected {
+            retryable: true, ..
+        } => Some(RETRY),
+        error if error.is_connection_closed() || is_timeout_error(error) => Some(RETRY),
+        _ => None,
+    }
 }
 
 fn wait_for_socket_edge(descriptors: [RawFd; 3], delay: Option<Duration>) -> io::Result<()> {
@@ -274,8 +285,16 @@ fn wait_for_socket_edge(descriptors: [RawFd; 3], delay: Option<Duration>) -> io:
 
 #[cfg(test)]
 mod tests {
+    use cagents::{
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+        terminal_ipc::{
+            ClientEnvelope, ClientRequest, MobileWatch, PROTOCOL_VERSION, ProtocolError,
+            ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
+        },
+    };
+
     use super::*;
-    use std::{hash::DefaultHasher, sync::mpsc};
+    use std::{hash::DefaultHasher, os::unix::net::UnixListener, sync::mpsc};
 
     #[test]
     fn a_changed_count_keeps_the_same_subscription() {
@@ -317,6 +336,159 @@ mod tests {
 
         drop(cancel);
         assert!(result.recv_timeout(Duration::from_secs(2)).unwrap());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_capacity_refusal_reconnects_to_the_same_socket() {
+        reconnect_after_admission_refusal(true);
+    }
+
+    #[test]
+    fn a_close_during_admission_reconnects_to_the_same_socket() {
+        reconnect_after_admission_refusal(false);
+    }
+
+    #[test]
+    fn permanent_handshake_failures_wait_for_a_socket_edge() {
+        let paths = RuntimePaths {
+            directory: "unused".into(),
+            socket: "unused/daemon.sock".into(),
+            lock: "unused/daemon.lock".into(),
+        };
+        for error in [
+            ControlError::UnsupportedVersion {
+                actual: PROTOCOL_VERSION + 1,
+            },
+            ControlError::RequestIdMismatch {
+                expected: 1,
+                actual: None,
+            },
+            ControlError::IncompleteProof,
+            ControlError::Remote {
+                code: ProtocolErrorCode::UnsupportedVersion,
+                message: "incompatible daemon".into(),
+                retryable: false,
+            },
+        ] {
+            assert_eq!(reconnect_delay(&error, &paths), None, "{error}");
+        }
+    }
+
+    fn reconnect_after_admission_refusal(send_refusal: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("instance");
+        std::fs::create_dir(&directory).unwrap();
+        let paths = RuntimePaths {
+            socket: directory.join("daemon.sock"),
+            lock: root.path().join("daemon.lock"),
+            directory,
+        };
+        let daemon = UnixListener::bind(&paths.socket).unwrap();
+        daemon.set_nonblocking(true).unwrap();
+        let budget = Duration::from_secs(5);
+        let accept = || {
+            wait_for_socket_edge([daemon.as_raw_fd(), -1, -1], Some(budget)).unwrap();
+            let (stream, _) = daemon.accept().unwrap();
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(budget)).unwrap();
+            stream.set_write_timeout(Some(budget)).unwrap();
+            stream
+        };
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("session"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        };
+        let (wake, canceled) = UnixStream::pair().unwrap();
+        let stop = Arc::new(Stop {
+            closed: AtomicBool::new(false),
+            hangup: Mutex::new(None),
+        });
+        let _cancel = CancelOnDrop {
+            stop: stop.clone(),
+            wake,
+        };
+        let (finished, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let outcome = wait_for_daemon(&paths, &stop, &canceled)
+                .map(|client| client.map(|(_, count)| count));
+            let _ = finished.send(outcome);
+        });
+
+        let reply = |wire: &mut UnixStream, request_id, message| {
+            write_frame(
+                wire,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id,
+                    proof: proof.clone(),
+                    message,
+                },
+            )
+            .unwrap();
+        };
+        let request = |wire: &mut UnixStream| read_frame::<ClientEnvelope>(wire).unwrap().unwrap();
+        let mut first = accept();
+        if send_refusal {
+            reply(
+                &mut first,
+                None,
+                ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::QueueFull,
+                    "the daemon is at capacity",
+                    false,
+                )),
+            );
+            // Send without waiting for Connect, then let its write finish so
+            // this case exercises refusal decoding.
+            assert!(matches!(
+                request(&mut first).request,
+                ClientRequest::Connect { .. }
+            ));
+        }
+        let _ = first.shutdown(Shutdown::Both);
+        drop(first);
+
+        // Keep the listener and directory in place while the observer retries.
+        let mut second = accept();
+        let hello = request(&mut second);
+        assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+        let respond = |wire: &mut UnixStream, id, response| {
+            reply(wire, Some(id), ServerMessage::Response { response });
+        };
+        respond(
+            &mut second,
+            hello.request_id,
+            ServerResponse::Connected {
+                proof: proof.clone(),
+                resumed: Vec::new(),
+            },
+        );
+        let watch = request(&mut second);
+        assert!(matches!(
+            watch.request,
+            ClientRequest::WatchMobile {
+                topic: MobileWatch::BridgePresence
+            }
+        ));
+        respond(&mut second, watch.request_id, ServerResponse::Accepted);
+        let snapshot = request(&mut second);
+        assert!(matches!(
+            snapshot.request,
+            ClientRequest::ReadMobileBridges {
+                include_endpoints: false
+            }
+        ));
+        respond(
+            &mut second,
+            snapshot.request_id,
+            ServerResponse::MobileBridges {
+                count: 2,
+                endpoints: Vec::new(),
+            },
+        );
+        assert_eq!(result.recv_timeout(budget).unwrap().unwrap(), Some(2));
         worker.join().unwrap();
     }
 
