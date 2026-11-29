@@ -63,10 +63,29 @@ struct Receipt {
     proof: HostSessionProof,
     #[serde(default)]
     sources: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_head: Option<String>,
     #[serde(default)]
     paired_closed: bool,
     #[serde(default)]
     paired_holder: Option<Record>,
+}
+
+impl Receipt {
+    fn recognizes(&self, digest: [u8; 32]) -> bool {
+        if self.sources.contains(&digest) {
+            return true;
+        }
+        self.archive_head.as_deref().is_some_and(|head| {
+            let mut recognized = false;
+            let read = crate::upgrade::handoff::Store::visit_native_sources(head, |source| {
+                recognized = source.id == self.record.terminal
+                    && source_digest(&source).is_ok_and(|issued| issued == digest);
+                !recognized
+            });
+            read.is_ok() && recognized
+        })
+    }
 }
 
 pub(super) fn source_digest(source: &crate::chat::Session) -> Result<[u8; 32], String> {
@@ -103,6 +122,7 @@ pub(super) fn publish(
             .chain(std::iter::once(&recovery.source))
             .map(source_digest)
             .collect::<Result<_, _>>()?,
+        archive_head: recovery.archive_head.clone(),
         paired_closed: recovery.source.terminal.is_none(),
         paired_holder: recovery.paired_holder.clone(),
     };
@@ -121,6 +141,7 @@ pub fn publish_closed_source(
         record: record.clone(),
         proof: proof.clone(),
         sources: vec![source_digest(source)?],
+        archive_head: None,
         paired_closed: source.terminal.is_none(),
         paired_holder: None,
     };
@@ -297,7 +318,7 @@ impl Detached {
             &self.record.holder,
             ReceiptKind::Update,
             true,
-            |receipt| self.matches_receipt(receipt) && receipt.sources.contains(&digest),
+            |receipt| self.matches_receipt(receipt) && receipt.recognizes(digest),
         )
     }
 
@@ -479,7 +500,7 @@ fn inspect_closed_source_in(
             && &receipt.record.boot == boot
             && receipt.proof == *issued
             && receipt.paired_closed
-            && receipt.sources.contains(&digest)
+            && receipt.recognizes(digest)
             && name == format!("{prefix}{}-{}.closed", holder.pid, holder.start).as_str()
         {
             // The receipt is published before discovery is removed.
@@ -675,7 +696,7 @@ fn find_source(
                 && receipt.record.boot == proof.boot_id
                 && receipt.proof.boot_id == proof.boot_id
                 && receipt.proof.is_complete()
-                && receipt.sources.contains(&digest)
+                && receipt.recognizes(digest)
             {
                 matched = Some(receipt.clone());
             }
@@ -731,6 +752,7 @@ mod tests {
             record,
             proof,
             sources: vec![source_digest(&source).unwrap()],
+            archive_head: None,
             paired_closed: true,
             paired_holder: None,
         };
@@ -925,6 +947,7 @@ mod tests {
             record: record.clone(),
             proof: original.clone(),
             sources: vec![source_digest(&source).unwrap()],
+            archive_head: None,
             paired_closed: true,
             paired_holder: None,
         };

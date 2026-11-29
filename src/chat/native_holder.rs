@@ -40,6 +40,10 @@ pub struct Recovery {
     #[serde(default)]
     pub paired_holder: Option<crate::terminal::holder::Record>,
     pub previous_sources: Vec<super::Session>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_head: Option<String>,
+    #[serde(skip)]
+    archive_enabled: bool,
     pub confirmed_thread: Option<String>,
     pub server_version: Option<String>,
     pub server_identity: Option<super::protocol::ServerIdentity>,
@@ -54,32 +58,73 @@ impl Recovery {
                 .previous_sources
                 .iter()
                 .any(|issued| issued_source_matches(issued, source))
+            || self.archive_head.as_deref().is_some_and(|head| {
+                let mut recognized = false;
+                let result = crate::upgrade::handoff::Store::visit_native_sources(head, |issued| {
+                    recognized = issued_source_matches(&issued, source);
+                    !recognized
+                });
+                result.is_ok() && recognized
+            })
     }
 
-    fn select_sources(&self, sources: Option<&[super::Session]>) -> Self {
-        let Some(sources) = sources else {
-            return self.clone();
+    fn select_sources(
+        &self,
+        sources: Option<&[super::Session]>,
+        reference_supported: bool,
+    ) -> Result<Self, String> {
+        if sources.is_none() && reference_supported {
+            return Ok(self.clone());
+        }
+        let matches = |issued: &super::Session| {
+            sources.is_none_or(|sources| {
+                sources
+                    .iter()
+                    .any(|source| issued_source_matches(issued, source))
+            })
         };
-        Self {
+        let mut previous_sources = Vec::new();
+        if !sources.is_some_and(<[super::Session]>::is_empty)
+            && let Some(head) = &self.archive_head
+        {
+            crate::upgrade::handoff::Store::visit_native_sources(head, |issued| {
+                if matches(&issued) && !previous_sources.contains(&issued) {
+                    previous_sources.push(issued);
+                }
+                sources.is_none_or(|sources| {
+                    sources
+                        .iter()
+                        .any(|source| source != &self.source && !previous_sources.contains(source))
+                })
+            })?;
+            previous_sources.reverse();
+        }
+        previous_sources.extend(
+            self.previous_sources
+                .iter()
+                .filter(|issued| matches(issued))
+                .cloned(),
+        );
+        Ok(Self {
             source: self.source.clone(),
             execution_console: self.execution_console.clone(),
             paired_holder: self.paired_holder.clone(),
-            previous_sources: self
-                .previous_sources
-                .iter()
-                .filter(|issued| {
-                    sources
-                        .iter()
-                        .any(|source| issued_source_matches(issued, source))
-                })
-                .cloned()
-                .collect(),
+            previous_sources,
+            archive_head: None,
+            archive_enabled: false,
             confirmed_thread: self.confirmed_thread.clone(),
             server_version: self.server_version.clone(),
             server_identity: self.server_identity.clone(),
             server_process: self.server_process.clone(),
             execution_environment: self.execution_environment.clone(),
+        })
+    }
+
+    fn import_history(mut self) -> Result<Self, String> {
+        if self.archive_head.is_some() {
+            self = self.select_sources(None, false)?;
         }
+        Ok(self)
     }
 
     fn validate(&self, boot: &BootId) -> Result<(), String> {
@@ -132,10 +177,7 @@ impl Recovery {
         }) {
             return Err("Native console has inconsistent private pairing evidence".into());
         }
-        if !valid(&self.source)
-            || self.previous_sources.len() > 1024
-            || self.previous_sources.iter().any(|source| !valid(source))
-        {
+        if !valid(&self.source) || self.previous_sources.iter().any(|source| !valid(source)) {
             return Err("Native holder has inconsistent ownership evidence".into());
         }
         if self.confirmed_thread.as_ref().is_some_and(|id| {
@@ -221,21 +263,11 @@ impl Recovery {
     }
 
     fn remember_source(&mut self) -> Result<(), String> {
-        if !self.previous_sources.contains(&self.source) {
-            // Bound retained recipes by bytes as well as count. A large launch
-            // environment must not multiply into gigabytes over proof rotations.
-            const MAX_RECOVERY_BYTES: usize = 4 * 1024 * 1024;
-            let retained = serde_json::to_vec(self)
-                .map_err(|error| error.to_string())?
-                .len();
-            let additional = serde_json::to_vec(&self.source)
-                .map_err(|error| error.to_string())?
-                .len();
-            if self.previous_sources.len() >= 1024
-                || retained.saturating_add(additional) > MAX_RECOVERY_BYTES
-            {
-                return Err("Native holder ownership lineage is full".into());
-            }
+        if self.archive_enabled {
+            let store = crate::upgrade::handoff::Store::discover()?;
+            let head = store.append_native_source(self.archive_head.clone(), &self.source)?;
+            self.archive_head = Some(head);
+        } else if !self.previous_sources.contains(&self.source) {
             self.previous_sources.push(self.source.clone());
         }
         Ok(())
@@ -397,6 +429,8 @@ mod tests {
             execution_console: None,
             paired_holder: None,
             previous_sources: Vec::new(),
+            archive_head: None,
+            archive_enabled: false,
             confirmed_thread: None,
             server_version: None,
             server_identity: None,
@@ -411,6 +445,64 @@ mod tests {
             canonical_home: "/var/tmp/confirmed-codex-home".into(),
             reported_home: "/var/tmp/confirmed-codex-home".into(),
         }
+    }
+
+    #[test]
+    fn archived_native_adoption_keeps_unsaved_aliases_outside_the_transfer() {
+        const FIXTURE: &str = "CAGENTS_NATIVE_HISTORY_TEST";
+        if std::env::var_os(FIXTURE).is_none() {
+            let directory = crate::test_fixture::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "chat::native_holder::tests::archived_native_adoption_keeps_unsaved_aliases_outside_the_transfer"])
+                .env("XDG_DATA_HOME", directory.path())
+                .env("HOME", directory.path())
+                .env(FIXTURE, directory.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut recovery = recovery();
+        recovery.archive_enabled = true;
+        recovery
+            .source
+            .launch
+            .recipe
+            .environment
+            .insert("FIXTURE".into(), "x".repeat(512 * 1024));
+        let oldest = recovery.source.clone();
+        recovery
+            .confirm(
+                uuid::Uuid::new_v4().to_string(),
+                server_identity(),
+                crate::daemon::holder_registry::Process { pid: 42, start: 1 },
+            )
+            .unwrap();
+        for generation in 0..10 {
+            let current = recovery.source.clone();
+            let mut proof = current.proof.clone().unwrap();
+            proof.host_incarnation =
+                crate::model::HostIncarnation::new(format!("generation-{generation}"));
+            recovery.adopt(&current, proof).unwrap();
+            let compact = recovery.select_sources(None, true).unwrap();
+            assert!(compact.previous_sources.is_empty());
+            assert!(serde_json::to_vec(&compact).unwrap().len() < 600 * 1024);
+        }
+        let projected = recovery
+            .select_sources(Some(std::slice::from_ref(&oldest)), true)
+            .unwrap();
+        assert_eq!(projected.previous_sources, vec![oldest.clone()]);
+        assert!(projected.archive_head.is_none());
+        let imported = recovery
+            .select_sources(None, true)
+            .unwrap()
+            .import_history()
+            .unwrap();
+        assert!(imported.previous_sources.contains(&oldest));
+        assert!(serde_json::to_vec(&imported).unwrap().len() > 4 * 1024 * 1024);
+        let mut forged = oldest;
+        forged.launch.recipe.arguments.push("--forged".into());
+        assert!(!recovery.recognizes(&forged));
     }
 
     #[test]

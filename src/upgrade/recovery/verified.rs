@@ -87,7 +87,7 @@ fn validate_bytes(
     if digest(&bytes) != settled.witness.checkpoint_hash {
         return Err("The actual Prepared checkpoint or archive changed".into());
     }
-    super::super::handoff::validate_checkpoint_bytes(&bytes)?;
+    super::super::handoff::validate_checkpoint_at(checkpoint, &bytes)?;
     let issued: IssuedCheckpoint =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if issued.phase != super::super::handoff::Phase::Prepared || issued.proof != settled.source {
@@ -520,6 +520,7 @@ pub(super) mod tests {
             );
             let record = RecoveryRecord {
                 version: 2,
+                terminal_histories: Default::default(),
                 origin: Origin::AcknowledgedPrepare,
                 job,
                 request_identity: digest(&serde_json::to_vec(&reviewed).unwrap()),

@@ -772,6 +772,7 @@ mod tests {
             options: Default::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         };
         let handle = TerminalHandle::spawn(
             source.clone(),
@@ -1003,6 +1004,7 @@ mod tests {
             options: Default::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         };
         let handle = TerminalHandle::spawn(
             source.clone(),
@@ -1245,6 +1247,7 @@ mod tests {
             options: Default::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         };
         let handle = TerminalHandle::spawn(
             source.clone(),
@@ -1373,6 +1376,7 @@ mod tests {
             options: Default::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         };
         let handle = TerminalHandle::spawn(
             source.clone(),
@@ -1506,6 +1510,7 @@ mod tests {
                         options: Default::default(),
                         execution_environment: None,
                         execution_recipe: None,
+                        archived_history: None,
                     }),
                     ..Default::default()
                 },

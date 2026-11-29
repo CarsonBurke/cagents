@@ -119,6 +119,7 @@ impl CloseSafetyShell {
                 options: crate::terminal::TerminalSpawnOptions::default(),
                 execution_environment: None,
                 execution_recipe: None,
+                archived_history: None,
             });
         }
         let terminal = TerminalHandle::spawn_with_execution_installed(

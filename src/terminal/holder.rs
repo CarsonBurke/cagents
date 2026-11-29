@@ -38,9 +38,123 @@ pub struct Recovery {
     /// survive adoption even when the published source is a fresh/shell tuple.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_recipe: Option<crate::model::LaunchRecipe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_history: Option<crate::upgrade::handoff::TerminalHistory>,
 }
 
 impl Recovery {
+    pub(super) fn compact_history(mut self) -> Result<Self, String> {
+        if self.archived_history.is_none() && self.previous_sources.len() > 1 {
+            let store = crate::upgrade::handoff::Store::discover()?;
+            let archived =
+                store.archive_terminal_history(&self.previous_sources, &self.relaunches)?;
+            let immediate = self.previous_sources.pop().expect("checked history length");
+            self.previous_sources.clear();
+            self.previous_sources.push(immediate);
+            self.relaunches.clear();
+            self.archived_history = Some(archived);
+        }
+        Ok(self)
+    }
+
+    pub(super) fn transfer_history_from(mut self, current: &Self) -> Result<Self, String> {
+        let Some(prior) = &current.archived_history else {
+            return self.compact_history();
+        };
+        if self.source == current.source {
+            self.previous_sources.clone_from(&current.previous_sources);
+            self.relaunches.clear();
+            self.archived_history.clone_from(&current.archived_history);
+            return Ok(self);
+        }
+        let immediate = self
+            .previous_sources
+            .pop()
+            .filter(|source| *source == current.source)
+            .ok_or("The proposed terminal owner lacks its exact immediate source")?;
+        let store = crate::upgrade::handoff::Store::discover()?;
+        self.archived_history = Some(store.extend_holder_history(prior, &immediate)?);
+        self.previous_sources.clear();
+        self.previous_sources.push(immediate);
+        self.relaunches.clear();
+        Ok(self)
+    }
+
+    pub(super) fn preserves_history(&self, current: &Self) -> Result<bool, String> {
+        if let (Some(reference), Some(prior)) = (&self.archived_history, &current.archived_history)
+        {
+            if self.source == current.source {
+                return Ok(reference == prior && self.previous_sources == current.previous_sources);
+            }
+            let store = crate::upgrade::handoff::Store::observe_existing()?
+                .ok_or("The terminal holder lineage store is missing")?;
+            let immediate = self
+                .previous_sources
+                .last()
+                .ok_or("The terminal holder lineage is missing its immediate source")?;
+            return store.verifies_holder_edge(reference, prior, immediate);
+        }
+
+        // One migration from a legacy inline holder or an old rollback
+        // reader still has the fixed size limit of its original protocol.
+        let next = self.clone().with_history()?;
+        let current = current.clone().with_history()?;
+        Ok(current
+            .previous_sources
+            .iter()
+            .all(|source| next.previous_sources.contains(source)))
+    }
+
+    pub(super) fn with_history(mut self) -> Result<Self, String> {
+        if let Some(reference) = self.archived_history.take() {
+            let store = crate::upgrade::handoff::Store::observe_existing()?
+                .ok_or("The terminal holder lineage store is missing")?;
+            let (sources, relaunches) = store.read_terminal_history(&reference)?;
+            if self.previous_sources.len() != 1
+                || sources.last() != self.previous_sources.first()
+                || sources.iter().any(|source| {
+                    source.id != self.source.id
+                        || source.continuity.live_proof().is_none_or(|proof| {
+                            !proof.is_complete()
+                                || self
+                                    .source
+                                    .continuity
+                                    .live_proof()
+                                    .is_none_or(|owner| proof.boot_id != owner.boot_id)
+                        })
+                })
+                || relaunches.iter().any(|accepted| {
+                    accepted.source != self.source && !sources.contains(&accepted.source)
+                })
+            {
+                return Err(
+                    "Archived terminal lineage differs from the holder's issued edge".into(),
+                );
+            }
+            self.previous_sources = sources;
+            self.relaunches = relaunches;
+        }
+        Ok(self)
+    }
+
+    pub(super) fn legacy_history(
+        &self,
+        record: &Record,
+    ) -> Result<Option<Option<crate::upgrade::handoff::TerminalHistory>>, String> {
+        crate::upgrade::handoff::Store::read_holder_lineage_binding(
+            record,
+            cleanup::digest(&self.source)?,
+        )
+    }
+
+    pub(super) fn bind_legacy_history(&self, record: &Record) -> Result<(), String> {
+        crate::upgrade::handoff::Store::discover()?.write_holder_lineage_binding(
+            record,
+            cleanup::digest(&self.source)?,
+            &self.archived_history,
+        )
+    }
+
     pub(crate) fn validate(&self, boot: &BootId, terminal: TerminalId) -> Result<(), String> {
         let proof = self
             .source
@@ -50,6 +164,8 @@ impl Recovery {
             .ok_or("holder has no complete ownership proof for this boot")?;
         if self.source.id != terminal
             || self.previous_sources.len() > 1024
+            || self.archived_history.is_some()
+                && (self.previous_sources.len() != 1 || !self.relaunches.is_empty())
             || self.previous_sources.iter().any(|source| {
                 source.id != terminal
                     || source

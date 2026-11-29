@@ -4124,7 +4124,7 @@ pub(super) fn restore_upgrade_with_digest(
     expected_digest: Option<&str>,
 ) -> Result<RestoredUpgrade, String> {
     let store = crate::upgrade::handoff::Store::discover()?;
-    let checkpoint = store.load_for_restore(expected_digest)?;
+    let checkpoint = store.load_for_restore_with_digest(expected_digest)?;
     let mut restored = restore_upgrade_checkpoint(
         host,
         store,
@@ -4522,7 +4522,7 @@ fn restore_upgrade_from(
     proc_root: &std::path::Path,
     holders: Option<&std::path::Path>,
 ) -> Result<Vec<TerminalId>, String> {
-    let checkpoint = store.load()?;
+    let checkpoint = store.load_for_restore_with_digest(None)?;
     let mut restored = restore_upgrade_checkpoint(host, store, checkpoint, proc_root, holders)?;
     restored.finish(host)?;
     Ok(restored.unattached)
@@ -4911,7 +4911,7 @@ pub(super) fn finish_installed_carried_terminals(host: &SharedHost) -> Result<()
 fn restore_upgrade_checkpoint(
     host: &SharedHost,
     store: crate::upgrade::handoff::Store,
-    checkpoint: Option<crate::upgrade::handoff::Checkpoint>,
+    checkpoint: Option<(crate::upgrade::handoff::Checkpoint, String)>,
     proc_root: &std::path::Path,
     holders: Option<&std::path::Path>,
 ) -> Result<RestoredUpgrade, String> {
@@ -4932,7 +4932,7 @@ fn restore_upgrade_checkpoint(
             .unwrap_or_else(|p| p.into_inner())
             .upgrade_evidence = Some(store.clone());
     };
-    let Some(mut checkpoint) = checkpoint else {
+    let Some((mut checkpoint, saved_digest)) = checkpoint else {
         publish();
         return Ok(RestoredUpgrade::default());
     };
@@ -5006,11 +5006,8 @@ fn restore_upgrade_checkpoint(
     let ready_checkpoint = (checkpoint.phase == Phase::Ready).then(|| checkpoint.clone());
     // Finishing a console intent must never admit unfinished recipe replay.
     let can_resume_console = checkpoint.phase != Phase::Prepared && checkpoint.terminals.is_empty();
+    let restoring_digest = store.transition_restore_phase(&saved_digest, Phase::Restoring)?;
     checkpoint.phase = Phase::Restoring;
-    #[cfg(target_os = "macos")]
-    let restoring_digest = store.save_with_digest(&checkpoint)?;
-    #[cfg(not(target_os = "macos"))]
-    store.save(&checkpoint)?;
     host.lock()
         .unwrap_or_else(|p| p.into_inner())
         .retained_startup_checkpoint = Some(checkpoint.clone());
@@ -5169,23 +5166,25 @@ fn restore_upgrade_checkpoint(
                     true
                 })
             };
-            let descriptor = if pair.is_some() {
-                start_terminal_view_owned(
-                    host,
-                    0,
-                    session,
-                    terminal.options.clone(),
-                    None,
-                    paired,
-                    None,
-                    None,
-                    None,
-                    Some(terminal.recipe.clone()),
-                )
-                .map(|(descriptor, _)| descriptor)
-            } else {
-                spawn_terminal_view(host, 0, session, terminal.options.clone(), None, paired)
-            }
+            let previous = checkpoint_relaunch_history(
+                host,
+                &terminal.source,
+                &terminal.previous_sources,
+                &terminal.relaunches,
+                &terminal.options,
+            );
+            let (descriptor, _) = start_terminal_view_owned(
+                host,
+                0,
+                session,
+                terminal.options.clone(),
+                None,
+                paired,
+                None,
+                previous,
+                None,
+                pair.is_some().then(|| terminal.recipe.clone()),
+            )
             .map_err(|error| error.message)?;
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             if paired && let Some(chat) = state.chats.get_mut(&terminal.source.id) {
@@ -5261,8 +5260,7 @@ fn restore_upgrade_checkpoint(
         // Restoring, which is never automatically replayed for native sessions.
         let closed = close_failed_restore(host, &adopted, holders).is_ok();
         if closed {
-            checkpoint.phase = Phase::Ready;
-            store.save(&checkpoint)?;
+            store.transition_restore_phase(&restoring_digest, Phase::Ready)?;
         }
         // Any failure observed while stopping is an abandoned replay, not a
         // broken one: report the stop and let the caller shut down promptly.
@@ -5555,6 +5553,7 @@ fn adopt_carried_terminal(
                         options: terminal.options.clone(),
                         execution_environment: None,
                         execution_recipe: None,
+                        archived_history: None,
                     },
                     false,
                 ))
@@ -5727,21 +5726,72 @@ fn adopt_carried_terminal(
         recipe: session.launch.clone(),
         last_exit: None,
     };
-    let restarted = spawn_terminal_view(host, 0, session, terminal.options.clone(), None, false)
-        .and_then(|_| {
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .adopt_upgrade_lineage(
-                    &terminal.source,
-                    &terminal.previous_sources,
-                    &terminal.relaunches,
-                )
-        });
+    let previous = checkpoint_relaunch_history(
+        host,
+        &terminal.source,
+        &terminal.previous_sources,
+        &terminal.relaunches,
+        &terminal.options,
+    );
+    let restarted = start_terminal_view(
+        host,
+        0,
+        session,
+        terminal.options.clone(),
+        None,
+        false,
+        None,
+        previous,
+    )
+    .and_then(|_| {
+        host.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .adopt_upgrade_lineage(
+                &terminal.source,
+                &terminal.previous_sources,
+                &terminal.relaunches,
+            )
+    });
     if let Err(error) = restarted {
         tracing::warn!(terminal = %id, error = %error.message,
             "could not restart a carried terminal");
     }
     false
+}
+
+/// Preserve the verified launch history in the new holder before a reissued
+/// terminal becomes visible. A same-boot holder can keep the exact old
+/// descriptors through an ordinary successor crash.
+fn checkpoint_relaunch_history(
+    host: &SharedHost,
+    source: &TerminalSession,
+    previous_sources: &[TerminalSession],
+    relaunches: &[crate::terminal_ipc::UpgradeRelaunch],
+    options: &TerminalSpawnOptions,
+) -> Option<crate::terminal::holder::Recovery> {
+    let boot = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .proof()
+        .boot_id
+        .clone();
+    std::iter::once(source)
+        .chain(previous_sources)
+        .all(|issued| {
+            issued
+                .continuity
+                .live_proof()
+                .is_some_and(|owner| owner.boot_id == boot)
+        })
+        .then(|| crate::terminal::holder::Recovery {
+            source: source.clone(),
+            previous_sources: previous_sources.to_vec(),
+            relaunches: relaunches.to_vec(),
+            options: options.clone(),
+            execution_environment: None,
+            execution_recipe: None,
+            archived_history: None,
+        })
 }
 
 /// Positively ends everything a failed restore started, so the checkpoint
@@ -6121,6 +6171,7 @@ pub(super) fn spawn_console_replacement(
         options: options.clone(),
         execution_environment: None,
         execution_recipe: None,
+        archived_history: None,
     };
     let (_, handle) = start_terminal_view_owned_reserved(
         shared,
@@ -6417,6 +6468,7 @@ fn start_terminal_view_owned_reserved(
                 options: options.clone(),
                 execution_environment: retained_environment.clone(),
                 execution_recipe: execution_recipe.clone(),
+                archived_history: None,
             }
         });
         (holder, publication_source, reservation)

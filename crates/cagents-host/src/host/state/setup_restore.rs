@@ -533,6 +533,7 @@ mod tests {
                     options: Default::default(),
                     execution_environment: None,
                     execution_recipe: None,
+                    archived_history: None,
                 }),
                 ..Default::default()
             },

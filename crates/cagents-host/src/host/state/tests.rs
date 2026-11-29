@@ -25,15 +25,9 @@ fn restore_keeps_the_checkpoint_until_ready_publication_is_finalized() {
     let store = Store::open(directory.path()).unwrap();
     let path = store.path.clone();
     store.save(&checkpoint).unwrap();
-    let restore = |store| {
-        restore_upgrade_checkpoint(
-            &host,
-            store,
-            Some(checkpoint.clone()),
-            directory.path(),
-            None,
-        )
-        .unwrap()
+    let restore = |store: Store| {
+        let saved = store.load_for_restore_with_digest(None).unwrap();
+        restore_upgrade_checkpoint(&host, store, saved, directory.path(), None).unwrap()
     };
     let interrupted = restore(store);
     let evidence = std::fs::read(&path).unwrap();

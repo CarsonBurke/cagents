@@ -1,5 +1,6 @@
 //! Current-incarnation evidence after authenticated orphan adoption. The
 //! immutable original outcome remains the only classification of Prepared.
+use super::super::super::handoff::{Store, TerminalHistories};
 use super::super::*;
 use crate::terminal_ipc::TerminalDescriptor;
 use std::collections::BTreeMap;
@@ -34,6 +35,63 @@ struct Publication {
     terminals: Vec<TerminalDescriptor>,
     chats: Vec<Session>,
     aliases: Aliases,
+    #[serde(default, skip_serializing_if = "TerminalHistories::is_empty")]
+    witness_histories: TerminalHistories,
+    #[serde(default, skip_serializing_if = "TerminalHistories::is_empty")]
+    terminal_histories: TerminalHistories,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    chat_histories: BTreeMap<TerminalId, String>,
+}
+
+impl Publication {
+    fn expand_history(&mut self, checkpoint: &Path) -> Result<(), String> {
+        Store::expand_terminal_witnesses(
+            checkpoint,
+            &mut self.witness.adopted_terminals,
+            std::mem::take(&mut self.witness_histories),
+        )?;
+        Store::expand_terminal_witnesses(
+            checkpoint,
+            &mut self.terminals,
+            std::mem::take(&mut self.terminal_histories),
+        )?;
+        if !self.chat_histories.is_empty() {
+            let directory = checkpoint
+                .parent()
+                .ok_or("Recovery storage has no directory")?;
+            let store =
+                Store::observe_directory(directory)?.ok_or("Recovery lineage store disappeared")?;
+            for (id, head) in std::mem::take(&mut self.chat_histories) {
+                let aliases = store.read_chat_aliases(head)?;
+                if aliases.iter().any(|item| item.source.id != id)
+                    || self.aliases.insert(id, aliases).is_some()
+                {
+                    return Err("Inconsistent cold recovery conversation aliases".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn compact_history(&mut self, checkpoint: &Path) -> Result<(), String> {
+        let directory = checkpoint
+            .parent()
+            .ok_or("Recovery storage has no directory")?;
+        let store =
+            Store::observe_directory(directory)?.ok_or("Recovery lineage store disappeared")?;
+        self.witness_histories =
+            store.compact_terminal_witnesses(&mut self.witness.adopted_terminals)?;
+        self.terminal_histories = store.compact_terminal_witnesses(&mut self.terminals)?;
+        for (id, aliases) in std::mem::take(&mut self.aliases) {
+            if aliases.len() <= 2 {
+                self.aliases.insert(id, aliases);
+            } else if let Some(head) = store.archive_chat_aliases(&aliases)? {
+                self.chat_histories.insert(id, head);
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct ColdView(Publication);
@@ -239,7 +297,9 @@ impl ColdView {
         let bytes =
             read_checkpoint(&checkpoint.with_file_name(name(&settled.witness.checkpoint_hash)))?
                 .ok_or("The current daemon has no exact settled-recovery observation")?;
-        let publication: Publication = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let mut publication: Publication =
+            serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        publication.expand_history(checkpoint)?;
         if publication.version != 1
             || publication.witness != settled.witness
             || publication.serving != *serving
@@ -331,7 +391,7 @@ pub(super) fn publish_with_retention(
         Ok(()) => Completeness::Verified,
         Err(reason) => Completeness::Unverified { reason },
     };
-    let publication = Publication {
+    let mut publication = Publication {
         version: 1,
         witness: settled.witness.clone(),
         serving: serving.clone(),
@@ -339,7 +399,11 @@ pub(super) fn publish_with_retention(
         terminals: terminals.to_vec(),
         chats: chats.to_vec(),
         aliases: aliases.clone(),
+        witness_histories: Default::default(),
+        terminal_histories: Default::default(),
+        chat_histories: Default::default(),
     };
+    publication.compact_history(checkpoint)?;
     let bytes = serde_json::to_vec(&publication).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > LIMIT {
         return Err("Current settled-recovery observation exceeds its size limit".into());
@@ -540,7 +604,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let observation: Publication = serde_json::from_slice(&bytes).unwrap();
+        let mut observation: Publication = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(observation.terminal_histories.len(), terminals.len());
+        observation.expand_history(&fixture.checkpoint).unwrap();
         assert!(
             matches!(observation.completeness, Completeness::Unverified { reason: Incomplete::AcceptedChat { id } } if id == fixture.source.id)
         );

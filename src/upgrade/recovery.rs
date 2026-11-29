@@ -1273,7 +1273,7 @@ impl PendingRecovery {
     }
 
     fn validate(&self, bytes: &[u8]) -> Result<(), String> {
-        super::handoff::validate_checkpoint_bytes(bytes)?;
+        super::handoff::validate_checkpoint_at(&self.checkpoint_path, bytes)?;
         let terminals: BTreeSet<_> = self.census.terminals.iter().map(|item| item.id).collect();
         let chats: BTreeSet<_> = self.census.chats.iter().map(|item| item.id).collect();
         if terminals.len() != self.census.terminals.len()
@@ -2511,7 +2511,7 @@ fn read_verified_record_identity(
 ) -> Result<RecoveryRecord, String> {
     let path = checkpoint_path.with_file_name(recovery_name(checkpoint_hash));
     let bytes = read_checkpoint(&path)?.ok_or("The recovery daemon has no durable outcome")?;
-    let record: RecoveryRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let record = decode_recovery_record(checkpoint_path, &bytes)?;
     let checkpoint = read_settled_checkpoint(checkpoint_path, checkpoint_hash, &digest(&bytes))?;
     validate_settled_record(&record, &checkpoint, checkpoint_path, target)?;
     if !record.settled
@@ -3414,6 +3414,11 @@ pub struct RecoveryRecord {
     pub adopted_chat_descriptors: Vec<Session>,
     #[serde(default)]
     pub adopted_terminal_descriptors: Vec<crate::terminal_ipc::TerminalDescriptor>,
+    #[serde(
+        default,
+        skip_serializing_if = "super::handoff::TerminalHistories::is_empty"
+    )]
+    terminal_histories: super::handoff::TerminalHistories,
     pub paused_terminals: Vec<TerminalId>,
     pub paused_chats: Vec<TerminalId>,
     pub settled: bool,
@@ -3426,6 +3431,16 @@ pub struct RecoveryRecord {
     #[cfg(feature = "host")]
     #[serde(skip)]
     authority: Option<Continuity>,
+}
+
+fn decode_recovery_record(checkpoint: &Path, bytes: &[u8]) -> Result<RecoveryRecord, String> {
+    let mut record: RecoveryRecord = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    super::handoff::Store::expand_terminal_witnesses(
+        checkpoint,
+        &mut record.adopted_terminal_descriptors,
+        std::mem::take(&mut record.terminal_histories),
+    )?;
+    Ok(record)
 }
 
 fn valid_recovery_windows(windows: &[String]) -> bool {
@@ -3479,7 +3494,7 @@ fn validate_settled_record(
     checkpoint_path: &Path,
     target: &Path,
 ) -> Result<(), String> {
-    super::handoff::validate_checkpoint_bytes(checkpoint)?;
+    super::handoff::validate_checkpoint_at(checkpoint_path, checkpoint)?;
     let index: CheckpointIndex = serde_json::from_slice(checkpoint).map_err(|e| e.to_string())?;
     if record.checkpoint_hash != digest(checkpoint)
         || record.source != index.proof
@@ -3623,7 +3638,7 @@ pub fn classify_retained_prepared(
     let bytes = read_checkpoint(&checkpoint_path.with_file_name(recovery_name(&hash)))?.ok_or(
         "Prepared checkpoint has no matching settled recovery record; evidence was preserved",
     )?;
-    let record: RecoveryRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let record = decode_recovery_record(checkpoint_path, &bytes)?;
     let target = fs::canonicalize(daemon_binary).map_err(|e| e.to_string())?;
     validate_settled_record(&record, &checkpoint, checkpoint_path, &target)?;
     // Extra issued aliases are optional historical hints. The exact canonical
@@ -3680,6 +3695,8 @@ struct Retirement {
     request_identity: String,
     archive_path: PathBuf,
     adopted_chat_descriptors: Vec<Session>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat_history: Option<String>,
     previous: Option<String>,
 }
 
@@ -3738,7 +3755,18 @@ fn load_retirement(
     if digest(&bytes) != active.retirement_hash {
         return Err("Immutable retirement record changed".into());
     }
-    let retired: Retirement = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let mut retired: Retirement = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    if let Some(history) = retired.chat_history.take() {
+        if !retired.adopted_chat_descriptors.is_empty() {
+            return Err("Retirement is inconsistent about its historical owners".into());
+        }
+        let directory = checkpoint
+            .parent()
+            .ok_or("Recovery storage has no directory")?;
+        let store = super::handoff::Store::observe_directory(directory)?
+            .ok_or("Recovery lineage store disappeared")?;
+        retired.adopted_chat_descriptors = store.read_recovery_chats(history)?;
+    }
     if retired.version != 1
         || retired.checkpoint_hash != active.checkpoint_hash
         || !valid_hash(&retired.outcome_hash)
@@ -3756,7 +3784,7 @@ fn load_retirement(
     if digest(&bytes) != retired.outcome_hash {
         return Err("Retirement's immutable original outcome changed".into());
     }
-    let record: RecoveryRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let record = decode_recovery_record(checkpoint, &bytes)?;
     if active
         .target
         .as_ref()
@@ -4109,7 +4137,7 @@ impl AlreadyRecovered {
         if digest(&bytes) != self.outcome_hash {
             return Err("Original settled outcome changed before completion".into());
         }
-        let record: RecoveryRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let record = decode_recovery_record(&self.checkpoint_path, &bytes)?;
         let checkpoint = read_settled_checkpoint(
             &self.checkpoint_path,
             &self.checkpoint_hash,
@@ -4185,7 +4213,7 @@ impl AlreadyRecovered {
         if digest(&bytes) != self.outcome_hash {
             return Err("Original settled outcome changed before completion".into());
         }
-        let record: RecoveryRecord = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let record = decode_recovery_record(&self.checkpoint_path, &bytes)?;
         let checkpoint = read_settled_checkpoint(
             &self.checkpoint_path,
             &self.checkpoint_hash,
@@ -4677,7 +4705,7 @@ fn place_checkpoint_claim(custody: &Path, archive: &Path, expected: &[u8]) -> Re
     if bytes != expected {
         return Err("Canonical checkpoint changed before the archive claim".into());
     }
-    super::handoff::validate_checkpoint_bytes(&bytes)?;
+    super::handoff::validate_checkpoint_at(custody, &bytes)?;
     match rename_noreplace(custody, archive) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -4805,6 +4833,16 @@ fn commit_archive(
     let retirement_hash = if same {
         previous.unwrap()
     } else {
+        let directory = checkpoint
+            .parent()
+            .ok_or("Recovery storage has no directory")?;
+        let store = super::handoff::Store::observe_directory(directory)?
+            .ok_or("Recovery lineage store disappeared")?;
+        let chat_history = if additional.is_empty() {
+            None
+        } else {
+            store.archive_recovery_chats(&additional)?
+        };
         let retired = Retirement {
             version: 1,
             checkpoint_hash: record.checkpoint_hash.clone(),
@@ -4813,7 +4851,8 @@ fn commit_archive(
             job: record.job.clone(),
             request_identity: record.request_identity.clone(),
             archive_path: archive.clone(),
-            adopted_chat_descriptors: additional,
+            adopted_chat_descriptors: Vec::new(),
+            chat_history,
             previous,
         };
         encoded_size(&retired, LIMIT as usize)?;
@@ -5054,6 +5093,7 @@ pub fn take_for_host() -> Result<Option<RecoveryRecord>, String> {
     let authority = inherited.take_authority()?;
     let record = RecoveryRecord {
         version: 2,
+        terminal_histories: Default::default(),
         origin: authority.origin,
         job: authority.job,
         request_identity: authority.request_identity,
@@ -5842,7 +5882,7 @@ fn validate_received_checkpoint(authority: &Authority, phase: Phase) -> Result<(
     #[cfg(not(target_os = "macos"))]
     let checkpoint =
         read_checkpoint(&authority.checkpoint_path)?.ok_or("Recovery checkpoint disappeared")?;
-    super::handoff::validate_checkpoint_bytes(&checkpoint)?;
+    super::handoff::validate_checkpoint_at(&authority.checkpoint_path, &checkpoint)?;
     if validate_checkpoint(authority, &checkpoint)? != phase
         || digest(&checkpoint) != authority.checkpoint_hash
     {
@@ -5955,12 +5995,20 @@ impl RecoveryRecord {
         validate_lock_mode(&held.inherited.legacy, &held.paths[2], "READ")
             .map_err(|e| e.to_string())
     }
-    pub(crate) fn save(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+    fn save(&mut self) -> Result<(), String> {
+        let store = super::handoff::Store::discover()?;
+        let mut descriptors = self.adopted_terminal_descriptors.clone();
+        let histories = store.compact_terminal_witnesses(&mut descriptors)?;
+        let original = std::mem::replace(&mut self.adopted_terminal_descriptors, descriptors);
+        self.terminal_histories = histories;
+        let bytes = serde_json::to_vec(self);
+        self.terminal_histories.clear();
+        self.adopted_terminal_descriptors = original;
+        let bytes = bytes.map_err(|e| e.to_string())?;
         if bytes.len() as u64 > LIMIT {
             return Err("Recovery evidence exceeds its byte limit".into());
         }
-        super::handoff::Store::discover()?.write_named(&self.name(), &bytes)
+        store.write_named(&self.name(), &bytes)
     }
     fn claim(&self) -> Result<(), String> {
         let store = super::handoff::Store::discover()?;
@@ -6003,7 +6051,7 @@ pub fn fixture_settled_outcome(
     chats: &[Session],
 ) -> Result<PathBuf, String> {
     let bytes = read_checkpoint(checkpoint)?.ok_or("Fixture has no checkpoint")?;
-    super::handoff::validate_checkpoint_bytes(&bytes)?;
+    super::handoff::validate_checkpoint_at(checkpoint, &bytes)?;
     census.validate_evidence(source)?;
     let mut census = StoredCensus::from(census);
     census.freeze().map_err(|error| error.to_string())?;
@@ -6045,6 +6093,7 @@ pub fn fixture_settled_outcome(
     let live_chats: BTreeSet<_> = chats.iter().map(|chat| chat.id).collect();
     let record = RecoveryRecord {
         version: 2,
+        terminal_histories: Default::default(),
         origin: Origin::ExplicitRecovery {
             checkpoint: hash.clone(),
         },
