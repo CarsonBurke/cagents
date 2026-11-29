@@ -190,6 +190,8 @@ impl FrozenFamily {
             root.pidfd.try_clone().map_err(|error| error.to_string())?,
             deadline,
         )?;
+        #[cfg(target_os = "linux")]
+        let mut census_backoff = Duration::from_millis(2);
         for _ in 0..MAX_CENSUS_PASSES {
             check_deadline(deadline)?;
             let census = read_census(deadline)?;
@@ -254,6 +256,13 @@ impl FrozenFamily {
                         == family.targets.len()
                 },
             )? {
+                // A burst of unrelated forks can span several fast roster
+                // walks. Give it time to settle within the same deadline
+                // instead of spending every attempt back-to-back.
+                std::thread::sleep(
+                    census_backoff.min(deadline.saturating_duration_since(Instant::now())),
+                );
+                census_backoff = (census_backoff * 2).min(Duration::from_millis(24));
                 continue;
             }
             for target in &mut family.targets {
@@ -620,6 +629,20 @@ impl ProcessCensus {
         let current = if self.processes.len() == self.roster.entries.len() {
             LinuxProcessRoster::read(deadline)?
         } else {
+            let mut rows = self.processes.iter().peekable();
+            for entry in &self.roster.entries {
+                if rows.next_if(|row| row.pid == entry.pid).is_some() {
+                    continue;
+                }
+                check_deadline(deadline)?;
+                // SAFETY: the PID came from a numeric /proc directory;
+                // signal 0 checks existence without delivering a signal.
+                let status = unsafe { libc::kill(entry.pid, 0) };
+                if status == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                    // A procfs visibility change can hide a live process.
+                    return Err("A live process disappeared from the terminal census".into());
+                }
+            }
             // A vanished, unclassified PID could have left a successor.
             // Start a fresh enumeration after observing its disappearance.
             // With no new forks during that walk, another handoff cannot
@@ -1373,11 +1396,19 @@ mod tests {
     fn frozen_family_requires_a_stable_census_even_without_new_targets() {
         let child = isolated_child("exec sleep 60");
         let root = RootIdentity::capture(child.0.id() as libc::pid_t, None).unwrap();
-        // First model a PID that vanished before its stat read. Then model
-        // complete stat reads followed by a new PID in the directory.
-        for pids in [
-            vec![this_daemon(), root.process.pid],
-            vec![root.process.pid],
+        // First model a live PID hidden from procfs. Then model complete
+        // stat reads followed by an unclassified PID in the directory.
+        for (pids, expected, attempts) in [
+            (
+                vec![this_daemon(), root.process.pid],
+                "A live process disappeared from the terminal census",
+                1,
+            ),
+            (
+                vec![root.process.pid],
+                "Terminal process family did not stabilize within the close inspection",
+                MAX_CENSUS_PASSES,
+            ),
         ] {
             let mut passes = 0;
             let result =
@@ -1396,10 +1427,9 @@ mod tests {
                 });
             assert!(matches!(
                 result,
-                Err(error)
-                    if error == "Terminal process family did not stabilize within the close inspection"
+                Err(error) if error == expected
             ));
-            assert_eq!(passes, MAX_CENSUS_PASSES);
+            assert_eq!(passes, attempts);
             wait_child_state(&child, libc::WCONTINUED | libc::WNOHANG);
         }
     }
