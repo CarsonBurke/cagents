@@ -577,19 +577,12 @@ pub(super) fn restore(host: &SharedHost) -> Result<Option<recovery::RecoveryReco
     // history through the existing stop ledger; neither the crash scanner nor
     // a pane reattachment may launch its provider behind the user's back.
     let (census, fallback_pages) = record.recovery_census()?;
-    let mut paused = paused_record(
+    let paused = paused_record(
         record.source.clone(),
         census.as_ref(),
         &record.paused_chats,
         record.paused_terminals.clone(),
     )?;
-    if let Some(previous) = crate::upgrade::floor::load()?
-        .records
-        .iter()
-        .find(|previous| previous.source == record.source)
-    {
-        paused.protocol = previous.protocol;
-    }
     paused.save_with_page_fallbacks(&fallback_pages)?;
     // A close performed by the already-approved floor can retire its managed
     // pane in the old registry. Restore that saved presentation, never its run.
@@ -710,29 +703,7 @@ fn paused_record(
         .filter(|presentation| paused.chats.contains(&presentation.session))
         .cloned()
         .collect();
-    // Frozen descriptors can precede the provider's identity notification.
-    // Only the immutable captured page may fill that missing identity; later
-    // Agent, pane and receipt descriptors cannot teach history another thread.
-    for (source, saved) in paused.chats.iter_mut().zip(&mut paused.snapshots) {
-        if source.launch.session_id.is_none()
-            && let Some(identity) = saved.snapshot.session_id.clone()
-        {
-            if identity.is_empty() || identity.len() > 1024 {
-                return Err("The captured conversation identity is invalid".into());
-            }
-            if !paused.aliases.contains(source) {
-                paused.aliases.push(source.clone());
-            }
-            source.launch.session_id = Some(identity);
-            saved.source = source.clone();
-            if let Some(reason) = &mut saved.limitation {
-                *reason = reason.replace(
-                    "No conversation identity was recorded; start a new conversation explicitly to continue.",
-                    "Resume explicitly to inspect whether the recorded conversation can continue.",
-                );
-            }
-        }
-    }
+    paused.confirm_captured_identities()?;
     Ok(paused)
 }
 

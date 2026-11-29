@@ -215,11 +215,7 @@ impl SnapshotCapture {
             return Err("The captured conversation changed from its reviewed identity; the source was not prepared".into());
         }
         super::floor::retain_reader_fields(&mut snapshot);
-        let continuation = if source.launch.session_id.is_some() {
-            "Resume explicitly to inspect whether the recorded conversation can continue."
-        } else {
-            "No conversation identity was recorded; start a new conversation explicitly to continue."
-        };
+        let continuation = super::floor::paused_continuation(&source);
         let saved = super::floor::StoppedSnapshot {
             source,
             snapshot,
@@ -359,10 +355,12 @@ impl Census {
             .iter_mut()
             .for_each(super::floor::empty_page);
         let receipt = Authority::provisional(source, reviewed, windows, &minimal);
-        let record = minimal.record(source);
+        let mut record = minimal.record(source);
+        let captured_floor_size = encoded_size(&record, usize::MAX)?;
+        record.confirm_captured_identities()?;
         Ok([
             Bound::pages(encoded_size(&minimal, usize::MAX)?, SNAPSHOT_LIMIT),
-            Bound::pages(encoded_size(&record, usize::MAX)?, SNAPSHOT_LIMIT),
+            Bound::pages(captured_floor_size, SNAPSHOT_LIMIT),
             Bound::pages(preparation_size(&receipt)?, PREPARATION_LIMIT),
             Bound {
                 needed: record.retained_identity_size(&[])?,
@@ -421,45 +419,69 @@ impl Census {
         record
     }
 
-    fn with_historical_pages(&self) -> (Cow<'_, Self>, Vec<TerminalId>) {
-        if self.snapshots.len() >= self.chats.len() {
-            return (Cow::Borrowed(self), Vec::new());
-        }
-        let mut census = self.clone();
-        let mut fallback_pages = Vec::new();
-        for source in self
+    /// Qualify the original evidence before deriving pages for the stopped
+    /// ledger, which can shorten transcript entries around the added pages.
+    fn historical_recovery_census(
+        &self,
+        source: &HostSessionProof,
+    ) -> Result<(Cow<'_, Self>, Vec<TerminalId>), String> {
+        self.validate_captured_evidence(source)?;
+        let mut census = Cow::Borrowed(self);
+        let mut fallbacks = Vec::new();
+        for chat in self
             .chats
             .iter()
-            .filter(|source| !self.snapshots.iter().any(|saved| &saved.source == *source))
+            .filter(|chat| !self.snapshots.iter().any(|saved| &saved.source == *chat))
         {
-            fallback_pages.push(source.id);
-            census.snapshots.push(super::floor::StoppedSnapshot {
-                source: source.clone(),
+            fallbacks.push(chat.id);
+            census.to_mut().snapshots.push(super::floor::StoppedSnapshot {
+                source: chat.clone(),
                 snapshot: crate::chat::Snapshot::default(),
-                limitation: Some("Paused after an incomplete update. No transcript page was captured for this exact update request. The conversation identity remains available for explicit continuation; no provider was started.".into()),
+                limitation: Some(format!(
+                    "Paused after an incomplete update. No transcript page was captured for this update. No provider was started. {}",
+                    super::floor::paused_continuation(chat)
+                )),
             });
         }
-        (Cow::Owned(census), fallback_pages)
+        census.validate_page_coverage()?;
+        Ok((census, fallbacks))
+    }
+
+    fn validate_capture(&self, source: &HostSessionProof) -> Result<(), String> {
+        self.validate_evidence(source)?;
+        self.validate_floor_identity(source, &[])
     }
 
     /// Recovery later saves this capture's pages beside the stopped-pane
     /// evidence already retained for its source, shortening pages to fit.
     /// Its identity evidence must fit there unshortened.
-    fn validate_capture(
+    fn validate_floor_identity(
         &self,
         source: &HostSessionProof,
         fallback_pages: &[TerminalId],
     ) -> Result<(), String> {
-        self.validate_evidence(source)?;
-        if self.record(source).retained_identity_size(fallback_pages)?
-            > super::floor::LIMIT as usize
-        {
+        if self.retained_floor_identity(source, fallback_pages)? > super::floor::LIMIT as usize {
             return Err("Stopped update pane identities exceed their durable limit; the source was not prepared".into());
         }
         Ok(())
     }
 
+    fn retained_floor_identity(
+        &self,
+        source: &HostSessionProof,
+        fallback_pages: &[TerminalId],
+    ) -> Result<usize, String> {
+        let mut record = self.record(source);
+        record.confirm_captured_identities()?;
+        record.retained_identity_size(fallback_pages)
+    }
+
     fn validate_evidence(&self, source: &HostSessionProof) -> Result<(), String> {
+        self.validate_page_coverage()?;
+        self.validate_captured_evidence(source)
+    }
+
+    fn validate_page_coverage(&self) -> Result<(), String> {
         if self.snapshots.len() != self.chats.len()
             || self.chats.iter().any(|chat| {
                 self.snapshots
@@ -474,6 +496,10 @@ impl Census {
                     .into(),
             );
         }
+        Ok(())
+    }
+
+    fn validate_captured_evidence(&self, source: &HostSessionProof) -> Result<(), String> {
         let terminals: BTreeSet<_> = self.terminals.iter().map(|item| item.id).collect();
         let chats: BTreeSet<_> = self.chats.iter().map(|item| item.id).collect();
         if !source.is_complete()
@@ -729,11 +755,31 @@ impl ManualRequest {
 const FUTURE_METADATA: usize = 1024 * 1024;
 const PREPARATION_LIMIT: usize = LIMIT as usize - SNAPSHOT_LIMIT - FUTURE_METADATA;
 
-fn preflight_preparation_size(authority: &Authority) -> Result<(), String> {
+fn preflight_preparation_size(
+    authority: &Authority,
+    prepared: Option<&[u8]>,
+) -> Result<(), String> {
+    let mut limit = PREPARATION_LIMIT;
+    if let Some(bytes) = prepared {
+        let checkpoint: CheckpointIndex =
+            serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        // A retained chat can recover a console from its holder even if the
+        // checkpoint's descriptor has none. Use the extra room for immutable
+        // evidence only when this Prepared checkpoint enables no adoption.
+        if checkpoint.terminals.is_empty()
+            && checkpoint.carried.is_empty()
+            && checkpoint
+                .chats
+                .iter()
+                .all(|chat| !chat.source.native_continuity.retains_provider())
+        {
+            limit = LIMIT as usize - FUTURE_METADATA;
+        }
+    }
     let size = preparation_size(authority)?;
-    if size > PREPARATION_LIMIT {
+    if size > limit {
         return Err(format!(
-            "Recovery evidence exceeds its {PREPARATION_LIMIT}-byte limit; the source was not prepared"
+            "Recovery evidence exceeds its {limit}-byte limit; the source was not prepared"
         ));
     }
     Ok(())
@@ -1016,7 +1062,7 @@ pub(crate) fn acknowledged_conversation_census(
     {
         return Err("The original conversation census belongs to a different update".into());
     }
-    capture.census.validate_capture(source, &[])?;
+    capture.census.validate_capture(source)?;
     Ok(Some(capture.census))
 }
 
@@ -1114,7 +1160,7 @@ pub(crate) fn capture_before_floor(
 ) -> Result<(), String> {
     let store = super::handoff::Store::discover()?;
     require_absent_checkpoint(&store.path)?;
-    census.validate_capture(source, &[])?;
+    census.validate_capture(source)?;
     persist_capture(
         &store.path,
         &CapturedCensus {
@@ -1451,8 +1497,8 @@ impl PendingRecovery {
     }
 
     fn bind_manual_census(&self) -> Result<(), String> {
-        let (census, fallback_pages) = self.census.with_historical_pages();
-        census.validate_capture(&self.source, &fallback_pages)?;
+        let (census, fallback_pages) = self.census.historical_recovery_census(&self.source)?;
+        census.validate_floor_identity(&self.source, &fallback_pages)?;
         persist_bound_capture(
             &self.checkpoint_path,
             &CapturedCensus {
@@ -1581,7 +1627,7 @@ impl PendingRecovery {
         authority.target = target;
         authority.target_hash = target_hash;
         validate_request_origin(&authority, &request)?;
-        preflight_preparation_size(&authority)?;
+        preflight_preparation_size(&authority, Some(&bytes))?;
         Ok(Receipt {
             #[cfg(target_os = "linux")]
             receipt: sealed_receipt(&authority).map_err(|e| e.to_string())?,
@@ -1610,7 +1656,7 @@ impl Preparation {
     ) -> Result<Self, String> {
         let store = super::handoff::Store::discover()?;
         require_absent_checkpoint(&store.path)?;
-        census.validate_capture(&daemon.capability.proof, &[])?;
+        census.validate_capture(&daemon.capability.proof)?;
         if uuid::Uuid::parse_str(job).is_err() || !daemon.capability.proof.is_complete() {
             return Err("The update preparation has no complete job or source identity".into());
         }
@@ -1667,7 +1713,7 @@ impl Preparation {
             fence,
             legacy,
         };
-        preflight_preparation_size(&preparation.authority)?;
+        preflight_preparation_size(&preparation.authority, None)?;
         Ok(preparation)
     }
 
@@ -4909,13 +4955,11 @@ impl RecoveryRecord {
     /// Derive the paused view and identify its placeholder pages, preserving
     /// the stored census that authorizes the request.
     pub fn recovery_census(&self) -> Result<(Cow<'_, Census>, Vec<TerminalId>), String> {
-        let (census, fallback_pages) = if matches!(self.origin, Origin::ExplicitRecovery { .. }) {
-            self.census.with_historical_pages()
-        } else {
-            (Cow::Borrowed(&*self.census), Vec::new())
-        };
-        census.validate_evidence(&self.source)?;
-        Ok((census, fallback_pages))
+        if matches!(self.origin, Origin::ExplicitRecovery { .. }) {
+            return self.census.historical_recovery_census(&self.source);
+        }
+        self.census.validate_evidence(&self.source)?;
+        Ok((Cow::Borrowed(&self.census), Vec::new()))
     }
 
     fn normalized_issued_chat(&self, descriptor: &Session) -> Session {
