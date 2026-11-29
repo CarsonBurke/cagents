@@ -26,6 +26,71 @@ struct Internal {
     version: text::Version,
 }
 
+impl Internal {
+    fn edit(
+        &mut self,
+        font_system: &mut cosmic_text::FontSystem,
+        edit: Edit,
+        record: bool,
+    ) -> Vec<editor::EditChange> {
+        let editor = &mut self.editor;
+        let topmost_line_before_edit = editor
+            .selection_bounds()
+            .map(|(start, _)| start)
+            .unwrap_or_else(|| editor.cursor())
+            .line;
+
+        if record {
+            editor.start_change();
+        }
+        let action = match edit {
+            Edit::Insert(character) => {
+                Some(cosmic_text::Action::Insert(character))
+            }
+            Edit::Paste(text) => {
+                editor.insert_string(&text, None);
+                None
+            }
+            Edit::Indent => Some(cosmic_text::Action::Indent),
+            Edit::Unindent => Some(cosmic_text::Action::Unindent),
+            Edit::Enter => Some(cosmic_text::Action::Enter),
+            Edit::Backspace => Some(cosmic_text::Action::Backspace),
+            Edit::Delete => Some(cosmic_text::Action::Delete),
+        };
+        if let Some(action) = action {
+            editor.action(font_system, action);
+        }
+
+        let cursor = editor.cursor();
+        let selection_start = editor
+            .selection_bounds()
+            .map(|(start, _)| start)
+            .unwrap_or(cursor);
+
+        self.topmost_line_changed =
+            Some(selection_start.line.min(topmost_line_before_edit));
+
+        if !record {
+            return Vec::new();
+        }
+        editor
+            .finish_change()
+            .expect("a native edit started recording")
+            .items
+            .into_iter()
+            .map(|item| editor::EditChange {
+                start: Position {
+                    line: item.start.line,
+                    column: item.start.index,
+                },
+                text: item.text,
+                breaks: item.breaks,
+                insert: item.insert,
+            })
+            .collect()
+    }
+}
+
 impl Editor {
     /// Creates a new empty [`Editor`].
     pub fn new() -> Self {
@@ -384,63 +449,7 @@ impl editor::Editor for Editor {
 
                 // Editing events
                 Action::Edit(edit) => {
-                    let topmost_line_before_edit = editor
-                        .selection_bounds()
-                        .map(|(start, _)| start)
-                        .unwrap_or_else(|| editor.cursor())
-                        .line;
-
-                    match edit {
-                        Edit::Insert(c) => {
-                            editor.action(
-                                font_system.raw(),
-                                cosmic_text::Action::Insert(c),
-                            );
-                        }
-                        Edit::Paste(text) => {
-                            editor.insert_string(&text, None);
-                        }
-                        Edit::Indent => {
-                            editor.action(
-                                font_system.raw(),
-                                cosmic_text::Action::Indent,
-                            );
-                        }
-                        Edit::Unindent => {
-                            editor.action(
-                                font_system.raw(),
-                                cosmic_text::Action::Unindent,
-                            );
-                        }
-                        Edit::Enter => {
-                            editor.action(
-                                font_system.raw(),
-                                cosmic_text::Action::Enter,
-                            );
-                        }
-                        Edit::Backspace => {
-                            editor.action(
-                                font_system.raw(),
-                                cosmic_text::Action::Backspace,
-                            );
-                        }
-                        Edit::Delete => {
-                            editor.action(
-                                font_system.raw(),
-                                cosmic_text::Action::Delete,
-                            );
-                        }
-                    }
-
-                    let cursor = editor.cursor();
-                    let selection_start = editor
-                        .selection_bounds()
-                        .map(|(start, _)| start)
-                        .unwrap_or(cursor);
-
-                    internal.topmost_line_changed = Some(
-                        selection_start.line.min(topmost_line_before_edit),
-                    );
+                    internal.edit(font_system.raw(), edit, false);
                 }
 
                 // Mouse events
@@ -483,6 +492,14 @@ impl editor::Editor for Editor {
                 }
             }
         });
+    }
+
+    fn perform_edit(&mut self, edit: Edit) -> Option<Vec<editor::EditChange>> {
+        let mut font_system =
+            text::font_system().write().expect("Write font system");
+        Some(self.with_internal_mut(|internal| {
+            internal.edit(font_system.raw(), edit, true)
+        }))
     }
 
     fn move_to(&mut self, cursor: Cursor) {

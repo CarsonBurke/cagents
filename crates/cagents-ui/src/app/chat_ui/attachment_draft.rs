@@ -1,5 +1,5 @@
 //! Pending async clipboard/chooser anchors follow measured native edits. They
-//! do not mutate the editor's undo history. Only affected native lines are measured.
+//! do not mutate the editor's undo history.
 use crate::editor_history::{self, Excerpt, TextChange};
 use cosmic::widget::text_editor::{self, Content, Cursor, Position};
 
@@ -47,11 +47,45 @@ fn edited_lines(content: &Content<cosmic::Renderer>, span: Cursor) -> (usize, us
     (first, last)
 }
 
-/// Perform the real composer edit and measure what it replaced, or `None`
-/// when it changed nothing. The selection's actual span, which a word or
-/// line selection's cursor does not report, says where the edit begins, so a
-/// change beside repeated text is placed where the reader made it.
+/// Record the native replacement without reading unchanged text. Indenting
+/// a selection can make separate edits on several lines, which the existing
+/// excerpt path records together as one replacement.
 pub(super) fn edit(
+    content: &mut Content<cosmic::Renderer>,
+    edit: text_editor::Edit,
+) -> Option<TextChange> {
+    if matches!(
+        edit,
+        text_editor::Edit::Indent | text_editor::Edit::Unindent
+    ) {
+        return edit_indentation(content, edit);
+    }
+
+    let operations = content
+        .perform_edit(edit)
+        .expect("the composer uses the native editor");
+    let start = operations.first()?.start;
+    let mut change = TextChange {
+        start,
+        removed: String::new(),
+        inserted: String::new(),
+        removed_breaks: Vec::new(),
+        inserted_breaks: Vec::new(),
+    };
+    for operation in operations {
+        debug_assert_eq!(operation.start, start);
+        if operation.insert {
+            change.inserted = operation.text;
+            change.inserted_breaks = operation.breaks;
+        } else {
+            change.removed = operation.text;
+            change.removed_breaks = operation.breaks;
+        }
+    }
+    change.trim_unchanged_suffix()
+}
+
+fn edit_indentation(
     content: &mut Content<cosmic::Renderer>,
     edit: text_editor::Edit,
 ) -> Option<TextChange> {
@@ -59,21 +93,10 @@ pub(super) fn edit(
     let span = content.selection_span();
     let (first, last) = edited_lines(content, span);
     let before = excerpt(content, first, last);
-    let changed_from = (|| {
-        let caret = before.offset(span.position)?;
-        Some(match span.selection {
-            Some(anchor) => caret.min(before.offset(anchor)?),
-            None if matches!(edit, text_editor::Edit::Backspace) => before
-                .text()
-                .get(..caret)?
-                .chars()
-                .next_back()
-                .map_or(caret, |c| caret - c.len_utf8()),
-            None => caret,
-        })
-    })()
-    // Without a known start the difference alone still describes the edit.
-    .unwrap_or(usize::MAX);
+    let changed_from = before
+        .offset(span.position)
+        .zip(before.offset(span.selection.unwrap_or(span.position)))
+        .map_or(usize::MAX, |(caret, anchor)| caret.min(anchor));
     content.perform(text_editor::Action::Edit(edit));
     let after_count = content.line_count();
     let after_last = last
@@ -458,6 +481,69 @@ mod tests {
             excerpt(&content, 0, content.line_count() - 1).text(),
             content.text()
         );
+    }
+
+    #[test]
+    fn changes_report_only_the_native_replacement_on_a_long_line() {
+        let prefix = "日本語".repeat(8_000);
+        let suffix = "abcdef".repeat(16_000);
+        let original = format!("{prefix}e\u{301}{suffix}");
+        let mut content = Content::<cosmic::Renderer>::with_text(&original);
+        let at = point(0, prefix.len());
+        move_to(
+            &mut content,
+            Cursor {
+                position: point(0, at.column + 1),
+                selection: None,
+            },
+        );
+
+        let change = edit(&mut content, Edit::Delete).unwrap();
+        assert_eq!(change.start, at);
+        assert_eq!(change.removed, "e\u{301}");
+        assert!(change.inserted.is_empty());
+        let change = edit(&mut content, Edit::Insert('🦀')).unwrap();
+        assert_eq!(change.start, at);
+        assert!(change.removed.is_empty());
+        assert_eq!(change.inserted, "🦀");
+        assert_eq!(content.text(), format!("{prefix}🦀{suffix}"));
+    }
+
+    #[test]
+    fn replacing_a_selection_preserves_anchors_in_its_unchanged_tail() {
+        let tail = format!("{}\r\nlast line", "unchanged ".repeat(20_000));
+        let original = format!("a{tail}");
+        let mut content = Content::<cosmic::Renderer>::with_text(&original);
+        content.perform(text_editor::Action::SelectAll);
+        let change = edit(&mut content, Edit::Paste(Arc::new(format!("b{tail}")))).unwrap();
+        assert_eq!(change.start, point(0, 0));
+        assert_eq!(change.removed, "a");
+        assert_eq!(change.inserted, "b");
+        let mut bookmark = Bookmark::new(Cursor {
+            position: point(1, 4),
+            selection: None,
+        });
+        bookmark.changed(&change);
+        assert!(bookmark.valid);
+        assert_eq!(bookmark.cursor.position, point(1, 4));
+    }
+
+    #[test]
+    fn joining_lines_records_the_exact_terminator() {
+        let mut content = Content::<cosmic::Renderer>::with_text("top\r\nbase");
+        move_to(
+            &mut content,
+            Cursor {
+                position: point(1, 0),
+                selection: None,
+            },
+        );
+        let change = edit(&mut content, Edit::Backspace).unwrap();
+        assert_eq!(change.start, point(0, 3));
+        assert_eq!(change.removed, "\r\n");
+        assert_eq!(change.removed_breaks, [2]);
+        assert_eq!(change.removed_end(), point(1, 0));
+        assert_eq!(content.text(), "topbase");
     }
 
     #[test]

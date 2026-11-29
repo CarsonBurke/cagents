@@ -7,7 +7,7 @@ use alloc::{
 };
 use core::cmp;
 
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::GraphemeCursor;
 
 use crate::{
     render_decoration, Action, Attrs, AttrsList, BorrowedWithFontSystem, BufferLine, BufferRef,
@@ -229,6 +229,7 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
     }
 
     fn delete_range(&mut self, start: Cursor, end: Cursor) {
+        let record = self.change.is_some();
         let change_item = self.with_buffer_mut(|buffer| {
             // Delete the selection from the last line, keeping the part after it
             let end_line_opt =
@@ -275,28 +276,32 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
 
                 removed
             };
-            let change_lines = core::iter::once(first_removed).chain(removed_lines);
-
-            let mut text = String::new();
-            let mut last_ending: Option<LineEnding> = None;
-            for line in change_lines {
-                if let Some(ending) = last_ending {
-                    text.push_str(ending.as_str());
+            record.then(|| {
+                let change_lines = core::iter::once(first_removed).chain(removed_lines);
+                let mut text = String::new();
+                let mut breaks = Vec::new();
+                let mut last_ending: Option<LineEnding> = None;
+                for line in change_lines {
+                    if let Some(ending) = last_ending {
+                        text.push_str(ending.as_str());
+                        breaks.push(text.len());
+                    }
+                    text.push_str(line.text());
+                    last_ending = Some(line.ending());
                 }
-                text.push_str(line.text());
-                last_ending = Some(line.ending());
-            }
 
-            ChangeItem {
-                start,
-                end,
-                text,
-                insert: false,
-            }
+                ChangeItem {
+                    start,
+                    end,
+                    text,
+                    breaks,
+                    insert: false,
+                }
+            })
         });
 
-        if let Some(ref mut change) = self.change {
-            change.items.push(change_item);
+        if let (Some(change), Some(item)) = (&mut self.change, change_item) {
+            change.items.push(item);
         }
     }
 
@@ -311,7 +316,8 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
             return cursor;
         }
 
-        let change_item = self.with_buffer_mut(|buffer| {
+        let record = self.change.is_some();
+        let (cursor, change_item) = self.with_buffer_mut(|buffer| {
             // Save cursor for change tracking
             let start = cursor;
 
@@ -357,6 +363,14 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
 
             // Append the inserted text, line by line
             let mut lines: Vec<_> = LineIter::new(data).collect();
+            let change = record.then(|| {
+                let breaks = lines
+                    .iter()
+                    .filter(|(_, ending)| *ending != LineEnding::None)
+                    .map(|(range, ending)| range.end + ending.as_str().len())
+                    .collect();
+                (data.to_string(), breaks)
+            });
             // Ensure there is always an ending line with no line ending
             if lines.last().map(|line| line.1).unwrap_or(LineEnding::None) != LineEnding::None {
                 lines.push((Default::default(), LineEnding::None));
@@ -417,16 +431,18 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
             // Append the text after insertion
             cursor.index = buffer.lines[cursor.line].text().len() - after_len;
 
-            ChangeItem {
+            let change_item = change.map(|(text, breaks)| ChangeItem {
                 start,
                 end: cursor,
-                text: data.to_string(),
+                text,
+                breaks,
                 insert: true,
-            }
+            });
+            (cursor, change_item)
         });
 
-        if let Some(ref mut change) = self.change {
-            change.items.push(change_item);
+        if let (Some(change), Some(item)) = (&mut self.change, change_item) {
+            change.items.push(item);
         }
 
         cursor
@@ -610,19 +626,20 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
 
                     self.with_buffer(|buffer| {
                         if start.index < buffer.lines[start.line].text().len() {
-                            let line = &buffer.lines[start.line];
-
-                            let range_opt = line
-                                .text()
-                                .grapheme_indices(true)
-                                .take_while(|(i, _)| *i <= start.index)
-                                .last()
-                                .map(|(i, c)| i..(i + c.len()));
-
-                            if let Some(range) = range_opt {
-                                start.index = range.start;
-                                end.index = range.end;
-                            }
+                            // Find the containing grapheme from the caret.
+                            // Walking boundaries from the start of a long
+                            // line does unrelated work for each Delete.
+                            let text = buffer.lines[start.line].text();
+                            let at = text.floor_char_boundary(start.index);
+                            let mut grapheme = GraphemeCursor::new(at, text.len(), true);
+                            end.index = grapheme
+                                .next_boundary(text, 0)
+                                .expect("the complete line is available")
+                                .expect("the caret is before the end of the line");
+                            start.index = grapheme
+                                .prev_boundary(text, 0)
+                                .expect("the complete line is available")
+                                .expect("the grapheme has a start");
                         } else if start.line + 1 < buffer.lines.len() {
                             end.line += 1;
                             end.index = 0;

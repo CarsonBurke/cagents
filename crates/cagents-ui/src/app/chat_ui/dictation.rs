@@ -279,6 +279,8 @@ impl Runtime {
             bookmark.changed(&change);
         }
         self.cancel_invalid_attachment_jobs();
+        self.scan_for_file_mentions = true;
+        self.refresh_reference_counts();
         let undo_change = change.clone();
         if let Some(Pane::Session(session)) = &mut self.dictation {
             session.start.changed(&change);

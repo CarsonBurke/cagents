@@ -4028,6 +4028,10 @@ pub(super) struct Runtime {
     /// Images whose `[Image N]` reference an edit took out of the draft,
     /// which the edit that puts it back returns; see [`draft_images`].
     detached_attachments: Vec<draft_images::Detached>,
+    /// Occurrences of inline image tokens in the current draft.
+    reference_counts: Option<draft_images::ReferenceCounts>,
+    /// The next composer action checks for file mentions after a bulk edit.
+    scan_for_file_mentions: bool,
     /// Undo and redo for the composer's text, and with it the images its
     /// references hold and the tiles taken off the draft.
     composer_undo: draft_images::History,
@@ -4458,19 +4462,20 @@ impl Runtime {
         if caret.selection.is_some() {
             return None;
         }
-        let line = self.composer.line(caret.position.line)?;
-        let mut token = completion::Token::at(
-            &line.text,
-            caret.position,
-            &completion::sigils(&self.snapshot),
-            || {
-                (0..caret.position.line).all(|earlier| {
-                    self.composer
-                        .line(earlier)
-                        .is_some_and(|line| line.text.trim().is_empty())
-                })
-            },
-        )?;
+        let mut token = self.composer.with_line(caret.position.line, |line| {
+            completion::Token::at(
+                &line.text,
+                caret.position,
+                &completion::sigils(&self.snapshot),
+                || {
+                    (0..caret.position.line).all(|earlier| {
+                        self.composer
+                            .with_line(earlier, |line| line.text.trim().is_empty())
+                            .unwrap_or(false)
+                    })
+                },
+            )
+        })??;
         if self.completion.dismissed == Some((token.line, token.start)) {
             return None;
         }
@@ -4573,6 +4578,9 @@ impl Runtime {
             }
         }
         draft_images::forget(&mut self.detached_attachments, &self.attachments);
+        if self.reference_counts.is_none() {
+            self.refresh_reference_counts();
+        }
         self.sync_thumbnails();
         if self.attachments.len() != before {
             self.revision = self.revision.wrapping_add(1);
@@ -4616,8 +4624,9 @@ impl Runtime {
     /// Every edit is measured: the undo history records it, pending image
     /// insertions follow it, and the images whose references it touched
     /// follow the text.
-    fn composer_action(&mut self, action: text_editor::Action) {
+    fn composer_action(&mut self, action: text_editor::Action) -> bool {
         let scrolled = matches!(action, text_editor::Action::Scroll { .. });
+        let mut inserted_file_mention = false;
         match action {
             text_editor::Action::Edit(edit) => {
                 // An edit takes an image's reference whole or not at all.
@@ -4630,13 +4639,14 @@ impl Runtime {
                 {
                     attachment_draft::move_to(&mut self.composer, whole);
                 }
-                let selected = self
-                    .composer
-                    .selection()
-                    .is_some_and(|selection| !selection.is_empty());
-                let kind = draft_images::kind(&edit, selected);
-                let inline = self.inline_references();
+                let kind =
+                    draft_images::kind(&edit, self.composer.selection_span().selection.is_some());
+                if self.reference_counts.is_none() {
+                    self.refresh_reference_counts();
+                }
                 if let Some(change) = attachment_draft::edit(&mut self.composer, edit) {
+                    inserted_file_mention = self.files.is_none() && change.inserted.contains('@');
+                    self.reconcile_changed_references(&change);
                     for bookmark in self.attachment_bookmarks.values_mut() {
                         bookmark.changed(&change);
                     }
@@ -4649,7 +4659,6 @@ impl Runtime {
                         std::time::Instant::now(),
                     );
                 }
-                self.reconcile_references(inline);
             }
             other => {
                 // A step ends where the caret leaves it.
@@ -4683,12 +4692,26 @@ impl Runtime {
         if !scrolled {
             self.follow_caret_reference();
         }
+        inserted_file_mention
     }
 
-    /// The tokens of the draft's images, which the caret and selection keep
+    /// File suggestions load once. An edit can introduce a mention; after
+    /// replacing or replaying a draft, also check what was already there.
+    fn needs_file_completion(&mut self, inserted_mention: bool) -> bool {
+        self.files.is_none()
+            && (inserted_mention
+                || (std::mem::take(&mut self.scan_for_file_mentions)
+                    && (0..self.composer.line_count()).any(|index| {
+                        self.composer
+                            .with_line(index, |line| line.text.contains('@'))
+                            == Some(true)
+                    })))
+    }
+
+    /// The numbers of the draft's images, which the caret and selection keep
     /// whole; `None` while it holds none.
-    fn live_references(&self) -> Option<HashSet<String>> {
-        let live = draft_images::live_tokens(&self.attachments);
+    fn live_references(&self) -> Option<HashSet<u64>> {
+        let live = draft_images::live_numbers(&self.attachments);
         (!live.is_empty()).then_some(live)
     }
 
@@ -4768,23 +4791,64 @@ impl Runtime {
         self.follow_caret_reference();
     }
 
-    /// Which of the draft's images, held or detached, its references name,
-    /// before an edit that may take one out or bring one back; `None` when
-    /// no edit can move an image.
-    fn inline_references(&self) -> Option<HashSet<uuid::Uuid>> {
-        draft_images::tracked(&self.attachments, &self.detached_attachments).then(|| {
-            draft_images::named(
-                &self.composer.text(),
-                &self.attachments,
-                &self.detached_attachments,
-            )
-        })
+    fn forget_unused_reference_counts(&mut self) {
+        if !draft_images::tracked(&self.attachments, &self.detached_attachments) {
+            self.reference_counts = None;
+        }
     }
 
-    /// Brings the attachments in line with the text after an edit; `inline`
-    /// is what [`Self::inline_references`] read before it.
+    fn refresh_reference_counts(&mut self) {
+        self.reference_counts =
+            draft_images::tracked(&self.attachments, &self.detached_attachments)
+                .then(|| draft_images::ReferenceCounts::read(&self.composer));
+    }
+
+    /// Which tracked images are named before a bulk draft operation.
+    fn inline_references(&mut self) -> Option<HashSet<uuid::Uuid>> {
+        if self.reference_counts.is_none() {
+            self.refresh_reference_counts();
+        }
+        let counts = self.reference_counts.as_ref()?;
+        Some(
+            draft_images::references(&self.attachments, &self.detached_attachments)
+                .filter(|reference| counts.contains(reference.number))
+                .map(|reference| reference.id)
+                .collect(),
+        )
+    }
+
+    fn reconcile_changed_references(&mut self, change: &crate::editor_history::TextChange) {
+        let Some(counts) = &mut self.reference_counts else {
+            return;
+        };
+        let previous = counts.update(&self.composer, change);
+        if previous.is_empty() {
+            return;
+        }
+        let references = draft_images::references(&self.attachments, &self.detached_attachments);
+        let before = references
+            .filter(|reference| {
+                previous
+                    .get(&reference.number)
+                    .copied()
+                    .unwrap_or_else(|| counts.contains(reference.number))
+            })
+            .map(|reference| reference.id)
+            .collect();
+        self.reconcile_named_references(&before);
+    }
+
+    /// Brings the attachments in line with the text after a bulk edit.
     fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>) {
-        let Some(inline) = inline else {
+        self.scan_for_file_mentions = true;
+        self.refresh_reference_counts();
+        if let Some(inline) = inline {
+            self.reconcile_named_references(&inline);
+        }
+    }
+
+    fn reconcile_named_references(&mut self, inline: &HashSet<uuid::Uuid>) {
+        let Some(counts) = self.reference_counts.as_ref() else {
             return;
         };
         // An image a reference brings back counts toward the provider's
@@ -4793,12 +4857,12 @@ impl Runtime {
         // are not dropped when the model changes: undo restores the draft as
         // it was, which may be before the provider has said what it takes.
         let capacity = self.attachment_capacity();
-        let reconciled = draft_images::reconcile(
-            &self.composer.text(),
-            &inline,
+        let reconciled = draft_images::reconcile_by(
+            inline,
             &mut self.attachments,
             &mut self.detached_attachments,
             capacity,
+            |reference| counts.contains(reference.number),
         );
         if let Some(note) = not_attached(reconciled.refused, ATTACHMENT_LIMIT_REACHED) {
             self.composer_note = Some(note);
@@ -4868,17 +4932,7 @@ impl Runtime {
     /// The image whose `[Image N]` reference holds the caret, which its tile
     /// marks so the reader can tell which picture the text names.
     fn follow_caret_reference(&mut self) {
-        let caret = self.composer.cursor().position;
-        self.caret_reference = self.composer.line(caret.line).and_then(|line| {
-            let text = line.text;
-            self.attachments.iter().find_map(|attachment| {
-                let reference = attachment.reference.as_ref()?;
-                let token = reference.token();
-                text.match_indices(&token)
-                    .any(|(at, _)| (at..=at + token.len()).contains(&caret.column))
-                    .then_some(reference.id)
-            })
-        });
+        self.caret_reference = draft_images::at_caret(&self.composer, &self.attachments);
     }
 
     /// The restored-messages notice describes the draft; once the reader
@@ -4886,7 +4940,11 @@ impl Runtime {
     fn settle_restored_notice(&mut self) {
         if self.restored_waiting.is_some()
             && self.attachments.is_empty()
-            && self.composer.text().trim().is_empty()
+            && (0..self.composer.line_count()).all(|index| {
+                self.composer
+                    .with_line(index, |line| line.text.trim().is_empty())
+                    == Some(true)
+            })
         {
             self.restored_waiting = None;
         }
@@ -5132,6 +5190,7 @@ impl Runtime {
             );
             // Like any edit, it makes the message shown the draft.
             self.end_history_walk();
+            self.forget_unused_reference_counts();
         }
         self.sync_thumbnails();
         self.revision = self.revision.wrapping_add(1);
@@ -5147,11 +5206,14 @@ impl Runtime {
     fn take_attachments(&mut self) -> Vec<Attachment> {
         self.composer_note = None;
         self.restored_waiting = None;
-        std::mem::take(&mut self.attachments)
+        let attachments = std::mem::take(&mut self.attachments);
+        self.forget_unused_reference_counts();
+        attachments
     }
 
     fn replace_attachments(&mut self, attachments: Vec<Attachment>) -> Vec<Attachment> {
         let old = std::mem::replace(&mut self.attachments, attachments);
+        self.forget_unused_reference_counts();
         self.sync_thumbnails();
         old
     }
@@ -5585,6 +5647,7 @@ impl Runtime {
         // Its own undo history comes back with it.
         self.composer_undo = stash.undo;
         self.detached_attachments = stash.detached;
+        self.refresh_reference_counts();
     }
 
     /// Makes the message the composer shows the draft, setting aside the
@@ -5937,6 +6000,8 @@ impl Runtime {
         // Its history and the images it set aside describe the old text.
         self.composer_undo.clear();
         self.detached_attachments.clear();
+        self.scan_for_file_mentions = true;
+        self.refresh_reference_counts();
         self.caret_reference = None;
         self.completion = completion::State::default();
         self.revision = self.revision.wrapping_add(1);
@@ -6039,6 +6104,8 @@ impl Runtime {
             revision: 0,
             attachments: Vec::new(),
             detached_attachments: Vec::new(),
+            reference_counts: None,
+            scan_for_file_mentions: true,
             composer_undo: draft_images::History::new(),
             caret_reference: None,
             opening_attachment: None,
@@ -17665,9 +17732,9 @@ impl Cagents {
                     // anything that can change that word starts them afresh.
                     let rescroll = !matches!(action, text_editor::Action::Scroll { .. })
                         && runtime.completion.restart(action.is_edit());
-                    runtime.composer_action(action);
+                    let inserted_file_mention = runtime.composer_action(action);
                     runtime.carry_images(&carried);
-                    if runtime.files.is_none() && runtime.composer.text().contains('@') {
+                    if runtime.needs_file_completion(inserted_file_mention) {
                         runtime.files = Some(Arc::new(Vec::new()));
                         files = Some(runtime.session.launch.recipe.working_directory.clone());
                     }

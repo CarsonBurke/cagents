@@ -38,43 +38,175 @@ pub(super) struct Detached {
 /// find its image. Each is a receipt, not pixels.
 const MAX_DETACHED: usize = crate::editor_history::MAX_TRANSACTIONS;
 
-/// The longest `[Image N]` token [`tokens`] looks for.
-const MAX_TOKEN: usize = 32;
+const IMAGE_PREFIX: &str = "[Image ";
+const MAX_TOKEN: usize = "[Image 18446744073709551615]".len();
 
-/// Every short bracketed span in `text`, read in one pass, so that asking
-/// whether the draft holds a reference costs a lookup rather than a search
-/// of the whole draft per image. A token has no bracket inside it, so this
-/// finds every one a substring search would.
-fn tokens(text: &str) -> HashSet<&str> {
-    bracketed(text).map(|span| &text[span]).collect()
-}
-
-/// The byte span of each short bracketed run in `text`, from its `[` to the
-/// first `]` after it.
-fn bracketed(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+/// Finds canonical tokens in one pass, retaining their native byte spans.
+fn numbered_spans(text: &str) -> impl Iterator<Item = (Range<usize>, u64)> + '_ {
     let bytes = text.as_bytes();
-    text.match_indices('[').filter_map(move |(start, _)| {
-        let reach = bytes.len().min(start + MAX_TOKEN);
-        bytes[start + 1..reach]
-            .iter()
-            .position(|&b| b == b']')
-            .map(|end| start..start + end + 2)
-    })
+    text.match_indices(IMAGE_PREFIX)
+        .filter_map(move |(start, _)| {
+            let first_digit = start + IMAGE_PREFIX.len();
+            let reach = bytes.len().min(start + MAX_TOKEN);
+            let end = first_digit + bytes[first_digit..reach].iter().position(|&b| b == b']')?;
+            let digits = &text[first_digit..end];
+            // ImageReference::token writes an unsigned decimal without padding.
+            if (digits.len() > 1 && digits.starts_with('0'))
+                || !digits.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            Some((start..end + 1, digits.parse().ok()?))
+        })
 }
 
-/// The tokens of the images `attachments` holds: the text that is one of
-/// the draft's pieces rather than the reader's own words.
-pub(super) fn live_tokens(attachments: &[Attachment]) -> HashSet<String> {
+fn tokens(text: &str) -> HashSet<u64> {
+    numbered_spans(text).map(|(_, number)| number).collect()
+}
+
+/// References that can touch this byte column. Keep offsets relative to the
+/// native line and inspect only enough text to contain a candidate.
+fn nearby(line: &str, column: usize) -> impl Iterator<Item = (Range<usize>, u64)> + '_ {
+    let start = line.ceil_char_boundary(column.saturating_sub(MAX_TOKEN));
+    let end = line.floor_char_boundary(column.saturating_add(MAX_TOKEN).min(line.len()));
+    numbered_spans(line.get(start..end).unwrap_or_default())
+        .map(move |(span, number)| (start + span.start..start + span.end, number))
+}
+
+/// Counts duplicate references so that editing one occurrence does not
+/// detach an image still named elsewhere. The draft seeds these counts once;
+/// subsequent edits need only their changed bytes and the two edges.
+#[derive(Default)]
+pub(super) struct ReferenceCounts(HashMap<u64, usize>);
+
+impl ReferenceCounts {
+    pub fn read(content: &Content) -> Self {
+        let mut counts = Self::default();
+        for index in 0..content.line_count() {
+            content.with_line(index, |line| {
+                for (_, number) in numbered_spans(&line.text) {
+                    *counts.0.entry(number).or_default() += 1;
+                }
+            });
+        }
+        counts
+    }
+
+    pub fn contains(&self, number: u64) -> bool {
+        self.0.contains_key(&number)
+    }
+
+    /// Returns the previous presence of each number that appeared or
+    /// disappeared. Both windows include the same unchanged edges, so
+    /// occurrences wholly within those edges cancel.
+    pub fn update(&mut self, content: &Content, change: &TextChange) -> HashMap<u64, bool> {
+        let start = change.start;
+        let end = change.inserted_end();
+        content
+            .with_line(start.line, |line| {
+                let first = line
+                    .text
+                    .ceil_char_boundary(start.column.saturating_sub(MAX_TOKEN));
+                let left = &line.text[first..start.column];
+                content
+                    .with_line(end.line, |line| {
+                        let last = line
+                            .text
+                            .floor_char_boundary((end.column + MAX_TOKEN).min(line.text.len()));
+                        let right = &line.text[end.column..last];
+                        self.replace_window(left, change, right)
+                    })
+                    .expect("native edit's end line")
+            })
+            .expect("native edit's start line")
+    }
+
+    fn replace_window(
+        &mut self,
+        left: &str,
+        change: &TextChange,
+        right: &str,
+    ) -> HashMap<u64, bool> {
+        // An ordinary keystroke in prose or JSON usually cannot change an
+        // image reference. Check for its opening bracket before allocating
+        // either window.
+        if ![left, &change.removed, &change.inserted, right]
+            .into_iter()
+            .any(|part| part.contains('['))
+        {
+            return HashMap::new();
+        }
+
+        let mut counts: HashMap<u64, (usize, usize)> = HashMap::new();
+        let mut window = String::new();
+        for (text, inserted) in [(&change.removed, false), (&change.inserted, true)] {
+            window.clear();
+            window.push_str(left);
+            window.push_str(text);
+            window.push_str(right);
+            for (_, number) in numbered_spans(&window) {
+                let (old, new) = counts.entry(number).or_default();
+                if inserted {
+                    *new += 1;
+                } else {
+                    *old += 1;
+                }
+            }
+        }
+        counts
+            .into_iter()
+            .filter_map(|(number, (old, new))| {
+                if old == new {
+                    return None;
+                }
+                let total = self.0.entry(number).or_default();
+                let before = *total != 0;
+                *total = total
+                    .checked_sub(old)
+                    .expect("old window is part of the draft")
+                    + new;
+                let after = *total != 0;
+                if !after {
+                    self.0.remove(&number);
+                }
+                (before != after).then_some((number, before))
+            })
+            .collect()
+    }
+}
+
+/// The references the draft currently treats as indivisible.
+pub(super) fn live_numbers(attachments: &[Attachment]) -> HashSet<u64> {
     attachments
         .iter()
-        .filter_map(|attachment| attachment.reference.as_ref())
-        .map(|reference| reference.token())
+        .filter_map(|attachment| {
+            attachment
+                .reference
+                .as_ref()
+                .map(|reference| reference.number)
+        })
         .collect()
 }
 
-/// Where in `line` the references `live` names stand.
-fn spans<'a>(line: &'a str, live: &'a HashSet<String>) -> impl Iterator<Item = Range<usize>> + 'a {
-    bracketed(line).filter(|span| live.contains(&line[span.clone()]))
+pub(super) fn at_caret(content: &Content, attachments: &[Attachment]) -> Option<uuid::Uuid> {
+    if !attachments
+        .iter()
+        .any(|attachment| attachment.reference.is_some())
+    {
+        return None;
+    }
+    let caret = content.cursor().position;
+    content.with_line(caret.line, |line| {
+        let mut numbers = nearby(&line.text, caret.column)
+            .filter(|(span, _)| (span.start..=span.end).contains(&caret.column))
+            .map(|(_, number)| number);
+        let first = numbers.next()?;
+        let second = numbers.next();
+        attachments.iter().find_map(|attachment| {
+            let reference = attachment.reference.as_ref()?;
+            (reference.number == first || Some(reference.number) == second).then_some(reference.id)
+        })
+    })?
 }
 
 /// Which side of a reference a caret that landed inside it goes to.
@@ -103,9 +235,10 @@ impl Toward {
 }
 
 /// `column` of `line`, moved out of the reference it falls inside, if any.
-fn outside(line: &str, live: &HashSet<String>, column: usize, toward: Toward) -> usize {
-    spans(line, live)
-        .find(|span| span.start < column && column < span.end)
+fn outside(line: &str, live: &HashSet<u64>, column: usize, toward: Toward) -> usize {
+    nearby(line, column)
+        .find(|(span, number)| span.start < column && column < span.end && live.contains(number))
+        .map(|(span, _)| span)
         .map_or(column, |span| match toward {
             Toward::Start => span.start,
             Toward::End => span.end,
@@ -118,14 +251,16 @@ fn outside(line: &str, live: &HashSet<String>, column: usize, toward: Toward) ->
 
 fn moved_out(
     content: &Content<cosmic::Renderer>,
-    live: &HashSet<String>,
+    live: &HashSet<u64>,
     position: Position,
     toward: Toward,
 ) -> Position {
     Position {
-        column: content.line(position.line).map_or(position.column, |line| {
-            outside(&line.text, live, position.column, toward)
-        }),
+        column: content
+            .with_line(position.line, |line| {
+                outside(&line.text, live, position.column, toward)
+            })
+            .unwrap_or(position.column),
         ..position
     }
 }
@@ -139,7 +274,7 @@ fn moved_out(
 /// moving, only ever grows the selection.
 pub(super) fn whole(
     content: &Content<cosmic::Renderer>,
-    live: &HashSet<String>,
+    live: &HashSet<u64>,
     toward: Toward,
 ) -> Option<Cursor> {
     // A word or line selection's cursor reports where it was made, not the
@@ -180,7 +315,7 @@ pub(super) fn whole(
 /// bracket.
 pub(super) fn deleted_whole(
     content: &Content<cosmic::Renderer>,
-    live: &HashSet<String>,
+    live: &HashSet<u64>,
     edit: &text_editor::Edit,
 ) -> Option<Cursor> {
     let backward = match edit {
@@ -188,21 +323,23 @@ pub(super) fn deleted_whole(
         text_editor::Edit::Delete => false,
         _ => return None,
     };
-    if content
-        .selection()
-        .is_some_and(|selection| !selection.is_empty())
-    {
+    let cursor = content.selection_span();
+    if cursor.selection.is_some() {
         return None;
     }
-    let caret = content.cursor().position;
-    let line = content.line(caret.line)?;
-    let span = spans(&line.text, live).find(|span| {
-        if backward {
-            span.end == caret.column
-        } else {
-            span.start == caret.column
-        }
-    })?;
+    let caret = cursor.position;
+    let span = content.with_line(caret.line, |line| {
+        nearby(&line.text, caret.column)
+            .find(|(span, number)| {
+                live.contains(number)
+                    && if backward {
+                        span.end == caret.column
+                    } else {
+                        span.start == caret.column
+                    }
+            })
+            .map(|(span, _)| span)
+    })??;
     let at = |column| Position { column, ..caret };
     Some(Cursor {
         position: at(span.end),
@@ -230,7 +367,7 @@ impl Copied {
                 attachment
                     .reference
                     .as_ref()
-                    .is_some_and(|reference| present.contains(reference.token().as_str()))
+                    .is_some_and(|reference| present.contains(&reference.number))
             })
             .cloned()
             .collect();
@@ -250,7 +387,8 @@ impl Copied {
 }
 
 /// The ids of `attachments` whose reference `text` holds.
-pub(super) fn inline<'a>(
+#[cfg(test)]
+fn inline<'a>(
     text: &str,
     attachments: impl IntoIterator<Item = &'a Attachment>,
 ) -> HashSet<uuid::Uuid> {
@@ -258,24 +396,20 @@ pub(super) fn inline<'a>(
     attachments
         .into_iter()
         .filter_map(|attachment| attachment.reference.as_ref())
-        .filter(|reference| present.contains(reference.token().as_str()))
+        .filter(|reference| present.contains(&reference.number))
         .map(|reference| reference.id)
         .collect()
 }
 
-/// The ids of the draft's images, held or `detached`, whose reference
-/// `text` holds.
-pub(super) fn named(
-    text: &str,
-    attachments: &[Attachment],
-    detached: &[Detached],
-) -> HashSet<uuid::Uuid> {
-    inline(
-        text,
-        attachments
-            .iter()
-            .chain(detached.iter().map(|entry| &entry.attachment)),
-    )
+/// The held and detached references this draft can move.
+pub(super) fn references<'a>(
+    attachments: &'a [Attachment],
+    detached: &'a [Detached],
+) -> impl Iterator<Item = &'a crate::chat::ImageReference> {
+    attachments
+        .iter()
+        .chain(detached.iter().map(|entry| &entry.attachment))
+        .filter_map(|attachment| attachment.reference.as_ref())
 }
 
 /// Whether anything can move between `attachments` and `detached`.
@@ -297,6 +431,7 @@ pub(super) fn tracked(attachments: &[Attachment], detached: &[Detached]) -> bool
 /// returns its image. So an image refused once is reported once, and does
 /// not slip in later through an unrelated edit, such as removing another
 /// tile, which an undo of that edit would then fail to reverse.
+#[cfg(test)]
 pub(super) fn reconcile(
     text: &str,
     before: &HashSet<uuid::Uuid>,
@@ -305,12 +440,19 @@ pub(super) fn reconcile(
     capacity: usize,
 ) -> Reconciled {
     let present = tokens(text);
-    let holds = |attachment: &Attachment| {
-        attachment
-            .reference
-            .as_ref()
-            .is_some_and(|reference| present.contains(reference.token().as_str()))
-    };
+    reconcile_by(before, attachments, detached, capacity, |reference| {
+        present.contains(&reference.number)
+    })
+}
+
+pub(super) fn reconcile_by(
+    before: &HashSet<uuid::Uuid>,
+    attachments: &mut Vec<Attachment>,
+    detached: &mut Vec<Detached>,
+    capacity: usize,
+    contains: impl Fn(&crate::chat::ImageReference) -> bool,
+) -> Reconciled {
+    let holds = |attachment: &Attachment| attachment.reference.as_ref().is_some_and(&contains);
     let mut changed = false;
     let mut index = 0;
     while index < attachments.len() {
@@ -546,6 +688,35 @@ impl EditBuffer<Removed> for Draft<'_> {
 /// paste over the exact span, verified before it is made.
 pub(super) struct Buffer<'a>(pub &'a mut Content<cosmic::Renderer>);
 
+/// Checks the native range byte for byte, without copying any text around it.
+fn matching_end(content: &Content, mut at: Position, mut expected: &str) -> Option<Position> {
+    loop {
+        let (consumed, line_end) = content.with_line(at.line, |line| {
+            let rest = line.text.get(at.column..)?;
+            if rest.starts_with(expected) {
+                return Some((expected.len(), false));
+            }
+            let ending = match line.ending {
+                text_editor::LineEnding::None => text_editor::LineEnding::default(),
+                ending => ending,
+            };
+            expected.strip_prefix(rest)?.strip_prefix(ending.as_str())?;
+            Some((rest.len() + ending.as_str().len(), true))
+        })??;
+        if !line_end {
+            return Some(Position {
+                column: at.column + consumed,
+                ..at
+            });
+        }
+        expected = &expected[consumed..];
+        at = Position {
+            line: at.line + 1,
+            column: 0,
+        };
+    }
+}
+
 impl EditBuffer for Buffer<'_> {
     fn replace(
         &mut self,
@@ -554,22 +725,13 @@ impl EditBuffer for Buffer<'_> {
         replacement: &str,
         replacement_breaks: &[usize],
     ) -> bool {
-        // An upper bound on the lines `expected` spans; the excerpt stops at
-        // the buffer's end.
-        let lines = expected.matches(['\n', '\r']).count();
-        let view =
-            super::attachment_draft::excerpt(self.0, start.line, start.line.saturating_add(lines));
-        let Some(from) = view.offset(start) else {
+        let Some(end) = matching_end(self.0, start, expected) else {
             return false;
         };
-        let to = from + expected.len();
-        if view.text().get(from..to) != Some(expected) {
-            return false;
-        }
         super::attachment_draft::move_to(
             self.0,
             Cursor {
-                position: view.position(to),
+                position: end,
                 selection: (!expected.is_empty()).then_some(start),
             },
         );
@@ -618,6 +780,44 @@ mod tests {
             .iter()
             .map(|attachment| attachment.reference.as_ref().unwrap().number)
             .collect()
+    }
+
+    #[test]
+    fn reference_windows_preserve_counts_across_unicode_and_line_joins() {
+        let number = u64::MAX;
+        let token = format!("[Image {number}]");
+        let prefix = "🦀".repeat(40_000);
+        let draft = format!("{prefix}{token} [Image \r\n{number}] [Image 0001]");
+        let mut content = Content::with_text(&draft);
+        let mut indexed = ReferenceCounts::read(&content);
+        assert_eq!(indexed.0, HashMap::from([(number, 1)]));
+
+        let position = |line, column| Position { line, column };
+        for (caret, edit, count) in [
+            (position(1, 0), text_editor::Edit::Backspace, 2),
+            (position(0, prefix.len()), text_editor::Edit::Insert('x'), 2),
+            (
+                position(0, prefix.len() + 2),
+                text_editor::Edit::Insert('x'),
+                1,
+            ),
+            (position(0, prefix.len() + 2), text_editor::Edit::Delete, 2),
+        ] {
+            super::super::attachment_draft::move_to(
+                &mut content,
+                Cursor {
+                    position: caret,
+                    selection: None,
+                },
+            );
+            let change = super::super::attachment_draft::edit(&mut content, edit).unwrap();
+            assert!(
+                indexed.update(&content, &change).is_empty(),
+                "the image is still named"
+            );
+            assert_eq!(indexed.0, HashMap::from([(number, count)]));
+            assert_eq!(indexed.0, ReferenceCounts::read(&content).0);
+        }
     }
 
     #[test]
@@ -707,7 +907,11 @@ mod tests {
             let cut = token(&first);
             let reconciled =
                 |text: &str, before: &str, attachments: &mut Vec<_>, detached: &mut Vec<_>| {
-                    let before = named(before, attachments, detached);
+                    let present = tokens(before);
+                    let before = references(attachments, detached)
+                        .filter(|reference| present.contains(&reference.number))
+                        .map(|reference| reference.id)
+                        .collect();
                     reconcile(text, &before, attachments, detached, 2)
                 };
             assert!(reconciled(&cut, &full, &mut attachments, &mut detached).changed);
@@ -805,7 +1009,7 @@ mod tests {
 
     #[test]
     fn a_caret_inside_a_reference_goes_to_the_side_it_was_heading_for() {
-        let live = HashSet::from(["[Image 2]".to_owned()]);
+        let live = HashSet::from([2]);
         let line = "[Image 1] é[Image 2]x";
         let start = line.find("[Image 2]").unwrap();
         let end = start + "[Image 2]".len();
@@ -844,11 +1048,7 @@ mod tests {
         let found = tokens(text);
         for n in 1..=5 {
             let token = format!("[Image {n}]");
-            assert_eq!(
-                found.contains(token.as_str()),
-                text.contains(&token),
-                "{token}"
-            );
+            assert_eq!(found.contains(&n), text.contains(&token), "{token}");
         }
     }
 
