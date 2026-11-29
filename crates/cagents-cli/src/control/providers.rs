@@ -1,7 +1,8 @@
 use super::*;
 use cagents::{
     account::provider_install::{
-        ProviderStatus, ProviderStorage, ProviderUpdateResult, claude_storage::Install,
+        ProviderStatus, ProviderStorage, ProviderUpdateResult,
+        managed::{Install, Method},
     },
     agent::Provider,
 };
@@ -36,19 +37,22 @@ pub(super) fn execute(command: ProviderCommand) -> Result<CommandOutput, AppErro
 }
 
 pub(super) fn storage(provider: Provider, clean: bool) -> Result<CommandOutput, AppError> {
-    let install = Install::discover()
-        .filter(|_| provider == Provider::Claude)
+    let install = Method::for_provider(provider)
+        .and_then(Install::discover)
         .ok_or_else(|| {
             AppError::new(
                 "provider_storage",
-                "Managed storage is available for Claude Code",
+                "Managed storage is available for Claude Code and Oh My Pi",
             )
         })?;
     let storage = install.inspect(clean).map_err(|error| {
         if error.kind() == io::ErrorKind::WouldBlock {
             AppError::new(
                 "provider_storage_busy",
-                "A Claude Code update or cleanup is already running",
+                format!(
+                    "An update or cleanup for {} is already running",
+                    install.method.name()
+                ),
             )
         } else {
             AppError::new("provider_storage", error)

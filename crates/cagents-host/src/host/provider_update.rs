@@ -1,5 +1,6 @@
 //! Updates only installs enrolled into this instance's versioned storage.
 
+mod omp;
 mod policy;
 mod release;
 
@@ -19,8 +20,8 @@ use crate::{
         probe,
         provider_install::{
             ProviderStatus, ProviderUpdateResult,
-            claude_storage::{Candidate, Install, parse_version, storage_limit_bytes},
-            read_version,
+            managed::{Candidate, Install, Method, storage_limit_bytes},
+            omp_policy,
         },
         registry::Store,
     },
@@ -29,8 +30,7 @@ use crate::{
 };
 
 use super::state::{HostLock, SharedHost};
-use policy::Policy;
-use release::Source;
+use semver::Version;
 
 const INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 
@@ -88,9 +88,7 @@ async fn wait_for_close(host: &SharedHost) {
 
 async fn run(host: &SharedHost, provider: Provider, operation: Operation) -> ProviderStatus {
     let path = probe::refresh_search_path().await;
-    let install = (provider == Provider::Claude)
-        .then(Install::discover)
-        .flatten();
+    let install = Method::for_provider(provider).and_then(Install::discover);
     run_on_path(host, provider, operation, path.as_deref(), install).await
 }
 
@@ -101,7 +99,9 @@ async fn run_on_path(
     path: Option<&OsStr>,
     install: Option<Install>,
 ) -> ProviderStatus {
-    let mut status = if operation.schedules() {
+    let mut status = if operation.schedules()
+        || (provider == Provider::Omp && matches!(operation, Operation::Manage))
+    {
         // Check the PATH entry before automatic maintenance runs any provider code.
         ProviderStatus::locate_on_path(provider, path)
     } else {
@@ -116,14 +116,24 @@ async fn run_on_path(
             ),
         );
     };
+    let name = install.method.name();
+    if install.method == Method::Omp && !omp::Source::supported() {
+        return finish(
+            status,
+            (
+                ProviderUpdateResult::Skipped,
+                Some("Managed Oh My Pi is available on x86-64 Linux with glibc".into()),
+            ),
+        );
+    }
     if !matches!(operation, Operation::Manage) && !install.selected(status.executable.as_deref()) {
         return finish(
             status,
             (
                 ProviderUpdateResult::Skipped,
-                Some(
-                    "The daemon's PATH does not select its managed Claude Code installation".into(),
-                ),
+                Some(format!(
+                    "The daemon's PATH does not select its managed {name} installation"
+                )),
             ),
         );
     }
@@ -134,7 +144,7 @@ async fn run_on_path(
                 status,
                 (
                     ProviderUpdateResult::Deferred,
-                    Some("A Claude Code update check is already running".into()),
+                    Some(format!("An update check for {name} is already running")),
                 ),
             );
         }
@@ -148,7 +158,7 @@ async fn run_on_path(
     .unwrap_or_else(failure);
     status = finish(status, result);
     if let Err(error) = install.save(&status) {
-        tracing::warn!(%error, "could not record last Claude Code update check");
+        tracing::warn!(provider = name, %error, "could not record last provider update check");
     }
     status
 }
@@ -162,6 +172,9 @@ async fn update(
 ) -> Result<Report, String> {
     use ProviderUpdateResult::{Current, Deferred, Skipped, Updated};
 
+    let method = install.method;
+    let name = method.name();
+    let program = method.provider().executable();
     let manage = matches!(operation, Operation::Manage);
     let prior = install.active().map_err(detail)?;
     let present = match install.validate_launcher() {
@@ -171,8 +184,8 @@ async fn update(
     };
     if let Some(binary) = prior.as_ref().filter(|_| present) {
         *status = install.status(binary.clone());
-        let reported = read_version(Provider::Claude, binary, path).await?;
-        verify_path_version(binary, &reported)?;
+        let reported = probe::managed_provider_version(install, binary, path).await?;
+        verify_path_version(install, binary, &reported)?;
         if manage {
             let detail = ensure_catalog(host, install, path, &reported).await;
             status.version = Some(reported);
@@ -180,26 +193,27 @@ async fn update(
         }
         status.version = Some(reported);
     } else if !manage {
-        return Err("The managed Claude Code launcher has no verified selection".into());
+        return Err(format!(
+            "The managed {name} launcher has no verified selection"
+        ));
     }
 
-    let policy = Policy::read()?;
+    let policy = Policy::read(method, operation.schedules())?;
     let channel = match policy.channel(operation.schedules()) {
         Ok(channel) => channel,
         Err(message) => return Ok((Skipped, Some(message.into()))),
     };
     let stage = install.stage().map_err(detail)?;
-    let source = Source::discover(path)?;
-    let version = source.version(channel, stage.path()).await?;
+    let (version, release) = Release::find(method, channel, path, stage.path()).await?;
     if let Some(installed) = &status.version
         && present
     {
-        match version.cmp(&parse_version(installed)?) {
+        match version.cmp(&method.parse_version(installed)?) {
             std::cmp::Ordering::Less => {
                 return Ok((
                     Skipped,
                     Some(format!(
-                        "The Claude Code {channel} channel selected older release {version}"
+                        "The {name} {channel} channel selected older release {version}"
                     )),
                 ));
             }
@@ -213,45 +227,46 @@ async fn update(
     if !policy.allows(&version) {
         return Ok((
             Skipped,
-            Some(format!("Claude Code version settings exclude {version}")),
+            Some(format!("{name} version settings exclude {version}")),
         ));
     }
 
-    let artifact = source.artifact(&version, stage.path()).await?;
+    let artifact = release.artifact(&version, stage.path()).await?;
     let (executable, new_path) =
         if let Some((binary, _)) = install.retained(&version).map_err(detail)? {
             artifact.verify(&binary)?;
             (binary, false)
         } else {
-            if let Some(reason) = storage_pressure(install, artifact.size)? {
+            if let Some(reason) = storage_pressure(install, artifact.size())? {
                 return Ok((Deferred, Some(reason)));
             }
-            (
-                source.download(&version, stage.path(), &artifact).await?,
-                true,
-            )
+            (artifact.download(&version, stage.path()).await?, true)
         };
-    let reported = read_version(Provider::Claude, &executable, path).await?;
+    let reported = probe::managed_provider_version(install, &executable, path).await?;
     if reported != version.to_string() {
-        return Err(format!("Claude Code {version} reported version {reported}"));
+        return Err(format!("{name} {version} reported version {reported}"));
     }
     // Policy and launch selection may change while downloading. The only
     // operation under the daemon's admission fence is publishing the link.
     let refreshed = probe::refresh_search_path().await;
     let path = refreshed.as_deref();
-    if Policy::read()? != policy || (operation.schedules() && !automatic_enabled()) {
+    if Policy::read(method, operation.schedules())? != policy
+        || (operation.schedules() && !automatic_enabled())
+    {
         return Ok((
             Deferred,
-            Some("Claude Code update settings changed during the check".into()),
+            Some(format!("{name} update settings changed during the check")),
         ));
     }
-    if !manage && !install.selected(probe::find_executable("claude", path).as_deref()) {
+    if !manage && !install.selected(probe::find_executable(program, path).as_deref()) {
         return Ok((
             Deferred,
-            Some("The daemon's Claude Code launcher changed during the check".into()),
+            Some(format!(
+                "The daemon's {name} launcher changed during the check"
+            )),
         ));
     }
-    if new_path && let Some(reason) = storage_pressure(install, artifact.size)? {
+    if new_path && let Some(reason) = storage_pressure(install, artifact.size())? {
         return Ok((Deferred, Some(reason)));
     }
     let binary = install
@@ -265,18 +280,113 @@ async fn update(
     Ok((Updated, detail))
 }
 
-fn verify_path_version(binary: &Path, reported: &str) -> Result<(), String> {
-    let expected = binary
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(OsStr::to_str);
-    if expected != Some(reported) {
+fn verify_path_version(install: &Install, binary: &Path, reported: &str) -> Result<(), String> {
+    let expected = install.selected_version(binary)?;
+    if reported != expected.to_string() {
+        let name = install.method.name();
         return Err(format!(
-            "The Claude Code binary reported {reported} instead of {}",
-            expected.unwrap_or("its installed version")
+            "The {name} binary reported {reported} instead of {expected}"
         ));
     }
     Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+enum Policy {
+    Claude(policy::Policy),
+    Omp(omp_policy::Policy),
+}
+
+impl Policy {
+    fn read(method: Method, automatic: bool) -> Result<Self, String> {
+        match method {
+            Method::Claude => policy::Policy::read().map(Self::Claude),
+            Method::Omp => omp_policy::Policy::read(automatic).map(Self::Omp),
+        }
+    }
+
+    fn channel(&self, automatic: bool) -> Result<&'static str, &'static str> {
+        match self {
+            Self::Claude(policy) => policy.channel(automatic),
+            Self::Omp(policy) => policy.allows(automatic).map(|()| "stable"),
+        }
+    }
+
+    fn allows(&self, version: &Version) -> bool {
+        match self {
+            Self::Claude(policy) => policy.allows(version),
+            Self::Omp(_) => true,
+        }
+    }
+}
+
+enum Release {
+    Claude(release::Source),
+    Omp(omp::Source, omp::Artifact),
+}
+
+impl Release {
+    async fn find(
+        method: Method,
+        channel: &str,
+        path: Option<&OsStr>,
+        stage: &Path,
+    ) -> Result<(Version, Self), String> {
+        match method {
+            Method::Claude => {
+                let source = release::Source::discover(path)?;
+                let version = source.version(channel, stage).await?;
+                Ok((version, Self::Claude(source)))
+            }
+            Method::Omp => {
+                let source = omp::Source::discover(path)?;
+                let (version, artifact) = source.release(stage).await?;
+                Ok((version, Self::Omp(source, artifact)))
+            }
+        }
+    }
+
+    async fn artifact(self, version: &Version, stage: &Path) -> Result<Artifact, String> {
+        match self {
+            Self::Claude(source) => {
+                let artifact = source.artifact(version, stage).await?;
+                Ok(Artifact::Claude(source, artifact))
+            }
+            Self::Omp(source, artifact) => Ok(Artifact::Omp(source, artifact)),
+        }
+    }
+}
+
+enum Artifact {
+    Claude(release::Source, release::Artifact),
+    Omp(omp::Source, omp::Artifact),
+}
+
+impl Artifact {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Claude(_, artifact) => artifact.size,
+            Self::Omp(_, artifact) => artifact.size,
+        }
+    }
+
+    fn verify(&self, binary: &Path) -> Result<(), String> {
+        match self {
+            Self::Claude(_, artifact) => artifact.verify(binary),
+            Self::Omp(_, artifact) => artifact.verify(binary),
+        }
+    }
+
+    async fn download(
+        &self,
+        version: &Version,
+        stage: &Path,
+    ) -> Result<std::path::PathBuf, String> {
+        match self {
+            Self::Claude(source, artifact) => source.download(version, stage, artifact).await,
+            Self::Omp(source, artifact) => source.download(stage, artifact).await,
+        }
+    }
 }
 
 fn activate(
@@ -289,13 +399,10 @@ fn activate(
     let gate = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate);
     let _shared = gate.shared();
     super::client::ensure_control_open(host).map_err(|error| error.message)?;
+    let provider = install.method.provider();
     let request = match operation {
-        Operation::Manage => ClientRequest::ProviderManage {
-            provider: Provider::Claude,
-        },
-        Operation::Update | Operation::Scheduled => ClientRequest::ProviderUpdate {
-            provider: Provider::Claude,
-        },
+        Operation::Manage => ClientRequest::ProviderManage { provider },
+        Operation::Update | Operation::Scheduled => ClientRequest::ProviderUpdate { provider },
     };
     super::recovery_admission::admit(host, &request).map_err(|error| error.message)?;
     install.activate(stage, binary).map_err(detail)
@@ -325,11 +432,17 @@ async fn ensure_catalog(
     version: &str,
 ) -> Option<String> {
     let launcher = install.launcher();
-    if !install.selected(probe::find_executable("claude", path).as_deref()) {
+    let provider = install.method.provider();
+    if !install.selected(probe::find_executable(provider.executable(), path).as_deref()) {
         return Some(format!(
-            "Put {} first on your PATH to use the managed Claude Code",
-            launcher.parent().unwrap().display()
+            "Put {} first on your PATH to use the managed {}",
+            launcher.parent().unwrap().display(),
+            install.method.name()
         ));
+    }
+    // OMP reports its models from each running RPC process.
+    if provider != Provider::Claude {
+        return None;
     }
     let result = async {
         let cache = Cache::installation().ok_or("The model catalog cache is unavailable")?;
@@ -363,22 +476,22 @@ pub(super) async fn inspect_managed(
     detected: &ProviderStatus,
     path: Option<&OsStr>,
 ) -> Option<ProviderStatus> {
-    let install = Install::discover().filter(|install| {
-        detected.provider == Provider::Claude && install.selected(detected.executable.as_deref())
-    })?;
+    let install = Install::discover(Method::for_provider(detected.provider)?)
+        .filter(|install| install.selected(detected.executable.as_deref()))?;
+    let name = install.method.name();
     let binary = (|| {
         install.validate_launcher().map_err(detail)?;
         install
             .active()
             .map_err(detail)?
-            .ok_or_else(|| "The managed Claude Code launcher has no selected version".to_owned())
+            .ok_or_else(|| format!("The managed {name} launcher has no selected version"))
     })();
     let mut status = match binary {
         Ok(binary) => {
             let mut status = install.status(binary.clone());
-            match read_version(Provider::Claude, &binary, path).await {
+            match probe::managed_provider_version(&install, &binary, path).await {
                 Ok(version) => {
-                    status.error = verify_path_version(&binary, &version).err();
+                    status.error = verify_path_version(&install, &binary, &version).err();
                     status.version = Some(version);
                 }
                 Err(error) => status.error = Some(error),
@@ -395,7 +508,7 @@ pub(super) async fn inspect_managed(
         }
     };
     if let Err(error) = install.history(&mut status) {
-        tracing::warn!(%error, "could not read the last Claude Code update check");
+        tracing::warn!(provider = name, %error, "could not read the last provider update check");
     }
     Some(status)
 }
@@ -409,7 +522,7 @@ fn storage_pressure(install: &Install, candidate_bytes: u64) -> Result<Option<St
         .fold(0_u64, |total, version| total.saturating_add(version.bytes));
     Ok((candidate_bytes > limit.saturating_sub(retained)).then(|| {
         format!(
-            "Managed Claude Code has {retained} published bytes. This version needs {candidate_bytes} more and would exceed the {limit}-byte limit. Raise provider_cli_storage_limit_mib in settings.toml to allow more space"
+            "Managed {} has {retained} published bytes. This version needs {candidate_bytes} more and would exceed the {limit}-byte limit. Raise provider_cli_storage_limit_mib in settings.toml to allow more space", install.method.name()
         )
     }))
 }
@@ -460,12 +573,16 @@ impl Scheduler {
 async fn periodically(host: &Weak<HostLock>) {
     loop {
         let Some(shared) = host.upgrade() else { return };
-        if Install::discover().is_some_and(|install| install.launcher().is_file())
-            && automatic_enabled()
-        {
-            tokio::select! {
-                _ = run(&shared, Provider::Claude, Operation::Scheduled) => {}
-                () = wait_for_close(&shared) => return,
+        for method in Method::ALL {
+            if let Some(install) = Install::discover(method)
+                && install.launcher().is_file()
+                && automatic_enabled()
+            {
+                let path = probe::refresh_search_path().await;
+                tokio::select! {
+                    _ = run_on_path(&shared, method.provider(), Operation::Scheduled, path.as_deref(), Some(install)) => {}
+                    () = wait_for_close(&shared) => return,
+                }
             }
         }
         drop(shared);
@@ -475,7 +592,7 @@ async fn periodically(host: &Weak<HostLock>) {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{Install, Operation, Provider, ProviderUpdateResult, run_on_path};
+    use super::{Install, Method, Operation, Provider, ProviderUpdateResult, run_on_path};
     use crate::account::provider_install::ProviderInstallMethod;
     use std::{fs, os::unix::fs::PermissionsExt};
 
@@ -509,6 +626,7 @@ printf '3.1.0 (Claude Code)\n'
         let install = || {
             Some(Install {
                 root: install_root.clone(),
+                method: Method::Claude,
             })
         };
         let host = super::super::service::test_host();

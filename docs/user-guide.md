@@ -1359,8 +1359,22 @@ A new version that would exceed the storage limit is deferred before the
 binary downloads. To allow more space, raise `provider_cli_storage_limit_mib`
 in [`settings.toml`](configuration.md#settings-file), then retry the update.
 
+On x86-64 Linux with glibc, `cagents provider manage omp` installs a
+separate stable Oh My Pi from Stencil's official release service. It requires
+`curl` on the daemon's PATH. Put the printed directory first on your login
+shell's PATH to select the managed copy. Each launch uses the native resources
+for its selected version. Native resource caches stay with their versions. A
+new native conversation reads its model list from the version it starts.
+
+Run `cagents provider update omp` to check immediately. Scheduled updates also
+require `update.auto: true` in Oh My Pi's global settings. Managed updates
+support the stable channel and the default configuration. Use Oh My Pi's
+installer for canary releases, custom build sources, and pinned external
+installs. `cagents provider storage omp` lists retained versions and accepts
+`--clean` for abandoned staging.
+
 Use the original installer or package manager for other provider installations,
-including your original Claude Code installation.
+including the Claude Code and Oh My Pi copies you installed separately.
 
 ### Switching between terminal and chat
 
