@@ -17473,11 +17473,13 @@ fn a_full_spill_projects_authoritative_edit_results_in_both_scopes() {
 #[test]
 fn a_full_spill_fills_only_empty_background_command_output() {
     let mut fixture = SpillProjection::new();
-    for (parent, id, output) in [
-        (None, "empty-root", ""),
-        (None, "output-root", "actual root output"),
-        (Some("worker"), "empty-child", ""),
-        (Some("worker"), "output-child", "actual child output"),
+    for (parent, id, output, completed_first) in [
+        (None, "empty-root", "", false),
+        (None, "output-root", "actual root output", false),
+        (None, "early-root", "", true),
+        (Some("worker"), "empty-child", "", false),
+        (Some("worker"), "output-child", "actual child output", false),
+        (Some("worker"), "early-child", "", true),
     ] {
         fixture.receive(json!({
             "type":"assistant", "uuid":format!("{id}-open"), "parent_tool_use_id":parent,
@@ -17491,23 +17493,30 @@ fn a_full_spill_fills_only_empty_background_command_output() {
             ack["tool_use_result"] = json!({"backgroundTaskId":format!("task-{id}")});
             ack["message"]["content"][0]["content"] = json!("background launch acknowledged");
         }
+        let summary = "Background command failed with exit code 7";
+        let complete = |fixture: &mut SpillProjection| {
+            let mut result = Step::default();
+            fixture.adapter.settle_task_call(
+                id,
+                TaskOutcome::new(ToolStatus::Failed, summary),
+                &mut result,
+            );
+            fixture.apply(result);
+        };
+        if completed_first {
+            complete(&mut fixture);
+        }
         fixture.receive(ack);
         assert!(matches!(
             fixture.adapter.tools[&ScopedId::new(parent, id)].body,
             Body::Unavailable
         ));
-        assert!(matches!(
-            fixture.item(parent, id), ItemContent::Command { output: text, .. } if text == output
-        ));
-
-        let summary = "Background command failed with exit code 7";
-        let mut result = Step::default();
-        fixture.adapter.settle_task_call(
-            id,
-            TaskOutcome::new(ToolStatus::Failed, summary),
-            &mut result,
-        );
-        fixture.apply(result);
+        if !completed_first {
+            assert!(matches!(
+                fixture.item(parent, id), ItemContent::Command { output: text, .. } if text == output
+            ));
+            complete(&mut fixture);
+        }
         let expected = if output.is_empty() { summary } else { output };
         assert!(matches!(
             fixture.item(parent, id), ItemContent::Command { command, output: text,
