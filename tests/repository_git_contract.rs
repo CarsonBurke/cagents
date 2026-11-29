@@ -5034,9 +5034,9 @@ fn discard_restores_tracked_content_with_linked_git_locator_files() {
         fs::rename(&source, &target).unwrap();
         symlink(target, source).unwrap();
     }
-    let index = fixture.root.path().join("linked-index");
+    let index = admin.join("linked-index");
     fs::rename(admin.join("index"), &index).unwrap();
-    symlink(&index, admin.join("index")).unwrap();
+    symlink("linked-index", admin.join("index")).unwrap();
     fs::write(worktree.join("tracked.txt"), b"keep staged\n").unwrap();
     fixture.run(&worktree, &["add", "tracked.txt"]);
     let before = fs::read(&index).unwrap();
@@ -5047,7 +5047,7 @@ fn discard_restores_tracked_content_with_linked_git_locator_files() {
         .discard(
             &DiscardRequest {
                 worktree: worktree.clone(),
-                tracked: vec![path("tracked.txt")],
+                tracked: vec![PathSelection::new(path("tracked.txt"))],
                 untracked: Vec::new(),
                 confirmed: true,
             },
@@ -5066,6 +5066,24 @@ fn discard_restores_tracked_content_with_linked_git_locator_files() {
     );
     assert_eq!(fs::read(&index).unwrap(), before);
     assert!(!index.with_extension("lock").exists());
+
+    fs::remove_file(admin.join("index")).unwrap();
+    symlink("missing/", admin.join("index")).unwrap();
+    fs::write(worktree.join("draft.txt"), b"keep this draft").unwrap();
+    let refused = fixture.service().discard(
+        &DiscardRequest {
+            worktree: worktree.clone(),
+            tracked: Vec::new(),
+            untracked: vec![path("draft.txt")],
+            confirmed: true,
+        },
+        &CancellationToken::new(),
+    );
+    assert!(refused.is_err());
+    assert_eq!(
+        fs::read(worktree.join("draft.txt")).unwrap(),
+        b"keep this draft"
+    );
 }
 
 #[test]
@@ -5095,14 +5113,16 @@ fn discard_refuses_retargeted_linked_worktree_metadata() {
                     fs::remove_file(&self.locator).unwrap();
                     std::os::unix::fs::symlink(&self.target, &self.locator).unwrap();
                 } else {
-                    write_gitfile(&self.locator, &self.target);
+                    let replacement = self.locator.with_extension("replacement");
+                    write_gitfile(&replacement, &self.target);
+                    fs::rename(replacement, &self.locator).unwrap();
                 }
             }
             Ok(output)
         }
     }
 
-    for indirect in [false, true] {
+    for (indirect, link_to_file) in [(false, false), (true, false), (false, true)] {
         let Some(fixture) = Fixture::new() else {
             return;
         };
@@ -5126,6 +5146,11 @@ fn discard_refuses_retargeted_linked_worktree_metadata() {
             std::os::unix::fs::symlink(admin, &alias).unwrap();
             write_gitfile(&gitfile, Path::new("admin-alias"));
             alias
+        } else if link_to_file {
+            let target = fixture.root.path().join("linked-gitfile");
+            fs::rename(&gitfile, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &gitfile).unwrap();
+            target
         } else {
             gitfile
         };
@@ -5293,7 +5318,7 @@ fn discard_blocks_external_staging_under_the_correct_worktree_index_lock() {
         let retarget_to = retarget.then(|| {
             let target = fixture.root.path().join("replacement-index");
             fs::copy(&locked_index, &target).unwrap();
-            (index, target)
+            (index.clone(), target)
         });
         let foreign_main_lock = fixture.work().join(".git/index.lock");
         if linked {

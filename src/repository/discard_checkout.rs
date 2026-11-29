@@ -122,6 +122,9 @@ fn index_link_target(admin: &fs_safety::Root) -> Result<PathBuf, ValidationError
             Err(error) => return Err(discard_io(error)),
         }
     }
+    if path.as_os_str().as_bytes().ends_with(b"/") {
+        return Err(discard_io("the Git index link ends at a directory path"));
+    }
     match fs::symlink_metadata(&path) {
         Ok(metadata) if !metadata.is_file() => {
             return Err(discard_io(
