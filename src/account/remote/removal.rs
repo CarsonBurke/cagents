@@ -80,15 +80,17 @@ pub(super) fn archive(
     crate::secure_file::validate_owned_directory(&home)?;
     let moved = if let Some(target) = target {
         let original = inventory(&source)?;
+        let destination = inventory(&target)?;
         let retrying_sign_out = registry.archive_state(key) == Some(ArchiveState::SignOutPending);
-        let staged = original.stage_to(&inventory(&target)?, retrying_sign_out)?;
+        let staged = original.stage_to(&destination, retrying_sign_out)?;
         let count = staged.len();
         reservation.verify()?;
-        for transcript in staged {
-            transcript.commit().map_err(|error| format!(
+        staged.into_iter()
+            .try_for_each(crate::account::handoff::Staged::commit)
+            .and_then(|()| original.verify_published(&destination, retrying_sign_out))
+            .map_err(|error| format!(
                 "{error}. All source transcripts were kept. Some copies may already be on the target."
             ))?;
-        }
         count
     } else {
         0

@@ -215,7 +215,11 @@ def echoes(codex_home):
 
 def rollout(codex_home, thread):
     """The rollout Codex keeps for `thread` under this home, if any."""
-    path = next(iter(sorted((Path(codex_home) / "sessions").glob(f"*/*/*/rollout-*-{thread}.jsonl"))), None)
+    sessions = Path(codex_home) / "sessions"
+    pattern = f"*/*/*/rollout-*-{thread}.jsonl"
+    path = next(iter(sorted(sessions.glob(pattern))), None)
+    if path is None:
+        path = next(iter(sorted(sessions.glob(pattern + ".zst"))), None)
     if path is not None:
         require_fixture_home("CODEX_HOME", path)
     return path

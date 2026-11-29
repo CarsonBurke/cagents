@@ -14,6 +14,8 @@ const STAGED_PREFIX: &str = ".cagents-handoff-";
 /// How old a staged copy is before it counts as abandoned.
 const ABANDONED: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+type TranscriptReader = fn(&Path) -> io::Result<Vec<u8>>;
+
 /// A conversation's history copied beside its place on the alternate account
 /// while the original conversation still runs. [`Staged::commit`] publishes
 /// the final history, adding anything written after staging. Dropping an
@@ -21,6 +23,7 @@ const ABANDONED: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 
 #[must_use = "a staged transcript is removed unless it is committed"]
 pub struct Staged {
     source: PathBuf,
+    verification_reader: Option<TranscriptReader>,
     destination: PathBuf,
     accept_extension: bool,
     /// The copy, until it is renamed into place or removed.
@@ -284,10 +287,40 @@ fn stage_transcript(source: PathBuf, destination: PathBuf, staging: Staging) -> 
     };
     Ok(Staged {
         source,
+        // A complete destination on a pending retry may hold newer work.
+        // If it changes format before commit, never recreate an older copy.
+        verification_reader: (complete && accept_extension)
+            .then_some(read_transcript as TranscriptReader),
         destination,
         accept_extension,
         temporary,
     })
+}
+
+/// Reuse an already complete target that uses a different encoding.
+fn verify_existing_transcript(
+    source: PathBuf,
+    destination: PathBuf,
+    read_source: TranscriptReader,
+) -> io::Result<Staged> {
+    let bytes = read_source(&source)?;
+    if !matches!(
+        destination_status(open_transcript(&destination), &bytes, true)?,
+        Destination::Complete(_)
+    ) {
+        return Err(changed_verification_target());
+    }
+    Ok(Staged {
+        source,
+        verification_reader: Some(read_source),
+        destination,
+        accept_extension: true,
+        temporary: None,
+    })
+}
+
+fn changed_verification_target() -> io::Error {
+    io::Error::other("The target transcript changed before it could be verified")
 }
 
 fn write_stage(destination: &Path, bytes: &[u8], clean: bool) -> io::Result<Temporary> {
@@ -348,7 +381,7 @@ fn commit_transcript(
     staged: &mut Staged,
     sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
 ) -> io::Result<Publication> {
-    let bytes = read_transcript(&staged.source)?;
+    let bytes = staged.verification_reader.unwrap_or(read_transcript)(&staged.source)?;
     if let Destination::Complete(file) = destination_status(
         open_transcript(&staged.destination),
         &bytes,
@@ -356,6 +389,9 @@ fn commit_transcript(
     )? {
         let parent = open_read_parent(&staged.destination)?;
         return sync_existing(file, &parent, &staged.destination, sync_directory);
+    }
+    if staged.verification_reader.is_some() {
+        return Err(changed_verification_target());
     }
     // If identical history could not be staged, a final append needs a
     // fresh copy. An unchanged identical destination returned above.
