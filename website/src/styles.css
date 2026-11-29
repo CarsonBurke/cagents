@@ -523,6 +523,11 @@ kbd + kbd {
   .shot-expand {
     padding-bottom: calc(var(--expand-size) + 2 * var(--expand-inset));
   }
+
+  /* A hairline closes the capture off, so the strip reads as part of the frame. */
+  .shot-expand img {
+    box-shadow: 0 1px 0 var(--app-line);
+  }
 }
 
 html:has(.screenshot-viewer[open]) {
