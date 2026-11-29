@@ -1148,6 +1148,27 @@ class ReleaseCut(unittest.TestCase):
         self.assertEqual(refs_after_dry_run, local_refs)
         self.assertEqual(self.git("show-ref", cwd=self.origin), remote_refs)
 
+    def test_cuts_resolve_origin_main_without_updating_the_local_tracking_ref(self):
+        tip = self.commit("fix: newest change on main")
+        self.git("push", "-q", "origin", "main")
+        self.git("update-ref", "refs/remotes/origin/main", self.fix)
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        self.bundle(self.fix)
+        self.bundle(tip)
+        before = self.git("show-ref")
+
+        for ref in ("origin/main", "origin/HEAD^0", "origin"):
+            with self.subTest(ref=ref):
+                dry = self.release("cut", "--commit", ref, "--dry-run")
+                self.assertEqual(dry.returncode, 0, dry.stderr)
+                self.assertIn(f"Dry run verified v0.2.4 from {tip}", dry.stdout)
+                self.assertEqual(self.git("show-ref"), before)
+
+        normal = self.release("cut", "--commit", "refs/remotes/origin/main")
+        self.assertEqual(normal.returncode, 0, normal.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), tip)
+        self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main"), self.fix)
+
     def test_prepare_macos_resolves_the_zig_shim_before_packaging(self):
         self.tool(self.repo / "scripts/package-macos", PACKAGE_MACOS)
         (self.repo / "mise.toml").write_text('[tools]\nzig = "0.15.2"\n')
