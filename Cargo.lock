@@ -1309,6 +1309,7 @@ dependencies = [
  "url",
  "uuid",
  "yaml-rust",
+ "zstd 0.13.3",
 ]
 
 [[package]]
@@ -1403,6 +1404,7 @@ dependencies = [
  "ureq 3.5.2",
  "url",
  "uuid",
+ "zstd 0.13.3",
 ]
 
 [[package]]

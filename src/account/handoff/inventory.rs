@@ -1,7 +1,9 @@
-use super::{Staged, Staging, stage_transcript};
+mod codex;
+
+use super::{Staged, Staging, stage_transcript, verify_existing_transcript};
 use crate::agent::Provider;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -12,7 +14,28 @@ const ENTRY_LIMIT: usize = 262_144;
 pub(crate) struct Inventory {
     provider: Provider,
     home: PathBuf,
-    transcripts: BTreeMap<(Option<PathBuf>, Uuid), PathBuf>,
+    transcripts: BTreeMap<(Option<PathBuf>, Uuid), Transcript>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Transcript {
+    File(PathBuf),
+    Indexed,
+    Ambiguous,
+}
+
+impl Transcript {
+    fn path(&self, id: Uuid) -> Result<&Path, String> {
+        match self {
+            Self::File(relative) => Ok(relative),
+            Self::Indexed => Err(format!(
+                "Codex thread {id} has a separate rollout revision. Its selected history cannot be transferred by copying transcript files."
+            )),
+            Self::Ambiguous => {
+                Err("The account has more than one transcript for a conversation".into())
+            }
+        }
+    }
 }
 
 impl Inventory {
@@ -33,6 +56,13 @@ impl Inventory {
                 inventory.scan(Path::new("archived_sessions"), 0, true, &mut budget)?;
             }
             _ => return Err("This provider does not support account history transfer".into()),
+        }
+        if inventory
+            .transcripts
+            .values()
+            .any(|entry| *entry == Transcript::Ambiguous)
+        {
+            return Err("The account has more than one transcript for a conversation".into());
         }
         Ok(inventory)
     }
@@ -63,22 +93,64 @@ impl Inventory {
             }
             if depth > 0 && kind.is_dir() {
                 self.scan(&relative, depth - 1, true, budget)?;
-            } else if files_here && let Some(id) = self.provider.session_file_id(&relative) {
-                if !kind.is_file() {
-                    return Err("An account transcript is not a regular file".into());
-                }
-                // Claude looks up an ID inside its working directory's project.
-                // Codex looks up a thread ID across all dated and archived rollouts.
-                let project = (self.provider == Provider::Claude)
-                    .then(|| directory.file_name())
-                    .flatten()
-                    .map(crate::agent::claude::transcript_project_directory_key)
-                    .map(PathBuf::from);
-                let id = Uuid::parse_str(&id).map_err(|error| error.to_string())?;
-                if self.transcripts.insert((project, id), relative).is_some() {
-                    return Err(
-                        "The account has more than one transcript for a conversation".into(),
-                    );
+            } else if files_here {
+                self.record(directory, relative, kind)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        directory: &Path,
+        relative: PathBuf,
+        kind: fs::FileType,
+    ) -> Result<(), String> {
+        let (project, id, versioned) = if self.provider == Provider::Codex {
+            let Some((id, versioned)) = codex::identity(&relative) else {
+                return Ok(());
+            };
+            (None, id, versioned)
+        } else {
+            let Some(id) = self.provider.session_file_id(&relative) else {
+                return Ok(());
+            };
+            // Claude looks up an ID inside its working directory's project.
+            let project = directory
+                .file_name()
+                .map(crate::agent::claude::transcript_project_directory_key)
+                .map(PathBuf::from);
+            (
+                project,
+                Uuid::parse_str(&id).map_err(|error| error.to_string())?,
+                false,
+            )
+        };
+        if !kind.is_file() {
+            return Err("An account transcript is not a regular file".into());
+        }
+        match self.transcripts.entry((project, id)) {
+            Entry::Vacant(entry) => {
+                entry.insert(if versioned {
+                    Transcript::Indexed
+                } else {
+                    Transcript::File(relative)
+                });
+            }
+            Entry::Occupied(mut entry) => {
+                let selected = entry.get_mut();
+                if versioned {
+                    // Count the stable thread once, even with several revisions.
+                    *selected = Transcript::Indexed;
+                } else if let Transcript::File(existing) = selected {
+                    if self.provider == Provider::Codex
+                        && codex::plain_sibling(existing) == codex::plain_sibling(&relative)
+                    {
+                        // Codex prefers the plain sibling when both are present.
+                        *existing = codex::plain_sibling(existing);
+                    } else {
+                        *selected = Transcript::Ambiguous;
+                    }
                 }
             }
         }
@@ -100,19 +172,115 @@ impl Inventory {
         {
             return Err("Choose a distinct account home for the same provider".into());
         }
+        if self.provider == Provider::Codex {
+            self.validate_codex_transfer(target, accept_extension)?;
+        }
         let mut cleaned = BTreeSet::new();
         self.transcripts
             .iter()
-            .map(|(identity, relative)| {
-                if target.transcripts.get(identity).is_some_and(|existing| existing != relative) {
-                    return Err("The target account has a transcript for this conversation at a different path".into());
+            .map(|(key, transcript)| {
+                let relative = transcript.path(key.1)?;
+                let target_relative = target.destination(key, relative, accept_extension)?;
+                let source = self.home.join(relative);
+                let destination = target.home.join(target_relative);
+                let clean = destination
+                    .parent()
+                    .is_some_and(|parent| cleaned.insert(parent.to_owned()));
+                if relative == target_relative {
+                    // Codex appends only after materializing a compressed
+                    // file. Extra bytes in a .zst copy aren't a continuation.
+                    let accept_extension = accept_extension
+                        && !(self.provider == Provider::Codex
+                            && target_relative.extension().is_some_and(|ext| ext == "zst"));
+                    stage_transcript(
+                        source,
+                        destination,
+                        Staging::Idle {
+                            clean,
+                            accept_extension,
+                        },
+                    )
+                } else {
+                    verify_existing_transcript(
+                        source,
+                        destination,
+                        codex::read_compressed_transcript,
+                    )
                 }
-                let destination = target.home.join(relative);
-                let clean = destination.parent().is_some_and(|parent| cleaned.insert(parent.to_owned()));
-                stage_transcript(self.home.join(relative), destination, Staging::Idle { clean, accept_extension })
-                    .map_err(|error| format!("Could not prepare a transcript on the target account: {error}"))
+                .map_err(|error| {
+                    format!("Could not prepare a transcript on the target account: {error}")
+                })
             })
             .collect()
+    }
+
+    fn destination<'a>(
+        &'a self,
+        key: &(Option<PathBuf>, Uuid),
+        relative: &'a Path,
+        accept_extension: bool,
+    ) -> Result<&'a Path, String> {
+        let Some(existing) = self.transcripts.get(key) else {
+            return Ok(relative);
+        };
+        let existing = existing.path(key.1)?;
+        // Resuming a compressed copy materializes a plain rollout before
+        // appending. During sign-out recovery, compare its decoded prefix.
+        if existing == relative
+            || (accept_extension
+                && self.provider == Provider::Codex
+                && codex::plain_sibling(relative) == existing)
+        {
+            return Ok(existing);
+        }
+        Err("The target account has a transcript for this conversation at a different path".into())
+    }
+
+    fn validate_codex_transfer(&self, target: &Self, accept_extension: bool) -> Result<(), String> {
+        let source_index = codex::index(&self.home)?;
+        let target_index = codex::index(&target.home)?;
+        for (key, transcript) in &self.transcripts {
+            let id = key.1;
+            let relative = transcript.path(id)?;
+            let target_relative = target.destination(key, relative, accept_extension)?;
+            codex::check_metadata(&self.home.join(relative), id).map_err(|error| {
+                format!("Codex thread {id} cannot be transferred safely. {error}")
+            })?;
+            codex::check_pointer(source_index.as_ref(), &self.home, id, relative)?;
+            codex::check_pointer(target_index.as_ref(), &target.home, id, target_relative)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_published(
+        &self,
+        target: &Self,
+        accept_extension: bool,
+    ) -> Result<(), String> {
+        if self.provider != Provider::Codex {
+            return Ok(());
+        }
+        // Codex started outside cagents can archive, compress or revert a
+        // thread while copies are being published. Recheck before signing out.
+        const CHANGED: &str = "The Codex rollout selection changed during transfer";
+        let source = Self::read(self.provider, &self.home)?;
+        let published = Self::read(target.provider, &target.home)?;
+        if source.transcripts != self.transcripts {
+            return Err(CHANGED.into());
+        }
+        for (key, transcript) in &self.transcripts {
+            let relative = transcript.path(key.1)?;
+            let expected = target.destination(key, relative, accept_extension)?;
+            let actual = published
+                .transcripts
+                .get(key)
+                .map(|entry| entry.path(key.1))
+                .transpose()?;
+            if actual != Some(expected) {
+                return Err(CHANGED.into());
+            }
+        }
+        source.validate_codex_transfer(&published, accept_extension)
     }
 }
 
@@ -207,8 +375,48 @@ mod tests {
         );
     }
 
+    fn rollout(id: Uuid, message: &str) -> Vec<u8> {
+        let metadata = serde_json::json!({
+            "timestamp": "2026-11-27T10:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": id,
+                "session_id": id,
+                "timestamp": "2026-11-27T10:00:00Z",
+                "cwd": "/var/tmp",
+                "originator": "codex_cli_rs",
+                "cli_version": "0.172.0",
+                "source": "cli",
+                "model_provider": "openai"
+            }
+        });
+        let item = serde_json::json!({
+            "timestamp": "2026-11-27T10:00:01Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": message}]
+            }
+        });
+        format!("{metadata}\n{item}\n").into_bytes()
+    }
+
+    fn index_thread(home: &Path, id: Uuid, path: &Path, archived: bool) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open(home.join("state_5.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, archived INTEGER NOT NULL, archived_at INTEGER);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, ?2, ?3, CASE WHEN ?3 THEN 1 END)",
+            rusqlite::params![id.to_string(), path.to_str().unwrap(), archived],
+        )
+        .unwrap();
+        db
+    }
+
     #[test]
-    fn codex_counts_created_and_archived_rollouts_and_rejects_other_target_paths() {
+    fn codex_counts_compressed_and_archived_rollouts_preserving_paths_and_plain_precedence() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source");
         let target = root.path().join("target");
@@ -218,41 +426,175 @@ mod tests {
             fs::create_dir_all(home.join(day)).unwrap();
             fs::create_dir(home.join(archive)).unwrap();
         }
-        let active = format!("rollout-2026-11-27T10-00-00-{}.jsonl", Uuid::new_v4());
-        let archived = format!("rollout-2026-11-27T11-00-00-{}.jsonl", Uuid::new_v4());
-        let legacy = format!("rollout-2026-11-27T09-00-00-{}.jsonl", Uuid::new_v4());
-        fs::write(source.join("sessions").join(&legacy), b"legacy").unwrap();
-        fs::write(source.join(day).join(&active), b"active").unwrap();
-        fs::write(source.join(archive).join(&archived), b"archived").unwrap();
-        fs::write(target.join(archive).join(&active), b"existing").unwrap();
+        let active = Uuid::new_v4();
+        let archived = Uuid::new_v4();
+        let legacy = Uuid::new_v4();
+        let active_plain = day.join(format!("rollout-2026-11-27T10-00-00-{active}.jsonl"));
+        let active_path = active_plain.with_extension("jsonl.zst");
+        let archived_path =
+            archive.join(format!("rollout-2026-11-27T11-00-00-{archived}.jsonl.zst"));
+        let legacy_path = Path::new("sessions")
+            .join(format!("rollout-2026-11-27T09-00-00-backup_{legacy}.jsonl"));
+        let active_bytes = rollout(active, "active");
+        let archived_bytes = rollout(archived, "archived");
+        let legacy_bytes = rollout(legacy, "legacy");
+        let compress = |bytes: &[u8]| zstd::stream::encode_all(bytes, 3).unwrap();
+        fs::write(source.join(&active_path), compress(&active_bytes)).unwrap();
+        fs::write(source.join(&archived_path), compress(&archived_bytes)).unwrap();
+        fs::write(source.join(&legacy_path), &legacy_bytes).unwrap();
+        // Codex's state stores the original path after compression.
+        let _index = index_thread(&source, active, &source.join(&active_plain), false);
+        // A compressed sibling left by an interrupted transition must not win.
+        fs::write(
+            source.join(legacy_path.with_extension("jsonl.zst")),
+            b"old sibling",
+        )
+        .unwrap();
+
         let inventory = Inventory::read(Provider::Codex, &source).unwrap();
         assert_eq!(inventory.count(), 3);
-        assert!(
-            inventory
-                .stage_to(&Inventory::read(Provider::Codex, &target).unwrap(), false)
-                .is_err()
-        );
-        assert!(!target.join(archive).join(&archived).exists());
-        assert_eq!(
-            fs::read(target.join(archive).join(&active)).unwrap(),
-            b"existing"
-        );
+        let collision = target.join(archive).join(active_path.file_name().unwrap());
+        fs::write(&collision, b"existing").unwrap();
+        let stage =
+            || inventory.stage_to(&Inventory::read(Provider::Codex, &target).unwrap(), false);
+        assert!(matches!(stage(), Err(error) if error.contains("different path")));
+        assert!(!target.join(&archived_path).exists());
+        assert_eq!(fs::read(&collision).unwrap(), b"existing");
+        fs::remove_file(&collision).unwrap();
 
-        fs::remove_file(target.join(archive).join(&active)).unwrap();
-        for copy in inventory
-            .stage_to(&Inventory::read(Provider::Codex, &target).unwrap(), false)
-            .unwrap()
-        {
+        for copy in stage().unwrap() {
             copy.commit().unwrap();
         }
-        assert_eq!(fs::read(target.join(day).join(&active)).unwrap(), b"active");
+        inventory
+            .verify_published(&Inventory::read(Provider::Codex, &target).unwrap(), false)
+            .unwrap();
         assert_eq!(
-            fs::read(target.join("sessions").join(&legacy)).unwrap(),
-            b"legacy"
+            fs::read(target.join(&active_path)).unwrap(),
+            compress(&active_bytes)
         );
         assert_eq!(
-            fs::read(target.join(archive).join(&archived)).unwrap(),
-            b"archived"
+            fs::read(target.join(&archived_path)).unwrap(),
+            compress(&archived_bytes)
+        );
+        assert_eq!(fs::read(target.join(legacy_path)).unwrap(), legacy_bytes);
+        assert!(!target.join(&active_plain).exists());
+        assert!(!target.join("state_5.sqlite").exists());
+
+        for retry in stage().unwrap() {
+            assert!(retry.temporary.is_none());
+            retry.commit().unwrap();
+        }
+
+        fs::write(target.join(&active_plain), b"new shadow").unwrap();
+        assert!(
+            inventory
+                .verify_published(&Inventory::read(Provider::Codex, &target).unwrap(), false)
+                .is_err()
+        );
+
+        let mut appended_frame = compress(&active_bytes);
+        appended_frame.extend_from_slice(b"not a zstd frame");
+        fs::remove_file(target.join(&active_plain)).unwrap();
+        fs::write(target.join(&active_path), appended_frame).unwrap();
+        let pending =
+            || inventory.stage_to(&Inventory::read(Provider::Codex, &target).unwrap(), true);
+        assert!(
+            matches!(pending(), Err(error) if error.contains("divergent conversation history"))
+        );
+
+        let mut continued = active_bytes.clone();
+        continued.extend_from_slice(b"{\"type\":\"event_msg\"}\n");
+        let recompressed = compress(&continued);
+
+        for compressed_source in [true, false] {
+            if !compressed_source {
+                fs::write(source.join(&active_plain), &active_bytes).unwrap();
+                fs::remove_file(source.join(&active_path)).unwrap();
+            }
+            fs::remove_file(target.join(&active_path)).unwrap();
+            fs::write(target.join(&active_plain), &continued).unwrap();
+            let original = Inventory::read(Provider::Codex, &source).unwrap();
+            let destination = Inventory::read(Provider::Codex, &target).unwrap();
+            let staged = original.stage_to(&destination, true).unwrap();
+
+            // A delayed retry can race Codex recompressing the target.
+            // Refuse instead of recreating plain history that hides its turns.
+            fs::write(target.join(&active_path), &recompressed).unwrap();
+            fs::remove_file(target.join(&active_plain)).unwrap();
+            assert!(matches!(
+                staged.into_iter().try_for_each(Staged::commit),
+                Err(error) if error.contains("changed before it could be verified")
+            ));
+            assert!(!target.join(&active_plain).exists());
+            assert_eq!(fs::read(target.join(&active_path)).unwrap(), recompressed);
+        }
+    }
+
+    #[test]
+    fn codex_refuses_revision_lineage_and_index_conflicts_before_publication() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        let day = Path::new("sessions/2026/11/27");
+        fs::create_dir_all(source.join(day)).unwrap();
+        fs::create_dir(&target).unwrap();
+        let id = Uuid::new_v4();
+        let revision_id = Uuid::new_v4();
+        let base = day.join(format!("rollout-2026-11-27T10-00-00-{id}.jsonl"));
+        let revision = day.join(format!(
+            "rollout-2026-11-27T11-00-00-{id}_{revision_id}.jsonl"
+        ));
+        fs::write(source.join(&base), rollout(id, "before revert")).unwrap();
+        fs::write(source.join(&revision), rollout(id, "selected revision")).unwrap();
+        let index = index_thread(&source, id, &source.join(&revision), false);
+        let stage = || {
+            let inventory = Inventory::read(Provider::Codex, &source).unwrap();
+            assert_eq!(inventory.count(), 1);
+            inventory.stage_to(&Inventory::read(Provider::Codex, &target).unwrap(), false)
+        };
+        assert!(matches!(stage(), Err(error) if error.contains("separate rollout revision")));
+        fs::remove_file(source.join(&revision)).unwrap();
+        assert!(matches!(stage(), Err(error) if error.contains("index selects different history")));
+        index.execute("DELETE FROM threads", []).unwrap();
+
+        let conflict = target.join(&revision);
+        let target_index = index_thread(&target, id, &conflict, false);
+        assert!(matches!(stage(), Err(error) if error.contains("index selects different history")));
+        target_index.execute("DELETE FROM threads", []).unwrap();
+
+        let meta = serde_json::json!({
+            "type": "session_meta",
+            "payload": {
+                "id": id, "history_mode": "paginated",
+                "history_base": {"thread_id": revision_id, "end_ordinal_exclusive": 1,
+                                 "end_byte_offset": 100}
+            }
+        });
+        fs::write(source.join(&base), format!("{meta}\n")).unwrap();
+        assert!(matches!(stage(), Err(error) if error.contains("depends on history")));
+        assert!(!target.join("sessions").exists());
+    }
+    #[test]
+    fn codex_refuses_a_configured_external_index_even_without_local_rollouts() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        let config = toml::Table::from_iter([(
+            "sqlite_home".into(),
+            toml::Value::String(root.path().display().to_string()),
+        )]);
+        fs::write(
+            source.join("config.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let inventory = Inventory::read(Provider::Codex, &source).unwrap();
+        assert_eq!(inventory.count(), 0);
+        let target = Inventory::read(Provider::Codex, &target).unwrap();
+        assert!(
+            matches!(inventory.stage_to(&target, false), Err(error) if error.contains("SQLite directory outside"))
         );
     }
 }

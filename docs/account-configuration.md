@@ -409,18 +409,27 @@ pointed to the archived account inherit ordinary routing again.
 
 With `--move-to`, the daemon copies the transcripts to an active account of the
 same provider before signing out. Close hosted sessions on that account too.
-The transfer preserves top-level Claude project transcripts and Codex rollout
-paths, including archived Codex rollouts. It copies transcript files only.
-An identical copy can be reused. A compatible shorter copy can
-be extended. A divergent target stops the move while keeping the source history
-and login. If publishing copies fails partway through, the original transcripts
-remain available for a retry.
+The transfer copies top-level Claude project transcripts and self-contained
+Codex rollouts, including compressed rollouts. It keeps Codex's active and
+archived rollouts in their original directories. If Codex needs a separate
+rollout revision or inherited history to resume a thread, the move stops before
+sign-out. Codex transfers use the default SQLite location inside each account's
+home. Archive without `--move-to` to sign out while keeping that history
+in its original home.
+
+An identical copy can be reused, and a compatible shorter copy can be extended.
+A divergent target stops the move while keeping the source history and login.
+If publishing copies fails partway through, the source transcripts remain
+available for a retry.
 
 Once any copies are in place, the daemon hides the source from routing before
 asking the provider to sign out. If sign-out fails or gets interrupted, repeat
 the archive command to finish it. The source home stays on disk throughout.
 
 Resume moved conversations on the target account. An existing saved
-conversation can use its account recovery action to pick that account. To put an
-archived home back on the account list, sign in to that home with the provider's
-CLI on the owning device, then link the home again.
+conversation can use its account recovery action to pick that account. For a
+thread that Codex had archived, run `codex unarchive THREAD-ID` on the owning
+device with `CODEX_HOME` set to the target account's home, then resume it.
+
+To put an archived home back on the account list, sign in to that home with the
+provider's CLI on the owning device, then link the home again.

@@ -133,16 +133,73 @@ fn removal_counts_copies_resumes_and_archives_through_the_selected_daemon() {
     let (target_id, target_home, _) = register(&store, &homes);
     let (archive_id, archive_home, archive_key) = register(&store, &homes);
     let thread_id = Uuid::new_v4().to_string();
-    let relative = format!("sessions/2026/11/27/rollout-2026-11-27T10-00-00-{thread_id}.jsonl");
+    let rollout = format!("rollout-2026-11-27T10-00-00-{thread_id}");
+    let relative = format!("sessions/2026/11/27/{rollout}.jsonl.zst");
+    let cold_id = Uuid::new_v4().to_string();
+    let cold_path = format!("sessions/2026/11/27/rollout-2026-11-27T10-30-00-{cold_id}.jsonl.zst");
+    let archived_id = Uuid::new_v4().to_string();
+    let archived = format!("archived_sessions/rollout-2026-11-27T11-00-00-{archived_id}.jsonl");
+    let revision = source_home.join(format!(
+        "sessions/2026/11/27/{rollout}_{}.jsonl",
+        Uuid::new_v4()
+    ));
     let source_transcript = source_home.join(&relative);
     let target_transcript = target_home.join(&relative);
     fs::create_dir_all(source_transcript.parent().unwrap()).unwrap();
-    let transcript = serde_json::json!({
-        "timestamp": "2026-11-27T10:00:00Z",
-        "type": "session_meta",
-        "payload": {"id": thread_id, "cwd": root, "source": "cli", "model_provider": "openai"}
-    });
-    fs::write(&source_transcript, format!("{transcript}\n")).unwrap();
+    let transcript = |id: &str, message: &str| {
+        let metadata = serde_json::json!({
+            "timestamp": "2026-11-27T10:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": id, "session_id": id, "cwd": root, "source": "cli",
+                "timestamp": "2026-11-27T10:00:00Z", "originator": "codex_cli_rs",
+                "cli_version": "0.172.0", "model_provider": "openai"
+            }
+        });
+        let turn = Uuid::new_v4();
+        let event = |payload| {
+            serde_json::json!({
+                "timestamp": "2026-11-27T10:00:01Z", "type": "event_msg", "payload": payload,
+            })
+        };
+        let started = event(serde_json::json!({
+            "type": "task_started", "turn_id": turn, "root_turn_id": turn,
+            "started_at": 1_795_773_601, "model_context_window": 258_400,
+        }));
+        let user_message = event(serde_json::json!({
+            "type": "user_message", "message": message, "images": [],
+            "local_images": [], "text_elements": [],
+        }));
+        let completed = event(serde_json::json!({
+            "type": "task_complete", "turn_id": turn, "root_turn_id": turn,
+            "started_at": 1_795_773_601, "completed_at": 1_795_773_601, "duration_ms": 0,
+        }));
+        format!("{metadata}\n{started}\n{user_message}\n{completed}\n")
+    };
+    fs::write(
+        &source_transcript,
+        zstd::stream::encode_all(
+            transcript(&thread_id, "Active transfer fixture").as_bytes(),
+            3,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        source_home.join(&cold_path),
+        zstd::stream::encode_all(
+            transcript(&cold_id, "Active transfer fixture").as_bytes(),
+            3,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    fs::create_dir(source_home.join("archived_sessions")).unwrap();
+    fs::write(
+        source_home.join(&archived),
+        transcript(&archived_id, "Archived transfer fixture"),
+    )
+    .unwrap();
     fs::write(source_home.join("fixture-login"), "fixture-only login").unwrap();
     fs::write(archive_home.join("keep"), "kept").unwrap();
 
@@ -221,7 +278,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
         })
         .unwrap();
     let counted: RemovalPlan = serde_json::from_value(client.lifecycle(plan).unwrap()).unwrap();
-    assert_eq!(counted.conversations, 1);
+    assert_eq!(counted.conversations, 3);
     let held = client.lifecycle(move_and_archive.clone()).unwrap_err();
     assert!(
         held.retryable && held.message.contains("account home"),
@@ -300,6 +357,33 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
         change: Change::Remove { id: pane },
     });
     assert!(!source_home.join("logged-out").exists());
+
+    // A reverted thread remains a single conversation in the preview. The
+    // move must stop before it publishes any file, hides the account or signs it out.
+    fs::write(
+        &revision,
+        transcript(&thread_id, "Selected revision fixture"),
+    )
+    .unwrap();
+    let counted: RemovalPlan = serde_json::from_value(
+        client
+            .lifecycle(Lifecycle::RemovalPlan {
+                id: source_id.clone(),
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(counted.conversations, 3);
+    let refused = client.lifecycle(move_and_archive.clone()).unwrap_err();
+    assert!(
+        refused.message.contains("separate rollout revision"),
+        "{refused:?}"
+    );
+    assert!(!target_transcript.exists());
+    assert!(!target_home.join(&archived).exists());
+    assert!(source_home.join("fixture-login").exists());
+    assert!(!store.load().unwrap().is_archived(source_key));
+    fs::remove_file(revision).unwrap();
 
     fs::create_dir_all(target_transcript.parent().unwrap()).unwrap();
     fs::write(&target_transcript, "divergent\n").unwrap();
@@ -395,16 +479,38 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
         })
         .unwrap();
 
-    // Continuing on the recovered account can extend its published transcript.
-    let mut continued = history.clone();
+    // Codex materializes a compressed rollout when continuing on the target,
+    // where the user can extend it while source sign-out is still pending.
+    let continued_path = target_transcript.with_extension("");
+    let mut continued = zstd::stream::decode_all(history.as_slice()).unwrap();
     continued
         .extend_from_slice(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\"}}\n");
-    fs::write(&target_transcript, &continued).unwrap();
+    fs::write(&continued_path, b"divergent after materialization").unwrap();
+    fs::remove_file(&target_transcript).unwrap();
+    let divergent = client.lifecycle(move_and_archive.clone()).unwrap_err();
+    assert!(divergent.message.contains("divergent conversation history"));
+    assert_eq!(
+        store.load().unwrap().archive_state(source_key),
+        Some(ArchiveState::SignOutPending)
+    );
+    assert_eq!(
+        fs::read(&continued_path).unwrap(),
+        b"divergent after materialization"
+    );
+
+    fs::write(&continued_path, &continued).unwrap();
     let retried: Archived =
         serde_json::from_value(client.lifecycle(move_and_archive).unwrap()).unwrap();
-    assert_eq!(retried.moved, 1);
+    assert_eq!(retried.moved, 3);
     assert_eq!(fs::read(&source_transcript).unwrap(), history);
-    assert_eq!(fs::read(&target_transcript).unwrap(), continued);
+    assert_eq!(fs::read(continued_path).unwrap(), continued);
+    assert!(!target_transcript.exists());
+    for path in [&archived, &cold_path] {
+        assert_eq!(
+            fs::read(target_home.join(path)).unwrap(),
+            fs::read(source_home.join(path)).unwrap()
+        );
+    }
     assert_eq!(
         fs::read_to_string(source_home.join("logged-out")).unwrap(),
         "logout\nlogout\n"

@@ -61,6 +61,7 @@ host = [
     "tokio/net",
     "dep:tracing-subscriber",
     "dep:tungstenite",
+    "dep:zstd",
 ]
 ui = [
     "dep:accesskit_unix",
@@ -183,6 +184,7 @@ toml = { version = "1.1.4", features = ["preserve_order"] }
 tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"], optional = true }
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.18", features = ["serde", "v4"] }
+zstd = { version = "0.13", default-features = false, optional = true }
 # Platform backends are explicit rather than inherited from iced/winit defaults.
 # Match the common package identities so Cargo unifies widget/runtime features.
 [target.'cfg(target_os = "linux")'.dependencies]
