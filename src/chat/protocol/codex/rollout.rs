@@ -19,7 +19,7 @@ use std::{
     ops::Range,
     os::unix::fs::FileExt as _,
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use serde::Deserialize;
@@ -148,7 +148,12 @@ impl Rollout {
         let lines = batch.start.line..batch.end.line;
         match &batch.explicit {
             ExplicitIds::Known(ids) => {
-                return Ok(IdHints::captured(ids.clone(), lines, max_hints));
+                return Ok(IdHints::captured(
+                    ids.clone(),
+                    lines,
+                    batch.bytes(),
+                    max_hints,
+                ));
             }
             ExplicitIds::Unknown => return Ok(IdHints::default()),
             ExplicitIds::Unscanned => {}
@@ -268,15 +273,72 @@ pub struct IdHints {
 
 struct GeneratedIds {
     lines: Range<usize>,
-    digests: Option<Box<[IdHint]>>,
+    digests: GeneratedDigests,
+}
+
+enum GeneratedDigests {
+    Exact(Box<[IdHint]>),
+    Filter {
+        batch_bytes: u64,
+        filter: OnceLock<LineFilter>,
+    },
 }
 
 impl GeneratedIds {
     fn may_have_digest(&self, hint: IdHint) -> bool {
         match &self.digests {
-            Some(digests) => digests.binary_search(&hint).is_ok(),
-            None => self.lines.clone().any(|line| line_hint(line) == hint),
+            GeneratedDigests::Exact(digests) => digests.binary_search(&hint).is_ok(),
+            GeneratedDigests::Filter {
+                batch_bytes,
+                filter,
+            } => filter
+                .get_or_init(|| LineFilter::from_lines(self.lines.clone(), *batch_bytes))
+                .may_contain(hint),
         }
+    }
+}
+
+/// A Bloom filter bounds the space per batch and the work per lookup after
+/// the exact digest budget fills. A positive result still requires replay.
+struct LineFilter(Box<[u64]>);
+
+impl LineFilter {
+    fn from_lines(lines: Range<usize>, batch_bytes: u64) -> Self {
+        // A batch keeps whole turns and can be much larger than the usual
+        // 256 KiB target. Size for those turns while bounding aggregate memory
+        // by the rollout's byte limit (one word per 256 bytes, rounded up).
+        let max_words = (batch_bytes as usize).div_ceil(256).next_power_of_two();
+        let words = lines.len().div_ceil(4).next_power_of_two().min(max_words);
+        let mut bits = vec![0; words].into_boxed_slice();
+        for line in lines {
+            for (word, mask) in Self::positions(line_hint(line), words) {
+                bits[word] |= mask;
+            }
+        }
+        Self(bits)
+    }
+
+    fn may_contain(&self, hint: IdHint) -> bool {
+        Self::positions(hint, self.0.len()).all(|(word, mask)| self.0[word] & mask != 0)
+    }
+
+    fn positions(hint: IdHint, words: usize) -> impl Iterator<Item = (usize, u64)> {
+        let hash = hint.0.into_iter().fold(0u64, |hash, digit| {
+            let digit = if digit <= b'9' {
+                digit - b'0'
+            } else {
+                digit - b'a' + 10
+            };
+            hash * 16 + u64::from(digit)
+        });
+        let table_mask = words * 64 - 1;
+        let start = hash as usize & table_mask;
+        // The odd step visits distinct positions in the power-of-two table.
+        let step = ((hash >> 20) as usize & table_mask) | 1;
+        (0..4).map(move |index| {
+            let bit = (start + index * step) & table_mask;
+            (bit / 64, 1 << (bit % 64))
+        })
     }
 }
 
@@ -290,14 +352,23 @@ impl IdHints {
         }
     }
 
-    fn captured(ids: Arc<[IdHint]>, lines: Range<usize>, max_hints: usize) -> Self {
+    fn captured(
+        ids: Arc<[IdHint]>,
+        lines: Range<usize>,
+        batch_bytes: u64,
+        max_hints: usize,
+    ) -> Self {
         // Absolute line IDs are possible for all records in this batch.
-        // When the digest cache fills, keep the range and check it on demand.
-        let digests = (lines.len() <= max_hints).then(|| {
+        let digests = if lines.len() <= max_hints {
             let mut digests: Vec<_> = lines.clone().map(line_hint).collect();
             digests.sort_unstable();
-            digests.into_boxed_slice()
-        });
+            GeneratedDigests::Exact(digests.into_boxed_slice())
+        } else {
+            GeneratedDigests::Filter {
+                batch_bytes,
+                filter: OnceLock::new(),
+            }
+        };
         Self {
             possible: Some(ids),
             generated: Some(GeneratedIds { lines, digests }),
@@ -306,10 +377,10 @@ impl IdHints {
 
     pub fn cached_hint_count(&self) -> usize {
         match &self.generated {
-            Some(generated) => generated
-                .digests
-                .as_ref()
-                .map_or(0, |digests| digests.len()),
+            Some(generated) => match &generated.digests {
+                GeneratedDigests::Exact(digests) => digests.len(),
+                GeneratedDigests::Filter { .. } => 0,
+            },
             None => self.possible.as_ref().map_or(0, |possible| possible.len()),
         }
     }
@@ -354,6 +425,8 @@ fn generated_line(id: &str) -> Option<usize> {
 }
 
 fn line_hint(line: usize) -> IdHint {
+    #[cfg(test)]
+    tests::LINE_HASHES.with(|hashes| hashes.set(hashes.get() + 1));
     IdHint::new(&line_id(line))
 }
 
@@ -1229,6 +1302,67 @@ fn value_text(value: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static LINE_HASHES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn short_cursor_lookups_reuse_generated_membership_after_the_digest_budget() {
+        use crate::agent_execution::transcript::{cursor, matches_cursor};
+        const TURN_LINES: usize = 64;
+        const TURNS: usize = 8;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        let mut records = String::new();
+        for turn in 0..TURNS {
+            records.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_started\"}}\n");
+            records.push_str(&message("assistant", &format!("Reply {turn}")).to_string());
+            records.push('\n');
+            for _ in 2..TURN_LINES {
+                records
+                    .push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\"}}\n");
+            }
+        }
+        std::fs::write(&path, records).unwrap();
+        let rollout = Rollout::open(&path).unwrap();
+        let batches = rollout.batches(1, true).unwrap();
+        assert_eq!(batches.len(), TURNS);
+        let mut budget = TURN_LINES;
+        let hints: Vec<_> = batches
+            .iter()
+            .rev()
+            .map(|batch| {
+                let hints = rollout.id_hints(batch, budget).unwrap();
+                budget -= hints.cached_hint_count();
+                hints
+            })
+            .collect();
+        assert_eq!(budget, 0);
+        let lookup = |turn| {
+            let id = line_id(turn * TURN_LINES + 1);
+            let short = cursor(&id);
+            let hint = CursorHints::new(&short);
+            let actual = batches.iter().rev().zip(&hints).find_map(|(batch, hints)| {
+                if !hints.may_match_cursor(hint) {
+                    return None;
+                }
+                rollout
+                    .replay(batch)
+                    .unwrap()
+                    .into_iter()
+                    .find(|item| matches_cursor(&short, &item.id))
+            });
+            assert_eq!(actual.unwrap().id, id);
+        };
+
+        lookup(0);
+        assert_eq!(LINE_HASHES.get(), TURNS * TURN_LINES);
+        lookup(TURNS - 2);
+        lookup(0);
+        assert_eq!(LINE_HASHES.get(), TURNS * TURN_LINES);
+    }
 
     #[test]
     fn replay_batches_keep_absolute_ids_and_tool_matches() {
