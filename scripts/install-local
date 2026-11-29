@@ -172,7 +172,10 @@ VERSION=$MANIFEST_VERSION+local.$SHORT
 REPOSITORY=$(dirname -- "$(git rev-parse --path-format=absolute --git-common-dir)")
 PREFIX=${XDG_DATA_HOME:-$HOME/.local/share}/cagents-install
 ARCHIVE=cagents-$VERSION-x86_64-unknown-linux-gnu.tar.gz
-OUTPUT=${TMPDIR:-/var/tmp}/cagents-install-local/$VERSION
+CACHE_ROOT=${TMPDIR:-/var/tmp}/cagents-install-local
+CACHE_KEY=$(realpath -m -- "$PREFIX" | sha256sum | cut -d ' ' -f 1)
+CACHE_DIR=$CACHE_ROOT/$CACHE_KEY
+OUTPUT=$CACHE_DIR/$VERSION
 BUILD_REF=refs/cagents/install-local
 
 # Checks out COMMIT in the script-owned build checkout and packages it into
@@ -212,23 +215,74 @@ FIRST_INSTALL_RECEIPT=$CANDIDATE/.cagents-local-first-install-v1
 owned_directory() {
     [[ $(find "$1" -maxdepth 0 -type d -uid "$EUID" ! -perm /022 -print 2>/dev/null) == "$1" ]]
 }
+owned_file() {
+    [[ -f $1 && ! -L $1 && -O $1 ]]
+}
 
-# Keep retry inputs while a stage is pending. The updater renames its owner
-# marker only after committing selection, so a transient current can't reap it.
-selected=$(readlink -f -- "$PREFIX/current" || :)
-selected_version=${selected##*/}
-if [[ $selected_version =~ ^[0-9][-0-9A-Za-z.+~]*[+]local[.][0-9a-f]{9,64}$ ]] &&
-    [[ ${selected%/*} == "$(readlink -f -- "$PREFIX/versions" || :)" ]] &&
-    owned_directory "$selected"; then
-    activated_source=$selected/.cagents-local-source-v1
-    selected_output=${OUTPUT%/*}/$selected_version
-    if [[ -f $activated_source && ! -L $activated_source && -O $activated_source ]] &&
-        owned_directory "$selected_output"; then
-        rm -f -- "$selected_output/cagents-$selected_version-x86_64-unknown-linux-gnu.tar.gz" \
-            "$selected_output/SHA256SUMS" || :
-        rmdir -- "$selected_output" 2>/dev/null || :
+local_version() {
+    [[ $1 =~ ^[0-9][-0-9A-Za-z.+~]*[+]local[.][0-9a-f]{9,64}$ && $1 != *..* ]]
+}
+
+remove_cached_archive() {
+    local cached=$1 version=$2 file owned_inputs=0
+    owned_directory "$cached" || return 1
+    for file in "$cached/cagents-$version-x86_64-unknown-linux-gnu.tar.gz" "$cached/SHA256SUMS"; do
+        if [[ -e $file || -L $file ]]; then
+            owned_file "$file" || return 1
+            owned_inputs=1
+        fi
+    done
+    if ((owned_inputs == 0)); then
+        rmdir -- "$cached" 2>/dev/null
+        return
     fi
-fi
+    rm -f -- "$cached/cagents-$version-x86_64-unknown-linux-gnu.tar.gz" \
+        "$cached/SHA256SUMS" || return 1
+    rmdir -- "$cached" 2>/dev/null || :
+}
+
+collect_stage_archives() {
+    local cached version installed activated reaped=0
+    # A failed lookup through an inaccessible parent is not a pruned version.
+    owned_directory "$PREFIX" && [[ -x $PREFIX ]] &&
+        owned_directory "$PREFIX/versions" && [[ -x $PREFIX/versions ]] || return 0
+    while IFS= read -r -d '' cached; do
+        version=${cached##*/}
+        local_version "$version" || continue
+        installed=$PREFIX/versions/$version
+        [[ $version != "$VERSION" || $PREFIX/current -ef $installed ]] || continue
+        if [[ -e $installed || -L $installed ]]; then
+            owned_directory "$installed" || continue
+            # The updater renames the stage marker only after committing
+            # selection. A transient current cannot retire a retry input.
+            [[ ! -e $installed/.cagents-local-candidate-v1 &&
+                ! -L $installed/.cagents-local-candidate-v1 &&
+                ! -e $installed/.cagents-local-first-install-v1 &&
+                ! -L $installed/.cagents-local-first-install-v1 &&
+                ! -e $installed/.cagents-retained-candidate-v1.json &&
+                ! -L $installed/.cagents-retained-candidate-v1.json ]] || continue
+            activated=$installed/.cagents-local-source-v1
+            owned_file "$activated" && [[ ! $cached -nt $activated ]] || continue
+        else
+            # A build interrupted before publishing a tree has no receipt.
+            # Give it the installer's two-week retry retention period.
+            [[ $(find "$cached" -maxdepth 0 -type d -mtime +13 -print) == "$cached" ]] || continue
+        fi
+        if remove_cached_archive "$cached" "$version"; then
+            ((++reaped < 16)) || break
+        fi
+    done < <(find "$CACHE_DIR" -mindepth 1 -maxdepth 1 -type d -print0)
+}
+
+# Cache inputs from one installation must not be collected by another one
+# sharing TMPDIR. Hold the cache fence while checking and staging the archive.
+(umask 077; mkdir -p -- "$CACHE_ROOT")
+owned_directory "$CACHE_ROOT" || fail 'unsafe local stage archive cache'
+exec {cache_lock}<"$CACHE_ROOT"
+flock --exclusive "$cache_lock"
+(umask 077; mkdir -p -- "$CACHE_DIR")
+owned_directory "$CACHE_DIR" || fail 'unsafe local stage archive cache'
+collect_stage_archives
 
 FRESH_INSTALL=0
 if [[ -e $FIRST_INSTALL_RECEIPT || -L $FIRST_INSTALL_RECEIPT ]]; then
@@ -252,10 +306,18 @@ else
             || fail "$CANDIDATE exists but is not a staged build"
     fi
 
-    if [[ -n $saved_digest && -f $OUTPUT/$ARCHIVE && -f $OUTPUT/SHA256SUMS ]]; then
-        owned_directory "$OUTPUT" &&
-            [[ ! -L $OUTPUT/$ARCHIVE && -O $OUTPUT/$ARCHIVE &&
-            ! -L $OUTPUT/SHA256SUMS && -O $OUTPUT/SHA256SUMS ]] || fail 'unsafe saved local stage archive'
+    archive_dir=$OUTPUT
+    legacy_dir=$CACHE_ROOT/$VERSION
+    if [[ -n $saved_digest && ! -e $OUTPUT && ! -L $OUTPUT &&
+        -f $legacy_dir/$ARCHIVE && -f $legacy_dir/SHA256SUMS ]]; then
+        # Installations with an existing receipt can still retry with a
+        # legacy unscoped cache. Collection has no ownership proof for it.
+        archive_dir=$legacy_dir
+    fi
+    if [[ -n $saved_digest && -f $archive_dir/$ARCHIVE && -f $archive_dir/SHA256SUMS ]]; then
+        owned_directory "$archive_dir" &&
+            owned_file "$archive_dir/$ARCHIVE" && owned_file "$archive_dir/SHA256SUMS" \
+            || fail 'unsafe saved local stage archive'
         # The installer checks the saved digest before unpacking any executable.
         # The original run already checked glibc before recording the receipt.
         printf 'Revalidating the saved archive for %s.\n' "$VERSION"
@@ -304,14 +366,20 @@ EOF
         rm -rf -- "$OUTPUT/cagents-$VERSION"
     fi
     [[ -L $PREFIX/current ]] || FRESH_INSTALL=1
-    CAGENTS_ARCHIVE=$OUTPUT/$ARCHIVE CAGENTS_CHECKSUMS=$OUTPUT/SHA256SUMS \
+    # Mark this attempt before handing the input to the guarded installer.
+    # A receipt from an earlier activation cannot retire a newer retry.
+    touch -m -- "$archive_dir"
+    CAGENTS_ARCHIVE=$archive_dir/$ARCHIVE CAGENTS_CHECKSUMS=$archive_dir/SHA256SUMS \
         CAGENTS_LOCAL_STAGE_SHA256=$saved_digest \
         sh "$ROOT_DIR/install.sh" --version "$VERSION" --stage-for-upgrade
-    if [[ $PREFIX/current -ef $CANDIDATE ]]; then
-        rm -rf -- "$OUTPUT"
+    if ((FRESH_INSTALL)) && [[ $PREFIX/current -ef $CANDIDATE &&
+        ! -e $FIRST_INSTALL_RECEIPT && ! -L $FIRST_INSTALL_RECEIPT &&
+        ! -e $STAGED_MARKER && ! -L $STAGED_MARKER ]]; then
+        remove_cached_archive "$OUTPUT" "$VERSION" || :
     fi
 fi
 
+exec {cache_lock}<&-
 if ((STAGE_ONLY)); then
     if [[ ! $PREFIX/current -ef $CANDIDATE ]]; then
         printf 'Finish the update by running %q daemon upgrade\n' "$CANDIDATE/bin/cagents"

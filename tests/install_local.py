@@ -4,11 +4,13 @@
 A fixture repository carries the real script and a packaging stub that records
 the build and stops it, so nothing is compiled, staged or installed.
 """
+import hashlib
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -144,6 +146,56 @@ class InstallLocalHead(unittest.TestCase):
         self.assert_built(result)
         self.assertNotIn("daemon\nupgrade", result.stdout)
         self.assertEqual((prefix / "current").readlink(), Path("versions/source"))
+
+    def test_retired_archives_are_collected_without_losing_retry_inputs(self):
+        prefix = self.home / "data/cagents-install"
+        versions = prefix / "versions"
+        (versions / "1.2.4").mkdir(parents=True)
+        (prefix / "current").symlink_to("versions/1.2.4")
+        cache = self.directory / "cagents-install-local"
+        cache_key = hashlib.sha256(os.fsencode(prefix.resolve()) + b"\n").hexdigest()
+        own_cache = cache / cache_key
+        older = time.time() - 15 * 24 * 60 * 60
+
+        def cached(digest, *, root=own_cache, age=None):
+            version = f"1.2.3+local.{digest * 9}"
+            output = root / version
+            output.mkdir(parents=True)
+            (output / f"cagents-{version}-x86_64-unknown-linux-gnu.tar.gz").write_text("archive")
+            (output / "SHA256SUMS").write_text("checksum")
+            if age is not None:
+                os.utime(output, (age, age))
+            return version, output
+
+        activated, activated_cache = cached("a", age=older)
+        (versions / activated).mkdir()
+        (versions / activated / ".cagents-local-source-v1").write_text("1.2.2\n")
+        _, pruned_cache = cached("b", age=older)
+        _, unpublished_cache = cached("c")
+        pending, pending_cache = cached("d", age=older)
+        (versions / pending).mkdir()
+        (versions / pending / ".cagents-local-candidate-v1").write_text("1.2.4\n")
+        restaged, restaged_cache = cached("e")
+        (versions / restaged).mkdir()
+        past_activation = versions / restaged / ".cagents-local-source-v1"
+        past_activation.write_text("1.2.2\n")
+        os.utime(past_activation, (older, older))
+        _, other_cache = cached("f", root=cache / ("0" * 64), age=older)
+        _, legacy_cache = cached("f", root=cache, age=older)
+
+        versions.chmod(0o600)
+        try:
+            self.assert_built(self.run_script("--stage-only"))
+            self.assertTrue(pending_cache.exists())
+        finally:
+            versions.chmod(0o755)
+        self.builds.unlink()
+
+        self.assert_built(self.run_script("--stage-only"))
+        self.assertFalse(activated_cache.exists())
+        self.assertFalse(pruned_cache.exists())
+        for output in (pending_cache, restaged_cache, unpublished_cache, other_cache, legacy_cache):
+            self.assertEqual(len(list(output.iterdir())), 2, output)
 
     def test_stale_detached_head_is_refused_with_the_update_command(self):
         stale = self.short()
