@@ -1127,9 +1127,9 @@ struct AccountState {
     inventory_observed_at: Option<Millis>,
     usage_invalidated: bool,
     usage_generation: u64,
-    /// Newest login notification seen from any conversation on this home.
-    codex_login_observed_at: Option<Millis>,
-    /// Latest login notification that named a plan.
+    /// Latest observed Codex auth mode and when it was reported.
+    codex_auth_mode: Option<(Millis, bool)>,
+    /// Latest accepted plan from a login notification.
     codex_login_plan_observed_at: Option<Millis>,
     /// A login or auth-mode change fences reports from the previous login.
     codex_login_changed_at: Option<Millis>,
@@ -1222,32 +1222,80 @@ impl AccountState {
             .is_some_and(|seen| observed_after(seen, observed_at, now))
     }
 
+    fn record_codex_probe_login(
+        &mut self,
+        snapshot: &UsageSnapshot,
+        identity: Option<&Identity>,
+        now: Millis,
+    ) {
+        let Some(chatgpt) = account::codex::verified_login_mode(Some(snapshot), identity) else {
+            return;
+        };
+        let observed_at = snapshot.observed_at;
+        let previous_mode =
+            account::codex::verified_login_mode(self.snapshot.as_ref(), self.identity.as_ref())
+                .or_else(|| self.snapshot.as_ref().map(account::codex::is_chatgpt_usage));
+        let latest_mode = self
+            .codex_auth_mode
+            .is_none_or(|(seen, _)| !observed_after(seen, observed_at, now));
+        if previous_mode.is_some_and(|mode| mode != chatgpt)
+            || self.snapshot.is_none() && snapshot.status == UsageStatus::NeedsLogin
+            || identity
+                .is_some_and(|reported| !same_usage_login(Some(reported), self.identity.as_ref()))
+            || latest_mode
+                && self
+                    .codex_auth_mode
+                    .is_some_and(|(_, mode)| mode != chatgpt)
+        {
+            self.codex_login_changed_at = Some(observed_at);
+        }
+        if latest_mode {
+            self.codex_auth_mode = Some((observed_at, chatgpt));
+        }
+    }
+
     fn observe_codex_login(
         &mut self,
         login: account::codex::LoginUpdate,
         observed_at: Millis,
         now: Millis,
     ) -> bool {
-        if self.codex_login_changed_after(observed_at, now)
-            || self
-                .codex_login_observed_at
-                .is_some_and(|seen| observed_after(seen, observed_at, now))
-        {
+        if self.codex_login_changed_after(observed_at, now) {
             return false;
         }
-        self.codex_login_observed_at = Some(observed_at);
-        if login.plan.is_some() {
-            self.codex_login_plan_observed_at = Some(observed_at);
+        let auth_mode = self
+            .codex_auth_mode
+            .filter(|(seen, _)| *seen <= now.saturating_add(schedule::CLOCK_SLACK));
+        let mode_changed = auth_mode
+            .map(|(_, chatgpt)| chatgpt)
+            .or_else(|| self.snapshot.as_ref().map(account::codex::is_chatgpt_usage))
+            .is_some_and(|chatgpt| chatgpt != login.chatgpt);
+        let older_mode = auth_mode.is_some_and(|(seen, _)| observed_after(seen, observed_at, now));
+        if older_mode && mode_changed {
+            return false;
         }
-        let mode = account::codex::LoginUpdate {
-            chatgpt: login.chatgpt,
-            plan: None,
-        };
-        if !mode.describes(self.snapshot.as_ref(), self.identity.as_ref()) {
+        if !older_mode {
+            self.codex_auth_mode = Some((observed_at, login.chatgpt));
+        }
+        if mode_changed {
             self.codex_login_changed_at = Some(observed_at);
             self.invalidate_usage();
             return true;
         }
+        // A planless event advances only auth mode. A delayed event in the
+        // same login can still carry newer plan evidence.
+        if !login.chatgpt
+            || login.plan.is_none()
+            || self
+                .codex_login_plan_observed_at
+                .is_some_and(|seen| observed_after(seen, observed_at, now))
+            || self.snapshot.as_ref().is_some_and(|snapshot| {
+                account::codex::plan_is_newer(snapshot, Some(observed_at), now)
+            })
+        {
+            return false;
+        }
+        self.codex_login_plan_observed_at = Some(observed_at);
         let plan_changed = self.expected_codex_plan().map_or_else(
             || !login.describes(self.snapshot.as_ref(), self.identity.as_ref()),
             |expected| {
@@ -1257,12 +1305,7 @@ impl AccountState {
                     .is_some_and(|plan| plan != &expected.plan)
             },
         );
-        if plan_changed
-            && let Some(plan) = login.plan
-            && !self.snapshot.as_ref().is_some_and(|snapshot| {
-                account::codex::plan_is_newer(snapshot, Some(observed_at), now)
-            })
-        {
+        if plan_changed && let Some(plan) = login.plan {
             self.invalidate_usage_for_codex_plan(plan, observed_at);
             return true;
         }
@@ -1320,7 +1363,7 @@ impl AccountState {
             inventory_observed_at: None,
             usage_invalidated: false,
             usage_generation: 0,
-            codex_login_observed_at: None,
+            codex_auth_mode: None,
             codex_login_plan_observed_at: None,
             codex_login_changed_at: None,
             schedule: Schedule::default(),
@@ -5201,15 +5244,49 @@ impl Cagents {
         let started = state.schedule.started();
         let mut learned = None;
         let mut merged_inventory = false;
+        let mut replaces_unidentified_usage = false;
+        let mut verified_codex_login = false;
+        if provider == Provider::Codex
+            && let Outcome::Answered {
+                identity, snapshot, ..
+            } = &outcome
+        {
+            if state.codex_login_changed_after(snapshot.observed_at, now) {
+                // The two RPCs can straddle a login change. A later identity
+                // cannot verify quotas collected before the boundary.
+                outcome = Outcome::Busy;
+            } else {
+                let unidentified =
+                    account::codex::has_unidentified_usage(snapshot, identity.as_ref());
+                let current_unidentified = state.snapshot.as_ref().is_some_and(|current| {
+                    account::codex::has_unidentified_usage(current, state.identity.as_ref())
+                });
+                replaces_unidentified_usage = current_unidentified
+                    && account::codex::verified_login_mode(Some(snapshot), identity.as_ref())
+                        .is_some();
+                if unidentified
+                    && account::codex::verified_login_mode(
+                        state.snapshot.as_ref(),
+                        state.identity.as_ref(),
+                    )
+                    .is_some()
+                {
+                    outcome = Outcome::Failed("Codex could not read usage just now".into());
+                } else {
+                    verified_codex_login =
+                        account::resets::may_act_for(identity.as_ref(), identity.as_ref())
+                            && same_usage_login(identity.as_ref(), state.identity.as_ref());
+                }
+            }
+        }
         let conflicting_codex_plan = match (&outcome, state.snapshot.as_ref()) {
-            (
-                Outcome::Answered {
-                    identity, snapshot, ..
-                },
-                Some(current),
-            ) if provider == Provider::Codex
-                && same_usage_login(identity.as_ref(), state.identity.as_ref())
-                && account::codex::plan_is_newer(current, snapshot.codex_plan_observed_at, now) =>
+            (Outcome::Answered { snapshot, .. }, Some(current))
+                if verified_codex_login
+                    && account::codex::plan_is_newer(
+                        current,
+                        snapshot.codex_plan_observed_at,
+                        now,
+                    ) =>
             {
                 snapshot
                     .plan
@@ -5234,12 +5311,8 @@ impl Cagents {
                     at >= update.observed_at
                         || update.observed_at > now.saturating_add(schedule::CLOCK_SLACK)
                 })
-                && matches!(
-                    snapshot.status,
-                    UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-                )
-                && account::resets::may_act_for(Some(identity), Some(identity))
-                && same_usage_login(Some(identity), state.identity.as_ref())
+                && account::codex::is_chatgpt_usage(snapshot)
+                && verified_codex_login
                 && account_plan.or(usage_plan) == Some(update.plan.as_str())
                 && usage_plan.is_none_or(|reported| reported == update.plan)
         });
@@ -5254,14 +5327,16 @@ impl Cagents {
             // the clock was set back, as when accepting live reports.
             Outcome::Answered {
                 identity, snapshot, ..
-            } if state.snapshot.as_ref().is_some_and(|current| {
-                observed_after(current.observed_at, snapshot.observed_at, now)
-            }) =>
+            } if !replaces_unidentified_usage
+                && state.snapshot.as_ref().is_some_and(|current| {
+                    observed_after(current.observed_at, snapshot.observed_at, now)
+                }) =>
             {
                 if ticket.force
                     && inventory_current
-                    && matches!(provider, Provider::Claude | Provider::Codex)
-                    && same_usage_login(identity.as_ref(), state.identity.as_ref())
+                    && (verified_codex_login
+                        || provider == Provider::Claude
+                            && same_usage_login(identity.as_ref(), state.identity.as_ref()))
                     && state
                         .inventory_observed_at
                         .is_none_or(|observed| !observed_after(observed, snapshot.observed_at, now))
@@ -5271,6 +5346,9 @@ impl Cagents {
                     // returned by this owner/login's forced complete reading.
                     merge_complete_inventory(current, &snapshot, now, |_| true);
                     account::codex::retain_newer_plan(current, &snapshot, now);
+                    if verified_codex_login && account::codex::is_chatgpt_usage(&snapshot) {
+                        state.record_codex_probe_login(&snapshot, identity.as_ref(), now);
+                    }
                     state.inventory_observed_at = Some(snapshot.observed_at);
                     state.usage_invalidated = false;
                     merged_inventory = true;
@@ -5290,31 +5368,12 @@ impl Cagents {
                     merged_inventory =
                         snapshot.retain_newer_scoped_reset_usage(current, now, |_| true);
                 }
-                if provider == Provider::Codex
-                    && same_usage_login(identity.as_ref(), state.identity.as_ref())
-                    && let Some(current) = state.snapshot.as_ref()
-                {
+                if verified_codex_login && let Some(current) = state.snapshot.as_ref() {
                     merged_inventory =
                         account::codex::retain_newer_plan(&mut snapshot, current, now);
                 }
-                if provider == Provider::Codex
-                    && !state.codex_login_changed_after(snapshot.observed_at, now)
-                {
-                    let mode = account::codex::LoginUpdate {
-                        chatgpt: !matches!(
-                            snapshot.status,
-                            UsageStatus::NeedsLogin | UsageStatus::Unavailable
-                        ),
-                        plan: None,
-                    };
-                    if !mode.describes(state.snapshot.as_ref(), state.identity.as_ref())
-                        || state.snapshot.is_none() && snapshot.status == UsageStatus::NeedsLogin
-                        || identity.as_ref().is_some_and(|reported| {
-                            !same_usage_login(Some(reported), state.identity.as_ref())
-                        })
-                    {
-                        state.codex_login_changed_at = Some(snapshot.observed_at);
-                    }
+                if provider == Provider::Codex {
+                    state.record_codex_probe_login(&snapshot, identity.as_ref(), now);
                 }
                 // A changed identity confirms that the login attempt ended,
                 // but accepting that identity for this account is separate.
@@ -16852,6 +16911,222 @@ mod app_tests {
     }
 
     #[test]
+    fn a_newer_planless_codex_login_does_not_mask_a_named_plan() {
+        let mut app = context_inspector_test_app(false);
+        let id = Account::system(Provider::Codex).id();
+        let recipe = recipe_on(&app, &id);
+        let now = now_ms() - 100;
+        let state = app.account_ui.account_mut(&id).unwrap();
+        state.identity = Some(Identity {
+            email: Some("fixture@example.test".into()),
+            plan: Some("plus".into()),
+            ..Identity::default()
+        });
+        state.snapshot = Some(account::codex::parse_rate_limits(
+            &serde_json::json!({"ordinaryUsageAllowed": true, "rateLimits": {"planType": "plus"}}),
+            now + 10,
+        ));
+        state.inventory_observed_at = Some(now + 10);
+        app.account_ui
+            .begin_probe_for_test(&id, Trigger::Limit, now + 10);
+        let login = |chatgpt, plan: Option<&str>| {
+            LiveReport::CodexLogin(account::codex::LoginUpdate {
+                chatgpt,
+                plan: plan.map(str::to_owned),
+            })
+        };
+        drop(app.account_reported(
+            Provider::Codex,
+            &recipe,
+            vec![
+                (login(true, None), now + 40),
+                (login(true, Some("team")), now + 30),
+                (login(false, None), now + 35),
+                (login(true, Some("plus")), now + 20),
+            ],
+        ));
+        let state = app.account_ui.account(&id).unwrap();
+        let expected = state.expected_codex_plan().unwrap();
+        assert_eq!(expected.plan, "team");
+        assert_eq!(expected.observed_at, now + 30);
+        assert_eq!(state.codex_auth_mode, Some((now + 40, true)));
+        assert!(state.usage_invalidated);
+    }
+
+    #[test]
+    fn a_limits_only_codex_probe_cannot_replace_plan_evidence_across_logins() {
+        let mut app = context_inspector_test_app(false);
+        let id = Account::system(Provider::Codex).id();
+        let now = now_ms() - 100;
+        let reading = |plan, observed_at| {
+            account::codex::parse_rate_limits(
+                &serde_json::json!({"ordinaryUsageAllowed": true, "rateLimits": {"planType": plan}}),
+                observed_at,
+            )
+        };
+        let identity = |email: &str| Identity {
+            email: Some(email.into()),
+            ..Identity::default()
+        };
+        let mut reply = |at, identity, snapshot| {
+            let (owner, ticket) = app
+                .account_ui
+                .begin_probe_for_test(&id, Trigger::Manual, at);
+            drop(app.account_probed(
+                id.clone(),
+                owner,
+                ticket,
+                Outcome::Answered {
+                    identity,
+                    catalog: None,
+                    snapshot: Box::new(snapshot),
+                },
+            ));
+            let state = app.account_ui.account(&id).unwrap();
+            (
+                state.identity.clone(),
+                state.snapshot.clone().unwrap(),
+                state.inventory_observed_at,
+            )
+        };
+        let first = identity("first@example.test");
+        let second = identity("second@example.test");
+        let mut team = reading("team", now + 10);
+        team.codex_plan_observed_at = Some(now + 40);
+        let ambiguous = reading("plus", now + 30);
+        let switched = reading("pro", now + 35);
+
+        // A provider that previously reported no usage can start reporting
+        // limits. A verified reading then supplies the account even when
+        // its independent quota clock is older.
+        reply(
+            now,
+            None,
+            UsageSnapshot::state(UsageStatus::Unavailable, "", now),
+        );
+        assert_eq!(reply(now, None, ambiguous.clone()).1, ambiguous);
+        assert_eq!(reply(now, Some(first.clone()), team.clone()).1, team);
+        assert_eq!(
+            reply(now, None, ambiguous),
+            (Some(first), team, Some(now + 10)),
+        );
+        assert_eq!(
+            reply(now, Some(second.clone()), switched.clone()).1,
+            switched
+        );
+        assert_eq!(
+            reply(now, None, reading("team", now + 45)),
+            (Some(second), switched, Some(now + 35)),
+        );
+    }
+
+    #[test]
+    fn verified_codex_probes_restore_auth_mode_after_a_sign_out_notification() {
+        let mut app = context_inspector_test_app(false);
+        let id = Account::system(Provider::Codex).id();
+        let recipe = recipe_on(&app, &id);
+        let now = now_ms() - 100;
+        let identity = Identity {
+            email: Some("fixture@example.test".into()),
+            plan: Some("plus".into()),
+            ..Identity::default()
+        };
+        let reading = |at| UsageSnapshot {
+            plan: identity.plan.clone(),
+            codex_plan_observed_at: Some(at),
+            ..UsageSnapshot::state(UsageStatus::Ok, "", at)
+        };
+        let state = app.account_ui.account_mut(&id).unwrap();
+        state.identity = Some(identity.clone());
+        state.snapshot = Some(reading(now + 10));
+        state.inventory_observed_at = Some(now + 10);
+        let (owner, stale) = app
+            .account_ui
+            .begin_probe_for_test(&id, Trigger::Manual, now + 10);
+        let signed_out = || {
+            LiveReport::CodexLogin(account::codex::LoginUpdate {
+                chatgpt: false,
+                plan: None,
+            })
+        };
+        drop(app.account_reported(Provider::Codex, &recipe, vec![(signed_out(), now + 20)]));
+        let mut straddled = reading(now + 15);
+        straddled.codex_plan_observed_at = Some(now + 25);
+        drop(app.account_probed(
+            id.clone(),
+            owner,
+            stale,
+            Outcome::Answered {
+                identity: Some(identity.clone()),
+                catalog: None,
+                snapshot: Box::new(straddled),
+            },
+        ));
+        let state = app.account_ui.account(&id).unwrap();
+        assert_eq!(state.snapshot.as_ref().unwrap().observed_at, now + 10);
+        assert!(state.usage_invalidated);
+        let limits = account::codex::parse_update(&serde_json::json!({
+            "rateLimits": {"rateLimitReachedType": "primary"}
+        }))
+        .unwrap();
+        drop(app.account_reported(
+            Provider::Codex,
+            &recipe,
+            vec![(LiveReport::CodexLimits(limits), now + 35)],
+        ));
+        let (owner, fresh) = app
+            .account_ui
+            .begin_probe_for_test(&id, Trigger::Manual, now + 30);
+        drop(app.account_probed(
+            id.clone(),
+            owner,
+            fresh,
+            Outcome::Answered {
+                identity: Some(identity.clone()),
+                catalog: None,
+                snapshot: Box::new(reading(now + 30)),
+            },
+        ));
+        let state = app.account_ui.account(&id).unwrap();
+        assert_eq!(state.codex_auth_mode, Some((now + 30, true)));
+        assert_eq!(state.snapshot.as_ref().unwrap().observed_at, now + 35);
+        assert!(!state.usage_invalidated);
+        drop(app.account_reported(Provider::Codex, &recipe, vec![(signed_out(), now + 40)]));
+        let state = app.account_ui.account(&id).unwrap();
+        assert_eq!(state.codex_login_changed_at, Some(now + 40));
+        assert!(state.usage_invalidated);
+    }
+
+    #[test]
+    fn an_unavailable_codex_probe_cannot_order_a_login_notification() {
+        let mut app = context_inspector_test_app(false);
+        let id = Account::system(Provider::Codex).id();
+        let recipe = recipe_on(&app, &id);
+        let now = now_ms() - 100;
+        let (owner, ticket) = app
+            .account_ui
+            .begin_probe_for_test(&id, Trigger::Manual, now);
+        drop(app.account_probed(
+            id.clone(),
+            owner,
+            ticket,
+            Outcome::Answered {
+                identity: None,
+                catalog: None,
+                snapshot: Box::new(UsageSnapshot::state(UsageStatus::Unavailable, "", now + 30)),
+            },
+        ));
+        let login = LiveReport::CodexLogin(account::codex::LoginUpdate {
+            chatgpt: true,
+            plan: None,
+        });
+        drop(app.account_reported(Provider::Codex, &recipe, vec![(login, now + 20)]));
+        let state = app.account_ui.account(&id).unwrap();
+        assert_eq!(state.codex_auth_mode, Some((now + 20, true)));
+        assert!(state.usage_invalidated);
+    }
+
+    #[test]
     fn delayed_codex_notifications_from_another_conversation_keep_the_latest_expectation() {
         let mut app = context_inspector_test_app(false);
         let id = Account::system(Provider::Codex).id();
@@ -16900,6 +17175,9 @@ mod app_tests {
                 (LiveReport::CodexLimits(delayed_limits), now + 2),
             ],
         ));
+        let state = app.account_ui.account(&id).unwrap();
+        assert_eq!(state.codex_auth_mode, Some((now + 3, true)));
+        assert_eq!(state.expected_codex_plan().unwrap().plan, "pro");
         drop(app.account_probed(
             id.clone(),
             owner,
@@ -16914,7 +17192,7 @@ mod app_tests {
             },
         ));
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(state.codex_login_observed_at, Some(now + 3));
+        assert_eq!(state.codex_auth_mode, Some((now + 4, true)));
         assert_eq!(state.inventory_observed_at, Some(now + 4));
         assert!(!state.usage_invalidated);
     }

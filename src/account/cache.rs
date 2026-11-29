@@ -310,11 +310,36 @@ impl Document {
         now: u64,
     ) -> bool {
         if let Some(existing) = self.entries.get_mut(key) {
-            if supersedes(
-                existing.snapshot.observed_at,
-                entry.snapshot.observed_at,
-                now,
-            ) {
+            let mut replaces_unidentified = false;
+            if key
+                .split_once(':')
+                .is_some_and(|(provider, _)| provider == Provider::Codex.executable())
+            {
+                if codex::has_unidentified_usage(&entry.snapshot, entry.identity.as_ref())
+                    && codex::verified_login_mode(
+                        Some(&existing.snapshot),
+                        existing.identity.as_ref(),
+                    )
+                    .is_some()
+                    && existing.snapshot.observed_at <= now.saturating_add(CLOCK_SLACK)
+                {
+                    return false;
+                }
+                replaces_unidentified =
+                    codex::verified_login_mode(Some(&entry.snapshot), entry.identity.as_ref())
+                        .is_some()
+                        && codex::has_unidentified_usage(
+                            &existing.snapshot,
+                            existing.identity.as_ref(),
+                        );
+            }
+            if !replaces_unidentified
+                && supersedes(
+                    existing.snapshot.observed_at,
+                    entry.snapshot.observed_at,
+                    now,
+                )
+            {
                 return existing.retain_newer_observations(&entry, now);
             }
             entry.retain_newer_observations(existing, now);
@@ -1127,6 +1152,59 @@ mod tests {
                 );
                 assert_eq!(saved.inventory_observed_at, saved_inventory);
             }
+        }
+    }
+
+    #[test]
+    fn limits_only_codex_probe_cannot_replace_an_identified_reading() {
+        let reading = |email: Option<&str>, plan, plan_at, usage_at| Entry {
+            identity: email.map(|email| Identity {
+                email: Some(email.into()),
+                ..Identity::default()
+            }),
+            snapshot: UsageSnapshot {
+                plan: Some(String::from(plan)),
+                codex_plan_observed_at: Some(plan_at),
+                ..UsageSnapshot::state(UsageStatus::Ok, "", usage_at)
+            },
+            inventory_observed_at: Some(usage_at),
+        };
+        let original = reading(Some("first@example.test"), "team", 40, 10);
+        let limits_only = reading(None, "plus", 30, 30);
+        let switched = reading(Some("second@example.test"), "pro", 35, 35);
+        let key = "codex:/fixture";
+        for identified_first in [true, false] {
+            let mut document = Document::default();
+            if identified_first {
+                assert!(document.record_entry(key, original.clone(), None, 50));
+                assert!(!document.record_entry(key, limits_only.clone(), None, 50));
+            } else {
+                assert!(document.record_entry(key, limits_only.clone(), None, 50));
+                assert_eq!(document.entries[key], limits_only);
+                assert!(document.record_entry(key, original.clone(), None, 50));
+            }
+            assert_eq!(document.entries[key], original);
+            assert!(document.record_entry(key, switched.clone(), None, 50));
+            assert!(!document.record_entry(key, reading(None, "team", 45, 45), None, 50));
+            assert_eq!(document.entries[key], switched);
+        }
+
+        let unverified = Entry {
+            identity: None,
+            snapshot: UsageSnapshot::state(UsageStatus::Unavailable, "", 10),
+            inventory_observed_at: None,
+        };
+        let future = reading(
+            Some("first@example.test"),
+            "team",
+            51 + CLOCK_SLACK,
+            51 + CLOCK_SLACK,
+        );
+        for earlier in [unverified, future] {
+            let mut document = Document::default();
+            assert!(document.record_entry(key, earlier, None, 50));
+            assert!(document.record_entry(key, limits_only.clone(), None, 50));
+            assert_eq!(document.entries[key], limits_only);
         }
     }
 
