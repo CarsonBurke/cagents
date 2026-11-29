@@ -17727,6 +17727,9 @@ impl Application for Cagents {
             app.update_update_ui(update_ui::Action::InspectInstallation),
             app.load_accounts(),
         ];
+        if let Some(cache) = crate::browser_cache::directory() {
+            tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());
+        }
         // Unused default chats are never saved. Recreate the active scope's
         // placeholder only after restored runtimes have been initialized.
         tasks.push(app.ensure_default_pane());

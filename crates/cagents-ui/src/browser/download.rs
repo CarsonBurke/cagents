@@ -15,7 +15,7 @@
 use std::{
     fs::{self, File, Permissions},
     io,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -36,6 +36,9 @@ use tokio::{io::AsyncWriteExt, sync::oneshot};
 use url::Url;
 
 use super::content::{CookieRequest, UnrenderableDocument, is_pdf_type};
+#[cfg(test)]
+use crate::browser_cache::{CACHE_LIFETIME, prune};
+use crate::browser_cache::{maintain, private_directory};
 
 /// A server may redirect this many times before the fetch stops following.
 const MAX_REDIRECTS: usize = 10;
@@ -46,9 +49,6 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How often a running fetch reports how far it has got.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Inactive cache entries older than this are removed when a fetch starts.
-const CACHE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The longest file name a fetch writes, in bytes; most file systems allow 255.
 const MAX_FILE_NAME: usize = 200;
@@ -112,7 +112,15 @@ struct CacheDirectory {
 
 impl CacheDirectory {
     fn create(cache: &Path) -> io::Result<Self> {
-        fs::create_dir_all(cache)?;
+        if let Some(parent) = cache.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::DirBuilder::new().mode(0o700).create(cache) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        private_directory(cache)?;
         let tempdir = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(cache)?;
@@ -159,10 +167,10 @@ impl Fetched {
             .unwrap_or_default()
     }
 
-    /// Keep the cache entry available to the desktop after the preview closes.
-    pub fn retain_for_external_open(&self) {
-        if let Some(cache) = &self.cache {
-            cache.handed_out.store(true, Ordering::Relaxed);
+    pub fn begin_external_open(self) -> ExternalOpen {
+        ExternalOpen {
+            fetched: self,
+            may_have_opened: true,
         }
     }
 
@@ -171,6 +179,29 @@ impl Fetched {
     pub fn use_saved_copy(&mut self, path: &Path) {
         if self.cache.take().is_some() {
             self.path = path.to_owned();
+        }
+    }
+}
+
+/// Owns the file while the request runs. Losing the result can leave a
+/// desktop application with the path, just like an acknowledged handoff.
+pub struct ExternalOpen {
+    fetched: Fetched,
+    may_have_opened: bool,
+}
+
+impl ExternalOpen {
+    pub fn finish(mut self, may_have_opened: bool) {
+        self.may_have_opened = may_have_opened;
+    }
+}
+
+impl Drop for ExternalOpen {
+    fn drop(&mut self) {
+        if self.may_have_opened
+            && let Some(cache) = &self.fetched.cache
+        {
+            cache.handed_out.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -210,8 +241,7 @@ async fn fetch(
     if document.url.scheme() == "file" {
         return local_file(&document.url, limit).await;
     }
-    let pruned = cache.to_owned();
-    let _ = tokio::task::spawn_blocking(move || prune(&pruned, SystemTime::now())).await;
+    maintain(cache.to_owned()).await;
 
     let client = http_client()?;
     let mut url = document.url.clone();
@@ -469,34 +499,6 @@ fn split_extension(name: &str) -> (&str, &str) {
     match name.rfind('.') {
         Some(dot) if dot > 0 => name.split_at(dot),
         _ => (name, ""),
-    }
-}
-
-/// Removes expired cache entries that no reader or writer holds.
-fn prune(cache: &Path, now: SystemTime) {
-    let Ok(entries) = fs::read_dir(cache) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        let Ok(directory) = File::open(entry.path()) else {
-            continue;
-        };
-        if directory.try_lock().is_err() {
-            continue;
-        }
-        // A handoff can renew expiry before releasing the shared lock.
-        let old = directory
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| now.duration_since(modified).ok())
-            .is_some_and(|age| age > CACHE_LIFETIME);
-        if old {
-            let _ = fs::remove_dir_all(entry.path());
-        }
     }
 }
 
@@ -847,8 +849,8 @@ pub(super) mod tests {
         let (document, mut preview) = runtime.block_on(fetch_preview_fixture(&cache));
         drop(document);
         let worker = preview.clone();
-        let opener = preview.clone();
-        let handed_out = opener.path.clone();
+        let handed_out = preview.path.clone();
+        let opener = preview.clone().begin_external_open();
         let cache_dir = handed_out.parent().unwrap();
         let now = SystemTime::now();
         File::open(cache_dir)
@@ -856,7 +858,6 @@ pub(super) mod tests {
             .set_modified(now - CACHE_LIFETIME * 2)
             .unwrap();
 
-        opener.retain_for_external_open();
         let saved = save_into(&worker, &root.path().join("Downloads")).unwrap();
         preview.use_saved_copy(&saved);
         assert_eq!(preview.path, saved);
@@ -866,13 +867,41 @@ pub(super) mod tests {
         fs::write(&saved, b"edited").unwrap();
         assert_eq!(fs::read(&handed_out).unwrap(), b"%PDF-");
 
-        drop(opener);
+        opener.finish(true);
         drop(runtime);
         prune(&cache, now + CACHE_LIFETIME / 2);
         assert_eq!(fs::read(&handed_out).unwrap(), b"%PDF-");
         prune(&cache, now + CACHE_LIFETIME * 2);
         assert!(!cache_dir.exists());
         assert_eq!(fs::read(saved).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn a_definite_open_failure_releases_the_in_flight_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let runtime = test_runtime();
+        let (_, preview) = runtime.block_on(fetch_preview_fixture(&cache));
+        let path = preview.path.clone();
+        let open = preview.begin_external_open();
+        prune(&cache, SystemTime::now() + CACHE_LIFETIME * 2);
+        assert!(path.exists());
+
+        open.finish(false);
+        drop(runtime);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_unconfirmed_open_can_leave_the_copy_with_the_desktop() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let runtime = test_runtime();
+        let (_, preview) = runtime.block_on(fetch_preview_fixture(&cache));
+        let path = preview.path.clone();
+        drop(preview.begin_external_open());
+        drop(runtime);
+        assert_eq!(fs::read(path).unwrap(), b"%PDF-");
     }
 
     #[test]

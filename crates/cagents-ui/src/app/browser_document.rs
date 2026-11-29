@@ -105,10 +105,6 @@ impl BrowserDocument {
     }
 }
 
-fn cache_directory() -> Option<PathBuf> {
-    crate::instance::project_dirs().map(|dirs| dirs.cache_dir().join("browser-documents"))
-}
-
 fn downloads_directory() -> Option<PathBuf> {
     let dirs = directories::UserDirs::new()?;
     Some(
@@ -200,7 +196,7 @@ impl Cagents {
     }
 
     fn start_browser_document_fetch(&mut self, card: CardId, intent: Intent) -> Task<Message> {
-        let Some(cache) = cache_directory() else {
+        let Some(cache) = crate::browser_cache::directory() else {
             if let Some(document) = self.browser_document_mut(card, None) {
                 document.fetch = Fetch::Failed("There's no cache folder to download into.".into());
             }
@@ -443,14 +439,19 @@ impl Cagents {
         let Ok(url) = Url::from_file_path(path) else {
             return Task::none();
         };
-        let opened = self.system_url_opener.open(url);
+        let opened = self.system_url_opener.open_tracked(url);
         cosmic::task::future(async move {
-            if let Some(fetched) = &cached {
-                fetched.retain_for_external_open();
-            }
+            let lease = cached.map(Fetched::begin_external_open);
             let result = opened.await;
-            drop(cached);
-            Message::BrowserDocumentOpened(result)
+            if let Some(lease) = lease {
+                lease.finish(
+                    result
+                        .as_ref()
+                        .err()
+                        .is_none_or(|error| error.may_have_opened()),
+                );
+            }
+            Message::BrowserDocumentOpened(result.map_err(|error| error.into_message()))
         })
     }
 
