@@ -2600,6 +2600,17 @@ impl StateStore {
     }
 
     pub fn begin_operation(&self, operation: &PendingOperation) -> Result<()> {
+        self.begin_operation_replacing_worktree_creations(operation, &[])
+    }
+
+    /// Release the confirmed prior creations in the same transaction that
+    /// reserves the replacement. The caller checks which journals belong to
+    /// the missing worktree. A stale snapshot cannot release a changed row.
+    pub(crate) fn begin_operation_replacing_worktree_creations(
+        &self,
+        operation: &PendingOperation,
+        prior_creations: &[PendingOperation],
+    ) -> Result<()> {
         if operation.status != PendingOperationStatus::Pending {
             return Err(invalid_state!(
                 "new journal operations must have pending status"
@@ -2610,9 +2621,22 @@ impl StateStore {
         let transaction = inner
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // A resolved NotCreated operation is the only identity that may be retried.
         // The write transaction closes the check/insert race across store connections.
         if operation.entity_kind == "worktree_creation" {
+            for prior in prior_creations {
+                // A replay of the same operation must still conflict.
+                transaction.execute(
+                    "DELETE FROM pending_operations
+                     WHERE operation_id = ?1 AND operation_id != ?2
+                     AND entity_kind = 'worktree_creation' AND status = 'applied'
+                     AND payload_json = ?3",
+                    params![
+                        prior.id.to_string(),
+                        operation.id.to_string(),
+                        to_json(&prior.payload)?,
+                    ],
+                )?;
+            }
             let occupied: bool = transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pending_operations
                  WHERE entity_kind = ?1 AND entity_id = ?2 AND action = ?3
