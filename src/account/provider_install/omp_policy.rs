@@ -220,16 +220,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_auth_database_only_defers_when_it_has_legacy_settings() {
+    fn a_database_only_defers_when_it_has_legacy_settings() {
         let home = tempfile::tempdir().unwrap();
         let agent = home.path().join(".omp/agent");
         fs::create_dir_all(&agent).unwrap();
         let database = rusqlite::Connection::open(agent.join("agent.db")).unwrap();
         database
             .execute_batch(
-                "CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY);
-             INSERT INTO auth_credentials VALUES (1);
-             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);",
+                "CREATE TABLE runtime_state (id INTEGER PRIMARY KEY);
+                 INSERT INTO runtime_state VALUES (1);
+                 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT);",
             )
             .unwrap();
         let read = || {
