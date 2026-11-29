@@ -44,7 +44,6 @@ fi
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 resumed=
 launch_model=
-launch_permission_mode=
 # The app's account check starts the provider without keeping a session. It
 # is not a conversation, so the launch and stop switches leave it alone.
 probe=false
@@ -57,8 +56,6 @@ while [ "$#" -gt 0 ]; do
         --resume=*) session=${1#*=}; resumed=$session ;;
         --model) shift; launch_model=$1 ;;
         --model=*) launch_model=${1#*=} ;;
-        --permission-mode) shift; launch_permission_mode=$1 ;;
-        --permission-mode=*) launch_permission_mode=${1#*=} ;;
     esac
     shift
 done
@@ -674,13 +671,6 @@ handle_control() {
         metadata='{"claude_code_version":"2.1.286","current_permission_mode":"default","models":[{"value":"haiku","displayName":"Claude Haiku"}]}'
         if [ "$fast_fixture" = 1 ]; then
             metadata=$(jq -cn --arg fast "$fast" '{claude_code_version:"2.1.286",current_permission_mode:"default",model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Claude Opus",supportedEffortLevels:["high"]}]}')
-        fi
-        # A fixture can supply its selected settings' mode. A launch flag
-        # takes precedence, as it does for Claude.
-        if [ -f "$config/fixture-default-permission-mode" ]; then
-            metadata=$(printf '%s' "$metadata" | jq -c \
-                --arg mode "${launch_permission_mode:-$(cat "$config/fixture-default-permission-mode")}" \
-                '.current_permission_mode = $mode')
         fi
         if [ -f "$models_file" ]; then
             metadata=$(jq -cn --argjson metadata "$metadata" --slurpfile listed "$models_file" '$metadata + {models: $listed[0].models}')

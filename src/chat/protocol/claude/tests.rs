@@ -12690,7 +12690,6 @@ fn converted_chat_applies_configured_auto_before_its_first_prompt() {
     );
 
     let strict = r#"{"permissions":{"defaultMode":"plan"}}"#;
-    std::fs::write(config.path().join("strict.json"), strict).unwrap();
     let inline = format!("--settings={strict}");
     for (supplied, forwarded) in [
         (vec!["--setting-sources", ""], ["--setting-sources", ""]),
