@@ -11,3 +11,5 @@ the crate is unchanged.
   option with the native target, retaining native OS, ABI, and libc detection.
   Cross builds also keep the upstream explicit target.
 - Watch the actual `build.rs` path for Cargo rebuilds in this checkout.
+- Track checkout identity in both the compiled build script and its rerun
+  inputs so a shared Cargo cache cannot reuse another checkout's build output.

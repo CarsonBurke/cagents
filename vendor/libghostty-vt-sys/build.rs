@@ -1,3 +1,6 @@
+// Track the build-script compilation as well as its runtime rerun watch.
+const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
+
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,6 +65,8 @@ impl LinkMode {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=CAGENTS_CHECKOUT_ROOT");
+
     // docs.rs has no Zig toolchain. The checked-in bindings in src/bindings.rs
     // are enough for generating documentation, so skip the entire native
     // build when running under docs.rs.
