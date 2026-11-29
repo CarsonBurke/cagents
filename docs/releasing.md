@@ -572,6 +572,17 @@ An installed build reads that feed only when it is a development build or was
 built with `CAGENTS_UPDATE_REHEARSAL_KEYS`, and `CAGENTS_UPDATE_FEED` is
 `file:///DIR`; see [Rehearsing an update](development.md#rehearsing-an-update).
 
+### Abandoned tags
+
+The `Release tags` ruleset forbids deleting or moving a `v*` tag, so a pushed
+tag whose release must not be published stays where it is. Release the fix
+under the next patch version and add the tag to `ABANDONED_TAGS` in
+`scripts/release-metadata`, so the next release's notes start at the last
+published release. Publication already reads earlier releases from GitHub, so
+an abandoned tag is no one's build and no bridge. `v0.2.5` is abandoned: its
+Linux build crashed with SIGILL on CPUs that lacked its build host's
+instructions, so 0.2.6 is the first release after 0.2.4.
+
 ## Signing
 
 An installed build offers a release only when the release's

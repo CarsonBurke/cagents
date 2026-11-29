@@ -778,8 +778,12 @@ BUNDLE_MARKER="<!-- source_commit=$SOURCE_COMMIT release-metadata.json=$BUNDLE_H
 NOTES=$WORK_DIR/release-notes.txt
 PLATFORMS='Windows and macOS builds are not provided.'
 if "$MACOS"; then PLATFORMS='Windows builds are not provided; macOS is below.'; fi
+# The release users update from. The first release after v0.2.4 carries its
+# upgrade guidance, whatever its number: v0.2.5 was tagged but never published.
+NEWEST_EARLIER=
+if ((${#EARLIER[@]})); then NEWEST_EARLIER=${EARLIER[-1]%% *}; fi
 LINUX_RESTART=' --restart-daemon'
-if [[ $VERSION == 0.2.5 ]]; then LINUX_RESTART=; fi
+if [[ $NEWEST_EARLIER == v0.2.4 ]]; then LINUX_RESTART=; fi
 {
     printf '%s\n%s\n\n' "$RELEASE_MARKER" "$BUNDLE_MARKER"
     # Commit subjects can name people; quoted, a name notifies no one.
@@ -794,7 +798,7 @@ Git 2.36 or newer. $PLATFORMS
 Installed builds verify the release signature before offering an update.
 
 EOF
-    if [[ $VERSION == 0.2.5 ]]; then
+    if [[ $NEWEST_EARLIER == v0.2.4 ]]; then
         cat <<'EOF'
 If you installed the full Linux v0.2.4 build with `install.sh`, you can
 update in the app or use the stopped terminal procedure below.
