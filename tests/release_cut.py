@@ -1491,10 +1491,66 @@ printf '%s\n' '{pinned / "zig"}'
         # The pass names the metadata it updated to, as the draft serves it.
         digest = hashlib.sha256((draft / "release-metadata-2.json").read_bytes()).hexdigest()
         passed = (self.host / ".cache/cagents-release-rehearsal/passed-0.2.4.txt").read_text().splitlines()
-        self.assertEqual(passed[:2], [f"Rehearsed metadata: sha256 {digest}", "Rehearsed from: 0.2.3"])
+        tagged = self.git("rev-parse", "v0.2.4^{commit}")
+        self.assertEqual(passed[:3], [f"Rehearsed metadata: sha256 {digest}", "Rehearsed from: 0.2.3",
+                                      f"Rehearsed harness: {tagged}"])
         self.assertIn("Outcome: PASS", passed)
         self.assertIn(f"run list -R CarsonBurke/cagents --workflow release.yml --branch v0.2.4 --event push --limit 1 "
                       f"--json status,conclusion,url", self.log("gh.log"))
+
+    def test_draft_can_use_a_descendant_harness_with_the_tagged_bundle(self):
+        draft = self.drafted()
+        tagged = self.git("rev-parse", "v0.2.4^{commit}")
+        # Both the trust generation and the editor capability change after the cut.
+        (self.repo / "src/update/feed.rs").write_text("const GENERATION: usize = 3;\n")
+        (self.repo / "crates/ceditor/build.rs").touch()
+        harness = self.commit("fix(rehearsal): support newer bundles")
+        self.git("push", "-q", "origin", "main")
+        metadata = draft / "release-metadata-2.json"
+        signed_bytes = metadata.read_bytes()
+        digest = hashlib.sha256(signed_bytes).hexdigest()
+        command = ("rehearse", "0.2.4", "--from-draft", "--harness-commit", harness)
+
+        metadata.write_text(json.dumps(json.loads(signed_bytes) | {"source_commit": harness}))
+        refused = self.release(*command)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(f"release-metadata-2.json is not 0.2.4's from {tagged}", refused.stderr)
+        self.assertEqual(self.log("rehearse-heads.log"), [])
+        metadata.write_bytes(signed_bytes)
+
+        result = self.release(*command)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Using harness {harness} for release commit {tagged}", result.stdout)
+        self.assertEqual(self.log("rehearse-heads.log"), [harness])
+        run, = [line for line in self.log("rehearse.log") if " run " in line]
+        self.assertNotIn("--bundled-ceditor", run.split())
+        self.assertEqual(metadata.read_bytes(), signed_bytes)
+        self.assertEqual(json.loads(signed_bytes)["source_commit"], tagged)
+        self.assertEqual((self.root / "rehearsed-archive").read_bytes(),
+                         (draft / f"cagents-0.2.4-{TARGET}.tar.gz").read_bytes())
+        passed = (self.host / ".cache/cagents-release-rehearsal/passed-0.2.4.txt").read_text().splitlines()
+        self.assertEqual(passed[:3], [f"Rehearsed metadata: sha256 {digest}", "Rehearsed from: 0.2.3",
+                                      f"Rehearsed harness: {harness}"])
+        published = self.release("publish", "0.2.4", "--actions", "--yes")
+        self.assertEqual(published.returncode, 0, published.stderr)
+        self.assertIn(f"Rehearsal used harness {harness}.", published.stdout)
+        self.assertIn(f"publish-release --version 0.2.4 --promote {digest}", self.log("calls.log"))
+
+    def test_harness_override_requires_a_full_descendant_commit_and_a_draft(self):
+        self.drafted()
+        ssh_calls = self.log("ssh.log")
+        for options, error in (
+            (("--from-draft", "--harness-commit", self.fix[:7]), "requires a full commit SHA"),
+            (("--from-draft", "--harness-commit", "f" * 40), "does not name a local commit"),
+            (("--from-draft", "--harness-commit", self.fix), "must descend from v0.2.4"),
+            (("--staged", "--harness-commit", self.fix), "requires rehearse --from-draft"),
+        ):
+            with self.subTest(options=options):
+                result = self.release("rehearse", "0.2.4", *options)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assertEqual(self.log("ssh.log"), ssh_calls)
+        self.assertEqual(self.log("rehearse.log"), [])
 
     def test_a_draft_is_rehearsed_only_once_the_workflow_has_finished_it(self):
         self.drafted()
@@ -1550,8 +1606,13 @@ printf '%s\n' '{pinned / "zig"}'
         self.assertIn("was rehearsed updating from 0.2.3, but the newest published release is now 0.2.2; "
                       "rehearse it again", self.release("publish", "0.2.4", "--actions", "--yes").stderr)
         (self.root / "published").unlink()
+        # Older receipts implicitly used the tag's harness.
+        receipt = self.host / ".cache/cagents-release-rehearsal/passed-0.2.4.txt"
+        receipt.write_text("".join(line for line in receipt.read_text().splitlines(keepends=True)
+                                   if not line.startswith("Rehearsed harness:")))
         result = self.release("publish", "0.2.4", "--actions", "--yes")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Rehearsal used harness {self.git('rev-parse', 'v0.2.4^{commit}')}.", result.stdout)
         digest = hashlib.sha256((draft / "release-metadata-2.json").read_bytes()).hexdigest()
         self.assertIn(f"publish-release --version 0.2.4 --promote {digest}", self.log("calls.log"))
         self.assertIn("land-pr 77 -R CarsonBurke/cagents", self.log("calls.log"))

@@ -498,8 +498,8 @@ draft is rehearsed; see [Signing in GitHub Actions](#signing-in-github-actions).
 
    It takes about 12 minutes, plus the published release's download the
    first time. Interrupting it stops the run on the host too. The options
-   it passes come from this checkout and the harness from the cut commit, so
-   a cut older than the harness options (#3919, #3938) is refused by them.
+   it passes come from this checkout and the harness defaults to the cut
+   commit. A draft can select a later harness when testing a harness fix.
 
    Either way the update must end `Complete` with no refusal. A reopened
    window reports anything else as "Update failed" or "Update not installed",
@@ -512,9 +512,9 @@ draft is rehearsed; see [Signing in GitHub Actions](#signing-in-github-actions).
    host. If `/var/tmp` has a `.git` above it, such as the empty mountpoints
    a sandbox masking `.git` leaves behind, it goes in `/dev/shm/cr` instead.
    It takes about 700 MB and is removed once the rehearsal passes; the
-   report is kept in `~/.cache/cagents-release-rehearsal/passed-VERSION.txt`,
-   headed, for the in-app update, by the SHA-256 of the metadata the update
-   read and the release it updated from; a staged pass has no such header.
+   report in `~/.cache/cagents-release-rehearsal/passed-VERSION.txt` records
+   the harness commit. An in-app pass also records the SHA-256 of the
+   metadata the update read and the release it updated from.
    A later rehearsal of the version removes it as soon as it starts on the
    host, so only the latest outcome stands. If a
    `.git` appears above the root while the rehearsal runs, a failure says
@@ -705,12 +705,18 @@ because the workflow only admits commits in main's history.
    repository's drafts (push access). It serves the draft in a file feed under
    its published names, so the published build reads the same metadata names,
    signatures and bridges it will read from GitHub. A pass records the
-   SHA-256 of the draft's own metadata, which names every file's digest, and
-   the release it updated from.
+   SHA-256 of the draft's own metadata, which names every file's digest, the
+   release it updated from, and the harness commit.
+
+   For a rehearsal fix made after cutting the draft, append
+   `--harness-commit SHA`, using the full SHA of a commit descended from
+   the draft's tag. The build host must be able to fetch it. The test serves
+   the signed files from the original draft and validates their source
+   against its tag.
 4. `mise run release -- publish VERSION --actions` again reads that record
-   from the build host and, after you type the version (or with `--yes`),
-   runs `scripts/publish-release --promote SHA256`. It refuses if the newest
-   published release is no longer the one the rehearsal updated from. It
+   from the build host, shows the harness commit, and after you type the
+   version (or with `--yes`) runs `scripts/publish-release --promote SHA256`.
+   It refuses if the newest published release has changed since rehearsal. It
    downloads the draft, repeats every check on it except the smoke install,
    which the workflow ran, and compares what it serves under the older
    generations' names with what the bridge release publishes. It refuses unless the draft's metadata
