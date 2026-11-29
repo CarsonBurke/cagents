@@ -334,6 +334,7 @@ mod tests {
             scope: Scope::Channel(id),
             revision: 3,
             retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
             panes: vec![
                 Pane::from_card(
                     app.card_state(card).unwrap(),

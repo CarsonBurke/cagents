@@ -156,6 +156,7 @@ impl Cagents {
                 .into_iter()
                 .collect(),
             retired: base.retired.clone(),
+            chat_pane_successions: Vec::new(),
         };
         for (_, scope, change) in edits {
             if *scope != view.scope {

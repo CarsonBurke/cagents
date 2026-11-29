@@ -1775,6 +1775,7 @@ mod tests {
                 revision: 2,
                 panes: vec![reader.clone()],
                 retired: Vec::new(),
+                chat_pane_successions: Vec::new(),
             }],
             ..Default::default()
         };
@@ -1825,6 +1826,7 @@ mod tests {
             revision: 1,
             panes: vec![reader.clone()],
             retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
         });
         let ambiguous = crate::workspace_model::views::ManagedDisplayIndex::new(&model);
         assert!(!ambiguous.permits_projection(&agent, &reader));

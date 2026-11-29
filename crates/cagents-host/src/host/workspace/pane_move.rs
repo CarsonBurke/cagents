@@ -82,6 +82,7 @@ pub(in crate::host) fn move_pane(
                 },
                 expected_view_revision: made.view_revision,
             },
+            None,
             |_, db| Registry::guard_unchanged_channel(db, &made.channel),
             |_| Ok(()),
         );
@@ -98,16 +99,34 @@ fn attempt(
     operation: uuid::Uuid,
     made: &mut Option<Made>,
 ) -> Result<PaneMove, ProtocolError> {
+    let requested_pane = pane;
     let mut conflicts = 0;
     let mut tried_creation = false;
     loop {
         let model = snapshot(host, None)?;
-        let found = locate(host, &model, mover, pane)?;
+        let found = match locate(host, &model, mover, pane) {
+            Err(error)
+                if error.code == ProtocolErrorCode::ViewConflict && conflicts + 1 < ATTEMPTS =>
+            {
+                conflicts += 1;
+                continue;
+            }
+            result => result?,
+        };
         // Authorized against this revision: a pane whose session changes
         // before the transfer commits changes the revision and is read again.
         terminals::authorize_move(host, mover, found.pane())?;
+        let resumed = match &found {
+            Found::Saved(_, pane, Some(session)) => {
+                let mut successor = (**pane).clone();
+                successor.kind = CardKind::Chat((**session).clone());
+                terminals::authorize_move(host, mover, &successor)?;
+                Some((*pane, session.clone()))
+            }
+            _ => None,
+        };
         let repository = match &found {
-            Found::Saved(view, _) => project(&model, &view.scope)
+            Found::Saved(view, ..) => project(&model, &view.scope)
                 .ok_or_else(|| refused("The pane's project is no longer open, so it can't move"))?,
             Found::Unshown { repository, .. } => repository.as_path(),
         };
@@ -143,16 +162,17 @@ fn attempt(
             _ => None,
         };
         let (id, from, edit) = match found {
-            Found::Saved(view, found) if view.scope == to => {
+            Found::Saved(view, found, None) if view.scope == to => {
                 return Ok(PaneMove {
                     pane: found.clone(),
                     from: to,
                     channel: channel.clone(),
                     created: false,
                     sequence: model.sequence,
+                    opened: false,
                 });
             }
-            Found::Saved(view, found) => (
+            Found::Saved(view, found, _) => (
                 found.id,
                 view.scope.clone(),
                 ModelEdit::ChangeView {
@@ -199,11 +219,36 @@ fn attempt(
             host,
             origin,
             edit,
+            resumed
+                .as_ref()
+                .map(|(pane, source)| (*pane, source.as_ref())),
             |seen, db| {
-                if !seen && let Some(session) = opening {
+                if seen {
+                    return Ok(None);
+                }
+                if let Some(session) = opening {
                     Registry::guard_paneless_chat_insert(db, session)?;
                 }
-                Ok(())
+                let Some((pane, session)) = resumed.as_ref() else {
+                    return Ok(None);
+                };
+                Registry::guard_resumed_chat_move(
+                    db,
+                    session.id,
+                    id,
+                    Some(pane.id) == requested_pane,
+                )?;
+                let CardKind::Chat(previous) = &pane.kind else {
+                    unreachable!("a resumed pane was a chat");
+                };
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                if !state.chats.get(&session.id).is_some_and(|record| {
+                    live_chat(record) && record.current_session() == **session
+                }) || state.is_live(&previous.id)
+                {
+                    return Err(super::EditError::RevisionConflict);
+                }
+                Ok(Some(state))
             },
             |registry| Ok(registry.model().ok()),
         ) {
@@ -260,6 +305,7 @@ fn attempt(
             channel,
             created: made.is_some(),
             sequence: receipt.sequence,
+            opened,
         });
     }
 }
@@ -310,7 +356,7 @@ fn make_channel(
 /// What a move places.
 enum Found<'a> {
     /// A saved pane, in the view holding it.
-    Saved(&'a View, &'a Pane),
+    Saved(&'a View, &'a Pane, Option<Box<crate::chat::Session>>),
     /// A live conversation no saved pane shows, with the pane it would get,
     /// the checkout it works in and that checkout's open project.
     Unshown {
@@ -323,7 +369,7 @@ enum Found<'a> {
 impl Found<'_> {
     fn pane(&self) -> &Pane {
         match self {
-            Self::Saved(_, pane) => pane,
+            Self::Saved(_, pane, _) => pane,
             Self::Unshown { pane, .. } => pane.as_ref(),
         }
     }
@@ -344,47 +390,157 @@ fn locate<'a>(
             .iter()
             .flat_map(|view| view.panes.iter().map(move |pane| (view, pane)))
     };
-    let only = |session: TerminalId, many: &str| {
-        let mut showing = panes().filter(|(_, pane)| shows(pane, session));
-        let found = showing.next();
-        match showing.next() {
-            Some(_) => Err(refused(many)),
-            None => Ok(found),
+    if let Some(id) = pane
+        && let Some((view, pane)) = panes().find(|(_, pane)| pane.id == id)
+    {
+        return Ok(Found::Saved(view, pane, successor_for_pane(host, pane)?));
+    }
+    let session = match (pane, mover) {
+        (Some(id), _) => TerminalId::from_uuid(id.as_uuid()),
+        (None, terminals::Mover::Agent { session, .. }) => *session,
+        (None, terminals::Mover::Person) => {
+            return Err(refused(
+                "Name the pane to move: `cagents channel move PANE --to CHANNEL`",
+            ));
         }
     };
-    match (pane, mover) {
-        (Some(id), _) => {
-            if let Some((view, pane)) = panes().find(|(_, pane)| pane.id == id) {
-                return Ok(Found::Saved(view, pane));
-            }
-            // Not a pane: perhaps a session, saved in one pane or in none.
-            let session = TerminalId::from_uuid(id.as_uuid());
-            if let Some((view, pane)) = only(
-                session,
-                "That session shows in more than one pane; name the pane to move by its ID",
-            )? {
-                return Ok(Found::Saved(view, pane));
-            }
-            unshown(host, model, session)?.ok_or_else(|| {
-                refused(format!(
-                    "No saved pane or live session {id}. A pane that only one window shows yet can be moved from that window"
-                ))
-            })
+    let mut showing = panes().filter(|(_, pane)| shows(pane, session));
+    if let Some((view, pane)) = showing.next() {
+        let others = showing.map(|(_, pane)| pane.id).collect::<Vec<_>>();
+        if !others.is_empty() {
+            return Err(ambiguous(std::iter::once(pane.id).chain(others)));
         }
-        (None, terminals::Mover::Person) => Err(refused(
-            "Name the pane to move: `cagents channel move PANE --to CHANNEL`",
-        )),
-        (None, terminals::Mover::Agent { session, .. }) => only(
-            *session,
-            "Your session shows in more than one pane; name the pane to move by its ID",
-        )?
-        .map(|(view, pane)| Found::Saved(view, pane))
-        .ok_or_else(|| {
-            refused(
-                "Your session has no saved pane in a channel yet, so it can't move. Ask the person to move it from the window",
-            )
-        }),
+        return Ok(Found::Saved(view, pane, None));
     }
+    let source = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&session)
+            .filter(|record| live_chat(record))
+            .map(|record| record.current_session())
+    };
+    if let Some(source) = source {
+        let registry = super::writer(host)?;
+        let placement = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chat_placement(session)
+            .map_err(unavailable)?;
+        match placement.panes.len() {
+            0 => {}
+            1 => {
+                let (view, pane) = panes()
+                    .find(|(_, pane)| placement.panes.contains(&pane.id))
+                    .ok_or_else(view_changed)?;
+                if !placement.predecessor || shows(pane, session) {
+                    return Err(view_changed());
+                }
+                if !matches!(pane.kind, CardKind::Chat(_)) {
+                    return Err(refused(format!(
+                        "The conversation still has a saved terminal pane. Move pane {} by its ID or return it to chat from a window",
+                        pane.id
+                    )));
+                }
+                return Ok(Found::Saved(view, pane, Some(Box::new(source))));
+            }
+            _ => return Err(ambiguous(placement.panes)),
+        }
+    }
+    let Some(id) = pane else {
+        return Err(refused(
+            "Your session has no saved pane in a channel yet, so it can't move. Ask the person to move it from the window",
+        ));
+    };
+    unshown(host, model, session)?.ok_or_else(|| {
+        refused(format!(
+            "No saved pane or live session {id}. A pane that only one window shows yet can be moved from that window"
+        ))
+    })
+}
+
+fn ambiguous(panes: impl IntoIterator<Item = CardId>) -> ProtocolError {
+    let ids = panes
+        .into_iter()
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    refused(format!(
+        "That session shows in more than one saved pane. Name the pane to move by its ID: {ids}"
+    ))
+}
+
+fn view_changed() -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::ViewConflict,
+        "The saved pane changed while locating the conversation; retry the move",
+        true,
+    )
+}
+
+fn live_chat(record: &crate::host::chat::Record) -> bool {
+    !record.returning_terminal
+        && !record.handle.is_completed()
+        && !record.handle.is_read_only_history()
+}
+
+/// An explicit card ID resolves ambiguity between saved predecessors. Use
+/// the registry's forward proof even when looking it up from the old card.
+fn successor_for_pane(
+    host: &SharedHost,
+    pane: &Pane,
+) -> Result<Option<Box<crate::chat::Session>>, ProtocolError> {
+    let CardKind::Chat(old) = &pane.kind else {
+        return Ok(None);
+    };
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_live(&old.id)
+    {
+        return Ok(None);
+    }
+    let writer = super::writer(host)?;
+    let registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let lineage = registry
+        .session_lineage(old.id)
+        .map_err(unavailable)?
+        .unwrap_or(crate::agent_execution::Lineage(old.id));
+    let mut candidates: std::collections::BTreeSet<_> = registry
+        .lineage_succession(lineage)
+        .map_err(unavailable)?
+        .into_iter()
+        .collect();
+    if let Some(binding) = registry.pane_chat_start(pane.id).map_err(unavailable)? {
+        candidates.insert(binding.current);
+    }
+    let live = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        candidates
+            .into_iter()
+            .filter(|&id| id != old.id)
+            .filter_map(|id| {
+                state
+                    .chats
+                    .get(&id)
+                    .filter(|record| live_chat(record))
+                    .map(|record| (id, record.current_session()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut found = None;
+    for (id, source) in live {
+        let placement = registry.chat_placement(id).map_err(unavailable)?;
+        if placement.predecessor && placement.panes.contains(&pane.id) {
+            if found.is_some() {
+                return Err(refused(
+                    "More than one live conversation matches this saved pane; move it from the window",
+                ));
+            }
+            found = Some(Box::new(source));
+        }
+    }
+    Ok(found)
 }
 
 /// A new pane for `session`, a live conversation no saved pane shows, or
@@ -414,7 +570,7 @@ fn unshown(
         let Some(record) = state.chats.get(&session) else {
             return Ok(None);
         };
-        if record.handle.is_completed() {
+        if !live_chat(record) {
             return Err(refused(format!(
                 "Session {session} has ended; resume its conversation from a window instead"
             )));
@@ -426,18 +582,6 @@ fn unshown(
         }
         (record.current_session(), record.handle.title())
     };
-    // Refuse a known predecessor before creating a provisional channel.
-    // The insertion also checks inside the registry's write transaction.
-    let registry = super::writer(host)?;
-    if !registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .predecessor_panes(session)
-        .map_err(unavailable)?
-        .is_empty()
-    {
-        return Err(refused(Registry::CHAT_PANE_ALREADY_SAVED));
-    }
     let directory = &source.launch.recipe.working_directory;
     let placement = crate::project_location::place(directory, model);
     let Some(repository) = placement.project else {

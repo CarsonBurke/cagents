@@ -173,6 +173,12 @@ pub struct PaneMove {
     pub created: bool,
     /// The model sequence that includes the move.
     pub sequence: u64,
+    /// The request inserted a pane for a previously unshown chat.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_resumed_pane_moves"
+    )]
+    pub opened: bool,
 }
 
 mod conversation_titles;
@@ -400,6 +406,34 @@ pub fn project_rank<'a>(order: &[PathBuf], repository: &'a Path) -> (usize, &'a 
 }
 
 impl WorkspaceModel {
+    /// A trusted shared projection can hand an unsent draft to the exact
+    /// successor committed for this card. Descriptor similarity by itself
+    /// cannot establish that custody.
+    pub fn chat_pane_keeps_draft(
+        &self,
+        pane: crate::model::CardId,
+        previous: &crate::chat::Session,
+        current: &crate::chat::Session,
+    ) -> bool {
+        previous.id != current.id
+            && previous.launch.provider == current.launch.provider
+            && previous.launch.recipe.working_directory == current.launch.recipe.working_directory
+            && previous
+                .launch
+                .session_id
+                .as_ref()
+                .filter(|thread| !thread.is_empty())
+                .is_none_or(|thread| Some(thread) == current.launch.session_id.as_ref())
+            && self.views.iter().any(|view| {
+                view.chat_pane_successions
+                    .contains(&views::ChatPaneSuccession {
+                        pane,
+                        previous: previous.id,
+                        current: current.id,
+                    })
+            })
+    }
+
     pub fn project(&self, repository: &Path) -> Option<&ModelProject> {
         self.projects
             .iter()

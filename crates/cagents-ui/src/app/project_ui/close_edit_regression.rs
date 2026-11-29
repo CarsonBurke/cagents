@@ -440,6 +440,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                 crate::workspace_model::views::Pane::from_card(&editor_card, None).unwrap(),
             ],
             retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
         }],
         ..Default::default()
     };

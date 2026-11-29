@@ -3071,6 +3071,7 @@ mod tests {
                     revision: 2,
                     panes: vec![pane.clone()],
                     retired: vec![],
+                    chat_pane_successions: Vec::new(),
                 },
             ];
             app.workspace_model.agents.push(agent);
@@ -3217,6 +3218,7 @@ mod tests {
                 kind: CardKind::Terminal(console.clone()),
             }],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         }];
         drop(app.update_notifications(Action::Activated(Target::Session(console.id))));
         assert!(app.durable.cards.is_empty());
@@ -3414,6 +3416,7 @@ mod tests {
                         Pane::from_card(&card, Some(agent.spec.target.directory.clone())).unwrap(),
                     ],
                     retired: vec![],
+                    chat_pane_successions: Vec::new(),
                 }];
                 let mut alias = card.clone();
                 alias.id = CardId::new();
@@ -3618,6 +3621,7 @@ mod tests {
             revision: 1,
             panes: vec![Pane::from_card(&card, Some(agent.spec.target.directory.clone())).unwrap()],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         }];
         let mut alias = card.clone();
         alias.id = CardId::new();
@@ -3744,6 +3748,7 @@ mod tests {
                                 .unwrap(),
                         ],
                         retired: vec![],
+                        chat_pane_successions: Vec::new(),
                     }];
                     let mut alias = card.clone();
                     alias.id = CardId::new();

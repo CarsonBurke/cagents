@@ -87,6 +87,34 @@ pub struct View {
     /// Retained across reconnects and restarts. An old cache cannot reintroduce
     /// a pane removed from this view.
     pub retired: Vec<CardId>,
+    /// Proved source changes arrive with the owning view in a full snapshot
+    /// or a scoped read. A cached draft needs the proof along with its pane.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_resumed_pane_moves",
+        deserialize_with = "deserialize_chat_pane_successions"
+    )]
+    pub chat_pane_successions: Vec<ChatPaneSuccession>,
+}
+
+/// One daemon-proved change of allocation on a saved pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPaneSuccession {
+    pub pane: CardId,
+    pub previous: crate::model::TerminalId,
+    pub current: crate::model::TerminalId,
+}
+
+fn deserialize_chat_pane_successions<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ChatPaneSuccession>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if crate::terminal_ipc::decoding_before(crate::terminal_ipc::RESUMED_PANE_MOVES) {
+        return Ok(Vec::new());
+    }
+    Vec::deserialize(deserializer)
 }
 
 /// Current display ownership of one canonical managed pane. This never changes
@@ -591,6 +619,25 @@ impl View {
             revision: 0,
             panes: Vec::new(),
             retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        }
+    }
+
+    /// Apply the same proved source change that the registry persisted.
+    pub(super) fn record_chat_pane_succession(&mut self, succession: ChatPaneSuccession) {
+        self.chat_pane_successions.retain_mut(|held| {
+            if held.pane != succession.pane {
+                return true;
+            }
+            if held.current == succession.previous {
+                held.current = succession.current;
+            }
+            held.current == succession.current
+        });
+        if !self.chat_pane_successions.contains(&succession) {
+            self.chat_pane_successions.push(succession);
+            self.chat_pane_successions
+                .sort_unstable_by_key(|held| (held.pane, held.previous));
         }
     }
 
@@ -688,6 +735,12 @@ impl View {
                 }
             }
         }
+        self.chat_pane_successions.retain(|source| {
+            self.panes.iter().any(|pane| {
+                pane.id == source.pane
+                    && matches!(&pane.kind, CardKind::Chat(chat) if chat.id == source.current)
+            })
+        });
         Ok(self.panes != previous || self.retired.len() != retired)
     }
 
@@ -1031,25 +1084,36 @@ pub fn transfer(
     destination: &Scope,
     before: Option<CardId>,
 ) -> Result<(), String> {
-    let Some(pane) = views
+    if source == destination {
+        return Ok(());
+    }
+    let (Some(source), Some(target)) = (
+        views.iter().position(|view| &view.scope == source),
+        views.iter().position(|view| &view.scope == destination),
+    ) else {
+        return Ok(());
+    };
+    let Some(pane) = views[source]
+        .panes
         .iter()
-        .find(|view| &view.scope == source)
-        .and_then(|view| view.panes.iter().find(|pane| pane.id == id))
+        .find(|pane| pane.id == id)
         .cloned()
     else {
         return Ok(());
     };
-    if source == destination {
-        return Ok(());
-    }
-    let Some(target) = views.iter().position(|view| &view.scope == destination) else {
-        return Ok(());
-    };
+    let successions = views[source]
+        .chat_pane_successions
+        .iter()
+        .copied()
+        .filter(|held| held.pane == id)
+        .collect::<Vec<_>>();
     views[target].retired.retain(|retired| *retired != id);
     views[target].apply(&Change::Insert { pane, before })?;
-    if let Some(source) = views.iter_mut().find(|view| &view.scope == source) {
-        source.apply(&Change::Remove { id })?;
-    }
+    views[target].chat_pane_successions.extend(successions);
+    views[target]
+        .chat_pane_successions
+        .sort_unstable_by_key(|held| (held.pane, held.previous));
+    views[source].apply(&Change::Remove { id })?;
     Ok(())
 }
 
@@ -1502,6 +1566,7 @@ mod managed_display_tests {
                     revision: 8,
                     panes: vec![pane.clone()],
                     retired: vec![],
+                    chat_pane_successions: Vec::new(),
                 };
                 let model = super::super::WorkspaceModel {
                     views: vec![source, target],
@@ -1531,6 +1596,7 @@ mod managed_display_tests {
                     revision: 1,
                     panes: vec![pane.clone()],
                     retired: vec![],
+                    chat_pane_successions: Vec::new(),
                 }],
                 ..Default::default()
             };
@@ -1628,6 +1694,7 @@ mod managed_display_tests {
                 revision: 1,
                 panes: vec![alias],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             }],
             ..Default::default()
         };
@@ -1662,6 +1729,7 @@ mod managed_display_tests {
                 revision: 1,
                 panes: vec![terminal.clone()],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             }],
             ..Default::default()
         };
@@ -1703,6 +1771,7 @@ mod managed_display_tests {
                 revision: 2,
                 panes: vec![],
                 retired: vec![native.id],
+                chat_pane_successions: Vec::new(),
             }],
             ..Default::default()
         };
@@ -1719,6 +1788,7 @@ mod managed_display_tests {
                 revision: 1,
                 panes: vec![alias],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             }],
             ..Default::default()
         };
@@ -1754,6 +1824,7 @@ mod managed_display_tests {
                     revision: 1,
                     panes: vec![alias],
                     retired: vec![],
+                    chat_pane_successions: Vec::new(),
                 }],
                 ..Default::default()
             };
@@ -1787,6 +1858,7 @@ mod managed_display_tests {
                 revision: 1,
                 panes: vec![pane.clone(), alias],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             }],
             ..Default::default()
         };
@@ -1819,6 +1891,7 @@ mod managed_display_tests {
                 revision: 1,
                 panes: vec![pane],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             }],
             ..Default::default()
         };
@@ -1867,6 +1940,7 @@ mod managed_display_tests {
                 revision: 1,
                 panes: vec![pane.clone()],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             }],
             ..Default::default()
         };
@@ -1938,6 +2012,7 @@ mod managed_display_tests {
             revision: 1,
             panes: vec![pane.clone()],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         });
         assert!(managed_display(&model, &agent).is_none());
         model.views.pop();

@@ -734,6 +734,7 @@ pub enum Operation {
     Compact(String),
     CompactTracked(String),
     CompactionStatus(uuid::Uuid),
+    SessionsWithPlacement(directory::Scope),
 }
 
 /// What became of a prompt accepted for an existing agent.
@@ -826,6 +827,7 @@ pub enum Reply {
     Resumed(resume::Resumed),
     Compact(Compaction),
     TrackedCompaction(TrackedCompaction),
+    SessionsWithPlacement(directory::SessionsWithPlacement),
 }
 
 /// The state of a compaction request for the selected session.

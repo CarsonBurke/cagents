@@ -108,6 +108,127 @@ impl Registry {
     }
 }
 
+pub(in crate::host::model) fn migrate_chat_pane_successions(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE chat_pane_successions(
+            pane TEXT NOT NULL REFERENCES panes(id) ON DELETE CASCADE,
+            previous TEXT NOT NULL,
+            current TEXT NOT NULL,
+            PRIMARY KEY(pane, previous)
+        ) STRICT;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn chat_pane_successions(
+    db: &Connection,
+    scope: Option<i64>,
+) -> Result<Vec<(i64, crate::workspace_model::views::ChatPaneSuccession)>, String> {
+    let query = if scope.is_some() {
+        "SELECT p.scope,s.pane,s.previous,s.current FROM panes p
+         JOIN chat_pane_successions s ON s.pane=p.id AND s.current=p.resource
+         WHERE p.scope=?1 AND p.kind='chat' ORDER BY s.pane,s.previous"
+    } else {
+        "SELECT p.scope,s.pane,s.previous,s.current FROM chat_pane_successions s
+         JOIN panes p ON p.id=s.pane AND p.resource=s.current AND p.kind='chat'
+         ORDER BY s.pane,s.previous"
+    };
+    db.prepare_cached(query)
+        .and_then(|mut statement| {
+            statement
+                .query_map(rusqlite::params_from_iter(scope), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|(scope, pane, previous, current)| {
+            let invalid = |error| format!("Stored chat pane succession is invalid: {error}");
+            Ok((
+                scope,
+                crate::workspace_model::views::ChatPaneSuccession {
+                    pane: pane.parse().map_err(invalid)?,
+                    previous: previous.parse().map_err(invalid)?,
+                    current: current.parse().map_err(invalid)?,
+                },
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn record_transfer(
+    db: &Connection,
+    pane: crate::model::CardId,
+    previous: crate::model::TerminalId,
+    current: crate::model::TerminalId,
+) -> Result<(), String> {
+    let pane = pane.to_string();
+    let previous = previous.to_string();
+    let current = current.to_string();
+    db.execute(
+        "DELETE FROM chat_pane_successions WHERE pane=?1 AND current<>?2",
+        params![pane, previous],
+    )
+    .map_err(|error| error.to_string())?;
+    db.execute(
+        "UPDATE chat_pane_successions SET current=?3 WHERE pane=?1 AND current=?2",
+        params![pane, previous, current],
+    )
+    .map_err(|error| error.to_string())?;
+    db.execute(
+        "INSERT INTO chat_pane_successions(pane,previous,current) VALUES(?1,?2,?3)
+         ON CONFLICT(pane,previous) DO UPDATE SET current=excluded.current",
+        params![pane, previous, current],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Prepare the pane's new source inside the transfer transaction. The caller
+/// has already fenced the placement and the resident successor.
+pub(super) fn for_transfer(
+    db: &Connection,
+    pane: &crate::workspace_model::views::Pane,
+    started: &Session,
+    serving: Option<&crate::model::HostSessionProof>,
+) -> Result<crate::workspace_model::views::Pane, EditError> {
+    let CardKind::Chat(stopped) = &pane.kind else {
+        return Err(EditError::RevisionConflict);
+    };
+    if started.proof.as_ref() != serving || !shows_resumed(stopped, started) {
+        return Err(EditError::ChangeRefused(
+            "The saved pane and live session no longer describe the same conversation".into(),
+        ));
+    }
+    let adopted = crate::workspace_model::views::Pane {
+        kind: CardKind::Chat(started.clone()),
+        ..pane.clone()
+    };
+    adopted.validate()?;
+    // A managed pane may belong to the agent already adopted by the
+    // successor. A different agent still holding the old source owns it.
+    let current = pane_agent(db, &adopted)?;
+    let previous = pane_agent(db, pane)?;
+    if current
+        .as_ref()
+        .is_some_and(|agent| !current_agent_process(agent, &adopted))
+        || previous.is_some_and(|previous| current.is_none_or(|agent| agent.id != previous.id))
+    {
+        return Err(EditError::ChangeRefused(
+            "The saved pane still belongs to another agent process".into(),
+        ));
+    }
+    Ok(adopted)
+}
+
 /// Whether `started` can stand for `stopped` in its pane: the same provider
 /// conversation, provider and directory, started under a complete proof.
 /// In-place recovery can keep its proof. A restored terminal must belong

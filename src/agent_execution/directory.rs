@@ -364,6 +364,22 @@ pub struct Sessions {
     pub sessions: Vec<Member>,
 }
 
+/// What `channel move` needs to place a chat whose saved pane is unknown or
+/// ambiguous from its directory entry alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PanePlacement {
+    Unshown,
+    Ambiguous,
+}
+
+/// A general session listing and its placement annotations from the same
+/// registry read. Older CLIs continue to request `Context` or `Sessions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionsWithPlacement {
+    pub context: Context,
+    pub placement: std::collections::BTreeMap<TerminalId, PanePlacement>,
+}
+
 /// The sessions placed in one channel, including chats whose provider exited.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Members {

@@ -294,18 +294,21 @@ fn schema_22_views_convert_whole_and_convert_back_unchanged() {
             revision: 41,
             panes: a_panes.clone(),
             retired: retired.clone(),
+            chat_pane_successions: Vec::new(),
         },
         View {
             scope: b.clone(),
             revision: 7,
             panes: b_panes.clone(),
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         },
         View {
             scope: worktree.clone(),
             revision: 0,
             panes: vec![],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         },
     ]);
 
@@ -1137,6 +1140,7 @@ fn a_real_store_converts_forward_and_back_without_losing_a_pane() {
                     revision: revision as u64,
                     panes: serde_json::from_str(&panes).unwrap(),
                     retired: serde_json::from_str(&retired).unwrap(),
+                    chat_pane_successions: Vec::new(),
                 }
             })
             .collect()

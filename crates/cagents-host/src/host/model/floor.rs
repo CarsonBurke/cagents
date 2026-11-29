@@ -393,6 +393,7 @@ mod tests {
             revision: 1,
             panes: vec![pane],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         };
         let Scope::Channel(channel) = view.scope else {
             panic!("fixture uses a channel")

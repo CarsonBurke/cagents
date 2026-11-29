@@ -246,12 +246,14 @@ impl Fixture {
                         scope: Some(repository.clone()),
                     }],
                     retired: vec![],
+                    chat_pane_successions: Vec::new(),
                 },
                 View {
                     scope: Scope::Channel(destination),
                     revision: 3,
                     panes: vec![],
                     retired: vec![],
+                    chat_pane_successions: Vec::new(),
                 },
             ],
             ..Default::default()
@@ -367,6 +369,7 @@ fn pane_moved(model: &WorkspaceModel, from: ChannelId, destination: ChannelId) -
             channel: model.channel(destination).unwrap().clone(),
             created: false,
             sequence: model.sequence + 1,
+            opened: false,
         }),
     }
 }

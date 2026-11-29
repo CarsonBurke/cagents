@@ -3711,6 +3711,25 @@ impl Cagents {
                 .cloned()
                 .collect(),
         };
+        // A scoped read can reach the destination before the source edge.
+        // Its proof suppresses only that older copy of the same card.
+        let mut predecessors = HashMap::new();
+        for view in &self.workspace_model.views {
+            for source in &view.chat_pane_successions {
+                predecessors
+                    .entry((source.pane, source.previous))
+                    .and_modify(|held| *held = u64::max(*held, view.revision))
+                    .or_insert(view.revision);
+            }
+        }
+        if !predecessors.is_empty() {
+            for view in &mut views {
+                view.panes.retain(|pane| {
+                    !matches!(&pane.kind, CardKind::Chat(chat)
+                        if predecessors.get(&(pane.id, chat.id)).is_some_and(|proof| *proof > view.revision))
+                });
+            }
+        }
         self.startup_gate
             .initial_panes
             .observe_initial_views(&views, &self.durable.cards);
@@ -4713,6 +4732,13 @@ impl Cagents {
                             {
                                 let started = matches!(&pane.kind, CardKind::Chat(canonical) if !canonical.is_unstarted());
                                 self.carry_unsent_chat(pane.id, started);
+                            } else if let CardKind::Chat(canonical) = &pane.kind
+                                && matches!(self.cards.get(&pane.id), Some(CardRuntime::Chat(runtime))
+                                if self.workspace_model.chat_pane_keeps_draft(
+                                    pane.id, &runtime.session, canonical,
+                                ))
+                            {
+                                self.stash_unsent_chat(pane.id);
                             }
                             self.cards.remove(&pane.id);
                             self.lifecycle.remove(pane.id);

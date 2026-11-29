@@ -3169,6 +3169,7 @@ pub(in crate::app) mod tests {
                 revision: 7,
                 panes: vec![],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             }],
             ..Default::default()
         }
@@ -3574,6 +3575,7 @@ pub(in crate::app) mod tests {
                     .unwrap(),
                 ],
                 retired: Vec::new(),
+                chat_pane_successions: Vec::new(),
             });
         let prompt = format!("Explain the parser {}", "with detailed context ".repeat(12));
         let expected =
@@ -3629,6 +3631,7 @@ pub(in crate::app) mod tests {
                 Pane::from_card(&b, Some("/repo".into())).unwrap(),
             ],
             retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
         });
         assert_eq!(
             app.channel_primary_chat(&app.durable.channels[0]),
@@ -4755,6 +4758,7 @@ pub(in crate::app) mod tests {
             revision: 1,
             panes: vec![Pane::from_card(&card, Some("/repo".into())).unwrap()],
             retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
         });
         drop(app.delete_channel(doomed));
         assert!(app.channel_ui.closing_sessions(doomed));

@@ -1131,6 +1131,53 @@ fn replacement_admission_keeps_old_draft_beside_exact_canonical_chat() {
 }
 
 #[test]
+fn a_cached_draft_stays_on_the_pane_moved_with_its_proven_successor() {
+    if isolated("a_cached_draft_stays_on_the_pane_moved_with_its_proven_successor") {
+        return;
+    }
+    let (mut app, active, hidden, mut pane, identity) = cached_chat();
+    let predecessor = pane.clone();
+    let CardKind::Chat(successor) = &mut pane.kind else {
+        unreachable!()
+    };
+    let old = successor.id;
+    successor.id = TerminalId::new();
+    let expected = current_owner(&mut pane);
+    let daemon = ScriptedDaemon::with_owner(expected.clone());
+    Arc::make_mut(&mut app.durable).active_channel = Some(hidden);
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    app.chat_ui =
+        chat_ui::State::with_drafts(HashMap::from([(pane.id, "Unsent follow-up".into())]));
+    let startup = app.initialize_runtimes();
+    settle(&mut app, startup);
+
+    let mut view = View::empty(hidden);
+    view.revision = 2;
+    view.panes.push(pane.clone());
+    view.chat_pane_successions
+        .push(crate::workspace_model::views::ChatPaneSuccession {
+            pane: pane.id,
+            previous: old,
+            current: expected.id,
+        });
+    let mut ahead = model(identity, active, hidden, view);
+    // A destination read may arrive while the old scope still shows the
+    // predecessor. It cannot reclaim the card or consume its draft.
+    ahead.views[0].panes.push(predecessor);
+    admit(&mut app, active, hidden, ahead);
+
+    assert_eq!(daemon.requests(), vec![expected]);
+    assert!(daemon.resolutions().is_empty());
+    assert_eq!(app.card_state(pane.id).unwrap().kind, pane.kind);
+    let saved = app.persistent_workspace();
+    assert_eq!(
+        saved.chat_drafts,
+        HashMap::from([(pane.id, "Unsent follow-up".into())])
+    );
+    assert!(saved.pending_chat_admissions.is_empty());
+}
+
+#[test]
 fn history_picker_does_not_focus_retained_unadmitted_cache() {
     if isolated("history_picker_does_not_focus_retained_unadmitted_cache") {
         return;

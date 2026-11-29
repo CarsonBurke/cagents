@@ -474,7 +474,8 @@ impl Cagents {
         // when it relaunched it after a reboot, still owns this draft.
         let same_conversation = listed
             && !same_source
-            && matches!(&pane.kind, CardKind::Chat(session) if same_conversation(session, &runtime.session));
+            && matches!(&pane.kind, CardKind::Chat(session) if same_conversation(session, &runtime.session)
+                || self.workspace_model.chat_pane_keeps_draft(pane.id, &runtime.session, session));
         // The copy can only be read and copied, so only text and attachments
         // earn one. A model choice alone stays bound to its own draft and is
         // not offered to the replacement, and whitespace is not text.

@@ -56,6 +56,7 @@ pub(super) struct Listing {
     /// The launch of each listed chat that only a saved pane holds, which
     /// locates its provider history.
     pub(super) saved: HashMap<TerminalId, crate::chat::Launch>,
+    pub(super) placement: BTreeMap<TerminalId, crate::agent_execution::directory::PanePlacement>,
 }
 
 impl Listing {
@@ -101,13 +102,29 @@ pub(super) fn sessions(
     })
 }
 
+pub(super) fn sessions_with_placement(
+    host: &SharedHost,
+    authority: &Authority,
+    scope: Scope,
+) -> Result<crate::agent_execution::directory::SessionsWithPlacement, String> {
+    let mut listing = list(host, authority, Wanted::Scope(scope), false, true)?;
+    let placement = std::mem::take(&mut listing.placement);
+    Ok(crate::agent_execution::directory::SessionsWithPlacement {
+        context: listing_context(listing),
+        placement,
+    })
+}
+
 pub(super) fn context(
     host: &SharedHost,
     authority: &Authority,
     scope: Scope,
     standing: bool,
 ) -> Result<crate::agent_execution::directory::Context, String> {
-    let listing = list(host, authority, Wanted::Scope(scope), false, standing)?;
+    list(host, authority, Wanted::Scope(scope), false, standing).map(listing_context)
+}
+
+fn listing_context(listing: Listing) -> crate::agent_execution::directory::Context {
     let Wanted::Scope(scope) = listing.served else {
         unreachable!("a context read serves a scope");
     };
@@ -115,14 +132,14 @@ pub(super) fn context(
         .caller
         .as_ref()
         .and_then(|caller| caller.session.lineage_channel.clone());
-    Ok(crate::agent_execution::directory::Context {
+    crate::agent_execution::directory::Context {
         sessions: Sessions {
             caller: listing.caller,
             scope,
             sessions: listing.sessions,
         },
         lineage_channel,
-    })
+    }
 }
 
 /// The sessions in a channel, including chats whose provider exited.
@@ -184,85 +201,96 @@ pub(super) fn list(
     // as a caller outside cagents rather than failing the whole listing.
     let (caller_origin, caller) = caller(host, authority).unwrap_or((Origin::User, None));
     let mut live = hosted_sessions(host, members);
+    use crate::agent_execution::directory::PanePlacement;
     let mut saved = HashMap::new();
+    let mut placement = BTreeMap::new();
     let (model, scopes, delegations, lineages, succession, channel_history) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let model = registry.model()?;
-        if members {
-            // A named channel's listing needs only that channel's panes.
-            let only = match &wanted {
-                Wanted::Channel(Some(channel)) => Some(ViewScope::Channel(*channel)),
-                _ => None,
-            };
-            for (entry, launch) in saved_chats(&model, only.as_ref(), &live) {
-                saved.insert(entry.id, launch);
-                live.push(entry);
+        registry.with_model_snapshot(|model| {
+            if members {
+                // A named channel's listing needs only that channel's panes.
+                let only = match &wanted {
+                    Wanted::Channel(Some(channel)) => Some(ViewScope::Channel(*channel)),
+                    _ => None,
+                };
+                for (entry, launch) in saved_chats(&model, only.as_ref(), &live) {
+                    saved.insert(entry.id, launch);
+                    live.push(entry);
+                }
             }
-        }
-        let lineages = registry.session_lineages(live.iter().map(|entry| entry.id))?;
-        // Only the caller's lineage is followed: it is what an agent the
-        // caller starts falls back to.
-        let succession = match caller {
-            Some(caller) => registry
-                .lineage_succession(lineages.get(&caller).copied().unwrap_or(Lineage(caller)))?,
-            None => Vec::new(),
-        };
-        let channel_history = registry.session_channels(&succession)?;
-        let mut delegations = BTreeMap::new();
-        // Only a live session's delegation is listed, so only its latest run
-        // is read.
-        for agent in &model.agents {
-            let Some(session) = &agent.session else {
-                continue;
+            let lineages = registry.session_lineages(live.iter().map(|entry| entry.id))?;
+            // Only the caller's lineage is followed: it is what an agent the
+            // caller starts falls back to.
+            let succession = match caller {
+                Some(caller) => registry.lineage_succession(
+                    lineages.get(&caller).copied().unwrap_or(Lineage(caller)),
+                )?,
+                None => Vec::new(),
             };
-            if !live.iter().any(|entry| entry.id == session.id()) {
-                continue;
-            }
-            let run = registry.latest_agent_run(agent.id)?;
-            delegations.insert(
-                session.id(),
-                (
-                    Delegation {
-                        agent: agent.id,
-                        owner: Owner::from(&agent.origin),
-                        run: Some(run.id),
-                        run_state: Some(run.state),
-                    },
-                    agent.placement.clone(),
-                ),
-            );
-        }
-        let mut scopes = session_scopes(&model);
-        // A general listing can locate a live successor through an older
-        // pane. Member listings keep their exact rows for saved histories.
-        if !members {
-            for entry in &live {
-                if entry.surface != Surface::Chat || scopes.contains_key(&entry.id) {
+            let channel_history = registry.session_channels(&succession)?;
+            let mut delegations = BTreeMap::new();
+            // Only a live session's delegation is listed, so only its latest run
+            // is read.
+            for agent in &model.agents {
+                let Some(session) = &agent.session else {
+                    continue;
+                };
+                if !live.iter().any(|entry| entry.id == session.id()) {
                     continue;
                 }
-                let panes = registry.predecessor_panes(entry.id)?;
-                if panes.is_empty() {
-                    continue;
-                }
-                let mut showing = model
-                    .views
-                    .iter()
-                    .filter(|view| view.panes.iter().any(|pane| panes.contains(&pane.id)));
-                if let Some(view) = showing.next() {
-                    let scope = showing.next().is_none().then(|| view.scope.clone());
-                    scopes.insert(entry.id, scope);
+                let run = registry.latest_agent_run(agent.id)?;
+                delegations.insert(
+                    session.id(),
+                    (
+                        Delegation {
+                            agent: agent.id,
+                            owner: Owner::from(&agent.origin),
+                            run: Some(run.id),
+                            run_state: Some(run.state),
+                        },
+                        agent.placement.clone(),
+                    ),
+                );
+            }
+            let mut scopes = session_scopes(&model);
+            // A general listing can locate a live successor through an older
+            // pane. Member listings keep their exact rows for saved histories.
+            if !members {
+                for entry in &live {
+                    if entry.surface != Surface::Chat || entry.exited {
+                        continue;
+                    }
+                    let saved = registry.chat_placement(entry.id)?;
+                    match saved.panes.len() {
+                        0 if !delegations.contains_key(&entry.id) => {
+                            placement.insert(entry.id, PanePlacement::Unshown);
+                        }
+                        2.. => {
+                            placement.insert(entry.id, PanePlacement::Ambiguous);
+                        }
+                        _ => {}
+                    }
+                    if saved.predecessor && !saved.panes.is_empty() {
+                        let mut showing = model.views.iter().filter(|view| {
+                            view.panes.iter().any(|pane| saved.panes.contains(&pane.id))
+                        });
+                        if let Some(view) = showing.next() {
+                            let scope = showing.next().is_none().then(|| view.scope.clone());
+                            scopes.insert(entry.id, scope);
+                        }
+                    }
                 }
             }
-        }
-        (
-            model,
-            scopes,
-            delegations,
-            lineages,
-            succession,
-            channel_history,
-        )
+            Ok((
+                model,
+                scopes,
+                delegations,
+                lineages,
+                succession,
+                channel_history,
+            ))
+        })?
     };
     let lineage = |id: TerminalId| lineages.get(&id).copied().unwrap_or(Lineage(id));
     // A plain shell is listed only where it matters: as the caller, or as the
@@ -367,6 +395,7 @@ pub(super) fn list(
         };
         let related = relation != Relation::Peer;
         if !related && wanted.is_some() && project != wanted {
+            placement.remove(&live.id);
             continue;
         }
         let entry = Entry {
@@ -525,6 +554,7 @@ pub(super) fn list(
         sessions,
         served,
         saved,
+        placement,
     })
 }
 

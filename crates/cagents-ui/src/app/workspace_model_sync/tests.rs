@@ -867,6 +867,7 @@ fn a_view_edge_applies_to_the_held_view_and_reads_only_the_scope_it_cannot() {
         revision,
         panes,
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     };
     let edge = |scope: &Scope, change, before, after| {
         (
@@ -1075,6 +1076,7 @@ fn create_publisher_keeps_the_canonical_rank_without_unrelated_views() {
             crate::workspace_model::views::Pane::from_card(&app.durable.cards[0], None).unwrap(),
         ],
         retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
     });
     let expected = model.clone();
     let edit = ModelEdit::CreateChannel {
@@ -1282,6 +1284,7 @@ fn a_source_conflict_drains_the_stale_request_without_an_applied_receipt() {
             revision: 2,
             panes: vec![current.clone()],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         }],
         ..WorkspaceModel::default()
     };
@@ -1466,6 +1469,7 @@ fn a_definitive_worker_refusal_does_not_replay_or_block_the_next_edit() {
         revision: 2,
         panes: vec![before],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     };
     let (stream, mut peer) = UnixStream::pair().unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -1832,12 +1836,14 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             scope: Some(agent.spec.target.directory.clone()),
         }],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     });
     model.views.push(crate::workspace_model::views::View {
         scope: agent.placement.clone(),
         revision: 2,
         panes: vec![],
         retired: vec![card],
+        chat_pane_successions: Vec::new(),
     });
     assert!(app.workspace_model.views.is_empty());
     app.chrome_ui
@@ -3318,6 +3324,7 @@ fn absent_close_survives_scope_deletion_and_blocks_a_delayed_agent_arrival() {
                         revision: 11,
                         panes: vec![],
                         retired: vec![pane.id],
+                        chat_pane_successions: Vec::new(),
                     }],
                     ..Default::default()
                 },
@@ -3912,6 +3919,7 @@ fn managed_display_fixture() -> (
             revision: 9,
             panes: vec![pane.clone()],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         },
     ];
     app.workspace_model.agents.push(agent.clone());
@@ -4064,6 +4072,7 @@ fn stale_managed_pane_is_fenced_alone_while_its_scope_seeds_and_projects() {
             revision: 3,
             panes: vec![canonical.clone()],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         });
         model.agents.push(agent.clone());
         let published = intercept_publishes(&mut app);
@@ -4101,6 +4110,7 @@ fn stale_managed_pane_is_fenced_alone_while_its_scope_seeds_and_projects() {
                 revision: 1,
                 panes: vec![sibling_pane],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             });
         } else {
             model.views[0].panes.push(sibling_pane);
@@ -4344,6 +4354,7 @@ fn fenced_terminal_whose_attachment_failed_cannot_be_retried() {
             scope: Some("/repo".into()),
         }],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     });
     model.agents.push(agent);
     let _published = intercept_publishes(&mut app);
@@ -4488,6 +4499,7 @@ fn an_existing_agent_card_learns_the_thread_its_agent_names() {
                 revision: 9,
                 panes: vec![pane.clone()],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             }];
         }
         app.workspace_model.agents = vec![agent.clone()];
@@ -4573,6 +4585,7 @@ fn a_new_agent_card_takes_only_the_codex_thread_its_pane_lacks() {
             revision: 9,
             panes: vec![pane.clone()],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         }];
         app.workspace_model.agents = vec![agent.clone()];
         app.chrome_ui
@@ -4615,6 +4628,7 @@ fn unloaded_spawn_label_reaches_the_sidebar_attention_row_without_a_model_change
         revision: 9,
         panes: vec![pane.clone()],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     }];
     app.workspace_model.agents = vec![agent.clone()];
     Arc::make_mut(&mut app.durable).channels.clear();
@@ -7830,6 +7844,7 @@ fn an_edge_that_changes_nothing_skips_the_complete_reconciliation() {
         revision: 5,
         panes: vec![pane.clone()],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     };
     let insert = ModelEdit::ChangeView {
         scope: scope.clone(),
@@ -7992,6 +8007,7 @@ fn an_edge_that_changes_nothing_skips_the_complete_reconciliation() {
         revision: 3,
         panes: vec![],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     };
     assert!(!reconciles(
         &mut app,
@@ -8040,6 +8056,7 @@ fn an_edge_that_changes_nothing_skips_the_complete_reconciliation() {
         revision: 50,
         panes: vec![],
         retired: vec![pane.id],
+        chat_pane_successions: Vec::new(),
     };
     assert!(reconciles(
         &mut app,
@@ -8141,6 +8158,7 @@ fn window_holding_a_channel_name() -> (Cagents, ChannelId, ModelUpdate) {
             revision: 5,
             panes: vec![pane],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         }],
     );
     assert!(reconciles(&mut app, insert.clone()));
