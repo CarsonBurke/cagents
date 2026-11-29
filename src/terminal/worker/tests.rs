@@ -212,7 +212,24 @@ fn checked_close_waits_for_an_adopted_reaped_roots_exact_release() {
     };
     let (commands, receiver) = command_channel(1);
     let (events, event_receiver) = crossbeam_channel::unbounded();
-    let published = Arc::new(PublishedState::new(true, Arc::new(|_| {})));
+    let (frozen, archived) = crossbeam_channel::bounded(1);
+    let (finish, teardown) = crossbeam_channel::bounded(1);
+    let wake_state = Arc::new(OnceLock::<std::sync::Weak<PublishedState>>::new());
+    let wake = wake_state.clone();
+    let published = Arc::new(PublishedState::new(
+        true,
+        Arc::new(move |_| {
+            if wake
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|published| published.frozen())
+                && frozen.try_send(()).is_ok()
+            {
+                let _ = teardown.recv();
+            }
+        }),
+    ));
+    assert!(wake_state.set(Arc::downgrade(&published)).is_ok());
     let owner = joins::JoinOwner::new(published.clone(), joins::reserve().unwrap());
     let handle = TerminalHandle {
         inner: Arc::new(HandleInner {
@@ -253,10 +270,36 @@ fn checked_close_waits_for_an_adopted_reaped_roots_exact_release() {
     let closer = handle.clone();
     let close_source = source.clone();
     let close_proof = proof.clone();
-    let result = thread::spawn(move || closer.close_with_receipt(&close_source, &close_proof));
-    wait_for_retirement_fact(|| published.priority_close.lock().unwrap().is_some());
+    let (result, closed) = crossbeam_channel::bounded(1);
+    let closer = thread::spawn(move || {
+        let outcome = closer.close_with_receipt(&close_source, &close_proof);
+        let _ = result.send(outcome);
+    });
+    let mut decision_deadline = None;
+    wait_for_retirement_fact(|| {
+        if let Some(Command::CloseChecked { deadline, .. }) =
+            &*published.priority_close.lock().unwrap()
+        {
+            decision_deadline = Some(*deadline);
+        }
+        decision_deadline.is_some()
+    });
     begin.send(()).unwrap();
-    result.join().unwrap().unwrap();
+    archived
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .expect("the worker never published its final archive");
+    // The settled screen can be read before the worker has published its
+    // retained ownership or joined. Let the close decision budget expire
+    // while that final teardown is still pending.
+    let early = closed.recv_deadline(decision_deadline.unwrap() + Duration::from_secs(1));
+    finish.send(()).unwrap();
+    drop(finish);
+    closer.join().unwrap();
+    assert!(
+        matches!(early, Err(crossbeam_channel::RecvTimeoutError::Timeout)),
+        "close returned before teardown: {early:?}"
+    );
+    closed.recv().unwrap().unwrap();
     assert!(handle.is_completed());
     assert!(
         crate::terminal::holder::cleanup::confirmed_with_role(

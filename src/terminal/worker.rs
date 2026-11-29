@@ -2608,7 +2608,7 @@ impl TerminalHandle {
     pub fn close_checked(&self, allow_active: bool) -> super::ipc::TerminalCloseResult {
         use super::ipc::TerminalCloseResult;
         if self.is_completed() {
-            return self.close_retained(Instant::now());
+            return self.close_retained();
         }
         let (reply, result) = crossbeam_channel::bounded(1);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -2618,7 +2618,7 @@ impl TerminalHandle {
             reply,
         }) {
             if error == TerminalSendError::Closed && self.inner.published.frozen() {
-                return self.close_retained(deadline);
+                return self.close_retained();
             }
             return TerminalCloseResult::Unknown(error.to_string());
         }
@@ -2647,7 +2647,7 @@ impl TerminalHandle {
             let frozen = matches!(*archive, ArchivePhase::Frozen { .. });
             drop(archive);
             if frozen {
-                return self.close_retained(deadline);
+                return self.close_retained();
             }
         }
         if outcome == TerminalCloseResult::Closed {
@@ -2672,12 +2672,16 @@ impl TerminalHandle {
         outcome
     }
 
-    fn close_retained(&self, deadline: Instant) -> super::ipc::TerminalCloseResult {
+    fn close_retained(&self) -> super::ipc::TerminalCloseResult {
         use super::ipc::TerminalCloseResult;
+        // The archive can become readable before the worker finishes
+        // publishing ownership and joins. Give that teardown its own budget
+        // after the close decision has finished.
+        let deadline = Instant::now() + self.shutdown_join_budget();
         if let Err(error) = self.confirm_retained_cleanup(deadline) {
             return TerminalCloseResult::Unknown(error);
         }
-        match self.shutdown() {
+        match self.shutdown_until(deadline) {
             Ok(()) => TerminalCloseResult::Closed,
             Err(error) => TerminalCloseResult::Unknown(error.to_string()),
         }
