@@ -288,7 +288,7 @@ fn exercise_app(role: &str) {
         let peer = Peer::new(operation, authority.clone());
         let completion = complete(task);
         let result = match &completion {
-            Message::AutomationUi(crate::automation_ui::Action::Received { result, .. }) => {
+            Message::AutomationReceived { result, .. } => {
                 if scoped {
                     assert_eq!(
                         result.as_ref().as_ref().unwrap_err(),
@@ -335,7 +335,7 @@ fn exercise_app(role: &str) {
         let mut app = context_inspector_test_app(false);
         let task = start(&mut app, operation);
         let error = match complete(task) {
-            Message::AutomationUi(crate::automation_ui::Action::Received { result, .. }) => {
+            Message::AutomationReceived { result, .. } => {
                 result.as_ref().as_ref().unwrap_err().clone()
             }
             Message::WorkUi(crate::work_ui::Action::Pinned(_, result)) => result.unwrap_err(),

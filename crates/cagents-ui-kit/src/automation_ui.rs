@@ -149,7 +149,40 @@ impl Action {
 pub enum Effect {
     Request { sequence: u64, request: Request },
     OpenRun(RunDetail),
-    ReadRun(crate::model::RunId),
+    ReadRun(RunRead),
+}
+
+/// The execution state shown by an explicit receipt open.
+#[derive(Clone, Copy)]
+pub struct RunRead {
+    pub id: crate::model::RunId,
+    pub revision: u64,
+    pub state: crate::agent_execution::State,
+}
+
+impl RunRead {
+    fn from_detail(detail: &RunDetail) -> Option<Self> {
+        use crate::{agent_execution::State as RunState, automations::FiringState};
+
+        let run = detail.run.as_ref()?;
+        // History's status can lag execution. This receipt has only shown
+        // an outcome edge once the firing displays that state.
+        let displayed = matches!(
+            (run.state, detail.firing.state),
+            (RunState::Accepted, FiringState::Accepted)
+                | (RunState::Running, FiringState::Running)
+                | (RunState::Waiting, FiringState::Waiting)
+                | (RunState::Succeeded, FiringState::Succeeded)
+                | (RunState::Failed, FiringState::Failed)
+                | (RunState::Cancelled, FiringState::Cancelled)
+                | (RunState::Interrupted, FiringState::Interrupted)
+        );
+        (displayed && detail.firing.run == Some(run.id)).then_some(Self {
+            id: run.id,
+            revision: run.revision,
+            state: run.state,
+        })
+    }
 }
 
 /// A request in flight. `Reload` rereads the open automation for Refresh,
@@ -176,12 +209,14 @@ enum Pending {
     RefreshHistory {
         scope: Option<Uuid>,
     },
-    RefreshRun,
+    RefreshRun {
+        background: bool,
+    },
     RefreshOlderHistory {
         refresh: HistoryRefresh,
         before: Option<HistoryKey>,
     },
-    Run,
+    ViewRun,
     OpenRun,
 }
 
@@ -197,7 +232,7 @@ impl Pending {
                 | Self::RefreshLoadedList(_)
                 | Self::RefreshAutomation
                 | Self::RefreshHistory { .. }
-                | Self::RefreshRun
+                | Self::RefreshRun { background: true }
                 | Self::RefreshOlderHistory { .. }
         )
     }
@@ -875,6 +910,7 @@ impl State {
                 Some((_, Pending::Save | Pending::Mutate | Pending::OpenRun))
             )
     }
+
     /// Notification reads may supersede background polling, never a draft,
     /// confirmation or foreground request owned by the user.
     pub fn can_open_lifecycle(&self) -> bool {
@@ -1381,7 +1417,7 @@ impl State {
                     }
                     // No poll retries a run the person asked for and could not
                     // open, so a poll's success must not erase why it did not.
-                    let opening_run = matches!(pending, Pending::Run) && self.run.is_none();
+                    let opening_run = matches!(pending, Pending::ViewRun) && self.run.is_none();
                     self.set_error(error, pending.command() || opening_run);
                 }
                 Ok(Response::Listed(rows)) => {
@@ -1528,9 +1564,13 @@ impl State {
                         self.run = Some(detail.clone());
                         return Some(Effect::OpenRun(detail));
                     }
-                    let run = detail.run.as_ref().map(|run| run.id);
+                    let read = if matches!(pending, Pending::ViewRun) {
+                        RunRead::from_detail(&detail).map(Effect::ReadRun)
+                    } else {
+                        None
+                    };
                     self.run = Some(detail);
-                    return run.map(Effect::ReadRun);
+                    return read;
                 }
                 Ok(Response::Firing(firing)) => {
                     self.refresh_last_outcome(&firing, true);
@@ -1599,7 +1639,7 @@ impl State {
             self.history.clear();
             self.history_newer = false;
             self.history_next = None;
-            return self.request(Pending::Run, Request::ShowRun { run });
+            return self.request(Pending::ViewRun, Request::ShowRun { run });
         }
         if let Some((_, pending)) = self.pending {
             if !pending.background_read() || matches!(action, Action::Tick) {
@@ -1615,7 +1655,7 @@ impl State {
             }
             if let Some(run) = &self.run {
                 return self.request(
-                    Pending::RefreshRun,
+                    Pending::RefreshRun { background: true },
                     Request::ShowFiring { id: run.firing.id },
                 );
             }
@@ -1709,7 +1749,10 @@ impl State {
             }
             Action::Refresh => {
                 if let Some(run) = &self.run {
-                    return self.request(Pending::Run, Request::ShowFiring { id: run.firing.id });
+                    return self.request(
+                        Pending::RefreshRun { background: false },
+                        Request::ShowFiring { id: run.firing.id },
+                    );
                 }
                 if self.all_history {
                     return self.request(
@@ -2033,7 +2076,7 @@ impl State {
                 if self.run.as_ref().map(|detail| detail.firing.id) != Some(id) {
                     self.notice = None;
                 }
-                return self.request(Pending::Run, Request::ShowFiring { id });
+                return self.request(Pending::ViewRun, Request::ShowFiring { id });
             }
             Action::CloseRun => {
                 if self.run.is_some() {
@@ -3460,7 +3503,7 @@ fn progress_label(pending: Pending) -> &'static str {
         Pending::Mutate => "Updating automation…",
         Pending::History { .. } => "Loading run history…",
         Pending::Lifecycle { .. } => "Loading lifecycle…",
-        Pending::Run => "Loading run…",
+        Pending::ViewRun | Pending::RefreshRun { background: false } => "Loading run…",
         Pending::OpenRun => "Opening agent…",
         // Background reads draw no progress, but name themselves should one
         // ever be shown.
@@ -3469,7 +3512,7 @@ fn progress_label(pending: Pending) -> &'static str {
         Pending::RefreshHistory { .. } | Pending::RefreshOlderHistory { .. } => {
             "Refreshing run history…"
         }
-        Pending::RefreshRun => "Refreshing run…",
+        Pending::RefreshRun { background: true } => "Refreshing run…",
     }
 }
 
@@ -3925,7 +3968,7 @@ mod tests {
             sequence: old,
             result: std::sync::Arc::new(Ok(Response::Listed(Vec::new()))),
         });
-        assert!(matches!(state.pending, Some((current, Pending::Run)) if current == sequence));
+        assert!(matches!(state.pending, Some((current, Pending::ViewRun)) if current == sequence));
     }
 
     #[test]
@@ -5179,7 +5222,7 @@ mod tests {
         assert!(says(&loaded, "No automations yet"));
         // An alert opening its run before any list has been read.
         let mut state = State {
-            pending: Some((1, Pending::Run)),
+            pending: Some((1, Pending::ViewRun)),
             ..Default::default()
         };
         assert!(
@@ -5189,7 +5232,7 @@ mod tests {
 
         // The run's failure is its own: the list was never read, not empty
         // and not failed.
-        fail(&mut state, Pending::Run, "Run unavailable");
+        fail(&mut state, Pending::ViewRun, "Run unavailable");
         assert!(says(&state, "Run unavailable"), "{:?}", texts(&state));
         assert!(!says(&state, "No automations yet"));
         assert!(!says(&state, "Couldn't load automations"));
@@ -5224,7 +5267,7 @@ mod tests {
 
         // A later failure elsewhere is not the list's.
         let mut state = loaded;
-        fail(&mut state, Pending::Run, "Run unavailable");
+        fail(&mut state, Pending::ViewRun, "Run unavailable");
         assert!(says(&state, "Run unavailable"));
         assert!(!says(&state, "Couldn't load automations"));
     }

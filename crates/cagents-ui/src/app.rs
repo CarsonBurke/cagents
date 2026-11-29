@@ -5621,6 +5621,11 @@ pub enum Message {
     DaemonHealthUi(daemon_health_ui::Action),
     AccountUi(account_ui::Action),
     AutomationUi(crate::automation_ui::Action),
+    AutomationReceived {
+        sequence: u64,
+        result: Arc<Result<crate::automations::Response, String>>,
+        host: Option<HostSessionProof>,
+    },
     WorkUi(crate::work_ui::Action),
     /// A new reading of this window's device's load.
     DeviceLoad(device_load_ui::DeviceLoad),
@@ -20988,6 +20993,9 @@ impl Cagents {
                 self.update_resume(action)
             }
             Message::AutomationUi(action) => self.update_automation_ui(action),
+            Message::AutomationReceived { sequence, result, host } => {
+                self.apply_automation_ui(crate::automation_ui::Action::Received { sequence, result }, host)
+            }
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::GitUi(git_ui::Action::Changed) => {
