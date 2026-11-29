@@ -2963,7 +2963,7 @@ const PRIOR_TERMINAL_OUTPUT_PREFIX: &str = "prior_terminal_output_v1:";
 const TRANSCRIPT_ARCHIVE_WORKSPACE: &str = "00000000-0000-0000-0000-000000000000";
 
 // Pre-release writers omitted two fields v0.2.4 requires for archived terminals.
-const COMPACT_TERMINAL_ARCHIVE: &str = "workspace_id = ?2 AND kind_tag = 'terminal'
+const COMPACT_TERMINAL_ARCHIVE: &str = "kind_tag = 'terminal'
     AND CASE WHEN json_valid(content_json) THEN
         json_type(content_json, '$.id') = 'text'
         AND json_type(content_json, '$.transcript_path') IN ('null', 'text')
@@ -3768,7 +3768,8 @@ fn collect_claimed_transcript_names(
          UNION ALL
          SELECT 'metadata', terminal_id, path_json FROM transcript_metadata
          UNION ALL
-         SELECT CASE WHEN {COMPACT_TERMINAL_ARCHIVE} THEN 'compact_terminal' ELSE kind_tag END,
+         SELECT CASE WHEN workspace_id = ?2 AND {COMPACT_TERMINAL_ARCHIVE}
+                     THEN 'compact_terminal' ELSE kind_tag END,
                 card_id, content_json FROM cards
          WHERE kind_tag = 'chat' OR (kind_tag = 'terminal' AND content_json IS NOT NULL)
          UNION ALL
@@ -6581,16 +6582,34 @@ fn save_prior_terminal_outputs(
 }
 
 fn backfill_prior_terminal_output(transaction: &Transaction<'_>) -> Result<()> {
-    transaction.execute(
-        &format!(
-            "UPDATE cards SET content_json = json_patch(content_json, ?1)
-             WHERE {COMPACT_TERMINAL_ARCHIVE}"
-        ),
-        params![
-            archived_terminal_compatibility_fields()?,
-            TRANSCRIPT_ARCHIVE_WORKSPACE,
-        ],
-    )?;
+    let repairable = {
+        let mut statement = transaction.prepare(&format!(
+            "SELECT card_id, content_json FROM cards
+             WHERE workspace_id = ?1 AND {COMPACT_TERMINAL_ARCHIVE}"
+        ))?;
+        let mut rows = statement.query([TRANSCRIPT_ARCHIVE_WORKSPACE])?;
+        let mut cards = Vec::new();
+        while let Some(row) = rows.next()? {
+            if from_json_bytes::<ArchivedTerminalTranscript>(
+                "archived terminal",
+                &column_bytes(row, 1)?,
+            )
+            .is_ok()
+            {
+                cards.push(row.get::<_, String>(0)?);
+            }
+        }
+        cards
+    };
+    if !repairable.is_empty() {
+        let fields = archived_terminal_compatibility_fields()?;
+        let mut update = transaction.prepare_cached(
+            "UPDATE cards SET content_json = json_patch(content_json, ?1) WHERE card_id = ?2",
+        )?;
+        for card in repairable {
+            update.execute(params![fields, card])?;
+        }
+    }
     let mut migrated = Vec::new();
     {
         let mut statement =
@@ -16721,6 +16740,8 @@ mod tests {
             let boot_id = boot("boot-a");
             let terminal_id = TerminalId::new();
             let path = directory.join("prior-output.log");
+            let corrupt_card = CardId::new().to_string();
+            let corrupt_payload = r#"{"id":"not-a-terminal-id","transcript_path":null}"#;
             {
                 let store = StateStore::open(&database, boot_id.clone()).unwrap();
                 let mut inner = store.lock_inner().unwrap();
@@ -16733,11 +16754,22 @@ mod tests {
                         [TRANSCRIPT_ARCHIVE_WORKSPACE],
                     )
                     .unwrap();
+                transaction
+                    .execute(
+                        "INSERT INTO cards
+                            (card_id, workspace_id, ordinal, generation, title, width_fraction,
+                             existence_json, kind_tag, content_json, updated_at_unix_ms)
+                         SELECT ?2, workspace_id, 1, generation, title, width_fraction,
+                                existence_json, kind_tag, ?3, updated_at_unix_ms
+                         FROM cards WHERE workspace_id = ?1",
+                        params![TRANSCRIPT_ARCHIVE_WORKSPACE, corrupt_card, corrupt_payload],
+                    )
+                    .unwrap();
                 transaction.commit().unwrap();
             }
 
             let compact = read_claimed_transcript_names(&database).unwrap();
-            assert!(compact.complete && compact.has_legacy_prior_output);
+            assert!(!compact.complete && compact.has_legacy_prior_output);
             if peer_window {
                 assert_eq!(
                     read_claimed_transcript_names_for_pruning(&database).unwrap(),
@@ -16748,7 +16780,20 @@ mod tests {
             }
             let repaired = read_claimed_transcript_names(&database).unwrap();
             assert_eq!(repaired.names, compact.names);
-            assert_eq!(older_transcript_claims(&database), repaired);
+            assert!(!repaired.complete && !repaired.has_legacy_prior_output);
+            let connection = Connection::open(&database).unwrap();
+            let saved_corrupt: String = connection
+                .query_row(
+                    "SELECT content_json FROM cards WHERE card_id = ?1",
+                    [&corrupt_card],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(saved_corrupt, corrupt_payload);
+            connection
+                .execute("DELETE FROM cards WHERE card_id = ?1", [&corrupt_card])
+                .unwrap();
+            assert_eq!(older_transcript_claims(&database).names, repaired.names);
         }
     }
 
