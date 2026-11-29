@@ -585,15 +585,30 @@ impl Client {
         &mut self,
         session: crate::chat::Session,
     ) -> Result<Option<crate::chat::ExitedQueue>, UpdateError> {
-        use crate::terminal_ipc::{EXITED_QUEUE_PAGE_BYTES, EXITED_QUEUE_PROTOCOL};
+        use crate::terminal_ipc::{
+            EXITED_QUEUE_PAGE_BYTES, EXITED_QUEUE_PROTOCOL, RETIRED_QUEUE_ATTESTATION_PROTOCOL,
+        };
         if self.protocol() < EXITED_QUEUE_PROTOCOL {
             return Ok(None);
         }
+        let can_read_attestation = self.protocol() >= RETIRED_QUEUE_ATTESTATION_PROTOCOL
+            && matches!(
+                session.native_continuity,
+                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
+            );
         // The update saves only bounded plain text. Avoid fetching the
         // rest of a large receipt with long messages or attachments.
-        self.verified()?
-            .read_exited_chat_queue_bounded(session, Some(EXITED_QUEUE_PAGE_BYTES))
-            .map_err(|error| invalid(error.to_string()))
+        let consumable = self
+            .verified()?
+            .read_exited_chat_queue_bounded(session.clone(), Some(EXITED_QUEUE_PAGE_BYTES))
+            .map_err(|error| invalid(error.to_string()))?;
+        if consumable.is_none() && can_read_attestation {
+            return self
+                .verified()?
+                .read_retired_queue_attestation_bounded(session, EXITED_QUEUE_PAGE_BYTES)
+                .map_err(|error| invalid(error.to_string()));
+        }
+        Ok(consumable)
     }
 }
 
@@ -769,6 +784,11 @@ pub const LIFECYCLE_SINCE: &[(&str, &str, u16)] = &[
         "ServerResponse",
         "chat_exited_queue",
         crate::terminal_ipc::EXITED_QUEUE_PROTOCOL,
+    ),
+    (
+        "ClientRequest",
+        "ChatReadRetiredQueueAttestation",
+        crate::terminal_ipc::RETIRED_QUEUE_ATTESTATION_PROTOCOL,
     ),
     ("ClientRequest", "ChatListPage", 236),
     ("ServerResponse", "chat_listed_page", 236),
@@ -1080,6 +1100,10 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
     (
         251,
         "the intermediate protocol from #5376 has no release qualified for live update",
+    ),
+    (
+        252,
+        "the intermediate protocol from #5398 has no release qualified for live update",
     ),
 ];
 
@@ -1581,6 +1605,96 @@ mod prepare_receipt_tests {
             self.server.join().unwrap();
             self.asked.try_iter().collect()
         }
+    }
+
+    fn retired_queue_session() -> crate::chat::Session {
+        crate::chat::Session {
+            id: crate::model::TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe {
+                    program: "offline-claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: "/work".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some("retired-thread".into()),
+                draft_model: None,
+            },
+            proof: Some(lease_proof()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 },
+        }
+    }
+
+    fn queue_reply(
+        session: &crate::chat::Session,
+        queued: Option<crate::terminal_ipc::ExitedQueuePage>,
+    ) -> ServerMessage {
+        ServerMessage::Response {
+            response: ServerResponse::ChatExitedQueue {
+                source: session.id,
+                queued,
+            },
+        }
+    }
+
+    #[test]
+    fn update_reads_the_exact_retired_queue_attestation() {
+        let session = retired_queue_session();
+        let attestation = crate::chat::ExitedQueue {
+            messages: Vec::new(),
+            account_scope: Some([7; 32]),
+            confirmed_session: session.launch.session_id.clone(),
+        };
+        let bytes = postcard::to_allocvec(&attestation).unwrap();
+        let page = crate::terminal_ipc::ExitedQueuePage {
+            receipt: uuid::Uuid::new_v4(),
+            total: bytes.len().try_into().unwrap(),
+            offset: 0,
+            bytes,
+        };
+        let mut source = leased_source(
+            vec![
+                queue_reply(&session, None),
+                queue_reply(&session, Some(page)),
+            ],
+            None,
+        );
+        assert_eq!(
+            source
+                .client
+                .read_exited_chat_queue(session.clone())
+                .unwrap(),
+            Some(attestation)
+        );
+        assert!(matches!(
+            source.finish().as_slice(),
+            [
+                ClientRequest::ChatReadExitedQueue { source: consumable, execution: None },
+                ClientRequest::ChatReadRetiredQueueAttestation { source: retired },
+            ] if consumable == &session && retired == &session
+        ));
+    }
+
+    #[test]
+    fn update_reauthenticates_before_requesting_retired_queue_attestation() {
+        let session = retired_queue_session();
+        let mut source = leased_source(
+            vec![queue_reply(&session, None), queue_reply(&session, None)],
+            Some((0, |lease| {
+                let taken = HostSessionProof {
+                    host_incarnation: HostIncarnation::new("another-daemon"),
+                    ..lease_proof()
+                };
+                write_lease(lease, &taken);
+            })),
+        );
+        let error = source.client.read_exited_chat_queue(session).unwrap_err();
+        assert!(error.to_string().contains("ownership changed"), "{error}");
+        assert_eq!(source.finish().len(), 1);
     }
 
     fn busy() -> ServerMessage {

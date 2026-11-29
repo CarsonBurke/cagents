@@ -165,6 +165,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatQueueRecipientScope { .. }
         | R::ChatReadExitedQueuePage { .. }
         | R::ChatReadExitedQueue { .. }
+        | R::ChatReadRetiredQueueAttestation { .. }
         | R::ChatCommitExitedQueue { .. }
         | R::WatchConversationPullRequests { .. }
         // A window's status bar; a session keeping the sampler running would

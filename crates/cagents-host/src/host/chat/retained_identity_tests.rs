@@ -273,10 +273,21 @@ for line in sys.stdin:
                 },
             )
         };
+        let attest = |source| {
+            process(
+                &host,
+                0,
+                ClientRequest::ChatReadRetiredQueueAttestation { source },
+            )
+        };
+        assert!(matches!(
+            read(source.clone()).unwrap(),
+            ServerResponse::ChatExitedQueue { queued: None, .. }
+        ));
         let ServerResponse::ChatExitedQueue {
             source: recovered,
             queued: page,
-        } = read(source.clone()).unwrap()
+        } = attest(source.clone()).unwrap()
         else {
             panic!("missing exact queue response");
         };
@@ -292,10 +303,34 @@ for line in sys.stdin:
         assert_eq!(queue.messages.len(), 1);
         assert_eq!(queue.messages[0].text, queued);
 
+        assert!(matches!(
+            process(
+                &host,
+                0,
+                ClientRequest::ChatCommitExitedQueue {
+                    source: source.clone(),
+                    queue_ids: vec![queue.messages[0].id.clone()],
+                },
+            )
+            .unwrap(),
+            ServerResponse::Accepted
+        ));
+        assert!(matches!(
+            read(source.clone()).unwrap(),
+            ServerResponse::ChatExitedQueue { queued: None, .. }
+        ));
+        let ServerResponse::ChatExitedQueue {
+            queued: Some(after),
+            ..
+        } = attest(source.clone()).unwrap()
+        else {
+            panic!("the retained attestation must survive a consumable queue commit");
+        };
+        assert_eq!(after.bytes, page.bytes);
         let mut foreign = source;
         foreign.launch.session_id = Some("unissued-session".into());
         assert!(!matches!(
-            read(foreign),
+            attest(foreign),
             Ok(ServerResponse::ChatExitedQueue {
                 queued: Some(_),
                 ..

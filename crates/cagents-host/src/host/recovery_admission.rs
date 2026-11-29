@@ -120,6 +120,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatQueueRecipientScope { .. }
         | R::ChatReadExitedQueuePage { .. }
         | R::ChatReadExitedQueue { .. }
+        | R::ChatReadRetiredQueueAttestation { .. }
         | R::ChatCommitExitedQueue { .. }
         | R::ReadChatClose { .. }
         | R::AcknowledgeChatClose { .. }
