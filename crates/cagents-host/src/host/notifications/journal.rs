@@ -158,7 +158,7 @@ pub(super) struct Admission {
 
 impl Journal {
     pub fn open(path: &Path) -> Result<Self, OpenError> {
-        drop(crate::secure_file::open_private_append_file(path).map_err(OpenError::retryable)?);
+        crate::secure_file::prepare_private_sqlite_file(path).map_err(OpenError::retryable)?;
         // A URI preserves non-UTF8 filesystem names and quotes SQLite's URI
         // metacharacters. A lossy display path could open a different database.
         let absolute = std::path::absolute(path).map_err(OpenError::retryable)?;
@@ -219,10 +219,8 @@ impl Journal {
     /// The broker remains the sole writer. A reader can observe committed
     /// identities while that broker works on presentation and desktop delivery.
     pub(super) fn open_reader(path: &Path) -> Result<Self, String> {
-        drop(
-            crate::secure_file::open_existing_private_file_readonly(path)
-                .map_err(|error| error.to_string())?,
-        );
+        crate::secure_file::validate_private_sqlite_file(path)
+            .map_err(|error| error.to_string())?;
         let absolute = std::path::absolute(path).map_err(|error| error.to_string())?;
         let mut url = url::Url::from_file_path(absolute)
             .map_err(|()| "Notification journal path cannot be represented as a file URI")?;
