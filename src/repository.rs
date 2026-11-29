@@ -14529,19 +14529,9 @@ pub fn release_deleted_worktree_creations(
     removed: &RemovedWorktree,
 ) -> Result<(), Vec<StoreError>> {
     let mut failures = Vec::new();
-    let operations = store
-        .journaled_worktree_operations()
-        .map_err(|error| vec![error])?;
-    for operation in operations {
-        if operation.status != PendingOperationStatus::Applied {
-            continue;
-        }
-        let Ok(journal) = serde_json::from_value::<WorktreeJournal>(operation.payload) else {
-            continue;
-        };
-        if journal.created(removed)
-            && let Err(error) = store.release_worktree_creation(operation.id)
-        {
+    let creations = applied_worktree_creations(store, removed).map_err(|error| vec![error])?;
+    for operation in creations {
+        if let Err(error) = store.release_worktree_creation(operation.id) {
             failures.push(error);
         }
     }
@@ -14550,6 +14540,21 @@ pub fn release_deleted_worktree_creations(
     } else {
         Err(failures)
     }
+}
+
+fn applied_worktree_creations(
+    store: &StateStore,
+    removed: &RemovedWorktree,
+) -> Result<Vec<PendingOperation>, StoreError> {
+    Ok(store
+        .journaled_worktree_operations()?
+        .into_iter()
+        .filter(|operation| {
+            operation.status == PendingOperationStatus::Applied
+                && WorktreeJournal::deserialize(&operation.payload)
+                    .is_ok_and(|journal| journal.created(removed))
+        })
+        .collect())
 }
 
 // Configured roots may intentionally be siblings (../worktrees). Resolve
@@ -14974,20 +14979,19 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             created_at_unix_ms: created_at,
             updated_at_unix_ms: created_at,
         };
-        // Recreating a worktree deleted without Git, where it was, is the user
-        // asking to replace it, so the creation that made it no longer holds
-        // its identity, as it would not had the app deleted it.
-        if request.replaces_missing
+        // Recreating a missing worktree takes over its identity only once
+        // the replacement operation can be recorded.
+        let admission = if journal.request.replaces_missing
             && let Some(removed) =
-                missing_registration_at(&journal.common_dir, &request.destination)
-            && let Err(failures) = release_deleted_worktree_creations(store, &removed)
+                missing_registration_at(&journal.common_dir, &journal.request.destination)
         {
-            tracing::warn!(
-                ?failures,
-                "a missing worktree's creation could not be released"
-            );
-        }
-        if let Err(error) = store.begin_operation(&operation) {
+            applied_worktree_creations(store, &removed).and_then(|creations| {
+                store.begin_operation_replacing_worktree_creations(&operation, &creations)
+            })
+        } else {
+            store.begin_operation(&operation)
+        };
+        if let Err(error) = admission {
             emit(WorktreeProgressStage::Finished);
             let state = if error.to_string().contains("lease is occupied") {
                 WorktreeOperationState::LeaseConflict
@@ -16115,6 +16119,62 @@ mod worktree_journal_tests {
         assert!(fixture.request.replaces_missing);
         let report = fixture.run(&CancellationToken::new());
         assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        assert!(destination.join("tracked.txt").is_file());
+    }
+
+    #[test]
+    fn a_rejected_worktree_recreation_preserves_the_original_journal() {
+        let mut fixture = Fixture::new();
+        fixture.resolve(fixture.input("foo"));
+        let original = fixture.run(&CancellationToken::new());
+        assert_eq!(
+            original.state,
+            WorktreeOperationState::Created,
+            "{original:?}"
+        );
+        let destination = fixture.request.destination.clone();
+        fs::remove_dir_all(&destination).unwrap();
+
+        fixture.resolve(fixture.input("bar"));
+        fixture.prepare();
+        let another_operation = fixture.request.operation_id;
+
+        let mut recreate = fixture.input("foo");
+        recreate.destination = destination.display().to_string();
+        fixture.resolve(recreate);
+        assert!(fixture.request.replaces_missing);
+        let replacement_id = fixture.request.operation_id;
+
+        fixture.request.operation_id = another_operation;
+        let rejected = fixture.run(&CancellationToken::new());
+        assert_eq!(
+            rejected.state,
+            WorktreeOperationState::JournalWriteFailed,
+            "{rejected:?}"
+        );
+        assert!(fixture.holds(original.operation_id));
+        assert!(fixture.holds(another_operation));
+        assert!(!destination.exists());
+
+        fixture.request.operation_id = original.operation_id;
+        let replay = fixture.run(&CancellationToken::new());
+        assert_eq!(
+            replay.state,
+            WorktreeOperationState::LeaseConflict,
+            "{replay:?}"
+        );
+        assert!(fixture.holds(original.operation_id));
+        assert!(!destination.exists());
+
+        fixture.request.operation_id = replacement_id;
+        let recreated = fixture.run(&CancellationToken::new());
+        assert_eq!(
+            recreated.state,
+            WorktreeOperationState::Created,
+            "{recreated:?}"
+        );
+        assert!(!fixture.holds(original.operation_id));
+        assert!(fixture.holds(another_operation));
         assert!(destination.join("tracked.txt").is_file());
     }
 
