@@ -961,17 +961,19 @@ class Rehearsal:
             return None
         return rows
 
-    def verify_untitled_chat(self, entry):
-        # A finished first prompt can assign a title. Capture the initial row
-        # while seeding this chat, before other providers have to settle.
+    def verify_untitled_chat(self, entry, channel_id):
+        # The provider is held before initialization while this row is read.
+        # A first prompt can title the channel while its run is still working.
         agent_id = entry['response'].get('data',{}).get('agent',{}).get('id')
         deadline = time.monotonic()+30
-        while agent_id and time.monotonic()<deadline:
+        while agent_id and channel_id and time.monotonic()<deadline:
             matches = [row for row in self.session_rows() or [] if row.get('agent')==agent_id]
             if matches:
-                if len(matches)==1 and matches[0].get('id') and not matches[0].get('title'):
+                if (len(matches)==1 and matches[0].get('channel')==channel_id
+                        and matches[0].get('title') in (None,'')):
                     entry['untitled_chat'] = matches[0]
                     return
+                entry['untitled_observed'] = matches
                 break
             time.sleep(.1)
         self.errors.append(f'{entry["state"]}: did not verify an untitled conversation')
@@ -2146,13 +2148,21 @@ class Rehearsal:
                 ended_chat = seed('ended-provider-chat', ['agent','spawn','--provider','codex','--surface','chat','--name','codex-ended',
                                                          '--channel',ended_channel['response']['data']['channel']['id'],
                                                          'Provider ends after this turn'], 'alpha')
-        for index in range(args.untitled):
-            # Empty channel title is the product's actual untitled state.
-            channel = seed(f'untitled-channel-{index+1}', ['channel','spawn','--repository',beta])
-            channel_id = channel['response'].get('data',{}).get('channel',{}).get('id')
-            placement = ['--channel',channel_id] if channel_id else []
-            chat = seed(f'untitled-chat-{index+1}', ['agent','spawn','--provider','claude','--surface','chat',*placement,f'Untitled conversation {index+1}'], 'beta', wait=False)
-            self.verify_untitled_chat(chat)
+        if args.untitled:
+            gate = self.root/'home/.claude/fixture-hold-start-in'
+            marker = gate.open('x')
+            try:
+                with marker:
+                    marker.write(str(Path(beta).resolve())+'\n')
+                for index in range(args.untitled):
+                    # Start in an empty channel and observe it before the prompt names it.
+                    channel = seed(f'untitled-channel-{index+1}', ['channel','spawn','--repository',beta])
+                    channel_id = channel['response'].get('data',{}).get('channel',{}).get('id')
+                    placement = ['--channel',channel_id] if channel_id else []
+                    chat = seed(f'untitled-chat-{index+1}', ['agent','spawn','--provider','claude','--surface','chat',*placement,f'Untitled conversation {index+1}'], 'beta', wait=False)
+                    self.verify_untitled_chat(chat,channel_id)
+            finally:
+                gate.unlink(missing_ok=True)
         seed('shell', ['terminal','spawn','--cwd',alpha])
         if not args.no_child:
             seed('long-lived-child', ['terminal','spawn','--cwd',alpha,'--','bash','-c',
@@ -2236,6 +2246,11 @@ class Rehearsal:
                 entry['verified_chats'] = [row for row in sessions if row['id']==chat_id]
                 if not entry['verified_agents']:
                     self.errors.append(f'{entry["state"]}: agent absent from OLD inventory')
+                if (untitled := entry.get('untitled_chat')) and not any(
+                        row['id']==untitled['id'] and row.get('state')!='exited'
+                        and row.get('run_state') in ('accepted','running','waiting','succeeded')
+                        for row in entry['verified_chats']):
+                    self.errors.append(f'{entry["state"]}: exact conversation did not survive release of the startup gate')
                 if entry['state'] in ('no-provider-init','provider-exits-mid-turn'):
                     _, entry['verified_status'] = self.cli('agent','status',agent_id,check=False)
             if terminal_id:
