@@ -2713,7 +2713,11 @@ fn finish_worker(
             .push_str("\nStill running; attachment could not be checked:\n");
         job.message.push_str(&unchecked.join("\n"));
     }
-    job.in_flight = survivors.in_flight_outcomes(unattached_after_update);
+    #[cfg(target_os = "linux")]
+    let unattached = || survivors.ready_unattached();
+    #[cfg(not(target_os = "linux"))]
+    let unattached = unattached_after_update;
+    job.in_flight = survivors.in_flight_outcomes(unattached);
     if let Err(error) = write_job(state, job) {
         if result.is_ok() {
             return Err(error);
@@ -2754,18 +2758,22 @@ fn completion_message(
 /// What the serving daemon recorded of the conversations its restore could
 /// not reattach. A record that can't be read reports none: the fates it
 /// would refine are still the reviewed ones.
-fn unattached_after_update() -> Vec<crate::upgrade::handoff::UnattachedSummary> {
-    match crate::upgrade::handoff::Store::existing() {
-        Ok(Some(store)) => store.unattached().unwrap_or_else(|error| {
-            eprintln!("Could not read the conversations the update could not reattach: {error}");
-            Vec::new()
-        }),
-        Ok(None) => Vec::new(),
-        Err(error) => {
-            eprintln!("Could not read the conversations the update could not reattach: {error}");
-            Vec::new()
-        }
-    }
+fn unattached_after_update(
+    #[cfg(target_os = "linux")] source: &crate::model::HostSessionProof,
+) -> Vec<crate::upgrade::handoff::UnattachedSummary> {
+    let read = || {
+        let Some(store) = crate::upgrade::handoff::Store::existing()? else {
+            return Ok(Vec::new());
+        };
+        #[cfg(target_os = "linux")]
+        return store.unattached_from(source);
+        #[cfg(not(target_os = "linux"))]
+        store.unattached()
+    };
+    read().unwrap_or_else(|error| {
+        eprintln!("Could not read the conversations the update could not reattach: {error}");
+        Vec::new()
+    })
 }
 
 fn perform_update(
@@ -3026,7 +3034,15 @@ fn perform_update(
         )?;
         #[cfg(target_os = "linux")]
         if handoff.is_some() {
-            linux_handoff::arm(state, job, &target_daemon, &recovery, &guard, None)?;
+            linux_handoff::arm(
+                state,
+                job,
+                &target_daemon,
+                &recovery,
+                &guard,
+                None,
+                survivors,
+            )?;
         }
         run_installer(
             installation,
@@ -3660,6 +3676,8 @@ fn finish_handoff(
     // one permitted start after shutdown has already been requested.
     let mut recording_errors = Vec::new();
     let mut verified = probe_recovery(census, &target, state, &job.id, &mut recording_errors)?;
+    #[cfg(target_os = "linux")]
+    survivors.observe_restored_work(&verified);
     if !needed
         && census.source.is_none()
         && let Ok(absence) = census.verify_absence()
@@ -3819,6 +3837,8 @@ fn finish_handoff(
             crate::install_guard::daemon_start_timeout()?,
         );
         verified = probe_recovery(census, &target, state, &job.id, &mut recording_errors)?;
+        #[cfg(target_os = "linux")]
+        survivors.observe_restored_work(&verified);
         recording_errors.extend(recorded.err().map(|e| e.to_string()));
         recording_errors.extend(verified.save(&outcome_path).err().map(|e| e.to_string()));
         if !verified.usable() {

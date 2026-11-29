@@ -1,5 +1,8 @@
 //! Finish the update accepted by the replacement daemon in the user's launch context.
-use super::*;
+use super::{
+    floor::{RecordedWork, WorkRestore},
+    *,
+};
 use crate::{
     daemon::holder_registry::Process,
     descriptor_frame::{FrameByteOrder, receive_json_with_fds_until, send_json_with_fds_until},
@@ -36,6 +39,17 @@ struct Handoff {
 struct Acceptance {
     proof: HostSessionProof,
     process: Process,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConversationWork<Entries> {
+    handoff_digest: String,
+    entries: Entries,
+}
+
+fn work_artifact(job: &str) -> String {
+    format!("{job}.linux-handoff-work.json")
 }
 
 fn artifact(job: &str) -> String {
@@ -118,6 +132,93 @@ impl Handoff {
         Ok(census)
     }
 
+    fn work_scope(&self) -> Result<String, UpdateError> {
+        // These fields are fixed before the finisher is spawned, so disk
+        // persistence cannot consume its existing frame receive deadline.
+        Ok(request_digest(&serde_json::to_vec(&(
+            &self.job,
+            &self.worker,
+            &self.request_digest,
+            &self.census_digest,
+            &self.source,
+            &self.checkpoint_digest,
+            self.checkpoint_phase,
+            &self.target,
+            &self.build,
+        ))?))
+    }
+
+    fn save_work(&self, state: &Path, work: &[RecordedWork]) -> Result<[u8; 32], UpdateError> {
+        let saved = serde_json::value::to_raw_value(&ConversationWork {
+            handoff_digest: self.work_scope()?,
+            entries: work,
+        })?;
+        if saved.get().len() as u64 >= JOB_STATE_LIMIT {
+            return Err(invalid(
+                "The update conversation report exceeds its size limit",
+            ));
+        }
+        write_state_file(state, &work_artifact(&self.job), &saved)?;
+        Ok(work_digest(saved.get().as_bytes()))
+    }
+
+    fn read_work(
+        &self,
+        state: &Path,
+        expected: [u8; 32],
+    ) -> Result<Vec<RecordedWork>, UpdateError> {
+        let bytes = read_private(&state.join(work_artifact(&self.job)), JOB_STATE_LIMIT)?;
+        let bytes = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+        if work_digest(bytes) != expected {
+            return Err(invalid("The original worker's conversation report changed"));
+        }
+        let saved: ConversationWork<Vec<RecordedWork>> = serde_json::from_slice(bytes)?;
+        if saved.handoff_digest != self.work_scope()? {
+            return Err(invalid(
+                "The conversation report belongs to a different handoff",
+            ));
+        }
+        Ok(saved.entries)
+    }
+
+    fn original_work(
+        &self,
+        state: &Path,
+        expected: Option<[u8; 32]>,
+    ) -> Result<Vec<RecordedWork>, UpdateError> {
+        if let Some(expected) = expected {
+            return self.read_work(state, expected);
+        }
+        // A previous worker can hand off a checkpoint without this report.
+        // Its acknowledged census can supply what was underway, but not the
+        // worker's actions or the reviewed dispositions.
+        let Some(store) = crate::upgrade::handoff::Store::existing().map_err(invalid)? else {
+            return Ok(Vec::new());
+        };
+        let Some(census) = crate::upgrade::recovery::acknowledged_conversation_census(
+            &store.path,
+            &self.checkpoint_digest,
+            &self.source,
+            &self.job,
+            &self.request_digest,
+        )
+        .map_err(invalid)?
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(census
+            .in_flight
+            .iter()
+            .filter_map(|work| {
+                let saved = census
+                    .snapshots
+                    .iter()
+                    .find(|saved| saved.source.id == work.id)?;
+                Some(RecordedWork::from_capture(work, saved))
+            })
+            .collect())
+    }
+
     fn accepted_from(&self, mut retained: Handoff) -> Result<Option<Acceptance>, UpdateError> {
         let accepted = retained.accepted.take();
         if retained != *self {
@@ -135,6 +236,7 @@ pub(super) fn arm(
     recovery: &recovery::Context,
     guard: &UiUpdateGuard,
     local_stamp: Option<&installed::Stamp>,
+    survivors: &floor::Survivors,
 ) -> Result<(), UpdateError> {
     let Some(census) = &recovery.census else {
         return Ok(());
@@ -169,7 +271,13 @@ pub(super) fn arm(
         restore_policy: guard.restore_policy(),
         accepted: None,
     };
-    match start_finisher(&layout.version_root.join("bin/cagents"), handoff) {
+    let work = survivors.recorded_work();
+    match start_finisher(
+        &layout.version_root.join("bin/cagents"),
+        handoff,
+        state,
+        &work,
+    ) {
         Ok(armed) => write_state_file(state, &artifact(&job.id), &armed),
         Err(error) => {
             // An earlier target can still complete through the original worker.
@@ -181,11 +289,30 @@ pub(super) fn arm(
 
 const PLAN_TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn start_finisher(cli: &Path, mut approved: Handoff) -> Result<Handoff, UpdateError> {
+fn work_digest(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn receive_work_digest(channel: &mut UnixStream) -> io::Result<Option<[u8; 32]>> {
+    let mut digest = [0; 32];
+    if channel.read(&mut digest[..1])? == 0 {
+        return Ok(None);
+    }
+    channel.read_exact(&mut digest[1..])?;
+    Ok(Some(digest))
+}
+
+fn start_finisher(
+    cli: &Path,
+    mut approved: Handoff,
+    state: &Path,
+    work: &[RecordedWork],
+) -> Result<Handoff, UpdateError> {
     // Use the worker's login and display context for the same inventory and
     // window startup calls it makes normally. Daemon children are hosted peers.
     let (mut coordinator, receiver) = UnixStream::pair()?;
     coordinator.set_read_timeout(Some(PLAN_TRANSFER_TIMEOUT))?;
+    coordinator.set_write_timeout(Some(PLAN_TRANSFER_TIMEOUT))?;
     if unsafe { libc::fcntl(WORKER_LOCK_FD, libc::F_GETFD) } == -1 {
         return Err(io::Error::last_os_error().into());
     }
@@ -201,6 +328,9 @@ fn start_finisher(cli: &Path, mut approved: Handoff) -> Result<Handoff, UpdateEr
     // SAFETY: the new process can keep the launcher's output and private
     // channel. The worker and launch fences must settle independently of it.
     unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
+    let work_digest = approved.save_work(state, work).map_err(|error| {
+        eprintln!("Could not save the update conversation report: {error}");
+    });
     let mut child = command.spawn()?;
     drop(command);
     let finisher = Process::read(child.id() as i32);
@@ -218,6 +348,12 @@ fn start_finisher(cli: &Path, mut approved: Handoff) -> Result<Handoff, UpdateEr
         FrameByteOrder::LittleEndian,
     )
     .map_err(invalid)?;
+    // The original frame and acknowledgement still work with older builds.
+    // Older finishers ignore the digest. Older workers close after the ACK.
+    if let Ok(digest) = work_digest {
+        coordinator.write_all(&digest)?;
+    }
+    coordinator.shutdown(std::net::Shutdown::Write)?;
     let mut ready = [0];
     coordinator.read_exact(&mut ready)?;
     if ready != [1] {
@@ -360,17 +496,27 @@ pub fn run_finisher() -> Result<(), UpdateError> {
     // fresh description and must never keep the worker's flock alive itself.
     drop(worker);
     channel.write_all(&[1])?;
+    let work = (|| {
+        channel.set_read_timeout(Some(PLAN_TRANSFER_TIMEOUT))?;
+        let expected = receive_work_digest(&mut channel)?;
+        approved.original_work(&state, expected)
+    })()
+    .unwrap_or_else(|error| {
+        eprintln!("Could not read the update conversation report: {error}");
+        Vec::new()
+    });
     drop(channel);
     let _worker = crate::instance::owned_file_lock(open_worker_lock(&state)?, libc::LOCK_EX)?;
-    finish_under_lease(&layout, &state, &approved)
+    finish_under_lease(&layout, &state, &approved, &work)
 }
 
 fn finish_under_lease(
     layout: &InstallLayout,
     state: &Path,
     approved: &Handoff,
+    work: &[RecordedWork],
 ) -> Result<(), UpdateError> {
-    let Some(mut job) = read_job(state)? else {
+    let Some(job) = read_job(state)? else {
         return Ok(());
     };
     if job.phase != UpdatePhase::Installing
@@ -387,8 +533,24 @@ fn finish_under_lease(
     let Some(retained) = Handoff::read(state, &job)? else {
         return Ok(());
     };
+    settle_accepted_job(state, job, approved, retained, work, |job, accepted| {
+        finish_windows(layout, state, job, approved, accepted, guard, work)
+    })
+}
+
+fn settle_accepted_job(
+    state: &Path,
+    mut job: UpdateJob,
+    approved: &Handoff,
+    retained: Handoff,
+    work: &[RecordedWork],
+    finish: impl FnOnce(&mut UpdateJob, &Acceptance) -> Result<Completion, UpdateError>,
+) -> Result<(), UpdateError> {
     let result = match approved.accepted_from(retained) {
-        Ok(Some(accepted)) => finish_windows(layout, state, &job, approved, &accepted, guard),
+        Ok(Some(accepted)) => {
+            job.in_flight = work.iter().map(|record| record.outcome.clone()).collect();
+            finish(&mut job, &accepted)
+        }
         Ok(None) => return Ok(()),
         Err(error) => Err(error),
     };
@@ -408,10 +570,11 @@ fn finish_under_lease(
 fn finish_windows(
     layout: &InstallLayout,
     state: &Path,
-    job: &UpdateJob,
+    job: &mut UpdateJob,
     handoff: &Handoff,
     accepted: &Acceptance,
     mut guard: UiUpdateGuard,
+    work: &[RecordedWork],
 ) -> Result<Completion, UpdateError> {
     let serving = &accepted.proof;
     let verify_target = || {
@@ -444,7 +607,7 @@ fn finish_windows(
         crate::install_guard::daemon_start_timeout()?,
     )?;
     verify_target()?;
-    if handoff.checkpoint_phase == Phase::Prepared {
+    let prepared = if handoff.checkpoint_phase == Phase::Prepared {
         let store = crate::upgrade::handoff::Store::existing()
             .map_err(invalid)?
             .ok_or_else(|| invalid("The approved Prepared recovery is missing"))?;
@@ -454,16 +617,21 @@ fn finish_windows(
             &handoff.source,
         )
         .map_err(invalid)?;
-        if !recovered.is_some_and(|record| {
-            record.job == handoff.job
-                && record.witness.checkpoint_hash == handoff.checkpoint_digest
-                && record.windows == handoff.windows
-        }) {
-            return Err(invalid(
-                "The successor did not settle the approved Prepared recovery",
-            ));
-        }
-    }
+        Some(
+            recovered
+                .filter(|record| {
+                    record.job == handoff.job
+                        && record.witness.checkpoint_hash == handoff.checkpoint_digest
+                        && record.windows == handoff.windows
+                        && record.witness.successor == *serving
+                })
+                .ok_or_else(|| {
+                    invalid("The successor did not settle the approved Prepared recovery")
+                })?,
+        )
+    } else {
+        None
+    };
     let verify_inventory = || {
         let receipt = census.verify(source::BusyPatience::for_one_run())?;
         if !receipt.verifies_replacement(&handoff.source, serving) {
@@ -471,10 +639,43 @@ fn finish_windows(
         }
         Ok(receipt)
     };
-    match verify_inventory() {
-        Err(_) if census.replay_interrupted_retirement() => verify_inventory()?,
-        result => result?,
+    let receipt = match verify_inventory() {
+        Err(_) if census.replay_interrupted_retirement() => verify_inventory(),
+        result => result,
     };
+    // A Ready successor can prove individual outcomes even if the complete
+    // inventory fails verification or a window later fails to reopen.
+    if !work.is_empty() {
+        let unattached;
+        let adopted;
+        let (unattached, paused, adopted) = if let Some(record) = &prepared {
+            adopted = record
+                .witness
+                .adopted_chats
+                .iter()
+                .map(|chat| chat.id)
+                .collect::<Vec<_>>();
+            (&[][..], record.paused_chats.as_slice(), adopted.as_slice())
+        } else {
+            unattached = unattached_after_update(&handoff.source);
+            let paused = match receipt.as_ref().map(|receipt| &receipt.outcome) {
+                Ok(recovery::Outcome::Usable { paused_chats, .. }) => paused_chats.as_slice(),
+                _ => &[],
+            };
+            (unattached.as_slice(), paused, &[][..])
+        };
+        record_restored_work(
+            job,
+            work,
+            &WorkRestore::Successor {
+                inventory_verified: receipt.is_ok(),
+                unattached,
+                paused,
+                adopted,
+            },
+        );
+    }
+    receipt?;
 
     guard.set_restore_policy(handoff.restore_policy);
     let ui = layout.version_root.join("bin/cagents-ui");
@@ -494,6 +695,10 @@ fn finish_windows(
         handoff: super::Handoff::Served,
         pane_notes,
     })
+}
+
+fn record_restored_work(job: &mut UpdateJob, work: &[RecordedWork], restore: &WorkRestore<'_>) {
+    job.in_flight = work.iter().map(|record| record.settle(restore)).collect();
 }
 
 #[cfg(all(test, feature = "host"))]
@@ -580,15 +785,44 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_completed_job_never_reopens_its_slots_again() {
+    fn a_finisher_completed_ready_job_reports_a_verified_restart_and_never_reopens_again() {
+        use in_flight::Fate;
         let state = tempfile::tempdir().unwrap();
         let worker = Process::read(std::process::id() as i32).unwrap();
-        let (mut job, handoff) = saved_handoff(state.path(), worker);
-        write_state_file(state.path(), &artifact(&job.id), &handoff).unwrap();
+        let (job, mut approved) = saved_handoff(state.path(), worker);
+        write_state_file(state.path(), &artifact(&job.id), &approved).unwrap();
         assert!(pending(state.path(), &job).unwrap());
-        job.phase = UpdatePhase::Complete;
-        assert!(!pending(state.path(), &job).unwrap());
-        assert!(Handoff::read(state.path(), &job).unwrap().is_none());
+        let retained = Handoff::read(state.path(), &job).unwrap().unwrap();
+        approved.accepted = None;
+        let chat = conversation(&approved.source);
+        let work = [worker_observation(
+            &chat,
+            Some(impact::Disposition::Resumes),
+            Fate::Unknown,
+        )];
+        settle_accepted_job(state.path(), job, &approved, retained, &work, |job, _| {
+            record_restored_work(
+                job,
+                &work,
+                &WorkRestore::Successor {
+                    inventory_verified: true,
+                    unattached: &[],
+                    paused: &[],
+                    adopted: &[],
+                },
+            );
+            Ok(Completion {
+                handoff: super::super::Handoff::Served,
+                pane_notes: None,
+            })
+        })
+        .unwrap();
+        let settled = read_job(state.path()).unwrap().unwrap();
+        assert_eq!(settled.phase, UpdatePhase::Complete);
+        assert_eq!(settled.in_flight[0].fate, Fate::Restarted);
+        assert!(settled.in_flight[0].resumable());
+        assert!(!pending(state.path(), &settled).unwrap());
+        assert!(Handoff::read(state.path(), &settled).unwrap().is_none());
     }
 
     #[test]
@@ -666,6 +900,294 @@ mod tests {
         let mut changed = Handoff::read(state.path(), &job).unwrap().unwrap();
         changed.windows.push("unapproved".into());
         assert!(approved.accepted_from(changed).is_err());
+    }
+
+    fn conversation(owner: &HostSessionProof) -> crate::chat::Session {
+        let id = crate::model::TerminalId::new();
+        crate::chat::Session {
+            id,
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: "/repo".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some(uuid::Uuid::new_v4().to_string()),
+                draft_model: None,
+            },
+            proof: Some(owner.clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        }
+    }
+
+    fn worker_observation(
+        chat: &crate::chat::Session,
+        disposition: Option<impact::Disposition>,
+        fate: in_flight::Fate,
+    ) -> RecordedWork {
+        serde_json::from_value(serde_json::json!({
+            "outcome": {
+                "id": chat.id,
+                "turn": true,
+                "label": "Reviewed label",
+                "resume_point": {
+                    "provider": chat.launch.provider,
+                    "session": chat.launch.session_id,
+                    "turn": uuid::Uuid::new_v4(),
+                },
+                "fate": fate,
+            },
+            "disposition": disposition,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_lost_ready_worker_reports_a_verified_detachment_and_ignores_older_unattached_work() {
+        use crate::upgrade::handoff::{Chat, Store, UnattachedChat};
+        use in_flight::Fate;
+        let state = tempfile::tempdir().unwrap();
+        let worker = Process::read(std::process::id() as i32).unwrap();
+        let (job, mut approved) = saved_handoff(state.path(), worker);
+        let acceptance = approved.accepted.take().unwrap();
+        let restarted = conversation(&approved.source);
+        let detached = conversation(&approved.source);
+        let mut stale = restarted.clone();
+        stale.proof = Some(proof("an earlier source"));
+        let entry = |source: crate::chat::Session| {
+            UnattachedChat::new(
+                Chat {
+                    launch: source.launch.clone(),
+                    source,
+                    previous_sources: Vec::new(),
+                },
+                "refused".into(),
+            )
+        };
+        let store = Store::open(state.path()).unwrap();
+        store
+            .record_unattached(&[entry(stale), entry(detached.clone())], &[])
+            .unwrap();
+        let work = [
+            worker_observation(
+                &restarted,
+                Some(impact::Disposition::Resumes),
+                Fate::Unknown,
+            ),
+            worker_observation(
+                &detached,
+                Some(impact::Disposition::Continues),
+                Fate::Unknown,
+            ),
+        ];
+        let digest = approved.save_work(state.path(), &work).unwrap();
+        let work = approved.read_work(state.path(), digest).unwrap();
+        approved.accepted = Some(acceptance);
+        write_state_file(state.path(), &artifact(&job.id), &approved).unwrap();
+        approved.accepted = None;
+        let retained = Handoff::read(state.path(), &job).unwrap().unwrap();
+
+        settle_accepted_job(
+            state.path(),
+            job,
+            &approved,
+            retained,
+            &work,
+            |job, accepted| {
+                let unattached = store.unattached_from(&approved.source).unwrap();
+                assert_eq!(unattached.len(), 1);
+                assert_eq!(unattached[0].id, detached.id);
+                assert_eq!(accepted.proof, proof("successor"));
+                record_restored_work(
+                    job,
+                    &work,
+                    &WorkRestore::Successor {
+                        inventory_verified: false,
+                        unattached: &unattached,
+                        paused: &[],
+                        adopted: &[],
+                    },
+                );
+                Err(invalid(
+                    "The detached conversation is absent from the verified inventory",
+                ))
+            },
+        )
+        .unwrap_err();
+        let settled = read_job(state.path()).unwrap().unwrap();
+        assert_eq!(settled.phase, UpdatePhase::Failed);
+        assert_eq!(settled.in_flight[0].fate, Fate::Unknown);
+        assert_eq!(settled.in_flight[0].label, "Reviewed label");
+        assert!(
+            settled.in_flight[0]
+                .resume_point
+                .as_ref()
+                .unwrap()
+                .matches_launch(&restarted.launch)
+        );
+        assert_eq!(settled.in_flight[1].fate, Fate::Detached);
+        assert!(!settled.in_flight[1].resumable());
+    }
+
+    #[test]
+    fn a_lost_prepared_worker_distinguishes_prior_interruptions_from_other_paused_work() {
+        use in_flight::Fate;
+        let state = tempfile::tempdir().unwrap();
+        let worker = Process::read(std::process::id() as i32).unwrap();
+        let (job, mut approved) = saved_handoff(state.path(), worker);
+        approved.checkpoint_phase = Phase::Prepared;
+        let acceptance = approved.accepted.take().unwrap();
+        let interrupted = conversation(&approved.source);
+        let mut paused = conversation(&approved.source);
+        paused.launch.session_id = None;
+        let adopted = conversation(&approved.source);
+        let unknown = conversation(&approved.source);
+        let work = [
+            worker_observation(
+                &interrupted,
+                Some(impact::Disposition::Continues),
+                Fate::Interrupted,
+            ),
+            RecordedWork::from_capture(
+                &in_flight::InFlight {
+                    id: paused.id,
+                    turn: true,
+                    ..Default::default()
+                },
+                &crate::upgrade::floor::StoppedSnapshot {
+                    source: paused.clone(),
+                    snapshot: Default::default(),
+                    limitation: None,
+                },
+            ),
+            worker_observation(&adopted, None, Fate::Unknown),
+            worker_observation(&unknown, None, Fate::Unknown),
+        ];
+        let digest = approved.save_work(state.path(), &work).unwrap();
+        let work = approved.read_work(state.path(), digest).unwrap();
+        approved.accepted = Some(acceptance);
+        write_state_file(state.path(), &artifact(&job.id), &approved).unwrap();
+        approved.accepted = None;
+        let retained = Handoff::read(state.path(), &job).unwrap().unwrap();
+
+        let result = settle_accepted_job(
+            state.path(),
+            job,
+            &approved,
+            retained,
+            &work,
+            |job, accepted| {
+                assert_eq!(accepted.proof, proof("successor"));
+                record_restored_work(
+                    job,
+                    &work,
+                    &WorkRestore::Successor {
+                        inventory_verified: true,
+                        unattached: &[],
+                        paused: &[interrupted.id, paused.id],
+                        adopted: &[adopted.id],
+                    },
+                );
+                Err(invalid("A window failed to reopen"))
+            },
+        );
+        assert!(result.is_err());
+        let settled = read_job(state.path()).unwrap().unwrap();
+        assert_eq!(settled.phase, UpdatePhase::Failed);
+        assert_eq!(
+            settled
+                .in_flight
+                .iter()
+                .map(|outcome| outcome.fate)
+                .collect::<Vec<_>>(),
+            [
+                Fate::Interrupted,
+                Fate::Stopped,
+                Fate::Continued,
+                Fate::Unknown
+            ]
+        );
+        assert!(settled.in_flight[0].resumable());
+        assert!(!settled.in_flight[1].resumable());
+    }
+
+    #[test]
+    fn a_bound_captured_page_can_supply_the_confirmed_turn_for_an_older_worker() {
+        use crate::chat::{Item, ItemContent, Role, Snapshot};
+        let mut chat = conversation(&proof("original"));
+        let confirmed = chat.launch.session_id.take();
+        let mut saved = crate::upgrade::floor::StoppedSnapshot {
+            source: chat,
+            snapshot: Snapshot {
+                session_id: confirmed.clone(),
+                items: vec![std::sync::Arc::new(Item {
+                    id: format!("{}:0", uuid::Uuid::new_v4()),
+                    role: Role::User,
+                    content: ItemContent::Text {
+                        text: "Hello".into(),
+                        thinking: false,
+                        phase: Default::default(),
+                    },
+                    started_at: None,
+                    at: None,
+                })],
+                ..Default::default()
+            },
+            limitation: None,
+        };
+        let work = in_flight::InFlight {
+            id: saved.source.id,
+            turn: true,
+            ..Default::default()
+        };
+        let record = RecordedWork::from_capture(&work, &saved);
+        let launch = crate::chat::Launch {
+            session_id: confirmed,
+            ..saved.source.launch.clone()
+        };
+        assert!(record.outcome.resume_point.unwrap().matches_launch(&launch));
+        saved.source.launch.session_id = Some("another conversation".into());
+        let other = RecordedWork::from_capture(&work, &saved);
+        assert!(other.outcome.resume_unverified);
+        assert!(other.outcome.resume_point.is_none());
+    }
+
+    #[test]
+    fn the_report_digest_is_optional_for_an_older_worker() {
+        let (worker, mut finisher) = UnixStream::pair().unwrap();
+        drop(worker);
+        assert_eq!(receive_work_digest(&mut finisher).unwrap(), None);
+
+        let (mut worker, mut finisher) = UnixStream::pair().unwrap();
+        let digest = work_digest(b"the worker report");
+        worker.write_all(&digest).unwrap();
+        worker.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(receive_work_digest(&mut finisher).unwrap(), Some(digest));
+
+        let (mut worker, mut finisher) = UnixStream::pair().unwrap();
+        worker.write_all(&digest[..12]).unwrap();
+        drop(worker);
+        assert!(receive_work_digest(&mut finisher).is_err());
+    }
+
+    #[test]
+    fn a_conversation_report_cannot_be_reused_for_another_checkpoint() {
+        let state = tempfile::tempdir().unwrap();
+        let worker = Process::read(std::process::id() as i32).unwrap();
+        let (_, mut approved) = saved_handoff(state.path(), worker);
+        approved.accepted = None;
+        let digest = approved.save_work(state.path(), &[]).unwrap();
+        assert!(approved.read_work(state.path(), digest).unwrap().is_empty());
+        approved.checkpoint_digest = "b".repeat(64);
+        assert!(approved.read_work(state.path(), digest).is_err());
+        approved.checkpoint_digest = "a".repeat(64);
+        fs::write(state.path().join(work_artifact(&approved.job)), b"changed").unwrap();
+        assert!(approved.read_work(state.path(), digest).is_err());
     }
 
     #[test]

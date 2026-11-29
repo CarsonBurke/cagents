@@ -273,6 +273,7 @@ mod tests {
             refusal: None,
             in_flight: vec![Outcome {
                 resume_point: None,
+                resume_unverified: false,
                 work,
                 resume: ResumeData::default(),
                 label: String::new(),

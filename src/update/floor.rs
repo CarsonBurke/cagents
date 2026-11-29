@@ -1,8 +1,10 @@
 //! Candidate-owned fallback for source daemons that cannot checkpoint work.
 use super::floor_display::{StopList, chat_item_with_state, terminal_item};
+use super::in_flight::{Fate, InFlight, Outcome, ResumePoint};
 use super::*;
 use crate::model::TerminalId;
 use crate::terminal_ipc::{ShutdownCapability, ShutdownOutcome, TerminalDescriptor};
+use crate::upgrade::handoff::{UnattachedDisposition, UnattachedSummary};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The command that runs this job's update from a terminal, where stopping
@@ -433,9 +435,7 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
             let work = self.survivors.observe_in_flight(chat, &snapshot);
             if !work.is_empty() {
                 self.resume_census.observe(&work, &snapshot);
-                if let Some(point) =
-                    super::in_flight::ResumePoint::capture(chat.launch.provider, &snapshot)
-                {
+                if let Some(point) = update_resume_point(&chat.launch, &snapshot) {
                     resume_points.insert(chat.id, point);
                 }
                 in_flight.push(work);
@@ -597,8 +597,7 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
         // Review can stay open across new turns. Use the transcript the
         // actual close acknowledged for this conversation.
         self.survivors.resume_points.remove(&chat.id);
-        if let Some(point) = super::in_flight::ResumePoint::capture(chat.launch.provider, &snapshot)
-        {
+        if let Some(point) = update_resume_point(&chat.launch, &snapshot) {
             self.survivors.resume_points.insert(chat.id, point);
         }
         if chat.launch.session_id.is_some() && self.resume_census.contains(chat.id) {
@@ -1382,6 +1381,8 @@ pub(super) struct Survivors {
     recovery_capture_error: Option<String>,
     receipt: Option<crate::upgrade::recovery::Receipt>,
     recovery_outcome: Option<crate::upgrade::recovery::RecoveryOutcome>,
+    #[cfg(target_os = "linux")]
+    ready_unattached: Option<Vec<UnattachedSummary>>,
     verified_paused_history: BTreeSet<TerminalId>,
     successor_target: Option<PathBuf>,
     interrupted: BTreeMap<(impact::SessionKind, TerminalId), InterruptedTurn>,
@@ -1401,6 +1402,114 @@ pub(super) struct Survivors {
     capture_dispositions: BTreeMap<TerminalId, impact::Disposition>,
     /// The confirmed successor serves and has finished its restore.
     successor_serving: bool,
+}
+
+fn update_resume_point(
+    launch: &crate::chat::Launch,
+    snapshot: &crate::chat::Snapshot,
+) -> Option<ResumePoint> {
+    let point = ResumePoint::capture(launch.provider, snapshot)?;
+    if cfg!(target_os = "linux")
+        && (snapshot
+            .session_id
+            .as_ref()
+            .is_none_or(|id| id.trim().is_empty() || id.len() > 1024)
+            || launch.session_id.is_some() && !point.matches_launch(launch))
+    {
+        return None;
+    }
+    Some(point)
+}
+
+/// The worker's observations and completed actions, before the successor
+/// restores any conversations. This has no startup or provider authority.
+#[derive(Serialize, Deserialize)]
+pub(super) struct RecordedWork {
+    pub(super) outcome: Outcome,
+    disposition: Option<impact::Disposition>,
+}
+
+pub(super) enum WorkRestore<'a> {
+    Original,
+    Unverified,
+    Successor {
+        inventory_verified: bool,
+        unattached: &'a [UnattachedSummary],
+        paused: &'a [TerminalId],
+        adopted: &'a [TerminalId],
+    },
+}
+
+impl RecordedWork {
+    #[cfg(target_os = "linux")]
+    pub(super) fn from_capture(
+        work: &InFlight,
+        saved: &crate::upgrade::floor::StoppedSnapshot,
+    ) -> Self {
+        let resume_point = update_resume_point(&saved.source.launch, &saved.snapshot);
+        Self {
+            outcome: Outcome {
+                work: work.clone(),
+                resume: Default::default(),
+                resume_unverified: resume_point.is_none(),
+                resume_point,
+                label: String::new(),
+                fate: Fate::Unknown,
+            },
+            disposition: None,
+        }
+    }
+
+    pub(super) fn settle(&self, restore: &WorkRestore<'_>) -> Outcome {
+        let mut outcome = self.outcome.clone();
+        if outcome.fate != Fate::Unknown {
+            return outcome;
+        }
+        let id = outcome.work.id;
+        outcome.fate = match restore {
+            WorkRestore::Original => Fate::Continued,
+            WorkRestore::Unverified => {
+                if cfg!(target_os = "linux") {
+                    outcome.resume_unverified = true;
+                }
+                match self.disposition {
+                    Some(impact::Disposition::Resumes | impact::Disposition::ResumePicker) => {
+                        Fate::Stopped
+                    }
+                    _ => Fate::Unknown,
+                }
+            }
+            WorkRestore::Successor {
+                inventory_verified,
+                unattached,
+                paused,
+                adopted,
+            } => {
+                if let Some(conversation) =
+                    unattached.iter().find(|conversation| conversation.id == id)
+                {
+                    match conversation.disposition {
+                        UnattachedDisposition::Stopped => Fate::Stopped,
+                        UnattachedDisposition::Retained => Fate::Detached,
+                    }
+                } else if paused.contains(&id) {
+                    Fate::Stopped
+                } else if adopted.contains(&id) {
+                    Fate::Continued
+                } else if *inventory_verified {
+                    match self.disposition {
+                        Some(impact::Disposition::Continues) => Fate::Continued,
+                        Some(impact::Disposition::Resumes) => Fate::Restarted,
+                        Some(impact::Disposition::ResumePicker) => Fate::Stopped,
+                        _ => Fate::Unknown,
+                    }
+                } else {
+                    Fate::Unknown
+                }
+            }
+        };
+        outcome
+    }
 }
 
 struct PreparationEvidence {
@@ -1525,8 +1634,57 @@ impl Survivors {
             }
             self.recovery_outcome = Some(receipt.verify_successor(serving).map_err(invalid)?);
         }
+        #[cfg(target_os = "linux")]
+        if self.receipt.is_none() {
+            self.record_verified_pauses(&verified.outcome, |_| false);
+        }
         self.successor_serving = true;
         Ok(())
+    }
+
+    /// A Ready successor can prove individual outcomes when a different
+    /// conversation or terminal prevents the whole inventory from verifying.
+    #[cfg(target_os = "linux")]
+    pub(super) fn observe_restored_work(&mut self, verified: &recovery::Receipt) {
+        use crate::terminal_ipc::StartupState;
+        let Some(source) = self
+            .prepared_source
+            .as_ref()
+            .filter(|_| self.source_prepared && !self.in_flight.is_empty())
+            .map(|evidence| &evidence.daemon.capability.proof)
+        else {
+            return;
+        };
+        let serving = match &verified.outcome {
+            recovery::Outcome::Usable { serving, .. }
+            | recovery::Outcome::Unverified {
+                serving: Some(serving),
+                readiness: Some(StartupState::Ready),
+                ..
+            } if serving != source => serving,
+            _ => return,
+        };
+        let Some(target) = &self.successor_target else {
+            return;
+        };
+        let Ok(socket) = crate::terminal_ipc::daemon_socket_path() else {
+            return;
+        };
+        if source::Peer::confirm_serving(&socket, target, serving).is_err() {
+            return;
+        }
+        if let Some(receipt) = &self.receipt {
+            let Ok(outcome) = receipt.verify_successor(serving) else {
+                return;
+            };
+            self.recovery_outcome = Some(outcome);
+        } else {
+            if self.ready_unattached.is_none() {
+                self.ready_unattached = Some(unattached_after_update(source));
+            }
+            self.record_verified_pauses(&verified.outcome, |_| false);
+        }
+        self.successor_serving |= verified.usable();
     }
 
     pub(super) fn release_recovery_reservation(&mut self) {
@@ -1546,15 +1704,17 @@ impl Survivors {
             ..
         } = outcome
         {
-            self.verified_paused_history = paused_chats
+            let recovery = self.recovery_outcome.get_or_insert_with(Default::default);
+            if !cfg!(target_os = "linux") || !self.successor_serving {
+                recovery.paused_chats.clone_from(paused_chats);
+                recovery.paused_terminals.clone_from(paused_terminals);
+            }
+            self.verified_paused_history = recovery
+                .paused_chats
                 .iter()
                 .copied()
                 .filter(has_recorded_chat)
                 .collect();
-            self.recovery_outcome = Some(crate::upgrade::recovery::RecoveryOutcome {
-                paused_chats: paused_chats.clone(),
-                paused_terminals: paused_terminals.clone(),
-            });
         }
     }
 
@@ -1775,19 +1935,52 @@ impl Survivors {
         work
     }
 
-    /// What became of each conversation's work in flight, once the update
-    /// has finished or failed. `unattached` is what the serving daemon
-    /// recorded of the conversations its restore could not reattach, read
-    /// only when needed. Empty while nothing in flight was recorded, or no
-    /// provider was changed.
+    /// What became of each conversation's work once the update settled.
     pub(super) fn in_flight_outcomes(
         &self,
-        unattached: impl FnOnce() -> Vec<crate::upgrade::handoff::UnattachedSummary>,
-    ) -> Vec<super::in_flight::Outcome> {
-        use super::in_flight::{Fate, Outcome};
-        use crate::upgrade::handoff::UnattachedDisposition;
-        // An update that failed between settling its interruptions and taking
-        // the census still interrupted those turns.
+        unattached: impl FnOnce() -> Vec<UnattachedSummary>,
+    ) -> Vec<Outcome> {
+        let recorded = self.recorded_work();
+        if recorded.is_empty() {
+            return Vec::new();
+        }
+        #[cfg(target_os = "linux")]
+        let observed = self.ready_unattached.is_some() || self.recovery_outcome.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let observed = false;
+        let unrestored;
+        let restore = if !self.source_prepared {
+            WorkRestore::Original
+        } else if self.successor_serving || observed {
+            unrestored = unattached();
+            WorkRestore::Successor {
+                inventory_verified: self.successor_serving,
+                unattached: &unrestored,
+                paused: self
+                    .recovery_outcome
+                    .as_ref()
+                    .map_or(&[], |outcome| &outcome.paused_chats),
+                adopted: self
+                    .recovery_outcome
+                    .as_ref()
+                    .map_or(&[], |outcome| &outcome.adopted_chats),
+            }
+        } else {
+            WorkRestore::Unverified
+        };
+        recorded.iter().map(|work| work.settle(&restore)).collect()
+    }
+
+    pub(super) fn recorded_work(&self) -> Vec<RecordedWork> {
+        if !self.source_prepared
+            && !self.service_stopped
+            && self.ended.is_empty()
+            && self.interrupted.is_empty()
+        {
+            return Vec::new();
+        }
+        // A failure between interrupting the source and taking its census
+        // still leaves a confirmed interruption.
         let unrecorded = self
             .interrupted
             .iter()
@@ -1796,108 +1989,63 @@ impl Survivors {
                     && !self.in_flight.iter().any(|work| work.id == *id)
             })
             .map(|((_, id), turn)| {
-                let mut work = super::in_flight::InFlight {
+                let mut work = InFlight {
                     id: *id,
                     ..Default::default()
                 };
                 work.interrupted(&turn.background_tasks);
                 work
             });
-        let works: Vec<_> = self.in_flight.iter().cloned().chain(unrecorded).collect();
-        if works.is_empty()
-            || !self.source_prepared
-                && !self.service_stopped
-                && self.ended.is_empty()
-                && self.interrupted.is_empty()
-        {
-            return Vec::new();
-        }
-        let unattached = if self.source_prepared && self.successor_serving {
-            unattached()
-        } else {
-            Vec::new()
-        };
-        // What the prepared source said would become of each conversation;
-        // the census's own review stands in where preparation recorded none.
-        let disposition = |id: TerminalId| {
-            self.prepared_source
-                .as_ref()
-                .and_then(|evidence| {
-                    evidence
-                        .daemon
-                        .sessions
-                        .iter()
-                        .find(|session| {
-                            session.kind == impact::SessionKind::NativeChat && session.id == id
-                        })
-                        .map(|session| session.disposition)
-                })
-                .or_else(|| self.capture_dispositions.get(&id).copied())
-        };
-        works
-            .into_iter()
+        let prepared: BTreeMap<_, _> = self
+            .prepared_source
+            .iter()
+            .flat_map(|evidence| &evidence.daemon.sessions)
+            .filter(|session| session.kind == impact::SessionKind::NativeChat)
+            .map(|session| (session.id, session.disposition))
+            .collect();
+        self.in_flight
+            .iter()
+            .cloned()
+            .chain(unrecorded)
             .map(|work| {
                 let key = (impact::SessionKind::NativeChat, work.id);
+                let interrupted = self.interrupted.get(&key);
                 let fate = if self.ended.contains_key(&key) || self.service_stopped {
                     Fate::Ended
-                } else if self.interrupted.contains_key(&key) {
-                    // Settled before preparation, so it stands even when the
-                    // update went no further.
+                } else if interrupted.is_some() {
                     Fate::Interrupted
-                } else if !self.source_prepared {
-                    // The source was never prepared, so it kept running every
-                    // conversation the update did not end or interrupt.
-                    Fate::Continued
-                } else if !self.successor_serving {
-                    // Preparation crossed the point of no return: the source
-                    // exited with every provider it did not retain, and no
-                    // successor confirmed restarting one. Only a retained
-                    // provider may still be running its work.
-                    match disposition(work.id) {
-                        Some(impact::Disposition::Resumes | impact::Disposition::ResumePicker) => {
-                            Fate::Stopped
-                        }
-                        _ => Fate::Unknown,
-                    }
-                } else if let Some(conversation) = unattached
-                    .iter()
-                    .find(|conversation| conversation.id == work.id)
-                {
-                    match conversation.disposition {
-                        UnattachedDisposition::Stopped => Fate::Stopped,
-                        UnattachedDisposition::Retained => Fate::Detached,
-                    }
-                } else if self
-                    .recovery_outcome
-                    .as_ref()
-                    .is_some_and(|outcome| outcome.paused_chats.contains(&work.id))
-                {
-                    Fate::Stopped
                 } else {
-                    match disposition(work.id) {
-                        Some(impact::Disposition::Continues) => Fate::Continued,
-                        Some(impact::Disposition::Resumes) => Fate::Restarted,
-                        Some(impact::Disposition::Interrupted) => Fate::Interrupted,
-                        // Its provider stopped, and the conversation does not
-                        // reopen on its own.
-                        Some(impact::Disposition::ResumePicker) => Fate::Stopped,
-                        _ => Fate::Unknown,
-                    }
+                    Fate::Unknown
                 };
-                Outcome {
-                    resume: Default::default(),
-                    label: self
-                        .labels
+                let resume_point = self.resume_points.get(&work.id).cloned();
+                RecordedWork {
+                    disposition: prepared
                         .get(&work.id)
-                        .or_else(|| self.interrupted.get(&key).map(|turn| &turn.label))
-                        .cloned()
-                        .unwrap_or_default(),
-                    resume_point: self.resume_points.get(&work.id).cloned(),
-                    work,
-                    fate,
+                        .or_else(|| self.capture_dispositions.get(&work.id))
+                        .copied(),
+                    outcome: Outcome {
+                        resume: Default::default(),
+                        label: self
+                            .labels
+                            .get(&work.id)
+                            .or_else(|| interrupted.map(|turn| &turn.label))
+                            .cloned()
+                            .unwrap_or_default(),
+                        resume_unverified: cfg!(target_os = "linux")
+                            && self.source_prepared
+                            && resume_point.is_none(),
+                        resume_point,
+                        work,
+                        fate,
+                    },
                 }
             })
             .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn ready_unattached(&self) -> Vec<UnattachedSummary> {
+        self.ready_unattached.clone().unwrap_or_default()
     }
 
     pub(super) fn needs_daemon_recovery(&self) -> bool {

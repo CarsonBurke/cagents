@@ -21,6 +21,7 @@ fn outcome(id: TerminalId, fate: Fate, work: impl FnOnce(&mut InFlight)) -> Outc
         resume: Default::default(),
         work: recorded,
         resume_point: None,
+        resume_unverified: false,
         label: "Recorded label".into(),
         fate,
     }
@@ -71,6 +72,20 @@ fn subagent(id: &str, name: &str) -> InFlightTask {
         name: name.into(),
         waiting: false,
     }
+}
+
+#[test]
+fn a_known_update_loss_without_a_verified_conversation_has_no_resume_offer() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("paused"));
+    let mut paused = outcome(session_id(&app, card), Fate::Stopped, |work| {
+        work.turn = true;
+    });
+    paused.resume_unverified = true;
+
+    offer(&mut app, &job(UpdatePhase::Complete, vec![paused]), &[]);
+
+    assert!(offered(&app).is_empty());
 }
 
 #[test]

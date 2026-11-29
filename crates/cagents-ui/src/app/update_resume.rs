@@ -99,7 +99,7 @@ impl State {
         self.offers = job
             .in_flight
             .iter()
-            .filter(|outcome| outcome.lost() && !handled.contains(&outcome.work.id))
+            .filter(|outcome| outcome.resumable() && !handled.contains(&outcome.work.id))
             .cloned()
             .collect();
     }
@@ -257,7 +257,7 @@ impl Cagents {
     /// Takes the latest update job into the offer once it has ended.
     pub(super) fn offer_update_resume(&mut self, job: &UpdateJob) -> Task<Message> {
         let state = &mut self.update_resume;
-        if !job.phase.is_terminal() || !job.in_flight.iter().any(Outcome::lost) {
+        if !job.phase.is_terminal() || !job.in_flight.iter().any(Outcome::resumable) {
             *state = State {
                 store: state.store.take(),
                 ..State::default()
