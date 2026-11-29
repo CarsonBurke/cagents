@@ -3060,14 +3060,20 @@ fn process_admitted_request(
             session,
             allow_active,
         } => {
-            if !matches!(
+            let reported_end = matches!(
                 session.continuity,
                 crate::model::TerminalContinuity::Exited { .. }
                     | crate::model::TerminalContinuity::RelaunchAvailable {
                         last_exit: Some(_),
                         ..
                     }
-            ) {
+            );
+            // A failed shared pane can still name its previously observed
+            // worker even though it never received an exit status. Allow
+            // that exact source to recheck a status-less cleanup.
+            let captured_recheck =
+                !allow_active && cleanup_source.is_some() && cleanup_capture.is_some();
+            if !reported_end && !captured_recheck {
                 return Err(ProtocolError::new(
                     ProtocolErrorCode::InvalidRequest,
                     "Only an ended terminal result may be retired",
@@ -3088,8 +3094,13 @@ fn process_admitted_request(
                     }
                     Some(record)
                         if record.session.launch == session.launch
-                            && (record.handle.awaiting_natural_cleanup()
-                                || record.handle.is_completed()) =>
+                            && if reported_end {
+                                record.handle.awaiting_natural_cleanup()
+                                    || record.handle.is_completed()
+                            } else {
+                                session.continuity.can_resume_live(state.proof())
+                                    && record.handle.observed_exit_without_status()
+                            } =>
                     {
                         record.handle.clone()
                     }

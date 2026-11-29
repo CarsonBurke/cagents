@@ -2840,6 +2840,11 @@ impl From<TerminalEvent> for WireTerminalEvent {
                 signal,
                 intentional,
             },
+            #[cfg(feature = "host")]
+            TerminalEvent::CompletedWithoutStatus => Self::Error {
+                operation: "wait for child".into(),
+                message: "the terminal's holder ended before it reported the exit status".into(),
+            },
             TerminalEvent::ResumeHintChanged(hint) => Self::ResumeHintChanged { hint },
             TerminalEvent::AgentActivityChanged(activity) => {
                 Self::AgentActivityChanged { activity }

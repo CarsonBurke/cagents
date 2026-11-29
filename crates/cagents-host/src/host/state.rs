@@ -2025,7 +2025,11 @@ impl HostState {
         } else {
             TerminalContinuity::RelaunchAvailable {
                 recipe: session.launch.clone(),
-                last_exit: record.last_exit.clone(),
+                last_exit: record
+                    .last_exit
+                    .as_ref()
+                    .or_else(|| record.handle.completed_without_status())
+                    .cloned(),
             }
         };
         TerminalDescriptor {
@@ -7206,7 +7210,10 @@ impl TerminalRedraw {
     }
 
     fn record_event(self: &Arc<Self>, worker: &TerminalHandle, event: TerminalEvent) {
-        let completed = matches!(event, TerminalEvent::Completed { .. });
+        let completed = matches!(
+            event,
+            TerminalEvent::Completed { .. } | TerminalEvent::CompletedWithoutStatus
+        );
         let retires_surface = match &event {
             TerminalEvent::Exited {
                 exit_code, signal, ..
@@ -7590,6 +7597,8 @@ fn record_event_from(
         TerminalEvent::SearchResults { owner, .. } => *owner,
         _ => None,
     };
+    let completed_without_status = matches!(event, TerminalEvent::CompletedWithoutStatus);
+    let completed = completed_without_status || matches!(event, TerminalEvent::Completed { .. });
     let wire_event = WireTerminalEvent::from(event);
     let (proof, sequence, deliveries, wake_exit) = {
         let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7630,20 +7639,28 @@ fn record_event_from(
             }
             _ => false,
         };
-        if let WireTerminalEvent::Exited {
+        let exit = if let WireTerminalEvent::Exited {
             exit_code, signal, ..
         } = &wire_event
         {
-            ownership_changed = true;
-            record.running = false;
-            record.last_exit = Some(TerminalExit {
+            Some(TerminalExit {
                 code: signal
                     .is_none()
                     .then(|| i32::try_from(*exit_code).ok())
                     .flatten(),
                 signal: signal.clone(),
                 occurred_at_unix_ms: unix_time_ms(),
-            });
+            })
+        } else if completed_without_status {
+            record.handle.completed_without_status().cloned()
+        } else {
+            None
+        };
+        let root_ended = exit.is_some();
+        if let Some(exit) = exit {
+            ownership_changed = true;
+            record.running = false;
+            record.last_exit = Some(exit);
         }
         if !matches!(
             wire_event,
@@ -7657,14 +7674,15 @@ fn record_event_from(
         if ownership_changed {
             state.inventory_generation += 1;
         }
-        if matches!(
-            wire_event,
-            WireTerminalEvent::ConversationTitleChanged { .. }
-                | WireTerminalEvent::WorkingDirectoryChanged { .. }
-                | WireTerminalEvent::AgentActivityChanged { .. }
-                | WireTerminalEvent::Completed { .. }
-                | WireTerminalEvent::Exited { .. }
-        ) {
+        if completed
+            || matches!(
+                wire_event,
+                WireTerminalEvent::ConversationTitleChanged { .. }
+                    | WireTerminalEvent::WorkingDirectoryChanged { .. }
+                    | WireTerminalEvent::AgentActivityChanged { .. }
+                    | WireTerminalEvent::Exited { .. }
+            )
+        {
             state.mobile_sessions_changed();
         }
         let deliveries = client_ids
@@ -7675,18 +7693,13 @@ fn record_event_from(
         // This observer is already installed before adoption commit. It
         // covers natural completion even when later publication failed, and
         // a restored original has no local child-reaper reservation to wake.
-        let wake_exit = state.ordinary_exit_cleanup_pending
-            && worker.is_some()
-            && matches!(wire_event, WireTerminalEvent::Completed { .. });
-        if matches!(
-            wire_event,
-            WireTerminalEvent::AgentActivityChanged { .. } | WireTerminalEvent::Exited { .. }
-        ) {
+        let wake_exit = state.ordinary_exit_cleanup_pending && worker.is_some() && completed;
+        if root_ended || matches!(wire_event, WireTerminalEvent::AgentActivityChanged { .. }) {
             state.tally_updates.notify_one();
         }
         // The exact worker's provider can now receive inbox attention, or
         // its departure can leave a single live member of a lineage.
-        if (provider_changed || matches!(wire_event, WireTerminalEvent::Completed { .. }))
+        if (provider_changed || completed)
             && let Some(courier) = &state.mailbox
         {
             courier.wake();

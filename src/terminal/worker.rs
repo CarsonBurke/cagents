@@ -48,7 +48,7 @@ use portable_pty::{CommandBuilder, ExitStatus, PtySize};
 
 use crate::{
     model::{
-        LaunchRecipe, TerminalId, TerminalOutputActivity, TerminalSession,
+        LaunchRecipe, TerminalExit, TerminalId, TerminalOutputActivity, TerminalSession,
         agent_recovery::{AgentProcess, AgentProcessIdentity},
     },
     pinned_process::PinnedProcess,
@@ -288,7 +288,9 @@ enum PtyMessage {
     Error(String),
 }
 
-type ChildExit = Result<ExitStatus, String>;
+/// An exact root exit can be observed even when the holder cannot report its
+/// wait status. A wait failure carries no such observation.
+type ChildExit = Result<Option<ExitStatus>, String>;
 
 #[derive(Debug)]
 enum WorkerEvent {
@@ -633,6 +635,7 @@ struct PublishedState {
     test_input_root_pidfd: OnceLock<PinnedProcess>,
     /// Final result ownership survives emulator teardown and daemon crashes.
     retained_holder: Mutex<Option<RetainedHolder>>,
+    completed_without_status: OnceLock<TerminalExit>,
     holder_identity: OnceLock<super::holder::Record>,
     launch_directory: OnceLock<(holder::LaunchDirectoryPin, PinnedProcess)>,
     original_holder_process: OnceLock<Arc<PinnedProcess>>,
@@ -696,16 +699,26 @@ impl PublishedState {
     }
 
     fn mark_completed(&self) {
-        if let Some(observer) = self.record_completed() {
+        if let Some(observer) = self.record_completed(None) {
             observer();
         }
     }
 
-    fn record_completed(&self) -> Option<Box<dyn FnOnce() + Send>> {
+    fn record_completed(&self, event: Option<&TerminalEvent>) -> Option<Box<dyn FnOnce() + Send>> {
         let mut observer = self
             .completion_observer
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if matches!(event, Some(TerminalEvent::CompletedWithoutStatus)) {
+            self.completed_without_status.get_or_init(|| TerminalExit {
+                code: None,
+                signal: None,
+                occurred_at_unix_ms: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX))
+                    .unwrap_or_default(),
+            });
+        }
         self.completed.store(true, Ordering::Release);
         observer.take()
     }
@@ -781,6 +794,7 @@ impl PublishedState {
             #[cfg(any(test, feature = "test-support"))]
             test_input_root_pidfd: OnceLock::new(),
             retained_holder: Mutex::new(None),
+            completed_without_status: OnceLock::new(),
             holder_identity: OnceLock::new(),
             launch_directory: OnceLock::new(),
             original_holder_process: OnceLock::new(),
@@ -2093,6 +2107,29 @@ impl TerminalHandle {
         self.inner.published.completed.load(Ordering::Acquire)
     }
 
+    /// Published before completion so inventory can read it even before the
+    /// daemon processes the accompanying event.
+    pub fn completed_without_status(&self) -> Option<&TerminalExit> {
+        self.inner.published.completed_without_status.get()
+    }
+
+    /// A status-less exit can still owe a read-only session cleanup check.
+    /// This admits a recheck of the original worker, never a signal to jobs.
+    pub fn observed_exit_without_status(&self) -> bool {
+        let pending = self
+            .inner
+            .published
+            .retained_holder
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|retained| retained.natural_cleanup.as_ref())
+            .is_some_and(|cleanup| {
+                matches!(cleanup.completion, TerminalEvent::CompletedWithoutStatus)
+            });
+        pending || self.completed_without_status().is_some()
+    }
+
     /// The root exited and the worker drained its PTY, but the original
     /// process family still needs a read-only cleanup check.
     pub fn awaiting_natural_cleanup(&self) -> bool {
@@ -2196,6 +2233,32 @@ impl TerminalHandle {
             }
             Ok(true) => {
                 if let Some(record) = self.holder_identity() {
+                    if self.completed_without_status().is_some() {
+                        // This exact worker observed both process pins and
+                        // confirmed terminal cleanup. The dead holder cannot
+                        // write a receipt. This proof lives only on the handle.
+                        if source.id != record.terminal
+                            || source.continuity.live_proof().is_none_or(|issued| {
+                                !issued.is_complete() || issued.boot_id != record.boot
+                            })
+                            || record.boot != proof.boot_id
+                            || (record.application != crate::instance::APPLICATION_ID
+                                && self
+                                    .inner
+                                    .published
+                                    .original_holder_role
+                                    .get()
+                                    .is_none_or(|role| !role.matches(record, proof)))
+                        {
+                            return TerminalRetirement::Retained(
+                                "The terminal cleanup proof does not match this source".into(),
+                            );
+                        }
+                        return match super::holder::cleanup::retire_lost_discovery(record, proof) {
+                            Ok(()) => TerminalRetirement::Released,
+                            Err(error) => TerminalRetirement::Retained(error),
+                        };
+                    }
                     match super::holder::cleanup::confirmed_with_role(
                         source,
                         record,
@@ -2751,7 +2814,8 @@ impl TerminalHandle {
             retained.holder.prove_cleanup();
             // Stop sees either the pending owner it can detach or the
             // completed owner it can release. Notify outside both locks.
-            (cleanup, published.record_completed())
+            let observer = published.record_completed(Some(&cleanup.completion));
+            (cleanup, observer)
         };
         if let Some(observer) = observer {
             observer();
@@ -3343,7 +3407,7 @@ struct Worker {
     /// started or ended even while what shows stays the same.
     reported_title: String,
     agent_exited: bool,
-    root_exit: Option<TerminalEvent>,
+    exit_completion: Option<TerminalEvent>,
     pty_eof: bool,
     natural_close: Option<NaturalClose>,
     terminal: Terminal<'static, 'static>,
@@ -3816,7 +3880,7 @@ impl Worker {
             display_title: String::new(),
             reported_title: String::new(),
             agent_exited: false,
-            root_exit: None,
+            exit_completion: None,
             pty_eof: false,
             natural_close: None,
             launch: execution,
@@ -4036,8 +4100,10 @@ impl Worker {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some(retained);
         }
-        if completion.ownership_released {
-            published.mark_completed();
+        if completion.ownership_released
+            && let Some(observer) = published.record_completed(completion.event.as_ref())
+        {
+            observer();
         }
         if let Some(completion) = completion.event {
             published.emit_event(&events, completion);
@@ -4223,7 +4289,7 @@ impl Worker {
                         &mut exited,
                         message.unwrap_or_else(|| Err("child reaper closed".into())),
                     );
-                    if !matches!(self.root_exit, Some(TerminalEvent::Exited { .. })) {
+                    if self.exit_completion.is_none() {
                         self.refuse_natural_close();
                     }
                 }
@@ -4257,9 +4323,7 @@ impl Worker {
         }
         // Other session members can survive PTY EOF, whether they closed their
         // own slave descriptors or the kernel revoked the controlling tty.
-        let natural_census = !shutting_down
-            && self.pty_eof
-            && matches!(self.root_exit, Some(TerminalEvent::Exited { .. }));
+        let natural_census = !shutting_down && self.pty_eof && self.exit_completion.is_some();
         let shutdown_cleanup_confirmed = if (shutting_down || natural_census) && !self.carried {
             #[cfg(target_os = "macos")]
             if shutting_down && let Some(reader) = &self.reader {
@@ -4335,21 +4399,17 @@ impl Worker {
                 && !self.checked_close_started
                 && family_cleanup_confirmed
                 && self.pty_eof
-                && matches!(self.root_exit, Some(TerminalEvent::Exited { .. }));
+                && self.exit_completion.is_some();
             (close, drained)
         });
-        let exit_completion = self.root_exit.take().and_then(|event| match event {
-            TerminalEvent::Exited {
-                exit_code,
-                signal,
-                intentional,
-            } if shutting_down || self.pty_eof => Some(TerminalEvent::Completed {
-                exit_code,
-                signal,
-                intentional,
-            }),
-            _ => None,
-        });
+        let holder_lost = matches!(
+            self.exit_completion,
+            Some(TerminalEvent::CompletedWithoutStatus)
+        );
+        let exit_completion = self
+            .exit_completion
+            .take()
+            .filter(|_| shutting_down || self.pty_eof);
         let (completion, pending_completion) = if family_cleanup_confirmed {
             (exit_completion, None)
         } else if natural_census && !self.checked_close_started {
@@ -4403,12 +4463,12 @@ impl Worker {
         }
         let ownership_released = completion.is_some() || self.carried;
         let retained_holder = if pending_completion.is_some()
-            || (!shutting_down && completion.is_some() && self.holder.registered())
+            || (!shutting_down && completion.is_some() && self.holder.registered() && !holder_lost)
         {
             if completion.is_some() {
                 self.holder.prove_cleanup();
             }
-            if self.holder.registered() {
+            if self.holder.registered() && !holder_lost {
                 match carry::screen(&mut self.terminal, holder::MAX_SCREEN)
                     .and_then(|screen| self.holder.cache_screen(&screen))
                 {
@@ -4429,7 +4489,7 @@ impl Worker {
                     events: self.events.clone(),
                 }),
             })
-        } else if !ownership_released && self.holder.registered() {
+        } else if !ownership_released && self.holder.registered() && !holder_lost {
             // A missing exit report or failed PTY drain cannot authorize a
             // replacement or erase the holder's recovery record. Retain it for
             // a successor without claiming a successful completed handoff.
@@ -4466,12 +4526,14 @@ impl Worker {
             .child_identity
             .as_ref()
             .is_some_and(RootIdentity::intentionally_killed);
-        if let Some(event) = child_exit_event(exited, result, intentional) {
-            self.root_exit = Some(event.clone());
+        if let Some(events) = child_exit_events(exited, result, intentional) {
+            self.exit_completion = events.completed;
             self.agent_exited = true;
             self.agent_provider = None;
             self.adopt_agent_process(None);
-            self.emit(event);
+            if let Some(event) = events.observed {
+                self.emit(event);
+            }
         }
     }
 
@@ -6967,11 +7029,16 @@ fn wait_for_exited_family(
     }
 }
 
-fn child_exit_event(
+struct ChildExitEvents {
+    observed: Option<TerminalEvent>,
+    completed: Option<TerminalEvent>,
+}
+
+fn child_exit_events(
     exited: &mut bool,
     result: ChildExit,
     kill_requested: bool,
-) -> Option<TerminalEvent> {
+) -> Option<ChildExitEvents> {
     use std::os::unix::process::ExitStatusExt;
 
     if *exited {
@@ -6979,19 +7046,38 @@ fn child_exit_event(
     }
     *exited = true;
     Some(match result {
-        Ok(status) => TerminalEvent::Exited {
-            exit_code: status.exit_code(),
-            signal: status.signal().map(str::to_owned),
+        Ok(Some(status)) => {
+            let exit_code = status.exit_code();
+            let signal = status.signal().map(str::to_owned);
             // A successful close request must not hide a crash already waiting
             // in the reaper channel, nor turn wait/reaper failures into success.
-            intentional: kill_requested
+            let intentional = kill_requested
                 && status.signal().is_some()
                 && status.signal()
-                    == ExitStatus::from(std::process::ExitStatus::from_raw(libc::SIGKILL)).signal(),
+                    == ExitStatus::from(std::process::ExitStatus::from_raw(libc::SIGKILL)).signal();
+            ChildExitEvents {
+                observed: Some(TerminalEvent::Exited {
+                    exit_code,
+                    signal: signal.clone(),
+                    intentional,
+                }),
+                completed: Some(TerminalEvent::Completed {
+                    exit_code,
+                    signal,
+                    intentional,
+                }),
+            }
+        }
+        Ok(None) => ChildExitEvents {
+            observed: None,
+            completed: Some(TerminalEvent::CompletedWithoutStatus),
         },
-        Err(message) => TerminalEvent::Error {
-            operation: "wait for child",
-            message,
+        Err(message) => ChildExitEvents {
+            observed: Some(TerminalEvent::Error {
+                operation: "wait for child",
+                message,
+            }),
+            completed: None,
         },
     })
 }

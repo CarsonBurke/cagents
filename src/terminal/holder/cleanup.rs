@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -96,6 +96,53 @@ pub(crate) fn authorize(proof: &HostSessionProof) -> Result<(), String> {
         return Err("Terminal cleanup caller does not own the daemon lease".into());
     }
     Ok(())
+}
+
+/// The resident worker proved the exact holder and its terminal family gone.
+/// Remove its discovery under the current lease, leaving any replacement's
+/// socket and record alone. This produces no durable close receipt.
+pub(in crate::terminal) fn retire_lost_discovery(
+    expected: &Record,
+    proof: &HostSessionProof,
+) -> Result<(), String> {
+    use crate::daemon::holder_registry as registry;
+    authorize(proof)?;
+    let directory = super::directory()?;
+    let socket = super::socket(&directory, expected.terminal);
+    let record = || registry::execution_record(&socket).map_err(|error| error.to_string());
+    let changed = || "The terminal holder's discovery changed during cleanup".to_owned();
+    match record()? {
+        None => return Ok(()),
+        Some(current) if &current == expected => {}
+        _ => return Err(changed()),
+    }
+    match fs::symlink_metadata(&socket) {
+        Ok(entry) if entry.file_type().is_socket() => {
+            let live = registry::with_socket_address(&socket, |address| {
+                match crate::agent::observe::socket::connect(address, entry.dev(), entry.ino()) {
+                    Ok(_) => Ok(true),
+                    Err(error) if error.not_listening => Ok(false),
+                    Err(error) => Err(std::io::Error::other(String::from(error))),
+                }
+            })
+            .map_err(|error| error.to_string())?;
+            if live
+                || record()?.as_ref() != Some(expected)
+                || !fs::symlink_metadata(&socket).is_ok_and(|current| {
+                    current.dev() == entry.dev() && current.ino() == entry.ino()
+                })
+            {
+                return Err(changed());
+            }
+            fs::remove_file(&socket).map_err(|error| error.to_string())?;
+        }
+        Ok(_) => return Err(changed()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    expected
+        .remove_record(&directory)
+        .map_err(|error| error.to_string())
 }
 
 /// Absence is not a receipt. A new daemon must present an exact authenticated
