@@ -294,6 +294,7 @@ pub struct WorkspaceManifest {
     pub chat_waiting_messages: HashMap<CardId, crate::model::SavedQueue>,
     pub kept_chat_drafts: HashMap<CardId, crate::model::KeptChatDraft>,
     pub stopping_chats: Vec<crate::model::StoppingChat>,
+    pub pending_chat_close_acks: BTreeSet<uuid::Uuid>,
     pub pending_chat_pane_removals: HashMap<CardId, crate::chat::Session>,
     pub pending_pane_closes: HashMap<CardId, crate::workspace_model::views::PendingPaneClose>,
     pub agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
@@ -2418,6 +2419,7 @@ impl StateStore {
             kept_chat_drafts: manifest.kept_chat_drafts,
             returned_chat_queues,
             stopping_chats: manifest.stopping_chats,
+            pending_chat_close_acks: manifest.pending_chat_close_acks,
             pending_chat_pane_removals: manifest.pending_chat_pane_removals,
             pending_pane_closes: manifest.pending_pane_closes,
             agent_updates: manifest.agent_updates,
@@ -4981,6 +4983,11 @@ fn save_workspace_transaction(
     )?;
     set_metadata(
         transaction,
+        &format!("workspace:{workspace_id}:navigation:pending_chat_close_acks"),
+        &to_json(&state.pending_chat_close_acks)?,
+    )?;
+    set_metadata(
+        transaction,
         &format!("workspace:{workspace_id}:navigation:pending_chat_pane_removals"),
         &ordered_map_json(&state.pending_chat_pane_removals)?,
     )?;
@@ -7185,6 +7192,13 @@ fn load_workspace_manifest_connection(
         .map(|value| from_json("closed chats still stopping", &value))
         .transpose()?
         .unwrap_or_default(),
+        pending_chat_close_acks: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:pending_chat_close_acks"),
+        )?
+        .map(|value| from_json("pending chat close acknowledgments", &value))
+        .transpose()?
+        .unwrap_or_default(),
         pending_chat_pane_removals: metadata(
             connection,
             &format!("workspace:{id}:navigation:pending_chat_pane_removals"),
@@ -7917,6 +7931,7 @@ mod tests {
             kept_chat_drafts: HashMap::new(),
             returned_chat_queues: Default::default(),
             stopping_chats: Vec::new(),
+            pending_chat_close_acks: Default::default(),
             pending_chat_pane_removals: Default::default(),
             pending_pane_closes: Default::default(),
             agent_updates: BTreeMap::new(),
@@ -9515,6 +9530,9 @@ mod tests {
         };
         workspace.stopping_chats = vec![pending, refused, stopped];
         workspace
+            .pending_chat_close_acks
+            .insert(uuid::Uuid::new_v4());
+        workspace
             .pending_chat_pane_removals
             .insert(workspace.cards[0].id, chat);
         let mut lane = SaveLane::default();
@@ -9522,15 +9540,30 @@ mod tests {
         let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
         assert_eq!(restored.stopping_chats, workspace.stopping_chats);
         assert_eq!(
+            restored.pending_chat_close_acks,
+            workspace.pending_chat_close_acks
+        );
+        assert_eq!(
             restored.pending_chat_pane_removals,
             workspace.pending_chat_pane_removals
         );
+        let copy = directory.path().join("named-window.sqlite3");
+        StateStore::copy_snapshot(&directory.path().join("stopping.sqlite3"), &copy).unwrap();
+        let copy = StateStore::open(copy, boot("chat-boot")).unwrap();
+        let copied = copy.load_workspace(workspace.id, None).unwrap().unwrap();
+        assert_eq!(copied.stopping_chats, workspace.stopping_chats);
+        assert_eq!(
+            copied.pending_chat_close_acks,
+            workspace.pending_chat_close_acks
+        );
 
         workspace.stopping_chats.clear();
+        workspace.pending_chat_close_acks.clear();
         workspace.pending_chat_pane_removals.clear();
         lane.save(&store, &workspace).unwrap();
         let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
         assert!(restored.stopping_chats.is_empty());
+        assert!(restored.pending_chat_close_acks.is_empty());
         assert!(restored.pending_chat_pane_removals.is_empty());
     }
 

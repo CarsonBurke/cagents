@@ -28216,6 +28216,38 @@ fn a_close_the_exit_does_not_hear_is_reported_at_the_next_launch() {
     }
 }
 
+#[test]
+fn an_applied_close_acknowledgment_survives_exit_before_its_reply() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    drop(app.update(Message::CloseCard(card)));
+    let target = retired(&mut app, card);
+    let receipt = app.durable.stopping_chats[0].close_receipt.unwrap();
+    drop(app.update(Message::ChatUi(Action::ChatCloseOutcome(
+        target,
+        receipt,
+        Ok(crate::terminal::ipc::ChatCloseOutcome::Finished(Ok(()))),
+    ))));
+    let saved = app.persistent_workspace();
+    assert!(saved.stopping_chats.is_empty());
+    assert!(saved.pending_chat_close_acks.contains(&receipt));
+
+    let mut next = crate::app::tests::context_inspector_test_app(false);
+    next.durable = saved;
+    assert!(next.resume_stopping_chats().units() > 0);
+    assert!(!next.chat_ui.closing_in_background());
+    drop(
+        next.update(Message::ChatUi(Action::ChatClosesAcknowledged(vec![
+            receipt,
+        ]))),
+    );
+    assert!(
+        next.persistent_workspace()
+            .pending_chat_close_acks
+            .is_empty()
+    );
+}
+
 /// A shared view that never heard a chat close, because the window closed
 /// first, brings its pane back at the next launch. The pane does not attach
 /// to the conversation being stopped: it waits for the launch's answer and

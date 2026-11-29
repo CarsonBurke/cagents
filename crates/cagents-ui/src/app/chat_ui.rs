@@ -463,6 +463,7 @@ pub enum Action {
         uuid::Uuid,
         Result<crate::terminal::ipc::ChatCloseOutcome, String>,
     ),
+    ChatClosesAcknowledged(Vec<uuid::Uuid>),
     /// A chat card with no daemon handoff to take has given up its actor, so
     /// a terminal can take its place.
     ReturnedLocally(Target, Result<(), ReturnRefused>),
@@ -1089,6 +1090,7 @@ impl Action {
             Self::Retired(..) => "Retired",
             Self::ChatCloseAccepted(..) => "ChatCloseAccepted",
             Self::ChatCloseOutcome(..) => "ChatCloseOutcome",
+            Self::ChatClosesAcknowledged(..) => "ChatClosesAcknowledged",
             Self::ReturnedLocally(..) => "ReturnedLocally",
             Self::Wake(..) => "Wake",
             Self::OpeningName(..) => "OpeningName",
@@ -1343,6 +1345,7 @@ impl Action {
                 | Self::Retired(..)
                 | Self::ChatCloseAccepted(..)
                 | Self::ChatCloseOutcome(..)
+                | Self::ChatClosesAcknowledged(..)
                 | Self::DispatchQueued(..)
                 | Self::ClearCopied(..)
                 | Self::DisarmInterrupt(..)
@@ -17139,6 +17142,7 @@ impl Cagents {
             Action::ChatCloseOutcome(target, receipt, outcome) => {
                 return self.background_close_outcome(target, receipt, outcome);
             }
+            Action::ChatClosesAcknowledged(receipts) => self.chat_closes_acknowledged(receipts),
             Action::Retired(target, result) => {
                 if self.chat_ui.background_closes.contains_key(&target) {
                     return self.background_close_finished(target, result);

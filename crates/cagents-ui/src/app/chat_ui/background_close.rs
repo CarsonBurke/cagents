@@ -228,7 +228,16 @@ impl Cagents {
     /// pane a shared view put back after its conversation stopped goes, with
     /// nothing asked again.
     pub(in crate::app) fn resume_stopping_chats(&mut self) -> Task<Message> {
-        let mut tasks = Vec::new();
+        let mut tasks = vec![
+            self.acknowledge_chat_closes(
+                self.durable
+                    .pending_chat_close_acks
+                    .iter()
+                    .copied()
+                    .collect(),
+                true,
+            ),
+        ];
         let pending_panes = self.durable.pending_chat_pane_removals.clone();
         for (&card, session) in &pending_panes {
             let task = if self
@@ -406,32 +415,75 @@ impl Cagents {
                 };
             }
         };
+        // Save the acknowledgment intent in the same snapshot as the outcome.
+        Arc::make_mut(&mut self.durable)
+            .pending_chat_close_acks
+            .insert(receipt);
         let apply = self.background_close_finished(target, result);
-        let Some(flush) = self
+        let acknowledge = self.acknowledge_chat_closes(vec![receipt], false);
+        Task::batch([apply, acknowledge])
+    }
+
+    fn acknowledge_chat_closes(&self, receipts: Vec<Uuid>, restored: bool) -> Task<Message> {
+        if receipts.is_empty() {
+            return Task::none();
+        }
+        let flush = if restored {
+            None
+        } else if let Some(flush) = self
             .session
             .as_ref()
             .and_then(|writer| writer.request_flush().ok())
-        else {
-            return apply;
+        {
+            Some(flush)
+        } else {
+            return Task::none();
         };
         // An accepted close's projection must survive a window exit before the
         // daemon can forget the receipt. A failed flush leaves it readable.
-        let acknowledge = iced::Task::future(async move {
-            let result = close_observer(move || {
-                flush
-                    .recv_timeout(Duration::from_secs(20))
-                    .map_err(|error| error.to_string())??;
-                connect_close_daemon(false)?
-                    .acknowledge_chat_close(receipt)
-                    .map_err(|error| error.reason())
-            })
-            .await;
-            if let Err(error) = result {
-                tracing::warn!(%error, "could not acknowledge the saved chat close outcome");
+        cosmic::task::future(async move {
+            match close_observer(move || {
+                if let Some(flush) = flush {
+                    flush
+                        .recv_timeout(Duration::from_secs(20))
+                        .map_err(|error| error.to_string())??;
+                }
+                let mut client = connect_close_daemon(restored)?;
+                let mut acknowledged = Vec::new();
+                for receipt in receipts {
+                    match client.acknowledge_chat_close(receipt) {
+                        Ok(()) => acknowledged.push(receipt),
+                        Err(error) => {
+                            tracing::warn!(%receipt, %error, "could not acknowledge the saved chat close outcome");
+                            if !matches!(error, ControlError::Remote { .. }) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Ok(acknowledged)
+            }).await {
+                Ok(receipts) => Message::ChatUi(Action::ChatClosesAcknowledged(receipts)),
+                Err(error) => {
+                    tracing::warn!(%error, "could not acknowledge saved chat close outcomes");
+                    Message::ChatUi(Action::ChatClosesAcknowledged(Vec::new()))
+                }
             }
         })
-        .discard();
-        Task::batch([apply, acknowledge])
+    }
+
+    pub(super) fn chat_closes_acknowledged(&mut self, receipts: Vec<Uuid>) {
+        if receipts.is_empty() {
+            return;
+        }
+        let pending = &mut Arc::make_mut(&mut self.durable).pending_chat_close_acks;
+        let before = pending.len();
+        for receipt in receipts {
+            pending.remove(&receipt);
+        }
+        if pending.len() < before {
+            self.save_snapshot();
+        }
     }
 
     /// The daemon's answer to a background close.

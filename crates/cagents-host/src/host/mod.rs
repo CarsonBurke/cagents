@@ -649,6 +649,9 @@ fn collect_runtime_directory(
     closed_session_attention: &mut notifications::orphaned::Scan,
     first: bool,
 ) {
+    if let Ok(journal) = chat::background_close::journal(&host) {
+        journal.retry_unwritten();
+    }
     if !first {
         match service::attempt("transcript cache cleanup", || {
             crate::transcript_cache::sweep(root).map_err(|error| error.to_string())

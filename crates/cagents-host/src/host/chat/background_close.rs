@@ -90,6 +90,9 @@ impl Journal {
         if state.missing.contains(&id) {
             return Err(invalid("A window already settled this close as unaccepted").not_admitted());
         }
+        if state.running.len() + state.unwritten.len() >= MAX_RUNNING {
+            self.retry_unwritten_in(&mut state);
+        }
         if state.running.len() + state.unwritten.len() >= MAX_RUNNING
             || state.running.values().any(|chat| *chat == session.id)
         {
@@ -153,6 +156,17 @@ impl Journal {
         }
         state.running.remove(&id);
         self.changed.notify_all();
+    }
+
+    pub(in crate::host) fn retry_unwritten(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        self.retry_unwritten_in(&mut state);
+    }
+
+    fn retry_unwritten_in(&self, state: &mut Receipts) {
+        state
+            .unwritten
+            .retain(|id, receipt| Self::save_at(&self.directory, *id, receipt).is_err());
     }
 
     pub(in crate::host) fn read(&self, id: Uuid) -> Result<ChatCloseOutcome, ProtocolError> {
@@ -610,5 +624,41 @@ mod tests {
 
         let (other, _) = host(root.path());
         assert_eq!(journal(&other).unwrap().read(receipt).unwrap(), expected);
+    }
+
+    #[test]
+    fn recovered_storage_drains_unwritten_outcomes_before_refusing_a_new_close() {
+        let root = tempfile::tempdir().unwrap();
+        let (host, source) = host(root.path());
+        let journal = journal(&host).unwrap();
+        let closes: Vec<_> = (0..MAX_RUNNING)
+            .map(|_| (Uuid::new_v4(), TerminalId::new()))
+            .collect();
+        for &(id, chat) in &closes {
+            Journal::save_at(&journal.directory, id, &Receipt { chat, result: None }).unwrap();
+        }
+        let unmounted = root.path().join("unmounted");
+        fs::rename(&journal.directory, &unmounted).unwrap();
+        fs::File::create(&journal.directory).unwrap();
+        for &(id, chat) in &closes {
+            journal.finish(id, chat, Ok(()));
+        }
+        assert_eq!(journal.state.lock().unwrap().unwritten.len(), MAX_RUNNING);
+        fs::remove_file(&journal.directory).unwrap();
+        fs::rename(&unmounted, &journal.directory).unwrap();
+
+        let id = Uuid::new_v4();
+        let (mut client, server) = connect(&host, 1);
+        client.begin_chat_close(id, source).unwrap();
+        assert_eq!(
+            client.read_chat_close(id).unwrap(),
+            ChatCloseOutcome::Finished(Ok(()))
+        );
+        for (id, _) in closes {
+            assert_eq!(journal.load(id).unwrap().unwrap().result, Some(Ok(())));
+        }
+        assert!(journal.state.lock().unwrap().unwritten.is_empty());
+        drop(client);
+        server.join().unwrap();
     }
 }
