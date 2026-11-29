@@ -233,6 +233,80 @@ with open({str(self.prunes)!r}, 'a') as out:
     def recorded(self):
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
 
+    def test_macos_checks_report_a_compile_failure_and_bisect_from_a_verified_baseline(self):
+        self.tick()
+        # The saved baseline comes from before macOS checks were enabled.
+        state_path = self.state / "state.json"
+        state = json.loads(state_path.read_text())
+        self.assertEqual(state["last_good"], self.first)
+        self.assertFalse(state.get("last_good_macos"))
+        state.pop("last_good_macos", None)
+        state_path.write_text(json.dumps(state))
+
+        (self.origin / "scripts/check-macos").touch()
+        self.commit("macOS tasks available")
+        broken = self.commit("Apple Silicon compile failure", broken="macos-ui")
+        mise = self.bin / "mise"
+        mise.write_text('''#!/usr/bin/python3
+import json, os, subprocess, sys
+from pathlib import Path
+assert sys.argv[1:4] == ['run', '--output', 'interleave'], sys.argv
+task = sys.argv[4]
+assert task in (
+    'check:macos:cli', 'check:macos:host', 'check:macos:ui'
+), sys.argv
+assert sys.argv[5:] == ['--', '--lib', '--bins', '--message-format=json'], sys.argv
+assert Path.cwd() == Path(os.environ['SENTINEL_WORKTREE'])
+sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+lane = task.removeprefix('check:').replace(':', '-')
+with open(os.environ['SENTINEL_CALLS'], 'a') as out:
+    out.write(json.dumps([sha, lane, sys.argv[1:], os.environ.get('CAGENTS_BUILD_REMOTE')]) + '\\n')
+if Path('broken-' + lane).exists():
+    print(json.dumps({'reason': 'compiler-message', 'package_id': 'path+file:///src#cagents@0.1.3',
+                      'message': {'level': 'error', 'message': 'Apple Silicon type error',
+                                  'rendered': 'error: Apple Silicon type error\\n'}}))
+    sys.exit(101)
+if Path('warning-' + lane).exists():
+    print(json.dumps({'reason': 'compiler-message', 'package_id': 'path+file:///src#cagents@0.1.3',
+                      'message': {'level': 'warning', 'message': 'unused on Apple Silicon',
+                                  'rendered': 'warning: unused on Apple Silicon\\n'}}))
+''')
+        mise.chmod(0o755)
+
+        def tick():
+            with patch.dict(os.environ, SENTINEL_WORKTREE=str(self.repo / ".worktrees/main-build-sentinel")):
+                self.now += 120
+                self.tick()
+
+        tick()
+        macos = [entry for entry in self.recorded() if entry[0] == broken and entry[1].startswith("macos-")]
+        self.assertEqual([(lane, remote) for _, lane, _, remote in macos],
+                         [("macos-cli", "fw16"), ("macos-host", "fw16"), ("macos-ui", "fw16")])
+        body = (self.state / "issue.md").read_text()
+        self.assertIn("macos-ui: exit 101", body)
+        self.assertIn("Apple Silicon type error", body)
+        self.assertTrue(any(entry[:4] == ["issue", "create", "--title", sentinel.TITLE]
+                            for entry in self.recorded()))
+        self.assertFalse(any(entry[:2] == ["issue", "comment"] for entry in self.recorded()))
+        self.assertEqual(json.loads(state_path.read_text())["compiled"], self.first)
+
+        (self.origin / "broken-macos-ui").unlink()
+        fixed = self.commit("restore macOS compatibility")
+        tick()
+        state = json.loads(state_path.read_text())
+        self.assertEqual(state["last_good"], fixed)
+        self.assertTrue(state["last_good_macos"])
+        self.commit("compatible merge")
+        regression = self.commit("warn on macOS", warning="macos-ui")
+        self.commit("later merge")
+        tick()
+        body = (self.state / "issue.md").read_text()
+        self.assertIn("macos-ui: exit 0, 1 warning", body)
+        self.assertIn("unused on Apple Silicon", body)
+        self.assertTrue(any(entry[:3] == ["issue", "comment", "42"]
+                            and f"- `{regression}` (warn on macOS): macos-ui" in entry[4]
+                            for entry in self.recorded()))
+
     def test_every_lane_of_the_newest_commit_without_noop_rebuilds(self):
         self.tick()
         self.commit("merge one")

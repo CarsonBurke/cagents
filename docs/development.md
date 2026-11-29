@@ -946,7 +946,12 @@ application lanes lint the kit with it. A `daemon` lane does the same for the
 daemon, the host lane's packages with `--lib --bins` instead of `--all-targets`:
 the daemon's tests enable the shared library's `test-support`, so the host lane
 lints the library's production paths only with it; `mise run check:host -- --lib --bins`
-runs the same lane before review. After them an `isolation` lane runs the
+runs the same lane before review. The sentinel also runs the
+`check:macos:cli`, `check:macos:host` and `check:macos:ui` mise tasks with
+`--lib --bins`. These cross-check the Apple Silicon libraries and executables
+using the same persistent worktree cache. A compile failure or workspace
+warning in any of those lanes is reported on the same issue.
+After them an `isolation` lane runs the
 commit's `scripts/check-lane-isolation`, which compiles nothing; it fails like a lane and is bisected like one,
 but a commit that fails only it still compiled, so it is built for evidence and
 tested. A commit from before the script skips it. The Cargo lanes use the ordinary shared queue
