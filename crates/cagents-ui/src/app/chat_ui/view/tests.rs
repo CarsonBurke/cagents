@@ -9956,6 +9956,92 @@ fn historical_reasoning_pages_do_not_show_live_status_or_borrow_the_latest_turns
     }
 }
 
+/// A closed reasoning row names the thought by its first line; an open one
+/// shows the text once, beneath a header naming it by its time.
+#[test]
+fn an_open_reasoning_row_shows_its_text_once() {
+    use iced::advanced::{
+        Layout, layout,
+        widget::{Operation, Tree},
+    };
+    #[derive(Default)]
+    struct Texts(Vec<String>);
+    impl Operation for Texts {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+        fn custom(
+            &mut self,
+            _: Option<&widget::Id>,
+            _: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if let Some(prose) = state.downcast_mut::<selectable_prose::State>() {
+                self.0.push(prose.plain.to_string());
+            }
+        }
+    }
+    let thought = chat::Item {
+        id: "summary-thought".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "**Checking the cache**\n\nThe key changed with the toolchain.".into(),
+            thinking: true,
+            phase: chat::Phase::Final,
+        },
+        started_at: Some(1_000),
+        at: Some(13_000),
+    };
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&thought));
+    // The row is the transcript's own item, which a disclosure names.
+    let thought = runtime.snapshot.items[0].clone();
+    let renderer = crate::app::tests::headless_renderer();
+    let texts = |runtime: &Runtime| {
+        let mut element = runtime.text_view(
+            0,
+            &thought,
+            &runtime.cache[&thought.id],
+            turn::Slot::Thinking,
+            design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT),
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 800.0)),
+        );
+        let mut texts = Texts::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        texts.0
+    };
+    let title = |texts: &[String]| {
+        texts
+            .iter()
+            .filter(|text| text.contains("Checking the cache"))
+            .count()
+    };
+    let closed = texts(&runtime);
+    assert_eq!(title(&closed), 1, "{closed:?}");
+    assert!(!closed.iter().any(|text| text.contains("toolchain")));
+    let row = runtime.row_target(&thought);
+    runtime.row_expansions.push((row, true));
+    let open = texts(&runtime);
+    assert_eq!(title(&open), 1, "the open row repeats its title: {open:?}");
+    assert!(
+        open.iter().any(|text| text == "Thought for 12s"),
+        "{open:?}"
+    );
+    assert!(
+        open.iter().any(|text| text.contains("toolchain")),
+        "{open:?}"
+    );
+}
+
 #[test]
 fn reasoning_preview_rows_keep_duration_disclosure_and_full_width_at_narrow_sizes() {
     use iced::advanced::{Layout, layout, widget::Tree};

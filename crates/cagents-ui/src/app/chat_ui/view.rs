@@ -8794,7 +8794,10 @@ impl Runtime {
             let has_text = preview.is_some_and(|preview| !preview.first.is_empty());
             let expanded = has_text && self.row_expanded(item);
             let mut elapsed = reasoning_elapsed(items, index, finished, finished_at);
-            let label = if has_text {
+            // A closed row names the thought by its text. An open one shows
+            // that text beneath, once, so its header names it as a row with
+            // nothing to read does.
+            let label = if has_text && !expanded {
                 let preview = preview.expect("reasoning text has a prepared preview");
                 if finished {
                     &preview.first
