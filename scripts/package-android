@@ -113,6 +113,7 @@ def verify_assets(directory: Path, version: str, signer: str):
 
 def git(*args: str, cwd: Path = ROOT) -> bytes:
     environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment["GIT_NO_REPLACE_OBJECTS"] = "1"
     return subprocess.check_output(["git", "-C", cwd, *args], env=environment)
 
 
