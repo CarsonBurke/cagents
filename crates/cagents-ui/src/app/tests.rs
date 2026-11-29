@@ -16249,7 +16249,7 @@ fn pull_request_panes_stay_in_the_worktree_where_the_user_opened_them() {
         generation: 1,
         result: Ok(git_ui::RemoteRead {
             availability,
-            archived: Vec::new(),
+            archived: Default::default(),
             binding: None,
         }),
     })));

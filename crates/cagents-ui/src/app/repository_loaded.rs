@@ -273,7 +273,7 @@ impl Cagents {
                                 generation,
                                 worktrees,
                                 recent,
-                                archived,
+                                archived: archived.associations,
                                 expected,
                             }
                         })
