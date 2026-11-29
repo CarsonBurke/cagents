@@ -10,7 +10,7 @@ const home = {
 
 const socialImage = {
   url: new URL("og-image.png", SITE).href,
-  alt: "Two coding-agent conversations side by side in the cagents window.",
+  alt: "The cagents project sidebar beside a Claude Code chat that fixed a token refresh race.",
   width: 1200,
   height: 630,
 };

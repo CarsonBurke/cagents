@@ -24,7 +24,8 @@ const released = renderDownloads(renderPage(source, { screens }), {
 test("every screenshot has both formats in every theme it lists, at a sensible weight", () => {
   for (const [name, screen] of Object.entries(screens)) {
     assert.ok(screen.alt.length > 20, `${name} needs alt text that describes it`);
-    for (const file of Object.values(screen.files)) {
+    const files = [...Object.values(screen.files), ...Object.values(screen.mobile?.files ?? {})];
+    for (const file of files) {
       for (const format of ["avif", "webp"]) {
         const path = new URL(`${file}.${format}`, root);
         assert.ok(existsSync(path), `${file}.${format} is missing`);
@@ -106,7 +107,7 @@ test("install actions lead to project guides or release downloads", () => {
 
 test("every screenshot on the page offers the same themes", () => {
   const pictures = [...page.matchAll(/<picture[^>]*>([\s\S]*?)<\/picture>/g)].map(([, content]) =>
-    [...content.matchAll(/media="([^"]+)"/g)].map(([, media]) => media).join(","),
+    [...content.matchAll(/media="(\(prefers-color-scheme: [^"]+\))"/g)].map(([, media]) => media).join(","),
   );
   assert.equal(pictures.length, Object.keys(screens).length);
   assert.equal(new Set(pictures).size, 1, `screenshots mix theme sets: ${[...new Set(pictures)].join(" | ")}`);
@@ -173,6 +174,28 @@ test("one dark-only capture keeps every capture dark", () => {
   const html = renderPage(fakePage(["one", "two"]), { screens });
   assert.doesNotMatch(html, /prefers-color-scheme|-light\./);
   assert.equal([...html.matchAll(/<picture data-themes="dark">/g)].length, 2);
+});
+
+test("mobile sources come before the matching desktop themes and carry their own size", () => {
+  const screens = fakeScreens({ one: ["dark", "light"], two: ["dark", "light"] });
+  screens.one.mobile = {
+    width: 800,
+    height: 1000,
+    files: { dark: "src/screens/one-mobile-dark", light: "src/screens/one-mobile-light" },
+  };
+  const html = renderPage(fakePage(["one", "two"]), { screens });
+  const [mobile, desktop] = [...html.matchAll(/<picture[^>]*>([\s\S]*?)<\/picture>/g)].map(([, content]) => content);
+  const sources = [...mobile.matchAll(/<source\b[^>]*>/g)].map(([source]) => source);
+  assert.equal(sources.length, 7);
+  for (const [index, format] of ["avif", "webp"].entries()) {
+    assert.match(sources[index], /media="\(max-width: 640px\) and \(prefers-color-scheme: light\)"/);
+    assert.ok(sources[index].includes(`one-mobile-light.${format}`));
+    assert.match(sources[index + 2], /media="\(max-width: 640px\)"/);
+    assert.ok(sources[index + 2].includes(`one-mobile-dark.${format}`));
+  }
+  for (const source of sources.slice(0, 4)) assert.match(source, /width="800" height="1000"/);
+  assert.match(sources[4], /prefers-color-scheme: light/);
+  assert.doesNotMatch(desktop, /max-width|mobile/);
 });
 
 test("captures that share no theme are an error", () => {

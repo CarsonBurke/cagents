@@ -771,7 +771,7 @@ main > .section:has(+ .closing) {
 }
 
 .feature-page .shot.portrait {
-  max-width: 30rem;
+  max-width: 36rem;
 }
 
 .feature-details {
@@ -813,19 +813,13 @@ main > .section:has(+ .closing) {
 
 /* The accounts capture is one tall pane; keep it at its natural reading size. */
 .feature:first-child .shot {
-  max-width: 24rem;
+  max-width: 36rem;
 }
 
-/* The tall accounts capture sits beside its copy as soon as both fit. */
-@media (min-width: 45rem) and (max-width: 959.98px) {
-  .feature:first-child {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: clamp(2rem, 4vw, 3rem);
-  }
-}
-
-/* Its stage hugs the capture, and the copy starts level with the stage. */
-@media (min-width: 45rem) {
+/* Beside its copy, the accounts stage hugs the capture, and the copy starts
+   level with the stage. Narrower windows stack them, so the table stays
+   readable. */
+@media (min-width: 960px) {
   .feature:first-child {
     align-items: start;
   }
@@ -836,7 +830,7 @@ main > .section:has(+ .closing) {
 
   .feature:first-child .stage {
     justify-self: end;
-    width: min(100%, calc(24rem + 2 * clamp(1.25rem, 4vw, 3rem) + 2px));
+    width: min(100%, calc(36rem + 2 * clamp(1.25rem, 4vw, 3rem) + 2px));
   }
 }
 
