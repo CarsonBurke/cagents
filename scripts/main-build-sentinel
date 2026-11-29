@@ -270,8 +270,9 @@ def check_lane(command, checkout, environment, log_path, warnings_path, packages
     file; returns the exit status and how many such warnings there were."""
     log_path.write_text("")
     warnings = cargo_warnings.Warnings(packages)
+    # mise 2025.9.9 repeats the value when a variadic argument uses --flag=value.
     with (log_path.open("a") as log,
-          subprocess.Popen([*command, "--message-format=json"], cwd=checkout, env=environment,
+          subprocess.Popen([*command, "--message-format", "json"], cwd=checkout, env=environment,
                            stdout=subprocess.PIPE, stderr=log, text=True, errors="replace") as process):
         for line in process.stdout:
             _, text = warnings.read(line)
