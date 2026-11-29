@@ -455,6 +455,7 @@ mod tests {
                 revision: 1,
                 panes: vec![pane],
                 retired: vec![],
+                chat_pane_successions: vec![],
             }],
             ..Default::default()
         };
