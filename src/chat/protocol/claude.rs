@@ -710,12 +710,25 @@ impl ScopedId {
         exit_code: Option<i32>,
         output: Option<String>,
     ) -> Event {
+        self.settlement_with(
+            status,
+            exit_code,
+            output.map(chat::ToolSettlementDetail::Output),
+        )
+    }
+
+    fn settlement_with(
+        self,
+        status: ToolStatus,
+        exit_code: Option<i32>,
+        detail: Option<chat::ToolSettlementDetail>,
+    ) -> Event {
         Event::ToolSettlement {
             parent: self.parent,
             id: self.id,
             status,
             exit_code,
-            output,
+            detail,
         }
     }
 }
@@ -3371,14 +3384,19 @@ impl Claude {
                         {
                             self.skill_loads.push_back(load);
                         }
-                        if let Some(task) = structured["backgroundTaskId"].as_str() {
-                            self.foreground_tasks.retain(|known| known != task);
-                            self.background_launch(&tool_id, history, &mut item.content);
-                            if item.content.status() == Some(ToolStatus::Running) {
-                                self.launched(ScopedId::new(child, &tool_id));
-                                self.command_task_call(task, &tool_id);
-                            }
-                        }
+                        let background_settled =
+                            if let Some(task) = structured["backgroundTaskId"].as_str() {
+                                self.foreground_tasks.retain(|known| known != task);
+                                let settled =
+                                    self.background_launch(&tool_id, history, &mut item.content);
+                                if item.content.status() == Some(ToolStatus::Running) {
+                                    self.launched(ScopedId::new(child, &tool_id));
+                                    self.command_task_call(task, &tool_id);
+                                }
+                                settled
+                            } else {
+                                false
+                            };
                         if matches!(&item.content, ItemContent::Tool { name, .. } if name == "Agent")
                         {
                             // A nested agent's progress never reaches this
@@ -3477,24 +3495,61 @@ impl Claude {
                             self.refused_calls.push(ScopedId::new(child, &item.id));
                         }
                         if patch_only {
+                            use chat::ToolSettlementDetail as Detail;
                             let status = item.content.status().unwrap_or(ToolStatus::Succeeded);
-                            if let Some(tool) = self.tools.get_mut(&key) {
-                                tool.status = Some(status);
-                            }
                             let exit_code = match &item.content {
                                 ItemContent::Command { exit_code, .. } => *exit_code,
                                 _ => None,
                             };
-                            let output = if keep_instructions || (!history && !fresh_live_carrier) {
+                            let detail = if keep_instructions || (!history && !fresh_live_carrier) {
                                 None
                             } else {
                                 match item.content {
+                                    ItemContent::Tool { name, output, .. }
+                                        if kind == Some(ToolKind::Changes) =>
+                                    {
+                                        Some(Detail::EditFailed {
+                                            name,
+                                            input: self.tool_inputs.get(&key).cloned(),
+                                            output,
+                                        })
+                                    }
+                                    ItemContent::Changes { .. } => {
+                                        let (updated, diff) =
+                                            super::claude_edits::applied_detail(structured);
+                                        (updated || diff.is_some())
+                                            .then_some(Detail::EditApplied { updated, diff })
+                                    }
+                                    ItemContent::Command { output, .. } if background_settled => {
+                                        // A late acknowledgement must preserve any result
+                                        // already projected, even if its summary no longer
+                                        // fits in this adapter's optional cache.
+                                        Some(Detail::CommandSummary(output))
+                                    }
                                     ItemContent::Command { output, .. }
-                                    | ItemContent::Tool { output, .. } => Some(output),
+                                    | ItemContent::Tool { output, .. } => {
+                                        Some(Detail::Output(output))
+                                    }
                                     _ => None,
                                 }
                             };
-                            step.events.push(key.settlement(status, exit_code, output));
+                            if let Some(tool) = self.tools.get_mut(&key) {
+                                tool.status = Some(status);
+                                if matches!(
+                                    detail,
+                                    Some(Detail::EditFailed { .. } | Detail::EditApplied { .. })
+                                ) {
+                                    self.tool_bodies.remove(std::mem::replace(
+                                        &mut tool.body,
+                                        Body::Unavailable,
+                                    ));
+                                    if matches!(detail, Some(Detail::EditFailed { .. })) {
+                                        tool.kind = ToolKind::Tool;
+                                    }
+                                }
+                            }
+                            step.events
+                                .push(key.settlement_with(status, exit_code, detail));
                         } else {
                             self.tool(child, &item);
                             step.events.push(Event::Item(item));
@@ -3714,7 +3769,9 @@ impl Claude {
     /// the model's to use. The command has not finished: it runs until its
     /// task's notification settles it, which a replayed history may already
     /// hold.
-    fn background_launch(&self, tool: &str, history: bool, content: &mut ItemContent) {
+    ///
+    /// Returns whether a prior completion already settled the command.
+    fn background_launch(&self, tool: &str, history: bool, content: &mut ItemContent) -> bool {
         let ItemContent::Command {
             output,
             status: status @ ToolStatus::Succeeded,
@@ -3722,7 +3779,7 @@ impl Claude {
             ..
         } = content
         else {
-            return;
+            return false;
         };
         output.clear();
         *status = ToolStatus::Running;
@@ -3736,7 +3793,10 @@ impl Claude {
                 summary: self.tool_bodies.load(&outcome.summary).unwrap_or_default(),
             });
         match outcome.as_ref().or_else(|| self.history_outcomes.get(tool)) {
-            Some(outcome) => outcome.settle(content),
+            Some(outcome) => {
+                outcome.settle(content);
+                true
+            }
             // A history that never recorded the outcome cannot be waited on:
             // the Claude Code process that ran the command ended, and its
             // background commands with it. How the command went is unknown,
@@ -3744,8 +3804,9 @@ impl Claude {
             None if history => {
                 *status = ToolStatus::Stopped;
                 output.push_str(UNRECORDED_BACKGROUND_RESULT);
+                false
             }
-            None => {}
+            None => false,
         }
     }
 
@@ -3768,8 +3829,11 @@ impl Claude {
             if let Some(tool) = self.tools.get_mut(&key) {
                 tool.status = Some(outcome.status);
             }
-            step.events
-                .push(key.settlement(outcome.status, outcome.exit_code, None));
+            step.events.push(key.settlement_with(
+                outcome.status,
+                outcome.exit_code,
+                Some(chat::ToolSettlementDetail::CommandSummary(outcome.summary)),
+            ));
             return;
         };
         let before = item.content.clone();
@@ -8041,11 +8105,11 @@ fn settled(events: Vec<Event>) -> Vec<Item> {
                 id,
                 status,
                 exit_code,
-                output,
+                detail,
             } => {
                 if let Some(&position) = positions.get(&id) {
                     let item = &mut page[position];
-                    item.settle_tool(status, exit_code, output, item.at);
+                    item.settle_tool(status, exit_code, detail, item.at);
                 }
             }
             _ => {}

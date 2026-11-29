@@ -17314,6 +17314,189 @@ fn a_full_spill_settles_a_task_without_replacing_its_command() {
     )));
 }
 
+struct SpillProjection {
+    adapter: Claude,
+    store: crate::chat::runtime::Store,
+    snapshot: chat::Snapshot,
+    _filler: Body<String>,
+}
+
+impl SpillProjection {
+    fn new() -> Self {
+        let mut adapter = Claude::default();
+        adapter.tool_bodies.exhaust_spill();
+        let filler = "x".repeat(tool_bodies::RESIDENT_BYTES);
+        let filler = adapter.tool_bodies.save(&filler, filler.len(), None);
+        Self {
+            adapter,
+            store: crate::chat::runtime::Store::new().unwrap(),
+            snapshot: chat::Snapshot::default(),
+            _filler: filler,
+        }
+    }
+
+    fn apply(&mut self, step: Step) {
+        for event in step.events {
+            let projected = self.store.apply(event).unwrap();
+            crate::chat::runtime::project_events_for_test(&mut self.snapshot, projected);
+        }
+        self.store.publish_files(&mut self.snapshot).unwrap();
+        assert!(self.adapter.tool_bodies.resident_bytes <= tool_bodies::RESIDENT_BYTES);
+    }
+
+    fn receive(&mut self, frame: Value) {
+        let step = self.adapter.receive(frame).unwrap();
+        self.apply(step);
+    }
+
+    fn item(&mut self, parent: Option<&str>, id: &str) -> ItemContent {
+        let items = match parent {
+            Some(parent) => self
+                .snapshot
+                .subagents
+                .iter()
+                .find(|child| child.id == parent)
+                .unwrap()
+                .items
+                .clone(),
+            None => self.store.items_for_test(),
+        };
+        items
+            .iter()
+            .find(|item| item.id == id)
+            .unwrap()
+            .content
+            .clone()
+    }
+}
+
+#[test]
+fn a_full_spill_projects_authoritative_edit_results_in_both_scopes() {
+    let mut fixture = SpillProjection::new();
+    for (parent, id, path) in [
+        (None, "root-write", "/project/root.txt"),
+        (Some("worker"), "child-write", "/project/child.txt"),
+    ] {
+        fixture.receive(json!({
+            "type":"assistant", "uuid":format!("{id}-open"), "parent_tool_use_id":parent,
+            "message":{"content":[{"type":"tool_use","id":id,"name":"Write",
+                "input":{"file_path":path,"content":"x".repeat(70 * 1024)}}]}
+        }));
+        assert!(matches!(
+            fixture.adapter.tools[&ScopedId::new(parent, id)].body,
+            Body::Unavailable
+        ));
+        if parent.is_some() {
+            assert!(matches!(fixture.item(parent, id), ItemContent::Text { .. }));
+        }
+        let error = json!({
+            "type":"user", "uuid":format!("{id}-error"), "parent_tool_use_id":parent,
+            "message":{"content":[{"type":"tool_result","tool_use_id":id,
+                "is_error":true,"content":"<tool_use_error>Error: disk is full</tool_use_error>"}]}
+        });
+        fixture.receive(error.clone());
+        fixture.receive(error);
+        let expected_input = json!({"file_path":path}).to_string();
+        assert!(matches!(
+            fixture.item(parent, id),
+            ItemContent::Tool { name, status: ToolStatus::Failed, input, output }
+                if name == "Write" && input == expected_input
+                    && output == "disk is full"
+        ));
+        assert!(
+            !fixture
+                .snapshot
+                .file_changes
+                .files
+                .iter()
+                .any(|file| file.key.path == path)
+        );
+    }
+
+    for (parent, id, path) in [
+        (None, "root-edit", "/project/root.txt"),
+        (Some("worker"), "child-edit", "/project/child.txt"),
+    ] {
+        fixture.receive(json!({
+            "type":"assistant", "uuid":format!("{id}-open"), "parent_tool_use_id":parent,
+            "message":{"content":[{"type":"tool_use","id":id,"name":"Edit",
+                "input":{"file_path":path,"old_string":"","new_string":"proposed"}}]}
+        }));
+        let result = json!({
+            "type":"user", "uuid":format!("{id}-result"), "parent_tool_use_id":parent,
+            "tool_use_result":{"type":"update","structuredPatch":[
+                {"oldStart":14,"oldLines":1,"newStart":14,"newLines":1,"lines":["-before","+confirmed"]}
+            ]},
+            "message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"applied"}]}
+        });
+        fixture.receive(result.clone());
+        fixture.receive(result);
+        assert!(matches!(
+            fixture.item(parent, id),
+            ItemContent::Changes { changes, status: ToolStatus::Succeeded }
+                if matches!(&changes[..], [change] if change.path == path
+                    && change.kind == chat::ChangeKind::Updated && change.lines == chat::LineOrigin::File
+                    && change.diff == "@@ -14,1 +14,1 @@\n-before\n+confirmed\n")
+        ));
+    }
+}
+
+#[test]
+fn a_full_spill_fills_only_empty_background_command_output() {
+    let mut fixture = SpillProjection::new();
+    for (parent, id, output, completed_first) in [
+        (None, "empty-root", "", false),
+        (None, "output-root", "actual root output", false),
+        (None, "early-root", "", true),
+        (Some("worker"), "empty-child", "", false),
+        (Some("worker"), "output-child", "actual child output", false),
+        (Some("worker"), "early-child", "", true),
+    ] {
+        fixture.receive(json!({
+            "type":"assistant", "uuid":format!("{id}-open"), "parent_tool_use_id":parent,
+            "message":{"content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":"cargo test"}}]}
+        }));
+        let mut ack = json!({
+            "type":"user", "uuid":format!("{id}-ack"), "parent_tool_use_id":parent,
+            "message":{"content":[{"type":"tool_result","tool_use_id":id,"content":output}]}
+        });
+        if output.is_empty() {
+            ack["tool_use_result"] = json!({"backgroundTaskId":format!("task-{id}")});
+            ack["message"]["content"][0]["content"] = json!("background launch acknowledged");
+        }
+        let summary = "Background command failed with exit code 7";
+        let complete = |fixture: &mut SpillProjection| {
+            let mut result = Step::default();
+            fixture.adapter.settle_task_call(
+                id,
+                TaskOutcome::new(ToolStatus::Failed, summary),
+                &mut result,
+            );
+            fixture.apply(result);
+        };
+        if completed_first {
+            complete(&mut fixture);
+        }
+        fixture.receive(ack);
+        assert!(matches!(
+            fixture.adapter.tools[&ScopedId::new(parent, id)].body,
+            Body::Unavailable
+        ));
+        if !completed_first {
+            assert!(matches!(
+                fixture.item(parent, id), ItemContent::Command { output: text, .. } if text == output
+            ));
+            complete(&mut fixture);
+        }
+        let expected = if output.is_empty() { summary } else { output };
+        assert!(matches!(
+            fixture.item(parent, id), ItemContent::Command { command, output: text,
+                status: ToolStatus::Failed, exit_code: Some(7), .. }
+                if command == "cargo test" && text == expected
+        ));
+    }
+}
+
 #[test]
 fn a_full_spill_keeps_skill_instructions_through_replayed_call_and_ack() {
     let mut adapter = Claude::default();
@@ -17410,7 +17593,7 @@ fn skill_load_survives_unavailable_call(spill_read_fails: bool) {
     let instructions = adapter.receive(json!({"type":"user","uuid":"instructions","isSynthetic":true,"message":{"content":[{"type":"text","text":SKILL_BODY}]}})).unwrap();
     assert!(instructions.events.iter().any(|event| matches!(
         event,
-        Event::ToolSettlement { parent: None, id, status: ToolStatus::Running, output: Some(output), .. }
+        Event::ToolSettlement { parent: None, id, status: ToolStatus::Running, detail: Some(chat::ToolSettlementDetail::Output(output)), .. }
             if id == "skill" && output == SKILL_BODY
     )));
     assert!(matches!(adapter.tools[&key].body, Body::Unavailable));
@@ -17419,7 +17602,7 @@ fn skill_load_survives_unavailable_call(spill_read_fails: bool) {
     let ack = adapter.receive(json!({"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":"skill","content":"Launching skill: release-notes"}]}})).unwrap();
     assert!(ack.events.iter().any(|event| matches!(
         event,
-        Event::ToolSettlement { parent: None, id, status: ToolStatus::Succeeded, output: None, .. }
+        Event::ToolSettlement { parent: None, id, status: ToolStatus::Succeeded, detail: None, .. }
             if id == "skill"
     )));
 }
@@ -17454,7 +17637,7 @@ fn a_full_spill_preserves_fresh_output_and_agent_launch_receipts() {
     })).unwrap();
     assert!(result.events.iter().any(|event| matches!(
         event,
-        Event::ToolSettlement { id, output: Some(output), status: ToolStatus::Succeeded, .. }
+        Event::ToolSettlement { id, detail: Some(chat::ToolSettlementDetail::Output(output)), status: ToolStatus::Succeeded, .. }
             if id == "bash" && output == "Done\n[image attachment]"
     )));
     assert!(result.events.iter().any(|event| matches!(

@@ -1,9 +1,9 @@
 //! Ingestion-owned edit metadata. Patch bytes remain pageable SQLite chunks.
 use super::{Store, StoreError};
 use crate::chat::{
-    Command, Event, FileChangeKey, FileChangePage, FileChangePatch, FileChangeSource,
-    FileChangeSummary, FileChangesCoverage, FileChangesSummary, FilePatchCursor, Item, ItemContent,
-    Snapshot, ToolStatus,
+    ChangeKind, Command, Event, FileChange, FileChangeKey, FileChangePage, FileChangePatch,
+    FileChangeSource, FileChangeSummary, FileChangesCoverage, FileChangesSummary, FilePatchCursor,
+    Item, ItemContent, LineOrigin, Role, Snapshot, ToolStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -251,14 +251,32 @@ impl Store {
         source: &str,
         id: &str,
         status: ToolStatus,
+        updated: bool,
     ) -> Result<(), StoreError> {
+        let rows = self.file_item_totals(source, id)?;
+        let kind = (updated && rows.len() == 1)
+            .then(|| postcard::to_stdvec(&ChangeKind::Updated))
+            .transpose()?;
         let mut changed = false;
-        for (path, previous, imported, added, deleted) in self.file_item_totals(source, id)? {
+        for (path, previous, imported, added, deleted) in rows {
             let previous = postcard::from_bytes(&previous)?;
             if previous != status {
                 let counts = added.zip(deleted);
                 self.adjust_file_total(source, &path, previous, imported, counts, -1)?;
                 self.adjust_file_total(source, &path, status, imported, counts, 1)?;
+                changed = true;
+            }
+            if let Some(kind) = kind.as_deref()
+                && self.db.execute(
+                    "UPDATE file_edits SET kind=?3
+                     WHERE source=?1 AND item_id=?2 AND kind<>?3",
+                    params![source, id, kind],
+                )? != 0
+            {
+                self.db.execute(
+                    "UPDATE file_totals SET revision=?3 WHERE source=?1 AND path=?2",
+                    params![source, path, self.file_revision.saturating_add(1)],
+                )?;
                 changed = true;
             }
         }
@@ -270,6 +288,40 @@ impl Store {
             self.file_revision = self.file_revision.saturating_add(1);
         }
         Ok(())
+    }
+
+    /// The child transcript can trim the existing row but keeps its exact
+    /// edit in the file index. A replacement needs the path and kind only.
+    pub(super) fn child_edit(&self, source: &str, id: &str) -> Result<Option<Item>, StoreError> {
+        let row: Option<(String, Vec<u8>)> = self
+            .db
+            .query_row(
+                "SELECT path,kind FROM file_edits
+             WHERE source=?1 AND item_id=?2 AND file_index=0 AND NOT EXISTS (
+                 SELECT 1 FROM file_edits WHERE source=?1 AND item_id=?2 AND file_index=1
+             )",
+                params![source, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((path, kind)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(Item {
+            id: id.to_owned(),
+            role: Role::Assistant,
+            started_at: None,
+            at: None,
+            content: ItemContent::Changes {
+                changes: vec![FileChange {
+                    path,
+                    kind: postcard::from_bytes(&kind)?,
+                    diff: String::new(),
+                    lines: LineOrigin::default(),
+                }],
+                status: ToolStatus::Running,
+            },
+        }))
     }
 
     fn remove_file_item(&mut self, source: &str, id: &str) -> Result<bool, StoreError> {

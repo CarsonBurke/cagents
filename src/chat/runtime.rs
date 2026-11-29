@@ -5567,10 +5567,10 @@ fn apply_projected_event(
             id,
             status,
             exit_code,
-            output,
+            detail,
         } => {
             let settle = |item: &mut Arc<Item>| {
-                Arc::make_mut(item).settle_tool(status, exit_code, output, observed_at());
+                Arc::make_mut(item).settle_tool(status, exit_code, detail, observed_at());
             };
             if let Some(parent) = parent {
                 if let Some(agent) = state.subagents.iter_mut().find(|agent| agent.id == parent)

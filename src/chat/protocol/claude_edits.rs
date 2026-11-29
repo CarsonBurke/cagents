@@ -106,15 +106,15 @@ pub(super) fn applied(changes: &mut [FileChange], structured: &Value) {
     let [change] = changes else {
         return;
     };
-    if structured["type"] == "update" {
-        change.kind = ChangeKind::Updated;
-    }
-    // Claude Code's patch is made against the file, so its numbers are the
-    // file's wherever the call's were.
-    if let Some(patch) = structured_patch(&structured["structuredPatch"]) {
-        change.diff = patch;
-        change.lines = LineOrigin::File;
-    }
+    let (updated, patch) = applied_detail(structured);
+    change.confirm(updated, patch);
+}
+
+pub(super) fn applied_detail(structured: &Value) -> (bool, Option<String>) {
+    (
+        structured["type"] == "update",
+        structured_patch(&structured["structuredPatch"]),
+    )
 }
 
 /// Claude Code's own patch as unified diff text, or `None` where it reported

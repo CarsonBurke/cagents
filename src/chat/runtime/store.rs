@@ -5,7 +5,9 @@ mod file_changes;
 mod text_copy;
 mod unread;
 use super::observed_at;
-use crate::chat::{Command, Event, Item, ItemContent, Phase, Role};
+use crate::chat::{
+    Command, CommandAction, Event, Item, ItemContent, Phase, Role, ToolSettlementDetail,
+};
 use base64::Engine as _;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -1393,41 +1395,76 @@ impl Store {
                 id,
                 status,
                 exit_code,
-                output,
+                mut detail,
             } => {
+                use ToolSettlementDetail as Detail;
+                let updated = matches!(detail, Some(Detail::EditApplied { updated: true, .. }));
+                let replaces_edit = matches!(
+                    detail,
+                    Some(Detail::EditFailed { .. } | Detail::EditApplied { diff: Some(_), .. })
+                );
                 if let Some(parent) = parent {
                     let source = format!("c:{parent}");
-                    self.with_file_index(|store| store.settle_file_item(&source, &id, status))?;
-                    out.push(Event::ToolSettlement {
-                        parent: Some(parent),
-                        id,
-                        status,
-                        exit_code,
-                        output,
-                    });
-                } else if let Some(metadata) = self
+                    if replaces_edit && let Some(mut item) = self.child_edit(&source, &id)? {
+                        item.settle_tool(status, exit_code, detail, observed_at());
+                        let replacement = Event::SubagentItem { id: parent, item };
+                        self.with_file_index(|store| store.index_child_event(&replacement))?;
+                        out.push(replacement);
+                    } else {
+                        self.with_file_index(|store| {
+                            store.settle_file_item(&source, &id, status, updated)
+                        })?;
+                        out.push(Event::ToolSettlement {
+                            parent: Some(parent),
+                            id,
+                            status,
+                            exit_code,
+                            detail,
+                        });
+                    }
+                } else if let Some((metadata, body_bytes)) = self
                     .db
-                    .query_row("SELECT metadata FROM items WHERE id=?1", [&id], |row| {
-                        row.get::<_, Vec<u8>>(0)
-                    })
+                    .query_row(
+                        "SELECT metadata,len0 FROM items WHERE id=?1",
+                        [&id],
+                        |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
+                    )
                     .optional()?
                 {
                     let mut item: Item = postcard::from_bytes(&metadata)?;
-                    let replace_output = output.is_some()
-                        && matches!(
-                            item.content,
-                            ItemContent::Command { .. } | ItemContent::Tool { .. }
-                        );
-                    let changed = item.settle_tool(status, exit_code, output, observed_at());
-                    if replace_output {
-                        // The ordinary upsert keeps the tool's existing input
-                        // chunks and updates output copy authority atomically.
+                    if matches!(&detail, Some(Detail::CommandSummary(summary)) if body_bytes != 0 || summary.is_empty())
+                    {
+                        detail = None;
+                    }
+                    let replaces_body = match (&detail, &item.content) {
+                        (
+                            Some(Detail::Output(_)),
+                            ItemContent::Tool { .. } | ItemContent::Command { .. },
+                        )
+                        | (
+                            Some(Detail::CommandSummary(_)),
+                            ItemContent::Command {
+                                action: CommandAction::Run,
+                                ..
+                            },
+                        ) => true,
+                        (Some(Detail::EditFailed { .. }), ItemContent::Changes { .. }) => true,
+                        (
+                            Some(Detail::EditApplied { diff: Some(_), .. }),
+                            ItemContent::Changes { changes, .. },
+                        ) => changes.len() == 1,
+                        _ => false,
+                    };
+                    let changed = item.settle_tool(status, exit_code, detail, observed_at());
+                    if replaces_body {
+                        // The ordinary upsert keeps the row's ordinal and
+                        // updates its output, copy and changes indexes together.
                         if let Some(warning) = self.put_inner(item, false)? {
                             out.push(nonfatal(warning));
                         }
                     } else if changed {
                         self.with_file_index(|store| {
-                            store.settle_file_item("", &id, status)?;
+                            store.settle_file_item("", &id, status, updated)?;
                             store.db.execute(
                                 "UPDATE items SET metadata=?2 WHERE id=?1",
                                 params![id, postcard::to_stdvec(&item)?],
@@ -2082,6 +2119,10 @@ impl Store {
     #[cfg(test)]
     pub(super) fn window(&mut self) -> Result<Window, String> {
         self.window_reusing(&mut Vec::new())
+    }
+    #[cfg(test)]
+    pub(crate) fn items_for_test(&mut self) -> Vec<Arc<Item>> {
+        self.window().unwrap().items
     }
     pub(super) fn window_reusing(
         &mut self,
@@ -5372,21 +5413,21 @@ mod tests {
                 id: "step".into(),
                 status: ToolStatus::Failed,
                 exit_code: Some(7),
-                output: Some("tests failed".into()),
+                detail: Some(ToolSettlementDetail::Output("tests failed".into())),
             },
             Event::ToolSettlement {
                 parent: None,
                 id: "step".into(),
                 status: ToolStatus::Running,
                 exit_code: None,
-                output: Some("still compiling".into()),
+                detail: Some(ToolSettlementDetail::Output("still compiling".into())),
             },
             Event::ToolSettlement {
                 parent: None,
                 id: "step".into(),
                 status: ToolStatus::Stopped,
                 exit_code: None,
-                output: None,
+                detail: None,
             },
         ] {
             let projected = store.apply(event).unwrap();
@@ -5421,7 +5462,7 @@ mod tests {
                 id: "step".into(),
                 status: ToolStatus::Succeeded,
                 exit_code: Some(0),
-                output: Some("x".repeat(64 * 1024 + 1)),
+                detail: Some(ToolSettlementDetail::Output("x".repeat(64 * 1024 + 1))),
             })
             .unwrap();
         crate::chat::runtime::project_events_for_test(&mut snapshot, projected);
