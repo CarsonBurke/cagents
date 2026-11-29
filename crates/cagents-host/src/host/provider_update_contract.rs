@@ -1,5 +1,5 @@
 //! The matched CLI and the real host loop, using offline provider releases.
-use super::{DaemonAdmission, user_fixture};
+use super::{DaemonAdmission, fixture_test::MATCHED_HELPER, user_fixture};
 use cagents::{
     account::{
         cache::Cache,
@@ -42,18 +42,32 @@ use std::{
 const DAEMON_OWNER: &str = "CAGENTS_TEST_PROVIDER_DAEMON_OWNER";
 const CHECK_HOSTED_PEER: &str = "CAGENTS_TEST_PROVIDER_CHECK_HOSTED_PEER";
 
+const CLI_PATH: &str = "CAGENTS_TEST_PROVIDER_CLI";
+
 fn matched_cli() -> PathBuf {
-    // Cargo puts this libtest executable in the profile's deps directory.
-    // The host test gate builds the CLI beside that directory.
-    let harness = std::env::current_exe().unwrap();
-    let deps = harness.parent().unwrap();
-    let cli = deps.with_file_name("cagents");
+    let cli = match std::env::var_os(CLI_PATH) {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let helper =
+                std::env::var_os(MATCHED_HELPER).expect("run the host test through the build gate");
+            // The gate resolves both artifacts through Cargo and verifies
+            // that the CLI is beside the daemon helper.
+            PathBuf::from(helper).with_file_name("cagents")
+        }
+    };
     assert!(
-        deps.ends_with("deps") && cli.is_file(),
-        "matched CLI missing at {}; run the host test through the build gate",
+        cli.is_absolute() && cli.is_file(),
+        "matched CLI missing at {}; run through the build gate or set {CLI_PATH} to the same-head CLI's absolute path",
         cli.display()
     );
     cli
+}
+
+fn enter_user() -> bool {
+    user_fixture::enter_with_env(
+        std::iter::once((CLI_PATH, matched_cli().into_os_string()))
+            .chain(crate::retained_fixture::owner_env()),
+    )
 }
 
 /// The daemon is a fresh copy of this harness so test-only peer admission
@@ -126,8 +140,7 @@ fn enter_daemon_contract() -> bool {
         return false;
     }
 
-    !crate::retained_fixture::run_isolated()
-        && user_fixture::enter_with_env(crate::retained_fixture::owner_env())
+    !crate::retained_fixture::run_isolated() && enter_user()
 }
 
 const CURL: &str = r#"#!/bin/sh
@@ -287,6 +300,7 @@ impl Fixture {
             ])
             .env_clear()
             .envs(self.environment())
+            .env(CLI_PATH, matched_cli())
             .env(DAEMON_OWNER, std::process::id().to_string())
             .current_dir(self.0.path())
             .stdin(Stdio::null())
@@ -653,7 +667,7 @@ fn the_daemon_keeps_running_claude_versions_and_preserves_update_failures() {
 
 #[test]
 fn hosted_provider_storage_inspection_leaves_settings_and_installation_untouched() {
-    if !user_fixture::enter() {
+    if !enter_user() {
         return;
     }
     let fixture = Fixture::new();

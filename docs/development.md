@@ -2058,7 +2058,9 @@ These Linux tests drive the matched CLI against a private daemon running in the
 host test harness. Only the fixture driver and the matched CLI processes it
 starts directly act as the synthetic user. A CLI started by the daemon
 still needs its own session authority. Provider homes and release files live
-under the fixture root.
+under the fixture root. If you supply a standalone
+`CAGENTS_TEST_RETAINED_ACTOR_HELPER`, set `CAGENTS_TEST_PROVIDER_CLI` to the
+absolute path to its matching CLI.
 
 Prefer `test-lib` while iterating on UI library tests.
 `mise run test:ui -- --lib MODULE::` builds both the `cagents-ui` and the shared library's test harnesses on
