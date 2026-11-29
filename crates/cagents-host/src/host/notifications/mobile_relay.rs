@@ -1,6 +1,7 @@
 //! A best-effort wake-up from committed attention. The journal stays the
 //! source of truth for unread state and is never changed by relay delivery.
 use std::{
+    collections::HashMap,
     io,
     path::{Path, PathBuf},
     sync::{
@@ -23,7 +24,7 @@ use ureq::{
         transport::{DefaultConnector, NextTimeout},
     },
 };
-use url::Url;
+use url::{Origin, Url};
 
 use super::journal::Journal;
 use crate::{
@@ -166,7 +167,7 @@ fn run(
 ) {
     let mut settings = None;
     let mut journal = None;
-    let mut delivery = Delivery::new(Instant::now());
+    let mut delivery = Delivery::default();
     let (wake, changed) = bounded(1);
     let watch_failed = Arc::new(AtomicBool::new(false));
     let watch = || {
@@ -195,7 +196,7 @@ fn run(
             }
             if let Some(reader) = &mut journal
                 && delivery
-                    .poll(now, reader, settings, |alert| {
+                    .poll(Instant::now, reader, settings, |alert| {
                         if !Settings::load(settings_path).is_ok_and(|current| &current == settings)
                         {
                             return Err(Failure {
@@ -235,14 +236,14 @@ fn run(
                 let Ok(answer) = command else { return };
                 let now = Instant::now();
                 let outcome = match Settings::load(settings_path) {
-                    Ok(settings) if settings.enabled && now >= delivery.next_send => {
+                    Ok(settings) if settings.enabled && now >= delivery.ready_at(now, &settings.server) => {
                         let result = send(&settings, Alert {
                             message: "Mobile notifications are working",
                             title: None,
                             click: None,
                         });
                         let wait = result.as_ref().err().and_then(|failure| failure.retry);
-                        delivery.throttle(Instant::now(), MIN_INTERVAL.max(wait.unwrap_or_default()));
+                        delivery.throttle(&settings.server, Instant::now(), wait.unwrap_or_default());
                         match result {
                             Ok(()) => TestOutcome::Sent,
                             Err(failure) => TestOutcome::Unavailable(failure.message.into()),
@@ -263,11 +264,13 @@ fn run(
     }
 }
 
+#[derive(Default)]
 struct Delivery {
     /// Notices already covered, including the startup and opt-in backlog.
     through: Option<i64>,
     batch: Option<Batch>,
-    next_send: Instant,
+    minimum_until: Option<Instant>,
+    relay_until: HashMap<Origin, Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -279,30 +282,38 @@ struct Batch {
 }
 
 impl Delivery {
-    fn new(now: Instant) -> Self {
-        Self {
-            through: None,
-            batch: None,
-            next_send: now,
-        }
-    }
-
     fn reset(&mut self) {
         self.through = None;
         self.batch = None;
     }
 
-    fn throttle(&mut self, now: Instant, wait: Duration) {
-        self.next_send = now + wait;
+    fn ready_at(&self, now: Instant, server: &Url) -> Instant {
+        self.minimum_until
+            .into_iter()
+            .chain(self.relay_until.get(&server.origin()).copied())
+            .fold(now, Instant::max)
+    }
+
+    fn throttle(&mut self, server: &Url, completed: Instant, wait: Duration) {
+        let minimum = completed + MIN_INTERVAL;
+        self.minimum_until = Some(minimum);
+        // Only keep deadlines extending the global interval. The minimum
+        // interval and bounded retry delay also bound the number of origins.
+        self.relay_until.retain(|_, until| *until > minimum);
+        let until = completed + wait;
+        if until > minimum {
+            self.relay_until.insert(server.origin(), until);
+        }
     }
 
     fn poll(
         &mut self,
-        now: Instant,
+        clock: impl Fn() -> Instant,
         journal: &mut Journal,
         settings: &Settings,
         send: impl FnOnce(Alert) -> Result<(), Failure>,
     ) -> Result<(), diesel::result::Error> {
+        let now = clock();
         let latest = journal.latest_ordinal()?;
         let Some(mut through) = self.through else {
             self.through = Some(latest);
@@ -340,14 +351,14 @@ impl Delivery {
             self.batch = None;
             return Ok(());
         };
-        if now < batch.due || now < self.next_send {
+        if now < batch.due || now < self.ready_at(now, &settings.server) {
             self.batch = Some(batch);
             return Ok(());
         }
         batch.attempts += 1;
         let result = send(alert);
         let retry_after = result.err().and_then(|failure| failure.retry);
-        let mut wait = MIN_INTERVAL.max(retry_after.unwrap_or_default());
+        let mut wait = retry_after.unwrap_or_default();
         if retry_after.is_some() && batch.attempts < MAX_ATTEMPTS {
             self.batch = Some(batch);
             wait = wait.max(Duration::from_secs(1 << batch.attempts));
@@ -355,7 +366,7 @@ impl Delivery {
             self.through = Some(batch.through);
             self.batch = None;
         }
-        self.throttle(now, wait);
+        self.throttle(&settings.server, clock(), wait);
         Ok(())
     }
 }

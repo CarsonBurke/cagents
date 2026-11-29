@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
@@ -132,16 +133,16 @@ fn delivers_one_minimal_alert_for_the_latest_unread_conversation() {
     let mut fixture = Fixture::new();
     fixture.record(Kind::Waiting); // startup backlog
     let now = Instant::now();
-    let mut delivery = Delivery::new(now);
+    let mut delivery = Delivery::default();
     let never = |_| panic!("unexpected delivery");
     let settings = &fixture.settings.clone();
     delivery
-        .poll(now, &mut fixture.journal, settings, never)
+        .poll(|| now, &mut fixture.journal, settings, never)
         .unwrap();
 
     fixture.record(Kind::Waiting);
     delivery
-        .poll(now, &mut fixture.journal, settings, never)
+        .poll(|| now, &mut fixture.journal, settings, never)
         .unwrap();
     let latest = fixture.record(Kind::Failed);
     let dismissed = fixture.record(Kind::Waiting);
@@ -159,7 +160,7 @@ fn delivers_one_minimal_alert_for_the_latest_unread_conversation() {
         .unwrap();
     delivery
         .poll(
-            now + COALESCE,
+            || now + COALESCE,
             &mut fixture.journal,
             &fixture.settings,
             |alert| publish(&local_http(), &fixture.settings, &fixture.keys, alert),
@@ -176,7 +177,7 @@ fn delivers_one_minimal_alert_for_the_latest_unread_conversation() {
     );
     delivery
         .poll(
-            now + COALESCE + MIN_INTERVAL,
+            || now + COALESCE + MIN_INTERVAL,
             &mut fixture.journal,
             settings,
             never,
@@ -208,60 +209,81 @@ fn delivers_one_minimal_alert_for_the_latest_unread_conversation() {
 fn bounds_retries_rechecks_acknowledgement_and_expires_a_rate_limited_batch() {
     let mut fixture = Fixture::new();
     let now = Instant::now();
-    let mut delivery = Delivery::new(now);
+    let mut delivery = Delivery::default();
     let never = |_| panic!("unexpected delivery");
     let settings = fixture.settings.clone();
     delivery
-        .poll(now, &mut fixture.journal, &settings, never)
+        .poll(|| now, &mut fixture.journal, &settings, never)
         .unwrap();
     fixture.record(Kind::Waiting);
     delivery
-        .poll(now, &mut fixture.journal, &settings, never)
+        .poll(|| now, &mut fixture.journal, &settings, never)
         .unwrap();
     let http = local_http();
     let mut at = now + COALESCE;
     for _ in 0..MAX_ATTEMPTS {
         let (server, response) = endpoint("503 Service Unavailable", "");
         delivery
-            .poll(at, &mut fixture.journal, &settings, |alert| {
-                http.post(&server, "fixture", alert)
-            })
+            .poll(
+                || at,
+                &mut fixture.journal,
+                &settings,
+                |alert| http.post(&server, "fixture", alert),
+            )
             .unwrap();
         response.join().unwrap();
         delivery
             .poll(
-                at + Duration::from_secs(1),
+                || at + Duration::from_secs(1),
                 &mut fixture.journal,
                 &settings,
                 never,
             )
             .unwrap();
-        at = delivery.next_send;
+        at = delivery.ready_at(at, &settings.server);
     }
     delivery
-        .poll(at, &mut fixture.journal, &settings, never)
+        .poll(|| at, &mut fixture.journal, &settings, never)
         .unwrap();
 
     let note = fixture.record(Kind::Failed);
     delivery
-        .poll(at, &mut fixture.journal, &settings, never)
+        .poll(|| at, &mut fixture.journal, &settings, never)
         .unwrap();
     let (server, response) = endpoint("429 Too Many Requests", "Retry-After: 45\r\n");
+    let clock = Cell::new(at + COALESCE);
+    let completed = clock.get() + HTTP_TIMEOUT;
     delivery
-        .poll(at + COALESCE, &mut fixture.journal, &settings, |alert| {
-            http.post(&server, "fixture", alert)
-        })
+        .poll(
+            || clock.get(),
+            &mut fixture.journal,
+            &settings,
+            |alert| {
+                let outcome = http.post(&server, "fixture", alert);
+                clock.set(completed);
+                outcome
+            },
+        )
         .unwrap();
     response.join().unwrap();
-    assert_eq!(delivery.next_send, at + COALESCE + Duration::from_secs(45));
+    let retry_at = completed + Duration::from_secs(45);
+    assert_eq!(delivery.ready_at(completed, &settings.server), retry_at);
     let new_notice = fixture.record(Kind::Failed);
     delivery
-        .poll(at + MAX_AGE, &mut fixture.journal, &settings, never)
+        .poll(|| at + MAX_AGE, &mut fixture.journal, &settings, never)
+        .unwrap();
+    delivery
+        .poll(
+            || retry_at - Duration::from_secs(1),
+            &mut fixture.journal,
+            &settings,
+            never,
+        )
         .unwrap();
     let (server, response) = endpoint("200 OK", "");
     delivery
         .poll(
-            at + COALESCE + Duration::from_secs(45),
+            || retry_at,
             &mut fixture.journal,
             &settings,
             |alert| http.post(&server, "fixture", alert),
@@ -286,24 +308,44 @@ fn bounds_retries_rechecks_acknowledgement_and_expires_a_rate_limited_batch() {
     let at = at + Duration::from_secs(60);
     let note = fixture.record(Kind::Failed);
     delivery
-        .poll(at, &mut fixture.journal, &settings, never)
+        .poll(|| at, &mut fixture.journal, &settings, never)
         .unwrap();
     let (server, response) = endpoint("503 Service Unavailable", "");
     delivery
-        .poll(at + COALESCE, &mut fixture.journal, &settings, |alert| {
-            http.post(&server, "fixture", alert)
-        })
+        .poll(
+            || at + COALESCE,
+            &mut fixture.journal,
+            &settings,
+            |alert| http.post(&server, "fixture", alert),
+        )
         .unwrap();
     response.join().unwrap();
     fixture.journal.acknowledge(note.id).unwrap();
     delivery
         .poll(
-            at + COALESCE + MIN_INTERVAL,
+            || at + COALESCE + MIN_INTERVAL,
             &mut fixture.journal,
             &settings,
             never,
         )
         .unwrap();
+}
+
+#[test]
+fn relay_cooldown_follows_the_origin_across_settings_changes() {
+    let mut delivery = Delivery::default();
+    let now = Instant::now();
+    let first = Url::parse("https://relay.example.org").unwrap();
+    let second = Url::parse("https://other.example.org").unwrap();
+    let retry = Duration::from_secs(45);
+    delivery.throttle(&first, now, retry);
+    delivery.reset();
+
+    let second_ready = now + MIN_INTERVAL;
+    assert_eq!(delivery.ready_at(now, &second), second_ready);
+    delivery.throttle(&second, second_ready, Duration::ZERO);
+    delivery.reset();
+    assert_eq!(delivery.ready_at(second_ready, &first), now + retry);
 }
 
 #[test]
