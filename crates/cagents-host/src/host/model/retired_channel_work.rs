@@ -205,6 +205,7 @@ mod tests {
                     revision: index as u64 + 11,
                     panes: if populated { vec![pane()] } else { vec![] },
                     retired: vec![CardId::new()],
+                    chat_pane_successions: Vec::new(),
                 },
             )
             .unwrap();

@@ -548,6 +548,7 @@ mod tests {
             revision: 1,
             panes: vec![pane],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         });
         app.shared_views.attached.insert(card);
         app.initialize_terminal_save_test_scope(scope);

@@ -238,6 +238,10 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            35 => {
+                tx.execute_batch("DROP TABLE chat_pane_successions;")
+                    .map_err(|error| error.to_string())?;
+            }
             // An older daemon lists projects in each window's own order.
             34 => {
                 tx.execute_batch("DROP TABLE project_order;")
@@ -425,6 +429,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static THIRTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static THIRTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static THIRTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static THIRTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -449,6 +454,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         32 => &THIRTY_TWO,
         33 => &THIRTY_THREE,
         34 => &THIRTY_FOUR,
+        35 => &THIRTY_FIVE,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published

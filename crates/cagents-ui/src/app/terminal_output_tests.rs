@@ -1303,6 +1303,7 @@ fn refused_optimistic_channel_title_is_restored_by_equal_authoritative_read() {
                 revision: 1,
                 panes: vec![pane],
                 retired: Vec::new(),
+                chat_pane_successions: Vec::new(),
             }],
             ..WorkspaceModel::default()
         };

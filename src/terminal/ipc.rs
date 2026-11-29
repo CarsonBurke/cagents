@@ -424,7 +424,11 @@ use crate::{
 /// `ImageStaging` reply, which carry an image a device window sends from
 /// its own computer to the device in parts. A daemon before it could not
 /// decode it.
-pub const PROTOCOL_VERSION: u16 = 243;
+///
+/// Version 244 appends the session listing with saved-pane placement
+/// annotations and carries a resumed chat's descriptor on a transfer edge.
+/// Retained CLIs keep their existing directory replies.
+pub const PROTOCOL_VERSION: u16 = 244;
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
@@ -455,11 +459,11 @@ mod older_clients;
 pub use older_clients::{
     ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, CHANNEL_CHECKOUT, DRAFT_MODEL_IN_LAUNCH,
     ENDED_TOOL_STATUS, HISTORY_EXTENTS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN,
-    PLAN_AND_RESET_READINGS, PROJECT_ORDER, QUEUE_HOLDS, SEND_QUEUED_NOW, SIDE_QUESTIONS,
-    USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WithoutTrailing,
+    PLAN_AND_RESET_READINGS, PROJECT_ORDER, QUEUE_HOLDS, RESUMED_PANE_MOVES, SEND_QUEUED_NOW,
+    SIDE_QUESTIONS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WithoutTrailing,
     before_acp_reasoning_observations, before_history_extents, before_project_order,
-    before_queue_holds, before_send_queued_now, before_side_questions, decoding_before,
-    decoding_from, encoding_before, encoding_for,
+    before_queue_holds, before_resumed_pane_moves, before_send_queued_now, before_side_questions,
+    decoding_before, decoding_from, encoding_before, encoding_for,
 };
 pub use older_clients::{OlderClient, is_cli_peer, older_client};
 

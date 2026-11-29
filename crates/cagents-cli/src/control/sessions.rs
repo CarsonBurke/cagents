@@ -4,8 +4,8 @@ use super::*;
 use cagents::agent_execution::{
     Authority, Operation, Reply,
     directory::{
-        Entry, Member, Members, Owner, Relation, Scope, SessionAccount, Sessions, Surface,
-        UsageLimit,
+        Entry, Member, Members, Owner, PanePlacement, Relation, Scope, SessionAccount, Sessions,
+        Surface, UsageLimit,
     },
 };
 use cagents::control::grammar::sessions::*;
@@ -125,22 +125,25 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     } else {
         Scope::Containing(current_directory()?)
     };
-    let mut client = control_daemon_client()?;
-    let directory = read_with(&mut client, scope)?;
     let selected = &arguments.fields.fields;
-    // The human listing and full JSON report chats with no pane. Selected
-    // fields never include that annotation, so they need no workspace model.
-    let unshown = if selected.is_empty() {
-        unshown(&mut client, &directory)
+    let (directory, placement) = if selected.is_empty() {
+        let listing = request(
+            Operation::SessionsWithPlacement(scope),
+            |reply| match reply {
+                Reply::SessionsWithPlacement(listing) => Some(listing),
+                _ => None,
+            },
+        )?;
+        (listing.context.into_sessions(), listing.placement)
     } else {
-        BTreeSet::new()
+        (read(scope)?, BTreeMap::new())
     };
     let now = now_ms();
     Ok(listing_output(
         "sessions",
         &directory,
         super::human_output(),
-        |directory| sessions_human(directory, &unshown, &super::format::program(), now),
+        |directory| sessions_human(directory, &placement, &super::format::program(), now),
         |directory| {
             let mut data = listing_json(
                 json!({ "scope": fields::word(&directory.scope) }),
@@ -149,16 +152,15 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
                 selected,
                 now,
             );
-            if !unshown.is_empty() {
-                mark_unshown(&mut data, &unshown);
-            }
+            annotate_placement(&mut data, &placement);
             data
         },
     ))
 }
 
-/// Marks each listed row no saved pane shows with `"no_pane": true`.
-fn mark_unshown(data: &mut Value, unshown: &BTreeSet<TerminalId>) {
+/// Add placement warnings to the full listing while retaining `no_pane`
+/// for consumers that use it to find conversations to open in a channel.
+fn annotate_placement(data: &mut Value, placement: &BTreeMap<TerminalId, PanePlacement>) {
     let Some(rows) = data.get_mut("sessions").and_then(Value::as_array_mut) else {
         return;
     };
@@ -167,52 +169,18 @@ fn mark_unshown(data: &mut Value, unshown: &BTreeSet<TerminalId>) {
             .get("id")
             .and_then(Value::as_str)
             .and_then(|id| id.parse::<TerminalId>().ok());
-        if listed.is_some_and(|id| unshown.contains(&id)) {
-            row["no_pane"] = json!(true);
+        match listed.and_then(|id| placement.get(&id)) {
+            Some(PanePlacement::Unshown) => row["no_pane"] = json!(true),
+            Some(PanePlacement::Ambiguous) => row["pane_ambiguous"] = json!(true),
+            None => {}
         }
     }
 }
 
-/// The live conversations in `directory` that no saved pane shows, which
-/// `channel move` gives one. The model is read only when a listed
-/// conversation is in no single view, and an unreadable model marks none.
-fn unshown(client: &mut ControlClient, directory: &Sessions) -> BTreeSet<TerminalId> {
-    let candidates: BTreeSet<TerminalId> = directory
-        .caller
-        .iter()
-        .chain(&directory.sessions)
-        .map(|member| &member.session)
-        .filter(|entry| {
-            entry.surface == Surface::Chat
-                && entry.view_scope.is_none()
-                && entry.delegation.is_none()
-        })
-        .map(|entry| entry.id)
-        .collect();
-    if candidates.is_empty() {
-        return candidates;
-    }
-    let Ok(model) = client.read_workspace_model() else {
-        return BTreeSet::new();
-    };
-    let shown: BTreeSet<TerminalId> = model
-        .views
-        .iter()
-        .flat_map(|view| &view.panes)
-        .filter_map(|pane| match &pane.kind {
-            cagents::model::CardKind::Chat(session) => Some(session.id),
-            cagents::model::CardKind::Terminal(session) => Some(session.id),
-            _ => None,
-        })
-        .collect();
-    &candidates - &shown
-}
-
-/// The caller and every session in scope, then what to run next. `unshown`
-/// are those no pane shows. `program` names this CLI in those commands.
+/// The caller and every session in scope, then what to run next.
 fn sessions_human(
     directory: &Sessions,
-    unshown: &BTreeSet<TerminalId>,
+    placement: &BTreeMap<TerminalId, PanePlacement>,
     program: &str,
     now: u64,
 ) -> String {
@@ -223,7 +191,7 @@ fn sessions_human(
             .iter()
             .chain(directory.sessions.iter())
             .map(|member| Row {
-                unshown: unshown.contains(&member.session.id),
+                placement: placement.get(&member.session.id).copied(),
                 ..Row::from(member)
             }),
         channel,
@@ -231,10 +199,22 @@ fn sessions_human(
         now,
     );
     let mut steps = conversing(program, directory.sessions.iter());
-    if !unshown.is_empty() {
+    if placement
+        .values()
+        .any(|placement| *placement == PanePlacement::Unshown)
+    {
         steps.push((
             format!("{program} channel move SESSION --to CHANNEL"),
             "shows one with no pane in a channel",
+        ));
+    }
+    if placement
+        .values()
+        .any(|placement| *placement == PanePlacement::Ambiguous)
+    {
+        steps.push((
+            format!("{program} channel move PANE --to CHANNEL"),
+            "moves a specific pane when several show a session",
         ));
     }
     if matches!(directory.scope, Scope::Project(_)) {
@@ -630,8 +610,7 @@ pub(super) struct Row<'a> {
     limit: Option<&'a UsageLimit>,
     account: Option<&'a SessionAccount>,
     member: &'a Member,
-    /// A live conversation no saved pane shows.
-    unshown: bool,
+    placement: Option<PanePlacement>,
 }
 
 impl<'a> From<&'a Member> for Row<'a> {
@@ -644,7 +623,7 @@ impl<'a> From<&'a Member> for Row<'a> {
             limit: member.limit.as_ref(),
             account: member.account.as_ref(),
             member,
-            unshown: false,
+            placement: None,
         }
     }
 }
@@ -825,8 +804,10 @@ fn context(
     {
         context.push(format!("view {}", super::format::location(path, root)));
     }
-    if row.unshown {
-        context.push("no pane".into());
+    match row.placement {
+        Some(PanePlacement::Unshown) => context.push("no pane".into()),
+        Some(PanePlacement::Ambiguous) => context.push("multiple panes".into()),
+        None => {}
     }
     if entry.relation != Relation::Myself && channel.is_some() && entry.channel == channel {
         context.push("my channel".into());
@@ -1033,7 +1014,7 @@ pub(super) mod tests {
             scope: Scope::All,
             sessions: vec![live(entry)],
         };
-        let unshown = BTreeSet::from([id]);
+        let unshown = BTreeMap::from([(id, PanePlacement::Unshown)]);
         let listed = sessions_human(&directory, &unshown, "cagents", 0);
         assert!(listed.contains("no pane"), "{listed}");
         assert!(
@@ -1042,13 +1023,25 @@ pub(super) mod tests {
             ),
             "{listed}"
         );
-        assert!(!sessions_human(&directory, &BTreeSet::new(), "cagents", 0).contains("no pane"));
+        assert!(!sessions_human(&directory, &BTreeMap::new(), "cagents", 0).contains("no pane"));
 
         let mut data = listing_json(json!({}), &directory.sessions, None, &[], 0);
-        mark_unshown(&mut data, &unshown);
+        annotate_placement(&mut data, &unshown);
         assert_eq!(data["sessions"][0]["no_pane"], json!(true));
         let mut data = listing_json(json!({}), &directory.sessions, None, &[], 0);
-        mark_unshown(&mut data, &BTreeSet::new());
+        annotate_placement(&mut data, &BTreeMap::new());
+        assert!(data["sessions"][0].get("no_pane").is_none());
+
+        let ambiguous = BTreeMap::from([(id, PanePlacement::Ambiguous)]);
+        let listed = sessions_human(&directory, &ambiguous, "cagents", 0);
+        assert!(listed.contains("multiple panes"), "{listed}");
+        assert!(!listed.contains("no pane"), "{listed}");
+        assert!(
+            listed.contains("channel move PANE --to CHANNEL"),
+            "{listed}"
+        );
+        annotate_placement(&mut data, &ambiguous);
+        assert_eq!(data["sessions"][0]["pane_ambiguous"], json!(true));
         assert!(data["sessions"][0].get("no_pane").is_none());
     }
 
@@ -1585,7 +1578,7 @@ pub(super) mod tests {
             scope: Scope::Project("/fixture/.git".into()),
             sessions: vec![peer],
         };
-        let listed = sessions_human(&directory, &BTreeSet::new(), "cagents", 0);
+        let listed = sessions_human(&directory, &BTreeMap::new(), "cagents", 0);
         assert!(
             listed.ends_with(
                 "\nhint: `cagents transcript SESSION` reads one; \
@@ -1617,7 +1610,7 @@ pub(super) mod tests {
             caller: None,
             scope: Scope::All,
         };
-        assert!(!sessions_human(&shells, &BTreeSet::new(), "cagents", 0).contains("hint:"));
+        assert!(!sessions_human(&shells, &BTreeMap::new(), "cagents", 0).contains("hint:"));
 
         let outside = Sessions {
             caller: None,
@@ -1630,7 +1623,7 @@ pub(super) mod tests {
             "Not running inside a cagents session"
         );
         assert_eq!(
-            sessions_human(&outside, &BTreeSet::new(), "cagents", 0),
+            sessions_human(&outside, &BTreeMap::new(), "cagents", 0),
             "No live sessions"
         );
         let alone = Sessions {
@@ -1638,7 +1631,7 @@ pub(super) mod tests {
             ..outside
         };
         assert_eq!(
-            sessions_human(&alone, &BTreeSet::new(), "cagents", 0),
+            sessions_human(&alone, &BTreeMap::new(), "cagents", 0),
             "No live sessions\nhint: `cagents ls --all` lists every project"
         );
     }

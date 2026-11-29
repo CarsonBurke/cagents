@@ -226,7 +226,7 @@ mod tests {
                             arguments: Vec::new(),
                             working_directory: "/repo".into(),
                             environment: BTreeMap::new(),
-                            unset_environment: BTreeSet::new(),
+                            unset_environment: Default::default(),
                         },
                         draft_model: None,
                     },

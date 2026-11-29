@@ -859,6 +859,7 @@ mod tests {
                 revision: 1,
                 panes: vec![crate::workspace_model::views::Pane::from_card(&pane, None).unwrap()],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             });
         fixture.app.adopt_strip_cards();
         assert!(fixture.cards(channel).is_empty(), "the daemon holds it");

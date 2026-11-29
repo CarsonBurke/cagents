@@ -28,6 +28,7 @@ fn view(scope: &Scope, revision: u64, panes: Vec<Pane>) -> View {
         revision,
         panes,
         retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
     }
 }
 

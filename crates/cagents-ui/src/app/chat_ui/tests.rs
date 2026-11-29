@@ -2486,6 +2486,7 @@ fn tail_only_history_cannot_replace_a_channels_first_task() {
         scope: Scope::Channel(id),
         revision: 1,
         retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
         panes: vec![
             Pane::from_card(
                 app.card_state(card).unwrap(),
@@ -10953,6 +10954,7 @@ fn a_refused_first_prompt_name_is_offered_again_from_a_chat_on_no_screen() {
         scope: Scope::Channel(id),
         revision,
         retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
         panes: vec![pane.clone()],
     };
     app.workspace_model.views = vec![view(5)];
@@ -11040,6 +11042,7 @@ fn a_cleared_channel_name_takes_its_conversation_name_again() {
         scope: Scope::Channel(id),
         revision,
         retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
         panes: vec![pane.clone()],
     };
     app.workspace_model.views = vec![view(5)];
@@ -11186,6 +11189,7 @@ fn presentation_projection_retries_a_deferred_title_with_the_ahead_scope_proof()
         revision: 17,
         panes: vec![pane.clone()],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     };
     app.workspace_model.views = vec![before.clone()];
     app.shared_views = super::super::shared_views::State::for_workspace(&app.durable);
@@ -11283,6 +11287,7 @@ fn a_secondary_title_wake_is_used_when_it_becomes_primary_without_another_wake()
         scope: Scope::Channel(id),
         revision: 1,
         retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
         panes: [a, b]
             .into_iter()
             .map(|card| {
@@ -17061,6 +17066,7 @@ fn a_channel_closes_when_its_last_pane_does() {
             revision: 6,
             panes,
             retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
         });
         let (publish, published) = test_model_channel();
         app.workspace_model_tx = publish;
@@ -25582,6 +25588,7 @@ fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSh
         revision: 1,
         panes: panes.clone(),
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     };
     model.sequence += 1;
     model.views.push(view.clone());
@@ -28138,6 +28145,7 @@ fn window_with_a_named_runtime_attached_since_reconciliation() -> (
         scope: Scope::Channel(id),
         revision: 5,
         retired: Vec::new(),
+        chat_pane_successions: Vec::new(),
         panes: vec![pane.clone()],
     };
     app.workspace_model = crate::workspace_model::WorkspaceModel {

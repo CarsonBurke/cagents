@@ -114,35 +114,25 @@ pub(super) fn move_pane(
     target: Option<&str>,
     to: PaneDestination,
 ) -> Result<CommandOutput, AppError> {
-    let (pane, opened) = match target {
+    let pane = match target {
         Some(target) => {
             let model = client.read_workspace_model().map_err(protocol_error)?;
             match find_pane(&model, target) {
-                Ok((_, pane)) => (Some(pane.id), None),
+                Ok((_, pane)) => Some(pane.id),
                 // A session no saved pane shows, or one named by the prefix
                 // `sessions` prints: the daemon moves its pane or gives it one.
                 Err(error) if error.kind == "not_found" && !target.trim().is_empty() => {
                     let session = live_chat(client, target)?.ok_or(error)?;
-                    let shown = model
-                        .views
-                        .iter()
-                        .flat_map(|view| &view.panes)
-                        .any(|pane| session_id(pane) == Some(session));
-                    (
-                        Some(CardId::from_uuid(session.as_uuid())),
-                        (!shown).then_some(session),
-                    )
+                    Some(CardId::from_uuid(session.as_uuid()))
                 }
                 Err(error) => return Err(error),
             }
         }
-        None => (None, None),
+        None => None,
     };
     let moved = client.move_pane(pane, to).map_err(refusal)?;
     let placement = Scope::Channel(moved.channel.id);
-    // A conversation given a pane was in no channel before.
-    let opened = opened.filter(|_| matches!(moved.from, Scope::Worktree { .. }));
-    let human = match opened {
+    let human = match session_id(&moved.pane).filter(|_| moved.opened) {
         Some(session) => opened_line(&moved, session),
         None => moved_line(&moved, pane.is_none()),
     };
@@ -156,7 +146,7 @@ pub(super) fn move_pane(
             "channel": moved.channel,
             "created": moved.created,
             "moved": !unchanged,
-            "opened": opened.is_some(),
+            "opened": moved.opened,
             "sequence": moved.sequence,
         }),
         human,
@@ -333,6 +323,7 @@ mod tests {
                 revision: 4,
                 panes: vec![pane.clone()],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             }],
             agents: vec![Agent {
                 name: Some("worker".into()),
@@ -617,6 +608,7 @@ mod tests {
                 channel: model.channel(to).unwrap().clone(),
                 created,
                 sequence: model.sequence + 1,
+                opened: false,
             }),
         }
     }
@@ -721,6 +713,7 @@ mod tests {
             channel: model.channel(here).unwrap().clone(),
             created: false,
             sequence: 5,
+            opened: false,
         };
         assert_eq!(
             moved_line(&moved, true),
@@ -740,6 +733,7 @@ mod tests {
             channel: model.channel(to).unwrap().clone(),
             created: false,
             sequence: 5,
+            opened: false,
         };
         let line = moved_line(&moved, true);
         assert!(line.ends_with(") in /repo."), "{line}");
@@ -842,62 +836,90 @@ mod tests {
         }
     }
 
-    /// #2073: a live conversation no saved pane shows, named by the prefix
-    /// `sessions` prints, is sent to the daemon by its session ID, and the
-    /// reply says where it now shows.
     #[test]
-    fn a_session_no_pane_shows_is_named_to_the_daemon_and_said_to_show_in_the_channel() {
-        let (model, _, to) = fixture();
-        let mut entry = super::super::sessions::tests::entry();
-        entry.delegation = None;
-        entry.view_scope = None;
-        let session = entry.id;
-        let target = session.to_string()[..8].to_owned();
-        let served = model.clone();
-        let (mut client, server) = serve(
-            move |request| match request {
-                ClientRequest::ReadWorkspaceModel => ServerMessage::Response {
-                    response: ServerResponse::WorkspaceModel {
-                        model: served.clone(),
+    fn move_reports_whether_the_daemon_opened_a_new_pane() {
+        for opened in [true, false] {
+            let (model, old_pane, to) = fixture();
+            let mut entry = super::super::sessions::tests::entry();
+            entry.delegation = None;
+            entry.view_scope = None;
+            let session = entry.id;
+            let target = session.to_string()[..8].to_owned();
+            let served = model.clone();
+            let (mut client, server) = serve(
+                move |request| match request {
+                    ClientRequest::ReadWorkspaceModel => ServerMessage::Response {
+                        response: ServerResponse::WorkspaceModel {
+                            model: served.clone(),
+                        },
                     },
-                },
-                ClientRequest::Agent { .. } => {
-                    sessions_reply(vec![super::super::sessions::tests::live(entry.clone())])
-                }
-                ClientRequest::MovePane {
-                    pane, destination, ..
-                } => {
-                    assert_eq!(pane, Some(CardId::from_uuid(session.as_uuid())));
-                    assert_eq!(destination, PaneDestination::Channel(to));
-                    let mut pane = served.views[0].panes[0].clone();
-                    pane.id = CardId::new();
-                    ServerMessage::Response {
-                        response: ServerResponse::PaneMoved(PaneMove {
-                            pane,
-                            from: Scope::Worktree {
-                                repository: "/repo/.git".into(),
-                                path: "/repo".into(),
-                            },
-                            channel: served.channel(to).unwrap().clone(),
-                            created: false,
-                            sequence: served.sequence + 1,
-                        }),
+                    ClientRequest::Agent { .. } => {
+                        sessions_reply(vec![super::super::sessions::tests::live(entry.clone())])
                     }
-                }
-                other => panic!("unexpected request {other:?}"),
-            },
-            3,
-        );
-        let output = move_pane(&mut client, Some(&target), PaneDestination::Channel(to)).unwrap();
-        drop(client);
-        server.join().unwrap();
-        assert_eq!(output.data["opened"], json!(true));
-        assert_eq!(output.data["moved"], json!(true));
-        assert_eq!(
-            output.human,
-            format!(
-                "Session {session} had no pane. It now shows in channel \"channel\" ({to}) in /repo; open that channel to see it."
-            )
-        );
+                    ClientRequest::MovePane {
+                        pane, destination, ..
+                    } => {
+                        assert_eq!(pane, Some(CardId::from_uuid(session.as_uuid())));
+                        assert_eq!(destination, PaneDestination::Channel(to));
+                        let mut pane = served.views[0].panes[0].clone();
+                        if opened {
+                            pane.id = CardId::new();
+                        }
+                        let CardKind::Terminal(terminal) = pane.kind else {
+                            unreachable!()
+                        };
+                        pane.kind = CardKind::Chat(cagents::chat::Session {
+                            id: session,
+                            launch: cagents::chat::Launch {
+                                provider: Provider::Claude,
+                                session_id: Some("resumed thread".into()),
+                                recipe: LaunchRecipe {
+                                    program: "claude".into(),
+                                    ..terminal.launch
+                                },
+                                draft_model: None,
+                            },
+                            proof: terminal.continuity.live_proof(),
+                            terminal: None,
+                            owned_codex_listener: None,
+                            native_continuity: Default::default(),
+                        });
+                        ServerMessage::Response {
+                            response: ServerResponse::PaneMoved(PaneMove {
+                                pane,
+                                from: Scope::Worktree {
+                                    repository: "/repo/.git".into(),
+                                    path: "/repo".into(),
+                                },
+                                channel: served.channel(to).unwrap().clone(),
+                                created: false,
+                                sequence: served.sequence + 1,
+                                opened,
+                            }),
+                        }
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                },
+                3,
+            );
+            let output =
+                move_pane(&mut client, Some(&target), PaneDestination::Channel(to)).unwrap();
+            drop(client);
+            server.join().unwrap();
+            assert_eq!(output.data["opened"], json!(opened));
+            assert_eq!(output.data["moved"], json!(true));
+            if opened {
+                assert_eq!(
+                    output.human,
+                    format!(
+                        "Session {session} had no pane. It now shows in channel \"channel\" ({to}) in /repo; open that channel to see it."
+                    )
+                );
+            } else {
+                assert_eq!(output.data["pane"]["id"], json!(old_pane.id));
+                assert!(output.human.starts_with("Moved"), "{}", output.human);
+                assert!(!output.human.contains("had no pane"));
+            }
+        }
     }
 }

@@ -276,6 +276,7 @@ pub(super) fn large_workspace(scale: &Scale) -> (Cagents, Vec<ChannelId>, tempfi
                 revision: 1,
                 panes: Vec::new(),
                 retired: Vec::new(),
+                chat_pane_successions: Vec::new(),
             });
         }
     }

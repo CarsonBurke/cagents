@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::{OsStr, OsString},
     io::{self, IsTerminal, Read, Write},
     os::unix::process::CommandExt,

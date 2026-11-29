@@ -2011,6 +2011,7 @@ pub(in crate::app) mod tests {
             revision: 7,
             panes: vec![pane],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         });
         let durable = Arc::make_mut(&mut app.durable);
         durable.active_channel = Some(home.channel);

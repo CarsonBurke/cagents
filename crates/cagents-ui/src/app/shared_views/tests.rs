@@ -3716,6 +3716,7 @@ fn presentation_edge_uses_the_selected_projector_and_chrome_update_tail() {
                 revision: 1,
                 panes: vec![Pane::from_card(&saved, Some(path.clone())).unwrap()],
                 retired: vec![],
+                chat_pane_successions: Vec::new(),
             });
             Arc::make_mut(&mut app.durable)
                 .card_scopes
@@ -4426,6 +4427,7 @@ fn listed_passive_release_fixture() -> (Cagents, ChannelId, ChannelId, Pane) {
         revision: 1,
         panes: vec![pane.clone()],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     });
     app.cards.insert(pane.id, CardRuntime::Loading);
     app.register_presence(pane.id, Exposure::Offscreen, Residency::Cold);
@@ -4645,6 +4647,7 @@ fn presentation_release_of_an_opening_terminal_keeps_its_admission_bypass() {
         revision: 1,
         panes: vec![pane.clone()],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     });
     app.cards.insert(pane.id, CardRuntime::Loading);
     app.register_presence(
@@ -8332,6 +8335,7 @@ fn edit_during_seed_is_published_before_projection() {
             revision: 0,
             panes: vec![pane.clone()],
             retired: vec![],
+            chat_pane_successions: Vec::new(),
         },
         &HashSet::from([pane.id]),
     ));

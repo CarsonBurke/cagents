@@ -1151,6 +1151,7 @@ mod tests {
             sessions,
             served: directory::Wanted::Scope(Scope::All),
             saved: Default::default(),
+            placement: Default::default(),
         }
     }
 

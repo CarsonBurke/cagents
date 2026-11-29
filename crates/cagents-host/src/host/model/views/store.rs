@@ -375,7 +375,15 @@ pub(in crate::host::model) fn read_stored(
     scope: &Scope,
 ) -> Result<Option<View>, String> {
     scope_id(db, scope)?
-        .map(|id| read_at(db, id, scope.clone()))
+        .map(|id| {
+            let mut view = read_at(db, id, scope.clone())?;
+            view.chat_pane_successions.extend(
+                super::resumed_pane::chat_pane_successions(db, Some(id))?
+                    .into_iter()
+                    .map(|(_, proof)| proof),
+            );
+            Ok(view)
+        })
         .transpose()
 }
 
@@ -392,12 +400,19 @@ fn read_at(db: &Connection, id: i64, scope: Scope) -> Result<View, String> {
             .map(|(_, pane)| pane)
             .collect(),
         retired: retired_of(db, id)?,
+        chat_pane_successions: Vec::new(),
     })
 }
 
 /// Every stored view, in one pass over each table.
 pub(in crate::host::model) fn all(db: &Connection) -> Result<Vec<View>, String> {
     collect(db, false)
+}
+
+pub(in crate::host::model) fn all_with_chat_successions(
+    db: &Connection,
+) -> Result<Vec<View>, String> {
+    collect_for_start(db, false, true).map_err(|error| error.to_string())
 }
 
 /// Read a published source snapshot without admitting a writer or migrating it.
@@ -442,6 +457,7 @@ pub(in crate::host::model) fn published_snapshot(db: &Connection) -> Result<Vec<
             revision,
             panes: serde_json::from_str(&panes).map_err(|error| error.to_string())?,
             retired: serde_json::from_str(&retired).map_err(|error| error.to_string())?,
+            chat_pane_successions: Vec::new(),
         })
     })
     .collect()
@@ -454,14 +470,18 @@ pub(in crate::host::model) fn occupied(db: &Connection) -> Result<Vec<View>, Str
 }
 
 pub(in crate::host::model) fn occupied_for_start(db: &Connection) -> Result<Vec<View>, SetupError> {
-    collect_for_start(db, true)
+    collect_for_start(db, true, false)
 }
 
 fn collect(db: &Connection, occupied: bool) -> Result<Vec<View>, String> {
-    collect_for_start(db, occupied).map_err(|error| error.to_string())
+    collect_for_start(db, occupied, false).map_err(|error| error.to_string())
 }
 
-fn collect_for_start(db: &Connection, occupied: bool) -> Result<Vec<View>, SetupError> {
+fn collect_for_start(
+    db: &Connection,
+    occupied: bool,
+    with_chat_successions: bool,
+) -> Result<Vec<View>, SetupError> {
     // Drive both indexed lookups from the live pane scopes. The scope table
     // and its tombstones can grow long after the last pane is gone.
     let (scope_filter, retired_filter) = if occupied {
@@ -499,6 +519,7 @@ fn collect_for_start(db: &Connection, occupied: bool) -> Result<Vec<View>, Setup
             revision: revision as u64,
             panes: Vec::new(),
             retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
         });
     }
     let mut panes = db
@@ -535,6 +556,16 @@ fn collect_for_start(db: &Connection, occupied: bool) -> Result<Vec<View>, Setup
         views[*view].retired.push(pane.parse().map_err(|error| {
             SetupError::Invalid(format!("retired pane id `{pane}` is unreadable: {error}"))
         })?);
+    }
+    if with_chat_successions {
+        for (scope, proof) in
+            super::resumed_pane::chat_pane_successions(db, None).map_err(SetupError::Invalid)?
+        {
+            let view = index
+                .get(&scope)
+                .ok_or("a saved chat pane names a view that does not exist")?;
+            views[*view].chat_pane_successions.push(proof);
+        }
     }
     Ok(views)
 }
@@ -584,6 +615,41 @@ pub(in crate::host::model) fn resource_holder(
         .transpose()
 }
 
+pub(in crate::host) struct ChatPlacement {
+    /// Current descriptors take precedence once a window has saved one.
+    pub panes: BTreeSet<CardId>,
+    pub predecessor: bool,
+}
+
+/// The placements that can show this chat. Count cards even when several
+/// are saved in the same view.
+pub(in crate::host::model) fn chat_placement(
+    db: &Connection,
+    session: crate::model::TerminalId,
+) -> Result<ChatPlacement, String> {
+    let mut statement = db
+        .prepare_cached("SELECT id FROM panes WHERE resource=?1 AND kind IN ('chat', 'terminal')")
+        .map_err(sql)?;
+    let panes = statement
+        .query_map([session.to_string()], |row| row.get::<_, String>(0))
+        .map_err(sql)?
+        .map(saved_card_id)
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let predecessor = panes.is_empty();
+    let panes = if predecessor {
+        predecessor_panes(db, session)?
+    } else {
+        panes
+    };
+    Ok(ChatPlacement { panes, predecessor })
+}
+
+fn saved_card_id(id: rusqlite::Result<String>) -> Result<CardId, String> {
+    id.map_err(sql)?
+        .parse::<CardId>()
+        .map_err(|error| format!("Saved pane ID is unreadable: {error}"))
+}
+
 /// Saved chat or terminal panes that present a previous allocation of `session`.
 pub(in crate::host::model) fn predecessor_panes(
     db: &Connection,
@@ -611,20 +677,15 @@ pub(in crate::host::model) fn predecessor_panes(
         )
         .map_err(sql)?;
     let parse = |row: &rusqlite::Row<'_>| row.get::<_, String>(0);
-    let card = |id: rusqlite::Result<String>| {
-        id.map_err(sql)?
-            .parse::<CardId>()
-            .map_err(|error| format!("Saved pane ID is unreadable: {error}"))
-    };
     for id in bound.query_map([&current], parse).map_err(sql)? {
-        panes.insert(card(id)?);
+        panes.insert(saved_card_id(id)?);
     }
     for predecessor in super::Registry::predecessors_in(db, session)? {
         for id in saved
             .query_map(params![predecessor.to_string(), current], parse)
             .map_err(sql)?
         {
-            panes.insert(card(id)?);
+            panes.insert(saved_card_id(id)?);
         }
     }
     Ok(panes)
@@ -828,6 +889,20 @@ pub(in crate::host::model) fn move_pane(
         .and_then(|mut statement| statement.execute(params![id.to_string(), destination]))
         .map_err(sql)?;
     Ok(())
+}
+
+/// Moves both the row and its source so the saved channel history records
+/// the successor's arrival while retaining the predecessor's last channel.
+pub(in crate::host::model) fn move_pane_with_source(
+    db: &Connection,
+    pane: &Pane,
+    destination: i64,
+) -> Result<(), String> {
+    let position = db
+        .prepare_cached("SELECT position FROM panes WHERE id = ?1")
+        .and_then(|mut statement| statement.query_row([pane.id.to_string()], |row| row.get(0)))
+        .map_err(sql)?;
+    put(db, destination, position, pane)
 }
 
 /// Inserts the pane, or replaces every column of the row that holds its id,

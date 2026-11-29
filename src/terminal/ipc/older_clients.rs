@@ -60,7 +60,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 243,
+    proven_at: 244,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -171,6 +171,13 @@ pub const PROJECT_ORDER: u16 = 211;
 /// Omit the trailing project order from older wire layouts.
 pub fn before_project_order<T>(_: &T) -> bool {
     encoding_before(PROJECT_ORDER)
+}
+
+pub const RESUMED_PANE_MOVES: u16 = 244;
+
+/// Omit the replacement chat descriptor from older transfer edges.
+pub fn before_resumed_pane_moves<T>(_: &T) -> bool {
+    encoding_before(RESUMED_PANE_MOVES)
 }
 
 /// The first protocol whose notices say a session did not resume when the
@@ -310,6 +317,21 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         "cagents::workspace_model::delta::EditEffects",
         &["project_order"],
         PROJECT_ORDER,
+    ),
+    (
+        "cagents::workspace_model::delta::EditEffects",
+        &["chat_transfer_source"],
+        RESUMED_PANE_MOVES,
+    ),
+    (
+        "cagents::workspace_model::PaneMove",
+        &["opened"],
+        RESUMED_PANE_MOVES,
+    ),
+    (
+        "cagents::workspace_model::views::View",
+        &["chat_pane_successions"],
+        RESUMED_PANE_MOVES,
     ),
 ];
 
@@ -575,7 +597,8 @@ impl OlderClient {
                     | ClientRequest::Agent {
                         operation: crate::agent_execution::Operation::Compact(_)
                             | crate::agent_execution::Operation::CompactTracked(_)
-                            | crate::agent_execution::Operation::CompactionStatus(_),
+                            | crate::agent_execution::Operation::CompactionStatus(_)
+                            | crate::agent_execution::Operation::SessionsWithPlacement(_),
                         ..
                     }
             )

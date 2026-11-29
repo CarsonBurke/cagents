@@ -1,6 +1,6 @@
 use super::*;
 use crate::workspace_model::{
-    delta::{EditEffects, ViewRevision},
+    delta::{ChatTransferSource, EditEffects, ViewRevision},
     views::{Change, Scope, View},
 };
 
@@ -8,6 +8,7 @@ pub(in crate::host::model) mod bindings;
 mod compaction;
 mod foreign_proof;
 mod resumed_pane;
+pub(super) use resumed_pane::migrate_chat_pane_successions;
 pub(in crate::host::model) mod store;
 pub(super) use store::{all, occupied, occupied_for_start, operation_seen, read};
 
@@ -20,6 +21,7 @@ pub(super) struct Recorder {
     closed: Vec<crate::model::CardId>,
     channels: Vec<ChannelId>,
     agents: Vec<crate::model::AgentId>,
+    chat_transfer_source: Option<Box<ChatTransferSource>>,
 }
 
 impl Recorder {
@@ -85,6 +87,7 @@ impl Recorder {
             closed,
             channels,
             agents,
+            chat_transfer_source: self.chat_transfer_source,
             ..Default::default()
         })
     }
@@ -605,6 +608,16 @@ pub(super) fn apply_recorded(
     recorder: &mut Recorder,
     serving: Option<&crate::model::HostSessionProof>,
 ) -> Result<bool, EditError> {
+    apply_with_resumed_chat(transaction, edit, recorder, serving, None)
+}
+
+pub(super) fn apply_with_resumed_chat(
+    transaction: &rusqlite::Transaction<'_>,
+    edit: &ModelEdit,
+    recorder: &mut Recorder,
+    serving: Option<&crate::model::HostSessionProof>,
+    resumed: Option<&crate::chat::Session>,
+) -> Result<bool, EditError> {
     let scope = match edit {
         ModelEdit::SeedView { scope, .. } | ModelEdit::ChangeView { scope, .. } => scope,
         _ => return Err(EditError::Store("expected a workspace view edit".into())),
@@ -712,15 +725,28 @@ pub(super) fn apply_recorded(
                     if let Some(reason) = refusal(transaction, scope, change)? {
                         return Err(EditError::ChangeRefused(reason));
                     }
-                    let pane = view
+                    let current = view
                         .panes
-                        .iter()
+                        .iter_mut()
                         .find(|pane| pane.id == *id)
-                        .cloned()
                         .ok_or_else(|| format!("Pane {id} is not in the source view"))?;
+                    if let Some(session) = resumed {
+                        let crate::model::CardKind::Chat(previous) = &current.kind else {
+                            return Err(EditError::RevisionConflict);
+                        };
+                        let old = previous.id;
+                        *current =
+                            resumed_pane::for_transfer(transaction, current, session, serving)?;
+                        resumed_pane::record_transfer(transaction, *id, old, session.id)?;
+                        recorder.chat_transfer_source = Some(Box::new(ChatTransferSource {
+                            previous: old,
+                            current: session.clone(),
+                        }));
+                    }
+                    let pane = current.clone();
                     let repository = project(transaction, scope)?;
                     if destination == scope {
-                        false
+                        resumed.is_some()
                     } else {
                         let destination_existed =
                             store::scope_id(transaction, destination)?.is_some();
@@ -738,7 +764,11 @@ pub(super) fn apply_recorded(
                         deferred_target = Some((target_before, target, destination_existed));
                         transfer_agent(transaction, &pane, destination, &repository, recorder)?;
                         // The row moves, so what hangs off the pane moves with it.
-                        store::move_pane(transaction, *id, destination_row)?;
+                        if resumed.is_some() {
+                            store::move_pane_with_source(transaction, &pane, destination_row)?;
+                        } else {
+                            store::move_pane(transaction, *id, destination_row)?;
+                        }
                         view.apply(&Change::Remove { id: *id })?
                     }
                 }
@@ -965,21 +995,39 @@ impl Registry {
         Ok((view, sequence))
     }
 
-    pub(in crate::host) fn predecessor_panes(
+    pub(in crate::host) fn chat_placement(
         &self,
         session: crate::model::TerminalId,
-    ) -> Result<std::collections::BTreeSet<crate::model::CardId>, String> {
-        store::predecessor_panes(&self.db, session)
+    ) -> Result<store::ChatPlacement, String> {
+        store::chat_placement(&self.db, session)
+    }
+
+    pub(in crate::host) fn guard_resumed_chat_move(
+        db: &Connection,
+        session: crate::model::TerminalId,
+        id: crate::model::CardId,
+        selected: bool,
+    ) -> Result<(), EditError> {
+        let placement = store::chat_placement(db, session)?;
+        if placement.predecessor
+            && placement.panes.contains(&id)
+            && (selected || placement.panes.len() == 1)
+        {
+            Ok(())
+        } else {
+            Err(EditError::RevisionConflict)
+        }
     }
 
     pub(in crate::host) fn guard_paneless_chat_insert(
         db: &Connection,
         session: crate::model::TerminalId,
     ) -> Result<(), EditError> {
-        if store::terminal_pane_exists(db, session)?
-            || !store::predecessor_panes(db, session)?.is_empty()
-        {
+        if store::terminal_pane_exists(db, session)? {
             return Err(EditError::ChatPaneAlreadySaved);
+        }
+        if !store::predecessor_panes(db, session)?.is_empty() {
+            return Err(EditError::RevisionConflict);
         }
         Ok(())
     }

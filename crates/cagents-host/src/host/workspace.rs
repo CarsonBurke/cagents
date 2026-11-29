@@ -155,14 +155,15 @@ fn edit_then<T>(
     edit: ModelEdit,
     then: impl FnOnce(&Registry) -> Result<T, ProtocolError>,
 ) -> Result<(DeltaApplied, T), ProtocolError> {
-    edit_then_guarded(host, origin, edit, |_, _| Ok(()), then)
+    edit_then_guarded(host, origin, edit, None, |_, _| Ok(()), then)
 }
 
-fn edit_then_guarded<T>(
+fn edit_then_guarded<T, G>(
     host: &SharedHost,
     origin: ClientId,
     edit: ModelEdit,
-    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<(), EditError>,
+    resumed: Option<(&crate::workspace_model::views::Pane, &crate::chat::Session)>,
+    guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     then: impl FnOnce(&Registry) -> Result<T, ProtocolError>,
 ) -> Result<(DeltaApplied, T), ProtocolError> {
     let edit = edit
@@ -172,9 +173,34 @@ fn edit_then_guarded<T>(
     // Always acquire this mutex outside HostState. Retain it through
     // publication so concurrent layout requests publish in commit order.
     let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    // Use the usual source-update admission for the chat the transfer will save.
+    let update = resumed.map(|(before, session)| {
+        let ModelEdit::ChangeView {
+            scope,
+            expected_revision,
+            operation,
+            ..
+        } = &edit
+        else {
+            unreachable!("resumed chat moves use a view change");
+        };
+        ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: *expected_revision,
+            operation: *operation,
+            change: Change::Update {
+                before: before.clone(),
+                pane: crate::workspace_model::views::Pane {
+                    kind: CardKind::Chat(session.clone()),
+                    ..before.clone()
+                },
+            },
+        }
+    });
+    let admission = update.as_ref().unwrap_or(&edit);
     let serving = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.ensure_view_retention_available(&edit)?;
+        state.ensure_view_retention_available(admission)?;
         state.proof().clone()
     };
     let replay = match &edit {
@@ -185,10 +211,10 @@ fn edit_then_guarded<T>(
     };
     // A replayed operation returns its original result without re-checking later pane ownership.
     if !replay {
-        super::account_lifecycle::admit_pane_edit(host, &edit)?;
+        super::account_lifecycle::admit_pane_edit(host, admission)?;
     }
-    if !replay && super::chat::pane_start::requires_edit_check(&edit) {
-        super::chat::pane_start::validate_edit(host, &registry, &edit)?;
+    if !replay && super::chat::pane_start::requires_edit_check(admission) {
+        super::chat::pane_start::validate_edit(host, &registry, admission)?;
     }
     let applied = if matches!(&edit, ModelEdit::SuggestConversationTitle { .. }) {
         apply_title(host, &mut registry, &edit)?
@@ -199,7 +225,7 @@ fn edit_then_guarded<T>(
             ..
         }
     ) {
-        apply_delta_guarded(&mut registry, &edit, Some(&serving), |seen, sql| {
+        apply_delta_guarded(&mut registry, &edit, Some(&serving), None, |seen, sql| {
             if seen {
                 return Ok(None);
             }
@@ -223,7 +249,13 @@ fn edit_then_guarded<T>(
             Ok(Some(state))
         })?
     } else {
-        apply_delta_guarded(&mut registry, &edit, Some(&serving), guard)?
+        apply_delta_guarded(
+            &mut registry,
+            &edit,
+            Some(&serving),
+            resumed.map(|(_, session)| session),
+            guard,
+        )?
     };
     if applied.changed {
         let waiting = Instant::now();
@@ -304,13 +336,14 @@ pub(super) fn apply_delta(
     registry: &mut Registry,
     edit: &ModelEdit,
 ) -> Result<DeltaApplied, ProtocolError> {
-    apply_delta_guarded(registry, edit, None, |_, _| Ok(()))
+    apply_delta_guarded(registry, edit, None, None, |_, _| Ok(()))
 }
 
 fn apply_delta_guarded<G>(
     registry: &mut Registry,
     edit: &ModelEdit,
     serving: Option<&HostSessionProof>,
+    resumed: Option<&crate::chat::Session>,
     guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
 ) -> Result<DeltaApplied, ProtocolError> {
     if let ModelEdit::ChangeView {
@@ -353,7 +386,7 @@ fn apply_delta_guarded<G>(
         }
     }
     registry
-        .apply_delta_guarded(edit, serving, guard)
+        .apply_delta_guarded(edit, serving, resumed, guard)
         .map_err(|error| {
             match error {
                 EditError::RemovalConflict

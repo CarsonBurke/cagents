@@ -73,7 +73,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 34;
+const SCHEMA_VERSION: u32 = 35;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -307,10 +307,18 @@ impl Registry {
     pub(crate) fn model(&self) -> Result<WorkspaceModel, String> {
         // Independent execution and workspace writers can commit between SQL
         // statements. Pin one WAL snapshot for metadata and every model table.
+        self.with_model_snapshot(Ok)
+    }
+
+    /// Read the model and related registry rows in the same WAL snapshot.
+    pub(super) fn with_model_snapshot<T>(
+        &self,
+        read: impl FnOnce(WorkspaceModel) -> Result<T, String>,
+    ) -> Result<T, String> {
         let snapshot = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
-        let model = self.model_snapshot()?;
+        let result = read(self.model_snapshot()?)?;
         snapshot.commit().map_err(|e| e.to_string())?;
-        Ok(model)
+        Ok(result)
     }
 
     /// The authoritative owner of one pane, without inspecting unrelated descriptors.
@@ -523,7 +531,7 @@ impl Registry {
         Ok(WorkspaceModel {
             navigation_orders,
             project_order: project_order::read(&self.db)?,
-            views: views::all(&self.db)?,
+            views: views::store::all_with_chat_successions(&self.db)?,
             agents: self.agents(None)?,
             identity,
             sequence: sequence as u64,
@@ -568,7 +576,7 @@ impl Registry {
         {
             Self::pending_terminal_save_fixture_error()?;
         }
-        self.apply_delta_guarded(edit, None, |_, _| Ok(()))
+        self.apply_delta_guarded(edit, None, None, |_, _| Ok(()))
             .map_err(String::from)
     }
 
@@ -578,11 +586,13 @@ impl Registry {
         &mut self,
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
+        resumed: Option<&crate::chat::Session>,
         guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<G, EditError>,
     ) -> Result<DeltaApplied, EditError> {
         self.commit_delta(
             edit,
             serving,
+            resumed,
             |seen, sql| guard(seen, sql).map(|guard| (guard, false)),
             true,
         )
@@ -599,7 +609,7 @@ impl Registry {
     where
         E: From<String> + From<EditError>,
     {
-        self.commit_delta(edit, None, |_, sql| guard(sql), true)
+        self.commit_delta(edit, None, None, |_, sql| guard(sql), true)
     }
 
     #[cfg(test)]
@@ -618,6 +628,7 @@ impl Registry {
         &mut self,
         edit: &ModelEdit,
         serving: Option<&crate::model::HostSessionProof>,
+        resumed: Option<&crate::chat::Session>,
         guard: impl FnOnce(bool, &rusqlite::Connection) -> Result<(G, bool), E>,
         check_schema: bool,
     ) -> Result<DeltaApplied, E>
@@ -641,7 +652,7 @@ impl Registry {
         let mut recorder = views::Recorder::default();
         let mut removed_channels = Vec::new();
         let changed = match edit {
-            ModelEdit::SeedView { .. } | ModelEdit::ChangeView { .. } => views::apply_recorded(&transaction, edit, &mut recorder, serving)?,
+            ModelEdit::SeedView { .. } | ModelEdit::ChangeView { .. } => views::apply_with_resumed_chat(&transaction, edit, &mut recorder, serving, resumed)?,
             ModelEdit::ResetNavigation { .. } | ModelEdit::ReorderNavigation { .. } => navigation::apply(&transaction, edit)?,
             ModelEdit::ReorderProjects { .. } | ModelEdit::SeedProjectOrder { .. } => project_order::apply(&transaction, edit)?,
             ModelEdit::AgentsChanged => {
@@ -1413,6 +1424,10 @@ fn migrate_through(
     if version < 34 && target >= 34 {
         project_order::migrate(tx)?;
         schema::migration_checkpoint(34)?;
+    }
+    if version < 35 && target >= 35 {
+        views::migrate_chat_pane_successions(tx)?;
+        schema::migration_checkpoint(35)?;
     }
     Ok(())
 }

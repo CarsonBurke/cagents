@@ -79,21 +79,15 @@ impl Listing {
                     },
                 }))
             }
-            // The fixture session is in no channel, so no pane shows it.
-            (Self::Sessions, ClientRequest::ReadWorkspaceModel) => ServerResponse::WorkspaceModel {
-                model: Default::default(),
-            },
-            (
-                Self::Sessions,
-                ClientRequest::Agent {
-                    operation:
-                        Operation::Context {
-                            scope,
-                            standing: true,
-                        },
-                    ..
-                },
-            ) => {
+            (Self::Sessions, ClientRequest::Agent { operation, .. }) => {
+                let (scope, annotated) = match operation {
+                    Operation::SessionsWithPlacement(scope) => (scope, true),
+                    Operation::Context {
+                        scope,
+                        standing: true,
+                    } => (scope, false),
+                    operation => panic!("Unexpected sessions operation {operation:?}"),
+                };
                 assert!(
                     matches!(scope, agent_execution::directory::Scope::Containing(path) if path.is_absolute())
                 );
@@ -132,16 +126,33 @@ impl Listing {
                 } else {
                     vec![]
                 };
-                ServerResponse::Agent(agent_execution::Reply::Context(
-                    agent_execution::directory::Context {
-                        sessions: agent_execution::directory::Sessions {
-                            caller: None,
-                            scope: agent_execution::directory::Scope::All,
-                            sessions,
-                        },
-                        lineage_channel: None,
-                    },
-                ))
+                let sessions = agent_execution::directory::Sessions {
+                    caller: None,
+                    scope: agent_execution::directory::Scope::All,
+                    sessions,
+                };
+                let context = agent_execution::directory::Context {
+                    sessions,
+                    lineage_channel: None,
+                };
+                if annotated {
+                    let placement = context
+                        .sessions
+                        .sessions
+                        .iter()
+                        .map(|member| {
+                            (
+                                member.session.id,
+                                agent_execution::directory::PanePlacement::Unshown,
+                            )
+                        })
+                        .collect();
+                    ServerResponse::Agent(agent_execution::Reply::SessionsWithPlacement(
+                        agent_execution::directory::SessionsWithPlacement { context, placement },
+                    ))
+                } else {
+                    ServerResponse::Agent(agent_execution::Reply::Context(context))
+                }
             }
             (
                 Self::Accounts,

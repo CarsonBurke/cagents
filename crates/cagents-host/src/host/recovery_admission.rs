@@ -255,6 +255,7 @@ fn agent_access(operation: &AgentOperation) -> Access<'static> {
         | O::Transcript(_)
         | O::Members(_)
         | O::Sessions(_)
+        | O::SessionsWithPlacement(_)
         | O::Context { .. }
         | O::Stopped(_)
         | O::CompactionStatus(_) => Access::Open,

@@ -132,6 +132,7 @@ fn fixture_with(unsent: bool) -> Fixture {
         revision: 7,
         panes: vec![pane],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     });
     let panes = app.workspace_model.views[0].panes.clone();
     app.shared_views.initialize(Scope::Channel(channel), panes);
@@ -1322,6 +1323,7 @@ fn a_shared_view_names_the_channel_a_card_was_removed_from() {
         revision: 1,
         panes: vec![],
         retired: vec![fixture.card],
+        chat_pane_successions: Vec::new(),
     });
     let boundary = fixture
         .app
@@ -1594,6 +1596,7 @@ fn a_channel_named_from_its_conversation_gets_the_name_back() {
         revision: 3,
         panes: vec![Pane::from_card(fixture.app.card_state(resumed).unwrap(), None).unwrap()],
         retired: vec![],
+        chat_pane_successions: Vec::new(),
     });
     model.sequence = model
         .sequence

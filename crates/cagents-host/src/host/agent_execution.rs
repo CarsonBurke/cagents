@@ -2277,6 +2277,10 @@ pub(super) fn process(
         Operation::Directory(scope) => {
             directory::read(host, &authority, scope).map(Reply::Directory)
         }
+        Operation::SessionsWithPlacement(scope) => {
+            directory::sessions_with_placement(host, &authority, scope)
+                .map(Reply::SessionsWithPlacement)
+        }
         Operation::Context { scope, standing } => {
             directory::context(host, &authority, scope, standing).map(Reply::Context)
         }
