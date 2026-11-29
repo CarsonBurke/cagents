@@ -1406,6 +1406,7 @@ mod tests {
             // schema 30 records each channel's checkout, and schema 31 adds
             // indexes for mailbox run receipts and unfinished runs. Schema 32
             // keeps automation attention resolution outside the bounded audit.
+            // Schema 35 records later chat replacements in a separate table.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1428,6 +1429,7 @@ mod tests {
                 "automation_attention_resolution",
                 "session_lineage_predecessors",
                 "project_order",
+                "chat_pane_successions",
             ];
             for name in retention_names {
                 let index = inventory
@@ -1448,6 +1450,7 @@ mod tests {
                 "pane_chat_starts",
                 "pane_chat_allocations",
                 "deleted_channels",
+                "chat_pane_successions",
             ] {
                 assert_eq!(
                     registry
@@ -1486,7 +1489,7 @@ mod tests {
             channels.3.drain(start..start + column.len());
             assert_eq!(
                 inventory, old_layout,
-                "only lifecycle/run outboxes, retention objects, source bindings, the console ledger, pane chat ownership, deleted channel identities and the exact history and checkout columns may be added, and only channel work removed"
+                "other schema objects must match the published predecessor exactly"
             );
             assert!(
                 registry

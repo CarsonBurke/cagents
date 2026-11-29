@@ -793,8 +793,9 @@ mod tests {
                 migrated_binding = Some(bindings);
             }
             // Schema 28 adds private pane chat ownership, schema 29 deletion
-            // history, schema 32 automation attention resolution and schema
-            // 33 lineage predecessors; none backfills records for this fixture.
+            // history, schema 32 automation attention resolution, schema 33
+            // lineage predecessors, schema 34 project order, and schema 35
+            // chat-pane successions. These start empty for this fixture.
             for table in [
                 "pane_chat_starts",
                 "pane_chat_allocations",
@@ -802,6 +803,7 @@ mod tests {
                 "automation_attention_resolution",
                 "session_lineage_predecessors",
                 "project_order",
+                "chat_pane_successions",
             ] {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
             }
