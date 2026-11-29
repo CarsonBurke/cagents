@@ -124,7 +124,10 @@ impl Accounts {
     }
 
     fn trim_accounts(&mut self) {
-        let excess = self.accounts.len().saturating_sub(ACCOUNTS);
+        // Until we can compare against the saved document, up to ACCOUNTS
+        // provisional entries may turn out to be replays that teach nothing.
+        let limit = if self.loaded { ACCOUNTS } else { 2 * ACCOUNTS };
+        let excess = self.accounts.len().saturating_sub(limit);
         self.accounts.drain(..excess);
     }
 
@@ -490,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_during_a_read_failure_does_not_evict_an_extra_account() {
+    fn replays_from_every_saved_account_do_not_evict_a_new_observation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(FILE_NAME);
         let old = observation(100, 9, true);
@@ -510,10 +513,6 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let calibration = Calibration::kept_at(Some(path.clone()));
         let newcomer = account();
-        let oldest = SessionAccount {
-            id: saved.accounts[0].account.clone(),
-            ..account()
-        };
         let new_observation = observation(300, 15, true);
         calibration.estimate(
             Provider::Codex,
@@ -521,7 +520,18 @@ mod tests {
             requested(vec![new_observation]),
             0,
         );
-        calibration.estimate(Provider::Codex, Some(&oldest), requested(vec![replayed]), 0);
+        for saved_account in &saved.accounts {
+            let replay_account = SessionAccount {
+                id: saved_account.account.clone(),
+                ..account()
+            };
+            calibration.estimate(
+                Provider::Codex,
+                Some(&replay_account),
+                requested(vec![replayed]),
+                0,
+            );
+        }
 
         std::fs::remove_dir(&path).unwrap();
         write_document(&path, &saved).unwrap();
