@@ -10,7 +10,7 @@ use crate::host::file_revision::FileRevision;
 use crate::{
     agent::Provider,
     agent_execution::{
-        Authority, HostedSession, Lineage, Placement, Surface,
+        Authority, HostedSession, Placement, Surface,
         directory::{
             Delegation, Entry as DirectoryEntry, Member, Owner, Relation, Scope,
             Surface as DirectorySurface,
@@ -46,7 +46,7 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
         true,
         true,
     )?;
-    add_saved_consoles(host, authority, &mut listing, &query.session)?;
+    let durable_consoles = add_saved_consoles(host, authority, &mut listing, &query.session)?;
     // A conversation is also named by its provider's own ID, as the
     // provider's files and resume commands show it.
     let mut conversations: HashMap<TerminalId, String> = listing
@@ -66,7 +66,7 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
             }
         }
     }
-    let mut session = resolve(&listing, &conversations, &query.session)?;
+    let mut session = resolve(&listing, &conversations, &durable_consoles, &query.session)?;
     let id = session.session.id;
     let saved = listing.saved.get(&id);
     let source = match saved.filter(|_| session.session.surface == DirectorySurface::Terminal) {
@@ -154,6 +154,7 @@ fn page(
 fn resolve(
     listing: &directory::Listing,
     conversations: &HashMap<TerminalId, String>,
+    durable_consoles: &HashSet<TerminalId>,
     handle: &str,
 ) -> Result<Member, String> {
     if handle == "parent" {
@@ -205,15 +206,14 @@ fn resolve(
     // replaced; a session ID names one exactly, otherwise the live one wins.
     // A session prefix must not hide a stopped console whose agent shares
     // that prefix. A full session ID still names that session directly.
-    let includes_saved_console = found.iter().any(|member| {
-        member.session.surface == DirectorySurface::Terminal
-            && listing.saved.contains_key(&member.session.id)
-    });
+    let includes_durable_console = found
+        .iter()
+        .any(|member| durable_consoles.contains(&member.session.id));
     let by_id: Vec<&Member> = found
         .iter()
         .copied()
         .filter(|member| {
-            if includes_saved_console {
+            if includes_durable_console {
                 member.session.id.to_string() == handle
             } else {
                 matches(&member.session.id)
@@ -244,32 +244,35 @@ fn resolve(
     }
 }
 
-/// A managed console with no hosted session or saved chat pane can still
-/// name its provider history through the open agent's durable binding.
+/// Add stopped consoles and their agent aliases from the durable bindings.
 fn add_saved_consoles(
     host: &SharedHost,
     authority: &Authority,
     listing: &mut directory::Listing,
     handle: &str,
-) -> Result<(), String> {
+) -> Result<HashSet<TerminalId>, String> {
+    let mut durable_consoles = HashSet::new();
     let prefix = handle.to_ascii_lowercase();
     if !(MIN_HANDLE..=36).contains(&prefix.len())
         || !prefix
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
     {
-        return Ok(());
+        return Ok(durable_consoles);
     }
     let (origin, _) = match super::checked_caller(host, authority) {
         Ok(caller) => caller,
         // The regular directory can still answer using its usual rules.
-        Err(crate::host::model::AuthorityError::Denied(_)) => return Ok(()),
+        Err(crate::host::model::AuthorityError::Denied(_)) => return Ok(durable_consoles),
         Err(error) => return Err(error.to_string()),
     };
     let registry = super::registry(host)?;
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     let mut consoles = Vec::new();
-    for agent in store.open_agents_with_id_prefix(&prefix)? {
+    for (id, lineage) in store.open_agent_bindings_with_id_prefix(&prefix)? {
+        let Some(agent) = store.agent_for_session(id)? else {
+            continue;
+        };
         let (Some(HostedSession::Chat(session)), Some(console)) = (&agent.session, &agent.console)
         else {
             continue;
@@ -277,19 +280,42 @@ fn add_saved_consoles(
         if !super::resume::may_resume(&origin, Some(&agent))
             || agent.spec.surface != Surface::Terminal
             || session.launch.provider != agent.spec.provider
-            || session.id != console.id
+            || session.id != id
+            || console.id != id
             || crate::agent_execution::console_agent(&console.launch) != Some(agent.id)
             || session.launch.session_id.is_none()
-            || listing
-                .members()
-                .any(|member| member.session.id == console.id)
         {
             continue;
         }
-        let lineage = store
-            .session_lineage(session.id)?
-            .unwrap_or(Lineage(session.id));
+        let listed = listing
+            .caller
+            .iter_mut()
+            .chain(&mut listing.sessions)
+            .find(|member| member.session.id == id);
+        if listed.as_ref().is_some_and(|member| {
+            !member.exited
+                || member.session.surface != DirectorySurface::Chat
+                || member.session.provider != Some(session.launch.provider)
+                || member.session.lineage != lineage
+                || member.session.delegation.is_some()
+                || !agent.id.to_string().starts_with(&prefix)
+        }) {
+            continue;
+        }
         let run = store.latest_agent_run(agent.id)?;
+        let delegation = Delegation {
+            agent: agent.id,
+            owner: Owner::from(&agent.origin),
+            run: Some(run.id),
+            run_state: Some(run.state),
+        };
+        if let Some(member) = listed {
+            // The bounded directory can omit the agent for an existing chat.
+            // Keep the chat's launch and presentation when restoring its alias.
+            member.session.delegation = Some(delegation);
+            durable_consoles.insert(id);
+            continue;
+        }
         let channel = agent.channel();
         let worktree = match &agent.placement {
             Placement::Worktree { path, .. } => Some(path.clone()),
@@ -310,12 +336,7 @@ fn add_saved_consoles(
                 worktree,
                 project: Some(agent.spec.target.repository),
                 project_name: None,
-                delegation: Some(Delegation {
-                    agent: agent.id,
-                    owner: Owner::from(&agent.origin),
-                    run: Some(run.id),
-                    run_state: Some(run.state),
-                }),
+                delegation: Some(delegation),
                 relation: if agent.origin == origin {
                     Relation::Child
                 } else {
@@ -340,9 +361,10 @@ fn add_saved_consoles(
         if !state.is_live(&id) {
             listing.saved.insert(id, launch);
             listing.sessions.push(member);
+            durable_consoles.insert(id);
         }
     }
-    Ok(())
+    Ok(durable_consoles)
 }
 
 /// What locates a session's saved provider history.
@@ -1358,7 +1380,7 @@ mod tests {
             member(OTHER, OTHER, Relation::Peer, false),
         ]);
         let id = |handle| {
-            resolve(&relaunched, &HashMap::new(), handle)
+            resolve(&relaunched, &HashMap::new(), &HashSet::new(), handle)
                 .map(|member| member.session.id.to_string())
         };
         assert_eq!(id("parent").unwrap(), RELAUNCH);
@@ -1371,7 +1393,7 @@ mod tests {
 
         let exited_only = listing(vec![member(ORIGINAL, ORIGINAL, Relation::Parent, true)]);
         assert_eq!(
-            resolve(&exited_only, &HashMap::new(), "parent")
+            resolve(&exited_only, &HashMap::new(), &HashSet::new(), "parent")
                 .unwrap()
                 .session
                 .id
@@ -1384,7 +1406,7 @@ mod tests {
             member(RELAUNCH, OTHER, Relation::Peer, false),
         ]);
         assert!(
-            resolve(&twins, &HashMap::new(), "3333")
+            resolve(&twins, &HashMap::new(), &HashSet::new(), "3333")
                 .unwrap_err()
                 .contains("2 sessions match")
         );
@@ -1401,31 +1423,136 @@ mod tests {
             run_state: None,
         });
         let console_id = console.session.id;
-        let mut listed = listing(vec![console, member(OTHER, OTHER, Relation::Peer, false)]);
-        let home = tempfile::tempdir().unwrap();
-        let (source, _) = codex_source(home.path());
-        listed.saved.insert(console_id, source.launch);
+        let listed = listing(vec![console, member(OTHER, OTHER, Relation::Peer, false)]);
+        let consoles = HashSet::from([console_id]);
         let conversations = HashMap::new();
         assert!(
-            resolve(&listed, &conversations, "3333")
+            resolve(&listed, &conversations, &consoles, "3333")
                 .unwrap_err()
                 .contains("2 sessions match")
         );
         assert_eq!(
-            resolve(&listed, &conversations, "33334")
+            resolve(&listed, &conversations, &consoles, "33334")
                 .unwrap()
                 .session
                 .id,
             console_id
         );
         assert_eq!(
-            resolve(&listed, &conversations, OTHER)
+            resolve(&listed, &conversations, &consoles, OTHER)
                 .unwrap()
                 .session
                 .id
                 .to_string(),
             OTHER
         );
+    }
+
+    #[test]
+    fn a_listed_stopped_console_recovers_its_agent_alias_without_replacing_the_chat() {
+        use crate::agent_execution::{Destination, Origin};
+        use crate::model::{LaunchRecipe, TerminalContinuity, TerminalExit, TerminalSession};
+
+        let name = "host::agent_execution::transcript::tests::a_listed_stopped_console_recovers_its_agent_alias_without_replacing_the_chat";
+        if super::super::tests::isolated(name).is_some() {
+            return;
+        }
+        let (host, mut request, path) = super::super::tests::fixture();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!();
+        };
+        spec.surface = crate::agent_execution::Surface::Terminal;
+        let id = ORIGINAL.parse().unwrap();
+        let recipe = LaunchRecipe::shell(path.with_file_name("project")).unwrap();
+        let launch = Launch {
+            provider: Provider::Claude,
+            recipe: recipe.clone(),
+            session_id: Some(OTHER.into()),
+            draft_model: None,
+        };
+        let session = HostedSession::Chat(chat::Session {
+            id,
+            proof: None,
+            terminal: None,
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            launch: launch.clone(),
+        });
+        let agent = {
+            let store = super::super::registry(&host).unwrap();
+            let mut store = store.lock().unwrap();
+            let agent = store
+                .submit_agent(&Origin::User, &request, 1)
+                .unwrap()
+                .agent
+                .id;
+            store.bind_agent(agent, None, session.clone()).unwrap();
+            store
+                .bind_agent_console(
+                    agent,
+                    &session,
+                    TerminalSession {
+                        id,
+                        launch: LaunchRecipe {
+                            program: "cagents".into(),
+                            arguments: vec!["agent".into(), "console".into(), agent.to_string()],
+                            ..recipe
+                        },
+                        owned_codex_listener: None,
+                        recovery_origin: None,
+                        predecessor: None,
+                        transcript_path: None,
+                        resume_hint: None,
+                        continuity: TerminalContinuity::Exited {
+                            last_exit: TerminalExit {
+                                code: Some(0),
+                                signal: None,
+                                occurred_at_unix_ms: 1,
+                            },
+                        },
+                    },
+                )
+                .unwrap();
+            agent
+        };
+
+        let mut stopped = member(ORIGINAL, ORIGINAL, Relation::Peer, true);
+        stopped.session.title = Some("Saved pane title".into());
+        // Simulate the bounded directory retaining the pane but omitting
+        // its older agent. Keep a distinct launch to detect replacement.
+        let mut pane_launch = launch;
+        pane_launch.session_id = Some(RELAUNCH.into());
+        let handle = agent.to_string();
+        let prefix = &handle[..4];
+        let other_id = format!("{prefix}0000-0000-4000-8000-000000000004");
+        let mut listed = listing(vec![
+            stopped.clone(),
+            member(&other_id, &other_id, Relation::Peer, false),
+        ]);
+        listed.saved.insert(id, pane_launch.clone());
+
+        let unregistered = Authority::session(uuid::Uuid::new_v4().to_string());
+        assert!(
+            add_saved_consoles(&host, &unregistered, &mut listed, &handle)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(listed.sessions[0], stopped);
+
+        let consoles =
+            add_saved_consoles(&host, &Authority::default(), &mut listed, prefix).unwrap();
+        assert_eq!(consoles, HashSet::from([id]));
+        assert_eq!(listed.sessions.len(), 2);
+        assert_eq!(listed.saved.get(&id), Some(&pane_launch));
+        let conversations = HashMap::new();
+        assert!(
+            resolve(&listed, &conversations, &consoles, prefix)
+                .unwrap_err()
+                .contains("2 sessions match")
+        );
+        let mut found = resolve(&listed, &conversations, &consoles, &handle).unwrap();
+        assert_eq!(found.session.delegation.take().unwrap().agent, agent);
+        assert_eq!(found, stopped);
     }
 
     #[test]

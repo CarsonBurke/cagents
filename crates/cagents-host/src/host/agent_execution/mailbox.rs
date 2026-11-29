@@ -908,7 +908,11 @@ fn resolve_id(
         return Ok(None);
     }
     let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(handle);
-    let mut found = registry.open_agent_lineages_with_id_prefix(handle)?;
+    let mut found: BTreeSet<Lineage> = registry
+        .open_agent_bindings_with_id_prefix(handle)?
+        .into_iter()
+        .map(|(_, lineage)| lineage)
+        .collect();
     for entry in live.iter().filter(|entry| entry.provider.is_some()) {
         let lineage = lineage_of(entry.id);
         if matches(&entry.id) || matches(&lineage) {
