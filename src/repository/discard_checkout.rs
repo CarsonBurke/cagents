@@ -122,7 +122,15 @@ fn index_link_target(admin: &fs_safety::Root) -> Result<PathBuf, ValidationError
             Err(error) => return Err(discard_io(error)),
         }
     }
-    if path.as_os_str().as_bytes().ends_with(b"/") {
+    // Git appends ".lock" to the literal spelling, before any path
+    // normalization. A dangling directory spelling has no index basename.
+    let name = path
+        .as_os_str()
+        .as_bytes()
+        .rsplit(|byte| *byte == b'/')
+        .next()
+        .unwrap_or_default();
+    if matches!(name, b"" | b"." | b"..") {
         return Err(discard_io("the Git index link ends at a directory path"));
     }
     match fs::symlink_metadata(&path) {
@@ -135,13 +143,13 @@ fn index_link_target(admin: &fs_safety::Root) -> Result<PathBuf, ValidationError
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(discard_io(error)),
     }
-    let name = path
-        .file_name()
-        .ok_or_else(|| discard_io("Git index link has no file name"))?;
     let parent = path
         .parent()
         .ok_or_else(|| discard_io("Git index link has no parent"))?;
-    Ok(parent.canonicalize().map_err(discard_io)?.join(name))
+    Ok(parent
+        .canonicalize()
+        .map_err(discard_io)?
+        .join(OsStr::from_bytes(name)))
 }
 
 /// Keep Git's worktree, its per-worktree administrative directory, and the

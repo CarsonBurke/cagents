@@ -5067,23 +5067,25 @@ fn discard_restores_tracked_content_with_linked_git_locator_files() {
     assert_eq!(fs::read(&index).unwrap(), before);
     assert!(!index.with_extension("lock").exists());
 
-    fs::remove_file(admin.join("index")).unwrap();
-    symlink("missing/", admin.join("index")).unwrap();
     fs::write(worktree.join("draft.txt"), b"keep this draft").unwrap();
-    let refused = fixture.service().discard(
-        &DiscardRequest {
-            worktree: worktree.clone(),
-            tracked: Vec::new(),
-            untracked: vec![path("draft.txt")],
-            confirmed: true,
-        },
-        &CancellationToken::new(),
-    );
-    assert!(refused.is_err());
-    assert_eq!(
-        fs::read(worktree.join("draft.txt")).unwrap(),
-        b"keep this draft"
-    );
+    for target in ["missing/", "missing/.", "missing/.."] {
+        fs::remove_file(admin.join("index")).unwrap();
+        symlink(target, admin.join("index")).unwrap();
+        let refused = fixture.service().discard(
+            &DiscardRequest {
+                worktree: worktree.clone(),
+                tracked: Vec::new(),
+                untracked: vec![path("draft.txt")],
+                confirmed: true,
+            },
+            &CancellationToken::new(),
+        );
+        assert!(refused.is_err(), "{target}");
+        assert_eq!(
+            fs::read(worktree.join("draft.txt")).unwrap(),
+            b"keep this draft"
+        );
+    }
 }
 
 #[test]
