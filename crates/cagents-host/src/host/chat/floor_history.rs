@@ -53,10 +53,27 @@ impl Adapter for StoppedAdapter {
     }
 }
 
+/// The mounted reader carries an exact origin, provided its descriptor still
+/// matches and the durable record still recognizes that source.
+pub(in crate::host) fn resume_source<'a>(
+    host: &SharedHost,
+    ledger: &'a crate::upgrade::floor::Ledger,
+    requested: &'a Session,
+) -> Result<Option<&'a Session>, &'static str> {
+    ledger.resolve_resume_source(requested, || {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&requested.id)
+            .filter(|record| record.handle.is_read_only_history() && record.session == *requested)
+            .and_then(|_| state.upgrade_chats.get(&requested.id)?.first())
+            .map(|entry| entry.source.clone())
+    })
+}
+
 pub(super) fn recover(host: &SharedHost, requested: &Session) -> Result<(), String> {
     let ledger = crate::upgrade::floor::load()?;
-    let original = ledger
-        .resume_source(requested)
+    let original = resume_source(host, &ledger, requested)?
         .ok_or("The stopped update source changed its saved conversation")?;
     let saved = crate::upgrade::floor::snapshot(original)?;
     install(host, &saved, requested)
@@ -68,8 +85,7 @@ pub(super) fn recover_attachment(host: &SharedHost, requested: &Session) -> Resu
     let Ok(ledger) = crate::upgrade::floor::load() else {
         return Ok(false);
     };
-    let Some(original) = ledger
-        .resume_source(requested)
+    let Some(original) = resume_source(host, &ledger, requested)?
         .filter(|original| ledger.history_replacement(original, requested))
     else {
         return Ok(false);
@@ -243,7 +259,7 @@ pub(super) fn prepare_resume(
     requested: &Session,
 ) -> Result<Option<Session>, ProtocolError> {
     let ledger = crate::upgrade::floor::load().map_err(unavailable)?;
-    let Some(source) = ledger.resume_source(requested) else {
+    let Some(source) = resume_source(host, &ledger, requested).map_err(unavailable)? else {
         return Ok(None);
     };
     let conversation = source.launch.session_id.as_deref().ok_or_else(|| {
@@ -712,6 +728,49 @@ mod flow_tests {
         request(1, ClientRequest::ChatAttach { session: resolved });
         request(1, ClientRequest::ChatDetach { chat_id: id });
         wait_for_release();
+
+        // Two source epochs can issue the same projection. Only the
+        // exact Resolve can establish which transcript the reader represents.
+        let other_proof = HostSessionProof {
+            host_incarnation: crate::model::HostIncarnation::new("competing-source"),
+            ..original.proof.clone().unwrap()
+        };
+        let mut competing = original.clone();
+        competing.proof = Some(other_proof.clone());
+        competing.reset_owned_codex_listener();
+        crate::upgrade::floor::Record::new(other_proof, vec![competing.clone()], vec![])
+            .save()
+            .unwrap();
+        let resolved = resolve(1);
+        let ledger = crate::upgrade::floor::load().unwrap();
+        assert!(ledger.history_replacement(&competing, &resolved));
+        assert_eq!(resume_source(host, &ledger, &resolved), Ok(Some(original)));
+        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        crate::test_timing::wait_for("the resolved history reader to settle", || {
+            handle.snapshot(None).filter(|snapshot| snapshot.exited)
+        });
+        upgrade_resolution::expire_for_test(host, 1);
+        collect();
+        wait_for_release();
+
+        for request in [
+            ClientRequest::ChatAttach {
+                session: resolved.clone(),
+            },
+            ClientRequest::ChatPrepareResume {
+                source: resolved.clone(),
+            },
+            ClientRequest::ResolveUpgradeChat { source: resolved },
+        ] {
+            let failure = process_request(host, 1, request).unwrap_err();
+            assert!(
+                failure
+                    .message
+                    .contains("More than one stopped update source"),
+                "{failure:?}"
+            );
+            assert!(!host.lock().unwrap().chats.contains_key(&id));
+        }
 
         // A watcher may resolve and then go away without ever attaching.
         let release_initial =

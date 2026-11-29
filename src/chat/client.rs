@@ -2973,9 +2973,11 @@ impl ClientHandle {
                 )?
             }
         } else if intent == Intent::Start
-            && let Ok(ledger) = crate::upgrade::floor::load()
-            && let Some(original) = ledger.resume_source(&session).cloned()
+            && crate::upgrade::floor::load()
+                .is_ok_and(|ledger| ledger.resume_source(&session).is_some())
         {
+            // A history projection can match several stopped sources. Only
+            // the daemon can verify the exact origin of its mounted reader.
             let request_id = attach_request;
             attach_request += 1;
             codec
@@ -2985,7 +2987,9 @@ impl ClientHandle {
                         version: PROTOCOL_VERSION,
                         request_id,
                         proof: Some(proof.clone()),
-                        request: ClientRequest::ChatPrepareResume { source: original },
+                        request: ClientRequest::ChatPrepareResume {
+                            source: session.clone(),
+                        },
                     },
                 )
                 .map_err(|error| error.to_string())?;
