@@ -7,7 +7,7 @@ use std::{
         unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
     },
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -18,6 +18,8 @@ pub(crate) use workload::ProviderScope;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(10);
+const EARLY_MEMBERSHIP_POLL: Duration = Duration::from_millis(2);
+const EARLY_MEMBERSHIP_WINDOW: Duration = Duration::from_millis(30);
 const INVISIBLE_MANAGER: &str = "user manager peer is not visible and owned";
 
 fn cgroup(pid: u32) -> io::Result<String> {
@@ -573,24 +575,40 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Wait for the owned helper's exit notification, keeping the caller's
+/// deadline. Fall back to checking the child if its pidfd cannot be observed.
+fn wait_for_scope_call(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
+    if let Ok(pin) = crate::pinned_process::PinnedChild::of(child)
+        && let Ok(true) = pin
+            .process()
+            .wait_for_exit(deadline.saturating_duration_since(Instant::now()))
+    {
+        return child.wait().map(Some);
+    }
+    loop {
+        let status = child.try_wait()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if status.is_some() || remaining.is_zero() {
+            return Ok(status);
+        }
+        thread::sleep(POLL.min(remaining));
+    }
+}
+
 fn enroll_with(
     mut command: Command,
     unit: &str,
     timeout: Duration,
     mut membership: impl FnMut() -> io::Result<String>,
 ) -> io::Result<String> {
-    let started = Instant::now();
+    let deadline = Instant::now() + timeout;
     // Held until this function's final wait. A retained actor's orphan sweep
     // must not consume the status this scope request is waiting for.
     let (mut child, _registration) = crate::daemon::adopted_orphans::spawn_owned(&mut command)?;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                return Err(io::Error::other(Refused(status)));
-            }
-            break;
-        }
-        if started.elapsed() >= timeout {
+    match wait_for_scope_call(&mut child, deadline)? {
+        Some(status) if status.success() => {}
+        Some(status) => return Err(io::Error::other(Refused(status))),
+        None => {
             let _ = child.kill();
             let _ = child.wait();
             return Err(io::Error::new(
@@ -598,22 +616,30 @@ fn enroll_with(
                 "user scope request timed out",
             ));
         }
-        thread::sleep(POLL.min(timeout.saturating_sub(started.elapsed())));
     }
     // StartTransientUnit acknowledges a queued job, not completed migration.
     // Verify the exact unique unit before any provider can inherit this scope.
+    // Check more closely just after the reply, when membership usually moves.
+    let early_until = Instant::now() + EARLY_MEMBERSHIP_WINDOW;
     loop {
         let current = membership()?;
         if current.rsplit('/').next() == Some(unit) {
             return Ok(current);
         }
-        if started.elapsed() >= timeout {
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "user scope membership was not confirmed",
             ));
         }
-        thread::sleep(POLL.min(timeout.saturating_sub(started.elapsed())));
+        let interval = if now < early_until {
+            EARLY_MEMBERSHIP_POLL
+        } else {
+            POLL
+        };
+        thread::sleep(interval.min(remaining));
     }
 }
 
@@ -1150,6 +1176,21 @@ pub(crate) mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(1));
     }
+
+    #[test]
+    fn scope_call_wait_reaps_the_owned_helper_and_returns_its_status() {
+        let (mut child, _registration) = crate::daemon::adopted_orphans::spawn_owned(
+            Command::new("/bin/sh").args(["-c", "exit 23"]),
+        )
+        .unwrap();
+        let pid = child.id();
+        let status = wait_for_scope_call(&mut child, Instant::now() + Duration::from_secs(2))
+            .unwrap()
+            .expect("scope helper exited before the deadline");
+        assert_eq!(status.code(), Some(23));
+        assert!(crate::pinned_process::PinnedChild::of_pid(pid).is_err());
+    }
+
     pub(crate) fn assert_separate(holder: u32, root: u32) {
         if HostedScope::for_launch().unwrap().is_none() {
             eprintln!("scope isolation unqualified: no provable Linux user scope");
