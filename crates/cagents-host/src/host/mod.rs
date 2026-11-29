@@ -51,7 +51,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     os::unix::net::{UnixListener, UnixStream},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -588,11 +588,22 @@ fn start_scope_collection() -> io::Result<()> {
     .map(drop)
 }
 
+/// The runtime collector is detached. Keep its destructive archive pass
+/// inside the saved-state claim even if an ordinary daemon exit races it.
+struct RecoveredArchiveCollection(Arc<Mutex<bool>>);
+
+impl Drop for RecoveredArchiveCollection {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = false;
+    }
+}
+
 /// Runs background storage collection until the daemon is gone.
 fn start_runtime_collection(
     host: std::sync::Weak<state::HostLock>,
     root: std::path::PathBuf,
     model: Option<model::Registry>,
+    recovered_archives: Option<Arc<Mutex<bool>>>,
 ) -> io::Result<()> {
     let mut next_daily_collection = std::time::Instant::now();
     let mut closed_session_attention = notifications::orphaned::Scan::default();
@@ -612,17 +623,23 @@ fn start_runtime_collection(
                 Ok(files) => tracing::info!(files, "removed expired upgrade evidence"),
                 Err(error) => tracing::warn!(%error, "upgrade evidence collection did not finish"),
             }
-            let store = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .upgrade_evidence
-                .clone();
-            if let Some(store) = store
-                && let Err(error) = service::attempt("recovered conversation archive collection", || {
-                    store.collect_recovered_archives()
-                })
+            if let Some(allowed) = recovered_archives
+                .as_ref()
+                .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()))
+                && *allowed
             {
-                tracing::warn!(%error, "superseded conversation proof archives were not fully swept");
+                let store = host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .upgrade_evidence
+                    .clone();
+                if let Some(store) = store
+                    && let Err(error) = service::attempt("recovered conversation archive collection", || {
+                        store.collect_recovered_archives()
+                    })
+                {
+                    tracing::warn!(%error, "superseded conversation proof archives were not fully swept");
+                }
             }
             if let Err(error) = service::attempt("account history staging cleanup", || {
                 crate::account::handoff::sweep_codex().map_err(|error| error.to_string())
@@ -1186,6 +1203,11 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         },
     };
+    // Drop before saved_state_claim so a successor cannot publish into the
+    // shared directory while this daemon is still reclaiming it.
+    let recovered_archives = saved_state_claim
+        .is_some()
+        .then(|| RecoveredArchiveCollection(Arc::new(Mutex::new(true))));
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("daemon lease acquired", None);
     #[cfg(target_os = "linux")]
@@ -1518,7 +1540,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     None
                 }
             });
-        if let Err(error) = start_runtime_collection(collect_host, runtime_root, collect_model) {
+        if let Err(error) = start_runtime_collection(
+            collect_host,
+            runtime_root,
+            collect_model,
+            recovered_archives.as_ref().map(|scope| scope.0.clone()),
+        ) {
             tracing::warn!(%error, "runtime directory caches will be reclaimed only at startup");
         }
     }
@@ -1987,6 +2014,32 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_collection_stops_before_the_saved_state_claim_is_released() {
+        let allowed = Arc::new(Mutex::new(true));
+        let collection = RecoveredArchiveCollection(allowed.clone());
+        let active_pass = allowed.lock().unwrap();
+        let (stopping, started) = std::sync::mpsc::channel();
+        let (released, finished) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                stopping.send(()).unwrap();
+                drop(collection);
+                released.send(()).unwrap();
+            });
+            started
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let premature = finished.recv_timeout(std::time::Duration::from_millis(100));
+            drop(active_pass);
+            assert_eq!(premature, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            finished
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        });
+        assert!(!*allowed.lock().unwrap());
+    }
 
     /// A panicking pass must not end collection: the next pass still runs,
     /// and the collector stops only once the host is gone.
