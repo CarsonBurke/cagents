@@ -1,5 +1,10 @@
 //! Antigravity's headless `/usage` invokes the same quota summary as its
 //! interactive panel. The CLI owns token storage, refresh and account selection.
+//!
+//! Antigravity groups its models into pools, such as Gemini's and the third
+//! party models', and gives each pool its own 5-hour and weekly allowance.
+//! Each becomes a [`WindowKind::Scoped`] window labelled with its pool, so
+//! running out in one pool leaves the others' models usable.
 
 use std::time::Duration;
 
@@ -10,22 +15,36 @@ use super::Observed;
 use crate::account::{UsageWindow, WindowKind, clean_label};
 
 const QUOTA_TIMEOUT: Duration = Duration::from_secs(10);
-const TIMED_OUT: &str = "Antigravity did not return usage limits in time";
 const MAX_WINDOWS: usize = 64;
-const NO_QUOTA: &str = "Antigravity returned no quota figures for this account";
+const UNSUPPORTED: &str =
+    "This version of Antigravity can't report usage limits. Update it to see them.";
+const TIMED_OUT: &str = "Antigravity took too long to report its usage limits.";
+const FAILED: &str = "Antigravity couldn't get this account's usage limits.";
+const UNREADABLE: &str = "Antigravity's usage report couldn't be read.";
+const NO_QUOTA: &str = "Antigravity didn't return any usage limits for this account.";
 
+/// What `/usage` reported: each model pool's windows, and whether every
+/// pool has run out, which leaves no model to work with.
+#[derive(Debug, PartialEq)]
+pub(super) struct Quota {
+    pub windows: Vec<UsageWindow>,
+    pub exhausted: bool,
+}
+
+/// The quota of the signed-in account, or why it could not be read, in
+/// words for the reader.
 pub(super) async fn read(
     mut command: Command,
     version: Option<&str>,
     deadline: Instant,
-) -> Result<Observed<Vec<UsageWindow>>, &'static str> {
+) -> Result<Observed<Quota>, &'static str> {
     // The 1.1.11 release added read-only slash commands to print mode.
     // Earlier versions might send /usage to a model as a prompt.
     let supports_quota = version
         .and_then(|version| semver::Version::parse(version.trim().trim_start_matches('v')).ok())
         .is_some_and(|version| version >= semver::Version::new(1, 1, 11));
     if !supports_quota {
-        return Err("Update Antigravity to a version that supports reading usage limits");
+        return Err(UNSUPPORTED);
     }
     let now = Instant::now();
     if deadline <= now {
@@ -51,18 +70,18 @@ pub(super) async fn read(
     let report = tokio::time::timeout_at(deadline, super::run_json(command))
         .await
         .map_err(|_| TIMED_OUT)?
-        .map_err(|_| "Antigravity did not return a readable usage report")?;
+        .map_err(|_| UNREADABLE)?;
     Ok(Observed {
-        value: windows(&report.value)?,
+        value: quota(&report.value)?,
         observed_at: report.observed_at,
     })
 }
 
-fn windows(report: &Value) -> Result<Vec<UsageWindow>, &'static str> {
+fn quota(report: &Value) -> Result<Quota, &'static str> {
     if report["status"] != "SUCCESS" {
         return Err(match report["error"].as_str() {
             Some("/usage failed: no quota summary is available for this account") => NO_QUOTA,
-            _ => "Antigravity could not retrieve usage limits",
+            _ => FAILED,
         });
     }
     let command = &report["command"];
@@ -70,32 +89,51 @@ fn windows(report: &Value) -> Result<Vec<UsageWindow>, &'static str> {
         .as_array()
         .filter(|_| command["name"] == "usage")
     else {
-        return Err("Antigravity returned an unrecognized usage report");
+        return Err(UNREADABLE);
     };
     let mut windows = Vec::new();
+    let mut pools = 0;
+    let mut exhausted_pools = 0;
     for group in groups {
         let Some(pool) = group["name"].as_str().and_then(clean_label) else {
             continue;
         };
         let pool_id = group["id"].as_str().and_then(clean_label);
         let pool_key = pool_id.as_deref().unwrap_or(&pool);
+        let mut own: Vec<UsageWindow> = Vec::new();
         for bucket in group["buckets"].as_array().into_iter().flatten() {
+            if windows.len() + own.len() == MAX_WINDOWS {
+                break;
+            }
             if let Some(window) = window(&pool, pool_key, bucket)
                 && !windows
                     .iter()
+                    .chain(&own)
                     .any(|existing: &UsageWindow| existing.key == window.key)
             {
-                windows.push(window);
-                if windows.len() == MAX_WINDOWS {
-                    return Ok(windows);
-                }
+                own.push(window);
             }
+        }
+        if own.is_empty() {
+            continue;
+        }
+        // The shorter window first, as Claude's session comes before its
+        // week, whichever order Antigravity lists them in.
+        own.sort_by_key(|window| window.span_secs.unwrap_or(u64::MAX));
+        pools += 1;
+        exhausted_pools += usize::from(own.iter().any(|window| window.used >= 1.0));
+        windows.extend(own);
+        if windows.len() == MAX_WINDOWS {
+            break;
         }
     }
     if windows.is_empty() {
         return Err(NO_QUOTA);
     }
-    Ok(windows)
+    Ok(Quota {
+        windows,
+        exhausted: exhausted_pools == pools,
+    })
 }
 
 fn window(pool: &str, pool_key: &str, bucket: &Value) -> Option<UsageWindow> {
@@ -105,17 +143,17 @@ fn window(pool: &str, pool_key: &str, bucket: &Value) -> Option<UsageWindow> {
     let remaining = bucket["remaining_fraction"]
         .as_f64()
         .filter(|fraction| (0.0..=1.0).contains(fraction))?;
-    let period = bucket["window"].as_str().unwrap_or_default();
-    let (span_secs, period_label) = match period {
-        "5h" => (Some(5 * 3600), "5-hour"),
-        "weekly" => (Some(7 * 86400), "Weekly"),
-        _ => (None, period),
+    // Antigravity names these "Five Hour Limit Remaining" and "Weekly Limit
+    // Remaining"; the figure beside the label already says what is left.
+    let (span_secs, period) = match bucket["window"].as_str() {
+        Some("5h") => (Some(5 * 3600), Some("5-hour")),
+        Some("weekly") => (Some(7 * 86400), Some("Weekly")),
+        _ => (None, None),
     };
     let id = bucket["id"].as_str().and_then(clean_label);
-    let name = bucket["name"]
-        .as_str()
-        .and_then(clean_label)
-        .or_else(|| clean_label(period_label))
+    let name = period
+        .map(str::to_owned)
+        .or_else(|| bucket["name"].as_str().and_then(clean_label))
         .or_else(|| id.clone())?;
     let bucket_key = id.as_deref().unwrap_or(&name);
     Some(UsageWindow {
@@ -123,10 +161,13 @@ fn window(pool: &str, pool_key: &str, bucket: &Value) -> Option<UsageWindow> {
         kind: WindowKind::Scoped,
         label: format!("{pool} · {name}"),
         used: (1.0 - remaining) as f32,
+        // An allowance nobody has drawn on yet is reported to reset at the
+        // Unix epoch: it has no reset scheduled.
         resets_at: bucket["reset_time"]
             .as_str()
             .and_then(|time| time.parse::<jiff::Timestamp>().ok())
-            .map(|time| time.as_second()),
+            .map(|time| time.as_second())
+            .filter(|seconds| *seconds > 0),
         span_secs,
         binding: false,
     })
@@ -137,64 +178,135 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The report Antigravity 1.5.20 printed for a signed-in Pro account,
+    /// its model lists and descriptions shortened.
+    fn live_report() -> Value {
+        json!({
+            "status": "SUCCESS",
+            "response": "Gemini Models\tWeekly Limit Remaining\t91%\t2026-12-06T07:13:56Z\n",
+            "num_turns": 0,
+            "command": {"name": "usage", "data": {
+                "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+                "groups": [
+                    {"name": "Gemini Models", "description": "Models within this group: Gemini",
+                     "buckets": [
+                        {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                         "remaining_fraction": 0.9058261513710022,
+                         "reset_time": "2026-12-06T07:13:56Z"},
+                        {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                         "remaining_fraction": 0.7823749780654907,
+                         "reset_time": "2026-11-29T23:27:24Z"},
+                    ]},
+                    {"name": "Claude and GPT models", "buckets": [
+                        {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                         "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                        {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                         "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                    ]},
+                ]
+            }}
+        })
+    }
+
     #[test]
-    fn reads_model_pools_without_treating_disabled_or_missing_fractions_as_zero() {
+    fn reads_each_pool_s_windows_shortest_first_under_the_pool_s_name() {
+        let quota = quota(&live_report()).unwrap();
+        let labels: Vec<_> = quota.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Gemini Models · 5-hour",
+                "Gemini Models · Weekly",
+                "Claude and GPT models · 5-hour",
+                "Claude and GPT models · Weekly",
+            ]
+        );
+        let gemini = &quota.windows[0];
+        assert_eq!(gemini.key, "agy:Gemini Models:gemini-5h");
+        assert_eq!(gemini.span_secs, Some(18_000));
+        assert!((gemini.used - 0.2176).abs() < 0.0001);
+        assert_eq!(gemini.resets_at, Some(1_795_994_844));
+        assert_eq!(quota.windows[1].span_secs, Some(604_800));
+        // An untouched allowance's epoch reset is no reset at all, rather
+        // than one that passed long ago and refilled it.
+        assert!(
+            quota.windows[2..]
+                .iter()
+                .all(|window| { window.used == 0.0 && window.resets_at.is_none() })
+        );
+        assert!(
+            quota
+                .windows
+                .iter()
+                .all(|window| { window.kind == WindowKind::Scoped && !window.binding })
+        );
+        assert!(!quota.exhausted);
+    }
+
+    #[test]
+    fn skips_disabled_and_unreadable_buckets_and_keeps_unknown_windows() {
         let report = json!({
             "status": "SUCCESS",
             "command": {"name": "usage", "data": {"groups": [
-                {"name": "Gemini Models", "buckets": [
-                    {"id": "gemini-5h", "name": "5-Hour Quota", "window": "5h",
-                     "remaining_fraction": 0.75, "reset_time": "2026-11-24T05:20:00Z"},
-                    {"id": "gemini-weekly", "window": "weekly",
-                     "remaining_fraction": 0.0, "reset_time": "2026-11-28T06:15:00+01:00"},
-                ]},
                 {"name": "Claude and GPT models", "buckets": [
                     {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0},
                     {"id": "3p-weekly", "window": "weekly", "disabled": true,
                      "remaining_fraction": 0.0},
                     {"id": "spillover", "name": "Spillover", "remaining_amount": 5},
                     {"id": "unknown", "name": "Unknown", "remaining_fraction": -1},
+                    {"id": "monthly", "name": "Monthly Limit Remaining", "window": "monthly",
+                     "remaining_fraction": 0.5, "reset_time": "2026-11-28T06:15:00+01:00"},
                 ]},
             ]}}
         });
-        let windows = windows(&report).unwrap();
-        assert_eq!(windows.len(), 3);
-        assert_eq!(windows[0].key, "agy:Gemini Models:gemini-5h");
-        assert_eq!(windows[0].label, "Gemini Models · 5-Hour Quota");
-        assert_eq!(windows[0].span_secs, Some(18_000));
-        assert_eq!(windows[0].used, 0.25);
-        assert_eq!(windows[0].resets_at, Some(1_795_497_600));
-        assert_eq!(windows[1].used, 1.0);
-        assert_eq!(windows[1].span_secs, Some(604_800));
-        assert_eq!(windows[1].resets_at, Some(1_795_842_900));
-        assert_eq!(windows[2].used, 0.0);
-        assert_eq!(windows[2].resets_at, None);
-        assert!(
-            windows
-                .iter()
-                .all(|window| window.kind == WindowKind::Scoped && !window.binding)
+        let quota = quota(&report).unwrap();
+        assert_eq!(quota.windows.len(), 2);
+        assert_eq!(quota.windows[0].label, "Claude and GPT models · 5-hour");
+        // A window cagents does not know keeps Antigravity's own name.
+        assert_eq!(
+            quota.windows[1].label,
+            "Claude and GPT models · Monthly Limit Remaining"
         );
+        assert_eq!(quota.windows[1].span_secs, None);
+        assert_eq!(quota.windows[1].resets_at, Some(1_795_842_900));
+    }
+
+    #[test]
+    fn every_pool_run_out_leaves_no_model_to_use() {
+        let report = |gemini: f64, others: f64| {
+            json!({
+                "status": "SUCCESS",
+                "command": {"name": "usage", "data": {"groups": [
+                    {"name": "Gemini Models", "buckets": [
+                        {"id": "gemini-5h", "window": "5h", "remaining_fraction": gemini},
+                        {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.5},
+                    ]},
+                    {"name": "Claude and GPT models", "buckets": [
+                        {"id": "3p-weekly", "window": "weekly", "remaining_fraction": others},
+                    ]},
+                ]}}
+            })
+        };
+        assert!(!quota(&report(0.0, 0.3)).unwrap().exhausted);
+        assert!(quota(&report(0.0, 0.0)).unwrap().exhausted);
     }
 
     #[test]
     fn distinguishes_a_failed_empty_and_unrecognized_report() {
+        assert_eq!(quota(&json!({"status":"ERROR"})), Err(FAILED));
         assert_eq!(
-            windows(&json!({"status":"ERROR"})),
-            Err("Antigravity could not retrieve usage limits")
-        );
-        assert_eq!(
-            windows(&json!({
+            quota(&json!({
                 "status": "ERROR",
                 "error": "/usage failed: no quota summary is available for this account"
             })),
             Err(NO_QUOTA)
         );
         assert_eq!(
-            windows(&json!({"status":"SUCCESS", "response": "ordinary prompt output"})),
-            Err("Antigravity returned an unrecognized usage report")
+            quota(&json!({"status":"SUCCESS", "response": "ordinary prompt output"})),
+            Err(UNREADABLE)
         );
         assert_eq!(
-            windows(&json!({
+            quota(&json!({
                 "status":"SUCCESS", "command":{"name":"usage", "data":{"groups":[]}}
             })),
             Err(NO_QUOTA)
@@ -215,7 +327,7 @@ mod tests {
                 {"name": "Another pool", "buckets": [bucket]},
             ]}}
         });
-        let windows = windows(&report).unwrap();
+        let windows = quota(&report).unwrap().windows;
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0].key, "agy:new:new-model-quota");
         assert_eq!(windows[0].label, "New model · new-model-quota");
@@ -233,10 +345,7 @@ mod tests {
                 Instant::now() + QUOTA_TIMEOUT,
             )
             .await;
-            assert_eq!(
-                result.err(),
-                Some("Update Antigravity to a version that supports reading usage limits")
-            );
+            assert_eq!(result.err(), Some(UNSUPPORTED));
         }
     }
 
@@ -263,9 +372,6 @@ mod tests {
             Instant::now() + Duration::from_millis(100),
         )
         .await;
-        assert_eq!(
-            result.err(),
-            Some("Antigravity did not return usage limits in time")
-        );
+        assert_eq!(result.err(), Some(TIMED_OUT));
     }
 }

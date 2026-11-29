@@ -1495,6 +1495,13 @@ the account check's own sessions are not listed as the reader's.
 Standalone runs set `HOME` and `FAKE_ACP_STATE` to paths under a marked
 fixture root. It contacts no model, account or network.
 
+In the Antigravity shape, `agy --print /usage --output-format json`, with
+slash commands enabled as the account check enables them, prints quota the way
+Antigravity 1.5.20 does: two model pools, Gemini Models and Claude and GPT
+models, each with a weekly and a 5-hour allowance partly used and resetting
+from now. It refuses the command without those options, so a check that would
+send `/usage` to a model as a prompt fails here.
+
 In the Muse shape, three account commands answer the way `muse` does, so the
 fixture can stand in for `muse-upstream` on a fixture `PATH`:
 
@@ -1576,6 +1583,8 @@ These files under `FAKE_ACP_STATE` switch states that last across processes:
 | `keyring-locked` | Antigravity's sign-in is in a desktop keyring left locked by a boot with no graphical login: every new or loaded session and every prompt answers that sign-in is required, unless `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is set and the reported version is 1.5.18 or later |
 | `keyring-only` | Antigravity's sign-in is in the desktop keyring alone, as it was before cagents kept it in a file: an `agy` that keeps it in a file (the variable set, 1.5.18 or later) answers that sign-in is required until `agy acp --login` with the variable set removes the marker |
 | `version` | the version Antigravity's `initialize` reports, such as `1.5.15`, in place of `FAKE_ACP_VERSION` |
+| `quota-unavailable` | Antigravity's `/usage` answers that no quota summary is available for the account |
+| `quota-hangs` | Antigravity's `/usage` stalls for 30 seconds, past the account check's deadline |
 | `background-seconds` | in the native-evidence fixture only, how long a `background` prompt's build runs, where `FAKE_ACP_BACKGROUND_SECONDS` cannot reach the app's agent |
 
 Run with `--app-data-dir DIR`, as the Antigravity account probe runs
@@ -1596,6 +1605,7 @@ app's sign-in, `agy acp --login`, removes it:
 
 ```sh
 evidence env touch '{fixture}/acp/agy/signed-out'
+evidence env touch '{fixture}/acp/agy/quota-unavailable'
 evidence env touch '{fixture}/acp/muse/no-allowance'
 ```
 

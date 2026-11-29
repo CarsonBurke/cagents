@@ -1137,19 +1137,24 @@ def antigravity_usage():
 
     now = time.time()
 
-    def bucket(pool, window, name, remaining, reset_in):
+    # Shaped as Antigravity 1.5.20 prints it: the week before the five
+    # hours, named as Antigravity names them, and an allowance nobody has
+    # drawn on reported to reset at the Unix epoch.
+    def bucket(pool, window, remaining, reset_in):
+        name = {"5h": "Five Hour Limit Remaining", "weekly": "Weekly Limit Remaining"}[window]
+        reset = now + reset_in if remaining < 1 else 0
         return {"id": f"{pool}-{window}", "name": name, "window": window,
                 "remaining_fraction": remaining,
-                "reset_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + reset_in))}
+                "reset_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset))}
 
     groups = [
-        {"name": "Gemini models", "buckets": [
-            bucket("gemini", "5h", "5-hour", 0.65, 2 * 3600),
-            bucket("gemini", "weekly", "Weekly", 0.81, 4 * 86400),
+        {"name": "Gemini Models", "buckets": [
+            bucket("gemini", "weekly", 0.81, 4 * 86400),
+            bucket("gemini", "5h", 0.65, 2 * 3600),
         ]},
-        {"name": "Claude and GPT-OSS models", "buckets": [
-            bucket("other", "5h", "5-hour", 0.14, 3 * 3600),
-            bucket("other", "weekly", "Weekly", 0.42, 5 * 86400),
+        {"name": "Claude and GPT models", "buckets": [
+            bucket("3p", "weekly", 0.42, 5 * 86400),
+            bucket("3p", "5h", 0.14, 3 * 3600),
         ]},
     ]
     send({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": groups}}})

@@ -16,9 +16,12 @@ use std::{
 use serde_json::{Value, json};
 use tokio::{process::Command, time::Instant};
 
-use super::{CatalogObservation, Identity, Observed, Probed, Session, UsageSnapshot, UsageStatus};
+use super::{
+    CatalogObservation, Identity, Observed, Probed, Session, UsageSnapshot, UsageStatus,
+    antigravity_usage::Quota,
+};
 use crate::{
-    account::{Account, UsageWindow, status_for},
+    account::{Account, status_for},
     chat::{Model, acp_levels},
 };
 
@@ -256,17 +259,24 @@ fn signed_out(version: Option<&str>, observed_at: u64) -> Probed {
 fn probed(
     opened: Opened,
     observed_at: u64,
-    quota: Result<Observed<Vec<UsageWindow>>, &'static str>,
+    quota: Result<Observed<Quota>, &'static str>,
 ) -> Probed {
-    // The session independently confirms sign-in and provides the catalog.
+    // The session independently confirms sign-in and provides the catalog,
+    // so a quota that could not be read leaves a working account whose
+    // detail says why it has no figures.
     let mut snapshot = match quota {
-        Ok(quota) => {
+        Ok(Observed {
+            value: quota,
+            observed_at,
+        }) => {
+            // One pool run out leaves the other pools' models; every pool
+            // run out leaves none.
             let mut snapshot = UsageSnapshot::state(
-                status_for(&quota.value, false, false),
+                status_for(&quota.windows, quota.exhausted, false),
                 "",
-                quota.observed_at,
+                observed_at,
             );
-            snapshot.windows = quota.value;
+            snapshot.windows = quota.windows;
             snapshot.detail = None;
             snapshot
         }
@@ -760,7 +770,7 @@ mod tests {
         assert!(signed_in.snapshot.windows.is_empty());
         assert_eq!(
             signed_in.snapshot.detail.as_deref(),
-            Some("Antigravity did not return usage limits in time")
+            Some("Antigravity took too long to report its usage limits.")
         );
         assert_eq!(
             signed_in.snapshot.plan_display_name.as_deref(),
@@ -839,7 +849,7 @@ mod tests {
         assert!(unavailable.snapshot.windows.is_empty());
         assert_eq!(
             unavailable.snapshot.detail.as_deref(),
-            Some("Antigravity returned no quota figures for this account")
+            Some("Antigravity didn't return any usage limits for this account.")
         );
 
         agent.mark("signed-out");
