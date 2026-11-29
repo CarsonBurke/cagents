@@ -175,6 +175,7 @@ fn may_release_retention(request: &ClientRequest) -> bool {
         ClientRequest::List
             | ClientRequest::ListPage { .. }
             | ClientRequest::ReadTerminalLineage { .. }
+            | ClientRequest::ReserveTerminalIds
             | ClientRequest::ListResidentTerminals
             | ClientRequest::Input { .. }
             | ClientRequest::Key { .. }
@@ -2640,6 +2641,16 @@ fn process_admitted_request(
             crate::daemon::wake();
             Ok((ServerResponse::WorkspaceModel { model }, Vec::new(), false))
         }
+        ClientRequest::ReserveTerminalIds => {
+            let internal = |error| ProtocolError::new(ProtocolErrorCode::Internal, error, true);
+            let registry = super::agent_execution::registry(host).map_err(internal)?;
+            let ids = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reserve_terminal_ids()
+                .map_err(internal)?;
+            Ok((ServerResponse::TerminalIdsReserved(ids), Vec::new(), false))
+        }
         ClientRequest::Spawn { session, options } => {
             tracing::debug!(target: "cagents::pane_open", stage = "spawn_received", terminal = %session.id);
             super::agent_execution::terminals::adopt(host, client_id, session.id)?;
@@ -2676,6 +2687,7 @@ fn process_admitted_request(
             terminal_id,
             options,
         } => {
+            tracing::debug!(target: "cagents::pane_open", stage = "spawn_received", terminal = %terminal_id);
             let terminal =
                 super::state::spawn_pending_terminal(host, client_id, pane, terminal_id, options)?;
             {

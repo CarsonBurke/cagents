@@ -1836,6 +1836,19 @@ impl ControlClient {
         }
     }
 
+    pub fn reserve_terminal_ids(&mut self) -> Result<Vec<TerminalId>, ControlError> {
+        match self.request_strict(ClientRequest::ReserveTerminalIds)? {
+            ServerResponse::TerminalIdsReserved(ids)
+                if ids.len() == crate::terminal_ipc::TERMINAL_ID_BATCH_SIZE
+                    && ids.iter().all(|id| !id.as_uuid().is_nil())
+                    && ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len() =>
+            {
+                Ok(ids)
+            }
+            response => Err(unexpected_response("a terminal ID batch", &response)),
+        }
+    }
+
     pub fn spawn(
         &mut self,
         session: TerminalSession,
@@ -3416,6 +3429,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::ResidentTerminals { .. } => "resident_terminals",
         ServerResponse::PaneMoved(_) => "pane_moved",
         ServerResponse::Spawned { .. } => "spawned",
+        ServerResponse::TerminalIdsReserved(_) => "terminal_ids_reserved",
         ServerResponse::Attached { .. } => "attached",
         ServerResponse::Detached => "detached",
         ServerResponse::Accepted => "accepted",

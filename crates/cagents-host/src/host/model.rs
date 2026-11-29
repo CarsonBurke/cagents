@@ -144,6 +144,7 @@ pub(crate) struct DeltaApplied {
 pub(crate) struct Registry {
     db: Connection,
     path: PathBuf,
+    reserved_terminal_ids: std::collections::VecDeque<crate::model::TerminalId>,
     /// The agent concurrency limits, shared by every connection opened from
     /// this one.
     concurrency: std::sync::Arc<crate::agent_execution::concurrency::Setting>,
@@ -208,6 +209,35 @@ impl Registry {
             .collect())
     }
 
+    /// Commits a WAL write whose effects need to survive only on this boot.
+    /// Callers must establish any power-loss invariant with a FULL write.
+    fn commit_without_sync<T>(
+        &mut self,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let synchronous: i64 = self
+            .db
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        self.db
+            .pragma_update(None, "synchronous", "NORMAL")
+            .map_err(|error| error.to_string())?;
+        let committed = (|| {
+            let tx = self
+                .db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|error| error.to_string())?;
+            let result = write(&tx)?;
+            tx.commit().map_err(|error| error.to_string())?;
+            Ok(result)
+        })();
+        let restored = self
+            .db
+            .pragma_update(None, "synchronous", synchronous)
+            .map_err(|error| error.to_string());
+        committed.and_then(|result| restored.map(|()| result))
+    }
+
     /// Opens the registry in this installation's data directory.
     pub(crate) fn open() -> Result<Self, String> {
         let dirs = crate::instance::project_dirs()
@@ -222,6 +252,7 @@ impl Registry {
         Ok(Self {
             db,
             path: path.to_owned(),
+            reserved_terminal_ids: Default::default(),
             concurrency: std::sync::Arc::new(crate::agent_execution::concurrency::Setting::fixed(
                 Default::default(),
             )),

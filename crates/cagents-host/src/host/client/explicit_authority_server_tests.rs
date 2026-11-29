@@ -951,3 +951,93 @@ fn actual_server_refuses_foreign_input_and_reused_or_changed_original_sources_be
     drop(bootstrap);
     server.finish();
 }
+
+#[test]
+fn reserved_window_id_remains_unclaimable_after_losing_shell_authority() {
+    let name = thread::current().name().unwrap().to_owned();
+    let Some(root) = crate::host::exit_drain_tests::private_runtime_case(&name, None) else {
+        return;
+    };
+    let (mut server, mut bootstrap) = PrivateServer::start(&root, false);
+    let ids = bootstrap.reserve_terminal_ids().unwrap();
+    let mut pane = terminal(&root, "proofless-pane");
+    pane.id = ids[0];
+    pane.launch.arguments.clear();
+    pane.continuity = TerminalContinuity::RelaunchAvailable {
+        recipe: pane.launch.clone(),
+        last_exit: None,
+    };
+    // The window can save its recipe independently of the daemon registry.
+    let recipe = root.join("saved-pane.json");
+    fs::write(&recipe, serde_json::to_vec(&pane).unwrap()).unwrap();
+    let lost_commit = root.join("before-shell-authority.sqlite3");
+    let registry_path = root.join("model.sqlite3");
+    let db = rusqlite::Connection::open(&registry_path).unwrap();
+    db.execute("VACUUM INTO ?1", [lost_commit.to_str().unwrap()])
+        .unwrap();
+    drop(db);
+
+    bootstrap.spawn(pane.clone(), Default::default()).unwrap();
+    assert!(server.issued_authority(pane.id) != Authority::default());
+    drop(bootstrap);
+    server.finish();
+    drop(server);
+    // Start from just the committed batch, without the original WAL.
+    let reopened = root.join("reopened");
+    fs::create_dir(&reopened).unwrap();
+    fs::rename(lost_commit, reopened.join("model.sqlite3")).unwrap();
+    let (mut server, mut bootstrap) = PrivateServer::start(&reopened, false);
+    let saved: TerminalSession = serde_json::from_slice(&fs::read(recipe).unwrap()).unwrap();
+    assert_eq!(saved, pane);
+    assert!(saved.continuity.live_proof().is_none());
+    assert!(
+        crate::host::agent_execution::registry(&server.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_authority_source(saved.id)
+            .unwrap()
+            .is_none()
+    );
+
+    let caller = full_caller(&root);
+    bootstrap.spawn(caller.clone(), Default::default()).unwrap();
+    let mut scoped = ControlClient::connect(&server.socket).unwrap();
+    scoped
+        .authenticate(server.issued_authority(caller.id))
+        .unwrap();
+    assert!(matches!(
+        scoped.reserve_terminal_ids(),
+        Err(ControlError::Remote {
+            code: ProtocolErrorCode::PermissionDenied,
+            ..
+        })
+    ));
+    assert!(matches!(
+        scoped.spawn(saved.clone(), Default::default()),
+        Err(ControlError::Remote {
+            code: ProtocolErrorCode::TerminalAlreadyExists,
+            ..
+        })
+    ));
+    scoped
+        .spawn(terminal(&root, "fresh-scoped"), Default::default())
+        .unwrap();
+    assert!(
+        !bootstrap
+            .list()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.session.id == saved.id)
+    );
+    assert!(
+        bootstrap
+            .reserve_terminal_ids()
+            .unwrap()
+            .iter()
+            .all(|id| !ids.contains(id))
+    );
+    drop(scoped);
+    drop(bootstrap);
+    server.finish();
+}

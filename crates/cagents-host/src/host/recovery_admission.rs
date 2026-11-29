@@ -67,6 +67,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::List
         | R::ListPage { .. }
         | R::ReadTerminalLineage { .. }
+        | R::ReserveTerminalIds
         | R::ChatList
         | R::ChatListPage { .. }
         | R::VerifyChatTerminalHandoff { .. }

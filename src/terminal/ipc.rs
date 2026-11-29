@@ -434,8 +434,10 @@ use crate::{
 ///
 /// Version 250 keeps historical terminal recipes out of routine descriptors
 /// and provides a source-scoped, read-only lineage request.
-pub const PROTOCOL_VERSION: u16 = 250;
+/// Version 251 lets windows reserve IDs before saving fresh shell recipes.
+pub const PROTOCOL_VERSION: u16 = 251;
 pub const TERMINAL_LINEAGE_PROTOCOL: u16 = 250;
+pub const TERMINAL_ID_BATCH_SIZE: usize = 8;
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
@@ -1078,6 +1080,8 @@ pub enum ClientRequest {
         lineage: uuid::Uuid,
         source: Box<TerminalSession>,
     },
+    /// Preallocate a batch of durable IDs for fresh window shells.
+    ReserveTerminalIds,
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
@@ -1658,6 +1662,7 @@ pub enum ServerResponse {
     ChatCloseOutcome(ChatCloseOutcome),
     ChatListedPage(ChatInventoryPage),
     TerminalLineage(TerminalLineageEvidence),
+    TerminalIdsReserved(Vec<TerminalId>),
 }
 
 /// Part of the immutable inventory captured by the first ChatList request.
