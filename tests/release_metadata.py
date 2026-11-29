@@ -344,7 +344,15 @@ class ReleaseMetadata(unittest.TestCase):
         self.assertEqual((feed / "download/v1.2.3" / ARCHIVE).read_bytes(), b"archive")
         self.assertIn("never replaces", run("feed", "--dir", str(self.release), "--feed", str(feed),
                                             check=False).stderr)
-        # An older release joins the feed without becoming the latest.
+        # A mirror can store a published tag outside the downloads directory.
+        tagged = feed / f"download/v{VERSION}"
+        stored = self.root / "stored-release"
+        tagged.rename(stored)
+        tagged.symlink_to(stored, target_is_directory=True)
+        self.assertEqual((latest / metadata.METADATA).read_bytes(),
+                         (self.release / metadata.METADATA).read_bytes())
+
+        # An older release joins the feed without replacing the linked tag.
         older = self.root / "older"
         older.mkdir()
         old_archive = ARCHIVE.replace(VERSION, "1.2.0")
@@ -355,6 +363,7 @@ class ReleaseMetadata(unittest.TestCase):
         self.assertIn("now offers 1.2.3", run("feed", "--dir", str(older), "--feed", str(feed)).stdout)
         self.assertEqual(json.loads((latest / "release-metadata.json").read_bytes())["version"], VERSION)
         self.assertTrue((feed / "download/v1.2.0" / old_archive).is_file())
+        self.assertEqual(tagged.readlink(), stored)
 
     def test_feed_after_the_bridge_release_keeps_its_metadata_under_the_old_names(self):
         bridge = self.root / "bridge"

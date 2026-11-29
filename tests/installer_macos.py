@@ -37,7 +37,8 @@ class MacosInstaller(unittest.TestCase):
         self.installer.write_text(source.replace("/usr/bin/osascript -l JavaScript", "osascript -l JavaScript"))
         for name in ("codesign", "osascript", "plutil"):
             self.executable(tools / name, "exit 0")
-        for name in ("dscl", "launchctl", "lsof"):
+        # Publication checks for shasum but never downloads an archive.
+        for name in ("dscl", "launchctl", "lsof", "shasum"):
             self.executable(tools / name, "exit 1")
         self.executable(tools / "uname", 'case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) exit 1 ;; esac')
         self.executable(tools / "ditto", 'exec /usr/bin/cp -a -- "$@"')
