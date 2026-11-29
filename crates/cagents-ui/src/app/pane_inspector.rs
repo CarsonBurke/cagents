@@ -334,13 +334,11 @@ impl PaneInspectors {
         self.panes.get(&card).is_some_and(PaneState::railed)
     }
 
-    /// The panes whose inspectors show their work: drawn, or collapsed to a
-    /// rail that counts it.
-    pub(super) fn watching(&self) -> impl Iterator<Item = CardId> + '_ {
+    /// Whether the inspector draws its work or counts it in a rail.
+    pub(super) fn watches(&self, card: CardId) -> bool {
         self.panes
-            .iter()
-            .filter(|(_, pane)| pane.shown() || pane.transition.is_some() || pane.railed())
-            .map(|(card, _)| *card)
+            .get(&card)
+            .is_some_and(|pane| pane.shown() || pane.transition.is_some() || pane.railed())
     }
 
     /// Whether the pane's inspector covers its content because its rail
@@ -1891,10 +1889,7 @@ mod tests {
         assert!(!inspectors.is_open(pane) && inspectors.is_railed(pane));
         assert!(!inspectors.is_visible(pane), "at once, without a slide");
         assert!(!inspectors.is_railed(closed));
-        assert!(
-            inspectors.watching().any(|card| card == pane),
-            "the rail still counts its work"
-        );
+        assert!(inspectors.watches(pane), "the rail still counts its work");
         assert!(!inspectors.expand(closed, None, Instant::now()));
 
         // Pressed, it expands over the content, keeping its rail.

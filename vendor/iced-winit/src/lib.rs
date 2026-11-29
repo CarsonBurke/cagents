@@ -166,6 +166,7 @@ where
         display_handle,
         is_daemon,
         is_wayland,
+        settings.request_resize_events,
         graphics_settings,
         settings.fonts.clone(),
         system_theme_receiver,
@@ -869,6 +870,7 @@ async fn run_instance<P>(
     display_handle: winit::event_loop::OwnedDisplayHandle,
     is_daemon: bool,
     is_wayland: bool,
+    _request_resize_events: bool,
     graphics_settings: graphics::Settings,
     default_fonts: Vec<Cow<'static, [u8]>>,
     mut _system_theme: oneshot::Receiver<theme::Mode>,
@@ -1567,11 +1569,21 @@ async fn run_instance<P>(
                         }
                     });
                     #[cfg(wayland_platform)]
-                    window_events.push(core::Event::PlatformSpecific(
-                        core::event::PlatformSpecific::Wayland(
-                            core::event::wayland::Event::RequestResize,
-                        ),
-                    ));
+                    let appended_resize = {
+                        let requested = _request_resize_events || window.resize_enabled;
+                        if requested {
+                            window_events.push(core::Event::PlatformSpecific(
+                                core::event::PlatformSpecific::Wayland(
+                                    core::event::wayland::Event::RequestResize,
+                                ),
+                            ));
+                        } else if window_events.is_empty() {
+                            // Application messages are processed below. An
+                            // empty window batch has no widget input to route.
+                            continue;
+                        }
+                        requested
+                    };
 
                     let (ui_state, statuses) = user_interfaces
                         .get_mut(&id)
@@ -1663,7 +1675,9 @@ async fn run_instance<P>(
                     // reads it, and broadcasting it on every batch filled
                     // listeners' queues (#3644).
                     #[cfg(wayland_platform)]
-                    let _ = window_events.pop();
+                    if appended_resize {
+                        let _ = window_events.pop();
+                    }
 
                     for (event, status) in
                         window_events.into_iter().zip(statuses.into_iter())
