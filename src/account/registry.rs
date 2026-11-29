@@ -33,7 +33,8 @@ use crate::model::ProjectId;
 
 const FILE_NAME: &str = "accounts.toml";
 const LOCK_NAME: &str = "accounts.toml.lock";
-// Older writers would discard the pending sign-out marker.
+const VERSION_WITHOUT_SIGN_OUT: u32 = 5;
+// Older writers would discard pending and confirmed sign-out records.
 const VERSION: u32 = 6;
 /// A registry larger than this is not one cagents wrote.
 const MAX_BYTES: u64 = 256 * 1024;
@@ -960,6 +961,14 @@ impl Registry {
     pub fn is_newer(&self) -> bool {
         self.version > VERSION
     }
+
+    fn version_for_write(&self) -> u32 {
+        if self.sign_out_pending.is_empty() && self.signed_out.is_empty() {
+            VERSION_WITHOUT_SIGN_OUT
+        } else {
+            VERSION
+        }
+    }
 }
 
 /// The registry file of one installation.
@@ -1319,7 +1328,7 @@ impl Store {
         validate(&registry)?;
         let (key, home) = create()?;
         registry.begin(provider, key, started_at);
-        registry.version = VERSION;
+        registry.version = registry.version_for_write();
         let result = registry
             .revision
             .checked_add(1)
@@ -1670,7 +1679,7 @@ impl Store {
         let before = registry.clone();
         let result = change(&mut registry)?;
         if registry != before {
-            registry.version = VERSION;
+            registry.version = registry.version_for_write();
             registry.revision = before
                 .revision
                 .checked_add(1)
@@ -1781,6 +1790,41 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn ordinary_account_writes_remain_readable_by_v024() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::at(root.path().join("registry"));
+        let homes = Homes::at(root.path().join("homes"));
+
+        store
+            .update(|registry| registry.set_default(&Account::system(Provider::Claude)))
+            .unwrap();
+        assert_eq!(store.load().unwrap().version, 5);
+
+        store
+            .create_pending(&homes, Provider::Claude, 1, || {
+                homes.create(Provider::Claude, None)
+            })
+            .unwrap();
+        let mut saved = store.load().unwrap();
+        assert_eq!(saved.version, 5);
+
+        // Some versions before the release stamped every registry edit as v6.
+        saved.version = 6;
+        write(&store.directory, &store.path(), &saved).unwrap();
+        store.update(|_| ()).unwrap();
+        assert_eq!(store.load().unwrap(), saved);
+
+        let codex = Account::system(Provider::Codex);
+        store
+            .update(|registry| registry.set_default(&codex))
+            .unwrap();
+        saved.set_default(&codex);
+        saved.version = 5;
+        saved.revision += 1;
+        assert_eq!(store.load().unwrap(), saved);
+    }
+
     #[cfg(feature = "host")]
     #[test]
     fn only_logout_can_spawn_in_its_exact_pending_managed_home() {
@@ -1813,6 +1857,7 @@ mod tests {
         store
             .update(|registry| registry.record_sign_out_pending(key))
             .unwrap();
+        assert_eq!(store.load().unwrap().version, 6);
         assert!(matches!(
             authorize(None),
             Err(LaunchAccountError::Archived { .. })
@@ -1833,11 +1878,15 @@ mod tests {
         store
             .update(|registry| registry.archive_signed_out(key))
             .unwrap();
+        assert_eq!(store.load().unwrap().version, 6);
         assert!(matches!(
             authorize(None),
             Err(LaunchAccountError::Archived { .. })
         ));
         assert!(authorize(identity).is_err());
+
+        store.update(|registry| registry.unregister(key)).unwrap();
+        assert_eq!(store.load().unwrap().version, 5);
     }
 
     #[cfg(feature = "host")]
