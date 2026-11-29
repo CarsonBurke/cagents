@@ -342,30 +342,36 @@ impl SurvivorEvidence {
         };
         let name = name.strip_suffix(" (deleted)").unwrap_or(name);
         arguments.next(); // argv[0] is supplied by the caller, not the kernel.
-        let observed = if Provider::is_interpreter(name) {
-            arguments
-                .next()
-                .and_then(|script| std::str::from_utf8(script).ok())
-                .and_then(|script| Provider::from_script(Path::new(script)))
-        } else if matches!(
-            name,
+        let observed = match name {
+            name if Provider::is_interpreter(name) => match (name, arguments.next()) {
+                ("bun", Some(b"run")) => arguments
+                    .next()
+                    .filter(|script| is_omp_package_cli(script))
+                    .map(|_| Provider::Omp),
+                ("bun", Some(script)) if is_omp_package_cli(script) => Some(Provider::Omp),
+                (_, script) => script
+                    .and_then(|script| std::str::from_utf8(script).ok())
+                    .and_then(|script| Provider::from_script(Path::new(script))),
+            },
             "codex-aarch64-apple-darwin"
-                | "codex-x86_64-apple-darwin"
-                | "codex-aarch64-unknown-linux-musl"
-                | "codex-x86_64-unknown-linux-musl"
-        ) {
-            Some(Provider::Codex)
-        } else if executable
-            .parent()
-            .is_some_and(|directory| directory.ends_with("claude/versions"))
-            && name
-                .bytes()
-                .next()
-                .is_some_and(|byte| byte.is_ascii_digit())
-        {
-            Some(Provider::Claude)
-        } else {
-            Provider::from_program(name)
+            | "codex-x86_64-apple-darwin"
+            | "codex-aarch64-unknown-linux-musl"
+            | "codex-x86_64-unknown-linux-musl" => Some(Provider::Codex),
+            ".claude-wrapped" if is_nix_wrapped_image(executable, "claude-code-") => {
+                Some(Provider::Claude)
+            }
+            ".omp-wrapped" if is_nix_wrapped_image(executable, "omp-") => Some(Provider::Omp),
+            name if executable
+                .parent()
+                .is_some_and(|directory| directory.ends_with("claude/versions"))
+                && name
+                    .bytes()
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_digit()) =>
+            {
+                Some(Provider::Claude)
+            }
+            name => Provider::from_program(name),
         };
         observed == Some(provider) && self.has_conversation_selector(arguments)
     }
@@ -441,6 +447,41 @@ impl SurvivorEvidence {
     fn carries_marker<'a>(&self, mut entries: impl Iterator<Item = &'a [u8]>) -> bool {
         entries.any(|entry| self.markers.iter().any(|marker| entry == marker.as_bytes()))
     }
+}
+
+/// The published npm package gives Bun this script via its `omp` bin entry.
+#[cfg(any(feature = "host", feature = "ui"))]
+fn is_omp_package_cli(script: &[u8]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+
+    Path::new(std::ffi::OsStr::from_bytes(script))
+        .ends_with("node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js")
+}
+
+/// Nix's wrapProgram execs the hidden binary while preserving the wrapper's argv[0].
+#[cfg(any(feature = "host", feature = "ui"))]
+fn is_nix_wrapped_image(executable: &Path, package_prefix: &str) -> bool {
+    let Some(bin) = executable.parent() else {
+        return false;
+    };
+    let Some(output) = bin.parent() else {
+        return false;
+    };
+    bin.ends_with("bin")
+        && output.parent() == Some(Path::new("/nix/store"))
+        && output
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.split_once('-'))
+            .is_some_and(|(hash, package)| {
+                hash.len() == 32
+                    && hash
+                        .bytes()
+                        .all(|byte| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&byte))
+                    && package
+                        .strip_prefix(package_prefix)
+                        .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+            })
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -4156,6 +4197,128 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scan(), Some(SurvivorLink::Lineage));
+    }
+
+    #[cfg(any(feature = "host", feature = "ui"))]
+    #[test]
+    fn packaged_providers_are_conversation_survivors_only_with_their_own_selector() {
+        use std::os::unix::fs::symlink;
+
+        const CLAUDE_IMAGE: &str =
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-claude-code-2.1.317/bin/.claude-wrapped";
+        const OMP_IMAGE: &str =
+            "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-omp-19.3.0/bin/.omp-wrapped (deleted)";
+        const OMP_SCRIPT: &str =
+            "/home/user/.bun/install/global/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js";
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut source = checkpoint(directory.path()).terminals.remove(0).source;
+        let id = "12345678-1234-4234-8234-123456789abc";
+        let other = "12345678-1234-4234-8234-123456789def";
+        let session = format!("/home/user/.omp/sessions/project/2026-11-28_{id}.jsonl");
+        let pid = u32::MAX - 1;
+        readable_process(directory.path(), pid, "S", "PATH=/bin\0", 100);
+        let process = directory.path().join(pid.to_string());
+        for (program, executable, argv, owns) in [
+            (
+                "claude",
+                CLAUDE_IMAGE,
+                vec!["/run/current-system/sw/bin/claude", "--resume", id],
+                true,
+            ),
+            (
+                "claude",
+                CLAUDE_IMAGE,
+                vec!["claude", "--resume", other],
+                false,
+            ),
+            (
+                "claude",
+                "/tmp/bin/.claude-wrapped",
+                vec!["claude", "--resume", id],
+                false,
+            ),
+            (
+                "claude",
+                "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-transcript-reader-1.0/bin/.claude-wrapped",
+                vec!["claude", "--resume", id],
+                false,
+            ),
+            (
+                "omp",
+                OMP_IMAGE,
+                vec!["/run/current-system/sw/bin/omp", "--session", &session],
+                true,
+            ),
+            ("omp", OMP_IMAGE, vec!["omp", "--model", id], false),
+            ("omp", "/tmp/bin/.omp-wrapped", vec!["omp", "-r", id], false),
+            (
+                "omp",
+                "/usr/bin/bun",
+                vec!["bun", OMP_SCRIPT, "--session", &session],
+                true,
+            ),
+            (
+                "omp",
+                "/usr/bin/bun",
+                vec!["bun", "run", OMP_SCRIPT, "-r", id],
+                true,
+            ),
+            (
+                "omp",
+                "/usr/bin/bun",
+                vec!["bun", OMP_SCRIPT, "--resume", other],
+                false,
+            ),
+            (
+                "omp",
+                "/usr/bin/bun",
+                vec!["bun", OMP_SCRIPT, "--", "--resume", id],
+                false,
+            ),
+            (
+                "omp",
+                "/usr/bin/bun",
+                vec!["bun", "run", "/tmp/dist/cli.js", "--session", &session],
+                false,
+            ),
+            (
+                "omp",
+                "/usr/bin/bun",
+                vec![
+                    "bun",
+                    "/tmp/node_modules/@oh-my-pi/pi-coding-agent-reader/dist/cli.js",
+                    "--session",
+                    &session,
+                ],
+                false,
+            ),
+            (
+                "omp",
+                "/usr/bin/bun",
+                vec!["bun", "/tmp/reader.js", OMP_SCRIPT, "--resume", id],
+                false,
+            ),
+            (
+                "omp",
+                "/usr/bin/node",
+                vec!["bun", OMP_SCRIPT, "--resume", id],
+                false,
+            ),
+            ("omp", "/usr/bin/tail", vec!["tail", "-f", &session], false),
+        ] {
+            source.launch.program = program.into();
+            source.launch.arguments = vec!["--resume".into(), id.into()];
+            symlink(executable, process.join("exe")).unwrap();
+            fs::write(process.join("cmdline"), argv.join("\0") + "\0").unwrap();
+            let found = surviving_process(&source, u32::MAX, directory.path(), &[]).unwrap();
+            assert_eq!(
+                found.map(|survivor| (survivor.pid, survivor.link)),
+                owns.then_some((pid, SurvivorLink::Conversation)),
+                "{executable} {argv:?}"
+            );
+            fs::remove_file(process.join("exe")).unwrap();
+        }
     }
 
     #[cfg(any(feature = "host", feature = "ui"))]
