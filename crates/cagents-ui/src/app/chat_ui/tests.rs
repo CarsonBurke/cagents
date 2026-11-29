@@ -19465,6 +19465,7 @@ fn a_chat_view_reads_its_account_choices_without_resolving_account_homes() {
 #[test]
 fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.alias_addresses_for_test();
     let card = live_chat(&mut app, Some(KNOWN_THREAD));
     let directory = tempfile::tempdir().unwrap();
     let homes = crate::account::home::Homes::at(directory.path().join("accounts"));
@@ -19586,6 +19587,12 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
     )));
     assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
     assert!(!app.chat_ui.removed_accounts.contains(&card));
+    let alias = app.account_ui.display_address("plan@example.com");
+    assert!(
+        app.notices
+            .recent()
+            .any(|row| row.notice.message == format!("{alias} was restored."))
+    );
     assert_eq!(
         app.chat_ui
             .attempt(card)

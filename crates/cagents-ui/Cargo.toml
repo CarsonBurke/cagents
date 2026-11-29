@@ -106,6 +106,7 @@ memchr = "2.7"
 notify.workspace = true
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 pulldown-cmark = { version = "0.12.2", default-features = false }
+regex = "1.13"
 unicase = "2.9"
 rusqlite = { version = "0.37", features = ["bundled"] }
 jiff = "0.2.35"

@@ -2665,13 +2665,14 @@ harness, it provides:
   steps script run under `set -e`; that happens only where shots were edited,
   never on the host. `raw/` holds the unedited originals, so never publish
   from it.
-- **Identities at shot time.** Fixture accounts use addresses such as
-  `fixture@example.test` that can never be real. Where the host has
-  tesseract with English data, `shot` reads the capture's text and warns when
-  it shows any other address or a private identity, as `scripts/pr-screenshots`
-  checks before publishing (see [Publishing screenshots](#publishing-screenshots)).
-  A live provider or a linked real account home shows its real address; capture
-  with fixture accounts instead.
+- **Identities at shot time.** The native app replaces deliverable account
+  addresses with aliases in evidence sessions. The same task uses the same
+  aliases across launches and sides that support redaction. Fixture addresses
+  such as `fixture@example.test` still appear as written. Where the host has
+  tesseract with English data, `shot` reads the capture's text and warns about
+  visible addresses and private identities. Check each image before publishing,
+  including provider-rendered terminal text, which can still show addresses
+  (see [Publishing screenshots](#publishing-screenshots)).
 - **A shared path caveat.** With no worktree selected, the Workspace page shows
   the app's working directory, which is the checkout and so differs between
   sides. Select the fixture project's worktree before capturing a pair.

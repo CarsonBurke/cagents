@@ -52,8 +52,10 @@ use crate::agent::Provider;
 use crate::interaction::{RichTip, TipRow, TipTone};
 use crate::settings::AccountUsageDisplay;
 
+mod address_display;
 pub(super) mod resets;
 mod table;
+use address_display::AddressDisplay;
 #[cfg(test)]
 pub(super) use table::tests as table_tests;
 #[cfg(test)]
@@ -106,6 +108,7 @@ const POPOVER_WIDTH: f32 = 320.0;
 const COMPACT_WIDTH: f32 = design::OVERLAY_DOCK_BREAKPOINT;
 
 pub(super) struct State {
+    address_display: AddressDisplay,
     accounts: Vec<AccountState>,
     installed: BTreeMap<Provider, bool>,
     /// Whether `installed` was judged on this process's own `PATH` before the
@@ -323,6 +326,7 @@ impl State {
     pub(super) fn installation() -> Self {
         if crate::device::is_remote() {
             let mut state = Self::new(None, None, None);
+            state.address_display = AddressDisplay::installation();
             // Device preparation captures daemon environment before the UI
             // starts. Seed system paths immediately: the async registry read
             // must not leave startup drafts or terminals using desktop homes.
@@ -344,6 +348,7 @@ impl State {
             Store::installation(),
             Homes::installation(),
         );
+        state.address_display = AddressDisplay::installation();
         state.omp.database = omp::database(&|name| std::env::var(name).ok());
         state
     }
@@ -351,6 +356,7 @@ impl State {
     fn new(cache: Option<Cache>, store: Option<Store>, homes: Option<Homes>) -> Self {
         let registry = Registry::default();
         let mut state = Self {
+            address_display: AddressDisplay::default(),
             accounts: Vec::new(),
             installed: BTreeMap::new(),
             installed_provisional: false,
@@ -464,6 +470,15 @@ impl State {
         }
     }
 
+    pub(super) fn display_address<'a>(&self, address: &'a str) -> std::borrow::Cow<'a, str> {
+        self.address_display.address(address)
+    }
+
+    #[cfg(test)]
+    pub(super) fn alias_addresses_for_test(&mut self) {
+        self.address_display = AddressDisplay::Aliased([1; blake3::KEY_LEN]);
+    }
+
     /// What the reader calls `account`: the name they gave it, else the
     /// address it is signed in as, else what kind of account it is. One of
     /// Omp's accounts is named with the service it signs in to, since one
@@ -491,12 +506,12 @@ impl State {
         if let Some(service) = account.account.brokered_service() {
             let service = omp::service_label(service);
             return match account.email(&self.registry) {
-                Some(email) => format!("{service} · {email}"),
+                Some(email) => format!("{service} · {}", self.display_address(email)),
                 None => format!("{service} account"),
             };
         }
         if let Some(label) = self.registry.label(&account.account) {
-            return label.to_owned();
+            return self.address_display.text(label).into_owned();
         }
         let linked_hint = account.account.is_linked().then(|| {
             resolved_home(&account.account)
@@ -509,10 +524,15 @@ impl State {
                     };
                     named.file_name()
                 })
-                .map(|name| name.to_string_lossy().into_owned())
+                .map(|name| {
+                    self.address_display
+                        .text(&name.to_string_lossy())
+                        .into_owned()
+                })
                 .unwrap_or_else(|| "existing".into())
         });
         if let Some(email) = account.email(&self.registry) {
+            let email = self.display_address(email);
             // A login whose records disagree is named by both.
             let email = match account
                 .identity
@@ -520,8 +540,8 @@ impl State {
                 .and_then(|identity| identity.disputed_by.as_deref())
                 .filter(|_| both)
             {
-                Some(other) => format!("{email} or {other}"),
-                None => email.to_owned(),
+                Some(other) => format!("{email} or {}", self.display_address(other)),
+                None => email.into_owned(),
             };
             if let Some(hint) = linked_hint {
                 return format!("{hint} · {email}");
@@ -552,8 +572,8 @@ impl State {
                 (identity.email.as_deref(), identity.disputed_by.as_deref())
         {
             return Some(LoginConflict::Disputed {
-                reported: reported.to_owned(),
-                other: other.to_owned(),
+                reported: self.display_address(reported).into_owned(),
+                other: self.display_address(other).into_owned(),
             });
         }
         if let (Some(registered), Some(current)) = (
@@ -573,10 +593,12 @@ impl State {
                 .zip(current.email.as_deref().map(str::trim))
                 .is_some_and(|(mine, theirs)| mine.eq_ignore_ascii_case(theirs));
             let name = |identity: &Identity| {
-                let email = identity.email.clone().unwrap_or_default();
+                let email = self.display_address(identity.email.as_deref().unwrap_or_default());
                 match identity.organization.as_deref() {
-                    Some(organization) if same_address => format!("{email} ({organization})"),
-                    _ => email,
+                    Some(organization) if same_address => {
+                        format!("{email} ({})", self.address_display.text(organization))
+                    }
+                    _ => email.into_owned(),
                 }
             };
             return Some(LoginConflict::Changed {
@@ -631,6 +653,15 @@ impl State {
                     | LoginConflict::Contradicted { .. }
             )
         )
+    }
+
+    fn reported_login_label(&self, account: &AccountState) -> String {
+        let reported = account
+            .identity
+            .as_ref()
+            .and_then(|identity| identity.email.as_deref())
+            .unwrap_or("reported login");
+        format!("Use {} for this account", self.display_address(reported))
     }
 
     fn reported_login_action(&self, account: &AccountState) -> Option<Action> {
@@ -4750,7 +4781,7 @@ impl Cagents {
                     Err(RequestError::Failed(error)) => {
                         self.status = Some(
                             TransientNotice::error("Could not use that account home.")
-                                .with_details(error)
+                                .with_details(self.account_ui.address_display.text(&error))
                                 .with_key(NoticeKey::AccountLink),
                         );
                         Task::none()
@@ -6573,7 +6604,8 @@ impl Cagents {
                 let now = now_ms();
                 let name = identity
                     .as_ref()
-                    .and_then(|identity| identity.email.clone())
+                    .and_then(|identity| identity.email.as_deref())
+                    .map(|email| self.account_ui.display_address(email).into_owned())
                     .unwrap_or_else(|| format!("A {} account", login.provider.label()));
                 if let Some(state) = self.account_ui.account_mut(&id) {
                     // Signing in just ran its CLI in this home.
@@ -7353,15 +7385,12 @@ impl Cagents {
             );
         }
         if let Some(action) = self.account_ui.reported_login_action(account) {
-            let reported = account
-                .identity
-                .as_ref()
-                .and_then(|identity| identity.email.as_deref())
-                .unwrap_or("reported login");
             rows.push(
-                crate::ui_controls::button::secondary(format!("Use {reported} for this account"))
-                    .on_press(Message::AccountUi(action))
-                    .into(),
+                crate::ui_controls::button::secondary(
+                    self.account_ui.reported_login_label(account),
+                )
+                .on_press(Message::AccountUi(action))
+                .into(),
             );
         }
         let sign_in = |label: &'static str| {
@@ -10932,6 +10961,106 @@ mod app_tests {
             Some("latest@example.com")
         );
         assert!(app.account_login_change(&account).is_none());
+    }
+
+    #[test]
+    fn evidence_address_aliases_are_task_local_and_preserve_fixture_addresses() {
+        let display = AddressDisplay::Aliased([1; blake3::KEY_LEN]);
+        let email = "customer@example.com";
+        let alias = display.address(email);
+        assert!(alias.starts_with("Account "));
+        assert_eq!(alias, display.address(" CUSTOMER@EXAMPLE.COM "));
+        assert_ne!(alias, display.address("another@example.com"));
+        assert_eq!(
+            display.text("Work (customer@example.com) or fixture@invalid"),
+            format!("Work ({alias}) or fixture@invalid"),
+        );
+        assert_eq!(
+            display.text("/linked/customer@example.com/home"),
+            format!("/linked/{alias}/home"),
+        );
+        assert_ne!(
+            alias,
+            AddressDisplay::Aliased([2; blake3::KEY_LEN]).address(email)
+        );
+        assert_eq!(AddressDisplay::Original.address(email), email);
+        assert!(!AddressDisplay::Hidden.address(email).contains(email));
+        for fixture in [
+            "fixture@example.test",
+            "fixture@invalid",
+            "fixture@host.EXAMPLE",
+            "fixture@localhost",
+        ] {
+            assert_eq!(display.address(fixture), fixture);
+            assert_eq!(AddressDisplay::Hidden.address(fixture), fixture);
+        }
+    }
+
+    #[test]
+    fn evidence_login_conflict_uses_aliases_for_display_and_real_identities_for_actions() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = context_inspector_test_app(false);
+        app.account_ui.alias_addresses_for_test();
+        let expected = "expected@example.com";
+        let reported = "actual@example.com";
+        let (key, id) = linked_logins(&mut app, directory.path(), &[expected])
+            .pop()
+            .unwrap();
+
+        let reply = signed_in_as(&mut app, &id, reported);
+        let _ = app.update(reply);
+        let state = app.account_ui.account(&id).unwrap();
+        let expected_alias = app.account_ui.display_address(expected).into_owned();
+        let reported_alias = app.account_ui.display_address(reported).into_owned();
+        assert_eq!(
+            app.account_label(&id).as_deref(),
+            Some(format!("home-0 · {expected_alias}").as_str())
+        );
+        assert_eq!(
+            app.account_ui.login_conflict(state),
+            Some(LoginConflict::Changed {
+                added_as: expected_alias.clone(),
+                now: reported_alias.clone(),
+            }),
+        );
+        assert_eq!(
+            app.account_ui.reported_login_label(state),
+            format!("Use {reported_alias} for this account"),
+        );
+        match app.account_ui.reported_login_action(state).unwrap() {
+            Action::UseReportedLogin {
+                identity,
+                expected: registration,
+                ..
+            } => {
+                assert_eq!(identity.email.as_deref(), Some(reported));
+                assert_eq!(registration.email.as_deref(), Some(expected));
+                assert_eq!(registration.key, key);
+            }
+            _ => panic!("expected the reported login action"),
+        }
+
+        let disputed = "other@example.com";
+        let other_alias = app.account_ui.display_address(disputed).into_owned();
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .identity
+            .as_mut()
+            .unwrap()
+            .disputed_by = Some(disputed.into());
+        let state = app.account_ui.account(&id).unwrap();
+        assert_eq!(
+            app.account_label(&id).as_deref(),
+            Some(format!("home-0 · {expected_alias} or {other_alias}").as_str()),
+        );
+        assert_eq!(
+            app.account_ui.login_conflict(state),
+            Some(LoginConflict::Disputed {
+                reported: reported_alias,
+                other: other_alias,
+            }),
+        );
     }
 
     #[test]
@@ -14514,6 +14643,7 @@ mod app_tests {
     #[test]
     fn a_verified_sign_in_joins_the_accounts_with_its_figures() {
         let mut app = context_inspector_test_app(false);
+        app.account_ui.alias_addresses_for_test();
         let key = pending_login(&mut app, 12);
         let mut registry = app.account_ui.registry.clone();
         registry
@@ -14555,7 +14685,13 @@ mod app_tests {
             .expect("the account is listed");
         assert!(state.present);
         assert_eq!(state.identity.as_ref(), Some(&identity));
-        assert_eq!(app.account_ui.display_name(state), "new@example.com");
+        let alias = app.account_ui.display_address("new@example.com");
+        assert_eq!(app.account_ui.display_name(state), alias);
+        assert!(
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message == format!("{alias} was added."))
+        );
     }
 
     /// Repeating a link to a listed home closes the form without claiming to

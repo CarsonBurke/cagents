@@ -1204,8 +1204,30 @@ CARGO
     chmod +x "$state/session-bin/cargo"
 }
 
+# Both sides and all relaunches use the same key. Publish the completed
+# file atomically in case two windows start together.
+account_alias_key() {
+    local file=$task/.account-alias-key temporary key
+    if [ ! -e "$file" ]; then
+        temporary=$(mktemp -- "$task/.account-alias-key.XXXXXXXX") || return 1
+        if ! od -An -v -tx1 -N32 /dev/urandom | tr -d ' \n' >"$temporary"; then
+            rm -f -- "$temporary"
+            return 1
+        fi
+        ln -T -- "$temporary" "$file" 2>/dev/null || [ -f "$file" ] || {
+            rm -f -- "$temporary"
+            return 1
+        }
+        rm -f -- "$temporary"
+    fi
+    [ ! -L "$file" ] && [ -f "$file" ] || return 1
+    key=$(cat -- "$file") || return 1
+    [[ $key =~ ^[0-9a-f]{64}$ ]] || return 1
+    printf '%s' "$key"
+}
+
 run_app() {
-    local side=$1 slot=${2:-} restore_existing_only=${3:-} ui_log
+    local side=$1 slot=${2:-} restore_existing_only=${3:-} ui_log alias_key
     ui_log=$logs/ui-$side${slot:+-$slot}.log
     load_side "$side" "$state/source"
     # A session holds the native lock while others queue, so it must not wait on
@@ -1213,6 +1235,10 @@ run_app() {
     if ! source_is_current; then
         printf '%s changed while waiting for the native lock; run: build %s %s\n' \
             "$checkout" "$side" "$checkout" >"$state/failed"
+        exit 1
+    fi
+    if ! alias_key=$(account_alias_key); then
+        printf '%s\n' 'could not read or create the account alias key for this task' >"$state/failed"
         exit 1
     fi
     cd -- "$checkout"
@@ -1285,7 +1311,8 @@ run_app() {
         runner_daemon_log=(--daemon-log "$logs/daemon-$side.log")
     fi
     [ -z "$trace_filter" ] || stage_environment+=("RUST_LOG=$trace_filter")
-    fixture_env env "${stage_environment[@]}" CAGENTS_BUILD_LOCK="$state/session-build.lock" CAGENTS_BUILD_SLOTS=1 CAGENTS_BUILD_SEED=0 \
+    fixture_env env "CAGENTS_EVIDENCE_ACCOUNT_KEY=$alias_key" "${stage_environment[@]}" \
+        CAGENTS_BUILD_LOCK="$state/session-build.lock" CAGENTS_BUILD_SLOTS=1 CAGENTS_BUILD_SEED=0 \
         CAGENTS_BUILD_REMOTE=local CAGENTS_BUILD_SCOPE=0 CAGENTS_BUILD_FREE_FLOOR_GIB=0 \
         scripts/run-development "${runner_lane[@]}" "${runner_instance[@]}" "${runner_lifecycle[@]}" \
             "${runner_daemon_log[@]}" --debug --log-file "$ui_log" "${window_arguments[@]}" || status=$?
