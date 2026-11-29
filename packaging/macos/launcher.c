@@ -24,6 +24,7 @@
 #ifdef CAGENTS_DISK_IMAGE
 #include <spawn.h>
 #include <sys/wait.h>
+#include <sysexits.h>
 extern char **environ;
 #endif
 
@@ -79,14 +80,18 @@ int main(int argc, char **argv)
     char *const command[] = { "/bin/sh", bootstrap, NULL };
     pid_t child;
     if (posix_spawn(&child, "/bin/sh", NULL, NULL, command, environ) != 0)
-        report("The installed version of cagents is missing. Reinstall cagents.");
+        report("Cagents could not start its first-launch installer.");
     int status;
     pid_t waited;
     do {
         waited = waitpid(child, &status, 0);
     } while (waited < 0 && errno == EINTR);
-    if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        report("The installed version of cagents is missing. Reinstall cagents.");
+    if (waited != child || !WIFEXITED(status))
+        report("The Cagents first-launch installer did not finish.");
+    if (WEXITSTATUS(status) == EX_USAGE)
+        report("Drag Cagents to Applications, then open the copy in Applications.");
+    if (WEXITSTATUS(status) != 0)
+        report("Cagents could not finish installation. Open Cagents again to retry.");
 #else
     /* PREFIX/Cagents.app/Contents/MacOS/Cagents */
     if (strip_components(launcher, 4) != 0)

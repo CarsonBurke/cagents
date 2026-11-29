@@ -306,6 +306,8 @@ if [ "$DMG" -eq 1 ]; then
     ln -s /Applications "$DMG_ROOT/Applications"
     hdiutil create -srcfolder "$DMG_ROOT" -volname Cagents -format UDZO "$WORK_DIR/$DMG_NAME" \
         || fail 'could not create the disk image'
+    sign "$WORK_DIR/$DMG_NAME"
+    codesign --verify --strict "$WORK_DIR/$DMG_NAME" || fail 'signature check failed for the disk image'
     mv -f "$WORK_DIR/$DMG_NAME" "$DIST_DIR/$DMG_NAME"
     cp "$DIST_DIR/$DMG_NAME" "$DIST_DIR/$DMG_ALIAS"
     (

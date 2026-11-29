@@ -11,7 +11,8 @@ resources=${0%/*}
 bundle=${resources%/Contents/Resources}
 [ "$bundle" != "$resources" ] || exit 1
 applications=${bundle%/*}
-[ "$applications" -ef /Applications ] || [ "$applications" -ef "$HOME/Applications" ] || exit 1
+# EX_USAGE tells the bundle launcher to explain where to open the app.
+[ "$applications" -ef /Applications ] || [ "$applications" -ef "$HOME/Applications" ] || exit 64
 
 prefix=$HOME/Library/Application\ Support/cagents-install
 marker=$prefix/.cagents-install-root

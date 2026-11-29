@@ -67,8 +67,11 @@ case $1 in
     --force) if [ -d "$path" ]; then
         mkdir -p "$path/Contents/_CodeSignature"
         echo fixture > "$path/Contents/_CodeSignature/CodeResources"
-    fi ;;
-    --verify) [ ! -d "$path" ] || [ -f "$path/Contents/_CodeSignature/CodeResources" ] ;;
+    fi
+    case $path in *.dmg) printf '\\n%s\\n' 'fixture image signature' >> "$path" ;; esac ;;
+    --verify)
+    [ ! -d "$path" ] || [ -f "$path/Contents/_CodeSignature/CodeResources" ]
+    case $path in *.dmg) [ "$(tail -n 1 "$path")" = 'fixture image signature' ] ;; esac ;;
     *) exit 1 ;;
 esac''')
         executable(tools / "tar", '''
@@ -146,6 +149,7 @@ esac''')
     def test_disk_image_contains_offline_install_inputs_and_a_stable_alias(self):
         self.assertEqual((self.image / "Applications").readlink(), Path("/Applications"))
         self.assertEqual((self.dist / IMAGE).read_bytes(), (self.dist / ALIAS).read_bytes())
+        self.assertTrue((self.dist / IMAGE).read_bytes().endswith(b"fixture image signature\n"))
         names = (ARCHIVE, "install-macos.sh", IMAGE, ALIAS)
         self.assertEqual((self.dist / "SHA256SUMS-macos").read_text(),
                          "".join(checksum(self.dist / name) for name in names))
@@ -187,7 +191,9 @@ touch "$4/.previous" "$HOME/installed"
     def test_changed_embedded_installer_does_not_run(self):
         self.set_installer("exit 0")
         executable(self.installer, 'touch "$HOME/installed"')
-        self.assertNotEqual(self.run_app().returncode, 0)
+        result = self.run_app()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cagents could not finish installation", result.stderr)
         self.assertFalse(self.launched.exists())
 
     def test_launcher_outside_applications_does_not_install(self):
@@ -196,7 +202,9 @@ touch "$4/.previous" "$HOME/installed"
         mounted.parent.mkdir()
         self.app.rename(mounted)
         self.app = mounted
-        self.assertNotEqual(self.run_app().returncode, 0)
+        result = self.run_app()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Drag Cagents to Applications", result.stderr)
         self.assertFalse(self.launched.exists())
 
 

@@ -171,9 +171,9 @@ and the stable name is available when
    the LaunchAgent. The UI starts the daemon and uses the managed
    installation for future updates.
 
-The app and bundled executables use ad hoc signatures. The daemon uses the
-per-user LaunchAgent installed by the terminal installer. When uninstalling,
-remove the dragged copy as well if you want to remove Cagents completely.
+The disk image, app and bundled executables use ad hoc signatures. The daemon
+uses the per-user LaunchAgent installed by the terminal installer. To remove
+Cagents completely, remove the dragged copy when uninstalling.
 
 The archive holds one version tree laid out as on Linux, so the install guard
 reads it the same way, as companion lookup and the updater will once they

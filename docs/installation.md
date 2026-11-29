@@ -243,13 +243,19 @@ Check with `git --version`; if Git is missing or older, install a current one,
 for example with the Xcode Command Line Tools (`xcode-select --install`) or
 Homebrew.
 
-**Install from a disk image.** If the [release assets](https://github.com/CarsonBurke/cagents/releases/latest)
-include `Cagents-VERSION-arm64.dmg`, download and open it. Drag Cagents to
-Applications and open that copy in Finder. If macOS blocks the ad hoc signed
-app, open **System Settings → Privacy & Security**, select **Open Anyway** for
-Cagents, and confirm. On macOS 11 and 12, use **System Preferences → Security
-& Privacy → General**. The first launch installs the command-line tool and the
-daemon login item.
+**Install from a disk image.** Download and open the
+[Apple Silicon disk image](https://github.com/CarsonBurke/cagents/releases/latest/download/Cagents-arm64.dmg)
+when it is available for the latest release.
+
+1. Drag Cagents to Applications. In Finder, open the copy in Applications.
+2. If macOS blocks the ad hoc signed app, dismiss the alert. Open **System
+   Settings → Privacy & Security**, scroll down to **Security**, and click
+   **Open Anyway** for Cagents. On macOS 11 and 12, go to **System Preferences
+   → Security & Privacy → General**.
+3. When the warning reappears, click **Open**. The first launch installs the
+   command-line tool and the daemon login item, then starts the daemon.
+
+After that, double-click Cagents to open it. [Apple’s first-open instructions](https://support.apple.com/en-us/102445)
 
 **Install from Terminal.** Use this method for releases without a disk image,
 or to verify the installer and archive before running them. It downloads the
