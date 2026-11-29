@@ -1,6 +1,6 @@
 //! Bounded prompt results, frozen before a deferred provider decision arrives.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, os::unix::process::ExitStatusExt, process::ExitStatus};
 
 use crate::{
     agent_execution::{MAX_RESULT_BYTES, ResultSummary, State, Update},
@@ -48,47 +48,50 @@ impl Tracker {
         ))
     }
 
-    /// Cancel unsettled runs when stopped, fail them on a nonzero provider exit,
-    /// and otherwise leave them interrupted when the exit is clean or unknown.
+    /// A known abnormal exit fails unsettled runs. An explicit close takes
+    /// precedence, and a clean or unconfirmed exit leaves them interrupted.
     pub fn ended(
         &mut self,
         cancelled: bool,
-        exit_code: Option<i32>,
+        exit: Option<ExitStatus>,
         usage: Usage,
     ) -> Vec<(RunId, Update)> {
         let runs = self.runs.keys().copied().collect::<Vec<_>>();
+        if runs.is_empty() {
+            return Vec::new();
+        }
+        let code = exit.and_then(|status| status.code());
+        let signal = exit.and_then(|status| status.signal());
+        let (state, diagnostic) = match (cancelled, code, signal) {
+            (true, _, _) => (
+                State::Cancelled,
+                "The agent was closed before its provider reported a final result".into(),
+            ),
+            (_, Some(code), _) if code != 0 => (
+                State::Failed,
+                format!(
+                    "The provider exited with status {code} before reporting this prompt's final result"
+                ),
+            ),
+            (_, _, Some(signal)) => (
+                State::Failed,
+                format!(
+                    "The provider was terminated by signal {signal} before reporting this prompt's final result"
+                ),
+            ),
+            _ => (
+                State::Interrupted,
+                "The provider exited before reporting this prompt's final result".into(),
+            ),
+        };
         let mut updates = Vec::new();
         for run in runs {
             if self.settle(run, usage.clone()).is_err() {
                 continue;
             }
-            if let Some(capture) = self.runs.get_mut(&run)
-                && let Some(result) = &mut capture.result
-            {
-                result.diagnostic = Some(if cancelled {
-                    "The agent was closed before its provider reported a final result".into()
-                } else if let Some(code) = exit_code.filter(|code| *code != 0) {
-                    format!(
-                        "The provider exited with status {code} before reporting this prompt's final result"
-                    )
-                } else {
-                    "The provider exited before reporting this prompt's final result".into()
-                });
-            }
-            if let Some(result) = self.runs.remove(&run).and_then(|capture| capture.result) {
-                updates.push((
-                    run,
-                    Update::Finished {
-                        state: if cancelled {
-                            State::Cancelled
-                        } else if exit_code.is_some_and(|code| code != 0) {
-                            State::Failed
-                        } else {
-                            State::Interrupted
-                        },
-                        result,
-                    },
-                ));
+            if let Some(mut result) = self.runs.remove(&run).and_then(|capture| capture.result) {
+                result.diagnostic = Some(diagnostic.clone());
+                updates.push((run, Update::Finished { state, result }));
             }
         }
         updates
@@ -299,7 +302,7 @@ mod tests {
         ] {
             tracker.observe(run, &event);
         }
-        let updates = tracker.ended(false, Some(0), Usage::default());
+        let updates = tracker.ended(false, Some(ExitStatus::from_raw(0)), Usage::default());
         let [(_, Update::Finished { result, .. })] = updates.as_slice() else {
             panic!("expected one finished run")
         };
@@ -313,7 +316,7 @@ mod tests {
         tracker.start(run, "provider-request".into()).unwrap();
         tracker.observe(run, &text("message", "Partial answer"));
 
-        let updates = tracker.ended(false, Some(3), Usage::default());
+        let updates = tracker.ended(false, Some(ExitStatus::from_raw(3 << 8)), Usage::default());
         let [(finished_run, Update::Finished { state, result })] = updates.as_slice() else {
             panic!("expected one finished run")
         };
@@ -328,12 +331,12 @@ mod tests {
 
     #[test]
     fn an_unknown_or_clean_provider_exit_leaves_its_run_interrupted() {
-        for exit_code in [None, Some(0)] {
+        for exit in [None, Some(ExitStatus::from_raw(0))] {
             let mut tracker = Tracker::default();
             let run = RunId::new();
             tracker.start(run, "provider-request".into()).unwrap();
 
-            let updates = tracker.ended(false, exit_code, Usage::default());
+            let updates = tracker.ended(false, exit, Usage::default());
             let [(finished_run, Update::Finished { state, result })] = updates.as_slice() else {
                 panic!("expected one finished run")
             };
@@ -352,7 +355,11 @@ mod tests {
         let run = RunId::new();
         tracker.start(run, "provider-request".into()).unwrap();
 
-        let updates = tracker.ended(true, Some(3), Usage::default());
+        let updates = tracker.ended(
+            true,
+            Some(ExitStatus::from_raw(libc::SIGTERM)),
+            Usage::default(),
+        );
         let [(finished_run, Update::Finished { state, result })] = updates.as_slice() else {
             panic!("expected one finished run")
         };

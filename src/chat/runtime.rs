@@ -1050,8 +1050,9 @@ impl LocalHandle {
                 // The actor has stopped answering commands, yet teardown below can
                 // take seconds. Reject commands now so a caller is told the provider
                 // exited instead of waiting out an acknowledgement nobody will send.
+                let cancelled = actor.stop.load(Ordering::Acquire);
                 draining.store(true, Ordering::Release);
-                let unexpected_loss = result.is_err() && !actor.stop.load(Ordering::Acquire);
+                let unexpected_loss = result.is_err() && !cancelled;
                 let preserve_holder = actor
                     .native_holder
                     .as_ref()
@@ -1101,12 +1102,8 @@ impl LocalHandle {
                 let had_native_holder = actor.native_holder.is_some();
                 let had_provider = actor.child.is_some() || had_native_holder;
                 let mut direct_closed = true;
-                let code = actor.child.as_mut().and_then(|child| {
-                    let code = child
-                        .observed_exit_status()
-                        .ok()
-                        .flatten()
-                        .and_then(|s| s.code());
+                let exit = actor.child.as_mut().and_then(|child| {
+                    let exit = child.observed_exit_status().ok().flatten();
                     #[cfg(target_os = "linux")]
                     {
                         child.stop_detached = detached_work.get() == Some(DetachedWork::Stop);
@@ -1137,7 +1134,7 @@ impl LocalHandle {
                         *failure.lock().unwrap_or_else(|p| p.into_inner()) =
                             Some(format!("Provider cleanup is unconfirmed: {error}"));
                     }
-                    code
+                    exit
                 });
                 let native_closed = if let Some(mut holder) = actor.native_holder.take() {
                     if abandoned_holder {
@@ -1203,18 +1200,16 @@ impl LocalHandle {
                         .unwrap_or_else(|p| p.into_inner()) =
                         actor.adapter.recovery_queue().map(Arc::from);
                 }
-                actor.apply(Event::Exited { code });
+                actor.apply(Event::Exited {
+                    code: exit.and_then(|status| status.code()),
+                });
                 let usage = actor
                     .state
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .usage
                     .clone();
-                for (run, update) in
-                    actor
-                        .execution
-                        .ended(actor.stop.load(Ordering::Acquire), code, usage)
-                {
+                for (run, update) in actor.execution.ended(cancelled, exit, usage) {
                     (actor.notify)(Update::Execution { run, update });
                 }
                 actor.publish_activity();
