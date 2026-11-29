@@ -277,6 +277,19 @@ class Home(unittest.TestCase):
         (self.home / "read").write_text('{"data":{}}\n')
         return target
 
+    def matched_caller(self):
+        """A shell standing for a window, with its matched cagents beside it.
+
+        The trailing exit keeps the shell from replacing itself with the
+        script, which must see it as its parent."""
+        products = self.base / "products"
+        if not products.exists():
+            products.mkdir(mode=0o700)
+            shutil.copy2("/bin/sh", products / "sh")
+            (products / "cagents").write_text("#!/bin/sh\n")
+            (products / "cagents").chmod(0o700)
+        return [str(products / "sh"), "-c", 'sh "$@"; exit $?', "caller"]
+
     def prepare_case(self, case):
         script = self.install(case) if case.installed else FIXTURES / case.filename
         command = (["sh", str(script)] if script.suffix == ".sh" or case.installed
@@ -298,7 +311,8 @@ class Home(unittest.TestCase):
             command.append("https://example.invalid/fixture")
         elif mode == "ssh":
             (self.home / "devices/fixture-device/home").mkdir(parents=True)
-            command.extend(("-T", "-o", "BatchMode=yes", "--", "fixture-device", "true"))
+            command = [*self.matched_caller(), str(script),
+                       "-T", "-o", "BatchMode=yes", "--", "fixture-device", "true"]
         elif mode == "long-history":
             command.extend((str(self.home / "project"), "--turns", "129"))
         elif mode == "damaged-history":
@@ -413,8 +427,9 @@ class FixtureDevice(Home):
         (self.device / "home").mkdir(parents=True)
         self.env["CAGENTS_AGENT_AUTHORITY"] = "invented-authority"
 
-    def ssh_command(self, *arguments):
-        return self.run_command(["sh", str(self.ssh), "-T", "-o", "BatchMode=yes", *arguments])
+    def ssh_command(self, *arguments, caller=None):
+        caller = self.matched_caller() if caller is None else caller
+        return self.run_command([*caller, str(self.ssh), "-T", "-o", "BatchMode=yes", *arguments])
 
     def test_a_device_runs_the_command_in_its_own_login(self):
         result = self.ssh_command("--", "fixture-device", "env")
@@ -424,7 +439,8 @@ class FixtureDevice(Home):
         self.assertEqual(seen["XDG_DATA_HOME"], str(self.device / "data"))
         self.assertEqual(seen["XDG_RUNTIME_DIR"], str(self.home / "runtime/dev-fixture-device"))
         self.assertEqual(seen["CAGENTS_FIXTURE_DEVICE_OF"], str(self.home))
-        self.assertEqual(seen["PATH"].split(":")[1], str(self.home / "bin"))
+        self.assertEqual(seen["PATH"].split(":")[:2],
+                         [str((self.base / "products").resolve()), str(self.home / "bin")])
         # Nothing of the window's session reaches the device, its authority least of all.
         for name in ("CAGENTS_AGENT_AUTHORITY", "CAGENTS_EVIDENCE_TASK", "CLAUDE_ESTABLISHMENT_FIXTURE_ROOT"):
             self.assertNotIn(name, seen)
@@ -437,6 +453,16 @@ class FixtureDevice(Home):
     def test_multiplexing_controls_succeed_without_running_anything(self):
         result = self.ssh_command("-O", "exit", "fixture-device")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.device / "data").exists())
+
+    def test_a_caller_without_a_matched_cagents_reaches_no_device(self):
+        bare = self.base / "bare"
+        bare.mkdir(mode=0o700)
+        shutil.copy2("/bin/sh", bare / "sh")
+        result = self.ssh_command("--", "fixture-device", "true",
+                                  caller=[str(bare / "sh"), "-c", 'sh "$@"; exit $?', "caller"])
+        self.assertEqual(result.returncode, 255)
+        self.assertIn("matched cagents", result.stderr)
         self.assertFalse((self.device / "data").exists())
 
     def test_any_other_host_does_not_resolve(self):

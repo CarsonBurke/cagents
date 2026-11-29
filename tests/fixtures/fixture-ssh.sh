@@ -44,6 +44,10 @@ require_fixture_home HOME "$device/home"
 # The window or command that runs ssh has the matched cagents beside it.
 caller=$(readlink "/proc/$PPID/exe" 2>/dev/null || true)
 products=${caller%/*}
+if [ -z "$caller" ] || [ ! -x "$products/cagents" ]; then
+    echo "ssh: the fixture device runs the caller's matched cagents, and none is beside ${caller:-it}" >&2
+    exit 255
+fi
 # Short, private and inside the task's runtime directory, which the
 # evidence tool's cleanup owns, as does the marker below.
 runtime=${XDG_RUNTIME_DIR:?}/dev-$host
