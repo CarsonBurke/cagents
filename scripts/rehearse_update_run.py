@@ -1630,7 +1630,8 @@ class Rehearsal:
 
     def focus_seeded_card(self, slot, window, title, card_id, channel_id):
         self.call('wm','action','focus-window','--id',window['id'])
-        for persistence_wait in (1,1,15):
+        # The published app debounces navigation saves for one second.
+        for persistence_wait in (3,3,15):
             observation = self.observe_focused_window(window)
             if observation is None:
                 raise RuntimeError(f'channel navigation selected the wrong window for {slot}')
