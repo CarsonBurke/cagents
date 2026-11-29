@@ -138,6 +138,24 @@ fn a_reply_of_only_unknown_content_says_it_was_omitted() {
 }
 
 #[test]
+fn live_tool_inputs_keep_the_serialized_payload_limit() {
+    // Each NUL is six bytes in JSON. Keep the in-memory fixture small while
+    // exercising a tool input that exceeds the adapter's serialized limit.
+    let input = json!({"text": "\0".repeat(MAX_PAYLOAD / 6)});
+    let frame = json!({
+        "type": "assistant", "uuid": "call",
+        "message": {"content": [
+            {"type": "tool_use", "id": "tool", "name": "Write", "input": input}
+        ]}
+    });
+    let error = Claude::default().receive(frame).unwrap_err();
+    assert!(
+        error.contains("serialized payload must be smaller"),
+        "{error}"
+    );
+}
+
+#[test]
 fn saved_untyped_blocks_are_skipped_but_live_frames_stay_strict() {
     let frame =
         |content: Value| json!({"type":"assistant","uuid":"a","message":{"content":content}});
@@ -156,8 +174,7 @@ fn saved_untyped_blocks_are_skipped_but_live_frames_stay_strict() {
         gap: None,
     };
     let mut adapter = Claude::default();
-    let mut step = Step::default();
-    adapter.history_message(&record, &mut step).unwrap();
+    let step = adapter.replay_history_page(&[record]).unwrap();
     let texts: Vec<_> = step
         .events
         .iter()
@@ -1774,7 +1791,6 @@ fn replayed_and_historical_child_answers_do_not_clear_a_later_retry_failure() {
         .message_with_tools(
             &answer("previously-unseen-history-carrier"),
             &mut history,
-            None,
             true,
         )
         .unwrap();
@@ -4757,10 +4773,7 @@ fn synthetic_context_history_preserves_opaque_context_without_rewriting_source()
         expected.iter().map(String::as_str).collect::<Vec<_>>()
     );
     let mut adapter = Claude::default();
-    let mut replay = Step::default();
-    for record in &records {
-        adapter.history_message(record, &mut replay).unwrap();
-    }
+    let replay = adapter.replay_history_page(&records).unwrap();
     assert_eq!(
         deliveries(&replay)
             .iter()
@@ -4846,10 +4859,7 @@ fn settled_history(frames: Vec<Value>) -> Vec<Item> {
     let mut history = correlation_history(frames);
     let records = history.page().unwrap();
     let mut adapter = Claude::default();
-    let mut replay = Step::default();
-    for record in &records {
-        adapter.history_message(record, &mut replay).unwrap();
-    }
+    let replay = adapter.replay_history_page(&records).unwrap();
     shown_items(&[replay])
 }
 
@@ -5173,32 +5183,22 @@ fn a_helpers_saved_skill_instructions_are_its_steps_output() {
 #[test]
 fn saved_instructions_without_their_call_load_nowhere() {
     let mut adapter = Claude::default();
-    let mut step = Step::default();
-    adapter
-        .history_message(
-            &HistoryRecord {
-                stop_markers: Vec::new(),
-                stopped_tools: HashSet::new(),
-                frame: json!({"type":"assistant","uuid":"call","message":{"id":"msg-call","role":"assistant","content":[{"type":"tool_use","id":"toolu_skill","name":"Skill","input":{"skill":"release-notes"}}]}}),
-                tool_calls: HashMap::new(),
-                gap: None,
-            },
-            &mut step,
-        )
-        .unwrap();
-    let mut loaded = Step::default();
-    adapter
-        .history_message(
-            &HistoryRecord {
-                stop_markers: Vec::new(),
-                stopped_tools: HashSet::new(),
-                frame: json!({"type":"user","uuid":"instructions","isMeta":true,"sourceToolUseID":"toolu_skill","message":{"role":"user","content":[{"type":"text","text":SKILL_BODY}]}}),
-                tool_calls: HashMap::new(),
-                gap: None,
-            },
-            &mut loaded,
-        )
-        .unwrap();
+    let call = HistoryRecord {
+        stop_markers: Vec::new(),
+        stopped_tools: HashSet::new(),
+        frame: json!({"type":"assistant","uuid":"call","message":{"id":"msg-call","role":"assistant","content":[{"type":"tool_use","id":"toolu_skill","name":"Skill","input":{"skill":"release-notes"}}]}}),
+        tool_calls: HashMap::new(),
+        gap: None,
+    };
+    adapter.replay_history_page(&[call]).unwrap();
+    let instructions = HistoryRecord {
+        stop_markers: Vec::new(),
+        stopped_tools: HashSet::new(),
+        frame: json!({"type":"user","uuid":"instructions","isMeta":true,"sourceToolUseID":"toolu_skill","message":{"role":"user","content":[{"type":"text","text":SKILL_BODY}]}}),
+        tool_calls: HashMap::new(),
+        gap: None,
+    };
+    let loaded = adapter.replay_history_page(&[instructions]).unwrap();
     assert!(loaded.events.is_empty(), "{loaded:?}");
     assert!(
         matches!(&adapter.tool_item(&ScopedId::new(None, "toolu_skill")).unwrap().content, ItemContent::Tool { output, .. } if output.is_empty())
@@ -5352,10 +5352,7 @@ fn synthetic_context_peer_delivery_and_assistant_text_remain_visible() {
     let mut history = correlation_history(vec![frame.clone()]);
     let records = history.page().unwrap();
     assert_eq!(records.len(), 1);
-    let mut replay = Step::default();
-    Claude::default()
-        .history_message(&records[0], &mut replay)
-        .unwrap();
+    let replay = Claude::default().replay_history_page(&records).unwrap();
     assert_eq!(deliveries(&replay), deliveries(&step));
 
     frame["type"] = json!("assistant");
@@ -5432,10 +5429,7 @@ fn a_peer_delivery_is_never_read_as_injected_context() {
         let mut history = correlation_history(vec![saved]);
         let records = history.page().unwrap();
         assert_eq!(records.len(), 1, "{body}");
-        let mut replay = Step::default();
-        Claude::default()
-            .history_message(&records[0], &mut replay)
-            .unwrap();
+        let replay = Claude::default().replay_history_page(&records).unwrap();
         assert_eq!(deliveries(&replay), deliveries(&step), "{body}");
     }
 }
@@ -5476,10 +5470,7 @@ fn synthetic_context_compact_summary_wire_forms_preserve_full_text_and_history()
             1,
             "opaque synthetic context stays in the history index"
         );
-        let mut replay = Step::default();
-        Claude::default()
-            .history_message(&records[0], &mut replay)
-            .unwrap();
+        let replay = Claude::default().replay_history_page(&records).unwrap();
         assert_eq!(deliveries(&replay), deliveries(&live));
     }
 }
@@ -5514,10 +5505,7 @@ fn synthetic_context_raw_compact_summary_history_matches_wire_presentation() {
         let mut history = correlation_history(vec![raw]);
         let records = history.page().unwrap();
         assert_eq!(records.len(), 1);
-        let mut restored = Step::default();
-        Claude::default()
-            .history_message(&records[0], &mut restored)
-            .unwrap();
+        let restored = Claude::default().replay_history_page(&records).unwrap();
         // On the wire a summary follows its compaction boundary.
         let summary = flags["isCompactSummary"] == true;
         let mut adapter = Claude::default();
@@ -5728,10 +5716,7 @@ fn empty_notification_summaries_share_live_and_history_status_fallback() {
             let read = Claude::default().receive(recorded.clone()).unwrap();
             assert_eq!(deliveries(&read), vec![(Role::User, expected.clone())]);
             let records = correlation_history(vec![recorded]).page().unwrap();
-            let mut restored = Step::default();
-            Claude::default()
-                .history_message(&records[0], &mut restored)
-                .unwrap();
+            let restored = Claude::default().replay_history_page(&records).unwrap();
             assert_eq!(deliveries(&restored), vec![(Role::User, expected)]);
         }
     }
@@ -5774,7 +5759,10 @@ fn command_deliveries_have_plain_outcomes_and_match_live_and_recorded_text() {
                 json!({"command":command,"description":"Wait for k-gather logs"}),
             ))
             .unwrap();
-        let recorded = adapter.deliveries(&frame).remove(0);
+        let page = correlation_history(vec![frame]).page().unwrap();
+        let recorded = deliveries(&adapter.replay_history_page(&page).unwrap())
+            .remove(0)
+            .1;
         let mut streamed = live_notification(&live, "", None);
         adapter.command_delivery(&mut streamed, "bash", status, &summary);
         assert_eq!(recorded, streamed);
@@ -9407,8 +9395,7 @@ fn history_notification_rendering_does_not_settle_live_owners() {
         tool_calls: HashMap::new(),
         gap: None,
     };
-    let mut step = Step::default();
-    adapter.history_message(&record, &mut step).unwrap();
+    let step = adapter.replay_history_page(&[record]).unwrap();
     assert_eq!(items(&step), expected);
     assert!(notification_agent_statuses(&step, "tool-one").is_empty());
     assert!(adapter.background_agents.contains("tool-one"));
@@ -12063,11 +12050,8 @@ fn history_reads_back_across_compaction_without_sidechain() {
         "the turns before the compaction are part of the conversation"
     );
     assert_eq!(page[3]["_cagents_block_base"], 1);
-    let mut step = Step::default();
     let mut adapter = Claude::default();
-    for record in &page {
-        adapter.history_message(record, &mut step).unwrap();
-    }
+    let step = adapter.replay_history_page(&page).unwrap();
     let delivered = deliveries(&step);
     assert!(
         matches!(&delivered[0], (Role::User, ItemContent::Text { text, .. }) if text == "old"),
@@ -12102,11 +12086,10 @@ fn a_reopened_manual_compaction_reads_as_the_command_the_user_typed() {
             json!({"type":"user","uuid":"output","repeatsCompactSummary":true,"message":{"role":"user","content":"<local-command-stdout>Compacted </local-command-stdout>"}}),
             json!({"type":"user","uuid":"next","message":{"role":"user","content":"Next"}}),
         ]);
-        let mut step = Step::default();
         let mut adapter = Claude::default();
-        for record in history.page().unwrap() {
-            adapter.history_message(&record, &mut step).unwrap();
-        }
+        let step = adapter
+            .replay_history_page(&history.page().unwrap())
+            .unwrap();
         // The command comes first, as the user saw it live.
         let delivered = deliveries(&step);
         assert_eq!(delivered.len(), 3, "{delivered:#?}");
@@ -13931,10 +13914,9 @@ fn claude_history_recovers_more_parallel_results_than_the_tool_cache_can_hold() 
         json!({"type":"user","message":{"content":results}}),
     ]);
     let mut adapter = Claude::default();
-    let mut step = Step::default();
-    for record in history.page().unwrap() {
-        adapter.history_message(&record, &mut step).unwrap();
-    }
+    let step = adapter
+        .replay_history_page(&history.page().unwrap())
+        .unwrap();
     let items = settled(step.events);
     assert_eq!(items.len(), count);
     for (index, item) in items.iter().enumerate() {
@@ -13969,16 +13951,12 @@ fn claude_history_context_selects_only_the_matching_call_and_preserves_completio
     assert_eq!(context.len(), 1);
     assert_eq!(context[&0]["id"], "wanted");
     let mut adapter = Claude::default();
-    let mut step = Step::default();
-    for record in first {
-        adapter.history_message(&record, &mut step).unwrap();
-    }
+    let step = adapter.replay_history_page(&first).unwrap();
     assert!(!step.events.iter().any(|event|matches!(event,Event::Item(item) if item.id=="unrelated"||matches!(&item.content,ItemContent::Text{text,..} if text=="private earlier narration"))));
     while history.offset > 0 {
-        let mut replay = Step::default();
-        for record in history.page().unwrap() {
-            adapter.history_message(&record, &mut replay).unwrap();
-        }
+        let replay = adapter
+            .replay_history_page(&history.page().unwrap())
+            .unwrap();
         if replay
             .events
             .iter()
@@ -14852,16 +14830,15 @@ fn stopping_while_text_streams_shows_one_marker_and_no_failure() {
 #[test]
 fn a_saved_stop_reads_as_the_live_one() {
     let mut adapter = Claude::default();
-    let mut step = Step::default();
     let mut history = correlation_history(vec![
         stop_call(),
         stop_refusal(),
         stop_record_frame("stop-record", "[Request interrupted by user for tool use]"),
         json!({"type":"user","uuid":"next","parent_tool_use_id":null,"message":{"role":"user","content":"Carry on differently"}}),
     ]);
-    for record in history.page().unwrap() {
-        adapter.history_message(&record, &mut step).unwrap();
-    }
+    let step = adapter
+        .replay_history_page(&history.page().unwrap())
+        .unwrap();
     let items = last_items(&step.events);
     assert_eq!(
         items
@@ -14900,10 +14877,9 @@ fn a_native_saved_stop_settles_a_refusal_without_its_call() {
         stop_record_frame("stop-record", "[Request interrupted by user for tool use]"),
     ]);
     let mut adapter = Claude::default();
-    let mut step = Step::default();
-    for record in history.page().unwrap() {
-        adapter.history_message(&record, &mut step).unwrap();
-    }
+    let step = adapter
+        .replay_history_page(&history.page().unwrap())
+        .unwrap();
     let items = last_items(&step.events);
     assert_eq!(
         items.iter().find_map(|item| item.content.status()),
@@ -15313,19 +15289,17 @@ fn a_confirmed_stop_survives_reopening_without_a_provider_record() {
     )
     .unwrap();
     let mut replay = Claude::default();
-    let mut latest = Step::default();
-    for record in history.page().unwrap() {
-        replay.history_message(&record, &mut latest).unwrap();
-    }
+    let latest = replay
+        .replay_history_page(&history.page().unwrap())
+        .unwrap();
     assert!(
         !last_items(&latest.events)
             .iter()
             .any(|item| chat::is_stopped_notice(&item.content))
     );
-    let mut earlier = Step::default();
-    for record in history.page().unwrap() {
-        replay.history_message(&record, &mut earlier).unwrap();
-    }
+    let earlier = replay
+        .replay_history_page(&history.page().unwrap())
+        .unwrap();
     let earlier = last_items(&earlier.events);
     let last = earlier.last().unwrap();
     assert_eq!(last.id, "done:stopped");
@@ -15364,10 +15338,9 @@ fn a_provider_stop_record_replaces_only_its_own_fallback_on_replay() {
         )
         .unwrap();
         let mut adapter = Claude::default();
-        let mut replay = Step::default();
-        for record in history.page().unwrap() {
-            adapter.history_message(&record, &mut replay).unwrap();
-        }
+        let replay = adapter
+            .replay_history_page(&history.page().unwrap())
+            .unwrap();
         let ids = last_items(&replay.events)
             .into_iter()
             .filter(|item| chat::is_stopped_notice(&item.content))
@@ -15593,10 +15566,9 @@ fn a_saved_stop_follows_results_across_task_notices_but_not_message_forks() {
             )
             .unwrap();
             let mut adapter = Claude::default();
-            let mut step = Step::default();
-            for record in history.page().unwrap() {
-                adapter.history_message(&record, &mut step).unwrap();
-            }
+            let step = adapter
+                .replay_history_page(&history.page().unwrap())
+                .unwrap();
             let items = last_items(&step.events);
             let tool = items.iter().find(|item| item.id == "toolu_stop").unwrap();
             assert_eq!(
@@ -16808,11 +16780,10 @@ fn a_reopened_narration_reads_as_commentary_from_its_signature() {
     }
     file.rewind().unwrap();
     let mut history = History::index(file, id).unwrap();
-    let mut step = Step::default();
     let mut adapter = Claude::default();
-    for record in &history.page().unwrap() {
-        adapter.history_message(record, &mut step).unwrap();
-    }
+    let step = adapter
+        .replay_history_page(&history.page().unwrap())
+        .unwrap();
     assert_eq!(
         texts(&step)[1..],
         [
