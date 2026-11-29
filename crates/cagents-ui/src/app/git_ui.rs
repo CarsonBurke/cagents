@@ -71,10 +71,21 @@ pub(super) struct InitialArchivedPrs {
     pub(super) unanswered_only: bool,
 }
 
-struct UnansweredInitialArchivedPrs {
+struct PendingInitialArchivedPrs {
     repository: GitHubRepoKey,
-    lookups: HashMap<WorktreeId, ArchivedPrLookup>,
+    /// No periodic refresh has completed while this lookup is pending.
+    gaps: Option<HashMap<WorktreeId, ArchivedPrLookup>>,
     recent: HashMap<u64, crate::github::PullRequest>,
+}
+
+impl PendingInitialArchivedPrs {
+    fn new(repository: GitHubRepoKey) -> Self {
+        Self {
+            repository,
+            gaps: None,
+            recent: HashMap::new(),
+        }
+    }
 }
 
 fn retain_archived_pr(
@@ -118,7 +129,7 @@ struct TrackedPair {
 
 struct Entry {
     snapshot: Snapshot,
-    unanswered_initial: Option<UnansweredInitialArchivedPrs>,
+    pending_initial_archive: Option<PendingInitialArchivedPrs>,
     generation: u64,
     plan: Option<Arc<git_watch::Project>>,
     cancellation: Option<CancellationToken>,
@@ -197,42 +208,40 @@ impl Entry {
             Vec<crate::github::PullRequestCheck>,
         )],
     ) {
-        let previous = self.unanswered_initial.take();
-        if self.snapshot.archived.revision != 0 && previous.is_none() {
+        let Some(mut pending) = self.pending_initial_archive.take() else {
+            return;
+        };
+        if !pending.repository.same_repository(repository) {
             return;
         }
         let mut lookups = refresh.unanswered.clone();
-        let mut observations = HashMap::new();
-        if let Some(previous) = previous {
-            if !previous.repository.same_repository(repository) {
-                return;
-            }
+        if let Some(previous) = pending.gaps {
             // Once a periodic refresh answered a checkout, an even later
             // failure cannot make the older initial lookup authoritative.
             lookups.retain(|id, query| {
-                previous.lookups.get(id).is_some_and(|old| {
+                previous.get(id).is_some_and(|old| {
                     old.source.same_repository(&query.source)
                         && old.branch == query.branch
                         && old.head == query.head
                 })
             });
-            observations = previous.recent;
         }
         if lookups.is_empty() {
             return;
         }
-        observations.extend(recent.iter().map(|(pr, _)| (pr.number, pr.clone())));
-        self.unanswered_initial = Some(UnansweredInitialArchivedPrs {
-            repository: repository.clone(),
-            lookups,
-            recent: observations,
-        });
+        // Retain by number, including PRs whose head moved away while the
+        // original lookup was pending. That newer answer revokes the proof.
+        pending
+            .recent
+            .extend(recent.iter().map(|(pr, _)| (pr.number, pr.clone())));
+        pending.gaps = Some(lookups);
+        self.pending_initial_archive = Some(pending);
     }
 
     fn new(snapshot: Snapshot, generation: u64, fallback: Option<String>) -> Self {
         Self {
             snapshot,
-            unanswered_initial: None,
+            pending_initial_archive: None,
             generation,
             plan: None,
             cancellation: None,
@@ -443,14 +452,14 @@ impl State {
             .entries
             .get_mut(&project)
             .filter(|entry| entry.generation == generation)?;
-        let unanswered_only = entry.snapshot.archived.revision != 0;
-        let associations = if unanswered_only {
-            let gaps = entry.unanswered_initial.take()?;
+        let pending = entry.pending_initial_archive.take()?;
+        let unanswered_only = pending.gaps.is_some();
+        let associations = if let Some(gaps) = pending.gaps {
             let snapshot = &entry.snapshot;
             archived
                 .iter()
                 .filter_map(|association| {
-                    let lookup = gaps.lookups.get(&association.worktree)?;
+                    let lookup = gaps.get(&association.worktree)?;
                     let head_repository = snapshot.heads.get(&association.worktree)?;
                     let (record, _) = snapshot
                         .worktrees
@@ -469,9 +478,9 @@ impl State {
                     }
                     retain_archived_pr(
                         association,
-                        &gaps.repository,
+                        &pending.repository,
                         lookup,
-                        gaps.recent.get(&association.pull_request.number),
+                        pending.recent.get(&association.pull_request.number),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -792,21 +801,23 @@ impl Cagents {
         } else {
             None
         };
-        state.entries.insert(
-            project,
-            Entry::new(
-                Snapshot {
-                    repository: repository.clone(),
-                    worktrees: loaded.worktrees.clone(),
-                    status_reads: HashMap::new(),
-                    heads: loaded.head_repositories.clone(),
-                    tracks: HashMap::new(),
-                    archived: Arc::default(),
-                },
-                generation,
-                failure,
-            ),
+        let mut entry = Entry::new(
+            Snapshot {
+                repository: repository.clone(),
+                worktrees: loaded.worktrees.clone(),
+                status_reads: HashMap::new(),
+                heads: loaded.head_repositories.clone(),
+                tracks: HashMap::new(),
+                archived: Arc::default(),
+            },
+            generation,
+            failure,
         );
+        if let GitHubAvailability::Ready { repository_key, .. } = &loaded.github {
+            entry.pending_initial_archive =
+                Some(PendingInitialArchivedPrs::new(repository_key.clone()));
+        }
+        state.entries.insert(project, entry);
         state.changed(
             project,
             git_watch::Change {
@@ -1062,17 +1073,20 @@ impl Cagents {
                     entry.refresh_archived(&archived, repository_key, pull_requests);
                     self.refresh_ui.git.revalidate_archived(project);
                 } else if let Some(entry) = self.refresh_ui.git.entries.get_mut(&project)
-                    && let Some(resolved) = binding
-                        .as_ref()
-                        .and_then(|binding| binding.resolved.as_ref())
                     && entry
-                        .unanswered_initial
+                        .pending_initial_archive
                         .as_ref()
-                        .is_some_and(|previous| !previous.repository.same_repository(resolved))
+                        .is_some_and(|pending| {
+                            matches!(availability, GitHubAvailability::NotAssociated)
+                                || binding
+                                    .as_ref()
+                                    .and_then(|binding| binding.resolved.as_ref())
+                                    .is_some_and(|resolved| {
+                                        !pending.repository.same_repository(resolved)
+                                    })
+                        })
                 {
-                    // Losing the listing for a confirmed replacement does
-                    // not let the older checkout lookup revive the old target.
-                    entry.unanswered_initial = None;
+                    entry.pending_initial_archive = None;
                 }
                 let Some(row) = self
                     .sidebar_model
@@ -3544,6 +3558,15 @@ mod tests {
         )
     }
 
+    fn start_initial_archive(app: &mut Cagents, project: ProjectId, key: &GitHubRepoKey) {
+        app.refresh_ui
+            .git
+            .entries
+            .get_mut(&project)
+            .unwrap()
+            .pending_initial_archive = Some(PendingInitialArchivedPrs::new(key.clone()));
+    }
+
     fn archived_remote(
         app: &mut Cagents,
         project: ProjectId,
@@ -3807,6 +3830,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (snapshot, key, archived) = archived_fixture(directory.path());
         let (mut app, project) = catalog_app(&snapshot);
+        start_initial_archive(&mut app, project.id, &key);
         apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
         git(directory.path(), &["reset", "--hard", "main"]);
         let (reset, plan) = read_local(
@@ -3873,6 +3897,7 @@ mod tests {
             let (snapshot, key, mut archived) = archived_fixture(directory.path());
             archived.pull_request.state.0 = "OPEN".into();
             let (mut app, project) = catalog_app(&snapshot);
+            start_initial_archive(&mut app, project.id, &key);
             apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
             // The future is never polled. Deliver its result explicitly.
             drop(app.github_read_task(project.id));
@@ -3915,6 +3940,9 @@ mod tests {
             OtherSource,
             OtherTarget,
             Answered,
+            RemovedTarget,
+            TransientFailure,
+            NoInitialLookup,
         }
         for case in [
             Case::Unanswered,
@@ -3922,12 +3950,18 @@ mod tests {
             Case::OtherSource,
             Case::OtherTarget,
             Case::Answered,
+            Case::RemovedTarget,
+            Case::TransientFailure,
+            Case::NoInitialLookup,
         ] {
             let directory = tempfile::tempdir().unwrap();
             let (snapshot, key, mut archived) = archived_fixture(directory.path());
             let other = GitHubRepoKey::new("github.com", None, "acme", "other").unwrap();
             archived.pull_request.state.0 = "OPEN".into();
             let (mut app, project) = catalog_app(&snapshot);
+            if case != Case::NoInitialLookup {
+                start_initial_archive(&mut app, project.id, &key);
+            }
             apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
             if case == Case::Answered {
                 archived_remote(&mut app, project.id, &key, Vec::new());
@@ -3960,6 +3994,22 @@ mod tests {
             };
             drop(archived_remote_result(&mut app, project.id, target, read));
             assert_eq!(attached_number(&app), None);
+            let failure = match case {
+                Case::RemovedTarget => Some(Ok(RemoteRead {
+                    availability: GitHubAvailability::NotAssociated,
+                    archived: ArchivedPrRefresh::default(),
+                    binding: None,
+                })),
+                Case::TransientFailure => Some(Err("fixture remote unavailable".into())),
+                _ => None,
+            };
+            if let Some(result) = failure {
+                drop(app.update_git(Action::Remote {
+                    project: project.id,
+                    generation: 1,
+                    result,
+                }));
+            }
 
             drop(app.update(Message::AttachedWorktreePrsResolved {
                 project_id: project.id,
@@ -3969,7 +4019,7 @@ mod tests {
                 expected: [(archived.worktree, None)].into(),
                 archived: vec![archived],
             }));
-            let expected = (case == Case::Unanswered).then_some(7);
+            let expected = matches!(case, Case::Unanswered | Case::TransientFailure).then_some(7);
             assert_eq!(attached_number(&app), expected);
             let read = read_worktree(&app, project.id);
             drop(app.update_git(Action::Read {
@@ -4116,6 +4166,7 @@ printf '[]\n'
             .0
             .id;
         let (mut app, project) = catalog_app(&snapshot);
+        start_initial_archive(&mut app, project.id, &key);
         apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
         let (session, _) = SessionRuntime::open(
             directory.path().join("window.sqlite3"),
@@ -4172,6 +4223,130 @@ printf '[]\n'
             app.status.as_ref().map(|status| status.message.clone()),
             before
         );
+    }
+
+    #[test]
+    fn a_late_archive_preserves_other_merge_notices_and_respects_ambiguity() {
+        for ambiguous in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().join("repo");
+            let (snapshot, key, mut merged) = archived_fixture(&root);
+            let feature = directory.path().join("feature");
+            let other = directory.path().join("other");
+            git(&root, &["switch", "main"]);
+            git(
+                &root,
+                &["worktree", "add", feature.to_str().unwrap(), "feature"],
+            );
+            git(
+                &root,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    "other",
+                    other.to_str().unwrap(),
+                    "main",
+                ],
+            );
+            let (snapshot, _) = read_local(
+                ProjectId::new(),
+                snapshot,
+                git_watch::Change {
+                    topology: true,
+                    ..Default::default()
+                },
+                CancellationToken::default(),
+            )
+            .unwrap();
+            let record = |path| {
+                &snapshot
+                    .worktrees
+                    .iter()
+                    .find(|(record, _)| record.path == path)
+                    .unwrap()
+                    .0
+            };
+            merged.worktree = record(feature).id;
+            let other = record(other);
+            let mut late = merged.clone();
+            late.worktree = other.id;
+            late.validated_head = other.head_oid.clone().unwrap();
+            late.pull_request.number = 8;
+            late.pull_request.head_ref_name = "other".into();
+            late.pull_request.head_ref_oid = late.validated_head.clone();
+            late.pull_request.url = "https://github.com/acme/repo/pull/8".parse().unwrap();
+            let mut recent = Vec::new();
+            if ambiguous {
+                let mut duplicate = late.pull_request.clone();
+                duplicate.number = 9;
+                duplicate.url = "https://github.com/acme/repo/pull/9".parse().unwrap();
+                recent.extend([
+                    (late.pull_request.clone(), Vec::new()),
+                    (duplicate, Vec::new()),
+                ]);
+            }
+            let (mut app, project) = catalog_app(&snapshot);
+            start_initial_archive(&mut app, project.id, &key);
+            apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+            let (session, _) = SessionRuntime::open(
+                directory.path().join("window.sqlite3"),
+                crate::model::BootId::new("late-merge-notice"),
+            )
+            .unwrap();
+            app.session = Some(session);
+            app.settings.auto_delete_merged_worktrees = true;
+            app.review_repositories.insert(project.id, key.clone());
+
+            drop(
+                app.update_git(Action::Remote {
+                    project: project.id,
+                    generation: 1,
+                    result: Ok(RemoteRead {
+                        availability: GitHubAvailability::Ready {
+                            repository_key: key.clone(),
+                            pull_requests: recent,
+                            refreshed_at: 0,
+                        },
+                        archived: ArchivedPrRefresh {
+                            associations: vec![merged.clone()],
+                            unanswered: [(
+                                late.worktree,
+                                ArchivedPrLookup {
+                                    source: key,
+                                    branch: "other".into(),
+                                    head: late.validated_head.clone(),
+                                },
+                            )]
+                            .into(),
+                        },
+                        binding: None,
+                    }),
+                }),
+            );
+            assert!(project_ui::tests::pending_merged_notice(&app, merged.worktree).is_some());
+            let late_id = late.worktree;
+            drop(app.update(Message::AttachedWorktreePrsResolved {
+                project_id: project.id,
+                generation: 1,
+                worktrees: snapshot.worktrees,
+                recent: Vec::new(),
+                archived: vec![late],
+                expected: [(late_id, None)].into(),
+            }));
+            let late_badge = app.sidebar_model.projects[0]
+                .worktrees
+                .iter()
+                .find(|row| row.id == late_id)
+                .unwrap()
+                .pull_request();
+            assert_eq!(late_badge.map(|pr| pr.number), (!ambiguous).then_some(8));
+            assert_eq!(
+                project_ui::tests::pending_merged_notice(&app, late_id).is_some(),
+                !ambiguous
+            );
+            assert!(project_ui::tests::pending_merged_notice(&app, merged.worktree).is_some());
+        }
     }
 
     #[test]

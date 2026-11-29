@@ -19259,7 +19259,7 @@ impl Cagents {
                     )
                 {
                     let archived = initial.associations;
-                    let worktrees = worktrees
+                    let mut worktrees = worktrees
                         .into_iter()
                         .filter(|(record, _)| {
                             if initial.unanswered_only && !archived.iter().any(|pr| pr.worktree == record.id) {
@@ -19284,7 +19284,23 @@ impl Cagents {
                         })
                         .collect::<Vec<_>>();
                     apply_attached_worktree_prs(project, &worktrees, &archived);
-                    let recent = if initial.unanswered_only { &[] } else { recent.as_slice() };
+                    let recent = if initial.unanswered_only {
+                        // The current listing may already make the match
+                        // ambiguous. Only use a proof the row could display.
+                        worktrees.retain(|(record, _)| {
+                            project
+                                .worktrees
+                                .iter()
+                                .find(|row| row.id == record.id)
+                                .and_then(SidebarWorktree::pull_request)
+                                .is_some_and(|shown| archived.iter().any(|proof| {
+                                    proof.worktree == record.id && proof.pull_request.url == shown.url
+                                }))
+                        });
+                        &[]
+                    } else {
+                        recent.as_slice()
+                    };
                     return Task::batch([
                         self.cleanup_merged_worktree_task(
                             project_id, Some(&worktrees), recent, &archived,
