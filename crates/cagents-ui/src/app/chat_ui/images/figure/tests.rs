@@ -101,7 +101,8 @@ fn a_local_image_is_read_once_then_only_checked_until_its_file_changes() {
         handle,
         path: shown,
         stamp,
-    } = read("mockup.png", None) else {
+    } = read("mockup.png", None)
+    else {
         panic!("a readable image decodes");
     };
     assert_eq!(shown, path, "a relative path is shown joined to the root");
@@ -119,10 +120,7 @@ fn a_local_image_is_read_once_then_only_checked_until_its_file_changes() {
     ));
     std::fs::write(&path, png(4, 4)).unwrap();
     assert!(
-        matches!(
-            read(path.to_str().unwrap(), stamp),
-            Outcome::Ready { .. }
-        ),
+        matches!(read(path.to_str().unwrap(), stamp), Outcome::Ready { .. }),
         "a file rewritten under the same name is decoded again"
     );
 }
