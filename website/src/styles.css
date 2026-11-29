@@ -475,6 +475,8 @@ kbd + kbd {
 /* Screenshot viewer */
 
 .shot-expand {
+  --expand-size: 2rem;
+  --expand-inset: 0.5rem;
   display: block;
   border-radius: calc(var(--radius) - 1px);
   cursor: zoom-in;
@@ -486,10 +488,10 @@ kbd + kbd {
 
 .shot-expand-icon {
   position: absolute;
-  right: 0.5rem;
-  bottom: 0.5rem;
-  width: 2rem;
-  height: 2rem;
+  right: var(--expand-inset);
+  bottom: var(--expand-inset);
+  width: var(--expand-size);
+  height: var(--expand-size);
   border: 1px solid rgb(255 255 255 / 0.3);
   border-radius: 6px;
   background: rgb(16 17 20 / 0.9);
@@ -512,6 +514,14 @@ kbd + kbd {
   .shot-expand:hover .shot-expand-icon,
   .shot-expand:focus-visible .shot-expand-icon {
     opacity: 1;
+  }
+}
+
+/* Touch keeps the icon visible, so it sits in a strip below the capture
+   rather than over its last lines. */
+@media (hover: none) {
+  .shot-expand {
+    padding-bottom: calc(var(--expand-size) + 2 * var(--expand-inset));
   }
 }
 
@@ -887,11 +897,9 @@ main > .section:has(+ .closing) {
   margin-bottom: 1rem;
 }
 
-.cards .shot-expand-icon {
-  right: 0.375rem;
-  bottom: 0.375rem;
-  width: 1.625rem;
-  height: 1.625rem;
+.cards .shot-expand {
+  --expand-size: 1.625rem;
+  --expand-inset: 0.375rem;
 }
 
 @media (prefers-color-scheme: light) {

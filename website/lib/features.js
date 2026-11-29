@@ -24,7 +24,11 @@ export const features = {
     label: "Native agent chat",
     title: "Native coding-agent chat and terminals · cagents",
     description: "Use native chat for Claude Code, Codex, Antigravity, Muse and Oh My Pi beside real terminals, files and diffs.",
-    screenshots: ["agents"],
+    screenshots: ["agents", "agents-terminal"],
+    captions: {
+      agents: "In chat, with the test command expanded",
+      "agents-terminal": "The same conversation, resumed in a terminal",
+    },
   },
 };
 
