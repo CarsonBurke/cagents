@@ -1,43 +1,13 @@
 <!doctype html>
 <html lang="en">
   <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="dark light" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#121316" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f5f3ef" />
-    <!--page-metadata-->
-    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-    <link rel="preload" href="/fonts/open-sans-regular.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="preload" href="/fonts/open-sans-bold.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="stylesheet" href="/src/styles.css" />
-    <!--platform-script-->
+    <!--site-head-->
   </head>
   <body>
     <div class="scroll-sentinel" aria-hidden="true"></div>
     <a class="skip-link" href="#main">Skip to content</a>
 
-    <header class="nav">
-      <a class="brand" href="#top">
-        <img src="/icon.svg" width="32" height="32" alt="" />
-        <span>cagents</span>
-      </a>
-      <nav aria-label="Primary">
-        <ul>
-          <li class="nav-text"><a href="#features">Features</a></li>
-          <li class="nav-text"><a href="https://github.com/CarsonBurke/cagents/blob/main/docs/user-guide.md">Docs</a></li>
-          <li>
-            <a class="nav-github" href="https://github.com/CarsonBurke/cagents" aria-label="GitHub">
-              <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path fill="currentColor" d="M12 .7a11.5 11.5 0 0 0-3.64 22.4c.58.1.79-.25.79-.56v-2.23c-3.22.7-3.9-1.37-3.9-1.37-.52-1.34-1.28-1.7-1.28-1.7-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.57-.29-5.27-1.29-5.27-5.69 0-1.26.45-2.29 1.19-3.1-.12-.29-.52-1.47.11-3.06 0 0 .97-.31 3.16 1.18a10.9 10.9 0 0 1 5.76 0c2.19-1.49 3.16-1.18 3.16-1.18.63 1.59.23 2.77.11 3.06.74.81 1.19 1.84 1.19 3.1 0 4.42-2.71 5.39-5.29 5.68.42.36.79 1.07.79 2.16v3.2c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .7Z" /></svg>
-              <span class="nav-github-label">GitHub</span>
-            </a>
-          </li>
-          <li>
-            <a class="button primary compact" href="https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md">Install</a>
-          </li>
-        </ul>
-      </nav>
-    </header>
+    <!--site-header-->
 
     <main id="main">
       <section class="hero" id="top" aria-labelledby="hero-title">
@@ -126,6 +96,7 @@
                 Choose Automatic to let cagents pick an account and switch to
                 another signed-in plan when the current one runs out.
               </p>
+              <a href="./accounts/">More about agent accounts</a>
             </div>
             <div class="stage">
               <figure class="shot pane">
@@ -142,6 +113,7 @@
                 Codex session. In chat, expand a command, edit or tool call to
                 see its details.
               </p>
+              <a href="./chat/">More about native chat</a>
             </div>
             <div class="stage">
               <figure class="shot pane">
@@ -186,6 +158,7 @@
               Open and edit the files your agent is working on. The editor
               has syntax highlighting, autosave and optional language servers.
             </p>
+            <a href="./ceditor/">More about Ceditor</a>
           </li>
         </ul>
       </section>
@@ -310,47 +283,9 @@
       </section>
     </main>
 
-    <footer class="footer">
-      <a class="brand" href="#top">
-        <img src="/icon.svg" width="28" height="28" alt="" />
-        <span>cagents</span>
-      </a>
-      <nav aria-label="Documentation">
-        <ul>
-          <li><a href="https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md">Installation</a></li>
-          <li><a href="https://github.com/CarsonBurke/cagents/blob/main/docs/user-guide.md">User guide</a></li>
-          <li><a href="https://github.com/CarsonBurke/cagents/blob/main/docs/configuration.md">Configuration</a></li>
-          <li><a href="https://github.com/CarsonBurke/cagents/blob/main/docs/development.md">Development</a></li>
-          <li><a href="https://github.com/CarsonBurke/cagents/releases">Releases</a></li>
-          <li><a href="https://github.com/CarsonBurke/cagents">GitHub</a></li>
-        </ul>
-      </nav>
-      <div class="legal">
-        <p>
-          cagents is free software under the
-          <a href="https://github.com/CarsonBurke/cagents/blob/main/LICENSE">MIT License</a>.
-        </p>
-        <p>
-          <a href="./fonts/OpenSans-OFL.txt">Open Sans</a> and
-          <a href="./fonts/NotoSansMono-OFL.txt">Noto Sans Mono</a> are licensed
-          under the SIL Open Font License.
-        </p>
-      </div>
-    </footer>
+    <!--site-footer-->
 
-    <dialog class="screenshot-viewer" aria-label="Expanded screenshot">
-      <div class="viewer-content">
-        <div class="viewer-controls">
-          <a class="viewer-full-size" target="_blank" rel="noopener">Open full size in a new tab</a>
-          <form method="dialog">
-            <button type="submit" autofocus>Close</button>
-          </form>
-        </div>
-        <div class="viewer-image" role="region" aria-label="Screenshot" tabindex="0">
-          <img alt="" />
-        </div>
-      </div>
-    </dialog>
+    <!--site-viewer-->
 
     <script type="module" src="/src/main.js"></script>
   </body>

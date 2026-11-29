@@ -6,6 +6,7 @@
 - [Linux AppImage](#linux-appimage)
 - [Debian packages](#debian-packages)
 - [Portable archive](#portable-archive)
+- [Install standalone Ceditor on Linux](#install-standalone-ceditor-on-linux)
 - [Install on Apple Silicon macOS](#install-on-apple-silicon-macos)
 - [What the installer does](#what-the-installer-does)
 - [Updating](#updating)
@@ -227,6 +228,24 @@ sha256sum --ignore-missing --strict --check SHA256SUMS
 tar -xzf "cagents-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 "./cagents-${VERSION}/bin/cagents" ui
 ```
+
+## Install standalone Ceditor on Linux
+
+Starting with 0.2.5, the verified installer, the AppImage and the portable
+archive include the `ceditor` command. To use the editor without cagents,
+download its own archive. It has the same requirements as cagents: x86_64 Linux with Wayland.
+
+```sh
+VERSION='0.2.4'
+base="https://github.com/CarsonBurke/cagents/releases/download/v${VERSION}"
+curl -fsSL --proto '=https' --fail-early --remote-name-all \
+  "$base/ceditor-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" "$base/SHA256SUMS-ceditor"
+sha256sum --check --strict SHA256SUMS-ceditor
+tar -xzf "ceditor-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+"./ceditor-${VERSION}/bin/ceditor"
+```
+
+Keep the `bin` and `lib` directories of `ceditor-VERSION` together.
 
 ## Install on Apple Silicon macOS
 

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import test from "node:test";
 import { renderDownloads, SITE, VISITOR_PLATFORMS } from "../lib/downloads.js";
+import { renderLayout } from "../lib/layout.js";
 import { decodeQr } from "./qr-decode.js";
 import { PLATFORMS } from "../lib/release.js";
 import { loadScreens, renderPage, sharedThemes } from "../lib/screens.js";
@@ -9,7 +10,7 @@ import { loadScreens, renderPage, sharedThemes } from "../lib/screens.js";
 const root = new URL("../", import.meta.url);
 const repository = new URL("../", root);
 const screens = loadScreens(root);
-const source = readFileSync(new URL("index.html", root), "utf8");
+const source = renderLayout(readFileSync(new URL("index.html", root), "utf8"), root);
 // The page as built when GitHub can't be reached, and once every download is released.
 const page = renderDownloads(renderPage(source, { screens }), { release: null });
 const releaseTag = "v0.2.5";

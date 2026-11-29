@@ -752,6 +752,43 @@ main > .section:has(+ .closing) {
   margin-bottom: 0.4rem;
 }
 
+.feature-page {
+  width: var(--page);
+  padding-bottom: var(--section-space);
+}
+
+.feature-page > .shot:not(.portrait) {
+  max-width: 58rem;
+}
+
+.feature-page .actions {
+  justify-content: start;
+  margin-top: 0.75rem;
+}
+
+.feature-page .shot + .shot {
+  margin-top: 1.5rem;
+}
+
+.feature-page .shot.portrait {
+  max-width: 30rem;
+}
+
+.feature-details {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 3rem;
+  max-width: 44rem;
+}
+
+.feature-details ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+  list-style: none;
+  padding: 0;
+}
+
 .feature {
   display: grid;
   gap: 1.75rem;
