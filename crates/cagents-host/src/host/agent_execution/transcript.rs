@@ -19,7 +19,7 @@ use crate::{
     },
     chat::{
         self, Item, ItemContent, Launch,
-        protocol::codex::rollout::{Batch, CursorHints, IdHint, Rollout},
+        protocol::codex::rollout::{Batch, CursorHints, IdHint, IdHints, Rollout},
     },
     model::TerminalId,
 };
@@ -106,11 +106,10 @@ fn page(
     let mut pages = 0;
     let mut exhausted = false;
     'pages: loop {
-        let skipped = query
-            .before
-            .as_deref()
-            .filter(|_| !builder.found_cursor())
-            .and_then(|before| history.skip_before(before, &mut seen));
+        let skipped = match query.before.as_deref() {
+            Some(before) if !builder.found_cursor() => history.skip_before(before, &mut seen)?,
+            _ => None,
+        };
         let earlier = if let Some(earlier) = skipped {
             earlier
         } else {
@@ -479,7 +478,7 @@ impl Source {
         }
         let rollout = Rollout::open(&self.path()?)?;
         let at = modified(rollout.metadata());
-        match rollouts.open(rollout, query.before.as_deref()) {
+        match rollouts.open(rollout, query.before.is_some()) {
             Ok(mut history) => {
                 let result = page(&mut *history, query, &recognize);
                 if history.still_current() {
@@ -548,28 +547,33 @@ impl Snapshot {
 
 struct Index {
     batches: Vec<Batch>,
-    indexed_ids: bool,
-    replayed: Arc<Replayed>,
+    hints: Mutex<HintIndex>,
+    replayed: Replayed,
 }
 
-impl Index {
-    fn needs_id_index(&self, before: &str) -> bool {
-        !self.indexed_ids
-            && !self.replayed.recent.iter().any(|slot| {
-                let items = slot.lock().unwrap_or_else(|p| p.into_inner());
-                items
-                    .as_ref()
-                    .is_some_and(|items| items.iter().any(|item| matches_cursor(before, &item.id)))
-            })
-            && !self
-                .replayed
-                .visited
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .ids
-                .values()
-                .flat_map(|ids| ids.iter())
-                .any(|id| matches_cursor(before, id))
+#[derive(Default)]
+struct HintIndex {
+    count: usize,
+    batches: HashMap<usize, Arc<IdHints>>,
+}
+
+impl HintIndex {
+    fn for_batch(
+        &mut self,
+        rollout: &Rollout,
+        batch: &Batch,
+        index: usize,
+    ) -> std::io::Result<Arc<IdHints>> {
+        const MAX_HINTS: usize = 64 * 1024;
+
+        Ok(match self.batches.entry(index) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let hints = rollout.id_hints(batch, MAX_HINTS - self.count)?;
+                self.count += hints.cached_hint_count();
+                entry.insert(Arc::new(hints)).clone()
+            }
+        })
     }
 }
 
@@ -608,7 +612,7 @@ impl Visited {
 }
 
 impl Rollouts {
-    fn open(&self, rollout: Rollout, before: Option<&str>) -> std::io::Result<Box<dyn History>> {
+    fn open(&self, rollout: Rollout, capture_ids: bool) -> std::io::Result<Box<dyn History>> {
         const MAX_ENTRIES: usize = 4;
 
         let Some(revision) =
@@ -633,15 +637,9 @@ impl Rollouts {
             entry
         };
         let mut cached = entry.snapshot.lock().unwrap_or_else(|p| p.into_inner());
-        let replayed = match cached.as_ref() {
-            // The latest page only needs turn bounds. Keep that cheaper
-            // index for adjacent pages whose cursor is still in cache.
-            Some(Snapshot::Indexed(index)) if before.is_some_and(|id| index.needs_id_index(id)) => {
-                index.replayed.clone()
-            }
-            Some(snapshot) => return Ok(snapshot.history(rollout, revision)),
-            None => Arc::default(),
-        };
+        if let Some(snapshot) = cached.as_ref() {
+            return Ok(snapshot.history(rollout, revision));
+        }
         if revision.len <= BATCH_BYTES {
             let (items, closing) = rollout.read();
             let items = Arc::new(items);
@@ -650,11 +648,10 @@ impl Rollouts {
             }
             return Ok(Box::new(Whole(items)));
         }
-        let indexed_ids = before.is_some();
         let snapshot = Snapshot::Indexed(Arc::new(Index {
-            batches: rollout.batches(BATCH_BYTES, indexed_ids)?,
-            indexed_ids,
-            replayed,
+            batches: rollout.batches(BATCH_BYTES, capture_ids)?,
+            hints: Mutex::default(),
+            replayed: Replayed::default(),
         }));
         let history = snapshot.history(rollout, revision);
         if !history.still_current() {
@@ -676,7 +673,7 @@ struct Codex {
     cursor_hints: Option<CursorHints>,
     // Batches skipped on a candidate index alone still need to be
     // consulted if an older item could share one of their IDs.
-    skipped: Vec<usize>,
+    skipped: Vec<(usize, Arc<IdHints>)>,
 }
 
 impl Codex {
@@ -738,8 +735,24 @@ impl History for Codex {
         Ok((items, index != 0))
     }
 
-    fn skip_before(&mut self, before: &str, seen: &mut HashSet<String>) -> Option<bool> {
-        let index = self.remaining.checked_sub(1)?;
+    fn skip_before(
+        &mut self,
+        before: &str,
+        seen: &mut HashSet<String>,
+    ) -> Result<Option<bool>, String> {
+        let Some(index) = self.remaining.checked_sub(1) else {
+            return Ok(None);
+        };
+        let distance = self.index.batches.len() - 1 - index;
+        if self
+            .index
+            .replayed
+            .recent
+            .get(distance)
+            .is_some_and(|slot| slot.lock().unwrap_or_else(|p| p.into_inner()).is_some())
+        {
+            return Ok(None);
+        }
         let visited = self
             .index
             .replayed
@@ -748,23 +761,28 @@ impl History for Codex {
             .unwrap_or_else(|p| p.into_inner());
         if let Some(ids) = visited.ids.get(&index) {
             if ids.iter().any(|id| matches_cursor(before, id)) {
-                return None;
+                return Ok(None);
             }
             seen.extend(ids.iter().cloned());
         } else {
-            if !self.index.indexed_ids {
-                return None;
-            }
-            let hints = *self
+            drop(visited);
+            let cursor = *self
                 .cursor_hints
                 .get_or_insert_with(|| CursorHints::new(before));
-            if self.index.batches[index].may_match_cursor(hints) {
-                return None;
+            let batch = self
+                .index
+                .hints
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .for_batch(&self.rollout, &self.index.batches[index], index)
+                .map_err(|error| error.to_string())?;
+            if batch.may_match_cursor(cursor) {
+                return Ok(None);
             }
-            self.skipped.push(index);
+            self.skipped.push((index, batch));
         }
         self.remaining = index;
-        Some(index != 0)
+        Ok(Some(index != 0))
     }
 
     fn account_for_skipped(&mut self, id: &str, seen: &mut HashSet<String>) -> Result<(), String> {
@@ -775,11 +793,11 @@ impl History for Codex {
         while let Some(slot) = self
             .skipped
             .iter()
-            .position(|&index| self.index.batches[index].may_have_id(hint))
+            .position(|(_, hints)| hints.may_have_id(hint, id))
         {
             // Confirm suspected duplicates with the normal projection.
             // Matching a hint alone could hide a real entry.
-            let index = self.skipped.swap_remove(slot);
+            let (index, _) = self.skipped.swap_remove(slot);
             let visited = self
                 .index
                 .replayed
@@ -841,8 +859,12 @@ trait History {
     fn newest(&mut self) -> Result<HistoryPage, String>;
     fn earlier(&mut self) -> Result<HistoryPage, String>;
 
-    fn skip_before(&mut self, _before: &str, _seen: &mut HashSet<String>) -> Option<bool> {
-        None
+    fn skip_before(
+        &mut self,
+        _before: &str,
+        _seen: &mut HashSet<String>,
+    ) -> Result<Option<bool>, String> {
+        Ok(None)
     }
 
     fn account_for_skipped(
@@ -1066,7 +1088,56 @@ mod tests {
     }
 
     #[test]
-    fn codex_reuses_turn_index_until_a_cursor_needs_older_batches() {
+    fn codex_cold_near_tail_hints_stop_at_the_cursor_batch() {
+        use crate::agent_execution::transcript::cursor;
+        use std::io::Write as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let (source, path) = codex_source(root.path());
+        let mut file = std::fs::File::create(&path).unwrap();
+        let padding = "x".repeat(BATCH_BYTES as usize / 2);
+        for turn in 0..24 {
+            let id = match turn {
+                19 | 20 => String::new(),
+                // Shadow turn 19's generated ID from a skipped newer batch.
+                22 => "line-59".into(),
+                _ => format!("reply-{turn}"),
+            };
+            write!(
+                file,
+                "{TURN}{}{}",
+                saved_message(&format!("request-{turn}"), &padding),
+                saved_message(&id, &padding)
+            )
+            .unwrap();
+        }
+        drop(file);
+
+        let whole = Arc::new(Rollout::open(&path).unwrap().read().0);
+        for before in ["line-62".into(), cursor("line-62")] {
+            let rollouts = Rollouts::default();
+            let query = query(Some(before));
+            let expected = page(&mut Whole(whole.clone()), &query, |_| None).unwrap();
+            let actual = source.page(&rollouts, &query, |_| None).unwrap().1;
+            assert_eq!(actual, expected);
+            assert!(actual.0.iter().all(|entry| entry.id != "line-59"));
+
+            let cache = rollouts.0.lock().unwrap();
+            let snapshot = cache[0].snapshot.lock().unwrap();
+            let Some(Snapshot::Indexed(index)) = snapshot.as_ref() else {
+                panic!("expected batched history");
+            };
+            assert_eq!(index.batches.len(), 24);
+            let hints = index.hints.lock().unwrap();
+            assert_eq!(hints.batches.len(), 4);
+            for batch in 20..24 {
+                assert!(hints.batches.contains_key(&batch), "batch {batch}");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_reuses_turn_index_when_cursor_hints_are_added() {
         use std::fs;
 
         let root = tempfile::tempdir().unwrap();
@@ -1102,8 +1173,11 @@ mod tests {
         assert!(Arc::ptr_eq(&turns, &index()));
         let expected = read(Some("reply-1")).unwrap();
         let indexed = index();
-        assert!(indexed.indexed_ids);
-        assert!(Arc::ptr_eq(&turns.replayed, &indexed.replayed));
+        assert!(Arc::ptr_eq(&turns, &indexed));
+        let hints = indexed.hints.lock().unwrap();
+        assert!(hints.batches.contains_key(&1));
+        assert!(!hints.batches.contains_key(&0));
+        drop(hints);
 
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         fs::write(&path, records.replace("reply-1", "updated")).unwrap();
@@ -1212,7 +1286,7 @@ mod tests {
         let rollouts = Rollouts::default();
         let read = || {
             rollouts
-                .open(Rollout::open(&path).unwrap(), None)
+                .open(Rollout::open(&path).unwrap(), false)
                 .unwrap()
                 .newest()
                 .unwrap()
@@ -1227,7 +1301,7 @@ mod tests {
         let rollout = Rollout::open(&source.path().unwrap()).unwrap();
         (
             modified(rollout.metadata()),
-            rollouts.open(rollout, None).unwrap(),
+            rollouts.open(rollout, false).unwrap(),
         )
     }
 
@@ -1516,7 +1590,7 @@ mod tests {
         let rollouts = Rollouts::default();
         let read = || {
             rollouts
-                .open(Rollout::open(&path).unwrap(), None)
+                .open(Rollout::open(&path).unwrap(), false)
                 .unwrap()
                 .newest()
                 .unwrap()
@@ -1602,6 +1676,9 @@ mod tests {
                 if scenario == "warm-deep" {
                     read(&query);
                 }
+            }
+            "near-tail" => {
+                query.before = Some(crate::agent_execution::transcript::cursor("reply-890"));
             }
             "latest" => {}
             _ => panic!("unknown transcript benchmark scenario"),

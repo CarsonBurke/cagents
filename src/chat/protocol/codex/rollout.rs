@@ -16,14 +16,16 @@ use std::{
     collections::HashMap,
     fs::{File, Metadata},
     io::{BufRead, BufReader, Read},
+    ops::Range,
     os::unix::fs::FileExt as _,
     path::Path,
+    sync::Arc,
 };
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits};
+use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
 use crate::chat::{
     ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role, ToolStatus,
 };
@@ -93,12 +95,12 @@ impl Rollout {
         (items, finished)
     }
 
-    /// Index whole turns, optionally recording the IDs each batch could emit.
-    /// The opening stretch can be replayed history without any turn markers.
-    pub fn batches(&self, target_bytes: u64, index_ids: bool) -> std::io::Result<Vec<Batch>> {
+    /// Index whole turns and physical line numbers. Cold cursor reads also
+    /// capture potential explicit IDs without decoding ordinary records.
+    pub fn batches(&self, target_bytes: u64, capture_ids: bool) -> std::io::Result<Vec<Batch>> {
         const TURN_MARKER_BYTES: u64 = 4096;
-        let record_bytes = if index_ids {
-            256 * 1024
+        let record_bytes = if capture_ids {
+            ID_RECORD_BYTES
         } else {
             TURN_MARKER_BYTES
         };
@@ -107,49 +109,74 @@ impl Rollout {
         let mut start = Boundary::default();
         let mut turn = start;
         let mut next = start;
-        let mut hints = index_ids.then(Vec::new);
+        let mut explicit = capture_ids.then(Vec::new);
         let mut head = Vec::new();
         while next.position.byte < self.metadata.len() {
             head.clear();
-            let prefix = (&mut reader)
-                .take(record_bytes)
-                .read_until(b'\n', &mut head)? as u64;
-            if prefix == 0 {
-                return Err(short_read());
-            }
-            let rest = if head.ends_with(b"\n") || prefix < record_bytes {
-                0
-            } else {
-                reader.skip_until(b'\n')? as u64
-            };
-            // Use the same boundaries with or without ID hints so the
-            // daemon can reuse replayed batches when it upgrades the index.
-            if rest == 0 && prefix <= TURN_MARKER_BYTES && starts_turn(&head) {
+            let (bytes, complete) = read_record(&mut reader, record_bytes, &mut head)?;
+            if complete && bytes <= TURN_MARKER_BYTES && starts_turn(&head) {
                 if next.position.byte - start.position.byte > target_bytes && start != turn {
-                    batches.push(Batch::new(start, turn, hints.as_deref()));
+                    batches.push(Batch::new(start, turn, explicit.as_deref()));
                     start = turn;
                 }
                 if next.position.byte - start.position.byte >= target_bytes {
-                    batches.push(Batch::new(start, next, hints.as_deref()));
+                    batches.push(Batch::new(start, next, explicit.as_deref()));
                     start = next;
                 }
                 turn = next;
             }
-            if let Some(hints) = hints.as_mut() {
-                next.record((rest == 0).then_some(head.as_slice()), hints);
+            if let Some(explicit) = explicit.as_mut() {
+                next.capture_ids(complete.then_some(head.as_slice()), explicit);
             }
-            next.position.byte += prefix + rest;
+            next.position.byte += bytes;
             next.position.line += 1;
         }
         if next != start {
             // The last turn can itself push the last group over budget.
             if next.position.byte - start.position.byte > target_bytes && start != turn {
-                batches.push(Batch::new(start, turn, hints.as_deref()));
+                batches.push(Batch::new(start, turn, explicit.as_deref()));
                 start = turn;
             }
-            batches.push(Batch::new(start, next, hints.as_deref()));
+            batches.push(Batch::new(start, next, explicit.as_deref()));
         }
         Ok(batches)
+    }
+
+    /// Index only batches the cursor search actually visits. An oversized or
+    /// unfamiliar record makes the batch a candidate for normal replay.
+    pub fn id_hints(&self, batch: &Batch, max_hints: usize) -> std::io::Result<IdHints> {
+        let lines = batch.start.line..batch.end.line;
+        match &batch.explicit {
+            ExplicitIds::Known(ids) => {
+                return Ok(IdHints::captured(ids.clone(), lines, max_hints));
+            }
+            ExplicitIds::Unknown => return Ok(IdHints::default()),
+            ExplicitIds::Unscanned => {}
+        }
+        let mut reader =
+            BufReader::with_capacity(64 * 1024, self.span(batch.start.byte, batch.bytes()));
+        let mut hints = Vec::new();
+        let mut head = Vec::new();
+        for line in lines {
+            head.clear();
+            let (_, complete) = read_record(&mut reader, ID_RECORD_BYTES, &mut head)?;
+            let Some(record) = complete
+                .then(|| serde_json::from_slice::<IdentityRecord<'_>>(&head).ok())
+                .flatten()
+            else {
+                return Ok(IdHints::default());
+            };
+            if let Some(hint) = record.hint(line) {
+                if hints.len() == max_hints {
+                    return Ok(IdHints::default());
+                }
+                hints.push(hint);
+            }
+        }
+        if !reader.fill_buf()?.is_empty() || reader.into_inner().limit() != 0 {
+            return Err(short_read());
+        }
+        Ok(IdHints::known(hints))
     }
 
     /// The descriptor and the batch table must have the same revision.
@@ -199,45 +226,142 @@ struct Position {
 pub struct Batch {
     start: Position,
     end: Position,
-    hints: Option<Box<[IdHint]>>,
+    explicit: ExplicitIds,
+}
+
+enum ExplicitIds {
+    Unscanned,
+    Known(Arc<[IdHint]>),
+    Unknown,
 }
 
 impl Batch {
-    fn new(start: Boundary, end: Boundary, hints: Option<&[IdHint]>) -> Self {
-        let hints = hints
-            .filter(|_| start.unindexed == end.unindexed)
-            .map(|hints| {
-                let mut hints = hints[start.hints..end.hints].to_vec();
-                hints.sort_unstable();
-                hints.dedup();
-                hints.into_boxed_slice()
-            });
+    fn new(start: Boundary, end: Boundary, explicit: Option<&[IdHint]>) -> Self {
+        let explicit = match explicit {
+            None => ExplicitIds::Unscanned,
+            Some(ids) if start.unindexed == end.unindexed => {
+                let mut ids = ids[start.ids..end.ids].to_vec();
+                ids.sort_unstable();
+                ids.dedup();
+                ExplicitIds::Known(ids.into())
+            }
+            Some(_) => ExplicitIds::Unknown,
+        };
         Self {
             start: start.position,
             end: end.position,
-            hints,
+            explicit,
         }
     }
 
     pub fn bytes(&self) -> u64 {
         self.end.byte - self.start.byte
     }
+}
 
-    pub fn may_have_id(&self, hint: IdHint) -> bool {
-        self.hints
+/// A conservative membership test. Unknown batches must be replayed.
+#[derive(Default)]
+pub struct IdHints {
+    possible: Option<Arc<[IdHint]>>,
+    generated: Option<GeneratedIds>,
+}
+
+struct GeneratedIds {
+    lines: Range<usize>,
+    digests: Option<Box<[IdHint]>>,
+}
+
+impl GeneratedIds {
+    fn may_have_digest(&self, hint: IdHint) -> bool {
+        match &self.digests {
+            Some(digests) => digests.binary_search(&hint).is_ok(),
+            None => self.lines.clone().any(|line| line_hint(line) == hint),
+        }
+    }
+}
+
+impl IdHints {
+    fn known(mut hints: Vec<IdHint>) -> Self {
+        hints.sort_unstable();
+        hints.dedup();
+        Self {
+            possible: Some(hints.into()),
+            generated: None,
+        }
+    }
+
+    fn captured(ids: Arc<[IdHint]>, lines: Range<usize>, max_hints: usize) -> Self {
+        // Absolute line IDs are possible for all records in this batch.
+        // When the digest cache fills, keep the range and check it on demand.
+        let digests = (lines.len() <= max_hints).then(|| {
+            let mut digests: Vec<_> = lines.clone().map(line_hint).collect();
+            digests.sort_unstable();
+            digests.into_boxed_slice()
+        });
+        Self {
+            possible: Some(ids),
+            generated: Some(GeneratedIds { lines, digests }),
+        }
+    }
+
+    pub fn cached_hint_count(&self) -> usize {
+        match &self.generated {
+            Some(generated) => generated
+                .digests
+                .as_ref()
+                .map_or(0, |digests| digests.len()),
+            None => self.possible.as_ref().map_or(0, |possible| possible.len()),
+        }
+    }
+
+    fn may_have_digest(&self, hint: IdHint) -> bool {
+        self.possible
             .as_ref()
             .is_none_or(|hints| hints.binary_search(&hint).is_ok())
     }
 
-    pub fn may_match_cursor(&self, hints: CursorHints) -> bool {
-        self.may_have_id(hints.exact) || hints.short.is_some_and(|hint| self.may_have_id(hint))
+    fn may_have_line(&self, line: Option<usize>) -> bool {
+        line.zip(self.generated.as_ref())
+            .is_some_and(|(line, generated)| generated.lines.contains(&line))
     }
+
+    pub fn may_have_id(&self, hint: IdHint, id: &str) -> bool {
+        self.may_have_digest(hint) || self.may_have_line(generated_line(id))
+    }
+
+    pub fn may_match_cursor(&self, hints: CursorHints) -> bool {
+        self.may_have_digest(hints.exact)
+            || self.may_have_line(hints.line)
+            || hints.short.is_some_and(|hint| {
+                self.may_have_digest(hint)
+                    || self
+                        .generated
+                        .as_ref()
+                        .is_some_and(|generated| generated.may_have_digest(hint))
+            })
+    }
+}
+
+fn generated_line(id: &str) -> Option<usize> {
+    let number = id.strip_prefix("line-")?;
+    let line = number.parse().ok()?;
+    (number == "0"
+        || number
+            .as_bytes()
+            .first()
+            .is_some_and(|digit| matches!(digit, b'1'..=b'9')))
+    .then_some(line)
+}
+
+fn line_hint(line: usize) -> IdHint {
+    IdHint::new(&line_id(line))
 }
 
 /// A cursor can name an exact ID or the digest of an ID.
 #[derive(Clone, Copy)]
 pub struct CursorHints {
     exact: IdHint,
+    line: Option<usize>,
     short: Option<IdHint>,
 }
 
@@ -245,7 +369,13 @@ impl CursorHints {
     pub fn new(before: &str) -> Self {
         Self {
             exact: IdHint::new(before),
-            short: before.as_bytes().try_into().ok().map(IdHint),
+            line: generated_line(before),
+            short: before
+                .as_bytes()
+                .try_into()
+                .ok()
+                .filter(|_| is_short_cursor(before))
+                .map(IdHint),
         }
     }
 }
@@ -261,42 +391,110 @@ impl IdHint {
     }
 }
 
+const ID_RECORD_BYTES: u64 = 256 * 1024;
+const MAX_EXPLICIT_HINTS: usize = 64 * 1024;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Boundary {
     position: Position,
-    hints: usize,
+    ids: usize,
     unindexed: usize,
 }
 
 impl Boundary {
-    fn record(&mut self, bytes: Option<&[u8]>, hints: &mut Vec<IdHint>) {
-        const MAX_HINTS: usize = 64 * 1024;
-        let Some(record) = bytes
-            .filter(|_| hints.len() < MAX_HINTS)
-            .and_then(|bytes| serde_json::from_slice::<IdentityRecord<'_>>(bytes).ok())
-        else {
-            // This batch must be replayed if any record could not be
-            // indexed, including oversized records or unusual JSON shapes.
+    fn capture_ids(&mut self, bytes: Option<&[u8]>, ids: &mut Vec<IdHint>) {
+        let start = ids.len();
+        if !bytes.is_some_and(|bytes| capture_explicit_ids(bytes, self.position.line, ids)) {
+            ids.truncate(start);
             self.unindexed += 1;
-            return;
-        };
-        let payload = record.payload.unwrap_or_default();
-        let explicit = match RecordKind::of(Some(&record.kind), Some(&payload.kind)) {
-            RecordKind::Message | RecordKind::AgentMessage => payload.id,
-            RecordKind::Item => payload.item.and_then(|item| item.id),
-            RecordKind::RawCall
-            | RecordKind::Aborted
-            | RecordKind::Error
-            | RecordKind::Compacted => None,
-            RecordKind::TurnStart | RecordKind::RawOutput | RecordKind::Other => return,
-        };
-        let hint = match explicit.as_deref().filter(|id| !id.is_empty()) {
-            Some(id) => IdHint::new(id),
-            None => IdHint::new(&line_id(self.position.line)),
-        };
-        hints.push(hint);
-        self.hints = hints.len();
+        }
+        self.ids = ids.len();
     }
+}
+
+/// Replay reads explicit IDs from JSON string values under "id" keys.
+/// Find the possible values without parsing their surrounding records.
+fn capture_explicit_ids(bytes: &[u8], line: usize, ids: &mut Vec<IdHint>) -> bool {
+    const KEY: &[u8] = br#""id""#;
+    const ESCAPED_KEY: &[u8] = br"\u006";
+
+    // An escaped ASCII spelling of either letter in "id" starts with
+    // this escape. Use the identity decoder for that uncommon shape.
+    if byte_positions(bytes, b'6').any(|offset| bytes[..=offset].ends_with(ESCAPED_KEY)) {
+        let Ok(record) = serde_json::from_slice::<IdentityRecord<'_>>(bytes) else {
+            return false;
+        };
+        return record
+            .hint(line)
+            .is_none_or(|hint| push_explicit(ids, hint));
+    }
+    for offset in byte_positions(bytes, b'"') {
+        let Some(after) = bytes[offset..].strip_prefix(KEY) else {
+            continue;
+        };
+        let after = after.trim_ascii_start();
+        let Some(value) = after.strip_prefix(b":").map(<[u8]>::trim_ascii_start) else {
+            continue;
+        };
+        if value.starts_with(b"\"") {
+            let Some(Ok(id)) = serde_json::Deserializer::from_slice(value)
+                .into_iter::<Cow<'_, str>>()
+                .next()
+            else {
+                return false;
+            };
+            if !id.is_empty() && !push_explicit(ids, IdHint::new(&id)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn byte_positions(bytes: &[u8], byte: u8) -> impl Iterator<Item = usize> {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let remaining = &bytes[offset..];
+        if remaining.is_empty() {
+            return None;
+        }
+        // SAFETY: The slice holds exactly the readable bytes passed to
+        // memchr. A non-null result points to a matching byte in that slice.
+        let found =
+            unsafe { libc::memchr(remaining.as_ptr().cast(), byte.into(), remaining.len()) };
+        if found.is_null() {
+            offset = bytes.len();
+            return None;
+        }
+        let position = found.addr() - bytes.as_ptr().addr();
+        offset = position + 1;
+        Some(position)
+    })
+}
+
+fn push_explicit(ids: &mut Vec<IdHint>, hint: IdHint) -> bool {
+    if ids.len() == MAX_EXPLICIT_HINTS {
+        return false;
+    }
+    ids.push(hint);
+    true
+}
+
+fn read_record(
+    reader: &mut impl BufRead,
+    limit: u64,
+    head: &mut Vec<u8>,
+) -> std::io::Result<(u64, bool)> {
+    let prefix = (&mut *reader).take(limit).read_until(b'\n', head)? as u64;
+    if prefix == 0 {
+        return Err(short_read());
+    }
+    let rest = if head.ends_with(b"\n") || prefix < limit {
+        0
+    } else {
+        reader.skip_until(b'\n')? as u64
+    };
+    Ok((prefix + rest, rest == 0))
 }
 
 // Serde skips content, arguments and output while reading only the fields
@@ -307,6 +505,25 @@ struct IdentityRecord<'a> {
     kind: Cow<'a, str>,
     #[serde(borrow)]
     payload: Option<IdentityPayload<'a>>,
+}
+
+impl IdentityRecord<'_> {
+    fn hint(self, line: usize) -> Option<IdHint> {
+        let payload = self.payload.unwrap_or_default();
+        let explicit = match RecordKind::of(Some(&self.kind), Some(&payload.kind)) {
+            RecordKind::Message | RecordKind::AgentMessage => payload.id,
+            RecordKind::Item => payload.item.and_then(|item| item.id),
+            RecordKind::RawCall
+            | RecordKind::Aborted
+            | RecordKind::Error
+            | RecordKind::Compacted => None,
+            RecordKind::TurnStart | RecordKind::RawOutput | RecordKind::Other => return None,
+        };
+        Some(match explicit.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => IdHint::new(id),
+            None => line_hint(line),
+        })
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -1053,9 +1270,10 @@ mod tests {
             .iter()
             .flat_map(|batch| {
                 let items = rollout.replay(batch).unwrap();
+                let hints = rollout.id_hints(batch, 100).unwrap();
                 for item in &items {
-                    assert!(batch.may_match_cursor(CursorHints::new(&item.id)));
-                    assert!(batch.may_match_cursor(CursorHints::new(
+                    assert!(hints.may_match_cursor(CursorHints::new(&item.id)));
+                    assert!(hints.may_match_cursor(CursorHints::new(
                         &crate::agent_execution::transcript::cursor(&item.id)
                     )));
                 }
@@ -1092,13 +1310,31 @@ mod tests {
         .unwrap();
 
         let rollout = Rollout::open(&path).unwrap();
-        let batches = rollout.batches(1, true).unwrap();
-        assert_eq!(batches.len(), 3);
-        assert!(batches[0].may_match_cursor(CursorHints::new("escaped")));
-        assert!(!batches[0].may_match_cursor(CursorHints::new("unrelated")));
-        for (batch, id) in [(&batches[1], "last"), (&batches[2], "line-5")] {
-            assert!(batch.hints.is_none());
-            assert_eq!(rollout.replay(batch).unwrap()[0].id, id);
+        for capture_ids in [false, true] {
+            let batches = rollout.batches(1, capture_ids).unwrap();
+            assert_eq!(batches.len(), 3);
+            let hints = rollout
+                .id_hints(&batches[0], if capture_ids { 0 } else { 100 })
+                .unwrap();
+            assert!(hints.may_match_cursor(CursorHints::new("escaped")));
+            assert!(!hints.may_match_cursor(CursorHints::new("unrelated")));
+            if capture_ids {
+                let generated = crate::agent_execution::transcript::cursor("line-1");
+                assert!(hints.may_match_cursor(CursorHints::new(&generated)));
+                assert!(hints.may_have_id(IdHint::new("line-1"), "line-1"));
+                assert!(!hints.may_have_id(IdHint::new("line-3"), "line-3"));
+            }
+            let hints = rollout.id_hints(&batches[1], 100).unwrap();
+            assert!(hints.may_match_cursor(CursorHints::new("last")));
+            assert_eq!(rollout.replay(&batches[1]).unwrap()[0].id, "last");
+            assert!(
+                rollout
+                    .id_hints(&batches[2], 100)
+                    .unwrap()
+                    .possible
+                    .is_none()
+            );
+            assert_eq!(rollout.replay(&batches[2]).unwrap()[0].id, "line-5");
         }
     }
 

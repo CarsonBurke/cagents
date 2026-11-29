@@ -121,7 +121,7 @@ pub fn matches_cursor(before: &str, id: &str) -> bool {
 }
 
 /// Whether an opaque cursor could be one of the displayed short names.
-fn is_short_cursor(before: &str) -> bool {
+pub(crate) fn is_short_cursor(before: &str) -> bool {
     before.len() == CURSOR_DIGITS
         && before
             .bytes()
