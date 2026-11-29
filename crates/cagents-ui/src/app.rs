@@ -21726,8 +21726,12 @@ fn load_repository(
             Some((record.id, key))
         })
         .collect();
-    let (github_availability, review_binding) =
-        load_repository_github(&repository, false, &cancellation);
+    let (github_availability, review_binding) = load_repository_github(
+        &repository,
+        &GitHubService::system("gh"),
+        false,
+        &cancellation,
+    );
     // The shared model's own derivation, not a second copy of it: a project
     // this window opened and one the CLI opened are one row in the registry,
     // and two rules for its name would make the sidebar show whichever of them
@@ -21756,6 +21760,7 @@ fn load_repository(
 /// reads both.
 fn load_repository_github(
     repository: &RepositoryInfo,
+    github: &GitHubService<impl crate::repository::ProcessExecutor>,
     revalidate: bool,
     cancellation: &CancellationToken,
 ) -> (
@@ -21763,7 +21768,6 @@ fn load_repository_github(
     Option<review_request_ui::RepositoryBinding>,
 ) {
     let service = RepositoryService::system("git");
-    let github = GitHubService::system("gh");
     let mut binding = None;
     let availability = (|| {
         let remotes = service
@@ -21771,21 +21775,10 @@ fn load_repository_github(
             .map_err(|error| GitHubAvailability::Failed {
                 detail: error.to_string(),
             })?;
-        let binding = binding.insert(review_request_ui::RepositoryBinding {
-            local: pull_request_review::ReviewSource::from_remotes(
-                &repository.selected_path,
-                &remotes,
-            )
-            .map(|source| source.repository),
-            resolved: None,
-            remotes: remotes
-                .iter()
-                .filter_map(|remote| {
-                    let key = crate::github::remote_repository_key(remote.fetch_url.as_deref()?)?;
-                    Some((remote.name.clone(), key))
-                })
-                .collect(),
-        });
+        let binding = binding.insert(review_request_ui::RepositoryBinding::from_remotes(
+            &repository.selected_path,
+            &remotes,
+        ));
         if !github
             .has_associated_remote(&remotes, cancellation)
             .map_err(GitHubAvailability::from_error)?
@@ -21800,10 +21793,16 @@ fn load_repository_github(
                 cancellation,
             )
             .map_err(GitHubAvailability::from_error)?;
-        binding.resolved = Some(key.clone());
+        let resolved = binding
+            .resolved
+            .insert(review_request_ui::ResolvedRepository {
+                key: key.clone(),
+                authenticated: false,
+            });
         let validator = match github.sidebar_probe(&key, revalidate, cancellation) {
             // The probe was answered as this account, so it is signed in.
             crate::github::SidebarProbe::Unchanged(pull_requests) => {
+                resolved.authenticated = true;
                 return Ok(github_ready(key, pull_requests));
             }
             crate::github::SidebarProbe::Read(validator) => validator,
@@ -21814,6 +21813,7 @@ fn load_repository_github(
         if auth.state != crate::github::GhAuthState::Authenticated {
             return Err(GitHubAvailability::Unauthenticated);
         }
+        resolved.authenticated = true;
         let pull_requests = github
             .sidebar_listing(
                 &key,

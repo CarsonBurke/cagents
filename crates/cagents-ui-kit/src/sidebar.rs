@@ -923,13 +923,20 @@ impl SidebarProject {
 
     pub fn apply_review_requests(
         &mut self,
-        requested: &std::collections::BTreeMap<
-            u64,
-            crate::github::review_requests::scan::Requested,
-        >,
+        snapshot: Option<(
+            &crate::github::GitHubRepoKey,
+            &crate::pull_request_review::request_ui::Snapshot,
+        )>,
     ) {
-        let flags = |number: u64| {
-            let request = requested.get(&number);
+        let flags = |row: &SidebarPullRequest| {
+            // A replacement watch can report while this row still shows the
+            // previous repository. PR numbers only identify rows within a repo.
+            let request = snapshot.and_then(|(repository, snapshot)| {
+                snapshot.requested.get(&row.number).filter(|_| {
+                    crate::github::pull_request_number(&row.url, repository)
+                        .is_ok_and(|number| number == row.number)
+                })
+            });
             (
                 request.is_some(),
                 request.is_some_and(|request| {
@@ -938,11 +945,11 @@ impl SidebarProject {
             )
         };
         for row in &mut self.pull_requests {
-            (row.needs_review, row.review_requested_again) = flags(row.number);
+            (row.needs_review, row.review_requested_again) = flags(row);
         }
         if let Some(cached) = &mut self.cached_display {
             for row in &mut cached.rows {
-                (row.needs_review, row.review_requested_again) = flags(row.number);
+                (row.needs_review, row.review_requested_again) = flags(row);
             }
         }
         // Discovery reapplies the same requests on nearly every pass, and a
@@ -952,7 +959,7 @@ impl SidebarProject {
             let Some(row) = worktree.pull_request() else {
                 continue;
             };
-            let flags = flags(row.number);
+            let flags = flags(row);
             if flags != (row.needs_review, row.review_requested_again) {
                 let mut row = row.clone();
                 (row.needs_review, row.review_requested_again) = flags;
