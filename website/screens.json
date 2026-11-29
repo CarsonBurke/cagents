@@ -7,12 +7,10 @@
     "alt": "Three Claude Code accounts and one Codex account, with remaining session and weekly allowances and reset times."
   },
   "agents": {
-    "alt": "A Claude Code chat with its cargo test command expanded to show that 14 tests passed.",
-    "caption": "Expand a command to read its output."
+    "alt": "A Claude Code chat with its cargo test command expanded to show that 14 tests passed."
   },
   "agents-terminal": {
-    "alt": "The same conversation resumed in a Claude Code terminal.",
-    "caption": "Resume it in the terminal."
+    "alt": "The same conversation resumed in a Claude Code terminal."
   },
   "worktrees": {
     "alt": "The Work board, with active branches from several projects in one column and lanes for work in progress and in review."
