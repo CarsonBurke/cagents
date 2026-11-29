@@ -1509,7 +1509,7 @@ printf '%s\n' '{pinned / "zig"}'
         metadata = draft / "release-metadata-2.json"
         signed_bytes = metadata.read_bytes()
         digest = hashlib.sha256(signed_bytes).hexdigest()
-        command = ("rehearse", "0.2.4", "--from-draft", "--harness-commit", harness)
+        command = ("rehearse", "0.2.4", "--from-draft", "--harness", harness)
 
         metadata.write_text(json.dumps(json.loads(signed_bytes) | {"source_commit": harness}))
         refused = self.release(*command)
@@ -1536,17 +1536,24 @@ printf '%s\n' '{pinned / "zig"}'
         self.assertIn(f"Rehearsal used harness {harness}.", published.stdout)
         self.assertIn(f"publish-release --version 0.2.4 --promote {digest}", self.log("calls.log"))
 
+    def test_previous_harness_option_spelling_uses_the_same_validation(self):
+        self.drafted()
+        result = self.release("rehearse", "0.2.4", "--from-draft", "--harness-commit", self.fix)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"--harness {self.fix} must descend from v0.2.4", result.stderr)
+        self.assertEqual(self.log("rehearse.log"), [])
+
     def test_harness_override_requires_a_full_descendant_commit_and_a_draft(self):
         self.drafted()
         (self.repo / "unmerged-harness").write_text("not on main\n")
         unmerged = self.commit("fix(rehearsal): unmerged harness")
         ssh_calls = self.log("ssh.log")
         for options, error in (
-            (("--from-draft", "--harness-commit", self.fix[:7]), "requires a full commit SHA"),
-            (("--from-draft", "--harness-commit", "f" * 40), "does not name a local commit"),
-            (("--from-draft", "--harness-commit", self.fix), "must descend from v0.2.4"),
-            (("--from-draft", "--harness-commit", unmerged), "must be on origin/main"),
-            (("--staged", "--harness-commit", self.fix), "requires rehearse --from-draft"),
+            (("--from-draft", "--harness", self.fix[:7]), "requires a full commit SHA"),
+            (("--from-draft", "--harness", "f" * 40), "does not name a local commit"),
+            (("--from-draft", "--harness", self.fix), "must descend from v0.2.4"),
+            (("--from-draft", "--harness", unmerged), "must be on origin/main"),
+            (("--staged", "--harness", self.fix), "requires rehearse --from-draft"),
         ):
             with self.subTest(options=options):
                 result = self.release("rehearse", "0.2.4", *options)

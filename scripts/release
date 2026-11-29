@@ -74,7 +74,7 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    installed cagents shows; by default they are the features,
                    fixes and speedups since the highest earlier release tag here.
                    --macos-host and --android-assets add assets as for cut.
-  rehearse VERSION [--staged | --from-draft [--harness-commit SHA]] [--build-host HOST]
+  rehearse VERSION [--staged | --from-draft [--harness SHA]] [--build-host HOST]
                    Rehearse installed cagents updating from the newest
                    published release to the signed cut VERSION, on HOST,
                    with that commit's scripts/rehearse-update: a private user
@@ -88,7 +88,7 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    rehearses the in-app update to the draft the release
                    workflow left, served as GitHub would serve it published;
                    a pass is what lets publish --actions publish that draft.
-                   --harness-commit selects a full commit SHA on origin/main
+                   --harness selects a full commit SHA on origin/main
                    descended from the draft's tag for scripts/rehearse-update.
                    It keeps the signed draft fixed and records the harness used.
   feed VERSION --feed DIR
@@ -143,12 +143,12 @@ MACOS_FLAG=false
 DRY_RUN=false
 while (($#)); do
     case $1 in
-        --notes|--build-host|--macos-host|--android-assets|--feed|--commit|--key|--harness-commit)
+        --notes|--build-host|--macos-host|--android-assets|--feed|--commit|--key|--harness|--harness-commit)
             (($# >= 2)) && [[ -n $2 ]] || fail "$1 requires a value"
             case $1 in
                 --notes) NOTES=$2 ;; --build-host) BUILD_HOST=$2 ;; --macos-host) MACOS_HOST=$2; MACOS_FLAG=true ;;
                 --android-assets) ANDROID_ASSETS=$2 ;; --feed) FEED=$2 ;;
-                --commit) COMMIT=$2 ;; --key) KEY=$2 ;; --harness-commit) HARNESS_COMMIT=$2 ;;
+                --commit) COMMIT=$2 ;; --key) KEY=$2 ;; --harness|--harness-commit) HARNESS_COMMIT=$2 ;;
             esac
             shift 2
             ;;
@@ -188,8 +188,8 @@ fi
 [[ $COMMAND == rehearse || ( $STAGED == false && $FROM_DRAFT == false ) ]] || fail '--staged and --from-draft are for rehearse'
 [[ $STAGED == false || $FROM_DRAFT == false ]] || fail "--from-draft rehearses the in-app update, which publication requires; drop --staged"
 if [[ -n $HARNESS_COMMIT ]]; then
-    [[ $COMMAND == rehearse && $FROM_DRAFT == true ]] || fail '--harness-commit requires rehearse --from-draft'
-    [[ $HARNESS_COMMIT =~ ^[0-9a-f]{40}$ ]] || fail '--harness-commit requires a full commit SHA'
+    [[ $COMMAND == rehearse && $FROM_DRAFT == true ]] || fail '--harness requires rehearse --from-draft'
+    [[ $HARNESS_COMMIT =~ ^[0-9a-f]{40}$ ]] || fail '--harness requires a full commit SHA'
 fi
 
 repository_git() (
@@ -1028,13 +1028,13 @@ rehearse() {
             || fail "tag $TAG does not exist here; fetch it: git fetch origin tag $TAG"
         if [[ -n $HARNESS_COMMIT ]]; then
             [[ $(repository_git cat-file -t "$HARNESS_COMMIT" 2>/dev/null) == commit ]] \
-                || fail "--harness-commit $HARNESS_COMMIT does not name a local commit"
+                || fail "--harness $HARNESS_COMMIT does not name a local commit"
             repository_git merge-base --is-ancestor "$sha" "$HARNESS_COMMIT" \
-                || fail "--harness-commit $HARNESS_COMMIT must descend from $TAG ($sha)"
+                || fail "--harness $HARNESS_COMMIT must descend from $TAG ($sha)"
             repository_git fetch -q --no-tags origin refs/heads/main:refs/remotes/origin/main \
                 || fail 'cannot verify the harness against origin/main'
             repository_git merge-base --is-ancestor "$HARNESS_COMMIT" refs/remotes/origin/main \
-                || fail "--harness-commit $HARNESS_COMMIT must be on origin/main"
+                || fail "--harness $HARNESS_COMMIT must be on origin/main"
         fi
         state=$(release_state) || exit 1
         case $state in
