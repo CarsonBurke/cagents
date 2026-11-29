@@ -144,6 +144,9 @@ JOBS = (
               syntax=(("bash", "packaging/appimage/AppRun"),)),
         Suite("macOS installer publication", "tests/installer_macos.py", sources=("install-macos.sh",),
               syntax=(("sh", "install-macos.sh"),)),
+        Suite("macOS disk image", "tests/macos_disk_image.py",
+              sources=("scripts/package-macos", "packaging/macos/first-launch", "packaging/macos/launcher.c"),
+              syntax=(("sh", "scripts/package-macos"), ("sh", "packaging/macos/first-launch"))),
         Suite("hosted identity record", "tests/qualify_hosted_identity.py",
               sources=("scripts/qualify-hosted-identity.py",)),
         Suite("pinned sherpa-onnx libraries", "tests/sherpa_onnx_libs.py", sources=("scripts/sherpa-onnx-libs",)),
@@ -285,7 +288,7 @@ SHELL_SYNTAX = (("sh", "scripts/run-development"), ("sh", "scripts/refuse-compil
                 ("sh", "scripts/package-portable-linux"),
                 ("sh", "scripts/check-macos"), ("sh", "scripts/darwin-cc"), ("sh", "scripts/darwin-ar"),
                 # The macOS packaging runs only on a Mac.
-                ("sh", "scripts/package-macos"), ("sh", "packaging/macos/smoke"),
+                ("sh", "packaging/macos/smoke"),
                 ("bash", "packaging/macos/make-icns"))
 
 # Run as `python3 -I -B -c SHARD FIXTURE INDEX COUNT VERBOSITY`: execute the fixture as
