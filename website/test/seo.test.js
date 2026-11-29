@@ -153,13 +153,16 @@ test("the platform and update answers name only the installers the release carri
 test("a feature page shows each listed screenshot in order, loading the first eagerly", (t) => {
   const screens = loadScreens(new URL("../", import.meta.url));
   const template = "<!--page-metadata--><main><!--feature-screenshots--><!--related-features--></main>";
-  const listed = features.chat.screenshots;
-  t.after(() => { features.chat.screenshots = listed; });
+  const { screenshots, captions } = features.chat;
+  t.after(() => Object.assign(features.chat, { screenshots, captions }));
   features.chat.screenshots = ["agents", "editor"];
+  features.chat.captions = { agents: "The chat" };
   const html = renderFeature(template, "chat", screens);
-  const images = [...html.matchAll(/<figure class="shot pane">[\s\S]*?<img src="\/src\/screens\/([a-z-]+)-dark\.webp"[^>]*(fetchpriority="high"|loading="lazy")/g)]
+  const images = [...html.matchAll(/<div class="shot pane">[\s\S]*?<img src="\/src\/screens\/([a-z-]+)-dark\.webp"[^>]*(fetchpriority="high"|loading="lazy")/g)]
     .map(([, name, loading]) => [name, loading]);
   assert.deepEqual(images, [["agents", 'fetchpriority="high"'], ["editor", 'loading="lazy"']]);
+  assert.match(html, /<div class="feature-shots"><figure class="feature-shot"><div class="shot pane">/);
+  assert.match(html, /<\/div><figcaption>The chat<\/figcaption><\/figure>/);
   features.chat.screenshots = ["accounts"];
-  assert.match(renderFeature(template, "chat", screens), /<figure class="shot pane portrait">/);
+  assert.match(renderFeature(template, "chat", screens), /<div class="shot pane portrait">/);
 });
