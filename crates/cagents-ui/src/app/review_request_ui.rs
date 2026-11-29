@@ -770,8 +770,11 @@ mod tests {
             app.repository_generations.insert(project, 1);
             app.complete_review_read_for_test(&[7]);
             let github = GitHubService::new("gh", Arc::new(failure));
+            // Fake auth failures must not pause other fixtures' GitHub polling.
             let (availability, binding) =
-                load_repository_github(&repository, &github, false, &cancellation);
+                crate::github::polling::with_scope("review-binding-replacement-fixture", || {
+                    load_repository_github(&repository, &github, false, &cancellation)
+                });
             assert!(availability.repository_key().is_none());
             match failure {
                 RefreshFailure::AuthProbe => {
