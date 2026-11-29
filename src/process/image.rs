@@ -68,13 +68,13 @@ pub(crate) fn command_line() -> Option<Vec<Vec<u8>>> {
 /// A path that executes exactly this process's image, valid while this value
 /// lives. Keep it until the spawn that uses it has returned: the kernel has
 /// then executed it.
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "ui"))]
 pub(crate) struct OwnImage {
     #[cfg(target_os = "macos")]
     path: PathBuf,
 }
 
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "ui"))]
 impl OwnImage {
     pub(crate) fn path(&self) -> &std::path::Path {
         #[cfg(target_os = "linux")]
@@ -84,7 +84,7 @@ impl OwnImage {
     }
 }
 
-#[cfg(all(feature = "host", target_os = "macos"))]
+#[cfg(all(any(feature = "host", feature = "ui"), target_os = "macos"))]
 impl Drop for OwnImage {
     fn drop(&mut self) {
         // A process already executing the clone keeps it mapped.
@@ -100,7 +100,7 @@ impl Drop for OwnImage {
 ///
 /// Refused on Darwin when the installed file was replaced before this
 /// process first pinned its image; [`pin_own_image`] early avoids that.
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "ui"))]
 pub(crate) fn own_image() -> io::Result<OwnImage> {
     #[cfg(target_os = "linux")]
     return Ok(OwnImage {});
@@ -111,7 +111,7 @@ pub(crate) fn own_image() -> io::Result<OwnImage> {
 /// Pins this process's image now, so [`own_image`] keeps working after the
 /// installed file is replaced. A long-lived process that starts copies of
 /// itself calls this once at startup. Linux needs no pin.
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", feature = "ui"))]
 pub fn pin_own_image() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     return Ok(());
@@ -279,10 +279,10 @@ mod darwin {
     pub(super) use image::mapped_identity;
     #[cfg(feature = "host")]
     pub(crate) use image::own_code_address;
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "ui"))]
     pub(super) use image::{clone_image, pinned_image};
 
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "ui"))]
     mod image {
         use std::{
             ffi::{CString, OsStr},

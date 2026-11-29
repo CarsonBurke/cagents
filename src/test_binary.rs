@@ -24,17 +24,17 @@ macro_rules! test_binary_setup {
             report
         };
 
-        // Test-support code paths that differ between a test binary and a
-        // daemon built with test support, as integration tests run it, ask.
+        // Give self-spawned helpers the same entry point as product binaries.
+        // Ordinary runs mark this binary as a test harness.
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         #[used]
         #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
         #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
-        static MARK_TEST_BINARY: extern "C" fn() = {
-            extern "C" fn mark() {
-                $crate::test_binary::mark_test_binary();
+        static SETUP_TEST_BINARY: extern "C" fn() = {
+            extern "C" fn setup() {
+                $crate::test_binary::setup_test_binary();
             }
-            mark
+            setup
         };
 
         // With many test threads the descriptor-heavy fixtures exhaust the
@@ -57,7 +57,15 @@ macro_rules! test_binary_setup {
 static TEST_BINARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn mark_test_binary() {
+pub fn setup_test_binary() {
+    #[cfg(any(feature = "host", feature = "ui"))]
+    if let Some(code) = crate::file_read::hook() {
+        std::process::exit(if code == std::process::ExitCode::SUCCESS {
+            0
+        } else {
+            1
+        });
+    }
     TEST_BINARY.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 

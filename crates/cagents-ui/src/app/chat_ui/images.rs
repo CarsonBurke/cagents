@@ -278,22 +278,12 @@ fn decode_handle(
     Loaded::Ready(iced::widget::image::Handle::from_rgba(width, height, bytes))
 }
 fn read_file(path: impl AsRef<Path>) -> Option<Vec<u8>> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    // A provider can supply arbitrary paths, including FIFOs. Nonblocking open
-    // followed by descriptor metadata rejects special files without waiting.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > chat::MAX_INLINE_IMAGE_BYTES as u64 {
+    let file = crate::file_read::Reader::open_nonblocking(path.as_ref()).ok()?;
+    if !file.info.regular || file.info.bytes > chat::MAX_INLINE_IMAGE_BYTES as u64 {
         return None;
     }
-    let mut bytes = Vec::new();
-    file.take(chat::MAX_INLINE_IMAGE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
+    let bytes = file
+        .read_up_to(chat::MAX_INLINE_IMAGE_BYTES as u64 + 1)
         .ok()?;
     (bytes.len() <= chat::MAX_INLINE_IMAGE_BYTES).then_some(bytes)
 }
@@ -312,15 +302,12 @@ where
             .to_file_path()
             .map_err(|_| "The image link does not name a local file".to_owned())?;
         tokio::task::spawn_blocking(move || {
-            use std::os::unix::fs::OpenOptionsExt;
             let checked = || -> std::io::Result<()> {
-                let file = std::fs::OpenOptions::new().read(true)
-                    .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(&path)?;
-                let metadata = file.metadata()?;
-                if !metadata.is_file() {
+                let file = crate::file_read::Reader::open_nonblocking(&path)?;
+                if !file.info.regular {
                     return Err(std::io::Error::other("the image is not a regular file"));
                 }
-                if metadata.len() > chat::MAX_INLINE_IMAGE_BYTES as u64 {
+                if file.info.bytes > chat::MAX_INLINE_IMAGE_BYTES as u64 {
                     return Err(std::io::Error::other("the image exceeds the preview file limit"));
                 }
                 Ok(())

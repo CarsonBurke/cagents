@@ -54,6 +54,8 @@ pub mod diagnostics;
 #[cfg(feature = "ui")]
 pub mod document_link;
 #[cfg(any(feature = "ui", feature = "host"))]
+pub mod file_read;
+#[cfg(any(feature = "ui", feature = "host"))]
 #[doc(hidden)]
 pub mod file_url;
 #[doc(hidden)]
