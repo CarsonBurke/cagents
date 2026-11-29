@@ -665,7 +665,9 @@ impl ProcessCensus {
         // foreign process cannot join the terminal's session or become a
         // descendant of its younger leader. Reuse that classification across
         // matching roster entries and still read the daemon for exclusion.
-        if entry.pid == daemon || self.roster.entry(entry.pid) != Some(&entry) {
+        // proc_fill_cache can emit inode 1 when it cannot instantiate a
+        // directory entry. A repeated placeholder never establishes identity.
+        if entry.inode <= 1 || entry.pid == daemon || self.roster.entry(entry.pid) != Some(&entry) {
             return None;
         }
         let index = self
@@ -1185,6 +1187,13 @@ fn process_family(
     let excluded = daemon_subtree(daemon, processes);
     let mut children: HashMap<libc::pid_t, Vec<&CloseProcess>> = HashMap::new();
     for process in processes {
+        #[cfg(target_os = "linux")]
+        if process.start < root.start && process.session != root.session {
+            // An older foreign row may retain a parent PID from the last
+            // census. Even if that PID now names a terminal job, the older
+            // process cannot descend from this terminal.
+            continue;
+        }
         children.entry(process.parent).or_default().push(process);
     }
     let mut family: Vec<_> = frozen
@@ -1303,14 +1312,23 @@ mod tests {
     fn family_census_retry_reads_only_rows_that_can_have_changed_its_scope() {
         let root = roster_row(10, 10, 100);
         let daemon = 25;
-        let pids = [10, 20, 21, 22, 23, 24, daemon, 26, 27];
+        let pids = [10, 20, 21, 22, 23, 24, daemon, 26, 27, 28];
+        let roster = |started_before| {
+            let mut roster = test_roster(started_before, pids);
+            roster.entries.last_mut().unwrap().inode = 1;
+            roster
+        };
         let mut detached = roster_row(24, 24, 102);
         detached.parent = root.pid;
+        let mut older = roster_row(20, 20, 90);
+        // The older outsider's previous parent PID now belongs to a job
+        // in the terminal. Reusing the old row must not attach it to that job.
+        older.parent = 21;
         let previous = ProcessCensus {
-            roster: test_roster(110, pids),
+            roster: roster(110),
             processes: vec![
                 root.clone(),
-                roster_row(20, 20, 90),
+                older,
                 roster_row(21, 21, 90),
                 roster_row(22, 10, 101),
                 roster_row(23, 23, root.start),
@@ -1318,9 +1336,11 @@ mod tests {
                 roster_row(daemon, daemon, 80),
                 // PID 26 was enumerated but its previous stat was missing.
                 roster_row(27, 27, 90),
+                // PID 28 was listed without a reliable proc-directory inode.
+                roster_row(28, 28, 90),
             ],
         };
-        let mut current = test_roster(120, pids);
+        let mut current = roster(120);
         current
             .entries
             .iter_mut()
@@ -1350,9 +1370,9 @@ mod tests {
             },
         )
         .unwrap();
-        // The old foreign rows for 20 and 27 skip stat. These seven still
-        // need it, including the recycled PID and the previous stat gap.
-        assert_eq!(reads, [26, daemon, 24, 23, 22, 21, 10]);
+        // The old foreign rows for 20 and 27 skip stat. A recycled PID,
+        // a previous stat gap or a placeholder still needs a fresh read.
+        assert_eq!(reads, [28, 26, daemon, 24, 23, 22, 21, 10]);
         let family = process_family(&root, &rows, &[], daemon);
         assert!(family.contains(&replacement));
         assert!(family.contains(&detached));
@@ -1581,7 +1601,8 @@ mod tests {
         ] {
             let mut passes = 0;
             let deadline = Instant::now() + Duration::from_secs(1);
-            let result = FrozenFamily::capture_with(&root, deadline, |_, _| {
+            let result = FrozenFamily::capture_with(&root, deadline, |_, previous| {
+                assert_eq!(previous.is_some(), passes != 0);
                 passes += 1;
                 Ok(ProcessCensus {
                     processes: vec![root.process.clone()],
