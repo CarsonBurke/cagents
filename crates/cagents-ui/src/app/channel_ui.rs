@@ -516,7 +516,8 @@ pub struct State {
     /// Whether a complete model or a worktree listing arrived since this
     /// window last moved its strip-only panes into channels.
     pub(in crate::app) strip_adoption_pending: bool,
-    pub(in crate::app) pending_worktree_owners: Option<u64>,
+    pub(in crate::app) pending_worktree_owners: Option<worktree_ui::PassiveOwnerRead>,
+    pub(super) superseded_worktree_owners: Option<u64>,
     pub(super) queued_worktree_owners: Option<worktree_ui::PassiveOwnerSelection>,
     /// Projects of worktrees already retired when the window loaded. Their
     /// rows are gone, but older window-only panes can still be filed there.

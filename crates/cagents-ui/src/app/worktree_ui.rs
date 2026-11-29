@@ -140,6 +140,13 @@ pub struct PassiveWorktreeOwners {
     aliases: Option<HashMap<PathBuf, Option<PathBuf>>>,
 }
 
+#[derive(Debug)]
+pub(in crate::app) struct PassiveOwnerRead {
+    request: u64,
+    paths: Arc<HashSet<PathBuf>>,
+    cancellation: CancellationToken,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PassiveOwnerSelection {
     project: ProjectId,
@@ -1085,11 +1092,26 @@ impl Cagents {
             view_generation: self.workspace_view_generation,
             model: self.workspace_model.identity,
         };
-        if self.channel_ui.pending_worktree_owners.is_some() {
-            self.channel_ui.queued_worktree_owners = Some(selection);
-            return Task::none();
+        self.request_passive_owner_read(selection)
+    }
+
+    fn request_passive_owner_read(&mut self, selection: PassiveOwnerSelection) -> Task<Message> {
+        self.refresh_known_worktree_roots();
+        let paths = self.passive_ownership_paths(Some(&selection.active));
+        if let Some(pending) = &self.channel_ui.pending_worktree_owners {
+            if self.channel_ui.superseded_worktree_owners.is_some()
+                || pending.paths.is_subset(&paths)
+            {
+                self.channel_ui.queued_worktree_owners = Some(selection);
+                return Task::none();
+            }
+            // The old read may be blocked in canonicalize for a path this
+            // selection no longer needs. Allow one obsolete read to drain.
+            pending.cancellation.cancel();
+            self.channel_ui.superseded_worktree_owners = Some(pending.request);
         }
-        self.start_passive_owner_read(Some(selection))
+        self.channel_ui.queued_worktree_owners = None;
+        self.spawn_passive_owner_read(Some(selection), paths)
     }
 
     fn start_passive_owner_read(
@@ -1097,31 +1119,48 @@ impl Cagents {
         selection: Option<PassiveOwnerSelection>,
     ) -> Task<Message> {
         self.refresh_known_worktree_roots();
-        let paths =
-            self.passive_ownership_paths(selection.as_ref().map(|scope| scope.active.as_path()));
+        let active = selection.as_ref().map(|scope| scope.active.as_path());
+        let paths = self.passive_ownership_paths(active);
+        self.spawn_passive_owner_read(selection, paths)
+    }
+
+    fn spawn_passive_owner_read(
+        &mut self,
+        selection: Option<PassiveOwnerSelection>,
+        paths: HashSet<PathBuf>,
+    ) -> Task<Message> {
         let request = crate::revision::next_revision();
-        self.channel_ui.pending_worktree_owners = Some(request);
+        let paths = Arc::new(paths);
+        let cancellation = CancellationToken::new();
+        self.channel_ui.pending_worktree_owners = Some(PassiveOwnerRead {
+            request,
+            paths: Arc::clone(&paths),
+            cancellation: cancellation.clone(),
+        });
         let model = self.workspace_model.identity;
         let repository_load_sequence = self.repository_load_sequence;
         let owners_revision = crate::revision::Revisioned::revision(&self.worktree_owners);
         cosmic::task::future(async move {
             let aliases = tokio::task::spawn_blocking(move || {
-                paths
-                    .into_iter()
-                    .map(|path| {
-                        let alias = path.canonicalize().ok();
-                        (path, alias)
-                    })
-                    .collect()
+                let mut aliases = HashMap::with_capacity(paths.len());
+                for path in paths.iter() {
+                    if cancellation.is_cancelled() {
+                        return None;
+                    }
+                    aliases.insert(path.clone(), path.canonicalize().ok());
+                }
+                Some(aliases)
             })
-            .await;
+            .await
+            .ok()
+            .flatten();
             Message::PassiveWorktreeOwners(Box::new(PassiveWorktreeOwners {
                 request,
                 selection,
                 model,
                 repository_load_sequence,
                 owners_revision,
-                aliases: aliases.ok(),
+                aliases,
             }))
         })
     }
@@ -1140,12 +1179,27 @@ impl Cagents {
     }
 
     pub(super) fn apply_passive_owners(&mut self, read: PassiveWorktreeOwners) -> Task<Message> {
-        if self.channel_ui.pending_worktree_owners != Some(read.request) {
+        if self.channel_ui.superseded_worktree_owners == Some(read.request) {
+            self.channel_ui.superseded_worktree_owners = None;
+            return if let Some(mut queued) = self.channel_ui.queued_worktree_owners.take()
+                && let Some(generation) = self.current_passive_selection(&queued)
+            {
+                queued.repository_generation = generation;
+                self.request_passive_owner_read(queued)
+            } else {
+                Task::none()
+            };
+        }
+        if self
+            .channel_ui
+            .pending_worktree_owners
+            .as_ref()
+            .is_none_or(|pending| pending.request != read.request)
+        {
             return Task::none();
         }
         self.channel_ui.pending_worktree_owners = None;
-        // Keep one physical census in flight. Repeated reloads replace a
-        // queued selection while the worker finishes its current read.
+        // A completed read frees space for the latest queued selection.
         if let Some(mut queued) = self.channel_ui.queued_worktree_owners.take()
             && let Some(generation) = self.current_passive_selection(&queued)
         {
@@ -3029,20 +3083,28 @@ mod tests {
     }
 
     #[cfg(unix)]
+    async fn passive_owner_result(task: Task<Message>) -> Message {
+        use iced::futures::StreamExt;
+        let mut stream = iced::runtime::task::into_stream(task).unwrap();
+        match stream.next().await {
+            Some(iced::runtime::Action::Output(cosmic::Action::App(
+                message @ Message::PassiveWorktreeOwners(_),
+            ))) => message,
+            _ => panic!("the passive worktree owner read did not complete"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn pending_owner_request(app: &Cagents) -> Option<u64> {
+        app.channel_ui
+            .pending_worktree_owners
+            .as_ref()
+            .map(|read| read.request)
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_passive_owner_read_reconciles_aliases_and_cannot_replace_a_new_selection() {
-        use iced::futures::StreamExt;
-
-        async fn result(task: Task<Message>) -> Message {
-            let mut stream = iced::runtime::task::into_stream(task).unwrap();
-            match stream.next().await {
-                Some(iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::PassiveWorktreeOwners(_),
-                ))) => message,
-                _ => panic!("the passive worktree owner read did not complete"),
-            }
-        }
-
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap().join("repo");
         let nested = root.join("linked");
@@ -3075,7 +3137,7 @@ mod tests {
         app.channel_ui.strip_adoption_pending = true;
         app.adopt_strip_cards();
         assert!(app.channel_ui.strip_adoption_pending);
-        let completion = result(read).await;
+        let completion = passive_owner_result(read).await;
         drop(app.update(completion));
         assert_eq!(app.worktree_owners[&shell.id], nested);
         assert_eq!(app.card_state(shell.id).unwrap().kind, shell.kind);
@@ -3083,26 +3145,26 @@ mod tests {
 
         let read = app.read_passive_owners(project, 1, root);
         drop(app.select_worktree(nested.clone(), false));
-        let completion = result(read).await;
+        let completion = passive_owner_result(read).await;
         drop(app.update(completion));
         assert_eq!(app.active_workspace.as_ref(), Some(&nested));
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![shell.id]);
 
         let read = app.read_passive_owners(project, 1, nested.clone());
-        let first = app.channel_ui.pending_worktree_owners;
+        let first = pending_owner_request(&app);
         for generation in [2, 3] {
             app.repository_generations.insert(project, generation);
             let reload = app.read_passive_owners(project, generation, nested.clone());
             assert!(iced::runtime::task::into_stream(reload).is_none());
-            assert_eq!(app.channel_ui.pending_worktree_owners, first);
+            assert_eq!(pending_owner_request(&app), first);
         }
-        let Message::PassiveWorktreeOwners(read) = result(read).await else {
+        let Message::PassiveWorktreeOwners(read) = passive_owner_result(read).await else {
             unreachable!();
         };
         let next = app.apply_passive_owners(*read);
-        assert_ne!(app.channel_ui.pending_worktree_owners, first);
+        assert_ne!(pending_owner_request(&app), first);
         assert!(app.channel_ui.queued_worktree_owners.is_none());
-        let Message::PassiveWorktreeOwners(latest) = result(next).await else {
+        let Message::PassiveWorktreeOwners(latest) = passive_owner_result(next).await else {
             unreachable!();
         };
         assert_eq!(latest.selection.as_ref().unwrap().repository_generation, 3);
@@ -3136,7 +3198,7 @@ mod tests {
         app.workspace_model.identity = uuid::Uuid::new_v4();
         let read = app.read_passive_owners(project, 3, nested.clone());
         app.channel_ui.strip_adoption_pending = true;
-        let Message::PassiveWorktreeOwners(stale) = result(read).await else {
+        let Message::PassiveWorktreeOwners(stale) = passive_owner_result(read).await else {
             unreachable!();
         };
         drop(app.select_channel(selected));
@@ -3152,7 +3214,7 @@ mod tests {
                 .iter()
                 .all(|channel| channel.cards.is_empty())
         );
-        drop(app.update(result(adoption).await));
+        drop(app.update(passive_owner_result(adoption).await));
         assert_eq!(app.durable.active_channel, Some(selected));
         assert_eq!(app.worktree_owners[&shell.id], next_checkout);
         let adopted = app
@@ -3167,16 +3229,70 @@ mod tests {
         drop(app.select_worktree(nested.clone(), false));
         let read = app.read_passive_owners(project, 4, nested);
         app.channel_ui.strip_adoption_pending = true;
-        let Message::PassiveWorktreeOwners(mut failed) = result(read).await else {
+        let Message::PassiveWorktreeOwners(mut failed) = passive_owner_result(read).await else {
             unreachable!();
         };
         failed.aliases = None;
         let adoption = app.apply_passive_owners(*failed);
         assert!(app.channel_ui.pending_worktree_owners.is_some());
         assert!(app.channel_ui.strip_adoption_pending);
-        drop(app.update(result(adoption).await));
+        drop(app.update(passive_owner_result(adoption).await));
         assert!(app.channel_ui.pending_worktree_owners.is_none());
         assert!(!app.channel_ui.strip_adoption_pending);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reload_can_finish_while_an_obsolete_owner_read_is_still_pending() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let first = terminal(directory.path().join("first").to_str().unwrap());
+        let second = terminal(directory.path().join("second").to_str().unwrap());
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        Arc::make_mut(&mut app.durable).cards = vec![first, second.clone()].into();
+        register_worktrees(&mut app, &[root.to_str().unwrap()]);
+        let project = app.sidebar_model.projects[0].id;
+        drop(app.select_worktree(root.clone(), false));
+        app.repository_generations.insert(project, 1);
+        let obsolete = app.read_passive_owners(project, 1, root.clone());
+        let old_request = pending_owner_request(&app);
+
+        Arc::make_mut(&mut app.durable).cards = vec![second].into();
+        app.repository_generations.insert(project, 2);
+        let replacement = app.read_passive_owners(project, 2, root.clone());
+        assert_eq!(app.channel_ui.superseded_worktree_owners, old_request);
+        let replacement_request = pending_owner_request(&app);
+        assert_ne!(replacement_request, old_request);
+
+        Arc::make_mut(&mut app.durable).cards = Vec::new().into();
+        app.repository_generations.insert(project, 3);
+        let queued = app.read_passive_owners(project, 3, root.clone());
+        assert!(iced::runtime::task::into_stream(queued).is_none());
+        assert_eq!(pending_owner_request(&app), replacement_request);
+
+        let Message::PassiveWorktreeOwners(replacement) = passive_owner_result(replacement).await
+        else {
+            unreachable!();
+        };
+        let latest = app.apply_passive_owners(*replacement);
+        let Message::PassiveWorktreeOwners(latest) = passive_owner_result(latest).await else {
+            unreachable!();
+        };
+        assert_eq!(latest.selection.as_ref().unwrap().repository_generation, 3);
+        drop(app.apply_passive_owners(*latest));
+        assert!(pending_owner_request(&app).is_none());
+        assert_eq!(app.active_workspace.as_ref(), Some(&root));
+        assert!(app.worktree_owners.is_empty());
+        assert_eq!(app.channel_ui.superseded_worktree_owners, old_request);
+
+        let Message::PassiveWorktreeOwners(obsolete) = passive_owner_result(obsolete).await else {
+            unreachable!();
+        };
+        assert!(obsolete.aliases.is_none());
+        drop(app.apply_passive_owners(*obsolete));
+        assert!(app.channel_ui.superseded_worktree_owners.is_none());
+        assert!(app.worktree_owners.is_empty());
     }
 
     /// A root is resolved once, when it becomes known. One that did not
