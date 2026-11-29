@@ -1,6 +1,6 @@
 //! Finish the update accepted by the replacement daemon in the user's launch context.
 use super::{
-    floor::{RecordedWork, WorkRestore},
+    floor::{RecordedWork, WorkRestore, interrupted_turns_report},
     *,
 };
 use crate::{
@@ -563,9 +563,36 @@ fn settle_accepted_job(
     } else {
         UpdatePhase::Failed
     };
+    append_interruption_report(&mut job, JOB_STATE_LIMIT as usize)?;
     write_job(state, &job)?;
     retention::remember_success(state, &job.id, &job.phase);
     result.map(drop)
+}
+
+fn append_interruption_report(job: &mut UpdateJob, limit: usize) -> Result<(), UpdateError> {
+    let labels = job
+        .in_flight
+        .iter()
+        .filter(|outcome| outcome.fate == in_flight::Fate::Interrupted)
+        .map(|outcome| outcome.label.as_str());
+    let report = interrupted_turns_report(labels.clone());
+    if report.is_empty() {
+        return Ok(());
+    }
+    // The same labels are already in the durable outcomes. Keep the status
+    // readable when a textual copy would exceed its encoded read limit.
+    let remaining = limit.saturating_sub(serde_json::to_vec(job)?.len() + 1);
+    let encoded_text_bytes =
+        |message: &str| serde_json::to_vec(message).map(|bytes| bytes.len() - 2);
+    if encoded_text_bytes(&report)? <= remaining {
+        job.message.push_str(&report);
+    } else {
+        let summary = format!("\nCurrent turns interrupted: {}\n", labels.count());
+        if encoded_text_bytes(&summary)? <= remaining {
+            job.message.push_str(&summary);
+        }
+    }
+    Ok(())
 }
 
 fn finish_windows(
@@ -827,6 +854,43 @@ mod tests {
     }
 
     #[test]
+    fn interruption_text_respects_the_encoded_job_limit() {
+        let state = tempfile::tempdir().unwrap();
+        let worker = Process::read(std::process::id() as i32).unwrap();
+        let (mut job, approved) = saved_handoff(state.path(), worker);
+        let mut record = worker_observation(
+            &conversation(&approved.source),
+            None,
+            in_flight::Fate::Interrupted,
+        );
+        record.outcome.label = "Quoted \"conversation\"\n".repeat(4);
+        job.in_flight.push(record.outcome);
+        job.phase = UpdatePhase::Complete;
+        let base = job.message.clone();
+        let base_size = serde_json::to_vec(&job).unwrap().len() + 1;
+        let detail = interrupted_turns_report([job.in_flight[0].label.as_str()].into_iter());
+        let encoded_limit = base_size + serde_json::to_vec(&detail).unwrap().len() - 2;
+
+        append_interruption_report(&mut job, encoded_limit - 1).unwrap();
+        assert_eq!(
+            job.message,
+            format!("{base}\nCurrent turns interrupted: 1\n")
+        );
+        assert_eq!(
+            job.in_flight[0].label,
+            "Quoted \"conversation\"\n".repeat(4)
+        );
+
+        job.message.clone_from(&base);
+        append_interruption_report(&mut job, base_size).unwrap();
+        assert_eq!(job.message, base);
+
+        append_interruption_report(&mut job, encoded_limit).unwrap();
+        assert_eq!(job.message, format!("{base}{detail}"));
+        assert_eq!(serde_json::to_vec(&job).unwrap().len() + 1, encoded_limit);
+    }
+
+    #[test]
     fn a_finisher_completed_ready_job_reports_a_verified_restart_and_never_reopens_again() {
         use in_flight::Fate;
         let state = tempfile::tempdir().unwrap();
@@ -837,11 +901,15 @@ mod tests {
         let retained = Handoff::read(state.path(), &job).unwrap().unwrap();
         approved.accepted = None;
         let chat = conversation(&approved.source);
-        let work = [worker_observation(
-            &chat,
-            Some(impact::Disposition::Resumes),
-            Fate::Unknown,
-        )];
+        let mut interrupted =
+            worker_observation(&conversation(&approved.source), None, Fate::Interrupted);
+        interrupted.outcome.label = "Interrupted conversation".into();
+        interrupted.outcome.resume_point = None;
+        interrupted.outcome.resume_unverified = true;
+        let work = [
+            worker_observation(&chat, Some(impact::Disposition::Resumes), Fate::Unknown),
+            interrupted,
+        ];
         settle_accepted_job(state.path(), job, &approved, retained, &work, |job, _| {
             record_restored_work(
                 job,
@@ -861,8 +929,13 @@ mod tests {
         .unwrap();
         let settled = read_job(state.path()).unwrap().unwrap();
         assert_eq!(settled.phase, UpdatePhase::Complete);
+        assert_eq!(
+            settled.message,
+            "Update installed; saved windows reopened\nCurrent turns interrupted:\n  Interrupted conversation\n"
+        );
         assert_eq!(settled.in_flight[0].fate, Fate::Restarted);
         assert!(settled.in_flight[0].resumable());
+        assert!(!settled.in_flight[1].resumable());
         assert!(!pending(state.path(), &settled).unwrap());
         assert!(Handoff::read(state.path(), &settled).unwrap().is_none());
     }
@@ -1141,6 +1214,10 @@ mod tests {
         assert!(result.is_err());
         let settled = read_job(state.path()).unwrap().unwrap();
         assert_eq!(settled.phase, UpdatePhase::Failed);
+        assert_eq!(
+            settled.message,
+            "A window failed to reopen\nCurrent turns interrupted:\n  Reviewed label\n"
+        );
         assert_eq!(
             settled
                 .in_flight

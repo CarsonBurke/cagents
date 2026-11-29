@@ -823,51 +823,15 @@ pub(super) fn reopen(
     })
 }
 
-/// A history projection omits ownership details that can distinguish two
-/// update epochs of the same chat. Recheck the mounted reader's exact origin
-/// against the durable floor before using such a projection to start work.
 fn floor_resume_source<'a>(
     host: &SharedHost,
     floor: Option<&'a floor::Ledger>,
     source: &'a Session,
 ) -> Result<Option<&'a Session>, String> {
-    let Some((floor, saved)) =
-        floor.and_then(|floor| floor.resume_source(source).map(|saved| (floor, saved)))
-    else {
-        return Ok(None);
-    };
-    if !floor.history_replacement(saved, source)
-        || floor
-            .records
-            .iter()
-            .any(|record| record.chats.contains(saved) && record.aliases.contains(source))
-    {
-        return Ok(Some(saved));
-    }
-    let mounted = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .chats
-            .get(&source.id)
-            .filter(|record| record.handle.is_read_only_history() && record.session == *source)
-            .and_then(|_| state.upgrade_chats.get(&source.id)?.first())
-            .map(|entry| entry.source.clone())
-    };
-    let mut matches = floor
-        .records
-        .iter()
-        .flat_map(|record| &record.chats)
-        .filter(|saved| saved.id == source.id && floor.history_replacement(saved, source));
-    if let Some(mounted) = mounted {
-        return matches
-            .find(|saved| **saved == mounted)
-            .map(Some)
-            .ok_or_else(|| "The saved source of this paused history has changed".into());
-    }
-    if matches.any(|other| other != saved) {
-        return Err("More than one stopped update source matches this paused history".into());
-    }
-    Ok(Some(saved))
+    floor.map_or(Ok(None), |ledger| {
+        super::super::chat::floor_history::resume_source(host, ledger, source)
+            .map_err(str::to_owned)
+    })
 }
 
 fn will_reopen_codex_terminal(source: &Session) -> Result<bool, String> {

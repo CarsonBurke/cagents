@@ -820,6 +820,20 @@ fn recovery_not_confirmed(item: &mut super::floor_display::StopItem) {
     .into();
 }
 
+pub(super) fn interrupted_turns_report<'a>(labels: impl Iterator<Item = &'a str>) -> String {
+    let mut labels = labels.peekable();
+    if labels.peek().is_none() {
+        return String::new();
+    }
+    let mut report = String::from("\nCurrent turns interrupted:\n");
+    for label in labels {
+        report.push_str("  ");
+        report.push_str(label);
+        report.push('\n');
+    }
+    report
+}
+
 fn background_recovery(tasks: u64) -> String {
     match tasks {
         0 => String::new(),
@@ -1857,13 +1871,8 @@ impl Survivors {
         if turns.is_empty() && self.unconfirmed_interrupts.is_empty() {
             return String::new();
         }
-        let mut report = String::new();
-        if !turns.is_empty() {
-            report.push_str("\nCurrent turns interrupted:\n");
-        }
-        for (_, turn) in &turns {
-            report.push_str(&format!("  {}\n", turn.label));
-        }
+        let mut report =
+            interrupted_turns_report(turns.iter().map(|(_, turn)| turn.label.as_str()));
         for ((_, id), turn) in &self.interrupted {
             if self.late_turns.contains(id) {
                 report.push_str(&format!(
