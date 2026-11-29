@@ -8815,7 +8815,15 @@ impl Runtime {
             } else {
                 "Thinking".to_owned()
             };
-            let name = format!("Reasoning: {label}");
+            // Open or closed, the row's name says what the thought is about.
+            let topic = preview.filter(|_| has_text).map(|preview| {
+                if finished {
+                    &preview.first
+                } else {
+                    &preview.latest
+                }
+            });
+            let name = format!("Reasoning: {}", topic.unwrap_or(&label));
             let header = disclosure::row(
                 label,
                 name,

@@ -240,11 +240,15 @@ impl Capture {
     }
 
     /// Marks `id` a progress note, leaving its text out of the reply. As
-    /// many notes are remembered as messages are kept.
+    /// many notes are remembered as messages are kept; past that, what a
+    /// note streams later may reach the reply, which then says it is not
+    /// exactly what the agent answered.
     fn mark_commentary(&mut self, id: &str) {
         self.remove(id);
         if self.commentary.len() < 1024 && id.len() <= 1024 {
             self.commentary.insert(id.to_owned());
+        } else if !self.commentary.contains(id) {
+            self.truncated = true;
         }
     }
 
