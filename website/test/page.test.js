@@ -12,8 +12,12 @@ const screens = loadScreens(root);
 const source = readFileSync(new URL("index.html", root), "utf8");
 // The page as built when GitHub can't be reached, and once every download is released.
 const page = renderDownloads(renderPage(source, { screens }), { release: null });
+const releaseTag = "v0.2.5";
 const released = renderDownloads(renderPage(source, { screens }), {
-  release: { assets: Object.values(PLATFORMS).map(({ asset }) => ({ name: asset })) },
+  release: {
+    tag_name: releaseTag,
+    assets: Object.values(PLATFORMS).map(({ asset }) => ({ name: asset })),
+  },
 });
 
 test("every screenshot has both formats in every theme it lists, at a sensible weight", () => {
@@ -75,7 +79,7 @@ test("in-page links and repository links lead somewhere", () => {
   }
 });
 
-test("install actions lead to the installation guide, never to a command", () => {
+test("install actions lead to project guides or release downloads", () => {
   const guide = "https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md";
   for (const html of [page, released]) {
     const installs = [...html.matchAll(/<a class="button primary[^"]*"(?: data-for="([^"]+)")? href="([^"]+)"/g)];
@@ -83,7 +87,7 @@ test("install actions lead to the installation guide, never to a command", () =>
     assert.ok(generic.length >= 3, "the navigation, hero and closing band each offer Install");
     for (const [, , href] of generic) assert.equal(href, guide);
     for (const [, , href] of installs) {
-      assert.match(href, /^(?:https:\/\/github\.com\/CarsonBurke\/cagents\/(?:blob\/main\/(?:docs\/installation|mobile\/README)\.md|releases\/latest\/download\/)|#android$)/, href);
+      assert.match(href, /^(?:https:\/\/github\.com\/CarsonBurke\/cagents\/(?:blob\/main\/(?:docs\/installation|mobile\/README)\.md|releases\/download\/v\d+\.\d+\.\d+\/)|#android$)/, href);
     }
   }
   for (const platform of ["#install-with-the-verified-installer", "#install-on-apple-silicon-macos"]) {
@@ -184,11 +188,10 @@ test("the stylesheet's light-capture switch matches the markup", () => {
 });
 
 test("download links fall back to guides until the files are released", () => {
-  const assets = /releases\/latest\/download\//;
-  assert.doesNotMatch(page, assets, "an unreleased file would be a dead link");
+  assert.doesNotMatch(page, /releases\/(?:latest\/)?download\//, "an unreleased file would be a dead link");
   assert.ok(page.includes(`href="${PLATFORMS.android.fallback}"`));
   for (const { asset } of Object.values(PLATFORMS)) {
-    assert.ok(released.includes(`href="https://github.com/CarsonBurke/cagents/releases/latest/download/${asset}"`), asset);
+    assert.ok(released.includes(`href="https://github.com/CarsonBurke/cagents/releases/download/${releaseTag}/${asset}"`), asset);
   }
   for (const html of [page, released]) {
     assert.doesNotMatch(html, /%%|<!--(?:platform-script|qr:)/, "every download placeholder is filled");

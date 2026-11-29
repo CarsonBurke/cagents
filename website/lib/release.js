@@ -1,6 +1,5 @@
-// Download links, decided when the site builds. Each platform links straight to
-// its release asset only when the latest release has it; otherwise it falls
-// back to the guide for that platform, so the page never ships a dead link.
+// Download links, decided when the site builds. Each platform links to the
+// release that had its asset at build time, or to the guide for that platform.
 const repository = "https://github.com/CarsonBurke/cagents";
 const guide = `${repository}/blob/main/docs/installation.md`;
 
@@ -23,16 +22,27 @@ export const PLATFORMS = {
 
 export const INSTALL_GUIDE = guide;
 
+function releaseTag(release) {
+  const tag = release?.tag_name;
+  // The release publisher uses stable vMAJOR.MINOR.PATCH tags.
+  return typeof tag === "string" && /^v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}$/.test(tag)
+    ? tag
+    : null;
+}
+
 // { linux: { href, direct }, mac: …, android: … } for a release from the
 // GitHub API, or for null when the release could not be read.
 export function downloadLinks(release) {
+  const tag = releaseTag(release);
   const names = new Set(
-    (release?.assets ?? []).filter((asset) => (asset?.state ?? "uploaded") === "uploaded").map((asset) => asset?.name),
+    (Array.isArray(release?.assets) ? release.assets : [])
+      .filter((asset) => (asset?.state ?? "uploaded") === "uploaded")
+      .map((asset) => asset?.name),
   );
   return Object.fromEntries(
     Object.entries(PLATFORMS).map(([platform, { asset, fallback }]) => {
-      const direct = names.has(asset);
-      const href = direct ? `${repository}/releases/latest/download/${asset}` : fallback;
+      const direct = tag !== null && names.has(asset);
+      const href = direct ? `${repository}/releases/download/${tag}/${asset}` : fallback;
       return [platform, { href, direct }];
     }),
   );
@@ -61,6 +71,7 @@ export async function fetchLatestRelease({
     if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
     const release = await response.json();
     if (!Array.isArray(release?.assets)) throw new Error("the release lists no assets");
+    if (releaseTag(release) === null) throw new Error("the release has no stable version tag");
     return release;
   } catch (error) {
     log(`cagents website: linking downloads to the install guide (${error.message})`);
