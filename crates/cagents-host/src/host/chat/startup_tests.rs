@@ -409,6 +409,7 @@ fn a_failed_codex_start_fences_its_terminal_and_cli_alias() {
         source.id,
         retained_actor::Startup {
             local: true,
+            owned_codex: None,
             source: source.clone(),
             requested: source.clone(),
             context: Arc::new(ExecutionContext::default()),

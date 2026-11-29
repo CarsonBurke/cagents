@@ -665,7 +665,7 @@ fi";
     );
     if original_forks {
         assert_eq!(
-            execution_end(&saved.source, &original.boot_id, Ok(Vec::new())),
+            execution_end(&saved.source, &original.boot_id, Ok(Vec::new()), None),
             ExecutionEnd::Unproved,
             "scoped evidence must never stand in for whole-tree cleanup"
         );

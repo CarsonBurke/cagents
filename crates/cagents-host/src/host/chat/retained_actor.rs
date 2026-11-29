@@ -19,9 +19,22 @@ pub(in crate::host) struct Startup {
     pub(super) context: Arc<chat::protocol::ExecutionContext>,
     /// A failed in-process startup needs teardown before any holder adoption.
     pub(super) local: bool,
+    /// Its transport launches a Codex app-server on the pane's own listener.
+    pub(super) owned_codex: Option<OwnedCodexStartup>,
     /// An initial named resume failed after installation. Only this exact
     /// attachment may finish its normal semantic close before a retry starts.
     pub(super) failed_close: Option<super::CloseTarget>,
+}
+
+#[derive(Clone)]
+pub(super) struct OwnedCodexStartup {
+    /// The thread lock in the effective account home selected at launch.
+    pub(super) writer_lock: Option<std::path::PathBuf>,
+}
+
+pub(super) struct ClosedStartup {
+    pub(super) startup: Startup,
+    pub(super) outcome: chat::protocol::LaunchOutcome,
 }
 
 impl Startup {
@@ -36,13 +49,22 @@ impl Startup {
     pub(super) fn matches(&self, source: &Session) -> bool {
         &self.source == source || &self.requested == source
     }
+
+    pub(super) fn same_launch(&self, other: &Self) -> bool {
+        self.source == other.source && Arc::ptr_eq(&self.context, &other.context)
+    }
 }
 
-pub(super) fn local_startup_conflicts(state: &HostState, source: &Session) -> bool {
+pub(super) fn local_startup_conflicts(
+    state: &HostState,
+    source: &Session,
+    retrying: Option<&Startup>,
+) -> bool {
     state.native_actor_startups.values().any(|pending| {
         pending.local
             && (pending.source.id == source.id
                 || same_conversation(&pending.source.launch, &source.launch))
+            && retrying.is_none_or(|retrying| !pending.same_launch(retrying))
     })
 }
 
@@ -1186,21 +1208,29 @@ pub(super) fn forget_startup(
 
 #[cfg(test)]
 pub(super) fn reconcile_startup(host: &SharedHost, source: &Session) -> Result<bool, String> {
-    reconcile_startup_for_start(host, source).map_err(|failure| failure.to_string())
+    reconcile_startup_for_start(host, source)
+        .map(|reconciled| !matches!(reconciled, ReconciledStartup::Absent))
+        .map_err(|failure| failure.to_string())
+}
+
+pub(super) enum ReconciledStartup {
+    Absent,
+    Released,
+    Retained(Box<Startup>),
 }
 
 pub(super) fn reconcile_startup_for_start(
     host: &SharedHost,
     source: &Session,
-) -> Result<bool, chat::protocol::SetupError> {
+) -> Result<ReconciledStartup, chat::protocol::SetupError> {
     if prepare_failed_start_for_start(host, source)?.is_some() {
-        return Ok(true);
+        return Ok(ReconciledStartup::Released);
     }
     use chat::protocol::SetupError;
     let (pending, _cleanup) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let Some(pending) = state.native_actor_startups.get(&source.id) else {
-            return Ok(false);
+            return Ok(ReconciledStartup::Absent);
         };
         if !pending.matches(source) {
             return Err(SetupError::Invalid(
@@ -1224,9 +1254,14 @@ pub(super) fn reconcile_startup_for_start(
             .map_err(|error| SetupError::Unavailable(error.message))?;
         (pending, cleanup)
     };
-    prove_startup_cleanup(&pending.context).map_err(SetupError::Unavailable)?;
+    let outcome = prove_startup_cleanup(&pending.context).map_err(SetupError::Unavailable)?;
+    if pending.owned_codex.is_some() && outcome == chat::protocol::LaunchOutcome::TeardownProved {
+        // The original receipt may already be consumed. Leave its proof
+        // available to Close until Retry actually publishes a replacement.
+        return Ok(ReconciledStartup::Retained(Box::new(pending)));
+    }
     forget_startup(host, &pending.source, &pending.context);
-    Ok(true)
+    Ok(ReconciledStartup::Released)
 }
 
 pub(in crate::host) fn has_local_startup(host: &SharedHost, id: TerminalId) -> bool {
@@ -1243,7 +1278,7 @@ pub(super) fn prove_local_startup_closed(
     host: &SharedHost,
     source: &Session,
     named: &Session,
-) -> Result<Option<Startup>, String> {
+) -> Result<Option<ClosedStartup>, String> {
     let pending = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1251,19 +1286,25 @@ pub(super) fn prove_local_startup_closed(
         .get(&source.id)
         .filter(|startup| startup.local)
         .cloned();
-    if let Some(pending) = &pending {
+    if let Some(pending) = pending {
         if !pending.matches(source) && !pending.matches(named) {
             return Err("The retained startup belongs to another exact descriptor".into());
         }
-        prove_startup_cleanup(&pending.context)?;
+        let outcome = prove_startup_cleanup(&pending.context)?;
+        return Ok(Some(ClosedStartup {
+            startup: pending,
+            outcome,
+        }));
     }
-    Ok(pending)
+    Ok(None)
 }
 
-fn prove_startup_cleanup(context: &chat::protocol::ExecutionContext) -> Result<(), String> {
+fn prove_startup_cleanup(
+    context: &chat::protocol::ExecutionContext,
+) -> Result<chat::protocol::LaunchOutcome, String> {
     match context.reconcile_cleanup()? {
-        chat::protocol::LaunchOutcome::NoProvider
-        | chat::protocol::LaunchOutcome::TeardownProved => Ok(()),
+        outcome @ (chat::protocol::LaunchOutcome::NoProvider
+        | chat::protocol::LaunchOutcome::TeardownProved) => Ok(outcome),
         chat::protocol::LaunchOutcome::Uncertain => Err(
             "The exact retained startup has not proved cleanup; no second provider was started"
                 .into(),
@@ -1384,6 +1425,7 @@ mod startup_retryability_tests {
                 requested: source.clone(),
                 context: context.clone(),
                 local: false,
+                owned_codex: None,
                 failed_close: None,
             },
         );
@@ -1417,7 +1459,10 @@ mod startup_retryability_tests {
             &context,
         ));
         host.lock().unwrap().chat_spawning.remove(&source.id);
-        assert!(reconcile_startup_for_start(&host, &source).unwrap());
+        assert!(matches!(
+            reconcile_startup_for_start(&host, &source).unwrap(),
+            ReconciledStartup::Released
+        ));
         assert!(host.lock().unwrap().native_actor_startups.is_empty());
         assert!(host.lock().unwrap().chats.is_empty());
     }
@@ -1444,7 +1489,10 @@ mod startup_retryability_tests {
             assert!(host.lock().unwrap().chats.is_empty());
         }
         cleanup.mode.store(2, Ordering::SeqCst);
-        assert!(reconcile_startup_for_start(&host, &source).unwrap());
+        assert!(matches!(
+            reconcile_startup_for_start(&host, &source).unwrap(),
+            ReconciledStartup::Released
+        ));
         assert_eq!(cleanup.calls.load(Ordering::SeqCst), 3);
         assert!(host.lock().unwrap().native_actor_startups.is_empty());
         assert_eq!(context.outcome(), LaunchOutcome::TeardownProved);

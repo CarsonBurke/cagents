@@ -1152,6 +1152,7 @@ fn a_claimed_allocation_or_paired_terminal_refuses_lost_close() {
                             source.id,
                             super::retained_actor::Startup {
                                 local: false,
+                                owned_codex: None,
                                 source: requested.clone(),
                                 requested,
                                 context: Arc::new(

@@ -151,6 +151,7 @@ fn pending_uninstalled_adoption_publishes_one_retained_authority_tuple() {
         id,
         retained_actor::Startup {
             local: false,
+            owned_codex: None,
             source: source.clone(),
             requested: source.clone(),
             context: context.clone(),
