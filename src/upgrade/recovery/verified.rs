@@ -345,11 +345,14 @@ pub(super) mod tests {
     }
 
     pub(super) fn private_root() -> tempfile::TempDir {
-        tempfile::Builder::new()
-            .prefix("cagents-recovery-proof-")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in("/var/tmp")
-            .unwrap()
+        crate::test_fixture::tempdir_with_prefix("proof-").unwrap()
+    }
+
+    #[test]
+    fn proof_fixture_uses_the_selected_temp_root() {
+        let fixture = private_root();
+        let selected = std::env::temp_dir().canonicalize().unwrap();
+        assert_eq!(fixture.path().parent(), Some(selected.as_path()));
     }
 
     pub(super) fn write_private(path: &Path, bytes: &[u8]) {

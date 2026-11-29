@@ -117,7 +117,7 @@ fn preparation_on_boot(root: &Path, boot_id: BootId) -> Preparation {
 #[cfg(target_os = "macos")]
 #[test]
 fn standby_retry_requires_the_original_ready_inode_even_with_identical_bytes() {
-    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let directory = crate::test_fixture::tempdir().unwrap();
     let mut preparation = preparation(directory.path());
     let bytes = checkpoint(&preparation, "Ready");
     let canonical = preparation.authority.checkpoint_path.clone();
@@ -141,7 +141,7 @@ fn standby_retry_requires_the_original_ready_inode_even_with_identical_bytes() {
 #[cfg(all(target_os = "macos", feature = "host"))]
 #[test]
 fn ready_activation_claim_prevents_a_recipe_retry_before_checkpoint_mutation() {
-    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let directory = crate::test_fixture::tempdir().unwrap();
     let mut preparation = preparation(directory.path());
     let bytes = checkpoint(&preparation, "Ready");
     let canonical = preparation.authority.checkpoint_path.clone();
@@ -214,7 +214,7 @@ fn ready_pre_effects_retry_requires_a_dead_exact_first_attempt_and_one_unused_sl
     use crate::daemon::holder_registry::Process;
     use std::process::Stdio;
 
-    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let directory = crate::test_fixture::tempdir().unwrap();
     let mut preparation = preparation(directory.path());
     preparation.authority.source.boot_id = crate::daemon::read_boot_id().unwrap();
     let successor = |name| HostSessionProof {
@@ -4411,8 +4411,7 @@ fn retiring_verifier_recovers_interrupted_checkpoint_custody() {
 
     const PRIVATE: &str = "CAGENTS_TEST_RETIRING_VERIFIER_ROOT";
     let Some(root) = std::env::var_os(PRIVATE) else {
-        let root = crate::test_fixture::try_tempdir_in(Path::new("/var/tmp"), "verify-retirement-")
-            .unwrap();
+        let root = crate::test_fixture::tempdir_with_prefix("retire-").unwrap();
         let runtime = root.path().join("run");
         let home = root.path().join("home");
         crate::secure_file::prepare_private_directory(&runtime).unwrap();
@@ -4432,8 +4431,13 @@ fn retiring_verifier_recovers_interrupted_checkpoint_custody() {
             .env("HOME", home)
             .output()
             .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "retirement verifier fixture failed ({}):\n{stdout}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
         return;
     };
     let root = PathBuf::from(root);
@@ -4594,7 +4598,12 @@ with open(fixture['lock'], 'x') as lock, socket.socket(socket.AF_UNIX) as listen
             ])
             .arg(&config)
             .spawn()
-            .unwrap(),
+            .unwrap_or_else(|error| {
+                panic!(
+                    "cannot execute fixture daemon {}: {error}. Set TMPDIR to a filesystem that permits execution",
+                    files.target.display()
+                )
+            }),
     );
     let deadline = Instant::now() + Duration::from_secs(5);
     while !ready.exists() {
