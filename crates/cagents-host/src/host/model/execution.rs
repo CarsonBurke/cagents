@@ -1524,6 +1524,28 @@ impl Registry {
         authority
     }
 
+    /// An agent may claim only an unused ID. Recheck inside the writer
+    /// transaction because another connection may have reserved it since
+    /// admission. Record the capability, ID fence and owner together.
+    pub(crate) fn fresh_scoped_terminal_authority(
+        &mut self,
+        session: crate::model::TerminalSession,
+        owner: Lineage,
+    ) -> Result<Option<Authority>, String> {
+        let id = session.id;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if super::lineage::lineage_recorded_in(&tx, id)? {
+            return Ok(None);
+        }
+        let authority = Self::register_authority_in(&tx, &HostedSession::Terminal(session), true)?;
+        super::terminal_owners::own_terminal_in(&tx, Lineage(id), owner)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Some(authority))
+    }
+
     fn register_authority(
         &mut self,
         session: &HostedSession,

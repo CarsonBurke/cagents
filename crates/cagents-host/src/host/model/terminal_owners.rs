@@ -24,15 +24,9 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
 
 impl Registry {
     /// Records that `owner` started the terminal of `lineage`.
+    #[cfg(test)]
     pub(crate) fn own_terminal(&mut self, lineage: Lineage, owner: Lineage) -> Result<(), String> {
-        self.db
-            .execute(
-                "INSERT INTO terminal_owners(lineage, owner) VALUES (?1, ?2)
-                 ON CONFLICT(lineage) DO UPDATE SET owner = excluded.owner",
-                params![lineage.to_string(), owner.to_string()],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
+        own_terminal_in(&self.db, lineage, owner)
     }
 
     /// The session lineage that started the terminal of `lineage`, if an
@@ -54,6 +48,20 @@ impl Registry {
             })
             .transpose()
     }
+}
+
+pub(super) fn own_terminal_in(
+    db: &rusqlite::Connection,
+    lineage: Lineage,
+    owner: Lineage,
+) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO terminal_owners(lineage, owner) VALUES (?1, ?2)
+         ON CONFLICT(lineage) DO UPDATE SET owner = excluded.owner",
+        params![lineage.to_string(), owner.to_string()],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

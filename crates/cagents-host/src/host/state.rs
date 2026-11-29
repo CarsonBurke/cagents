@@ -5868,7 +5868,22 @@ pub(crate) fn spawn_terminal(
     // Only a native actor's paired view or a trusted checkpoint can issue
     // allocation evidence. A generic client spawn is an ordinary terminal.
     session.owned_codex_listener = None;
-    spawn_terminal_with_environment(shared, client_id, session, options, None)
+    start_terminal_view_owned_reserved(
+        shared,
+        client_id,
+        session,
+        options,
+        None,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        super::agent_execution::terminals::acting_for(shared, client_id),
+    )
+    .map(|(descriptor, _)| descriptor)
 }
 
 fn pending_save_conflict() -> ProtocolError {
@@ -5965,23 +5980,6 @@ pub(super) fn spawn_pending_terminal(
     .map(|(descriptor, _)| descriptor)
 }
 
-pub(super) fn spawn_terminal_with_environment(
-    shared: &SharedHost,
-    client_id: ClientId,
-    session: TerminalSession,
-    options: TerminalSpawnOptions,
-    execution_environment: Option<crate::terminal_ipc::ChatExecutionEnvironment>,
-) -> Result<TerminalDescriptor, ProtocolError> {
-    spawn_terminal_view(
-        shared,
-        client_id,
-        session,
-        options,
-        execution_environment,
-        false,
-    )
-}
-
 pub(super) fn spawn_terminal_view(
     shared: &SharedHost,
     client_id: ClientId,
@@ -6052,6 +6050,7 @@ pub(super) fn spawn_handoff_terminal(
         None,
         None,
         directory,
+        None,
     )
 }
 
@@ -6112,6 +6111,7 @@ fn start_terminal_view_owned(
         execution_recipe,
         None,
         None,
+        None,
     )
 }
 
@@ -6135,6 +6135,7 @@ pub(super) fn spawn_codex_view_reserved(
         None,
         None,
         Some(transition),
+        None,
         None,
     )
 }
@@ -6188,6 +6189,7 @@ pub(super) fn spawn_console_replacement(
             requested,
         )),
         None,
+        None,
     )?;
     let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
     state.adopt_upgrade_lineage(source, previous_sources, &relaunches)?;
@@ -6207,6 +6209,7 @@ fn start_terminal_view_owned_reserved(
     execution_recipe: Option<crate::model::LaunchRecipe>,
     transition: Option<&super::chat::TerminalViewReservation<'_>>,
     mut directory: Option<ManagedTerminalDirectory>,
+    owner: Option<crate::agent_execution::Lineage>,
 ) -> Result<(TerminalDescriptor, TerminalHandle), ProtocolError> {
     if shared
         .lock()
@@ -6227,18 +6230,20 @@ fn start_terminal_view_owned_reserved(
     // else. The window attaches the terminal on a terminal connection once it
     // has the handoff, so that requester never subscribes to it here.
     let subscriber = execution_environment.is_none().then_some(client_id);
-    let repair = {
-        let state = shared.lock().unwrap_or_else(|p| p.into_inner());
-        state
-            .publication_pending
-            .get(&session.id)
-            .filter(|p| p.source == session && p.pane == pending_pane)
-            .map(|p| p.handle.clone())
-    };
-    if let Some(handle) = repair {
-        let descriptor =
-            publish_installed_terminal(shared, subscriber, session.id, &handle, &options)?;
-        return Ok((descriptor, handle));
+    if owner.is_none() {
+        let repair = {
+            let state = shared.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .publication_pending
+                .get(&session.id)
+                .filter(|p| p.source == session && p.pane == pending_pane)
+                .map(|p| p.handle.clone())
+        };
+        if let Some(handle) = repair {
+            let descriptor =
+                publish_installed_terminal(shared, subscriber, session.id, &handle, &options)?;
+            return Ok((descriptor, handle));
+        }
     }
     let recovery = {
         let state = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -6372,6 +6377,11 @@ fn start_terminal_view_owned_reserved(
             .flatten();
         let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pending) = state.publication_pending.get(&terminal_id) {
+            if owner.is_some() {
+                return Err(super::agent_execution::terminals::used_terminal_id(
+                    terminal_id,
+                ));
+            }
             if pending.source != session || pending.pane != pending_pane {
                 return Err(pending_save_conflict());
             }
@@ -6576,11 +6586,19 @@ fn start_terminal_view_owned_reserved(
                             Some(&pin.directory),
                         )?;
                     }
-                    registry
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .fresh_terminal_authority(source, reservation_eligible)
-                        .map_err(model_unavailable)
+                    let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(owner) = owner {
+                        store
+                            .fresh_scoped_terminal_authority(source, owner)
+                            .map_err(model_unavailable)?
+                            .ok_or_else(|| {
+                                super::agent_execution::terminals::used_terminal_id(terminal_id)
+                            })
+                    } else {
+                        store
+                            .fresh_terminal_authority(source, reservation_eligible)
+                            .map_err(model_unavailable)
+                    }
                 };
                 match prepare() {
                     Ok(authority) => authority,
@@ -6592,6 +6610,13 @@ fn start_terminal_view_owned_reserved(
                         return Err(error);
                     }
                 }
+            }
+            Err(error) if owner.is_some() => {
+                shared
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .cancel_spawn(terminal_id);
+                return Err(model_unavailable(error));
             }
             Err(_) => Default::default(),
         }

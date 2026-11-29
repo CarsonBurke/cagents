@@ -10,6 +10,15 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
 
+pub(super) fn lineage_recorded_in(db: &Connection, id: TerminalId) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_lineages WHERE session_id = ?1 OR lineage = ?1)",
+        [id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
 /// Keep a session's channel after its pane is removed or rebound to a successor.
 /// The authoritative pane writer records moves in the same transaction; reads
 /// and ambiguous/missing membership never erase that history.
@@ -251,13 +260,7 @@ impl Registry {
 
     /// Whether `id` was registered as a session or names a lineage.
     pub(crate) fn lineage_recorded(&self, id: TerminalId) -> Result<bool, String> {
-        self.db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_lineages WHERE session_id = ?1 OR lineage = ?1)",
-                [id.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())
+        lineage_recorded_in(&self.db, id)
     }
 
     /// Each session's lineage; one never registered is its own.

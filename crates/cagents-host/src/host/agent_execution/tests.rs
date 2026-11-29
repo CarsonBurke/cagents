@@ -6606,8 +6606,86 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
     // Full agents can still start and type into fresh terminals they own.
     let full_started = TerminalId::new();
     spawn_as(FULL, shell(full_started)).unwrap();
+    let store = registry(&host).unwrap();
+    {
+        let store = store.lock().unwrap();
+        assert_eq!(
+            store.terminal_owner(Lineage(full_started)).unwrap(),
+            Some(Lineage(full))
+        );
+        assert_eq!(
+            store.session_lineage(full_started).unwrap(),
+            Some(Lineage(full_started))
+        );
+        assert!(
+            store
+                .retained_agent_authority(full_started)
+                .unwrap()
+                .token()
+                .is_some()
+        );
+    }
     attach(FULL, full_started);
     input(FULL, full_started).unwrap();
+
+    // A concurrent scoped start can pass the unused-ID check while a
+    // person's start holds the in-memory reservation, before its SQL commit.
+    let racing = TerminalId::new();
+    let request = ClientRequest::Spawn {
+        session: shell(racing),
+        options: TerminalSpawnOptions::default(),
+    };
+    let competing_host = host.clone();
+    crate::host::state::AFTER_SPAWN_RESERVATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let error = process_request(&competing_host, FULL, request).unwrap_err();
+            assert_eq!(error.code, ProtocolErrorCode::TerminalAlreadyExists);
+        }));
+    });
+    spawn_as(USER, shell(racing)).unwrap();
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .terminal_owner(Lineage(racing))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        spawn_as(FULL, shell(racing)).unwrap_err().code,
+        ProtocolErrorCode::TerminalAlreadyExists
+    );
+    denied(input(FULL, racing));
+
+    // The used-ID fence can also appear after admission. The transaction
+    // must preserve the committed capability and owner in that case.
+    let fenced = shell(TerminalId::new());
+    let fenced_id = fenced.id;
+    let prior_owner = Lineage(peer);
+    let fencing_store = store.clone();
+    crate::host::state::AFTER_SPAWN_RESERVATION.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let mut store = fencing_store.lock().unwrap();
+            store
+                .register_agent_authority(&HostedSession::Terminal(fenced))
+                .unwrap();
+            store.own_terminal(Lineage(fenced_id), prior_owner).unwrap();
+        }));
+    });
+    assert_eq!(
+        spawn_as(FULL, shell(fenced_id)).unwrap_err().code,
+        ProtocolErrorCode::TerminalAlreadyExists
+    );
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .terminal_owner(Lineage(fenced_id))
+            .unwrap(),
+        Some(prior_owner)
+    );
+    assert!(!host.lock().unwrap().is_live(&fenced_id));
+
     // A limited agent cannot type into the provider CLI it already owns.
     let mut provider = shell(TerminalId::new());
     provider.launch.program = root.join("bin/claude").display().to_string();
@@ -6632,14 +6710,30 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
 
     // The user changes every terminal, and an agent's connection forgets
     // whom it acted for once it disconnects.
-    for terminal in [agent, peer, started, full_started, full, provider_id] {
+    for terminal in [
+        agent,
+        peer,
+        started,
+        full_started,
+        full,
+        provider_id,
+        racing,
+    ] {
         attach(USER, terminal);
         input(USER, terminal).unwrap();
     }
     host.lock().unwrap().unregister_client(AGENT);
     assert!(!host.lock().unwrap().agent_clients.contains_key(&AGENT));
     close(&host, &authority(agent), child.agent.id).unwrap();
-    for terminal in [agent, peer, started, full_started, full, provider_id] {
+    for terminal in [
+        agent,
+        peer,
+        started,
+        full_started,
+        full,
+        provider_id,
+        racing,
+    ] {
         request_as(
             USER,
             ClientRequest::ShutdownTerminal {
