@@ -200,7 +200,7 @@ impl DiscardCheckout {
         &self,
         service: &RepositoryService<E>,
         index: &Path,
-        _tracked: bool,
+        _tracked: &[PathSelection],
         _cancellation: &CancellationToken,
     ) -> Result<CommandSpec, RepositoryError> {
         let command = self.git_with_index(service, index)?;

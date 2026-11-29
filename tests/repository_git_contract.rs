@@ -96,6 +96,10 @@ impl Fixture {
     /// Returns `None` when `git` is not installed, so the suite skips instead
     /// of failing on a machine without it.
     fn new() -> Option<Self> {
+        Self::new_in(None)
+    }
+
+    fn new_in(base: Option<&Path>) -> Option<Self> {
         let git = PathBuf::from("git");
         let mut probe = Command::new(&git);
         probe.arg("--version");
@@ -103,7 +107,9 @@ impl Fixture {
             eprintln!("skipping: `git` is not available on PATH");
             return None;
         }
-        let root = tempfile::tempdir().expect("temporary directory");
+        let root = base
+            .map_or_else(tempfile::tempdir, tempfile::tempdir_in)
+            .expect("temporary directory");
         let fixture = Self { root, git };
         fixture.run(
             fixture.root.path(),
@@ -4628,12 +4634,14 @@ fn discard_keeps_files_when_the_admin_directory_is_replaced_under_its_lock() {
 #[cfg(target_os = "macos")]
 #[test]
 fn discard_keeps_using_captured_git_metadata_after_pathspec_handoff() {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     struct RelocateAfterInput {
         common: PathBuf,
         replacement: PathBuf,
         relocated: PathBuf,
+        unrelated: [String; 2],
+        cross_volume: bool,
     }
 
     impl ProcessExecutor for RelocateAfterInput {
@@ -4642,6 +4650,39 @@ fn discard_keeps_using_captured_git_metadata_after_pathspec_handoff() {
             command: &CommandSpec,
             cancellation: &CancellationToken,
         ) -> Result<ProcessOutput, ProcessFailure> {
+            if command.arguments.iter().any(|arg| arg == "restore") {
+                let scratch = &command.environment[OsStr::new("GIT_COMMON_DIR")];
+                if self.cross_volume {
+                    assert_ne!(
+                        fs::metadata(&self.common).unwrap().dev(),
+                        fs::metadata(scratch).unwrap().dev(),
+                    );
+                }
+                let objects = Command::new("/usr/bin/git")
+                    .args([
+                        "cat-file",
+                        "--batch-all-objects",
+                        "--batch-check=%(objectname)",
+                    ])
+                    .envs(&command.environment)
+                    .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+                    .output()
+                    .unwrap();
+                assert!(objects.status.success(), "{objects:?}");
+                let objects = String::from_utf8(objects.stdout).unwrap();
+                for oid in &self.unrelated {
+                    assert!(
+                        !objects.lines().any(|line| line == oid),
+                        "private store has {oid}"
+                    );
+                }
+                assert!(
+                    Path::new(scratch)
+                        .join("lfs/objects/unrelated")
+                        .symlink_metadata()
+                        .is_err()
+                );
+            }
             SystemProcessExecutor.execute(
                 &isolate(command.clone())
                     .env("TEST_COMMON", &self.common)
@@ -4652,15 +4693,36 @@ fn discard_keeps_using_captured_git_metadata_after_pathspec_handoff() {
         }
     }
 
+    let source_volume = std::env::var_os("CAGENTS_TEST_DISCARD_SOURCE_VOLUME").map(PathBuf::from);
     for linked in [false, true] {
-        let Some(fixture) = Fixture::new() else {
+        let Some(fixture) = Fixture::new_in(source_volume.as_deref()) else {
             return;
         };
         let name = ":(glob)selected.txt";
         fixture.write(name, b"base\n");
-        fixture.git_in_work(&["--literal-pathspecs", "add", "--", name]);
+        fixture.write("packed-unselected", b"unselected data in a pack");
+        fixture.git_in_work(&[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            name,
+            "packed-unselected",
+        ]);
         fixture.commit("base");
         fixture.git_in_work(&["gc"]);
+        fixture.write("loose-unselected", b"unselected loose data");
+        let identity = |output: Vec<u8>| String::from_utf8(output).unwrap().trim().to_owned();
+        let unrelated = [
+            identity(fixture.git_in_work(&["rev-parse", "HEAD:packed-unselected"])),
+            identity(fixture.git_in_work(&["hash-object", "-w", "loose-unselected"])),
+        ];
+        let lfs_content = b"linked stage\n";
+        let lfs_oid = "d86ed64db7b4acd55d545d020dd8851d0c91bcfff85881c715ddabf6a27ac39c";
+        let media_path = Path::new(&lfs_oid[..2]).join(&lfs_oid[2..4]).join(lfs_oid);
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{lfs_oid}\nsize {}\n",
+            lfs_content.len(),
+        );
 
         let checkout = if linked {
             let checkout = fixture.root.path().join("linked");
@@ -4670,7 +4732,7 @@ fn discard_keeps_using_captured_git_metadata_after_pathspec_handoff() {
                 OsStr::new("--detach"),
                 checkout.as_os_str(),
             ]);
-            fs::write(checkout.join(name), b"linked stage\n").unwrap();
+            fs::write(checkout.join(name), &pointer).unwrap();
             fixture.run(&checkout, &["--literal-pathspecs", "add", "--", name]);
             fixture.run(&checkout, &["update-index", "--split-index"]);
             checkout
@@ -4696,16 +4758,15 @@ fn discard_keeps_using_captured_git_metadata_after_pathspec_handoff() {
             fixture.git_in_work(&["config", "core.attributesFile", "/dev/null"]);
             fixture.git_in_work(&["config", "lfs.storage", "custom-lfs"]);
             fs::create_dir_all(common.join("custom-lfs/objects")).unwrap();
-            fs::write(common.join("custom-lfs/objects/cached"), b"cached LFS data").unwrap();
+            // An unrelated payload must never be opened or copied.
+            std::os::unix::fs::symlink("../missing", common.join("custom-lfs/objects/unrelated"))
+                .unwrap();
             fs::write(checkout.join(".gitattributes"), b"* -filter\n").unwrap();
             std::os::unix::fs::symlink("../checkout-attributes", common.join("info/attributes"))
                 .unwrap();
-            fs::create_dir_all(common.join("reference/lfs/objects")).unwrap();
-            fs::write(
-                common.join("reference/lfs/objects/cached"),
-                b"alternate LFS data",
-            )
-            .unwrap();
+            let alternate_media = common.join("reference/lfs/objects").join(&media_path);
+            fs::create_dir_all(alternate_media.parent().unwrap()).unwrap();
+            fs::write(alternate_media, lfs_content).unwrap();
             fs::rename(common.join("objects"), common.join("reference/objects")).unwrap();
             fs::create_dir_all(common.join("objects/info")).unwrap();
             fs::write(
@@ -4725,15 +4786,32 @@ common=$(cat "$admin/commondir")
 case "$common" in /*) ;; *) common="$admin/$common" ;; esac
 storage=$(git config --get lfs.storage)
 case "$storage" in /*) ;; *) storage="$common/$storage" ;; esac
-test -f "$storage/objects/cached"
+pointer=$(cat)
+oid=$(printf '%s\n' "$pointer" | sed -n 's/^oid sha256://p')
+first=$(printf '%s' "$oid" | cut -c1-2)
+second=$(printf '%s' "$oid" | cut -c3-4)
+media="$storage/objects/$first/$second/$oid"
+if test -f "$media"; then
+    if command -v git-lfs >/dev/null; then
+        content=$(printf '%s\n' "$pointer" | git-lfs smudge)
+        printf 'selected: %s\n' "$content"
+        exit 0
+    fi
+    exec sed 's/^/selected: /' "$media"
+fi
+# Plain Git can read the original reference cache. After handoff the
+# source directory has been replaced and only the private cache exists.
 alternate=$(git count-objects -v | sed -n 's/^alternate: //p')
-test -f "$(dirname "$alternate")/lfs/objects/cached"
-exec sed 's/^/selected: /'
+exec sed 's/^/selected: /' "$(dirname "$alternate")/lfs/objects/$first/$second/$oid"
 "#,
             )
             .unwrap();
             "info/attributes"
         } else {
+            // Register LFS while restoring a path that uses another driver.
+            fixture.git_in_work(&["config", "filter.lfs.smudge", "false"]);
+            fs::create_dir_all(common.join("lfs/objects")).unwrap();
+            std::os::unix::fs::symlink("../missing", common.join("lfs/objects/unrelated")).unwrap();
             fixture.git_in_work(&["config", "core.attributesFile", ".git/selected-attributes"]);
             fs::rename(common.join("objects"), common.join("physical-objects")).unwrap();
             std::os::unix::fs::symlink("physical-objects", common.join("objects")).unwrap();
@@ -4848,6 +4926,8 @@ exec /usr/bin/git "$@"
                 common: common.clone(),
                 replacement,
                 relocated: relocated.clone(),
+                unrelated,
+                cross_volume: source_volume.is_some(),
             }),
         );
         let result = service
@@ -4884,6 +4964,102 @@ exec /usr/bin/git "$@"
             fs::read(common.join(&admin).join("index.lock")).unwrap(),
             b"replacement lock"
         );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn discard_captures_attributes_from_the_index_and_an_explicit_tree() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fs::create_dir(fixture.work().join("nested")).unwrap();
+    fixture.write("nested/.gitattributes", b"* filter=discard\n");
+    // The v2 index can contain the sparse extension's byte pattern in the
+    // padding after this ordinary filename.
+    fixture.write("nested/sdir", b"committed\n");
+    fixture.git_in_work(&["add", "nested"]);
+    fixture.commit("attributes");
+    fs::remove_file(fixture.work().join("nested/.gitattributes")).unwrap();
+    fixture.git_in_work(&["config", "filter.discard.required", "true"]);
+    fixture.git_in_work(&["config", "filter.discard.smudge", "sed 's/^/filtered: /'"]);
+
+    let target = path("nested/sdir");
+    let discard = || {
+        fixture.write("nested/sdir", b"working edits\n");
+        let outcome = fixture
+            .service()
+            .discard(
+                &DiscardRequest {
+                    worktree: fixture.work(),
+                    tracked: vec![PathSelection::new(target.clone())],
+                    untracked: Vec::new(),
+                    confirmed: true,
+                },
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            MutationOutcome::Applied {
+                paths: vec![target.clone()]
+            }
+        );
+        assert_eq!(
+            fs::read(fixture.work().join("nested/sdir")).unwrap(),
+            b"filtered: committed\n"
+        );
+    };
+
+    discard();
+    fixture.git_in_work(&["rm", "--cached", "nested/.gitattributes"]);
+    fixture.git_in_work(&["config", "attr.tree", "HEAD"]);
+    discard();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn discard_captures_the_object_chosen_by_gits_replacement_setting() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.write("selected", b"staged blob\n");
+    fixture.write("replacement", b"replacement blob\n");
+    fixture.git_in_work(&["add", "selected"]);
+    let original = fixture.git_in_work(&["rev-parse", ":selected"]);
+    let replacement = fixture.git_in_work(&["hash-object", "-w", "replacement"]);
+    fixture.git_in_work(&[
+        "replace",
+        std::str::from_utf8(&original).unwrap().trim(),
+        std::str::from_utf8(&replacement).unwrap().trim(),
+    ]);
+
+    for (enabled, expected) in [
+        ("true", b"replacement blob\n".as_slice()),
+        ("false", b"staged blob\n"),
+    ] {
+        fixture.git_in_work(&["config", "core.useReplaceRefs", enabled]);
+        fixture.write("selected", b"working edits\n");
+        let target = path("selected");
+        let outcome = fixture
+            .service()
+            .discard(
+                &DiscardRequest {
+                    worktree: fixture.work(),
+                    tracked: vec![PathSelection::new(target.clone())],
+                    untracked: Vec::new(),
+                    confirmed: true,
+                },
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            MutationOutcome::Applied {
+                paths: vec![target]
+            }
+        );
+        assert_eq!(fs::read(fixture.work().join("selected")).unwrap(), expected);
     }
 }
 
@@ -5001,6 +5177,31 @@ fn discard_reads_sparse_index_trees_even_after_the_patterns_are_removed() {
             failure: MutationFailure::Path { path, reason }
         } if *path == target && reason.contains("tracked now")),
         "expected Git to identify the file as tracked, got {outcome:?}"
+    );
+    assert_eq!(
+        fs::read(fixture.work().join("outside/tracked")).unwrap(),
+        b"working edits"
+    );
+    fixture.write("inside/selected", b"visible worktree edits");
+    let inside = path("inside/selected");
+    let outcome = fixture
+        .service()
+        .discard(
+            &DiscardRequest {
+                worktree: fixture.work(),
+                tracked: vec![PathSelection::new(inside.clone())],
+                untracked: vec![target],
+                confirmed: true,
+            },
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(
+        matches!(outcome, MutationOutcome::PartiallyApplied { paths, .. } if paths == [inside])
+    );
+    assert_eq!(
+        fs::read(fixture.work().join("inside/selected")).unwrap(),
+        b"inside"
     );
     assert_eq!(
         fs::read(fixture.work().join("outside/tracked")).unwrap(),
@@ -5453,11 +5654,12 @@ fn mixed_discard_retains_accounting_and_foreign_lock_evidence() {
             cancellation: &CancellationToken,
         ) -> Result<ProcessOutput, ProcessFailure> {
             let output = SystemProcessExecutor.execute(&isolate(command.clone()), cancellation)?;
+            let has_arg = |name: &str| command.arguments.iter().any(|arg| arg == name);
             let trigger = match self.intervention {
-                Intervention::AcquireAfterRestore => "restore",
-                _ => "ls-files",
+                Intervention::AcquireAfterRestore => has_arg("restore"),
+                _ => has_arg("ls-files") && has_arg("-t"),
             };
-            if output.success && command.arguments.iter().any(|arg| arg == trigger) {
+            if output.success && trigger {
                 if matches!(self.intervention, Intervention::ReplaceAfterClassification) {
                     fs::remove_file(&self.index_lock).unwrap();
                 }
