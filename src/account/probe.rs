@@ -288,6 +288,7 @@ async fn run_reading(
         for reset in &mut snapshot.resets {
             reset.usable = false;
             reset.unused_limit_hold = None;
+            reset.claude_usage = None;
         }
     }
     if let (

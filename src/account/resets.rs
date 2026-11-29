@@ -1,7 +1,9 @@
 //! Reset inventory and explicit reset attempts, shared by the CLI and UI.
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
-use super::{AccountId, Identity, UsageSnapshot, UsageWindow, WindowKind};
+use super::{AccountId, Identity, UsageSnapshot, UsageWindow, WindowKind, claude};
 
 /// Whether the current login `actual` can act on a reset observed for
 /// `expected`, the binding a reset request's idempotency key is tied to.
@@ -110,6 +112,18 @@ pub enum UnusedLimitHold {
     },
 }
 
+/// Claude can report different usage in a grant and in the account windows.
+/// Keep the grant's own evidence and each live observation that updated it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeResetUsage {
+    /// The provider treats covered windows with an unknown percentage as
+    /// potentially refillable too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) used_windows: Option<BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) observed_at: BTreeMap<String, u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct UsageReset {
@@ -124,6 +138,8 @@ pub struct UsageReset {
     pub usable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unused_limit_hold: Option<UnusedLimitHold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_usage: Option<ClaudeResetUsage>,
 }
 
 /// Account-info RPC retains its fixed postcard fields. The local hold is
@@ -170,11 +186,82 @@ impl<'de> Deserialize<'de> for UsageReset {
             expires_at: wire.expires_at,
             usable: wire.usable,
             unused_limit_hold: None,
+            claude_usage: None,
         })
     }
 }
 
 impl UsageReset {
+    pub(super) fn tracks_unused_limits(&self) -> bool {
+        self.unused_limit_hold.is_some()
+            || self
+                .claude_usage
+                .as_ref()
+                .is_some_and(|usage| !usage.observed_at.is_empty())
+    }
+
+    pub(super) fn window_observed_at(&self, key: &str) -> Option<u64> {
+        self.claude_usage
+            .as_ref()
+            .and_then(|usage| usage.observed_at.get(key).copied())
+            .or_else(|| match &self.unused_limit_hold {
+                Some(UnusedLimitHold::Released {
+                    window_key,
+                    observed_at,
+                }) if claude::stable_window_key(window_key) == key => Some(*observed_at),
+                _ => None,
+            })
+    }
+
+    pub(super) fn update_claude_usage<'a>(
+        &mut self,
+        observations: impl Iterator<Item = (&'a str, u64, bool)>,
+        other_usage: bool,
+    ) {
+        let usage = self.claude_usage.get_or_insert_with(|| {
+            let mut usage = ClaudeResetUsage::default();
+            if let Some(UnusedLimitHold::Released {
+                window_key,
+                observed_at,
+            }) = &self.unused_limit_hold
+            {
+                usage.observed_at.insert(
+                    claude::stable_window_key(window_key).to_owned(),
+                    *observed_at,
+                );
+            }
+            usage
+        });
+        let mut release = None;
+        for (key, at, used) in observations {
+            usage.observed_at.insert(key.to_owned(), at);
+            if let Some(windows) = &mut usage.used_windows {
+                if used {
+                    windows.insert(key.to_owned());
+                } else {
+                    windows.remove(key);
+                }
+            }
+            if used && release.is_none_or(|(_, latest)| at >= latest) {
+                release = Some((key, at));
+            }
+        }
+        self.usable = usage.used_windows.as_ref().map_or(
+            release.is_some() || (self.usable && other_usage),
+            |windows| !windows.is_empty(),
+        );
+        // Keep the existing hold projection readable by older cache and
+        // device peers. Scoped ordering lives in the additive usage field.
+        if !self.usable {
+            self.unused_limit_hold = Some(UnusedLimitHold::Held);
+        } else if let Some((key, at)) = release {
+            self.unused_limit_hold = Some(UnusedLimitHold::Released {
+                window_key: key.to_owned(),
+                observed_at: at,
+            });
+        }
+    }
+
     /// Whether both rows describe the same grant and remaining credit.
     pub fn same_grant(&self, other: &Self) -> bool {
         self.id == other.id
@@ -383,83 +470,117 @@ impl UsageSnapshot {
         retain_window: impl Fn(&UsageWindow) -> bool,
     ) {
         let mut resets = full.resets.clone();
-        self.retain_newer_reset_releases(&mut resets, full.observed_at, now, retain_window);
+        self.retain_newer_reset_observations(
+            &mut resets,
+            &full.windows,
+            full.observed_at,
+            now,
+            retain_window,
+        );
         self.resets = resets;
     }
 
     /// A scoped frame does not move the account-wide clock. Keep the scoped
-    /// figure that released a hold if a complete probe observed it earlier.
+    /// figures that changed a hold if a complete probe observed them earlier.
     pub fn retain_newer_scoped_reset_usage(
         &mut self,
         previous: &Self,
         now: u64,
         retain_window: impl Fn(&UsageWindow) -> bool,
     ) -> bool {
-        let mut retained = false;
-        let windows = &mut self.windows;
-        previous.retain_newer_reset_releases(&mut self.resets, self.observed_at, now, |window| {
-            if window.kind != WindowKind::Scoped || !retain_window(window) {
-                return false;
-            }
-            let key = super::claude::stable_window_key(&window.key);
-            if let Some(probed) = windows
+        self.retain_newer_scoped_reset_usage_since(previous, self.observed_at, now, retain_window)
+    }
+
+    pub(super) fn retain_newer_scoped_reset_usage_since(
+        &mut self,
+        previous: &Self,
+        inventory_at: u64,
+        now: u64,
+        retain_window: impl Fn(&UsageWindow) -> bool,
+    ) -> bool {
+        let retained = previous.retain_newer_reset_observations(
+            &mut self.resets,
+            &self.windows,
+            inventory_at,
+            now,
+            |window| window.kind == WindowKind::Scoped && retain_window(window),
+        );
+        let changed = !retained.is_empty();
+        for (key, window) in retained {
+            if let Some(probed) = self
+                .windows
                 .iter_mut()
-                .find(|probed| super::claude::stable_window_key(&probed.key) == key)
+                .find(|probed| claude::stable_window_key(&probed.key) == key)
             {
                 probed.used = window.used;
                 probed.resets_at = window.resets_at.or(probed.resets_at);
             } else {
-                windows.push(window.clone());
+                self.windows.push(window.clone());
             }
-            retained = true;
-            true
-        });
-        if retained
+        }
+        if changed
             && self.status == super::UsageStatus::Ok
             && super::status_for(&self.windows, false, false) == super::UsageStatus::Warning
         {
             self.status = super::UsageStatus::Warning;
         }
-        retained
+        changed
     }
 
-    fn retain_newer_reset_releases(
+    fn retain_newer_reset_observations(
         &self,
         resets: &mut [UsageReset],
+        full_windows: &[UsageWindow],
         read_at: u64,
         now: u64,
-        mut retain_window: impl FnMut(&UsageWindow) -> bool,
-    ) {
+        retain_window: impl Fn(&UsageWindow) -> bool,
+    ) -> BTreeMap<&str, &UsageWindow> {
+        let mut retained = BTreeMap::new();
+        let latest_plausible = now.saturating_add(super::schedule::CLOCK_SLACK);
         for previous in &self.resets {
-            let Some(UnusedLimitHold::Released {
-                window_key,
-                observed_at,
-            }) = &previous.unused_limit_hold
-            else {
-                continue;
-            };
-            if *observed_at <= read_at
-                || *observed_at > now.saturating_add(super::schedule::CLOCK_SLACK)
-            {
+            if !previous.tracks_unused_limits() {
                 continue;
             }
-            let Some(window) = self.windows.iter().find(|window| {
-                window.used > 0.0
-                    && super::claude::stable_window_key(&window.key) == window_key.as_str()
+            let Some(reset) = resets.iter_mut().find(|reset| {
+                (reset.usable || reset.tracks_unused_limits()) && reset.same_grant(previous)
             }) else {
                 continue;
             };
-            if let Some(reset) = resets.iter_mut().find(|reset| {
-                (reset.usable || reset.unused_limit_hold == Some(UnusedLimitHold::Held))
-                    && reset.same_grant(previous)
-            }) && retain_window(window)
-            {
-                reset.usable = true;
-                reset
-                    .unused_limit_hold
-                    .clone_from(&previous.unused_limit_hold);
+            let newer: Vec<_> = self
+                .windows
+                .iter()
+                .filter_map(|window| {
+                    let key = claude::stable_window_key(&window.key);
+                    let at = previous.window_observed_at(key)?;
+                    let full_at = reset
+                        .window_observed_at(key)
+                        .filter(|at| *at <= latest_plausible)
+                        .unwrap_or(read_at);
+                    (at > full_at.max(read_at) && at <= latest_plausible && retain_window(window))
+                        .then_some((key, at, window))
+                })
+                .collect();
+            if newer.is_empty() {
+                continue;
             }
+            // Older cache entries and inventory without a usage breakdown
+            // can only use the account windows for unobserved scopes.
+            let other_usage = full_windows.iter().any(|window| {
+                window.used > 0.0
+                    && claude::reset_clears_window(&reset.scopes, window)
+                    && !newer
+                        .iter()
+                        .any(|(key, _, _)| *key == claude::stable_window_key(&window.key))
+            });
+            reset.update_claude_usage(
+                newer
+                    .iter()
+                    .map(|(key, at, window)| (*key, *at, window.used > 0.0)),
+                other_usage,
+            );
+            retained.extend(newer.into_iter().map(|(key, _, window)| (key, window)));
         }
+        retained
     }
 
     /// One usable reset for a window that is near or at its limit.
@@ -541,6 +662,7 @@ mod tests {
             expires_at: Some(100),
             usable: true,
             unused_limit_hold: None,
+            claude_usage: None,
         };
         let held = UsageReset {
             id: "fable".into(),
@@ -549,7 +671,18 @@ mod tests {
             unused_limit_hold: Some(UnusedLimitHold::Held),
             ..offered.clone()
         };
-        let current = vec![held, offered];
+        let mut observed = held.clone();
+        observed.update_claude_usage([("weekly_scoped:Fable", 10, false)].into_iter(), false);
+        #[derive(Deserialize)]
+        struct LegacyJsonReset {
+            usable: bool,
+            unused_limit_hold: Option<UnusedLimitHold>,
+        }
+        let legacy: LegacyJsonReset =
+            serde_json::from_value(serde_json::to_value(&observed).unwrap()).unwrap();
+        assert!(!legacy.usable);
+        assert_eq!(legacy.unused_limit_hold, Some(UnusedLimitHold::Held));
+        let current = vec![held, observed, offered];
         let previous: Vec<_> = current
             .iter()
             .map(|reset| PreviousReset {
@@ -570,6 +703,7 @@ mod tests {
                 .into_iter()
                 .map(|reset| UsageReset {
                     unused_limit_hold: None,
+                    claude_usage: None,
                     ..reset
                 })
                 .collect::<Vec<_>>()
@@ -714,6 +848,7 @@ mod tests {
             expires_at: Some(200),
             usable: true,
             unused_limit_hold: None,
+            claude_usage: None,
         };
         assert!(reset.is_available(199));
         assert!(!reset.is_available(200));
@@ -762,6 +897,7 @@ mod tests {
                 expires_at: None,
                 usable: true,
                 unused_limit_hold: None,
+                claude_usage: None,
             };
             assert_eq!(
                 reset.confirmation_question("fixture@example.test"),

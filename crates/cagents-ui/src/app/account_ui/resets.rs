@@ -1384,6 +1384,7 @@ pub(in crate::app) mod tests {
             expires_at: None,
             usable: true,
             unused_limit_hold: None,
+            claude_usage: None,
         }
     }
 

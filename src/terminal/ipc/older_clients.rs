@@ -1088,6 +1088,7 @@ mod tests {
                 expires_at: Some(1_900_000_000),
                 usable: true,
                 unused_limit_hold: None,
+                claude_usage: None,
             }],
             windows: Vec::new(),
             credits: None,

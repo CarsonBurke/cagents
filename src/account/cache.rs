@@ -51,12 +51,21 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn retain_newer_codex_plan(&mut self, other: &Self, now: u64) -> bool {
+    fn retain_newer_observations(&mut self, other: &Self, now: u64) -> bool {
         if !may_act_for(self.identity.as_ref(), other.identity.as_ref())
             || !may_act_for(other.identity.as_ref(), self.identity.as_ref())
         {
             return false;
         }
+        let inventory_at = self
+            .inventory_observed_at
+            .unwrap_or(self.snapshot.observed_at);
+        let retained_scoped_usage = self.snapshot.retain_newer_scoped_reset_usage_since(
+            &other.snapshot,
+            inventory_at,
+            now,
+            |_| true,
+        );
         let conflicts = self
             .snapshot
             .plan
@@ -69,7 +78,7 @@ impl Entry {
             // the older probe already named the same plan.
             self.inventory_observed_at = None;
         }
-        retained
+        retained_scoped_usage || retained
     }
 }
 
@@ -306,9 +315,9 @@ impl Document {
                 entry.snapshot.observed_at,
                 now,
             ) {
-                return existing.retain_newer_codex_plan(&entry, now);
+                return existing.retain_newer_observations(&entry, now);
             }
-            entry.retain_newer_codex_plan(existing, now);
+            entry.retain_newer_observations(existing, now);
         }
         match fingerprint {
             Some(fingerprint) => {
@@ -934,6 +943,81 @@ mod tests {
     use super::*;
     use crate::account::{UsageSource, UsageStatus};
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn cache_keeps_a_newer_scoped_zero_only_for_the_same_claude_login() {
+        use crate::account::{LiveReport, claude};
+        use serde_json::json;
+
+        let snapshot = |observed_at, percent| {
+            claude::parse_usage(
+                &json!({"rate_limits":{
+                    "limits":[{"kind":"weekly_scoped",
+                        "scope":{"model":{"display_name":"Fable"}},"percent":percent}],
+                    "cedar_ember":{"eligible":true,"grants":[
+                        {"id":"fable","resets_left":1,"clears":["seven_day_overage_included"],
+                         "usable_now":true,"use_requires_limit":false,
+                         "percent_used":{"seven_day_overage_included":percent}}
+                    ]}
+                }}),
+                observed_at,
+            )
+        };
+        let mut live = Entry {
+            snapshot: snapshot(10, 0),
+            ..entry(10, "")
+        };
+        for (at, used) in [(15, 0.4), (30, 0.0)] {
+            let update = claude::parse_rate_limit_event(&json!({
+                "rateLimitType":"seven_day_overage_included","utilization":used
+            }))
+            .unwrap();
+            assert!(LiveReport::Claude(update).apply(&mut live.snapshot, at, 40));
+        }
+
+        let key = "claude:/fixture";
+        for (same_login, live_first, newer_weekly_event) in [
+            (true, true, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+            (true, false, true),
+        ] {
+            let mut probe = Entry {
+                snapshot: snapshot(20, 40),
+                ..entry(20, "")
+            };
+            if !same_login {
+                probe.identity.as_mut().unwrap().organization = Some("other".into());
+            }
+            if newer_weekly_event {
+                let update = claude::parse_rate_limit_event(&json!({
+                    "rateLimitType":"seven_day","utilization":0.1
+                }))
+                .unwrap();
+                assert!(LiveReport::Claude(update).apply(&mut probe.snapshot, 40, 40));
+            }
+            let (first, second) = if live_first {
+                (live.clone(), probe)
+            } else {
+                (probe, live.clone())
+            };
+            let mut document = Document::default();
+            assert!(document.record_entry(key, first, None, 40));
+            assert!(document.record_entry(key, second, None, 40));
+            let saved = &document.entries[key];
+            assert_eq!(
+                saved.snapshot.observed_at,
+                if newer_weekly_event { 40 } else { 20 }
+            );
+            assert_eq!(saved.inventory_observed_at, Some(20));
+            assert_eq!(saved.snapshot.resets[0].usable, !same_login);
+            assert_eq!(
+                saved.snapshot.windows[0].used,
+                if same_login { 0.0 } else { 0.4 }
+            );
+        }
+    }
 
     #[test]
     fn cache_orders_codex_plan_and_quota_independently_within_one_login() {

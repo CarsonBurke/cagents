@@ -9035,6 +9035,7 @@ mod tests {
             expires_at: None,
             usable: true,
             unused_limit_hold: None,
+            claude_usage: None,
         }];
         let gauge =
             account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
@@ -9070,6 +9071,7 @@ mod tests {
             expires_at: Some(now + 7200),
             usable: false,
             unused_limit_hold: None,
+            claude_usage: None,
         }];
         let gauge =
             account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
