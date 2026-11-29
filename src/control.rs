@@ -1812,10 +1812,35 @@ impl ControlClient {
         max_bytes: Option<usize>,
     ) -> Result<Option<crate::chat::ExitedQueue>, ControlError> {
         let expected = source.id;
-        match self.request_strict(ClientRequest::ChatReadExitedQueue {
-            source,
-            execution: None,
-        })? {
+        self.read_queue_receipt(
+            expected,
+            ClientRequest::ChatReadExitedQueue {
+                source,
+                execution: None,
+            },
+            max_bytes,
+        )
+    }
+
+    pub(crate) fn read_retired_queue_attestation_bounded(
+        &mut self,
+        source: crate::chat::Session,
+        max_bytes: usize,
+    ) -> Result<Option<crate::chat::ExitedQueue>, ControlError> {
+        self.read_queue_receipt(
+            source.id,
+            ClientRequest::ChatReadRetiredQueueAttestation { source },
+            Some(max_bytes),
+        )
+    }
+
+    fn read_queue_receipt(
+        &mut self,
+        expected: TerminalId,
+        request: ClientRequest,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<crate::chat::ExitedQueue>, ControlError> {
+        match self.request_strict(request)? {
             ServerResponse::ChatExitedQueue { source, queued } if source == expected => queued
                 .filter(|first| max_bytes.is_none_or(|limit| first.total as usize <= limit))
                 .map(|first| {

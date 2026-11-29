@@ -5498,7 +5498,7 @@ fn completed_queue_page(
     // and descriptor. A helper receipt may require I/O, so read it outside
     // HostState, then require the same owner before binding its bytes to us.
     let current = |record: &&Record| completed_queue_owner(record, source, execution);
-    let (owner, archive, retired_claude) = {
+    let (owner, archive) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(source.proof.as_ref(), state.proof())?;
         let owner = state.chats.get(&source.id);
@@ -5513,12 +5513,6 @@ fn completed_queue_page(
         (
             resident.map(|record| (record.execution_instance, record.handle.clone())),
             Arc::clone(&state.exited_queue_archive),
-            owner.is_none()
-                && execution.is_none()
-                && matches!(
-                    source.native_continuity,
-                    chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-                ),
         )
     };
     // History names an exact descriptor without an execution. A replacement
@@ -5540,12 +5534,6 @@ fn completed_queue_page(
                 .transpose()?,
             Some((instance, handle)),
         )
-    } else if retired_claude {
-        let bytes = retained_resume::confirmed_retired_queue(host, source)
-            .map_err(|error| retryable_unavailable(error.to_string()))?
-            .map(|queue| queue_transfer::encode(&queue))
-            .transpose()?;
-        (bytes, None)
     } else {
         (None, None)
     };
@@ -5566,7 +5554,6 @@ fn completed_queue_page(
                         && !archive.returned(*instance)
                 })
         }
-        None if retired_claude => !state.chats.contains_key(&source.id),
         None => execution.is_none_or(|execution| {
             state
                 .chats
@@ -5577,6 +5564,42 @@ fn completed_queue_page(
     if state.shutting_down || !same_source {
         return Err(retryable_unavailable(
             "Native ownership changed while its exact queued input was loading",
+        ));
+    }
+    state
+        .exited_queue_transfers
+        .begin(client, source.id, bytes, Instant::now())
+        .map(Some)
+}
+
+fn retired_queue_attestation_page(
+    host: &SharedHost,
+    client: ClientId,
+    source: &Session,
+) -> Result<Option<crate::terminal_ipc::ExitedQueuePage>, ProtocolError> {
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        validate_proof(source.proof.as_ref(), state.proof())?;
+        if state.chats.contains_key(&source.id)
+            || !matches!(
+                source.native_continuity,
+                chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
+            )
+        {
+            return Ok(None);
+        }
+    }
+    let Some(queue) = retained_resume::confirmed_retired_queue(host, source)
+        .map_err(|error| retryable_unavailable(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let bytes = queue_transfer::encode(&queue)?;
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    validate_proof(source.proof.as_ref(), state.proof())?;
+    if state.shutting_down || state.chats.contains_key(&source.id) {
+        return Err(retryable_unavailable(
+            "Native ownership changed while its retired queue evidence was loading",
         ));
     }
     state
@@ -5641,6 +5664,13 @@ fn process_inner(
         }
         ClientRequest::ChatReadExitedQueue { source, execution } => {
             let queued = completed_queue_page(host, client, &source, execution)?;
+            Ok(ServerResponse::ChatExitedQueue {
+                source: source.id,
+                queued,
+            })
+        }
+        ClientRequest::ChatReadRetiredQueueAttestation { source } => {
+            let queued = retired_queue_attestation_page(host, client, &source)?;
             Ok(ServerResponse::ChatExitedQueue {
                 source: source.id,
                 queued,

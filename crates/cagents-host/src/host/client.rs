@@ -202,6 +202,7 @@ fn may_release_retention(request: &ClientRequest) -> bool {
             | ClientRequest::VerifyChatTerminalHandoff { .. }
             | ClientRequest::ChatReadExitedQueuePage { .. }
             | ClientRequest::ChatReadExitedQueue { .. }
+            | ClientRequest::ChatReadRetiredQueueAttestation { .. }
             | ClientRequest::ReadWorkspaceModel
             | ClientRequest::ReadWorkspaceView { .. }
             | ClientRequest::ReadWorkspaceSnapshot
@@ -648,6 +649,7 @@ fn chat_startup_request(request: &ClientRequest) -> bool {
             | ClientRequest::ChatPrepareResumeWithQueue { .. }
             | ClientRequest::ChatReadExitedQueuePage { .. }
             | ClientRequest::ChatReadExitedQueue { .. }
+            | ClientRequest::ChatReadRetiredQueueAttestation { .. }
     )
 }
 
@@ -2434,6 +2436,7 @@ fn process_admitted_request(
         | ClientRequest::ChatQueueRecipientScope { .. }
         | ClientRequest::ChatReadExitedQueuePage { .. }
         | ClientRequest::ChatReadExitedQueue { .. }
+        | ClientRequest::ChatReadRetiredQueueAttestation { .. }
         | ClientRequest::ChatCommitExitedQueue { .. }
         | ClientRequest::ChatRecoverAccount { .. }
         | ClientRequest::ChatPreview { .. }

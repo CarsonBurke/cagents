@@ -436,7 +436,8 @@ use crate::{
 /// and provides a source-scoped, read-only lineage request.
 /// Version 251 lets windows reserve IDs before saving fresh shell recipes.
 /// Version 252 lets an owner continue or close an agent against an exact interruption.
-pub const PROTOCOL_VERSION: u16 = 252;
+/// Version 253 separates retained queue evidence from input a client can consume.
+pub const PROTOCOL_VERSION: u16 = 253;
 pub const TERMINAL_LINEAGE_PROTOCOL: u16 = 250;
 pub const TERMINAL_ID_BATCH_SIZE: usize = 8;
 /// The refusal of a retired channel-work request or workspace edit.
@@ -487,6 +488,7 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_EXITED_QUEUE_BYTES: usize = 72 * 1024 * 1024;
 /// First daemon protocol exposing a completed chat's exact pending input.
 pub const EXITED_QUEUE_PROTOCOL: u16 = 210;
+pub const RETIRED_QUEUE_ATTESTATION_PROTOCOL: u16 = 253;
 pub const EXITED_QUEUE_PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// Client requests carry at most a one-MiB byte vector plus small scalars.
 pub const MAX_CLIENT_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -1018,12 +1020,12 @@ pub enum ClientRequest {
         receipt: uuid::Uuid,
         offset: u32,
     },
-    /// Read a completed native actor's exact queue without reopening it.
+    /// Read exact unconsumed input from a completed native actor.
     ChatReadExitedQueue {
         source: crate::chat::Session,
         execution: Option<uuid::Uuid>,
     },
-    /// Release an exact queue after its recipient durably saved the input.
+    /// Release exact consumable input after its recipient durably saved it.
     ChatCommitExitedQueue {
         source: crate::chat::Session,
         queue_ids: Vec<String>,
@@ -1083,6 +1085,10 @@ pub enum ClientRequest {
     },
     /// Preallocate a batch of durable IDs for fresh window shells.
     ReserveTerminalIds,
+    /// Read immutable evidence from an exact retired actor for recovery.
+    ChatReadRetiredQueueAttestation {
+        source: crate::chat::Session,
+    },
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window

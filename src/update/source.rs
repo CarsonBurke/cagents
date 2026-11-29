@@ -585,15 +585,29 @@ impl Client {
         &mut self,
         session: crate::chat::Session,
     ) -> Result<Option<crate::chat::ExitedQueue>, UpdateError> {
-        use crate::terminal_ipc::{EXITED_QUEUE_PAGE_BYTES, EXITED_QUEUE_PROTOCOL};
+        use crate::terminal_ipc::{
+            EXITED_QUEUE_PAGE_BYTES, EXITED_QUEUE_PROTOCOL, RETIRED_QUEUE_ATTESTATION_PROTOCOL,
+        };
         if self.protocol() < EXITED_QUEUE_PROTOCOL {
             return Ok(None);
         }
+        let can_read_attestation = self.protocol() >= RETIRED_QUEUE_ATTESTATION_PROTOCOL
+            && matches!(
+                session.native_continuity,
+                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
+            );
         // The update saves only bounded plain text. Avoid fetching the
         // rest of a large receipt with long messages or attachments.
-        self.verified()?
-            .read_exited_chat_queue_bounded(session, Some(EXITED_QUEUE_PAGE_BYTES))
-            .map_err(|error| invalid(error.to_string()))
+        let client = self.verified()?;
+        let consumable = client
+            .read_exited_chat_queue_bounded(session.clone(), Some(EXITED_QUEUE_PAGE_BYTES))
+            .map_err(|error| invalid(error.to_string()))?;
+        if consumable.is_none() && can_read_attestation {
+            return client
+                .read_retired_queue_attestation_bounded(session, EXITED_QUEUE_PAGE_BYTES)
+                .map_err(|error| invalid(error.to_string()));
+        }
+        Ok(consumable)
     }
 }
 
@@ -1080,6 +1094,10 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
     (
         251,
         "the intermediate protocol from #5376 has no release qualified for live update",
+    ),
+    (
+        252,
+        "the intermediate protocol from #5398 has no release qualified for live update",
     ),
 ];
 
