@@ -69,7 +69,11 @@ impl Inventory {
                 }
                 // Claude looks up an ID inside its working directory's project.
                 // Codex looks up a thread ID across all dated and archived rollouts.
-                let project = (self.provider == Provider::Claude).then(|| directory.to_owned());
+                let project = (self.provider == Provider::Claude)
+                    .then(|| directory.file_name())
+                    .flatten()
+                    .map(crate::agent::claude::transcript_project_directory_key)
+                    .map(PathBuf::from);
                 let id = Uuid::parse_str(&id).map_err(|error| error.to_string())?;
                 if self.transcripts.insert((project, id), relative).is_some() {
                     return Err(
@@ -111,6 +115,42 @@ impl Inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_refuses_a_target_copy_under_another_hash_for_the_same_project() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        let cwd = format!("/{}", "p".repeat(220));
+        let prefix = format!("-{}-", "p".repeat(199));
+        let id = Uuid::new_v4().to_string();
+        let mut copies = Vec::new();
+        for (home, suffix) in [(&source, "first"), (&target, "second")] {
+            let project = home.join("projects").join(format!("{prefix}{suffix}"));
+            fs::create_dir_all(&project).unwrap();
+            let transcript = project.join(format!("{id}.jsonl"));
+            fs::write(&transcript, b"conversation").unwrap();
+            assert_eq!(
+                crate::agent::claude::transcript(home, Path::new(&cwd), &id).unwrap(),
+                transcript.canonicalize().unwrap()
+            );
+            copies.push(transcript);
+        }
+        let original = Inventory::read(Provider::Claude, &source).unwrap();
+        let destination = Inventory::read(Provider::Claude, &target).unwrap();
+        assert!(
+            matches!(original.stage_to(&destination), Err(error) if error.contains("different path"))
+        );
+        assert!(
+            !target
+                .join("projects")
+                .join(format!("{prefix}first"))
+                .exists()
+        );
+        for path in copies {
+            assert_eq!(fs::read(path).unwrap(), b"conversation");
+        }
+    }
 
     #[test]
     fn claude_counts_top_level_project_transcripts_and_preserves_project_paths() {

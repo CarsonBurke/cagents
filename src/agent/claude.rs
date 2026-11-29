@@ -113,6 +113,22 @@ fn project_key(cwd: &str) -> String {
         .collect()
 }
 
+#[cfg(any(feature = "ui", feature = "host"))]
+const PROJECT_KEY_LIMIT: usize = 200;
+
+/// The directory prefix that identifies a long Claude project independently
+/// of the hash suffix used by the provider.
+#[cfg(feature = "host")]
+pub(crate) fn transcript_project_directory_key(directory: &std::ffi::OsStr) -> &std::ffi::OsStr {
+    let prefix = directory
+        .as_encoded_bytes()
+        .get(..=PROJECT_KEY_LIMIT)
+        .filter(|prefix| prefix.is_ascii() && prefix[PROJECT_KEY_LIMIT] == b'-');
+    prefix
+        .and_then(|prefix| std::str::from_utf8(prefix).ok())
+        .map_or(directory, std::ffi::OsStr::new)
+}
+
 /// Claude Code's project-key and candidate-directory rules, shared by the
 /// presence probe and the stricter reader. They intentionally apply different
 /// file policies: presence includes unreadable or symlinked transcripts.
@@ -138,7 +154,7 @@ impl TranscriptLookup {
     /// Claude Code cuts a key longer than 200 UTF-16 code units and appends a
     /// hash. The key is ASCII, so its byte length is that count.
     fn hashed(&self) -> bool {
-        self.project.len() > 200
+        self.project.len() > PROJECT_KEY_LIMIT
     }
     fn projects(
         &self,
@@ -147,7 +163,7 @@ impl TranscriptLookup {
         if !self.hashed() {
             return Ok(Box::new(std::iter::once(Ok(root.join(&self.project)))));
         }
-        let prefix = format!("{}-", &self.project[..200]);
+        let prefix = format!("{}-", &self.project[..PROJECT_KEY_LIMIT]);
         Ok(Box::new(std::fs::read_dir(root)?.filter_map(
             move |entry| match entry {
                 Ok(entry) if entry.file_name().to_string_lossy().starts_with(&prefix) => {
