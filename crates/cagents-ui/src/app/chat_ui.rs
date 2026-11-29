@@ -5555,7 +5555,8 @@ impl Runtime {
 
     /// Whether `message`, held by the provider, can return to the composer.
     fn provider_take_back(&self, message: &chat::QueuedMessage) -> bool {
-        self.snapshot.capabilities.queue_remove
+        !self.provider_stopped()
+            && self.snapshot.capabilities.queue_remove
             && message.editable
             && !self.taken_back.contains(&message.id)
             && !self.is_recalling(&message.id)
@@ -15143,13 +15144,23 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        // Saved history accepts local draft edits and history navigation, not
-        // provider work. A stale submit/command must not install a pending
-        // prompt that could later be mistaken for work to retry after resume.
-        if (runtime.snapshot.exited || runtime.snapshot.read_only_reason.is_some())
+        // The last snapshot can still advertise provider controls after a
+        // failed resume. Keep local draft edits and history navigation
+        // available without sending work to the stopped actor.
+        if (runtime.provider_stopped() || runtime.snapshot.read_only_reason.is_some())
             && matches!(
                 &command,
-                Command::Prompt { .. } | Command::Slash { .. } | Command::Compact
+                Command::Prompt { .. }
+                    | Command::Slash { .. }
+                    | Command::Compact
+                    | Command::RefreshPermissions
+                    | Command::SetPermissionMode { .. }
+                    | Command::UpdatePermissionSettings { .. }
+                    | Command::DismissPermissionDenial { .. }
+                    | Command::Answer { .. }
+                    | Command::RemoveQueued { .. }
+                    | Command::StartQueued { .. }
+                    | Command::SendQueuedNow
             )
         {
             return Task::none();

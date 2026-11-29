@@ -165,6 +165,87 @@ fn typing_and_clearing_before_delayed_suggestion_keeps_it_dismissed_for_that_tur
 }
 
 #[test]
+fn a_stopped_claude_pane_keeps_its_permissions_surface_without_refreshing_the_actor() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("permissions"));
+    let target = chat_runtime(&app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.requests = vec![chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "approval".into(),
+        title: "Allow this call?".into(),
+        description: String::new(),
+        fields: vec![],
+        actions: vec![chat::Choice {
+            id: "deny".into(),
+            label: "Deny".into(),
+            description: String::new(),
+        }],
+    }];
+    runtime.resume_failed = true;
+    runtime.error = Some("Account recovery could not resume the conversation.".into());
+    let before = runtime.next_command;
+
+    drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
+    for command in [
+        Command::RefreshPermissions,
+        Command::Answer {
+            request_id: "approval".into(),
+            action: "deny".into(),
+            answers: vec![],
+        },
+    ] {
+        drop(app.handle_chat_ui(Action::Command(target, command)));
+    }
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.permission_picker);
+    assert!(runtime.commands.is_idle());
+    assert_eq!(runtime.next_command, before);
+    assert_eq!(
+        runtime.error.as_deref(),
+        Some("Account recovery could not resume the conversation.")
+    );
+
+    app.chat_runtime_mut(target).unwrap().resume_failed = false;
+    drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
+    assert!(chat_runtime(&app, card).commands.awaiting_permissions());
+}
+
+#[test]
+fn a_stopped_pane_cannot_take_back_a_stale_provider_queue_entry() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("queued"));
+    let target = chat_runtime(&app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.capabilities.queue_remove = true;
+    snapshot.queued_messages = vec![provider_message("queued", "keep this request")];
+    assert!(runtime.provider_take_back(&runtime.snapshot.queued_messages[0]));
+    runtime.resume_failed = true;
+
+    for action in [
+        Action::TakeBackQueued(target, None),
+        Action::RemoveQueued(target, QueueEntry::Provider("queued".into())),
+        Action::Command(
+            target,
+            Command::StartQueued {
+                id: "queued".into(),
+            },
+        ),
+        Action::Command(target, Command::SendQueuedNow),
+    ] {
+        drop(app.handle_chat_ui(action));
+    }
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.recalling.is_empty());
+    assert_eq!(runtime.snapshot.queued_messages.len(), 1);
+    assert!(runtime.composer.text().trim().is_empty());
+}
+
+#[test]
 fn native_permissions_opens_locally_even_while_busy_and_preserves_attachments() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = live_chat(&mut app, Some("permissions"));
