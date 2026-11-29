@@ -46,7 +46,7 @@ pub struct ImagePart {
 }
 
 #[cfg(feature = "host")]
-pub use receive::{forget_connection, receive};
+pub use receive::{expire_idle, forget_connection, receive};
 
 #[cfg(feature = "host")]
 mod receive {
@@ -125,14 +125,18 @@ mod receive {
         connection: u64,
         part: ImagePart,
     ) -> Result<crate::device_service::Reply, String> {
-        let received = {
+        let (received, arm_deadline) = {
             let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
-            uploads.get_or_insert_with(Uploads::default).receive(
-                connection,
-                part,
-                Instant::now(),
-            )?
+            let uploads = uploads.get_or_insert_with(Uploads::default);
+            let was_empty = uploads.0.is_empty();
+            let received = uploads.receive(connection, part, Instant::now())?;
+            (received, was_empty && !uploads.0.is_empty())
         };
+        if arm_deadline {
+            // Later parts only move an existing deadline forward. The accept
+            // loop can discover that change when its scheduled deadline fires.
+            crate::daemon::wake();
+        }
         Ok(match received.checked()? {
             Received::Part(received) => crate::device_service::Reply::ImageStaging {
                 received,
@@ -148,6 +152,15 @@ mod receive {
                 attachment: Some(stage(&bytes, &name, max_bytes)?),
             },
         })
+    }
+
+    /// Releases abandoned image buffers and returns the next deadline, if any.
+    pub fn expire_idle(now: Instant) -> Option<Instant> {
+        UPLOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .and_then(|uploads| uploads.maintain(now))
     }
 
     /// Drops what an ended connection was sending: its window closed, lost
@@ -183,6 +196,16 @@ mod receive {
     }
 
     impl Uploads {
+        fn expire_idle(&mut self, now: Instant) {
+            self.0
+                .retain(|_, upload| now.saturating_duration_since(upload.touched) < IDLE);
+        }
+
+        pub(super) fn maintain(&mut self, now: Instant) -> Option<Instant> {
+            self.expire_idle(now);
+            self.0.values().map(|upload| upload.touched + IDLE).min()
+        }
+
         pub(super) fn forget(&mut self, connection: u64) {
             self.0.retain(|(owner, _), _| *owner != connection);
         }
@@ -193,8 +216,7 @@ mod receive {
             part: ImagePart,
             now: Instant,
         ) -> Result<Received, String> {
-            self.0
-                .retain(|_, upload| now.saturating_duration_since(upload.touched) < IDLE);
+            self.expire_idle(now);
             let key = (connection, part.upload);
             let max_bytes = crate::chat::AttachmentRules::for_provider(part.provider)
                 .max_image_bytes
@@ -543,6 +565,28 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("interrupted"), "{error}");
         assert_eq!(uploads.held(), 0);
+    }
+
+    #[test]
+    fn the_idle_deadline_releases_buffers_with_the_connection_still_open() {
+        let bytes = large_png();
+        let mut uploads = Uploads::default();
+        let start = Instant::now();
+        let mut abandoned = parts(&bytes, Provider::Codex).into_iter();
+        let mut active = parts(&bytes, Provider::Codex).into_iter();
+        uploads
+            .receive(1, abandoned.next().unwrap(), start)
+            .unwrap();
+        uploads.receive(1, active.next().unwrap(), start).unwrap();
+        let refresh = start + IDLE / 2;
+        uploads.receive(1, active.next().unwrap(), refresh).unwrap();
+
+        assert_eq!(uploads.maintain(refresh), Some(start + IDLE));
+        assert_eq!(uploads.capacity(), 3 * PART_BYTES);
+        assert_eq!(uploads.maintain(start + IDLE), Some(refresh + IDLE));
+        assert_eq!(uploads.capacity(), 2 * PART_BYTES);
+        assert_eq!(uploads.maintain(refresh + IDLE), None);
+        assert_eq!(uploads.capacity(), 0);
     }
 
     #[test]

@@ -68,9 +68,13 @@ impl Lifecycle {
         #[cfg(target_os = "linux")]
         self.settle_lost_native_owners(host);
         let retention = earliest(self.maintain_retention(host), self.settlement_retry);
-        let retention = earliest(retention, self.retry_suspended_custody(Instant::now()));
+        let deadline = earliest(retention, self.retry_suspended_custody(Instant::now()));
+        let deadline = earliest(
+            deadline,
+            crate::device_service::image_upload::expire_idle(Instant::now()),
+        );
         if !self.idle.enabled {
-            return retention;
+            return deadline;
         }
         let (candidate, gate, registry, evidence) = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -88,7 +92,7 @@ impl Lifecycle {
             // Waiting for it would stop the accept loop, so look again soon
             // and keep the idle deadline.
             let Some(_admission) = gate.try_exclusive() else {
-                return earliest(retention, Some(now + RETENTION_RETRY));
+                return earliest(deadline, Some(now + RETENTION_RETRY));
             };
             let quiescent = registry.is_some_and(|registry| {
                 let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -125,7 +129,7 @@ impl Lifecycle {
             false
         };
         let idle = self.idle.update(now, idle);
-        earliest(retention, idle)
+        earliest(deadline, idle)
     }
 
     #[cfg(target_os = "linux")]
