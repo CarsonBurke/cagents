@@ -26,7 +26,8 @@ pub(super) enum PendingPane {
 }
 
 pub(in crate::app) const RETAINED_COPY_TITLE: &str = "A copy of your unsent message";
-pub(in crate::app) const RETAINED_COPY_EXPLANATION: &str = "This conversation changed before you sent this, so cagents kept your text here. The conversation continues in its own pane. Copy what you still need, then close this copy. Closing it doesn't stop any agent.";
+const RETAINED_COPY_EXPLANATION: &str =
+    "Copy any text you still need, then close this copy. Closing it doesn't stop any agent.";
 
 impl Runtime {
     pub(super) fn awaiting_admission(&self) -> bool {
@@ -160,17 +161,20 @@ impl Cagents {
         matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime)) if runtime.awaiting_admission())
     }
 
-    /// A copy of an unsent draft kept beside the pane that holds its
-    /// conversation now: this window's own, and never admitted, so nothing
-    /// waits for it. A kept pane whose view retired it has no such pane
-    /// beside it, and stays what it is.
+    /// A local-only pane holding its exact saved source is an inert draft.
+    /// Its custody survives the pane that originally held the conversation.
     pub(in crate::app) fn is_retained_chat_copy(&self, card: CardId) -> bool {
         self.durable.local_only_cards.contains(&card)
             && self
                 .durable
                 .pending_chat_admissions
                 .get(&card)
-                .is_some_and(|source| self.shared_pane_holds_chat(card, source.id))
+                .is_some_and(|source| {
+                    self.card_state(card).is_some_and(|state| {
+                        state.existence.is_open()
+                            && matches!(&state.kind, CardKind::Chat(session) if session == source)
+                    })
+                })
     }
 
     /// Whether a shared pane other than `card` holds chat `chat`.
@@ -184,19 +188,20 @@ impl Cagents {
     }
 
     pub(super) fn pending_pane(&self, card: CardId) -> PendingPane {
-        let duplicate = || {
-            matches!(
+        if self.is_retained_chat_copy(card) {
+            PendingPane::Copy
+        } else if self.shared_views.quarantined.contains(&card) {
+            let duplicate = matches!(
                 self.card_state(card).map(|state| &state.kind),
                 Some(CardKind::Chat(session)) if self.shared_pane_holds_chat(card, session.id)
-            )
-        };
-        if self.shared_views.quarantined.contains(&card) && !duplicate() {
-            PendingPane::Fenced
-        } else if self.is_retained_chat_copy(card) || self.shared_views.quarantined.contains(&card)
-        {
+            );
             // A fenced alias of a pane that holds its conversation is a copy
             // of it in all but name.
-            PendingPane::Copy
+            if duplicate {
+                PendingPane::Copy
+            } else {
+                PendingPane::Fenced
+            }
         } else {
             PendingPane::Waiting {
                 held: self.channel_pane_view_hold(card),

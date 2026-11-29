@@ -20055,6 +20055,7 @@ impl Cagents {
                 // source must not turn the focus callback into a stop request.
                 if self.shared_views.quarantined.contains(&id)
                     || self.shared_views.detached_closes.contains_key(&id)
+                    || self.is_retained_chat_copy(id)
                 {
                     if !self
                         .card_state(id)

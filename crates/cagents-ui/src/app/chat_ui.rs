@@ -13050,13 +13050,7 @@ impl Cagents {
             return closed;
         }
         if self.chat_awaiting_admission(card) {
-            let Some(remove) = self.remove_chat_card(card, None) else {
-                return Task::none();
-            };
-            Arc::make_mut(&mut self.durable)
-                .pending_chat_admissions
-                .remove(&card);
-            return remove;
+            return self.remove_chat_card(card, None).unwrap_or_else(Task::none);
         }
         // A reopened conversation still being prepared has started nothing
         // from this pane, so closing it leaves the conversation as it was

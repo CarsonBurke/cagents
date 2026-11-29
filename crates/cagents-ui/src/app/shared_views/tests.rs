@@ -9248,6 +9248,8 @@ fn a_kept_closed_pane_admitted_with_its_first_identity_obeys_the_stop() {
                     snapshot.chat_drafts[&copy],
                     "an unsent message under the original identity"
                 );
+                assert!(next.is_retained_chat_copy(copy));
+                assert!(!next.waits_on_update_recovery());
                 assert!(!next.chat_start_pending(copy));
             } else {
                 assert!(next.durable.pending_chat_admissions.is_empty());

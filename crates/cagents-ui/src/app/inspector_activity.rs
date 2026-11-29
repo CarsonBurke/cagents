@@ -87,6 +87,10 @@ impl Cagents {
     /// pane already holds, so drawing it on every frame costs nothing more.
     pub(super) fn activity_status(&self, card: CardId, state: &CardState) -> Option<Status> {
         match (&state.kind, self.cards.get(&card)) {
+            (CardKind::Chat(_), _) if self.is_retained_chat_copy(card) => Some(Status {
+                glyph: Icon::Chat,
+                label: "Saved draft".to_owned(),
+            }),
             (CardKind::Chat(_), Some(CardRuntime::Chat(runtime))) => {
                 let (glyph, label) = runtime.inspector_status();
                 Some(Status {

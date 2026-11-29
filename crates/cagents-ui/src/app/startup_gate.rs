@@ -226,8 +226,7 @@ impl Cagents {
                 card.existence.is_open()
                     && match &card.kind {
                         CardKind::Chat(session) => {
-                            !session.is_unstarted()
-                                && !self.retained_startup_draft(card.id, session)
+                            !session.is_unstarted() && !self.retained_startup_draft(card.id)
                         }
                         CardKind::Terminal(session) => {
                             !terminal_ended(session) && !self.saved_terminal_ready(card.id)
@@ -241,10 +240,8 @@ impl Cagents {
     /// An exact retained local copy is saved data, not a hosted pane admitted
     /// by this window. A pending marker on a shared pane alone cannot waive
     /// its original attachment/readiness requirement.
-    fn retained_startup_draft(&self, card: CardId, session: &crate::chat::Session) -> bool {
-        self.durable.local_only_cards.contains(&card)
-            && self.durable.pending_chat_admissions.get(&card) == Some(session)
-            && self.chat_awaiting_admission(card)
+    fn retained_startup_draft(&self, card: CardId) -> bool {
+        self.is_retained_chat_copy(card) && self.chat_awaiting_admission(card)
     }
 
     #[cfg(test)]
@@ -394,7 +391,7 @@ impl Cagents {
             let CardKind::Chat(session) = &card.kind else {
                 continue;
             };
-            if session.is_unstarted() || self.retained_startup_draft(card.id, session) {
+            if session.is_unstarted() || self.retained_startup_draft(card.id) {
                 continue;
             }
             if self.chat_awaiting_admission(card.id) && (views_pending || !panes.is_empty()) {
