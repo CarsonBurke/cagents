@@ -1102,6 +1102,24 @@ impl PreparedWorktreeRemoval {
         Err(WORKTREE_CHANGED.into())
     }
 
+    fn lock_head(&self) -> Result<crate::repository::GitFileLock, String> {
+        use crate::repository::{CancellationToken, GitFileLock, RepositoryService};
+        use std::{ffi::OsStr, path::Path};
+
+        self.ensure_directories_current()?;
+        if RepositoryService::system("git")
+            .uses_files_ref_storage(self.checkout.path(), &CancellationToken::new())
+            .map_err(|error| error.to_string())?
+        {
+            return GitFileLock::acquire_beneath(&self.admin, OsStr::new("HEAD"));
+        }
+        // The linked worktree's reftable stack owns its HEAD. Its HEAD file
+        // is only a placeholder and Git writers lock the stack list instead.
+        let stack = crate::fs_safety::open_directory_beneath(&self.admin, Path::new("reftable"))
+            .map_err(|error| error.to_string())?;
+        GitFileLock::acquire_beneath(&stack, OsStr::new("tables.list"))
+    }
+
     /// The caller retains the daemon's worktree reservation through this call.
     pub fn remove(
         self,
@@ -1116,9 +1134,14 @@ impl PreparedWorktreeRemoval {
         let checkout_lock = mutation_lock(path.to_owned());
         let _root_guard = root_lock.lock().unwrap_or_else(|p| p.into_inner());
         let _checkout_guard = checkout_lock.lock().unwrap_or_else(|p| p.into_inner());
+        // The device locks serialize its requests. Git in another shell can
+        // still update detached HEAD, which Git's own clean-worktree check
+        // would not protect. Fence that ref before counting unique commits.
+        let mut head = self.lock_head()?;
         check_removable_worktree(&self.root, path)?;
         check_occupancy()?;
         self.ensure_current()?;
+        head.check()?;
         if deadline.saturating_duration_since(std::time::Instant::now()) < DEVICE_GIT_TIMEOUT {
             return Err("The worktree removal took too long to start. Retry to remove it.".into());
         }
@@ -1127,6 +1150,7 @@ impl PreparedWorktreeRemoval {
             .execute(&command, &CancellationToken::new())
             .and_then(|output| output.require_success(&command.program))
             .map_err(|error| error.reported_detail())?;
+        head.retired_with_directory();
         String::from_utf8(output.stdout)
             .map(Reply::Text)
             .map_err(|_| "Git output is not UTF-8".into())
@@ -2157,6 +2181,70 @@ mod tests {
         assert_eq!(error, WORKTREE_CHANGED);
         assert!(root.join(".worktrees/moved").is_dir());
         assert!(root.join(".worktrees/feature").is_dir());
+    }
+
+    #[test]
+    fn final_device_worktree_removal_fences_detached_head() {
+        use std::time::{Duration, Instant};
+
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::final_device_worktree_removal_fences_detached_head"
+        )) else {
+            return;
+        };
+        for format in ["files", "reftable"] {
+            let directory = crate::repository::retained_managed_fixture_directory();
+            let root = directory.path();
+            let init = std::process::Command::new("git")
+                .current_dir(root)
+                .env_remove("GIT_DEFAULT_REF_FORMAT")
+                .args([
+                    "-c",
+                    &format!("init.defaultRefFormat={format}"),
+                    "init",
+                    "-q",
+                    "-b",
+                    "main",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                init.status.success(),
+                "{}",
+                String::from_utf8_lossy(&init.stderr)
+            );
+            let service = crate::repository::RepositoryService::system("git");
+            let files = service
+                .uses_files_ref_storage(root, &crate::process::CancellationToken::new())
+                .unwrap();
+            if format == "reftable" && files {
+                // Git versions predating reftable ignore init.defaultRefFormat.
+                continue;
+            }
+            assert_eq!(files, format == "files");
+
+            git_output(root, &["config", "user.name", "Test"]);
+            git_output(root, &["config", "user.email", "test@example.invalid"]);
+            git_output(root, &["commit", "--allow-empty", "-m", "initial"]);
+            git_output(root, &["worktree", "add", "--detach", ".worktrees/feature"]);
+            let checkout = root.join(".worktrees/feature");
+            let head = git_output(&checkout, &["rev-parse", "HEAD"]);
+            PreparedWorktreeRemoval::prepare(root.into(), "feature")
+                .unwrap()
+                .remove(Instant::now() + Duration::from_secs(60), || {
+                    let attempt = std::process::Command::new("git")
+                        .current_dir(&checkout)
+                        .args(["commit", "--allow-empty", "-m", "detached commit"])
+                        .output()
+                        .unwrap();
+                    assert!(!attempt.status.success(), "{format}: detached HEAD moved");
+                    assert_eq!(git_output(&checkout, &["rev-parse", "HEAD"]), head);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!checkout.exists());
+        }
     }
 
     #[test]
