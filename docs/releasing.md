@@ -714,7 +714,8 @@ because the workflow only admits commits in main's history.
    the signed files from the original draft and validates their source
    against its tag.
 4. `mise run release -- publish VERSION --actions` again reads that record
-   from the build host, shows the harness commit, and after you type the
+   from the build host. It requires the tag's harness or a descendant on
+   current `origin/main`, shows the harness commit, and after you type the
    version (or with `--yes`) runs `scripts/publish-release --promote SHA256`.
    It refuses if the newest published release has changed since rehearsal. It
    downloads the draft, repeats every check on it except the smoke install,
