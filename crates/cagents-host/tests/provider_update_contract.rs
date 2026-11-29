@@ -51,7 +51,6 @@ const CURL: &str = r#"#!/bin/sh
 set -eu
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --output) output=$2; shift ;;
         https://downloads.claude.ai/claude-code-releases/*)
             request=${1#https://downloads.claude.ai/claude-code-releases/} ;;
     esac
@@ -74,7 +73,7 @@ case "$request" in
         : > "$releases/$request.downloaded" ;;
     *) exit 90 ;;
 esac
-/bin/cp -- "$releases/$request" "$output"
+/bin/cat -- "$releases/$request"
 "#;
 
 const CLAUDE: &str = r#"#!/bin/sh
