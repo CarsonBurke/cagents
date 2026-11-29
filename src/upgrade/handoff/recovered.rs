@@ -7,6 +7,11 @@ pub(super) const RECOVERED_FILE: &str = "daemon-upgrade.recovered.json";
 const ARCHIVE_PREFIX: &str = "daemon-upgrade.recovered.";
 const BINDINGS_FILE: &str = "daemon-upgrade.recovered-bindings.json";
 
+// A lease-holding daemon can open several Store handles during recovery.
+// Serialize publication, retirement and collection across those handles.
+#[cfg(any(feature = "host", test))]
+static RECOVERED_WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveredChat {
     pub evidence: Chat,
@@ -29,10 +34,8 @@ struct ArchiveStamp {
     revision: u64,
 }
 
-impl ArchiveStamp {
-    fn directory(self) -> String {
-        format!("{ARCHIVE_PREFIX}{}", self.lineage)
-    }
+fn archive_directory(lineage: uuid::Uuid) -> String {
+    format!("{ARCHIVE_PREFIX}{lineage}")
 }
 
 // A previous release may rewrite v1 and discard its extra fields. Retain
@@ -108,12 +111,13 @@ fn proof_file(proof: &HostSessionProof) -> Result<String, String> {
     Ok(format!("{:x}.json", Sha256::digest(bytes)))
 }
 
-fn archive_store(root: &fs_safety::Root, stamp: ArchiveStamp) -> Result<Option<Store>, String> {
-    let directory = match fs_safety::open_directory_beneath(root, Path::new(&stamp.directory())) {
-        Ok(directory) => directory,
-        Err(error) if error.is_not_found() => return Ok(None),
-        Err(error) => return Err(error.to_string()),
-    };
+fn archive_store(root: &fs_safety::Root, lineage: uuid::Uuid) -> Result<Option<Store>, String> {
+    let directory =
+        match fs_safety::open_directory_beneath(root, Path::new(&archive_directory(lineage))) {
+            Ok(directory) => directory,
+            Err(error) if error.is_not_found() => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
     let metadata = directory.metadata().map_err(|error| error.to_string())?;
     if metadata.uid() != crate::daemon::current_uid() || metadata.mode() & 0o077 != 0 {
         return Err("Recovered conversation archive is not privately owned".into());
@@ -277,7 +281,7 @@ impl StoredChat {
         let Some(((root, stamp), proof)) = root.zip(self.archive).zip(source.proof.as_ref()) else {
             return Ok(VisibleSources::default());
         };
-        let archive = archive_store(root, stamp)?
+        let archive = archive_store(root, stamp.lineage)?
             .ok_or("Published recovered conversation archive is missing")?;
         let shard = read_shard(&archive, &proof_file(proof)?, source.id, proof)?;
         Ok(VisibleSources {
@@ -593,12 +597,12 @@ impl Store {
 
     #[cfg(any(feature = "host", test))]
     pub fn record_recovered(&self, entries: &[RecoveredChat]) -> Result<(), String> {
-        let _update = self.unattached.lock().unwrap_or_else(|p| p.into_inner());
+        let _update = RECOVERED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
         let publication = self.plan_recovered(entries)?;
         for write in publication.archive {
             let directory = fs_safety::create_directory_beneath(
                 &self.root,
-                Path::new(&write.stamp.directory()),
+                Path::new(&archive_directory(write.stamp.lineage)),
                 0o700,
             )
             .map_err(|error| error.to_string())?;
@@ -616,7 +620,7 @@ impl Store {
 
     #[cfg(feature = "host")]
     pub fn preflight_recovered(&self, chats: &mut [Chat]) -> Result<(), String> {
-        let _update = self.unattached.lock().unwrap_or_else(|p| p.into_inner());
+        let _update = RECOVERED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
         let head = self.read_recovered()?;
         self.compact_checkpoint_sources(chats, &head)?;
         let entries = chats
@@ -868,7 +872,7 @@ impl Store {
     ) -> Result<ArchiveWrite, String> {
         let existing = previous
             .map(|previous| {
-                let archive = archive_store(&self.root, previous)?
+                let archive = archive_store(&self.root, previous.lineage)?
                     .ok_or("Published recovered conversation archive is missing")?;
                 if archive
                     .root
@@ -981,7 +985,7 @@ impl Store {
 
     #[cfg(feature = "host")]
     pub fn retire_recovered(&self, id: crate::model::TerminalId) -> Result<(), String> {
-        let _update = self.unattached.lock().unwrap_or_else(|p| p.into_inner());
+        let _update = RECOVERED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
         let mut head = self.read_recovered()?;
         let Some(retired) = head.remove(&id) else {
             return Ok(());
@@ -1011,27 +1015,69 @@ impl Store {
                 }
             }
         }
-        if let Some(stamp) = retired.archive
-            && let Some(archive) = archive_store(&self.root, stamp)?
-        {
-            // Retire the authoritative head first. Cleanup through the held
-            // directory descriptor, even if the directory's name has moved.
-            loop {
-                let (names, more) = fs_safety::first_entries_within(&archive.root, 256)
-                    .map_err(|error| error.to_string())?;
-                for name in names {
-                    fs_safety::unlink_within(&archive.root, &name)
-                        .map_err(|error| error.to_string())?;
-                }
-                if !more {
-                    break;
-                }
-            }
-            fs_safety::remove_directory_within(&self.root, OsStr::new(&stamp.directory()))
-                .map_err(|error| error.to_string())?;
-            fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())?;
+        if let Some(stamp) = retired.archive {
+            self.remove_recovered_archive(stamp.lineage)?;
         }
         Ok(())
+    }
+
+    /// The private archive directories are themselves the durable cleanup
+    /// candidates. Current v1 heads can name them through the bindings file.
+    #[cfg(any(feature = "host", test))]
+    pub fn collect_recovered_archives(&self) -> Result<(), String> {
+        let _update = RECOVERED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
+        let head = self.read_recovered()?;
+        let live: std::collections::BTreeSet<_> = head
+            .values()
+            .filter_map(|saved| saved.archive.map(|stamp| stamp.lineage))
+            .collect();
+        let mut obsolete = Vec::new();
+        fs_safety::any_entry_within(&self.root, |name| {
+            if let Some(name) = name.to_str()
+                && let Some(suffix) = name.strip_prefix(ARCHIVE_PREFIX)
+                && let Ok(lineage) = uuid::Uuid::parse_str(suffix)
+                && name == archive_directory(lineage)
+                && !live.contains(&lineage)
+            {
+                obsolete.push(lineage);
+            }
+            false
+        })
+        .map_err(|error| error.to_string())?;
+        if obsolete.is_empty() {
+            return Ok(());
+        }
+        // A writer may have renamed the head but failed its directory sync.
+        // Make the observed head durable before reclaiming any of its history.
+        fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())?;
+        let mut failed = None;
+        for lineage in obsolete {
+            if let Err(error) = self.remove_recovered_archive(lineage) {
+                failed.get_or_insert(error);
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn remove_recovered_archive(&self, lineage: uuid::Uuid) -> Result<(), String> {
+        let Some(archive) = archive_store(&self.root, lineage)? else {
+            return Ok(());
+        };
+        loop {
+            let (names, more) = fs_safety::first_entries_within(&archive.root, 256)
+                .map_err(|error| error.to_string())?;
+            for name in names {
+                fs_safety::unlink_within(&archive.root, &name)
+                    .map_err(|error| error.to_string())?;
+            }
+            if !more {
+                break;
+            }
+        }
+        fs_safety::remove_directory_within(&self.root, OsStr::new(&archive_directory(lineage)))
+            .map_err(|error| error.to_string())?;
+        fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())
     }
 }
 
@@ -1251,7 +1297,9 @@ mod tests {
         newer.replacement.proof.as_mut().unwrap().host_incarnation = "newer".into();
         let planned = store.plan_recovered(std::slice::from_ref(&newer)).unwrap();
         for write in &planned.archive {
-            let archive = archive_store(&store.root, write.stamp).unwrap().unwrap();
+            let archive = archive_store(&store.root, write.stamp.lineage)
+                .unwrap()
+                .unwrap();
             for (name, content) in &write.shards {
                 archive.write_named(name, content).unwrap();
             }
@@ -1294,6 +1342,7 @@ mod tests {
         store
             .write_named(RECOVERED_FILE, &serde_json::to_vec(&legacy).unwrap())
             .unwrap();
+        store.collect_recovered_archives().unwrap();
         assert!(store.recovered_chats().unwrap().proves(
             oldest,
             &last.replacement,
@@ -1328,6 +1377,10 @@ mod tests {
             );
         }
 
+        let stamp = store.read_recovered().unwrap()[&retry.replacement.id]
+            .archive
+            .unwrap();
+        let proof_archive = directory.path().join(archive_directory(stamp.lineage));
         let mut unrelated = newer;
         let different_thread = uuid::Uuid::new_v4().to_string();
         unrelated.evidence.source.launch.session_id = Some(different_thread.clone());
@@ -1344,6 +1397,41 @@ mod tests {
             &unrelated.replacement,
             unrelated.replacement.proof.as_ref().unwrap()
         ));
+        assert!(proof_archive.is_dir());
+        store.collect_recovered_archives().unwrap();
+        assert!(!proof_archive.exists());
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn archive_collection_retries_after_close_already_removed_the_head() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let first = recovered_fixture(crate::agent::Provider::Claude);
+        store
+            .record_recovered(std::slice::from_ref(&first))
+            .unwrap();
+        let mut second = first.clone();
+        second.evidence.source = first.replacement;
+        second.replacement.proof.as_mut().unwrap().host_incarnation = "second".into();
+        store
+            .record_recovered(std::slice::from_ref(&second))
+            .unwrap();
+        let id = second.replacement.id;
+        let stamp = store.read_recovered().unwrap()[&id].archive.unwrap();
+        let archive = directory.path().join(archive_directory(stamp.lineage));
+        let blocker = archive.join("unremovable-during-close");
+        fs::create_dir(&blocker).unwrap();
+        assert!(store.retire_recovered(id).is_err());
+        assert!(store.read_recovered().unwrap().is_empty());
+        assert!(archive.is_dir());
+        fs::remove_dir(blocker).unwrap();
+        drop(store);
+
+        let reopened = Store::open(directory.path()).unwrap();
+        reopened.collect_recovered_archives().unwrap();
+        assert!(!archive.exists());
+        reopened.collect_recovered_archives().unwrap();
     }
 
     #[test]

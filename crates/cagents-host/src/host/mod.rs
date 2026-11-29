@@ -612,6 +612,18 @@ fn start_runtime_collection(
                 Ok(files) => tracing::info!(files, "removed expired upgrade evidence"),
                 Err(error) => tracing::warn!(%error, "upgrade evidence collection did not finish"),
             }
+            let store = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .upgrade_evidence
+                .clone();
+            if let Some(store) = store
+                && let Err(error) = service::attempt("recovered conversation archive collection", || {
+                    store.collect_recovered_archives()
+                })
+            {
+                tracing::warn!(%error, "superseded conversation proof archives were not fully swept");
+            }
             if let Err(error) = service::attempt("account history staging cleanup", || {
                 crate::account::handoff::sweep_codex().map_err(|error| error.to_string())
             }) {
