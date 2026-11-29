@@ -1150,7 +1150,7 @@ and calls with richer completion records.
 ```sh
 scratch=$(mktemp -d /var/tmp/cagents-transcript.XXXXXX)
 python3 tests/fixtures/codex-transcript-benchmark.py "$scratch"
-for scenario in latest deep append warm-deep; do
+for scenario in latest near-tail deep append warm-deep; do
     CAGENTS_BUILD_REMOTE=local TMPDIR="$scratch" \
         CAGENTS_TRANSCRIPT_FIXTURE="$scratch" CAGENTS_TRANSCRIPT_SCENARIO="$scenario" \
         mise run test:host -- --lib \
@@ -1160,8 +1160,9 @@ done
 
 Each process reports page-building time, logical bytes read (`/proc/self/io`
 `rchar`), process peak RSS, and a digest of the entries and earlier cursor.
-Latest and deep start with an empty daemon cache. Append primes the cache
-with a latest read, then adds one turn. Warm-deep repeats the same deep query.
+Latest, near-tail (turn 890), and deep (turn 60) start with an empty daemon
+cache. Append primes the cache with a latest read, then adds one turn.
+Warm-deep repeats the same deep query.
 Process peak RSS includes any priming read. The fixture copy can warm the
 filesystem page cache.
 
