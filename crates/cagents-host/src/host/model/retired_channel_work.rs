@@ -309,8 +309,8 @@ mod tests {
     /// The rows of `db` as a schema before 30 holds them. Schema 30 adds
     /// each channel's checkout, which a channel made before it lacks: it
     /// works in the main checkout. Schema 32 adds automation attention
-    /// resolution and schema 33 lineage predecessors; neither backfills a
-    /// record for this fixture.
+    /// resolution, schema 33 lineage predecessors, schema 34 project order,
+    /// and schema 35 chat-pane successions all start empty for this fixture.
     fn rows_without_checkouts(db: &Connection) -> BTreeMap<String, Vec<Vec<Value>>> {
         let mut rows = rows(db);
         for channel in rows.get_mut("channels").unwrap() {
@@ -320,6 +320,7 @@ mod tests {
             "automation_attention_resolution",
             "session_lineage_predecessors",
             "project_order",
+            "chat_pane_successions",
         ] {
             assert_eq!(rows.remove(table), Some(Vec::new()), "{table}");
         }
