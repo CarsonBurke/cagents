@@ -1800,9 +1800,9 @@ for line in sys.stdin:
     let mut changed = confirmed.clone();
     changed.launch.recipe.arguments = vec!["--resume".into(), B.into()];
     assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
-    changed = confirmed.clone();
-    changed.proof = restored.proof.clone();
-    assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
+    let mut unissued = confirmed.clone();
+    unissued.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("unissued-incarnation");
+    assert!(super::super::chat::resolve_upgrade(&replacement, &unissued).is_err());
     changed = confirmed.clone();
     changed.id = TerminalId::new();
     assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
@@ -1881,10 +1881,8 @@ for line in sys.stdin:
         third
     );
     assert!(super::super::chat::resolve_upgrade(&replacement, &changed).is_err());
+    assert!(super::super::chat::resolve_upgrade(&replacement, &unissued).is_err());
     let mut unrelated = confirmed.clone();
-    unrelated.proof = third.proof.clone();
-    assert!(super::super::chat::resolve_upgrade(&replacement, &unrelated).is_err());
-    unrelated = confirmed.clone();
     unrelated.launch.recipe.arguments = vec!["--resume".into(), B.into()];
     assert!(super::super::chat::resolve_upgrade(&replacement, &unrelated).is_err());
     restore_upgrade_from(
