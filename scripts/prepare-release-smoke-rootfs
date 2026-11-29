@@ -3,6 +3,7 @@
 set -euo pipefail
 
 PROGRAM=prepare-release-smoke-rootfs
+RECOVER_CACHE_IDENTITY=0
 CACHE=${CAGENTS_RELEASE_SMOKE_CACHE:-"${XDG_CACHE_HOME:-$HOME/.cache}/cagents-release-smoke/ubuntu-24.04-amd64-v5"}
 BASE_URL=https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-amd64.tar.gz
 BASE_SHA256=6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9
@@ -14,10 +15,12 @@ while (($#)); do
         --cache)
             (($# >= 2)) && [[ -n $2 ]] || fail '--cache requires a value'
             CACHE=$2; shift 2 ;;
+        --recover-cache-identity) RECOVER_CACHE_IDENTITY=1; shift ;;
         --help)
-            printf '%s\n' 'Usage: scripts/prepare-release-smoke-rootfs [--cache DIR]' \
+            printf '%s\n' 'Usage: scripts/prepare-release-smoke-rootfs [--cache DIR] [--recover-cache-identity]' \
                 'Prepare an isolated Ubuntu 24.04 amd64 runtime with real package dependencies.' \
                 'Downloads the pinned official base and installs runtime packages using network-enabled bubblewrap.' \
+                '--recover-cache-identity repairs an interrupted cache marker without provisioning the rootfs.' \
                 'Prints the prepared rootfs path. Artifact smoke uses it offline and never installs on the host.' \
                 'DIR defaults to CAGENTS_RELEASE_SMOKE_CACHE or ${XDG_CACHE_HOME:-$HOME/.cache}/cagents-release-smoke/ubuntu-24.04-amd64-v5.'
             exit 0 ;;
@@ -27,7 +30,15 @@ done
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail 'Linux x86_64 is required'
 CALLER_UID=$(id -u)
 [[ $CALLER_UID != 0 ]] || fail 'run as your ordinary nonroot user'
-for command in bwrap curl tar sha256sum flock realpath stat mktemp cp mv rm timeout; do
+if ((RECOVER_CACHE_IDENTITY)); then
+    # Leave a fresh or already marked cache to the requested builder.
+    [[ -e $CACHE/.lock && ! -s $CACHE/.cagents-release-smoke-cache ]] || exit 0
+else
+    for command in bwrap curl tar sha256sum mktemp cp rm timeout; do
+        command -v "$command" >/dev/null || fail "required command not found: $command"
+    done
+fi
+for command in flock realpath stat mv; do
     command -v "$command" >/dev/null || fail "required command not found: $command"
 done
 umask 077
@@ -44,6 +55,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/release-cache-identity"
 lock_release_cache_identity "$CACHE/.cagents-release-smoke-cache" "$CACHE_ID" \
     'another preparation owns this cache' \
     'cache marker does not match this runtime; use a different cache'
+((! RECOVER_CACHE_IDENTITY)) || exit 0
 # A previous preparation can leave its scratch tree if it was killed. Every
 # writer uses this lock, and smoke runs only read the published rootfs.
 (
