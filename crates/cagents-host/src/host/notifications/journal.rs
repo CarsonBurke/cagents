@@ -23,8 +23,11 @@ const KEYS_PER_SESSION: i64 = 32;
 const HAS_PREVIEW: &str =
     "CASE WHEN json_valid(event) THEN json_type(event, '$.content') = 'object' ELSE 0 END";
 
+mod rollback;
+
 mod schema {
     diesel::table! {
+        #[sql_name = "attention_notices"]
         notices (session) {
             session -> Text,
             id -> Text,
@@ -32,10 +35,18 @@ mod schema {
             delivered -> Bool,
             acknowledged -> Bool,
             ordinal -> BigInt,
+            desktop_group -> Nullable<Text>,
         }
     }
     diesel::table! {
         seen (ordinal) {
+            session -> Text,
+            evidence -> Text,
+            ordinal -> BigInt,
+        }
+    }
+    diesel::table! {
+        attention_evidence (ordinal) {
             session -> Text,
             evidence -> Text,
             ordinal -> BigInt,
@@ -96,8 +107,9 @@ mod schema {
     diesel::allow_tables_to_appear_in_same_query!(notices, seen, owners, review_requests_seen);
 }
 use schema::{
-    notices, owners, portal_group_withdrawals, retained_attention_turns, review_census_stamps,
-    review_censuses, review_notice_points, review_requests_seen, review_watches, seen,
+    attention_evidence, notices, owners, portal_group_withdrawals, retained_attention_turns,
+    review_census_stamps, review_censuses, review_notice_points, review_requests_seen,
+    review_watches, seen,
 };
 
 // PRAGMAs describe the SQLite connection rather than application rows.
@@ -184,15 +196,11 @@ impl Journal {
         connection
             .batch_execute("PRAGMA synchronous=FULL;")
             .map_err(OpenError::retryable)?;
-        connection.batch_execute(&format!("CREATE TABLE IF NOT EXISTS notices (
+        connection.immediate_transaction(|connection| {
+            connection.batch_execute("CREATE TABLE IF NOT EXISTS notices (
                 session TEXT PRIMARY KEY, id TEXT NOT NULL, event TEXT NOT NULL,
                 delivered INTEGER NOT NULL, acknowledged INTEGER NOT NULL,
                 ordinal INTEGER NOT NULL);
-            CREATE INDEX IF NOT EXISTS notices_ordinal ON notices(ordinal);
-            CREATE INDEX IF NOT EXISTS notices_id ON notices(id);
-            CREATE INDEX IF NOT EXISTS notices_attention ON notices(acknowledged, ordinal DESC);
-            CREATE INDEX IF NOT EXISTS notices_other ON notices(ordinal) WHERE instr(session, ':') > 0;
-            CREATE INDEX IF NOT EXISTS notices_previews ON notices(session) WHERE {HAS_PREVIEW};
             CREATE TABLE IF NOT EXISTS seen (
                 session TEXT NOT NULL, evidence TEXT NOT NULL, ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
                 UNIQUE(session, evidence));
@@ -212,7 +220,10 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS retained_attention_turns (
                 session TEXT PRIMARY KEY, actor TEXT NOT NULL, generation INTEGER NOT NULL,
                 outcome_through INTEGER NOT NULL);
-            PRAGMA user_version=3;")).map_err(OpenError::retryable)?;
+            PRAGMA user_version=3;")?;
+            rollback::install(connection)?;
+            prune_acknowledged(connection, 0)
+        }).map_err(OpenError::retryable)?;
         Ok(Self(connection, None))
     }
 
@@ -227,6 +238,12 @@ impl Journal {
         url.query_pairs_mut().append_pair("mode", "ro");
         let mut connection =
             SqliteConnection::establish(url.as_str()).map_err(|error| error.to_string())?;
+        if !rollback::has_durable_notices(&mut connection).map_err(|error| error.to_string())? {
+            // A reader can arrive before the broker has upgraded the journal.
+            connection
+                .batch_execute("CREATE TEMP VIEW attention_notices AS SELECT * FROM main.notices")
+                .map_err(|error| error.to_string())?;
+        }
         connection
             .batch_execute("PRAGMA query_only=ON; PRAGMA busy_timeout=100;")
             .map_err(|error| error.to_string())?;
@@ -672,6 +689,8 @@ impl Journal {
                     notices::delivered.eq(notice.delivered),
                     notices::acknowledged.eq(notice.acknowledged),
                     notices::ordinal.eq(ordinal),
+                    notices::desktop_group
+                        .eq(super::batching::desktop_id_for_key(&session).to_string()),
                 );
                 let insert = diesel::insert_into(notices::table)
                     .values((notices::session.eq(&session), values.clone()));
@@ -693,19 +712,6 @@ impl Journal {
                         ))
                         .execute(connection)?;
                 }
-                let recent_seen = diesel::alias!(seen as recent_seen);
-                diesel::delete(
-                    seen::table.filter(seen::session.eq(&session)).filter(
-                        seen::ordinal.ne_all(
-                            recent_seen
-                                .filter(recent_seen.field(seen::session).eq(&session))
-                                .select(recent_seen.field(seen::ordinal))
-                                .order(recent_seen.field(seen::ordinal).desc())
-                                .limit(KEYS_PER_SESSION),
-                        ),
-                    ),
-                )
-                .execute(connection)?;
                 prune_other_targets(connection, admission.withdraw_previous)?;
                 if acknowledged && written != 0 {
                     prune_acknowledged(connection, 0)?;
@@ -992,8 +998,10 @@ impl Journal {
                     remember_notice_withdrawal(connection, &key, &id)?;
                     delete_notice(connection, &key, &id)?;
                 } else {
-                    diesel::delete(seen::table.filter(seen::session.eq(&key)))
-                        .execute(connection)?;
+                    diesel::delete(
+                        attention_evidence::table.filter(attention_evidence::session.eq(&key)),
+                    )
+                    .execute(connection)?;
                 }
                 diesel::delete(owners::table.find(&key)).execute(connection)?;
                 diesel::sql_query("DELETE FROM retained_attention_turns WHERE session=?1")
@@ -1137,7 +1145,8 @@ fn prune_acknowledged(db: &mut SqliteConnection, reserve: i64) -> QueryResult<()
 
 fn delete_notice(db: &mut SqliteConnection, key: &str, id: &str) -> QueryResult<()> {
     diesel::delete(notices::table.find(key)).execute(db)?;
-    diesel::delete(seen::table.filter(seen::session.eq(key))).execute(db)?;
+    diesel::delete(attention_evidence::table.filter(attention_evidence::session.eq(key)))
+        .execute(db)?;
     diesel::delete(review_notice_points::table.find(id)).execute(db)?;
     Ok(())
 }
@@ -1963,7 +1972,7 @@ mod tests {
         run.target = Target::AgentRun(crate::model::RunId::new());
         assert!(journal.record(run.clone(), false).is_err());
         assert_eq!(
-            seen::table
+            attention_evidence::table
                 .count()
                 .get_result::<i64>(&mut journal.0)
                 .unwrap(),
@@ -2536,11 +2545,220 @@ mod tests {
         assert!(!evicted);
         let oldest_recent = "10000000-0000-0000-0000-000000000002";
         let replay_retained = diesel::select(diesel::dsl::exists(
-            seen::table.filter(seen::session.eq(oldest_recent)),
+            attention_evidence::table.filter(attention_evidence::session.eq(oldest_recent)),
         ))
         .get_result::<bool>(&mut journal.0)
         .unwrap();
         assert!(replay_retained);
+    }
+
+    #[test]
+    fn v3_global_prune_preserves_unread_identity_and_replay_across_rollback() {
+        use rusqlite::{Connection, OptionalExtension, params};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("attention.sqlite3");
+        let first_session = TerminalId::new();
+        let mut first = event(first_session, "initially outside the projection");
+        first.content = Some(crate::notifications::Content {
+            conversation: "Private conversation".into(),
+            preview: "Private response".into(),
+            request: None,
+        });
+        let first_id = Uuid::new_v4();
+        crate::secure_file::prepare_private_sqlite_file(&path).unwrap();
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "PRAGMA user_version=3;
+                 CREATE TABLE notices (
+                    session TEXT PRIMARY KEY, id TEXT NOT NULL, event TEXT NOT NULL,
+                    delivered INTEGER NOT NULL, acknowledged INTEGER NOT NULL, ordinal INTEGER NOT NULL
+                 );
+                 CREATE TABLE seen (
+                    session TEXT NOT NULL, evidence TEXT NOT NULL, ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
+                    UNIQUE(session, evidence)
+                 );",
+            )
+            .unwrap();
+        let serialized = serde_json::to_string(&first).unwrap();
+        legacy
+            .execute(
+                "INSERT INTO notices VALUES (?1, ?2, ?3, 1, 0, 1)",
+                params![first_session.to_string(), first_id.to_string(), serialized],
+            )
+            .unwrap();
+        legacy
+            .execute(
+                "WITH RECURSIVE numbers(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM numbers WHERE n <= ?1)
+                 INSERT INTO notices
+                 SELECT printf('10000000-0000-0000-0000-%012x', n),
+                        printf('20000000-0000-0000-0000-%012x', n),
+                        json_set(?2, '$.target.Session', printf('10000000-0000-0000-0000-%012x', n),
+                                    '$.source_session', printf('10000000-0000-0000-0000-%012x', n)),
+                        1, 0, n
+                 FROM numbers",
+                params![MAX_SESSIONS, serialized],
+            )
+            .unwrap();
+        legacy
+            .execute(
+                "INSERT INTO seen SELECT session, json_extract(event, '$.evidence'), ordinal FROM notices",
+                [],
+            )
+            .unwrap();
+        drop(legacy);
+        let second_session: TerminalId = "10000000-0000-0000-0000-000000000002".parse().unwrap();
+        let second_id: Uuid = "20000000-0000-0000-0000-000000000002".parse().unwrap();
+        let sessions = [(first_session, i64::MAX), (second_session, i64::MAX)].into();
+        let ids = [(first_id, first_session), (second_id, second_session)].into();
+        let mut reader = Journal::open_reader(&path).unwrap();
+        assert_eq!(reader.unread_predecessor_ids(&sessions).unwrap(), ids);
+        drop(reader);
+        drop(Journal::open(&path).unwrap());
+
+        // Use a separate connection with only the legacy statements, including
+        // the projection trim on the first admission after rolling back.
+        let mut legacy = Connection::open(&path).unwrap();
+        let tx = legacy.transaction().unwrap();
+        let projection = |db: &Connection| {
+            db.query_row("SELECT count(*) FROM notices", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(projection(&tx), MAX_SESSIONS);
+        let recent = event(TerminalId::new(), "written by the rollback daemon");
+        let recent_session = recent.target.storage_key();
+        let recent_id = Uuid::new_v4();
+        let admission = |session: &str, event: &Event| {
+            tx.query_row(
+                "INSERT INTO seen(session,evidence) VALUES (?1,?2)
+                 ON CONFLICT DO NOTHING RETURNING ordinal",
+                params![session, serde_json::to_string(&event.evidence).unwrap()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .unwrap()
+        };
+        assert_eq!(admission(&first_session.to_string(), &first), None);
+        let ordinal = admission(&recent_session, &recent).unwrap();
+        assert!(ordinal > MAX_SESSIONS + 1);
+        tx.execute(
+            "INSERT INTO notices VALUES (?1, ?2, ?3, 0, 0, ?4)",
+            params![
+                recent_session,
+                recent_id.to_string(),
+                serde_json::to_string(&recent).unwrap(),
+                ordinal
+            ],
+        )
+        .unwrap();
+        let evicted: String = tx
+            .query_row(
+                "SELECT session FROM notices ORDER BY ordinal DESC LIMIT 1 OFFSET ?1",
+                [MAX_SESSIONS],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(evicted, second_session.to_string());
+        tx.execute("DELETE FROM notices WHERE session=?1", [&evicted])
+            .unwrap();
+        tx.execute(
+            "DELETE FROM seen WHERE session NOT IN (SELECT session FROM notices)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(admission(&evicted, &first), None);
+        tx.execute(
+            "UPDATE notices SET delivered=1, acknowledged=1 WHERE session=?1",
+            [&recent_session],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(projection(&legacy), MAX_SESSIONS);
+        assert_eq!(
+            legacy
+                .query_row(
+                    "SELECT count(*) FROM attention_notices WHERE session IN (?1,?2) AND json_type(event, '$.content') = 'object'",
+                    params![first_session.to_string(), second_session.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
+        let withdrawals = |id: Uuid| {
+            legacy
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM portal_group_withdrawals WHERE id=?1)",
+                    [id.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
+        for (id, session) in &ids {
+            assert!(withdrawals(*id));
+            assert!(withdrawals(super::super::batching::desktop_id_for_key(
+                &session.to_string()
+            )));
+        }
+        let retired = "10000000-0000-0000-0000-000000000003";
+        legacy
+            .execute("DELETE FROM notices WHERE session=?1", [retired])
+            .unwrap();
+        legacy
+            .execute("DELETE FROM seen WHERE session=?1", [retired])
+            .unwrap();
+        drop(legacy);
+
+        let mut journal = Journal::open(&path).unwrap();
+        assert_eq!(journal.unread_predecessor_ids(&sessions).unwrap(), ids);
+        assert!(journal.record(first, false).unwrap().is_none());
+        assert!(journal.record(recent, false).unwrap().is_none());
+        assert_eq!(
+            notices::table
+                .find(recent_session)
+                .select((notices::id, notices::acknowledged, notices::delivered))
+                .first::<(String, bool, bool)>(&mut journal.0)
+                .unwrap(),
+            (recent_id.to_string(), true, true)
+        );
+        assert_eq!(
+            journal.acknowledge(first_id).unwrap(),
+            Some(first_session.to_string())
+        );
+        let retired_key = event(retired.parse().unwrap(), "initially outside the projection");
+        assert!(journal.record(retired_key, false).unwrap().is_some());
+        assert_eq!(projection(&Connection::open(&path).unwrap()), MAX_SESSIONS);
+        drop(journal);
+
+        // The older retire path must also work after the notice and its
+        // evidence have left v3. It deletes the exact retained-turn key.
+        let mut legacy = Connection::open(&path).unwrap();
+        let tx = legacy.transaction().unwrap();
+        let key = second_session.to_string();
+        for table in ["notices", "seen", "owners", "retained_attention_turns"] {
+            let deleted = tx
+                .execute(&format!("DELETE FROM {table} WHERE session=?1"), [&key])
+                .unwrap();
+            if table == "notices" {
+                assert_eq!(deleted, 0);
+            }
+        }
+        tx.commit().unwrap();
+        drop(legacy);
+        let mut journal = Journal::open(&path).unwrap();
+        assert!(
+            journal
+                .unread_predecessor_ids(&sessions)
+                .unwrap()
+                .is_empty()
+        );
+        let replay = event(second_session, "initially outside the projection");
+        assert_ne!(
+            journal.record(replay, false).unwrap().unwrap().id,
+            second_id
+        );
     }
 
     #[test]
@@ -2600,7 +2818,9 @@ mod tests {
         reader
             .visit_unread_sessions(&[session], |id, event| events.push((id, event)))
             .unwrap();
-        assert_eq!(events, [(session, original.clone())]);
+        let mut retained = original.clone();
+        retained.content = None;
+        assert_eq!(events, [(session, retained)]);
 
         journal.clear_content().unwrap();
         assert_eq!(
@@ -2648,8 +2868,8 @@ mod tests {
         assert_eq!(history, MAX_SESSIONS);
         let oldest_history = "10000000-0000-0000-0000-000000000002";
         assert_eq!(
-            seen::table
-                .filter(seen::session.eq(oldest_history))
+            attention_evidence::table
+                .filter(attention_evidence::session.eq(oldest_history))
                 .count()
                 .get_result::<i64>(&mut journal.0)
                 .unwrap(),
@@ -2672,8 +2892,8 @@ mod tests {
         journal.retire(Target::Session(session)).unwrap();
         assert!(journal.acknowledge(replacement.id).unwrap().is_none());
         assert_eq!(
-            seen::table
-                .filter(seen::session.eq(session.to_string()))
+            attention_evidence::table
+                .filter(attention_evidence::session.eq(session.to_string()))
                 .count()
                 .get_result::<i64>(&mut journal.0)
                 .unwrap(),
@@ -2691,7 +2911,10 @@ mod tests {
                 .record(event(session, &number.to_string()), true)
                 .unwrap();
         }
-        let count: i64 = seen::table.count().get_result(&mut journal.0).unwrap();
+        let count: i64 = attention_evidence::table
+            .count()
+            .get_result(&mut journal.0)
+            .unwrap();
         assert_eq!(count, KEYS_PER_SESSION);
         assert_eq!(journal.list().unwrap().len(), 1);
         assert!(journal.list().unwrap()[0].delivered);
