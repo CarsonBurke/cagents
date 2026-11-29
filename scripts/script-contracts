@@ -73,7 +73,7 @@ JOBS = (
     Job("native evidence", shards=3, suites=(
         Suite("native evidence", "tests/native_evidence.py",
               sources=(*FIXTURE_HOME_HELPERS, "scripts/native-evidence", "scripts/native-evidence-remote",
-                       "scripts/native-evidence-shots.py",
+                       "scripts/native-evidence-seed.py", "scripts/native-evidence-shots.py",
                        "scripts/pr-screenshots", "scripts/offload_client.py",
                        "scripts/cargo-gate-command.py", "scripts/git-ancestry.sh", "scripts/native_slots.py",
                        "scripts/run-development", "scripts/cargo_build_layout.py", "scripts/cargo-lane", "scripts/cargo_warnings.py"),

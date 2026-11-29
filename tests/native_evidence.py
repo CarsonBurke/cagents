@@ -3663,6 +3663,12 @@ class SeedRestore(unittest.TestCase):
                     target = fixture / relative
                     os.utime(target, (1, 1))
                     original[relative] = target.stat().st_ino
+                # Both names of the transcript belong to the restored tree.
+                alias = "state/session.jsonl"
+                for parent in (seed, fixture):
+                    (parent / alias).parent.mkdir()
+                    (parent / alias).hardlink_to(parent / relatives[1])
+                original[alias] = original[relatives[1]]
                 provider = fixture / "home/.claude"
                 provider_identity = (provider.stat().st_dev, provider.stat().st_ino)
                 unrelated = root / "unrelated"
@@ -3684,7 +3690,7 @@ class SeedRestore(unittest.TestCase):
                     env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
                     capture_output=True, text=True, timeout=HANG_GUARD, **credentials)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                for relative in relatives:
+                for relative in original:
                     path = fixture / relative
                     self.assertEqual(path.read_text(), "saved")
                     self.assertEqual(stat.S_IMODE(path.stat().st_mode), saved_mode)
@@ -3692,6 +3698,44 @@ class SeedRestore(unittest.TestCase):
                 self.assertEqual((provider.stat().st_dev, provider.stat().st_ino), provider_identity)
                 self.assertEqual(unrelated.read_text(), "outside the fixture")
                 self.assertEqual(stat.S_IMODE(unrelated.stat().st_mode), 0o444)
+
+    def test_external_hard_links_refuse_restore_before_changes(self):
+        for mode in (0o444, 0o644):
+            with self.subTest(mode=oct(mode)), tempfile.TemporaryDirectory(
+                    prefix="native-seed-external-link-", dir="/var/tmp") as temporary:
+                root = Path(temporary)
+                seed, fixture = root / "seed", root / "fixture"
+                for parent in (seed, fixture):
+                    parent.mkdir()
+                    (parent / ".cagents-fixture-root").touch()
+                    (parent / "nested").mkdir()
+                    (parent / "ordinary").write_text("saved" if parent == seed else "changed")
+                # A root-first walk sees this chmod candidate before the linked files.
+                ordinary = fixture / "ordinary"
+                ordinary.chmod(0o444)
+                outside = seed / "outside-fixture"
+                outside.write_text("external bytes")
+                outside.chmod(mode)
+                (seed / "nested/shared").write_text("saved bytes")
+                (fixture / "nested/shared").hardlink_to(outside)
+                (fixture / "nested/alias").hardlink_to(outside)
+                before = {path: (path.stat(), path.read_text()) for path in (ordinary, outside)}
+
+                result = subprocess.run(
+                    ["/usr/bin/python3", "-I", str(REPOSITORY / "scripts/native-evidence-seed.py"),
+                     str(seed), str(fixture)],
+                    env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
+                    capture_output=True, text=True, timeout=HANG_GUARD)
+
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("hard links reach outside the fixture", result.stderr)
+                self.assertIn(str(fixture), result.stderr)
+                for path, (previous, contents) in before.items():
+                    current = path.stat()
+                    self.assertEqual(current.st_ctime_ns, previous.st_ctime_ns)
+                    self.assertEqual(current.st_mode, previous.st_mode)
+                    self.assertEqual(current.st_nlink, previous.st_nlink)
+                    self.assertEqual(path.read_text(), contents)
 
     def test_failed_restore_returns_the_original_file_permissions(self):
         with tempfile.TemporaryDirectory(prefix="native-seed-failure-", dir="/var/tmp") as temporary:

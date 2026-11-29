@@ -2647,7 +2647,9 @@ harness, it provides:
   fixture in place, with `rsync --inplace --delete`, instead of recreating it,
   and a chat saved in the seed reopens on both sides. Existing read-only files
   are writable only during restoration, then recover the seed's permissions;
-  a failed restoration returns their previous permissions. `start` needs rsync
+  a failed restoration returns their previous permissions. If an inode has a
+  hard link outside the fixture, restoration stops before changing any files
+  and names a linked entry in `logs/seed.log`. `start` needs rsync
   whenever there is a seed and a fixture. `save-seed` records the provider
   home's identity; while the fixture's differs, as it does once the fixture
   directory is removed or for a seed saved by an older tool, every `start` says
