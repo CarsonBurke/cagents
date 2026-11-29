@@ -447,15 +447,9 @@ impl Omp {
     }
     fn child_frame(&mut self, id: &str, frame: ChildFrame, step: &mut Step) -> Result<(), String> {
         if let Some(buffer) = self.child_buffer.get_mut(id) {
-            let bytes = match &frame {
-                ChildFrame::Content(event) => event.to_string().len(),
-                ChildFrame::Status(_) => 0,
-            };
-            if buffer.frames.len() < 128 && buffer.bytes + bytes <= 512 * 1024 {
-                buffer.bytes += bytes;
-                buffer.frames.push(frame);
+            let Err(frame) = buffer.push(frame) else {
                 return Ok(());
-            }
+            };
             // Keep live content if a snapshot is too slow. Its reply
             // will be discarded rather than overwrite newer text.
             self.child_requests.retain(|_, child| child != id);
@@ -1925,7 +1919,36 @@ fn is_exchange_message(message: &Value) -> bool {
 #[derive(Default)]
 struct ChildBuffer {
     frames: Vec<ChildFrame>,
+    content_frames: usize,
     bytes: usize,
+}
+
+impl ChildBuffer {
+    fn push(&mut self, frame: ChildFrame) -> Result<(), ChildFrame> {
+        const FRAME_LIMIT: usize = 128;
+        match &frame {
+            ChildFrame::Content(event) => {
+                let bytes = event.to_string().len();
+                if self.content_frames == FRAME_LIMIT || self.bytes + bytes > 512 * 1024 {
+                    return Err(frame);
+                }
+                self.content_frames += 1;
+                self.bytes += bytes;
+            }
+            ChildFrame::Status(status) => {
+                // Progress and lifecycle can repeat the same settlement.
+                if matches!(self.frames.last(), Some(ChildFrame::Status(last)) if last == status) {
+                    return Ok(());
+                }
+                // Status changes stay in stream order, with their own bound.
+                if self.frames.len() - self.content_frames == FRAME_LIMIT {
+                    return Err(frame);
+                }
+            }
+        }
+        self.frames.push(frame);
+        Ok(())
+    }
 }
 
 enum ChildFrame {
@@ -2992,6 +3015,28 @@ mod tests {
                 [("assistant:1:provider-error", "API quota exhausted")]
             );
         }
+    }
+
+    #[test]
+    fn terminal_child_statuses_preserve_a_full_content_buffer_until_history_arrives() {
+        let mut adapter = Omp::default();
+        let requested = child_progress(&mut adapter, "running");
+        for timestamp in 2..130 {
+            child_frame(
+                &mut adapter,
+                json!({"type":"message_end","message":child_reply(timestamp,"stop","")}),
+            );
+        }
+        child_progress(&mut adapter, "failed");
+        child_failed(&mut adapter);
+
+        let saved = json!({"role":"user","timestamp":1,"content":"Earlier saved prompt"});
+        let hydrated = child_history_response(&mut adapter, &requested, &[saved], true);
+        assert!(hydrated.events.iter().any(|event| matches!(
+            event,
+            Event::SubagentItem { item: Item { content: ItemContent::Text { text, .. }, .. }, .. }
+                if text == "Earlier saved prompt"
+        )));
     }
 
     #[test]
