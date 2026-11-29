@@ -198,6 +198,24 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+// The JSON projection follows each exact agent binding, including bindings
+// written before the index existed. The blob range accepts opaque ACP IDs as
+// well as UUIDs, and SQLite's lower() uses the same ASCII fold as the resolver.
+const CONSOLE_PROVIDER_ID: &str = "CAST(lower(json_extract(
+    CASE WHEN json_valid(record) THEN record END, '$.session.Chat.launch.session_id')) AS BLOB)";
+const OPEN_BOUND_CONSOLE: &str = "agents.closed = 0 AND agents.session_id IS NOT NULL AND
+    json_type(CASE WHEN json_valid(record) THEN record END, '$.console') = 'object'";
+
+pub(super) fn migrate_console_provider_aliases(
+    tx: &rusqlite::Transaction<'_>,
+) -> Result<(), String> {
+    tx.execute_batch(&format!(
+        "CREATE INDEX agent_consoles_by_provider_id ON agents({CONSOLE_PROVIDER_ID}, session_id)
+         WHERE {OPEN_BOUND_CONSOLE};"
+    ))
+    .map_err(|error| error.to_string())
+}
+
 /// Legacy records omit the name, so SQLite's NULL uniqueness semantics allow
 /// them all. The index also fences writes outside the acceptance helper.
 pub(super) fn migrate_names(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
@@ -2027,10 +2045,8 @@ impl Registry {
     ) -> Result<Vec<(TerminalId, Lineage)>, String> {
         // Canonical UUIDs contain only ASCII digits, hyphens and a-f.
         let upper = format!("{prefix}g");
-        let mut statement = self
-            .db
-            .prepare_cached(
-                "WITH matched(session_id) AS (
+        self.agent_bindings_for_alias(
+            "WITH matched(session_id) AS (
                     SELECT session_id FROM agents WHERE closed = 0 AND id >= ?1 AND id < ?2
                     UNION
                     SELECT session_id FROM agents
@@ -2042,10 +2058,43 @@ impl Registry {
                  SELECT matched.session_id, coalesce(l.lineage, matched.session_id)
                  FROM matched LEFT JOIN session_lineages l USING (session_id)
                  WHERE matched.session_id IS NOT NULL",
-            )
+            params![prefix, upper],
+        )
+    }
+
+    pub(in crate::host) fn open_agent_console_bindings_with_provider_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<(TerminalId, Lineage)>, String> {
+        let mut upper = prefix.as_bytes().to_vec();
+        let Some(last) = upper.last_mut() else {
+            return Ok(Vec::new());
+        };
+        // A UTF-8 byte is always below 255. Incrementing the last byte gives
+        // an exclusive bound even if it would not be valid UTF-8 text.
+        *last += 1;
+        self.agent_bindings_for_alias(
+            &format!(
+                "SELECT agents.session_id, coalesce(l.lineage, agents.session_id)
+                 FROM agents LEFT JOIN session_lineages l USING (session_id)
+                 WHERE {OPEN_BOUND_CONSOLE} AND {CONSOLE_PROVIDER_ID} >= ?1
+                   AND {CONSOLE_PROVIDER_ID} < ?2"
+            ),
+            params![prefix.as_bytes(), upper],
+        )
+    }
+
+    fn agent_bindings_for_alias(
+        &self,
+        sql: &str,
+        parameters: impl rusqlite::Params,
+    ) -> Result<Vec<(TerminalId, Lineage)>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached(sql)
             .map_err(|error| error.to_string())?;
         let rows = statement
-            .query_map(params![prefix, upper], |row| {
+            .query_map(parameters, |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|error| error.to_string())?;
