@@ -614,7 +614,7 @@ struct PublishedState {
     #[cfg(any(test, feature = "test-support"))]
     shutdown_census_failure: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
-    shutdown_census_delay: Mutex<Option<Sender<Instant>>>,
+    shutdown_census_delay: Mutex<Option<Sender<Duration>>>,
     #[cfg(any(test, feature = "test-support"))]
     shutdown_budget: Mutex<ShutdownBudget>,
     #[cfg(any(test, feature = "test-support"))]

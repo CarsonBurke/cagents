@@ -413,9 +413,9 @@ fn ordinary_shutdown_resumes_an_already_stopped_jobs_hangup_handler() {
 #[test]
 fn ordinary_shutdown_reserves_hangup_grace_when_capture_exhausts_its_deadline() {
     let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
-    // The handler finishes only once the test releases it, so the shell
-    // can exit during the grace only if shutdown kills it.
-    shell.terminal.input(b"trap 'while [ ! -e release-hup ]; do sleep 0.01; done; printf hup > delayed-capture-hup; exit 0' HUP; printf '%s' \"$$\" > root.pid; printf 'READY_%s\\n' DELAY; read reply\n").unwrap();
+    // The handler needs longer than the product grace and runs independently
+    // of when the test thread is scheduled to observe shutdown.
+    shell.terminal.input(b"trap '/bin/sleep 1 && printf hup > delayed-capture-hup; exit 0' HUP; printf '%s' \"$$\" > root.pid; printf 'READY_%s\\n' DELAY; read reply\n").unwrap();
     shell.wait_for_text("READY_DELAY");
     let root = pin_shutdown_process(
         fs::read_to_string(shell.home.path().join("root.pid"))
@@ -425,10 +425,11 @@ fn ordinary_shutdown_reserves_hangup_grace_when_capture_exhausts_its_deadline() 
     );
     // Capture gets half a second, which the injected delay uses up; the
     // hangup grace and a patient confirmation still follow it.
+    let capture_budget = Duration::from_millis(500);
     let budget = ShutdownBudget {
         deadline: ShutdownBudget::PATIENT.confirmation_reserve
             + ShutdownBudget::PATIENT.hangup_grace
-            + Duration::from_millis(500),
+            + capture_budget,
         ..ShutdownBudget::PATIENT
     };
     shell.terminal.set_shutdown_budget_for_test(budget);
@@ -440,27 +441,14 @@ fn ordinary_shutdown_reserves_hangup_grace_when_capture_exhausts_its_deadline() 
         .shutdown_census_delay
         .lock()
         .unwrap() = Some(finished);
-    let terminal = shell.terminal.clone();
     let started = Instant::now();
-    let shutdown = std::thread::spawn(move || terminal.shutdown());
-    capture_finished
-        .recv_timeout(crate::test_timing::EVENTUALLY)
-        .unwrap();
-    // Capture stops at its own half second, not at the deadline less the
-    // confirmation reserve, which would leave it the grace's 15 s as well.
-    let capture = started.elapsed();
+    let outcome = shell.terminal.shutdown();
+    let remaining = capture_finished
+        .try_recv()
+        .expect("the injected census must reach its deadline");
     assert!(
-        capture < budget.hangup_grace,
-        "capture must stop where the hangup grace begins: {capture:?}"
-    );
-    // Watching for a product grace's worth of time: a busy host can only
-    // shorten the watch relative to shutdown, never end the grace early.
-    let killed_during_grace = root.0.wait_for_exit(CHILD_HANGUP_GRACE).unwrap();
-    fs::write(shell.home.path().join("release-hup"), b"").unwrap();
-    let outcome = shutdown.join().unwrap();
-    assert!(
-        !killed_during_grace,
-        "capture must not consume the shell's HUP grace: {outcome:?}"
+        remaining <= capture_budget,
+        "capture had {remaining:?} left from its {capture_budget:?} budget"
     );
     assert!(
         outcome.is_ok(),
@@ -469,10 +457,11 @@ fn ordinary_shutdown_reserves_hangup_grace_when_capture_exhausts_its_deadline() 
         shutdown_evidence(&shell)
     );
     assert!(root.0.wait_for_exit(Duration::ZERO).unwrap());
-    assert_eq!(
-        fs::read(shell.home.path().join("delayed-capture-hup")).unwrap(),
-        b"hup",
-        "the shell's HUP handler must finish once released"
+    let marker = fs::read(shell.home.path().join("delayed-capture-hup"));
+    assert!(
+        matches!(&marker, Ok(bytes) if bytes == b"hup"),
+        "the shell's HUP handler must finish: {marker:?}; {}",
+        shutdown_evidence(&shell)
     );
 }
 

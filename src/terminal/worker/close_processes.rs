@@ -23,7 +23,7 @@ const CENSUS_UNSTABLE: &str =
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static FAIL_NEXT_CENSUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static DELAY_NEXT_CENSUS: std::cell::RefCell<Option<crossbeam_channel::Sender<Instant>>> = const { std::cell::RefCell::new(None) };
+    static DELAY_NEXT_CENSUS: std::cell::RefCell<Option<crossbeam_channel::Sender<Duration>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -32,7 +32,7 @@ pub fn fail_next_census_for_test() {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn delay_next_census_for_test(finished: crossbeam_channel::Sender<Instant>) {
+pub fn delay_next_census_for_test(finished: crossbeam_channel::Sender<Duration>) {
     DELAY_NEXT_CENSUS.set(Some(finished));
 }
 
@@ -681,8 +681,9 @@ fn census(deadline: Instant) -> Result<ProcessCensus, String> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(finished) = DELAY_NEXT_CENSUS.take() {
         // Exercise capture's deadline without a real uninterruptible process.
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        let _ = finished.send(Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining);
+        let _ = finished.send(remaining);
         check_deadline(deadline)?;
     }
     #[cfg(any(test, feature = "test-support"))]
