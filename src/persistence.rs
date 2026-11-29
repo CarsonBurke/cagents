@@ -2971,6 +2971,15 @@ const PRIOR_TERMINAL_OUTPUT_PREFIX: &str = "prior_terminal_output_v1:";
 // skip closed workspaces at restore and read archived terminal payloads at prune.
 const TRANSCRIPT_ARCHIVE_WORKSPACE: &str = "00000000-0000-0000-0000-000000000000";
 
+// Pre-release writers omitted two fields v0.2.4 requires for archived terminals.
+const COMPACT_TERMINAL_ARCHIVE: &str = "kind_tag = 'terminal'
+    AND CASE WHEN json_valid(content_json) THEN
+        json_type(content_json, '$.id') = 'text'
+        AND json_type(content_json, '$.transcript_path') IN ('null', 'text')
+        AND json_type(content_json, '$.launch') IS NULL
+        AND json_type(content_json, '$.continuity') IS NULL
+    ELSE 0 END";
+
 /// An attempt that can own both its default log and a separately recorded path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PriorTerminalTranscript {
@@ -3830,29 +3839,35 @@ fn collect_claimed_transcript_names(
         complete: true,
         has_legacy_prior_output: false,
     };
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare(&format!(
         "SELECT 'recipe', terminal_id, NULL FROM terminal_recipes
          UNION ALL
          SELECT 'metadata', terminal_id, path_json FROM transcript_metadata
          UNION ALL
-         SELECT kind_tag, card_id, content_json FROM cards
+         SELECT CASE WHEN workspace_id = ?2 AND {COMPACT_TERMINAL_ARCHIVE}
+                     THEN 'compact_terminal' ELSE kind_tag END,
+                card_id, content_json FROM cards
          WHERE kind_tag = 'chat' OR (kind_tag = 'terminal' AND content_json IS NOT NULL)
          UNION ALL
          SELECT 'prior_output', key, value FROM metadata WHERE key GLOB ?1",
-    )?;
-    let mut rows = statement.query([format!("{PRIOR_TERMINAL_OUTPUT_PREFIX}*")])?;
+    ))?;
+    let mut rows = statement.query(params![
+        format!("{PRIOR_TERMINAL_OUTPUT_PREFIX}*"),
+        TRANSCRIPT_ARCHIVE_WORKSPACE,
+    ])?;
     while let Some(row) = rows.next()? {
         let kind: &str = row
             .get_ref(0)?
             .as_str()
             .map_err(|error| StoreError::corrupt_row("transcript claim kind", error))?;
         match claim_transcript_row(&mut claims.names, kind, row) {
-            Ok(Some(path)) => {
-                if let Some(name) = transcript_name(&path) {
+            Ok(path) => {
+                claims.has_legacy_prior_output |=
+                    matches!(kind, "prior_output" | "compact_terminal");
+                if let Some(name) = path.as_deref().and_then(transcript_name) {
                     claims.names.insert(name.to_owned());
                 }
             }
-            Ok(None) => claims.has_legacy_prior_output |= kind == "prior_output",
             Err(_) => {
                 claims.complete = false;
                 let row_id = row.get::<_, String>(1).ok();
@@ -3906,7 +3921,7 @@ fn claim_transcript_row(
             );
             Ok(None)
         }
-        "terminal" => {
+        "terminal" | "compact_terminal" => {
             let terminal: ArchivedTerminalTranscript =
                 from_json_bytes("archived terminal", &column_bytes(row, 2)?)?;
             claimed.insert(terminal.id.to_string());
@@ -6540,6 +6555,33 @@ fn adopt_chat_identity_transaction(
     Ok(())
 }
 
+fn archived_terminal_compatibility_fields() -> Result<String> {
+    #[derive(Serialize)]
+    struct CompatibilityFields {
+        launch: crate::model::LaunchRecipe,
+        continuity: TerminalContinuity,
+    }
+
+    // v0.2.4 decodes a full TerminalSession when it counts transcript claims.
+    // The closed archive row has no executable or recoverable process.
+    to_json(&CompatibilityFields {
+        launch: crate::model::LaunchRecipe {
+            program: String::new(),
+            arguments: Vec::new(),
+            working_directory: PathBuf::new(),
+            environment: BTreeMap::new(),
+            unset_environment: BTreeSet::new(),
+        },
+        continuity: TerminalContinuity::Failed {
+            typed_error: crate::model::RuntimeError {
+                code: "archived_transcript".into(),
+                message: "Archived transcript has no process to resume".into(),
+            },
+            retryable: false,
+        },
+    })
+}
+
 fn save_prior_terminal_output(
     transaction: &Transaction<'_>,
     origin_card_id: Option<CardId>,
@@ -6584,14 +6626,13 @@ fn save_prior_terminal_output(
              ON CONFLICT(workspace_id) DO NOTHING",
         )?
         .execute(params![TRANSCRIPT_ARCHIVE_WORKSPACE, closed, timestamp])?;
-    // Preserve the fields the archived-terminal reader has always used for
-    // pruning. These rows have no recipe or live pane ownership.
+    // Keep the archive ID stable across payload changes so a retry can reuse it.
     transaction
         .prepare_cached(
             "INSERT INTO cards
                  (card_id, workspace_id, ordinal, generation, title, width_fraction,
                   existence_json, kind_tag, content_json, updated_at_unix_ms)
-             VALUES (?1, ?2, 0, 0, '', 1.0, ?3, 'terminal', ?4, ?5)
+             VALUES (?1, ?2, 0, 0, '', 1.0, ?3, 'terminal', json_patch(?4, ?5), ?6)
              ON CONFLICT(card_id) DO NOTHING",
         )?
         .execute(params![
@@ -6599,6 +6640,7 @@ fn save_prior_terminal_output(
             TRANSCRIPT_ARCHIVE_WORKSPACE,
             closed,
             payload,
+            archived_terminal_compatibility_fields()?,
             timestamp,
         ])?;
     Ok(())
@@ -6621,6 +6663,36 @@ fn save_prior_terminal_outputs(
 }
 
 fn backfill_prior_terminal_output(transaction: &Transaction<'_>) -> Result<()> {
+    let repairable = {
+        // The claim only depends on the payload. A raw SQLite row ID lets us
+        // repair it even if its synthetic card ID is unreadable.
+        let mut statement = transaction.prepare(&format!(
+            "SELECT rowid, content_json FROM cards
+             WHERE workspace_id = ?1 AND {COMPACT_TERMINAL_ARCHIVE}"
+        ))?;
+        let mut rows = statement.query([TRANSCRIPT_ARCHIVE_WORKSPACE])?;
+        let mut cards = Vec::new();
+        while let Some(row) = rows.next()? {
+            if from_json_bytes::<ArchivedTerminalTranscript>(
+                "archived terminal",
+                &column_bytes(row, 1)?,
+            )
+            .is_ok()
+            {
+                cards.push(row.get::<_, i64>(0)?);
+            }
+        }
+        cards
+    };
+    if !repairable.is_empty() {
+        let fields = archived_terminal_compatibility_fields()?;
+        let mut update = transaction.prepare_cached(
+            "UPDATE cards SET content_json = json_patch(content_json, ?1) WHERE rowid = ?2",
+        )?;
+        for card in repairable {
+            update.execute(params![fields, card])?;
+        }
+    }
     let mut migrated = Vec::new();
     {
         let mut statement =
@@ -16586,14 +16658,9 @@ mod tests {
         assert!(directory.join(format!("{newer}.log")).is_file());
     }
 
-    /// The ownership query from 714eb64d3, before the prior-output metadata
-    /// extension. It must work against the database the replacement wrote.
+    /// v0.2.4 parses a full TerminalSession for each archived claim.
+    /// Exercise that contract against the database the replacement wrote.
     fn older_transcript_claims(database: &Path) -> TranscriptClaims {
-        #[derive(serde::Deserialize)]
-        struct ArchivedTerminal {
-            id: TerminalId,
-            transcript_path: Option<PathBuf>,
-        }
         let connection =
             Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let mut statement = connection
@@ -16612,7 +16679,7 @@ mod tests {
             let kind: String = row.get(0).unwrap();
             let path = if kind == "terminal" {
                 let content: String = row.get(2).unwrap();
-                let archived: ArchivedTerminal = serde_json::from_str(&content).unwrap();
+                let archived: TerminalSession = serde_json::from_str(&content).unwrap();
                 names.insert(archived.id.to_string());
                 archived.transcript_path
             } else {
@@ -16805,6 +16872,72 @@ mod tests {
             assert!(!budget.exists());
             assert!(!oversized.exists());
             assert_eq!(fs::read(&default).unwrap(), b"saved");
+        }
+    }
+
+    #[test]
+    fn compact_terminal_claims_are_repaired_in_owned_and_peer_stores() {
+        for peer_window in [false, true] {
+            let (root, directory) = transcript_directory();
+            let database = root.path().join("state.sqlite3");
+            let boot_id = boot("boot-a");
+            let terminal_id = TerminalId::new();
+            let path = directory.join("prior-output.log");
+            let corrupt_card = CardId::new().to_string();
+            let corrupt_payload = r#"{"id":"not-a-terminal-id","transcript_path":null}"#;
+            {
+                let store = StateStore::open(&database, boot_id.clone()).unwrap();
+                let mut inner = store.lock_inner().unwrap();
+                let transaction = inner.connection.transaction().unwrap();
+                save_prior_terminal_output(&transaction, None, terminal_id, Some(&path)).unwrap();
+                transaction
+                    .execute(
+                        "UPDATE cards SET card_id = CAST(x'ff' AS TEXT),
+                            content_json = json_remove(content_json, '$.launch', '$.continuity')
+                         WHERE workspace_id = ?1",
+                        [TRANSCRIPT_ARCHIVE_WORKSPACE],
+                    )
+                    .unwrap();
+                transaction
+                    .execute(
+                        "INSERT INTO cards
+                            (card_id, workspace_id, ordinal, generation, title, width_fraction,
+                             existence_json, kind_tag, content_json, updated_at_unix_ms)
+                         SELECT ?2, workspace_id, 1, generation, title, width_fraction,
+                                existence_json, kind_tag, ?3, updated_at_unix_ms
+                         FROM cards WHERE workspace_id = ?1",
+                        params![TRANSCRIPT_ARCHIVE_WORKSPACE, corrupt_card, corrupt_payload],
+                    )
+                    .unwrap();
+                transaction.commit().unwrap();
+            }
+
+            let compact = read_claimed_transcript_names(&database).unwrap();
+            assert!(!compact.complete && compact.has_legacy_prior_output);
+            if peer_window {
+                assert_eq!(
+                    read_claimed_transcript_names_for_pruning(&database).unwrap(),
+                    compact,
+                );
+            } else {
+                StateStore::open(&database, boot_id).unwrap();
+            }
+            let repaired = read_claimed_transcript_names(&database).unwrap();
+            assert_eq!(repaired.names, compact.names);
+            assert!(!repaired.complete && !repaired.has_legacy_prior_output);
+            let connection = Connection::open(&database).unwrap();
+            let saved_corrupt: String = connection
+                .query_row(
+                    "SELECT content_json FROM cards WHERE card_id = ?1",
+                    [&corrupt_card],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(saved_corrupt, corrupt_payload);
+            connection
+                .execute("DELETE FROM cards WHERE card_id = ?1", [&corrupt_card])
+                .unwrap();
+            assert_eq!(older_transcript_claims(&database).names, repaired.names);
         }
     }
 
