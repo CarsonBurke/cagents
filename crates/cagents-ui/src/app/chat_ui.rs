@@ -793,7 +793,7 @@ pub enum Action {
     CompletionDismiss(Target),
     /// Where the completion list has been scrolled to.
     CompletionScrolled(Target, f32),
-    HandoffFinished(Target, Result<TerminalSession, String>),
+    HandoffFinished(Target, Result<TerminalSession, chat::StartFailure>),
     CloseFinished(Target, Result<(), String>),
     HeldCloseFinished(Target, chat::Session, Result<(), String>),
     FreshCloseFinished(
@@ -4119,6 +4119,9 @@ pub(super) struct Runtime {
     /// Resuming this card's stopped provider failed; the reason stands in
     /// `error`, and retry is offered only while it can help.
     resume_failed: bool,
+    /// A refused terminal handoff proved this provider stopped. Resume is
+    /// available only as an explicit action on this pane.
+    terminal_handoff_stopped: bool,
     /// The daemon says repeating this start cannot help, and when the
     /// conversation can come back.
     start_blocked: Option<blocked_recovery::Reopen>,
@@ -6149,6 +6152,7 @@ impl Runtime {
             view_refused: None,
             close_refusal: None,
             resume_failed: false,
+            terminal_handoff_stopped: false,
             start_blocked: None,
             update_wait: UpdateWait::default(),
             resume_source_pinned: false,
@@ -6447,7 +6451,7 @@ impl Runtime {
     /// A failed handoff can prove the provider stopped before its last
     /// presentation snapshot reaches this pane.
     fn provider_stopped(&self) -> bool {
-        self.resume_failed || self.snapshot.exited
+        self.terminal_handoff_stopped || self.resume_failed || self.snapshot.exited
     }
 
     /// A conversation attached to here whose first start has yet to finish. Its
@@ -8725,11 +8729,12 @@ impl Runtime {
     }
     /// Whether this card can ask its daemon to resume the stopped actor.
     /// Retained Claude communicates exit through its attachment. A failed
-    /// account handoff confirms the stop on its separate connection.
+    /// account or terminal handoff confirms the stop in its refusal.
     pub(super) fn resumes_in_place(&self) -> bool {
         self.session.proof.is_some()
             && !self.has_connected_saved_history(&self.snapshot)
-            && (self.resume_failed
+            && (self.terminal_handoff_stopped
+                || self.resume_failed
                 || (self.connected()
                     && self.snapshot.exited
                     && matches!(
@@ -16083,7 +16088,7 @@ impl Cagents {
                             let result =
                                 tokio::task::spawn_blocking(move || handle.return_terminal())
                                     .await
-                                    .map_err(|error| error.to_string())
+                                    .map_err(|error| chat::StartFailure::from(error.to_string()))
                                     .and_then(|result| result);
                             Message::ChatUi(Action::HandoffFinished(target, result))
                         });
@@ -16605,6 +16610,9 @@ impl Cagents {
                             runtime.error = None;
                             runtime.capacity_refusal = None;
                             runtime.resume_failed = false;
+                            if attempt.intent == chat::Intent::Resume || !snapshot.exited {
+                                runtime.terminal_handoff_stopped = false;
+                            }
                             runtime.start_blocked = None;
                             runtime.logical_prose.release();
                             runtime.resume_source_pinned = false;
@@ -20316,8 +20324,14 @@ impl Cagents {
                 // chat that is still there when the return failed.
                 let terminal = match result {
                     Ok(terminal) => terminal,
-                    Err(error) => {
-                        self.status = Some(TransientNotice::error(error));
+                    Err(failure) => {
+                        if failure.recovery == chat::Recovery::TerminalHandoffSourceClosed
+                            && let Some(runtime) = self.chat_runtime_mut(target)
+                        {
+                            runtime.refresh_session();
+                            runtime.terminal_handoff_stopped = true;
+                        }
+                        self.status = Some(TransientNotice::error(failure.message));
                         self.reread_chat_activity(target);
                         return if close {
                             self.begin_chat_close(target.card)

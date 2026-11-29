@@ -1128,6 +1128,7 @@ pub fn refused(error: &ProtocolError) -> api::Error {
         ProtocolErrorCode::TerminalAlreadyExists
         | ProtocolErrorCode::TerminalUnavailable
         | ProtocolErrorCode::AccountSwitchSourceClosed
+        | ProtocolErrorCode::TerminalHandoffSourceClosed
         | ProtocolErrorCode::QueueFull
         | ProtocolErrorCode::ViewConflict
         | ProtocolErrorCode::ChatCapacity

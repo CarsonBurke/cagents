@@ -68,7 +68,7 @@ impl Runtime {
     /// the action on its primary button, when that can be pressed now and
     /// leads back to a conversation.
     pub(super) fn readiness(&self, transitioning: bool, fresh_available: bool) -> Readiness {
-        if self.closed_elsewhere || self.is_draft() {
+        if self.closed_elsewhere || self.is_draft() || self.terminal_handoff_stopped {
             return Readiness::Cannot;
         }
         let idle = !transitioning

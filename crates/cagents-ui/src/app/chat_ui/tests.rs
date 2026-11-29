@@ -13103,6 +13103,90 @@ fn a_resumed_successor_replaces_its_card_only_after_the_store_commits_it() {
     }
 }
 
+#[test]
+fn late_muse_handoff_refusal_keeps_the_draft_until_explicit_resume() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut source = chat::fresh_session(
+        Provider::Muse,
+        TerminalId::new(),
+        FIXTURE_DIRECTORY.into(),
+        &crate::account::Account::system(Provider::Muse),
+    )
+    .unwrap();
+    source.proof = Some(chat::client::fixture::host_proof("muse-handoff"));
+    source.launch.session_id = Some("12345678-1234-4234-8234-123456789abc".into());
+    drop(app.insert_chat_card(source.clone(), None, None));
+    let card = app.workspace.focused().unwrap();
+    let target = chat_runtime_attempt(&app, card);
+    answer_start(
+        &mut app,
+        target,
+        Ok(Arc::new(ClientHandle::fixture(
+            source.clone(),
+            Snapshot {
+                ready: true,
+                session_id: source.launch.session_id.clone(),
+                ..Snapshot::default()
+            },
+        ))),
+    );
+    let runtime = match app.cards.get_mut(&card) {
+        Some(CardRuntime::Chat(runtime)) => runtime,
+        _ => panic!("the card holds a chat"),
+    };
+    let target = runtime.target;
+    let source = runtime.session.clone();
+    runtime.replace_draft(text_editor::Content::with_text("keep this draft"));
+    runtime
+        .attachments
+        .push(Attachment::file("/fixture/image.png"));
+    let attachments = runtime.attachments.clone();
+    drop(app.handle_chat_ui(Action::Switch(card)));
+    assert!(matches!(
+        app.chat_ui.phases.get(&card),
+        Some(Phase::Returning { .. })
+    ));
+    // The refusal can reach the card before the provider's final snapshot.
+    drop(app.handle_chat_ui(Action::HandoffFinished(
+        target,
+        Err(chat::StartFailure {
+            message: "Muse stopped during the switch.".into(),
+            recovery: chat::Recovery::TerminalHandoffSourceClosed,
+        }),
+    )));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.provider_stopped());
+    assert_eq!(runtime.readiness(false, false), stopped::Readiness::Cannot);
+    assert_eq!(
+        runtime.stopped(false, false).primary,
+        Some(("Resume conversation", stopped::Press::Reconnect, true))
+    );
+    assert!(app.chat_ui.attempt(card).is_none());
+    drop(app.handle_chat_ui(Action::Reconnect(target)));
+    let attempt = app.chat_ui.attempt(card).expect("Resume starts");
+    assert_eq!(attempt.session, source);
+    assert_eq!(attempt.intent, chat::Intent::Resume);
+    let resume_target = attempt.target;
+    answer_start(
+        &mut app,
+        resume_target,
+        Ok(Arc::new(ClientHandle::fixture(
+            source.clone(),
+            Snapshot {
+                ready: true,
+                session_id: source.launch.session_id.clone(),
+                permission_mode: Some("dontAsk".into()),
+                ..Snapshot::default()
+            },
+        ))),
+    );
+    assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(source));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.provider_stopped());
+    assert_eq!(runtime.composer.text(), "keep this draft");
+    assert_eq!(runtime.attachments, attachments);
+}
+
 /// A card whose provider stopped under the running daemon (#1068) offers
 /// one labeled Resume. It starts a successor on the same conversation in
 /// this card, keeping the transcript on screen and the unsent draft, and a
