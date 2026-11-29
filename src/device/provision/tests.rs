@@ -232,24 +232,6 @@ fn a_compatible_device_is_left_alone() {
     let mut stopped = remote;
     stopped.protocol = Some(PROTOCOL_VERSION);
     assert_eq!(action(&stopped, &Daemon::Stopped), Action::Nothing);
-    // Sending the build again cannot help reach a daemon this computer could
-    // not; the note says what might.
-    stopped.off_path = true;
-    let unreachable = plan(
-        &device("cagents"),
-        &OURS,
-        &stopped,
-        &Daemon::Unknown("not found".into()),
-    )
-    .unwrap();
-    assert_eq!(unreachable.action, Action::Nothing);
-    assert!(
-        unreachable
-            .note
-            .unwrap()
-            .contains("/home/user/.local/bin/cagents")
-    );
-    stopped.off_path = false;
     stopped.protocol = Some(PROTOCOL_VERSION - 1);
     assert!(matches!(
         action(&stopped, &Daemon::Stopped),
@@ -387,7 +369,7 @@ fn the_device_shell_reports_its_installation() {
     let cli = prefix.join("versions/0.2.4+local.old/bin/cagents");
     fs::write(
         &cli,
-        "#!/bin/sh\n[ \"$*\" = 'daemon protocol-version' ] && echo 208\n",
+        format!("#!/bin/sh\n[ \"$*\" = 'daemon protocol-version' ] && echo {PROTOCOL_VERSION}\n"),
     )
     .unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
@@ -429,7 +411,7 @@ fn the_device_shell_reports_its_installation() {
         )
     );
     assert!(!remote.off_path);
-    assert_eq!(remote.protocol, Some(208));
+    assert_eq!(remote.protocol, Some(PROTOCOL_VERSION));
     assert_eq!(
         remote.installation,
         Some(Installation {
@@ -444,14 +426,32 @@ fn the_device_shell_reports_its_installation() {
     let installed = probe("cagents", system);
     assert!(!installed.off_path);
     assert_eq!(installed.installation, remote.installation);
+    let current = "0.2.4+local.old";
+    verify_selected_installation(&device("cagents"), current, installed).unwrap();
     fs::remove_file(bin.join("cagents")).unwrap();
     let off_path = probe("cagents", system);
     assert!(off_path.off_path);
     assert_eq!(off_path.installation, remote.installation);
     // So is a configured executable that is not there.
-    let moved = probe("/opt/cagents/bin/cagents", system);
+    let missing_cli = home.path().join("missing/cagents");
+    let missing_cli = missing_cli.to_str().unwrap();
+    let moved = probe(missing_cli, system);
     assert!(moved.off_path);
     assert_eq!(moved.installation, remote.installation);
+    for (executable, report) in [("cagents", off_path), (missing_cli, moved)] {
+        let device = device(executable);
+        assert_eq!(report.protocol, Some(PROTOCOL_VERSION));
+        for daemon in [Daemon::Stopped, Daemon::Unknown("not found".into())] {
+            let error = plan(&device, &OURS, &report, &daemon)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(prefix.join("current/bin/cagents").to_str().unwrap()),
+                "{error}"
+            );
+        }
+        assert!(verify_selected_installation(&device, current, report).is_err());
+    }
     // Nothing installed at all.
     fs::remove_file(prefix.join("current")).unwrap();
     let missing = probe("/nonexistent/cagents", system);

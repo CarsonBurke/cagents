@@ -239,6 +239,9 @@ fn verify_selected_installation(
     version: &str,
     selected: Remote,
 ) -> io::Result<()> {
+    if selected.off_path {
+        return Err(io::Error::other(selected.missing_profile_message(device)));
+    }
     if selected.protocol == Some(PROTOCOL_VERSION)
         && selected.installation.as_ref().is_some_and(|installation| {
             installation.marked
@@ -507,6 +510,15 @@ fn probe_script(executable: &str, wanted: &str) -> String {
 }
 
 impl Remote {
+    /// An inspection fallback exists, but the bridge cannot invoke it through
+    /// the executable this device profile currently selects.
+    fn missing_profile_message(&self, device: &Device) -> String {
+        format!(
+            "Could not find the SSH executable ({}) on {}. Set this device's executable to {}/current/bin/cagents.",
+            device.executable, device.name, self.default_prefix
+        )
+    }
+
     fn probe(session: &Session, device: &Device, wanted: &str) -> io::Result<Self> {
         let output = session.script(&probe_script(&device.executable, wanted))?;
         if !output.status.success() {
@@ -624,6 +636,11 @@ fn plan(device: &Device, local: &dyn Build, remote: &Remote, daemon: &Daemon) ->
                 note: None,
             });
         }
+        Daemon::Stopped | Daemon::Unknown(_)
+            if remote.off_path && remote.protocol == Some(PROTOCOL_VERSION) =>
+        {
+            return refuse(remote.missing_profile_message(device));
+        }
         Daemon::Stopped if remote.protocol == Some(PROTOCOL_VERSION) => {
             // Its daemon starts with the next connection, at this protocol.
             return Ok(Plan {
@@ -634,14 +651,11 @@ fn plan(device: &Device, local: &dyn Build, remote: &Remote, daemon: &Daemon) ->
         Daemon::Unknown(error) if remote.protocol == Some(PROTOCOL_VERSION) => {
             // This build is already there; sending it again cannot help reach
             // its daemon.
-            let installed_link = format!("{}/.local/bin/cagents", remote.home);
             return Ok(Plan {
                 action: Action::Nothing,
-                note: Some(if remote.off_path {
-                    unreachable_note(device, &installed_link)
-                } else {
-                    format!("This computer could not reach {name}'s daemon: {error}")
-                }),
+                note: Some(format!(
+                    "This computer could not reach {name}'s daemon: {error}"
+                )),
             });
         }
         _ => {}
