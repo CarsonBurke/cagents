@@ -18,7 +18,7 @@ use crate::{
 };
 
 pub(super) const MAX_SESSIONS: i64 = 2048;
-const QUERY_BATCH: usize = 512;
+pub(super) const QUERY_BATCH: usize = 512;
 const KEYS_PER_SESSION: i64 = 32;
 const HAS_PREVIEW: &str =
     "CASE WHEN json_valid(event) THEN json_type(event, '$.content') = 'object' ELSE 0 END";
@@ -233,47 +233,57 @@ impl Journal {
         Ok(Self(connection, None))
     }
 
-    pub(super) fn unread_session_ids(
+    pub(super) fn unread_predecessor_ids(
         &mut self,
-        sessions: &BTreeSet<TerminalId>,
+        cutoffs: &BTreeMap<TerminalId, i64>,
     ) -> Result<BTreeMap<Uuid, TerminalId>, String> {
+        // Probe the primary keys. An acknowledged filter in SQL can lead
+        // SQLite to scan the full attention index for this small page.
+        let rows = notices::table
+            .filter(notices::session.eq_any(cutoffs.keys().map(ToString::to_string)))
+            .select((
+                notices::session,
+                notices::id,
+                notices::acknowledged,
+                notices::ordinal,
+            ))
+            .load::<(String, String, bool, i64)>(&mut self.0)
+            .map_err(|error| error.to_string())?;
+        let mut ids = BTreeMap::new();
+        for (session, id, acknowledged, ordinal) in rows {
+            if acknowledged {
+                continue;
+            }
+            let session = session
+                .parse::<TerminalId>()
+                .map_err(|error| error.to_string())?;
+            if ordinal <= cutoffs[&session] {
+                let id = id.parse::<Uuid>().map_err(|error| error.to_string())?;
+                ids.insert(id, session);
+            }
+        }
+        Ok(ids)
+    }
+
+    pub(super) fn acknowledge_predecessor_ids(
+        &mut self,
+        ids: &BTreeMap<Uuid, TerminalId>,
+    ) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         self.0
-            .transaction::<_, diesel::result::Error, _>(|connection| {
-                let mut ids = BTreeMap::new();
-                let mut sessions = sessions.iter();
-                while (ids.len() as i64) < MAX_SESSIONS {
-                    let keys: Vec<_> = sessions
-                        .by_ref()
-                        .take(QUERY_BATCH)
-                        .map(ToString::to_string)
-                        .collect();
-                    if keys.is_empty() {
-                        break;
-                    }
-                    // Read by the primary key even if the unread backlog is
-                    // large. Filtering on acknowledged in SQL can make SQLite
-                    // scan the attention index instead of probing these keys.
-                    let rows = notices::table
-                        .filter(notices::session.eq_any(keys))
-                        .select((notices::session, notices::id, notices::acknowledged))
-                        .order(notices::session.asc())
-                        .load::<(String, String, bool)>(connection)?;
-                    let remaining = MAX_SESSIONS as usize - ids.len();
-                    for (session, id, _) in rows
-                        .into_iter()
-                        .filter(|(_, _, acknowledged)| !acknowledged)
-                        .take(remaining)
-                    {
-                        let id = id.parse::<Uuid>().map_err(|error| {
-                            diesel::result::Error::DeserializationError(Box::new(error))
-                        })?;
-                        let session = session.parse::<TerminalId>().map_err(|error| {
-                            diesel::result::Error::DeserializationError(Box::new(error))
-                        })?;
-                        ids.insert(id, session);
-                    }
+            .transaction::<_, diesel::result::Error, _>(|db| {
+                let rows = diesel::update(
+                    notices::table.filter(notices::id.eq_any(ids.keys().map(ToString::to_string))),
+                )
+                .set((notices::acknowledged.eq(true), notices::delivered.eq(true)))
+                .returning((notices::session, notices::id))
+                .load::<(String, String)>(db)?;
+                for (session, id) in rows {
+                    remember_notice_withdrawal(db, &session, &id)?;
                 }
-                Ok(ids)
+                prune_acknowledged(db, 0)
             })
             .map_err(|error| error.to_string())
     }
@@ -2436,6 +2446,104 @@ mod tests {
     }
 
     #[test]
+    fn predecessor_read_uses_the_same_cutoff_across_every_page() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("attention.sqlite3");
+        let mut journal = Journal::open(&path).unwrap();
+        let first = TerminalId::from_uuid(Uuid::from_u128(1));
+        let replaced = TerminalId::from_uuid(Uuid::from_u128(u128::MAX));
+        journal
+            .record(event(first, "first"), false)
+            .unwrap()
+            .unwrap();
+        fill_session_notices(&mut journal, false);
+        journal
+            .record(event(TerminalId::new(), "past the projection"), false)
+            .unwrap()
+            .unwrap();
+        journal
+            .record(event(replaced, "before the read"), false)
+            .unwrap()
+            .unwrap();
+        let mut reader = Journal::open_reader(&path).unwrap();
+        let through = reader.latest_ordinal().unwrap();
+        let sessions = notices::table
+            .select(notices::session)
+            .load::<String>(&mut reader.0)
+            .unwrap();
+        assert!(sessions.len() > MAX_SESSIONS as usize);
+        let mut pending = super::super::Pending::default();
+        pending.read_predecessors(
+            sessions
+                .into_iter()
+                .map(|session| (session.parse().unwrap(), through)),
+        );
+        let mut delivery = BTreeMap::new();
+        let mut writer = Journal::open(&path).unwrap();
+        let mut later = None;
+        super::super::apply_predecessor_reads(
+            &mut journal,
+            &mut pending.predecessor_reads,
+            &mut delivery,
+            |_, session| {
+                assert_ne!(session, replaced);
+                if later.is_none() {
+                    later = writer
+                        .record(event(replaced, "after the read"), false)
+                        .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        let later = later.unwrap();
+        assert!(pending.predecessor_reads.is_empty());
+        assert_eq!(
+            notices::table
+                .filter(notices::acknowledged.eq(false))
+                .select(notices::id)
+                .load::<String>(&mut journal.0)
+                .unwrap(),
+            vec![later.id.to_string()]
+        );
+    }
+
+    #[test]
+    fn predecessor_read_preserves_newer_acknowledged_replay_evidence() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("attention.sqlite3");
+        let mut journal = Journal::open(&path).unwrap();
+        let old = TerminalId::new();
+        let previous = journal
+            .record(event(old, "older unread"), false)
+            .unwrap()
+            .unwrap();
+        fill_session_notices(&mut journal, true);
+        let latest = TerminalId::new();
+        let latest_notice = journal
+            .record(event(latest, "newest"), false)
+            .unwrap()
+            .unwrap();
+        journal.acknowledge(latest_notice.id).unwrap();
+        let limit = journal.latest_ordinal().unwrap();
+        let ids = journal
+            .unread_predecessor_ids(&[(old, limit)].into())
+            .unwrap();
+        assert_eq!(ids, [(previous.id, old)].into());
+        journal.acknowledge_predecessor_ids(&ids).unwrap();
+        let evicted = diesel::select(diesel::dsl::exists(notices::table.find(old.to_string())))
+            .get_result::<bool>(&mut journal.0)
+            .unwrap();
+        assert!(!evicted);
+        let oldest_recent = "10000000-0000-0000-0000-000000000002";
+        let replay_retained = diesel::select(diesel::dsl::exists(
+            seen::table.filter(seen::session.eq(oldest_recent)),
+        ))
+        .get_result::<bool>(&mut journal.0)
+        .unwrap();
+        assert!(replay_retained);
+    }
+
+    #[test]
     fn unread_session_survives_snapshot_overflow_and_can_be_read_by_exact_id_after_restart() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("attention.sqlite3");
@@ -2461,12 +2569,14 @@ mod tests {
         assert_eq!(snapshot[0], recent);
         assert!(snapshot.iter().all(|notice| notice.id != old.id));
         let mut reader = Journal::open_reader(&path).unwrap();
-        let sessions: BTreeSet<_> = (1..=QUERY_BATCH)
+        let through = reader.latest_ordinal().unwrap();
+        let sessions: BTreeMap<_, _> = (1..QUERY_BATCH)
             .map(|n| Uuid::from_u128(n as u128).to_string().parse().unwrap())
             .chain([session])
+            .map(|session| (session, through))
             .collect();
         assert_eq!(
-            reader.unread_session_ids(&sessions).unwrap(),
+            reader.unread_predecessor_ids(&sessions).unwrap(),
             [(old.id, session)].into()
         );
         assert!(journal.record(original.clone(), true).unwrap().is_none());
@@ -2505,7 +2615,7 @@ mod tests {
             journal.acknowledge(old.id).unwrap(),
             Some(session.to_string())
         );
-        assert!(reader.unread_session_ids(&sessions).unwrap().is_empty());
+        assert!(reader.unread_predecessor_ids(&sessions).unwrap().is_empty());
         assert!(journal.record(original, true).unwrap().is_none());
     }
 
