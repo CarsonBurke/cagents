@@ -15,7 +15,10 @@
 > [!NOTE]
 > This product is in beta. Expect bugs.
 
-<img src="website/src/screens/workspace-dark.webp" width="1600" alt="The cagents window: a sidebar of worktrees with each agent's status, a Muse conversation beside a Claude Code conversation running on a work account.">
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="website/src/screens/workspace-light.webp">
+  <img src="website/src/screens/workspace-dark.webp" width="1600" alt="Project navigation and native conversations in a cagents workspace.">
+</picture>
 
 Sign in to as many Claude Code and Codex accounts as you have and run them side
 by side, each with its own allowance. Keep Claude Code, Codex, Antigravity,
@@ -56,10 +59,10 @@ restart the UI while your agents keep working.
 
 | | |
 | --- | --- |
-| ![Three Claude Code accounts and a Codex account, each with its session and weekly allowance](website/src/screens/accounts-dark.webp) | ![Codex and Antigravity chats side by side, with Muse and Claude Code tabs beside them](website/src/screens/agents-dark.webp) |
-| Every account and its allowance | Different providers' agents side by side |
-| ![Source control for a worktree next to a unified diff](website/src/screens/review-dark.webp) | ![The sidebar showing which worktrees' agents are working or have unread output](website/src/screens/worktrees-dark.webp) |
-| Review the diff and commit in place | A worktree per task, with each agent's status |
+| ![Three Claude Code accounts and a Codex account, each with its own usage allowances](website/src/screens/accounts-dark.webp) | ![A native chat with a command expanded to show its output](website/src/screens/agents-dark.webp) |
+| Every account and its allowance | Inspect a command in native chat |
+| ![Source control for a worktree next to a unified diff](website/src/screens/review-dark.webp) | ![Active branches and agent status in the Work board](website/src/screens/worktrees-dark.webp) |
+| Review the diff beside source control | Check active work across projects |
 
 ## Install
 

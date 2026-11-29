@@ -463,6 +463,10 @@ kbd + kbd {
   width: 100%;
 }
 
+.stage-pair {
+  gap: 1rem;
+}
+
 .feature:nth-child(even) .stage {
   padding: clamp(1rem, 3vw, 2.25rem);
 }

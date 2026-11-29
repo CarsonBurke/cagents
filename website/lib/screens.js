@@ -22,22 +22,27 @@ export function webpSize(bytes) {
   throw new Error(`unknown WebP chunk ${chunk}`);
 }
 
+function loadCapture(root, name, themes) {
+  const files = Object.fromEntries(
+    themes.map((theme) => [theme, `src/screens/${name}-${theme}`]),
+  );
+  const size = webpSize(readFileSync(new URL(`${files[themes[0]]}.webp`, root)));
+  for (const theme of themes.slice(1)) {
+    const other = webpSize(readFileSync(new URL(`${files[theme]}.webp`, root)));
+    if (other.width !== size.width || other.height !== size.height) {
+      throw new Error(`${name}: the ${theme} capture is ${other.width}x${other.height}, not ${size.width}x${size.height}`);
+    }
+  }
+  return { files, ...size };
+}
+
 export function loadScreens(root) {
   const manifest = JSON.parse(readFileSync(new URL("screens.json", root), "utf8"));
   const screens = {};
   for (const [name, screen] of Object.entries(manifest)) {
     const themes = screen.themes ?? ["dark", "light"];
-    const files = Object.fromEntries(
-      themes.map((theme) => [theme, `src/screens/${name}-${theme}`]),
-    );
-    const size = webpSize(readFileSync(new URL(`${files[themes[0]]}.webp`, root)));
-    for (const theme of themes.slice(1)) {
-      const other = webpSize(readFileSync(new URL(`${files[theme]}.webp`, root)));
-      if (other.width !== size.width || other.height !== size.height) {
-        throw new Error(`${name}: the ${theme} capture is ${other.width}x${other.height}, not ${size.width}x${size.height}`);
-      }
-    }
-    screens[name] = { ...screen, themes, files, ...size };
+    const mobile = screen.mobile && loadCapture(root, screen.mobile, themes);
+    screens[name] = { ...screen, themes, ...loadCapture(root, name, themes), mobile };
   }
   return screens;
 }
@@ -45,6 +50,15 @@ export function loadScreens(root) {
 export function pictureHtml(screen, { eager = false } = {}) {
   const [primary, ...rest] = screen.themes;
   const sources = [];
+  if (screen.mobile) {
+    const { files, width, height } = screen.mobile;
+    for (const theme of [...rest, primary]) {
+      const preference = theme === primary ? "" : ` and (prefers-color-scheme: ${theme})`;
+      for (const format of ["avif", "webp"]) {
+        sources.push(`<source media="(max-width: 640px)${preference}" type="image/${format}" srcset="/${files[theme]}.${format}" width="${width}" height="${height}" />`);
+      }
+    }
+  }
   // The light capture is chosen only when the reader asks for light; dark is
   // the fallback, as it is for the app.
   for (const theme of rest) {
