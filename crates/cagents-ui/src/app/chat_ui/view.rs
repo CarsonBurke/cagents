@@ -4186,8 +4186,8 @@ impl Runtime {
         // The pane's header names the pane, and a provider's name for its
         // conversation becomes that name, so repeating it here stacked the
         // same words twice. The heading stays only where it says something
-        // the header doesn't: a pane the user renamed, or a channel's second
-        // chat.
+        // the header doesn't: a pane the user renamed, or the primary chat of
+        // a channel the user named.
         let mut content: Vec<Element<'_, Message>> = snapshot
             .title
             .iter()
