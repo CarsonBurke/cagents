@@ -1416,6 +1416,7 @@ mod tests {
             // indexes for mailbox run receipts and unfinished runs. Schema 32
             // keeps automation attention resolution outside the bounded audit.
             // Schema 35 records later chat replacements in a separate table.
+            // Schema 38 indexes consoles by provider session ID.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1435,6 +1436,7 @@ mod tests {
                 "deleted_channels",
                 "agent_runs_by_message",
                 "agent_runs_unfinished_by_agent",
+                "agent_consoles_by_provider_id",
                 "agent_run_continuations",
                 "automation_attention_resolution",
                 "session_lineage_predecessors",
