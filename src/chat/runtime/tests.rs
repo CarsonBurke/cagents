@@ -5316,13 +5316,37 @@ fn claude_clean_exit_reports_only_lost_reader_input() {
     );
 }
 
-// Closing a busy turn sends Claude an interrupt. When the turn's result was
-// already on its way, it arrives before the interrupt's acknowledgement,
-// and only that acknowledgement decides whether the turn was cancelled.
-// Close must not return in between, or the settled turn has no outcome.
+// Claude can report an aborted result before acknowledging the interrupt.
+// Close must wait for that acknowledgement to publish the cancelled outcome.
 #[test]
 fn claude_close_keeps_a_settled_turn_outcome_until_its_interrupt_is_acknowledged() {
     use std::os::unix::fs::PermissionsExt;
+
+    // The adapter persists confirmed stops in the app's data directory.
+    const CHILD: &str = "CAGENTS_CLAUDE_CLOSE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let isolated = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "chat::runtime::tests::claude_close_keeps_a_settled_turn_outcome_until_its_interrupt_is_acknowledged",
+            ])
+            .env_clear()
+            .env(CHILD, "1")
+            .env("HOME", isolated.path())
+            .env("XDG_DATA_HOME", isolated.path().join("data"))
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
     let directory = tempfile::tempdir().unwrap();
     let provider = directory.path().join("claude");
     std::fs::write(
@@ -5343,7 +5367,8 @@ for line in sys.stdin:
     elif frame.get('type') == 'control_request':
         if frame['request'].get('subtype') == 'interrupt':
             send({'type': 'result', 'uuid': 'final', 'subtype': 'success', 'is_error': False,
-                  'session_id': session, 'usage': {'input_tokens': 1, 'output_tokens': 1}})
+                  'terminal_reason': 'aborted_streaming', 'session_id': session,
+                  'usage': {'input_tokens': 1, 'output_tokens': 1}})
             time.sleep(0.5)
         send({'type': 'control_response', 'response': {'subtype': 'success',
               'request_id': frame['request_id'], 'response': {}}})
@@ -5357,7 +5382,10 @@ for line in sys.stdin:
             program: provider.to_string_lossy().into_owned(),
             arguments: Vec::new(),
             working_directory: directory.path().into(),
-            environment: BTreeMap::new(),
+            environment: BTreeMap::from([(
+                "CLAUDE_CONFIG_DIR".into(),
+                directory.path().join("claude-config").display().to_string(),
+            )]),
             unset_environment: Default::default(),
         },
         session_id: None,
