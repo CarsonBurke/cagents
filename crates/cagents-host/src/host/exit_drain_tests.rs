@@ -455,8 +455,9 @@ fn run_host() -> (
         lease: None,
         _guard: crate::instance::DaemonAdmissionGuard::acquire().unwrap(),
         retirement_owned_by_updater: false,
-        #[cfg(target_os = "linux")]
         standby: None,
+        fixture_user: None,
+        fixture_provider_scheduler: false,
     };
     let (complete, completion) = mpsc::channel();
     let thread = thread::spawn(move || {

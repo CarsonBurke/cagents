@@ -1,14 +1,5 @@
-#![cfg(all(
-    target_os = "linux",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "../../../tests/support/user_fixture.rs"]
-mod user_fixture;
-
+//! The matched CLI and the real host loop, using offline provider releases.
+use super::{DaemonAdmission, fixture_test::MATCHED_HELPER, user_fixture};
 use cagents::{
     account::{
         cache::Cache,
@@ -43,9 +34,114 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
+
+const DAEMON_OWNER: &str = "CAGENTS_TEST_PROVIDER_DAEMON_OWNER";
+const CHECK_HOSTED_PEER: &str = "CAGENTS_TEST_PROVIDER_CHECK_HOSTED_PEER";
+
+const CLI_PATH: &str = "CAGENTS_TEST_PROVIDER_CLI";
+
+fn matched_cli() -> PathBuf {
+    let cli = match std::env::var_os(CLI_PATH) {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let helper =
+                std::env::var_os(MATCHED_HELPER).expect("run the host test through the build gate");
+            // The gate resolves both artifacts through Cargo and verifies
+            // that the CLI is beside the daemon helper.
+            PathBuf::from(helper).with_file_name("cagents")
+        }
+    };
+    assert!(
+        cli.is_absolute() && cli.is_file(),
+        "matched CLI missing at {}; run through the build gate or set {CLI_PATH} to the same-head CLI's absolute path",
+        cli.display()
+    );
+    cli
+}
+
+fn enter_user() -> bool {
+    user_fixture::enter_with_env(
+        std::iter::once((CLI_PATH, matched_cli().into_os_string()))
+            .chain(crate::retained_fixture::owner_env()),
+    )
+}
+
+/// The daemon is a fresh copy of this harness so test-only peer admission
+/// cannot appear in a shipped executable. The test owner and its direct,
+/// matched CLI children are the only synthetic User callers on its socket.
+fn enter_daemon_contract() -> bool {
+    if let Ok(owner) = std::env::var(DAEMON_OWNER) {
+        let owner = owner.parse::<u32>().unwrap();
+        assert_eq!(unsafe { libc::getppid() }.cast_unsigned(), owner);
+        let cli = fs::metadata(matched_cli()).unwrap();
+        let admission = DaemonAdmission {
+            _guard: cagents::instance::DaemonAdmissionGuard::acquire().unwrap(),
+            lease: None,
+            retirement_owned_by_updater: false,
+            standby: None,
+            fixture_provider_scheduler: true,
+            fixture_user: Some(Arc::new(move |peer| {
+                if unsafe { libc::getppid() }.cast_unsigned() != owner {
+                    return false;
+                }
+                if peer.pid == owner {
+                    return true;
+                }
+                let proc_dir = PathBuf::from(format!("/proc/{}", peer.pid));
+                let direct_child =
+                    fs::read_to_string(proc_dir.join("status")).is_ok_and(|status| {
+                        status.lines().any(|line| {
+                            line.strip_prefix("PPid:")
+                                .and_then(|value| value.trim().parse().ok())
+                                == Some(owner)
+                        })
+                    });
+                direct_child
+                    && fs::metadata(proc_dir.join("exe"))
+                        .is_ok_and(|image| (image.dev(), image.ino()) == (cli.dev(), cli.ino()))
+            })),
+        };
+        if let Some(report) = std::env::var_os(CHECK_HOSTED_PEER) {
+            // This CLI starts as an ordinary child of the private daemon. Its
+            // own socket identifies it as hosted without a session credential.
+            thread::spawn(move || {
+                let paths = cagents::daemon::RuntimePaths::discover().unwrap();
+                until(
+                    || daemon_ready(&paths.socket),
+                    "hosted peer probe readiness",
+                );
+                let output = Command::new(matched_cli())
+                    .args([
+                        "--device",
+                        "local",
+                        "--no-start",
+                        "--json",
+                        "provider",
+                        "manage",
+                        "claude",
+                    ])
+                    .output()
+                    .unwrap();
+                let evidence = json!({
+                    "exit_code": output.status.code(),
+                    "stderr": String::from_utf8_lossy(&output.stderr),
+                });
+                let report = PathBuf::from(report);
+                let pending = report.with_extension("pending");
+                fs::write(&pending, evidence.to_string()).unwrap();
+                fs::rename(pending, report).unwrap();
+            });
+        }
+        super::run(admission).unwrap();
+        return false;
+    }
+
+    !crate::retained_fixture::run_isolated() && enter_user()
+}
 
 const CURL: &str = r#"#!/bin/sh
 set -eu
@@ -190,17 +286,30 @@ impl Fixture {
     }
 
     fn start(&self) -> OwnedChild {
-        let mut daemon = OwnedChild(
-            Command::new(env!("CARGO_BIN_EXE_cagentsd"))
-                .env_clear()
-                .envs(self.environment())
-                .current_dir(self.0.path())
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(fs::File::create(self.path("daemon.log")).unwrap())
-                .spawn()
-                .unwrap(),
-        );
+        self.start_daemon(None)
+    }
+
+    fn start_daemon(&self, hosted_peer_report: Option<&Path>) -> OwnedChild {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                thread::current().name().unwrap(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_clear()
+            .envs(self.environment())
+            .env(CLI_PATH, matched_cli())
+            .env(DAEMON_OWNER, std::process::id().to_string())
+            .current_dir(self.0.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(self.path("daemon.log")).unwrap());
+        if let Some(report) = hosted_peer_report {
+            command.env(CHECK_HOSTED_PEER, report);
+        }
+        let mut daemon = OwnedChild(command.spawn().unwrap());
         until(
             || {
                 assert!(
@@ -208,10 +317,7 @@ impl Fixture {
                     "{}",
                     fs::read_to_string(self.path("daemon.log")).unwrap()
                 );
-                ControlClient::connect(&self.socket())
-                    .ok()
-                    .and_then(|mut client| client.startup_state().ok())
-                    == Some(StartupState::Ready)
+                daemon_ready(&self.socket())
             },
             "private daemon readiness",
         );
@@ -260,7 +366,7 @@ impl Fixture {
     }
 
     fn cli_as(&self, device: &str, authority_marker: Option<&str>, args: &[&str]) -> ProcessOutput {
-        let mut command = CommandSpec::new(cli::cagents())
+        let mut command = CommandSpec::new(matched_cli())
             .args(["--device", device, "--no-start", "--json", "provider"])
             .args(args.iter().copied())
             .cwd(self.0.path())
@@ -358,6 +464,13 @@ fn executable(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+fn daemon_ready(socket: &Path) -> bool {
+    ControlClient::connect(socket)
+        .ok()
+        .and_then(|mut client| client.startup_state().ok())
+        == Some(StartupState::Ready)
+}
+
 fn until(mut ready: impl FnMut() -> bool, detail: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !ready() {
@@ -370,12 +483,30 @@ fn until(mut ready: impl FnMut() -> bool, detail: &str) {
 fn the_daemon_keeps_running_claude_versions_and_preserves_update_failures() {
     use ProviderUpdateResult::{Current, Deferred, Failed, Skipped, Updated};
 
-    if !user_fixture::enter() {
+    if !enter_daemon_contract() {
         return;
     }
     let fixture = Fixture::new();
     fixture.expose("1.0.0", "1.0.0");
-    let daemon = fixture.start();
+    let report = fixture.path("hosted-peer.json");
+    let daemon = fixture.start_daemon(Some(&report));
+    until(|| report.is_file(), "hosted peer refusal");
+    let evidence: Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    assert_eq!(evidence["exit_code"], 1, "{evidence}");
+    let refusal: Value = serde_json::from_str(evidence["stderr"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        refusal["error"]["details"]["code"], "permission_denied",
+        "{refusal}"
+    );
+    assert!(
+        refusal["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("This connection requires its hosted session's authority"),
+        "{refusal}"
+    );
+    assert!(!fixture.install().exists());
+
     let external = fixture.maintain(Operation::Update);
     assert_eq!(external.last_result, Some(Skipped));
     assert_eq!(external.version.as_deref(), Some("0.1.0"));
@@ -536,7 +667,7 @@ fn the_daemon_keeps_running_claude_versions_and_preserves_update_failures() {
 
 #[test]
 fn hosted_provider_storage_inspection_leaves_settings_and_installation_untouched() {
-    if !user_fixture::enter() {
+    if !enter_user() {
         return;
     }
     let fixture = Fixture::new();
@@ -614,7 +745,7 @@ fn hosted_provider_storage_inspection_leaves_settings_and_installation_untouched
 fn cleanup_keeps_saved_recipes_launches_and_external_pins_at_capacity() {
     use ProviderUpdateResult::{Deferred, Updated};
 
-    if !user_fixture::enter() {
+    if !enter_daemon_contract() {
         return;
     }
     let fixture = Fixture::new();

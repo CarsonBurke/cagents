@@ -1,5 +1,6 @@
 //! Explicit User test callers, separate from the invoking hosted session.
 use std::{
+    ffi::OsString,
     fs,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     process::{Child, Command, Stdio},
@@ -12,6 +13,12 @@ const SELECTOR: &str = "CAGENTS_TEST_USER_FIXTURE_SELECTOR";
 /// Returns true only in the fresh, exact-test User child. The parent never
 /// reads, copies, removes or replaces its own delegation credential.
 pub(super) fn enter() -> bool {
+    enter_with_env([])
+}
+
+pub(super) fn enter_with_env(
+    environment: impl IntoIterator<Item = (&'static str, OsString)>,
+) -> bool {
     let name = thread::current()
         .name()
         .expect("User fixture must run under libtest")
@@ -41,9 +48,11 @@ pub(super) fn enter() -> bool {
             .unwrap()
     };
     // This creates a separate synthetic User caller, not a fallback for an
-    // operational connection. No inherited environment value is consulted.
+    // operational connection. Only explicitly supplied fixture inputs cross
+    // this boundary.
     let child = Command::new(std::env::current_exe().unwrap())
         .env_clear()
+        .envs(environment)
         .args([
             "--exact",
             &name,
