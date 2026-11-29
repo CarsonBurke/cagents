@@ -126,7 +126,7 @@ for _fixture_parent in Path(__file__).resolve().parents:
     if (_fixture_parent / "scripts/fixture_home.py").is_file():
         sys.path.insert(0, str(_fixture_parent / "scripts"))
         break
-from fixture_home import require_fixture_home
+from fixture_home import atomic_fixture_write, require_fixture_home
 
 SHAPE = os.environ.get("FAKE_ACP_SHAPE") or (
     "muse" if os.path.basename(sys.argv[0]).startswith("muse") else "agy"
@@ -323,16 +323,19 @@ class Session:
             self.lock = None
 
     def path(self):
-        return os.path.join(STATE, "sessions", self.id + ".jsonl")
+        return require_fixture_home("FAKE_ACP_STATE", Path(STATE) / "sessions" / (self.id + ".jsonl"))
 
     def update(self, update, record=True):
-        send({"jsonrpc": "2.0", "method": "session/update",
-              "params": {"sessionId": self.id, "update": update}})
+        path = None
         if record and update["sessionUpdate"] in (
                 "user_message_chunk", "agent_message_chunk", "agent_thought_chunk",
                 "tool_call", "tool_call_update", "plan"):
-            os.makedirs(os.path.dirname(self.path()), exist_ok=True)
-            with open(self.path(), "a") as saved:
+            path = self.path()
+        send({"jsonrpc": "2.0", "method": "session/update",
+              "params": {"sessionId": self.id, "update": update}})
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a") as saved:
                 saved.write(json.dumps(update) + "\n")
 
     def modes(self):
@@ -414,13 +417,14 @@ class Agent:
 
     def read(self):
         # Whatever ends the input, the agent hears that it ended and exits.
+        end = None
         try:
             for line in sys.stdin:
                 line = line.strip()
                 if not line:
                     continue
                 if LOG:
-                    with open(LOG, "a") as log:
+                    with require_fixture_home("FAKE_ACP_LOG", LOG).open("a") as log:
                         log.write(line + "\n")
                 try:
                     frame = json.loads(line)
@@ -428,8 +432,16 @@ class Agent:
                     continue
                 if isinstance(frame, dict):
                     self.inbox.put(frame)
+        except SystemExit as refusal:
+            end = refusal
         finally:
-            self.inbox.put(None)
+            self.inbox.put(end)
+
+    def receive(self, timeout=None):
+        frame = self.inbox.get(timeout=timeout)
+        if isinstance(frame, SystemExit):
+            raise frame
+        return frame
 
     def call(self, method, params):
         self.next_request += 1
@@ -441,7 +453,7 @@ class Agent:
         """Handles one incoming frame within `timeout` seconds; a prompt
         waiting on the client keeps answering everything else meanwhile."""
         try:
-            frame = self.inbox.get(timeout=timeout)
+            frame = self.receive(timeout)
         except queue.Empty:
             return True
         if frame is None:
@@ -464,7 +476,7 @@ class Agent:
     def run(self):
         threading.Thread(target=self.read, daemon=True).start()
         while True:
-            frame = self.inbox.get()
+            frame = self.receive()
             if frame is None:
                 return
             self.dispatch(frame, in_turn=False)
@@ -549,15 +561,15 @@ class Agent:
         self.remember(session)
         if PROBE_DATA:
             # What agy keeps of every session it opens, a probe's included.
-            os.makedirs(os.path.join(PROBE_DATA, "brain", session.id), exist_ok=True)
-            os.makedirs(os.path.join(PROBE_DATA, "conversations"), exist_ok=True)
-            open(os.path.join(PROBE_DATA, "conversations", session.id + ".db"), "w").close()
-            for store, suffix in (("annotations", ".pbtxt"), ("implicit", ".pb")):
-                os.makedirs(os.path.join(PROBE_DATA, store), exist_ok=True)
-                open(os.path.join(PROBE_DATA, store, session.id + suffix), "w").close()
+            brain = require_fixture_home("HOME", Path(PROBE_DATA) / "brain" / session.id)
+            brain.mkdir(parents=True, exist_ok=True)
+            for store, suffix in (("conversations", ".db"), ("annotations", ".pbtxt"), ("implicit", ".pb")):
+                path = require_fixture_home("HOME", Path(PROBE_DATA) / store / (session.id + suffix))
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"")
             if marked("hang-probe"):
                 # A probe that never hears back, as one that timed out.
-                while self.inbox.get() is not None:
+                while self.receive() is not None:
                     pass
                 raise SystemExit
         reply(id, session.setup())
@@ -573,7 +585,8 @@ class Agent:
         if AUTH == "load" or logged_out():
             return signed_out(id)
         session = Session(params["sessionId"], params.get("cwd", ""))
-        if not os.path.exists(session.path()):
+        path = session.path()
+        if not path.exists():
             return fail(id, -32002, f"Session {session.id} not found")
         session.title = self.index().get(session.id, {}).get("title")
         self.sessions[session.id] = session
@@ -585,7 +598,7 @@ class Agent:
             session.update({"sessionUpdate": "agent_message_chunk",
                             "content": {"type": "text", "text": f"Earlier answer {index}"}},
                            record=False)
-        with open(session.path()) as saved:
+        with path.open() as saved:
             for line in saved:
                 session.update(json.loads(line), record=False)
         reply(id, session.setup(session_id=False))
@@ -996,8 +1009,9 @@ class Agent:
         return "allowed"
 
     def index(self):
+        path = require_fixture_home("FAKE_ACP_STATE", Path(STATE) / "index.json")
         try:
-            with open(os.path.join(STATE, "index.json")) as saved:
+            with path.open() as saved:
                 return json.load(saved)
         except (OSError, ValueError):
             return {}
@@ -1006,10 +1020,8 @@ class Agent:
         index = self.index()
         index[session.id] = {"cwd": session.cwd, "title": session.title,
                              "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-        os.makedirs(STATE, exist_ok=True)
-        with open(os.path.join(STATE, "index.json.tmp"), "w") as saved:
+        with atomic_fixture_write("FAKE_ACP_STATE", Path(STATE) / "index.json") as saved:
             json.dump(index, saved)
-        os.replace(os.path.join(STATE, "index.json.tmp"), os.path.join(STATE, "index.json"))
 
 
 def work_diffs(name, arguments):
@@ -1063,7 +1075,7 @@ def command_line(arguments):
     record = os.environ.get("FAKE_ACP_AUTH_FILE")
     os.makedirs(STATE, exist_ok=True)
     if arguments[0] == "logout":
-        open(marker, "w").close()
+        require_fixture_home("FAKE_ACP_STATE", marker).write_bytes(b"")
         if record and os.path.exists(record):
             os.remove(record)
         print("Logged out of Muse.")
@@ -1072,11 +1084,13 @@ def command_line(arguments):
         print("To log in, open https://example.invalid/device and enter the code FAKE-CODE.")
         sys.stdout.flush()
         time.sleep(float(os.environ.get("FAKE_ACP_LOGIN_SECONDS") or 2))
+        if record:
+            record = require_fixture_home("FAKE_ACP_AUTH_FILE", record)
         if os.path.exists(marker):
             os.remove(marker)
         if record:
-            os.makedirs(os.path.dirname(record), exist_ok=True)
-            with open(record, "w") as saved:
+            record.parent.mkdir(parents=True, exist_ok=True)
+            with record.open("w") as saved:
                 json.dump({"fixture": True, "signedInAt": time.time()}, saved)
         print("Logged in to Muse.")
         return 0
@@ -1100,19 +1114,19 @@ def command_line(arguments):
 
 if __name__ == "__main__":
     require_fixture_home("HOME")
-    require_fixture_home("FAKE_ACP_STATE", MARKS)
-    require_fixture_home("FAKE_ACP_STATE", STATE)
+    MARKS = require_fixture_home("FAKE_ACP_STATE", MARKS)
+    STATE = require_fixture_home("FAKE_ACP_STATE", STATE)
     if PROBE_DATA:
         for store in ("brain", "conversations", "annotations", "implicit"):
             require_fixture_home("HOME", Path(PROBE_DATA) / store)
     if auth_file := os.environ.get("FAKE_ACP_AUTH_FILE"):
         require_fixture_home("FAKE_ACP_AUTH_FILE", auth_file)
     if LOG:
-        LOG = str(require_fixture_home("FAKE_ACP_LOG", LOG))
+        require_fixture_home("FAKE_ACP_LOG", LOG)
     status = command_line(sys.argv[1:])
     if status is not None:
         sys.exit(status)
     try:
         Agent().run()
-    except (SystemExit, BrokenPipeError, KeyboardInterrupt):
+    except (BrokenPipeError, KeyboardInterrupt):
         pass

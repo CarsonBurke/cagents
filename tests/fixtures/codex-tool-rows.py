@@ -69,7 +69,7 @@ for _fixture_parent in Path(__file__).resolve().parents:
     if (_fixture_parent / "scripts/fixture_home.py").is_file():
         sys.path.insert(0, str(_fixture_parent / "scripts"))
         break
-from fixture_home import require_fixture_home
+from fixture_home import atomic_fixture_write, require_fixture_home
 
 import copy
 import fcntl
@@ -77,7 +77,6 @@ import importlib.util
 import json
 import os
 import socket
-import tempfile
 import threading
 import time
 import uuid
@@ -210,7 +209,10 @@ def echoes(codex_home):
 
 def rollout(codex_home, thread):
     """The rollout Codex keeps for `thread` under this home, if any."""
-    return next(iter(sorted((Path(codex_home) / "sessions").glob(f"*/*/*/rollout-*-{thread}.jsonl"))), None)
+    path = next(iter(sorted((Path(codex_home) / "sessions").glob(f"*/*/*/rollout-*-{thread}.jsonl"))), None)
+    if path is not None:
+        require_fixture_home("CODEX_HOME", path)
+    return path
 
 
 def write_rollout(codex_home, thread, cwd):
@@ -220,13 +222,13 @@ def write_rollout(codex_home, thread, cwd):
         return
     started = time.localtime()  # Codex dates its rollouts locally.
     directory = Path(codex_home) / "sessions" / time.strftime("%Y/%m/%d", started)
-    directory.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S", started)
     meta = {"timestamp": stamp, "type": "session_meta", "payload": {
         "id": thread, "timestamp": stamp, "cwd": cwd or str(Path(codex_home).parent),
         "originator": "codex_cli_rs", "cli_version": "0.162.0", "source": "cli",
         "model_provider": "openai"}}
-    path = directory / f"rollout-{stamp.replace(':', '-')}-{thread}.jsonl"
+    path = require_fixture_home("CODEX_HOME", directory / f"rollout-{stamp.replace(':', '-')}-{thread}.jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(meta, separators=(",", ":")) + "\n")
     path.chmod(0o600)
 
@@ -242,8 +244,11 @@ def fail_handoff_on_close(codex_home, thread):
         return
     alternate = require_fixture_home("alternate Codex home", home.parent / "alt-codex")
     destination = alternate / path.relative_to(home)
+    destination = require_fixture_home("alternate Codex home", destination)
     if not destination.parent.is_dir():
         return
+    path = require_fixture_home("CODEX_HOME", path)
+    require_fixture_home("CODEX_HOME", marker)
     marker.unlink()
     with path.open("a") as history:
         history.write('{"type":"fixture_shutdown"}\n')
@@ -261,13 +266,8 @@ def save_state(codex_home, state):
     path = saved_state_path(codex_home, state["thread"])
     if path is None:
         return
-    pending = path.with_name(f".{path.name}.{os.getpid()}")
-    try:
-        pending.write_text(json.dumps(state, separators=(",", ":")))
-        pending.chmod(0o600)
-        pending.replace(path)
-    finally:
-        pending.unlink(missing_ok=True)
+    with atomic_fixture_write("CODEX_HOME", path) as pending:
+        json.dump(state, pending, separators=(",", ":"))
 
 
 def saved_state(codex_home, thread):
@@ -275,7 +275,7 @@ def saved_state(codex_home, thread):
     played it is gone, and so is whatever it was still running."""
     path = saved_state_path(codex_home, thread)
     try:
-        state = json.loads(path.read_text()) if path else None
+        state = json.loads(require_fixture_home("CODEX_HOME", path).read_text()) if path else None
     except (OSError, ValueError):
         return None
     if not isinstance(state, dict) or state.get("thread") != thread:
@@ -701,7 +701,7 @@ class Scenario:
             thread = params.get("threadId", self.thread)
             refused_resume = Path(codex_home) / "fixture-refuse-thread-resume"
             if method == "thread/resume" and refused_resume.is_file():
-                with refused_resume.open("a") as receipt:
+                with require_fixture_home("CODEX_HOME", refused_resume).open("a") as receipt:
                     receipt.write(thread + "\n")
                 return [{"id": identifier, "error": {"code": -32602, "message": "Fixture refused resume"}}]
             if method == "thread/resume" and thread not in self._threads() \
@@ -738,7 +738,7 @@ class Scenario:
                 del result["model"]
             resume_audit = Path(codex_home) / "fixture-resume-audit"
             if method == "thread/resume" and resume_audit.is_file():
-                with resume_audit.open("a") as audit:
+                with require_fixture_home("CODEX_HOME", resume_audit).open("a") as audit:
                     audit.write(thread + "\n")
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
@@ -813,24 +813,18 @@ class Scenario:
             turn = str(uuid.uuid4())
             audit = Path(codex_home) / "fixture-turn-audit.json"
             if audit.is_file():
-                with audit.with_suffix(".lock").open("a") as lock:
+                require_fixture_home("CODEX_HOME", audit)
+                lock_path = require_fixture_home("CODEX_HOME", audit.with_suffix(".lock"))
+                with lock_path.open("a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX)
-                    records = json.loads(audit.read_text().strip() or "[]")
+                    records = json.loads(require_fixture_home("CODEX_HOME", audit).read_text().strip() or "[]")
                     if not isinstance(records, list):
                         raise ValueError("fixture-turn-audit.json must hold an array")
                     records = records[-15:] + [{"turnId": turn,
                                                **{field: params[field] for field in ("model", "effort")
                                                   if field in params}}]
-                    pending = None
-                    try:
-                        with tempfile.NamedTemporaryFile(mode="w", dir=audit.parent,
-                                                         prefix=".fixture-turn-audit-", delete=False) as output:
-                            pending = Path(output.name)
-                            output.write(json.dumps(records) + "\n")
-                        pending.replace(audit)
-                    finally:
-                        if pending is not None:
-                            pending.unlink(missing_ok=True)
+                    with atomic_fixture_write("CODEX_HOME", audit) as output:
+                        output.write(json.dumps(records) + "\n")
             if params.get("model"):
                 self.model = params["model"]
             if "effort" in params:
@@ -993,12 +987,12 @@ def serve(connection, codex_home, scenario, request_lock, notifications=None):
 
 
 def main():
-    require_fixture_home("CODEX_HOME")
+    home = require_fixture_home("CODEX_HOME")
     if "--version" in sys.argv:
         print("codex-cli 0.162.0 (offline tool-rows fixture)")
         return
     root = Path(os.environ["CAGENTS_TOOL_ROWS_FIXTURE_ROOT"]).resolve(strict=True)
-    home = Path(os.environ["CODEX_HOME"]).resolve(strict=True)
+    home = home.resolve(strict=True)
     runtime = Path(os.environ["XDG_RUNTIME_DIR"]).resolve(strict=True)
     for private in (root, runtime):
         if private.stat().st_uid != os.getuid() or private.stat().st_mode & 0o077:
@@ -1031,7 +1025,7 @@ def main():
         connection, _ = listener.accept()
         def worker(connection=connection):
             try:
-                serve(connection, os.environ["CODEX_HOME"], scenario, request_lock)
+                serve(connection, str(home), scenario, request_lock)
             except (EOFError, ConnectionError):
                 pass
             finally:

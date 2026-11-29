@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline app-server lifecycle contracts; no provider or daemon is started."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
+import io
 from pathlib import Path
 import os
 import runpy
@@ -341,6 +342,7 @@ class CodexToolRowsFixture(unittest.TestCase):
 
     def test_a_server_that_resumes_a_thread_in_its_home_replays_the_last_finished_turn(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
             home = Path(directory, "home")
             home.mkdir()
             Path(home, "fixture-rollouts").touch()
@@ -381,6 +383,36 @@ class CodexToolRowsFixture(unittest.TestCase):
             self.assertEqual(sorted(kept), sorted(
                 [f"turn-{earlier.thread}.json",
                  next(name for name in kept if name.startswith("rollout-"))]))
+
+    def test_rollout_and_sidecar_refuse_a_redirected_file(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            home = Path(directory, "fixture")
+            home.mkdir()
+            Path(home, ".cagents-fixture-root").touch()
+            Path(home, "fixture-rollouts").touch()
+            destination = Path(directory, "outside.json")
+            destination.write_text("original state\n")
+            for filename, writer in (("rollout-test-thread.jsonl", "write_rollout"),
+                                     ("turn-thread.json", "save_state")):
+                with self.subTest(filename=filename):
+                    date = home / "sessions/2024/01/01"
+                    date.mkdir(parents=True, exist_ok=True)
+                    rollout = date / "rollout-test-thread.jsonl"
+                    target = date / filename
+                    if writer == "save_state":
+                        rollout.touch()
+                    target.symlink_to(destination)
+                    stderr = io.StringIO()
+                    with redirect_stderr(stderr), self.assertRaises(SystemExit):
+                        if writer == "write_rollout":
+                            PEER[writer](home, "thread", None)
+                        else:
+                            PEER[writer](home, {"thread": "thread"})
+                    self.assertIn(f"CODEX_HOME={destination}", stderr.getvalue())
+                    self.assertEqual(target.readlink(), destination)
+                    self.assertEqual(destination.read_text(), "original state\n")
+                    self.assertCountEqual(date.iterdir(), {rollout, target})
+                    target.unlink()
 
     def test_model_catalog_and_resolved_selection_come_from_the_fixture_home(self):
         import json
@@ -484,7 +516,7 @@ class CodexToolRowsFixture(unittest.TestCase):
                 "turnId": replies[0]["result"]["turn"]["id"],
                 "model": "offline-mini", "effort": "high"})
             self.assertNotIn("private fixture prompt", audit.read_text())
-            self.assertEqual(list(Path(home).glob(".fixture-turn-audit-*")), [])
+            self.assertEqual(list(Path(home).glob(".fixture-turn-audit.json-*")), [])
             scenario = PEER["Scenario"]()
             scenario.request({"id": 2, "method": "turn/start", "params": {
                 "threadId": scenario.thread, "effort": None}}, home)
