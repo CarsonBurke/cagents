@@ -853,8 +853,6 @@ fn u64_at(header: &[u8], at: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use tempfile::tempdir;
 
     use super::*;
@@ -898,8 +896,25 @@ mod tests {
 
     pub(super) fn helper(directory: &Path, name: &str, body: &str) -> PathBuf {
         let path = directory.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A parallel test's fork can inherit a writer even with CLOEXEC.
+        // Let a separate process create the script so direct exec cannot
+        // race an inherited writer from this test binary.
+        let written = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"umask 077; set -C; printf '%s\n' '#!/bin/sh' "$2" > "$1" && /bin/chmod 700 "$1""#,
+                "write-pdf-fixture",
+            ])
+            .arg(&path)
+            .arg(body)
+            .output()
+            .expect("start the PDF fixture writer");
+        assert!(
+            written.status.success(),
+            "could not write {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&written.stderr)
+        );
         path
     }
 
@@ -1157,7 +1172,7 @@ mod tests {
         // A deliberate refusal reaches the reader as the helper phrased it.
         let refusing = helper(
             root.path(),
-            "refuse",
+            "refuse with $sign",
             &format!("echo 'This PDF declares no pages.' >&2\nexit {EXIT_DOCUMENT_REFUSED}"),
         );
         assert_eq!(
