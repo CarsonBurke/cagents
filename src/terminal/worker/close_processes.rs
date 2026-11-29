@@ -627,7 +627,7 @@ impl ProcessCensus {
         accept_changes: impl FnOnce(&[CloseProcess]) -> bool,
     ) -> Result<bool, String> {
         let current = if self.processes.len() == self.roster.entries.len() {
-            LinuxProcessRoster::read(deadline)?
+            LinuxProcessRoster::read(deadline, linux_fork_count())?
         } else {
             let mut rows = self.processes.iter().peekable();
             for entry in &self.roster.entries {
@@ -778,6 +778,7 @@ impl LinuxProcessEntry {
 #[derive(Debug)]
 struct LinuxProcessRoster {
     started_before: Option<u64>,
+    forks_before: Option<u64>,
     entries: Vec<LinuxProcessEntry>,
 }
 
@@ -807,13 +808,29 @@ impl LinuxCensusScope<'_> {
         // descendant and needs its current ancestry checked.
         matches!(self, Self::Family(root) if process.start >= root.start)
     }
+
+    fn outside(self, process: &CloseProcess, fork_free: bool) -> bool {
+        let session = self.session();
+        if process.pid == session || process.session == session {
+            return false;
+        }
+        // A foreign leader may have left the original session with setsid.
+        // A leader older than the root could never have been its job.
+        // Otherwise require a complete roster with no intervening fork
+        // through the stat reads, so the leader could not leave a successor
+        // behind the cursor before its foreign session was observed.
+        process.session != process.pid
+            || matches!(self, Self::Family(root) if process.start < root.start)
+            || fork_free
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxProcessRoster {
-    fn read(deadline: Instant) -> Result<Self, String> {
+    fn read(deadline: Instant, forks_before: Option<u64>) -> Result<Self, String> {
         Ok(Self {
             started_before: crate::process::clock::start_ticks_now().ok(),
+            forks_before,
             entries: linux_process_entries(deadline)?,
         })
     }
@@ -825,7 +842,7 @@ impl LinuxProcessRoster {
         // Retry only the directory walk. Reading every stat again would
         // give unrelated short-lived processes another full scan to vanish.
         for _ in 0..3 {
-            let roster = Self::read(deadline)?;
+            let roster = Self::read(deadline, Some(before))?;
             let Some(after) = linux_fork_count() else {
                 return Ok(None);
             };
@@ -868,13 +885,11 @@ impl LinuxProcessRoster {
         if rows.len() != current.entries.len() {
             return Ok(false);
         }
-        // A process outside the target session could have left it with
-        // setsid, which would make it a session leader. Only a non-leader
-        // with a different session can account for an unrelated change.
+        let fork_free = current
+            .forks_before
+            .is_some_and(|before| linux_fork_count() == Some(before));
         let session = scope.session();
-        let outside = |process: &CloseProcess| {
-            process.pid != session && process.session != session && process.session != process.pid
-        };
+        let outside = |process: &CloseProcess| scope.outside(process, fork_free);
         let mut previous = processes.iter().peekable();
         for (process, entry) in rows.iter().zip(&current.entries) {
             while let Some(departed) = previous.next_if(|other| other.pid < process.pid) {
@@ -1030,7 +1045,7 @@ fn census_with(
     deadline: Instant,
     mut read_process: impl FnMut(LinuxProcessEntry, Option<u64>) -> io::Result<CloseProcess>,
 ) -> Result<ProcessCensus, String> {
-    let roster = LinuxProcessRoster::read(deadline)?;
+    let roster = LinuxProcessRoster::read(deadline, None)?;
     let processes = linux_census_rows(&roster.entries, deadline, |entry| {
         read_process(entry, roster.started_before)
     })?;
@@ -1181,6 +1196,7 @@ mod tests {
     ) -> LinuxProcessRoster {
         LinuxProcessRoster {
             started_before: Some(started_before),
+            forks_before: None,
             entries: pids
                 .into_iter()
                 .map(|pid| LinuxProcessEntry {
@@ -1188,6 +1204,25 @@ mod tests {
                     inode: pid as u64,
                 })
                 .collect(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn foreign_leaders_require_a_fork_fence_unless_older_than_the_terminal() {
+        let root = roster_row(10, 10, 100);
+        let older = roster_row(20, 20, 99);
+        let younger = roster_row(21, 21, 100);
+        let job = roster_row(22, 10, 101);
+        let family = LinuxCensusScope::Family(&root);
+        let session = LinuxCensusScope::Session(10);
+
+        assert!(family.outside(&older, false));
+        assert!(!session.outside(&older, false));
+        for scope in [family, session] {
+            assert!(!scope.outside(&younger, false));
+            assert!(scope.outside(&younger, true));
+            assert!(!scope.outside(&job, true));
         }
     }
 
@@ -1418,6 +1453,7 @@ mod tests {
                         processes: vec![root.process.clone()],
                         roster: LinuxProcessRoster {
                             started_before: None,
+                            forks_before: None,
                             entries: pids
                                 .iter()
                                 .map(|&pid| LinuxProcessEntry { pid, inode: 0 })
