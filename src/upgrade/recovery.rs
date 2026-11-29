@@ -3491,6 +3491,9 @@ fn validate_settled_record(
     if validate_checkpoint(&authority, checkpoint)? != Phase::Prepared {
         return Err("Settled recovery no longer names a Prepared checkpoint".into());
     }
+    // Historical outcomes and completed archives can lack this capture. When
+    // it exists, it is independent evidence for the outcome's original census.
+    read_matching_acknowledged_capture(&authority)?;
     Ok(())
 }
 
@@ -5175,14 +5178,14 @@ impl Inherited {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn validate_acknowledged_capture(authority: &Authority) -> Result<Option<String>, String> {
+fn read_matching_acknowledged_capture(authority: &Authority) -> Result<Option<Vec<u8>>, String> {
     if !matches!(authority.origin, Origin::AcknowledgedPrepare) {
         return Ok(None);
     }
     let path = bound_capture_path(&authority.checkpoint_path, &authority.checkpoint_hash);
-    let bytes = read_checkpoint(&path)?
-        .ok_or("Prepared authority has no acknowledged inventory capture")?;
+    let Some(bytes) = read_checkpoint(&path)? else {
+        return Ok(None);
+    };
     let capture: CapturedCensus =
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if !matches!(capture.producer, Some(CaptureProducer::Acknowledged { job, request_hash })
@@ -5199,7 +5202,16 @@ fn validate_acknowledged_capture(authority: &Authority) -> Result<Option<String>
             "Prepared authority changed its acknowledged inventory or saved windows".into(),
         );
     }
-    Ok(Some(digest(&bytes)))
+    Ok(Some(bytes))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn validate_acknowledged_capture(authority: &Authority) -> Result<Option<String>, String> {
+    let capture = read_matching_acknowledged_capture(authority)?;
+    if capture.is_none() && matches!(authority.origin, Origin::AcknowledgedPrepare) {
+        return Err("Prepared authority has no acknowledged inventory capture".into());
+    }
+    Ok(capture.map(|bytes| digest(&bytes)))
 }
 
 #[cfg(all(target_os = "macos", feature = "host"))]
