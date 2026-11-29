@@ -1837,6 +1837,44 @@ fn a_read_only_history_reader_does_not_take_over_the_agent() {
     handle.close().unwrap();
 }
 
+#[test]
+fn a_stopped_chat_with_resident_history_can_adopt_a_running_successor() {
+    use crate::agent_execution::HostedSession;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (mut registry, agent, source, _) = reopenable_codex_agent(directory.path());
+    let proof = source.proof.clone().unwrap();
+    let successor = chat::Session {
+        id: TerminalId::new(),
+        ..source.clone()
+    };
+    registry
+        .succeed(successor.id, source.id, None, |_| false)
+        .unwrap();
+    let mut state = HostState::new(proof);
+    state.install_model(registry);
+    let reader = quiet_chat_transport(directory.path(), TransportSpec::History);
+    let mut read_only = record(source.clone(), reader.clone());
+    read_only.subscribers.insert(17, false);
+    state.chats.insert(source.id, read_only);
+    let host = Arc::new(state::HostLock::new(state));
+    publish_restart_fixture(&host, &successor);
+
+    // A reader alone does not supply proof that the earlier provider ended.
+    assert!(!agent_execution::follow_restart(&host, &successor));
+    agent_execution::stopped(&host, &source).unwrap();
+    assert!(agent_execution::follow_restart(&host, &successor));
+    let registry = agent_execution::registry(&host).unwrap();
+    assert_eq!(
+        registry.lock().unwrap().agent(agent.id).unwrap().session,
+        Some(HostedSession::Chat(successor.clone()))
+    );
+    assert!(!reader.is_completed());
+    let running = host.lock().unwrap().remove_chat(successor.id).unwrap();
+    running.handle.close().unwrap();
+    reader.close().unwrap();
+}
+
 /// A window that is not attached to the restarted chat neither moves its
 /// agent nor sends; it is told to reconnect.
 #[test]

@@ -1755,7 +1755,7 @@ fn adopt_successor(
                 && state
                     .chats
                     .get(&predecessor.id)
-                    .is_some_and(|record| !record.handle.is_completed())
+                    .is_some_and(super::chat::Record::provider_running)
             {
                 return Err("The predecessor is still running in this daemon".into());
             }
