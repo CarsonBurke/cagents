@@ -32,6 +32,23 @@ pub enum DeviceCommand {
         /// A linked device's name.
         name: String,
     },
+    /// Archive one retired device-window layout and its claim on detached offline storage.
+    #[command(
+        after_help = "See the offline device-window retirement procedure in docs/persistence.md before applying."
+    )]
+    RetireWindow {
+        /// Exact, already-scoped slot.
+        slot: String,
+        /// The original data directory at its isolated maintenance path.
+        #[arg(long, value_name = "DIRECTORY")]
+        offline_data_dir: std::path::PathBuf,
+        /// Apply after all clients have stopped and lost access to the data.
+        #[arg(long)]
+        apply_offline: bool,
+        /// Confirm a legacy hashed slot is known to have been created as a fresh window.
+        #[arg(long)]
+        legacy_fresh: bool,
+    },
     /// Bring a device to this computer's cagents build so it can connect.
     #[command(
         after_help = "Stages this computer's build on Linux or uses the matching signed release on Apple Silicon. The device reviews the handover so work can continue. Use --check to see whether the Mac needs the installer first."
@@ -54,8 +71,8 @@ pub enum DeviceCommand {
 }
 
 impl DeviceCommand {
-    /// Whether only a person may run it: it changes what sessions can do.
+    /// Whether the command changes which devices sessions can use.
     pub fn changes_access(&self) -> bool {
-        !matches!(self, Self::List)
+        !matches!(self, Self::List | Self::RetireWindow { .. })
     }
 }
