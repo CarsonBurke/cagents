@@ -14,6 +14,14 @@ fn wait_until(mut condition: impl FnMut() -> bool, reason: &str) {
 }
 
 pub(super) fn isolated_retained() -> bool {
+    isolated_retained_case(false)
+}
+
+pub(super) fn isolated_retained_with_console() -> bool {
+    isolated_retained_case(true)
+}
+
+fn isolated_retained_case(console_cli: bool) -> bool {
     if crate::retained_fixture::run_isolated() {
         return true;
     }
@@ -33,6 +41,12 @@ pub(super) fn isolated_retained() -> bool {
         let exact = thread.name().unwrap();
         let command =
             fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), exact);
+        let command = if console_cli {
+            std::fs::create_dir(root.join("console")).unwrap();
+            command.env("CAGENTS_TEST_CONSOLE_CLI", root.join("console/cagents"))
+        } else {
+            command
+        };
         let command = fixture_test::retain_env(command, fixture_test::RETAINED_ENV);
         let command = fixture_test::private_paths(command, root, &root.join("run"))
             .env(MODE, "fixture")

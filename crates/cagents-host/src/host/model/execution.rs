@@ -1888,6 +1888,25 @@ impl Registry {
         Ok(agent.and_then(|agent| agent.session.map(|session| session.id())))
     }
 
+    /// Match the canonical UUID prefix across all open agents, including
+    /// records older than the workspace model's bounded agent list.
+    pub(in crate::host) fn open_agents_with_id_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<Agent>, String> {
+        // Canonical UUIDs contain only ASCII digits, hyphens and a-f.
+        let upper = format!("{prefix}g");
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT record FROM agents WHERE closed = 0 AND id >= ?1 AND id < ?2")
+            .map_err(|error| error.to_string())?;
+        let records = statement
+            .query_map(params![prefix, upper], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        records.iter().map(|record| decode(record)).collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn execution_sequence(&self) -> Result<u64, String> {
         self.db
