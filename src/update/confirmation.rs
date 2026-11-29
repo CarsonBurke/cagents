@@ -426,6 +426,22 @@ fn wait_with(
     )
 }
 
+/// Keep cancellation open while observing the checkpoint. A refusal closes
+/// admission under the same lease as preparation, after honoring any cancel
+/// acknowledged during the observation.
+pub(super) fn check_before_window_preparation(
+    state: &Path,
+    job: &mut UpdateJob,
+    check: impl FnOnce() -> Result<(), UpdateError>,
+) -> Result<(), UpdateError> {
+    check_cancelled(state, job)?;
+    if let Err(refusal) = check() {
+        prepared(state, job)?;
+        return Err(refusal);
+    }
+    check_cancelled(state, job)
+}
+
 /// Refuse a known checkpoint conflict before an app update freezes windows.
 /// The census and preparation still validate the store; this read-only check
 /// only advances the refusal when the checkpoint can already be observed.
@@ -2328,6 +2344,32 @@ mod tests {
                 }
                 Ok(_) if terminal => {}
                 other => panic!("terminal {terminal}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn acknowledged_cancel_wins_over_a_final_window_checkpoint_refusal() {
+        for cancel_during_check in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let state = directory.path();
+            let mut job = job(state);
+            let id = job.id.clone();
+            job.phase = UpdatePhase::ClosingWindows;
+            initialize(state, &id).unwrap();
+            write_job(state, &job).unwrap();
+
+            let result = check_before_window_preparation(state, &mut job, || {
+                if cancel_during_check {
+                    assert!(cancel_at(state, &id).unwrap());
+                }
+                Err(invalid("retained checkpoint"))
+            });
+            if cancel_during_check {
+                assert!(matches!(result, Err(UpdateError::Cancelled)));
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "retained checkpoint");
+                assert!(!cancel_at(state, &id).unwrap());
             }
         }
     }

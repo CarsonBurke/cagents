@@ -2949,8 +2949,9 @@ fn perform_update(
         UpdatePhase::ClosingWindows,
         "Saving and closing all application windows",
     )?;
-    confirmation::check_cancelled(state, job)?;
-    confirmation::check_window_checkpoint(terminal, &confirmed)?;
+    confirmation::check_before_window_preparation(state, job, || {
+        confirmation::check_window_checkpoint(terminal, &confirmed)
+    })?;
     let prepared_slots = guard.prepare_windows(Duration::from_secs(45))?;
     if native_startup_verified {
         windows::remember_slots(
