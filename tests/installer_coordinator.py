@@ -70,7 +70,16 @@ elif args[0] == 'coordinate-install':
     installer = args[args.index('--installer') + 1]
     child_args = args[args.index('--') + 1:]
     environment = dict(os.environ, CAGENTS_UI_UPDATE_GUARD_FD='fixture-only')
-    sys.exit(subprocess.run(['/bin/sh', installer, *child_args], env=environment).returncode)
+    result = subprocess.run(['/bin/sh', installer, *child_args], env=environment)
+    if result.returncode == 0 and os.environ.get('FIXTURE_SELECT_BEFORE_RETIRING_STAGE'):
+        assert '--stage-for-upgrade' in child_args
+        prefix = pathlib.Path(child_args[child_args.index('--prefix') + 1])
+        version = child_args[child_args.index('--version') + 1]
+        assert (prefix / 'versions' / version / '.cagents-local-candidate-v1').is_file()
+        selected = prefix / '.fixture-selection'
+        selected.symlink_to(f'versions/{version}')
+        selected.replace(prefix / 'current')
+    sys.exit(result.returncode)
 elif args[0] == 'verify-install-guard':
     assert args in (['verify-install-guard'], ['verify-install-guard', '--stage-only'])
     assert os.environ['CAGENTS_UI_UPDATE_GUARD_FD'] == 'fixture-only'
@@ -1624,6 +1633,10 @@ cp "$CAGENTS_ARCHIVE" "$CAGENTS_CHECKSUMS" "$CAGENTS_DIST_DIR/"
         self.package(version=version)
         return version, builds, git, run
 
+    def local_archive_cache(self):
+        cache_key = hashlib.sha256(os.fsencode(self.prefix.resolve()) + b'\n').hexdigest()
+        return self.downloads / 'cagents-install-local' / cache_key
+
     def assert_first_local_install_retries(self, *, after_selector):
         self.add_editor_to_archive()
         version, builds, _, run = self.local_install_fixture()
@@ -1677,7 +1690,7 @@ esac
         self.assertTrue((self.home / 'config/autostart/dev.cagents.Cagents.Daemon.desktop').is_file())
         self.assert_editor_launches('bundled')
         self.assertEqual(builds.read_text().splitlines(), [version])
-        self.assertFalse((self.downloads / 'cagents-install-local' / version).exists())
+        self.assertFalse((self.local_archive_cache() / version).exists())
         self.assertFalse(receipt.exists())
         self.assertFalse((candidate / '.cagents-local-candidate-v1').exists())
         self.assertFalse((candidate / '.cagents-retained-candidate-v1.json').exists())
@@ -1699,7 +1712,7 @@ esac
         public = self.home / '.local/bin/cagents'
         public.parent.mkdir(parents=True)
         public.symlink_to(self.prefix / 'current/bin/cagents')
-        output = self.downloads / 'cagents-install-local' / version
+        output = self.local_archive_cache() / version
         candidate = self.prefix / 'versions' / version
         receipt = candidate / '.cagents-local-stage-archive-v1'
         marker = candidate / '.cagents-local-candidate-v1'
@@ -1770,8 +1783,13 @@ esac
         routing = candidate / '.deferred-owner.json'
         self.write(routing, '{"version":1,"owner_version":null}\n')
         routing.chmod(0o600)
+        # A stage created by an earlier install-local still uses its original
+        # archives, provided the installed receipt authenticates them.
+        legacy_output = self.downloads / 'cagents-install-local' / version
+        output.rename(legacy_output)
         retried = run('--stage-only')
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        legacy_output.rename(output)
         self.assertFalse(routing.exists())
         self.assertFalse(pending.exists())
         self.assertTrue(os.path.samestat(original, (candidate / 'bin/cagents').stat()))
@@ -1797,9 +1815,13 @@ esac
         # Model the upgrade committing selection before the next checkout
         # revision is installed. That prior archive is no longer retry input.
         shutil.copyfile(self.payload / 'bin/cagents', candidate / 'bin/cagents')
+        self.environment['FIXTURE_SELECT_BEFORE_RETIRING_STAGE'] = '1'
+        staged = run('--stage-only')
+        del self.environment['FIXTURE_SELECT_BEFORE_RETIRING_STAGE']
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+        self.assertEqual(current.readlink(), Path(f'versions/{version}'))
+        self.assertTrue(saved.exists())
         marker.rename(candidate / '.cagents-local-source-v1')
-        current.unlink()
-        current.symlink_to(f'versions/{version}')
         git('commit', '-q', '--allow-empty', '-m', 'next fixture build')
         following = f'{VERSION}+local.{git("rev-parse", "--short=9", "HEAD")}'
         self.package(version=following)
