@@ -891,7 +891,7 @@ struct DeferredAttention {
     outcome: crate::notifications::Kind,
     execution: Option<crate::model::RunId>,
     session: Option<String>,
-    stop: Option<StopReceipt>,
+    stop: StopReceipt,
     abort_diagnostic: Option<String>,
 }
 
@@ -1705,23 +1705,22 @@ impl Claude {
         // owns the conversation and its notification preview.
         step.suppress_current_notification = !latest;
         let outcome = if accepted {
-            if let Some(stop) = ended.stop {
-                self.save_stop(ended.session.as_deref(), &stop);
-                if latest {
-                    self.settle_stopped_calls(None, step);
-                    step.events.push(Event::Item(chat::stopped_notice(stop.id)));
-                    self.ended_interrupted = true;
-                    let busy = !self.pending.is_empty();
-                    self.status(
-                        busy,
-                        if busy {
-                            "Claude turn ended; decisions remain"
-                        } else {
-                            chat::TURN_INTERRUPTED
-                        },
-                        step,
-                    );
-                }
+            self.save_stop(ended.session.as_deref(), &ended.stop);
+            if latest {
+                self.settle_stopped_calls(None, step);
+                step.events
+                    .push(Event::Item(chat::stopped_notice(ended.stop.id)));
+                self.ended_interrupted = true;
+                let busy = !self.pending.is_empty();
+                self.status(
+                    busy,
+                    if busy {
+                        "Claude turn ended; decisions remain"
+                    } else {
+                        chat::TURN_INTERRUPTED
+                    },
+                    step,
+                );
             }
             crate::notifications::Kind::Cancelled
         } else {
@@ -5710,8 +5709,12 @@ impl Claude {
                 let had_turn = self.busy;
                 let interruption = self.interruption.take();
                 let native_stop = std::mem::take(&mut self.stop_marked);
-                // A provider record or successful acknowledgement proves the stop.
-                let stopped = !made_way && (native_stop || interruption == Some(true));
+                // An acknowledgement can race natural completion. Older
+                // providers leave the terminal reason out, so keep using the
+                // acknowledgement when the result gives no explicit verdict.
+                let stopped = !made_way
+                    && (native_stop
+                        || (interruption == Some(true) && frame["terminal_reason"] != "completed"));
                 let result_id = frame["uuid"]
                     .as_str()
                     .map(str::to_owned)
@@ -5795,13 +5798,13 @@ impl Claude {
                             event: crate::agent_execution::ProviderEvent::Settled,
                         });
                     }
-                    if interruption == Some(false) && !stopped {
-                        // The provider can acknowledge an interrupt after
-                        // naturally completing the turn. A late reply needs
-                        // an abort-shaped error or a named abort to establish
-                        // a stop. Ending a success at tool use is ambiguous.
-                        let aborted = cut_short(&frame)
-                            && (frame["is_error"] == true || frame["terminal_reason"].is_string());
+                    // A late acknowledgement can only change the outcome
+                    // of an abort-shaped error or a named abort.
+                    let awaiting_stop = interruption == Some(false) && !stopped;
+                    if awaiting_stop
+                        && cut_short(&frame)
+                        && (frame["is_error"] == true || frame["terminal_reason"].is_string())
+                    {
                         self.deferred_attention.insert(
                             self.attention_generation,
                             DeferredAttention {
@@ -5809,11 +5812,17 @@ impl Claude {
                                 outcome,
                                 execution,
                                 session: self.session_id.clone(),
-                                stop: aborted.then_some(stop),
-                                abort_diagnostic: if aborted { result_error.take() } else { None },
+                                stop,
+                                abort_diagnostic: result_error.take(),
                             },
                         );
                     } else {
+                        if awaiting_stop {
+                            let generation = self.attention_generation;
+                            self.controls.retain(|_, request| {
+                                interrupt_generation(request) != Some(generation)
+                            });
+                        }
                         publish_turn_outcome(key, outcome, execution, &mut step);
                     }
                 }
