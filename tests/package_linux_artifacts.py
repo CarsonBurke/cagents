@@ -390,9 +390,11 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
         result = self.package_release()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.events("gzip"), [["-n", "-8", "-c"]] * 3)
-        products = [args[args.index("--bin") + 1] if "--bin" in args else "ceditor"
-                    for args in self.builds()]
+        builds = self.builds()
+        products = [args[args.index("--bin") + 1] if "--bin" in args else "ceditor" for args in builds]
         self.assertEqual(products, [*PRODUCTS, *PRODUCTS[:3]])
+        self.assertEqual([product for product, args in zip(products, builds) if "tokio/signal" in args],
+                         ["ceditor"])
         self.assertEqual((self.directory / "sherpa-calls").read_text().splitlines(),
                          [str(self.target / "sherpa-onnx")])
 

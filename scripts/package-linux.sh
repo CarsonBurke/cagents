@@ -235,7 +235,13 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
     fi
     if [ "$VARIANT" = full ]; then
         EDITOR_BUILD_STARTED=$(date +%s)
-        EDITOR_BINARY=$(build_target ceditor --package ceditor --bin ceditor)
+        set --
+        if [ -n "$STAGE" ]; then
+            # The release builds browserless UI later. Match its Tokio features
+            # so Cargo can reuse the shared Cagents and libcosmic libraries.
+            set -- --features tokio/signal
+        fi
+        EDITOR_BINARY=$(build_target ceditor --package ceditor "$@" --bin ceditor)
         EDITOR_BUILD_SECONDS=$(($(date +%s) - EDITOR_BUILD_STARTED))
     fi
     BUILD_FINISHED=$(date +%s)

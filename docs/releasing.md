@@ -30,12 +30,14 @@ the matched Cagents binaries. Both cagents packages ship the dictation helper
 sherpa-onnx libraries that `scripts/sherpa-onnx-libs` verifies. The builder and
 the publisher require the helper and its notices for sources that include it.
 
-The full package and standalone archive share one Ceditor build. The
-standalone archive uses private copies of the staged browserless CLI and
-daemon. Each Cagents variant builds its own CLI, daemon and UI for its product
-identity, and both use one staged dictation helper. The size reports count the
-shared helper's build time under the full variant. Cargo builds one variant at
-a time while a single-CPU worker packages the previous one.
+The full package and standalone archive share one Ceditor build. Release
+qualification builds Ceditor with the browserless UI's Tokio features so Cargo
+can reuse their common libraries. The standalone archive uses private copies
+of the staged browserless CLI and daemon. Each Cagents variant builds its own
+CLI, daemon and UI for its product identity, and both use one staged dictation
+helper. The size reports count the shared helper's build time under the full
+variant. Cargo builds one variant at a time while a single-CPU worker packages
+the previous one.
 
 Before exposing the bundle, the builder installs and removes each Debian
 package and extracts each portable archive in a disposable Ubuntu 24.04 runtime
