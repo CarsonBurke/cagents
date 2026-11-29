@@ -8619,8 +8619,27 @@ fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
     runtime.submit_after_paste = Some(PromptMode::Send);
     assert_eq!(
         runtime.attachment_loading_caption().as_deref(),
-        Some("Sending to the device… 62%. Your message sends once it arrives.")
+        Some("Sending to the device… 62%. Your message sends when it's done.")
     );
+    runtime.submit_after_paste = None;
+    // A third image that starts after the others arrived starts its own share.
+    let third = uuid::Uuid::new_v4();
+    runtime
+        .attachment_transfers
+        .report(ticket.id, 4 << 20, 4 << 20);
+    runtime.attachment_transfers.report(third, 0, 4 << 20);
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Sending to the device… 0%")
+    );
+    // Cancelling it leaves only the share of what is still being sent.
+    runtime
+        .attachment_transfers
+        .report(ticket.id, 1 << 20, 4 << 20);
+    runtime.attachment_transfers.report(third, 3 << 20, 4 << 20);
+    assert_eq!(runtime.attachment_transfers.percent(), Some(50));
+    runtime.attachment_transfers.forget(third, 1);
+    assert_eq!(runtime.attachment_transfers.percent(), Some(25));
     runtime.cancel_attachment_insert(ticket.id, None);
     assert_eq!(runtime.attachment_loading_caption(), None);
     assert!(runtime.attachment_transfers.is_empty());

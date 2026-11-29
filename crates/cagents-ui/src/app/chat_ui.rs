@@ -4292,14 +4292,19 @@ type StagingProgress = Box<dyn Fn(u64, u64) + Send + Sync>;
 struct AttachmentTransfers {
     /// Bytes the device holds of each, of how many.
     sent: HashMap<uuid::Uuid, (u64, u64)>,
-    /// The share last shown. A transfer that starts while others run adds
-    /// bytes still to send; the caption holds its share rather than fall
-    /// back, until the bytes sent catch up.
+    /// The share last shown. A transfer that starts while others still run
+    /// adds bytes to send; the caption holds its share rather than fall
+    /// back, until the bytes sent catch up. A cancelled one leaves it.
     shown: u64,
 }
 
 impl AttachmentTransfers {
     fn report(&mut self, id: uuid::Uuid, received: u64, total: u64) {
+        // An image that starts after the others arrived begins a new share,
+        // rather than add to one already shown whole.
+        if !self.sent.contains_key(&id) && self.sent.values().all(|(r, t)| r >= t) {
+            self.clear();
+        }
         self.sent.insert(id, (received, total));
         self.show();
     }
@@ -4317,6 +4322,8 @@ impl AttachmentTransfers {
     /// A cancelled image no longer belongs to what is being sent.
     fn forget(&mut self, id: uuid::Uuid, pending: usize) {
         self.sent.remove(&id);
+        self.shown = 0;
+        self.show();
         self.end_unless(pending);
     }
 
@@ -5010,7 +5017,7 @@ impl Runtime {
         };
         let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
         Some(if self.submit_after_paste.is_some() {
-            format!("Sending to {device}… {percent}%. Your message sends once it arrives.")
+            format!("Sending to {device}… {percent}%. Your message sends when it's done.")
         } else {
             format!("Sending to {device}… {percent}%")
         })
