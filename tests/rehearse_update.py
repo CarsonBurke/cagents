@@ -985,8 +985,10 @@ class SeedEvidence(unittest.TestCase):
             rehearsal = scenario.Rehearsal(root,SCRIPT)
             agents = {'chat-alpha':'claude','codex-alpha':'codex','codex-ended':'ended',
                       'Untitled conversation 1':'untitled'}
-            initial = {'id':'untitled-chat','agent':'untitled'}
-            renamed = {**initial,'title':'Untitled conversation 1'}
+            gate = root/'home/.claude/fixture-hold-start-in'
+            gate.parent.mkdir(parents=True)
+            initial = {'id':'untitled-chat','agent':'untitled','channel':'channel','title':''}
+            renamed = {**initial,'title':'Untitled conversation 1','state':'working','run_state':'running'}
             sessions = [renamed, *({'id':f'{name}-chat','agent':name} for name in ('claude','codex','ended'))]
             listed = [{'id':agent,'name':name,'state':'succeeded'} for name,agent in agents.items()]
             untitled_observations = []
@@ -997,9 +999,13 @@ class SeedEvidence(unittest.TestCase):
                 if argv[:2]==('channel','spawn'):
                     return 0, {'data':{'channel':{'id':'channel'}}}
                 if argv==('--no-start','sessions','--all'):
-                    untitled_observations.append(initial)
-                    return 0, {'data':{'sessions':[initial]}}
+                    row = initial if gate.exists() else renamed
+                    if gate.exists():
+                        self.assertEqual(gate.read_text(),str(root/'home/src/beta')+'\n')
+                    untitled_observations.append(row)
+                    return 0, {'data':{'sessions':[row]}}
                 if argv==('sessions','--all'):
+                    self.assertFalse(gate.exists())
                     return 0, {'data':{'sessions':sessions}}
                 return 0, {'data':{argv[0]+'s':[]}}
             def agent_record(agent_id, **_kwargs):

@@ -532,6 +532,21 @@ fi
 # The user frames queued during the busy turn, in order, one per line.
 queued_frames=()
 
+# A rehearsal can hold new conversations in one checkout until it verifies
+# their untitled inventory rows, then release the fixture to read its inputs.
+start_gate=$config/fixture-hold-start-in
+if [ "$probe" = false ] && [ -z "$resumed" ] && [ -f "$start_gate" ] \
+    && IFS= read -r held_cwd < "$start_gate" && [ "$cwd" = "$held_cwd" ]; then
+    start_deadline=$((SECONDS + 30))
+    while [ -e "$start_gate" ]; do
+        if [ "$SECONDS" -ge "$start_deadline" ]; then
+            printf '%s\n' 'fixture: rehearsal did not release provider startup' >&2
+            exit 2
+        fi
+        sleep .1
+    done
+fi
+
 # Optional slow start: while fixture-slow-start exists, a conversation's
 # provider waits before it reads anything, as a cold start does: the file's
 # first line in seconds, or 5. The account check is not held up.
