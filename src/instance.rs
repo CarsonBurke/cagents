@@ -1999,6 +1999,7 @@ impl WindowRestoreOutcomes {
 
 /// The authenticated reply supersedes earlier evidence for the same slot.
 /// Reconnect screens have no activation reply, so keep that slot's launch note.
+/// A failed verification keeps the earlier note as part of the failure.
 pub(crate) fn verified_window_restore_notes(
     slots: &[String],
     launched: io::Result<WindowRestoreOutcomes>,
@@ -2050,6 +2051,20 @@ pub(crate) fn verified_window_restore_notes(
                 *verify = io::Error::new(
                     verify.kind(),
                     format!("{launch}. The verification retry reported {verify}"),
+                );
+            }
+            (
+                Ok(
+                    RestoredWindow::Ready(Some(note))
+                    | RestoredWindow::Reconnecting {
+                        note: Some(note), ..
+                    },
+                ),
+                Some(Err(verify)),
+            ) => {
+                *verify = io::Error::new(
+                    verify.kind(),
+                    format!("{verify}. The window reported this before verification: {note}"),
                 );
             }
             _ => {}
@@ -6141,6 +6156,48 @@ mod tests {
             .as_deref(),
             Some("the window on build-host: Device refused protocol 42")
         );
+    }
+
+    #[test]
+    fn cutover_keeps_launch_warnings_when_the_same_windows_fail_verification() {
+        let slots = ["primary", "device-primary"].map(str::to_owned);
+        let launched = WindowRestoreOutcomes {
+            by_slot: BTreeMap::from([
+                (
+                    slots[0].clone(),
+                    Ok(RestoredWindow::Ready(Some(
+                        "one pane needs attention".into(),
+                    ))),
+                ),
+                (
+                    slots[1].clone(),
+                    Ok(RestoredWindow::Reconnecting {
+                        device: "build-host".into(),
+                        note: Some("device refused startup".into()),
+                    }),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let verified = WindowRestoreOutcomes {
+            by_slot: slots
+                .iter()
+                .map(|slot| {
+                    (
+                        slot.clone(),
+                        Err(io::Error::other("the window lost its lease")),
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let error = verified_window_restore_notes(&slots, Ok(launched), Ok(verified))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("primary: The window lost its lease"));
+        assert!(error.contains("one pane needs attention"));
+        assert!(error.contains("device-primary: The window lost its lease"));
+        assert!(error.contains("device refused startup"));
     }
 
     #[test]

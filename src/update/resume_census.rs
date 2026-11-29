@@ -614,6 +614,22 @@ mod tests {
 
         let _lease = acquire_lock(state).unwrap();
         fs::remove_file(&request_path).unwrap();
+        fs::write(&next.log_path, b"existing log").unwrap();
+        assert!(publish_worker_job(state, &next, &request).is_err());
+        assert_eq!(fs::read(&next.log_path).unwrap(), b"existing log");
+        assert!(!request_path.exists());
+        assert!(!nonce.exists());
+        fs::remove_file(&next.log_path).unwrap();
+
+        fs::write(&nonce, b"existing nonce").unwrap();
+        assert!(publish_worker_job(state, &next, &request).is_err());
+        assert_eq!(fs::read(&nonce).unwrap(), b"existing nonce");
+        assert!(!request_path.exists());
+        assert!(!next.log_path.exists());
+        assert_eq!(fs::read(state.join("status.json")).unwrap(), previous);
+        assert!(state.join(FILE).is_file());
+        fs::remove_file(&nonce).unwrap();
+
         let log = publish_worker_job(state, &next, &request).unwrap();
         assert_eq!(log.metadata().unwrap().len(), 0);
         assert_eq!(read_job(state).unwrap().unwrap().id, next.id);

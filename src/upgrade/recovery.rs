@@ -4216,21 +4216,28 @@ pub(crate) enum RetirementClaimScope<'a> {
     Target(&'a Path),
 }
 
-pub(crate) fn replay_retirement_for_source(
+/// Finish an interrupted move or find the archive a concurrent verifier placed.
+/// An available archive permits a fresh verification of the serving inventory.
+pub(crate) fn retirement_archive_available_for_source(
     checkpoint: &Path,
     source: &HostSessionProof,
 ) -> Result<bool, String> {
     if checkpoint_custody(checkpoint)?
         .next()
         .transpose()?
-        .is_none()
+        .is_some()
+        && let RetirementAcquisition::Acquired(guard) = RetirementGuard::acquire(checkpoint)?
+        && guard.replay_checkpoint_claims(checkpoint, RetirementClaimScope::Source(source))?
     {
-        return Ok(false);
+        return Ok(true);
     }
-    let RetirementAcquisition::Acquired(guard) = RetirementGuard::acquire(checkpoint)? else {
+
+    // The other verifier may have finished before we scanned custody, or
+    // while we waited on its lock. The retry will read and verify the archive.
+    let Some((_, proof, record)) = load_retirement(checkpoint, None)? else {
         return Ok(false);
     };
-    guard.replay_checkpoint_claims(checkpoint, RetirementClaimScope::Source(source))
+    Ok(&record.source == source && open_checkpoint(&proof.archive_path)?.is_some())
 }
 
 impl RetirementGuard {

@@ -4034,10 +4034,16 @@ fn checkpoint_retirement_replays_the_exact_custody_after_interruption() {
                 );
                 let mut other = files.record.source.clone();
                 other.host_incarnation = HostIncarnation::new("unrelated-source");
-                assert!(!replay_retirement_for_source(&files.checkpoint, &other).unwrap());
+                assert!(
+                    !retirement_archive_available_for_source(&files.checkpoint, &other).unwrap()
+                );
                 assert!(custody.exists());
                 assert!(
-                    replay_retirement_for_source(&files.checkpoint, &files.record.source).unwrap()
+                    retirement_archive_available_for_source(
+                        &files.checkpoint,
+                        &files.record.source
+                    )
+                    .unwrap()
                 );
                 assert!(
                     verified::completed_archive(&files.checkpoint, &files.target, &recovered)
@@ -4078,6 +4084,33 @@ fn interrupt_checkpoint_archive(files: &SettledFiles) -> PathBuf {
     assert!(archived_proof(&files.checkpoint, &files.target).is_err());
     assert_eq!(fs::read(&custody).unwrap(), files.checkpoint_bytes);
     custody
+}
+
+#[test]
+fn retirement_retry_finds_the_archive_completed_after_its_first_observation() {
+    let files = settled_files();
+    let recovered = pending_retirement(&files.checkpoint, &files.target)
+        .unwrap()
+        .unwrap();
+    let custody = interrupt_checkpoint_archive(&files);
+    assert!(verified::completed_archive(&files.checkpoint, &files.target, &recovered).is_err());
+
+    let archive = archive_path(&files.checkpoint, &files.record.checkpoint_hash);
+    place_checkpoint_claim(&custody, &archive, &files.checkpoint_bytes).unwrap();
+    sync_directory(files.checkpoint.parent().unwrap()).unwrap();
+
+    assert!(
+        retirement_archive_available_for_source(&files.checkpoint, &files.record.source).unwrap()
+    );
+    assert!(verified::completed_archive(&files.checkpoint, &files.target, &recovered).unwrap());
+
+    let mut other = files.record.source.clone();
+    other.host_incarnation = HostIncarnation::new("unrelated-source");
+    assert!(!retirement_archive_available_for_source(&files.checkpoint, &other).unwrap());
+    fs::remove_file(&archive).unwrap();
+    assert!(
+        !retirement_archive_available_for_source(&files.checkpoint, &files.record.source).unwrap()
+    );
 }
 
 #[cfg(target_os = "linux")]
