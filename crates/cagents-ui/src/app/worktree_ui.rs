@@ -135,6 +135,7 @@ pub struct PassiveWorktreeOwners {
     request: u64,
     selection: Option<PassiveOwnerSelection>,
     model: uuid::Uuid,
+    repository_load_sequence: u64,
     owners_revision: u64,
     aliases: Option<HashMap<PathBuf, Option<PathBuf>>>,
 }
@@ -1100,6 +1101,7 @@ impl Cagents {
         let request = crate::revision::next_revision();
         self.channel_ui.pending_worktree_owners = Some(request);
         let model = self.workspace_model.identity;
+        let repository_load_sequence = self.repository_load_sequence;
         let owners_revision = crate::revision::Revisioned::revision(&self.worktree_owners);
         cosmic::task::future(async move {
             let aliases = tokio::task::spawn_blocking(move || {
@@ -1116,6 +1118,7 @@ impl Cagents {
                 request,
                 selection,
                 model,
+                repository_load_sequence,
                 owners_revision,
                 aliases: aliases.ok(),
             }))
@@ -1158,6 +1161,11 @@ impl Cagents {
         if selection.is_none() && !self.channel_ui.strip_adoption_pending {
             return Task::none();
         }
+        if selection_requested && selection.is_none() {
+            // Once the selection is stale, read again for the live strips.
+            // A reload may have changed where the same path resolves.
+            return self.start_passive_owner_read(None);
+        }
         let Some(aliases) = read.aliases else {
             // A failed worker can be retried once for adoption. A failed
             // adoption read leaves the pending work for the next reload.
@@ -1167,7 +1175,10 @@ impl Cagents {
                 Task::none()
             };
         };
-        if read.model != self.workspace_model.identity {
+        if selection.is_none()
+            && (read.model != self.workspace_model.identity
+                || read.repository_load_sequence != self.repository_load_sequence)
+        {
             return self.start_passive_owner_read(None);
         }
         let selected = selection.as_ref().map(|(scope, _)| scope.active.as_path());
@@ -1189,8 +1200,6 @@ impl Cagents {
         let local_alias = |path: &Path| aliases.get(path).cloned().flatten();
         self.known_worktree_roots
             .resolve_new_with(&self.worktree_paths, false, &local_alias);
-        // Aliases from a stale selection can still file strip panes. They
-        // cannot change the active view or take the keyboard from its channel.
         let resolved = self.apply_worktree_owners(selected, local_alias);
         let task = selected
             .zip(resolved)
@@ -3036,7 +3045,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap().join("repo");
         let nested = root.join("linked");
+        let next_root = root.with_file_name("next");
+        let next_checkout = next_root.join("linked");
         std::fs::create_dir_all(nested.join("src")).unwrap();
+        std::fs::create_dir_all(next_checkout.join("src")).unwrap();
         let alias = directory.path().join("alias");
         std::os::unix::fs::symlink(&root, &alias).unwrap();
         let shell = terminal(alias.join("linked/src").to_str().unwrap());
@@ -3049,7 +3061,11 @@ mod tests {
         // The passive result arrives after the project gains a linked row.
         register_worktrees(
             &mut app,
-            &[root.to_str().unwrap(), nested.to_str().unwrap()],
+            &[
+                root.to_str().unwrap(),
+                nested.to_str().unwrap(),
+                next_checkout.to_str().unwrap(),
+            ],
         );
         let project = app.sidebar_model.projects[0].id;
         app.repository_generations.insert(project, 1);
@@ -3091,42 +3107,64 @@ mod tests {
         assert_eq!(latest.selection.as_ref().unwrap().repository_generation, 3);
         drop(app.update(Message::PassiveWorktreeOwners(latest)));
 
-        let channel = ChannelId::new();
-        Arc::make_mut(&mut app.durable)
-            .channels
-            .push(crate::model::ProjectChannel {
-                id: channel,
-                project_id: project,
-                ordinal: 0,
-                title: "Investigation".into(),
-                title_source: Default::default(),
-                shared: false,
-                checkout: None,
-                cards: Vec::new(),
-                focused: None,
-            });
+        let selected = ChannelId::new();
+        let destination = ChannelId::new();
+        let previous = ChannelId::new();
+        for (ordinal, (id, title, checkout)) in [
+            (selected, "Investigation", None),
+            (previous, "Previous checkout", Some(nested.clone())),
+            (destination, "Current checkout", Some(next_checkout.clone())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            Arc::make_mut(&mut app.durable)
+                .channels
+                .push(crate::model::ProjectChannel {
+                    id,
+                    project_id: project,
+                    ordinal: ordinal as u32,
+                    title: title.into(),
+                    title_source: Default::default(),
+                    shared: false,
+                    checkout,
+                    cards: Vec::new(),
+                    focused: None,
+                });
+        }
+        app.workspace_model.identity = uuid::Uuid::new_v4();
         let read = app.read_passive_owners(project, 3, nested.clone());
         app.channel_ui.strip_adoption_pending = true;
-        drop(app.select_channel(channel));
-        let late_directory = nested.join("late");
-        std::fs::create_dir(&late_directory).unwrap();
-        let late = terminal(late_directory.to_str().unwrap());
-        Arc::make_mut(&mut app.durable).cards.push(late.clone());
         let Message::PassiveWorktreeOwners(stale) = result(read).await else {
             unreachable!();
         };
+        drop(app.select_channel(selected));
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(&next_root, &alias).unwrap();
+        app.repository_generations.insert(project, 4);
         let adoption = app.apply_passive_owners(*stale);
         assert!(app.channel_ui.pending_worktree_owners.is_some());
         assert!(app.channel_ui.strip_adoption_pending);
-        assert!(!app.worktree_owners.contains_key(&late.id));
+        assert!(
+            app.durable
+                .channels
+                .iter()
+                .all(|channel| channel.cards.is_empty())
+        );
         drop(app.update(result(adoption).await));
-        assert_eq!(app.durable.active_channel, Some(channel));
-        assert_eq!(app.worktree_owners[&late.id], nested);
+        assert_eq!(app.durable.active_channel, Some(selected));
+        assert_eq!(app.worktree_owners[&shell.id], next_checkout);
+        let adopted = app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&shell.id));
+        assert_eq!(adopted.map(|channel| channel.id), Some(destination));
         assert!(app.channel_ui.pending_worktree_owners.is_none());
         assert!(!app.channel_ui.strip_adoption_pending);
 
         drop(app.select_worktree(nested.clone(), false));
-        let read = app.read_passive_owners(project, 3, nested);
+        let read = app.read_passive_owners(project, 4, nested);
         app.channel_ui.strip_adoption_pending = true;
         let Message::PassiveWorktreeOwners(mut failed) = result(read).await else {
             unreachable!();
