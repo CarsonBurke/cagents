@@ -247,7 +247,34 @@ pub fn home_variable(provider: Provider) -> Option<&'static str> {
 /// Whether a provider reports its accounts' usage limits. One that does not
 /// has limits all the same; cagents just cannot show them.
 pub fn reports_usage_limits(provider: Provider) -> bool {
-    !matches!(provider, Provider::Antigravity | Provider::Muse)
+    provider != Provider::Muse
+}
+
+/// Whether every signed-in account of a provider that reports its limits
+/// has some, so an answer without any means they could not be read rather
+/// than that there are none. Antigravity gives each pool of its models an
+/// allowance; a Claude or Codex login can have none to report.
+pub fn limits_expected(provider: Provider) -> bool {
+    provider == Provider::Antigravity
+}
+
+/// The pool of models an Antigravity window's allowance belongs to, such as
+/// "Gemini Models": its label is the pool's name, then the window's.
+pub fn model_pool(window: &UsageWindow) -> Option<&str> {
+    window
+        .key
+        .starts_with("agy:")
+        .then(|| window.label.rsplit_once(" · ").map(|(pool, _)| pool))
+        .flatten()
+}
+
+/// `window`'s own name within its model pool, such as "5-hour", or its
+/// whole label for a window that belongs to no pool.
+pub fn window_name(window: &UsageWindow) -> &str {
+    model_pool(window)
+        .and_then(|pool| window.label.strip_prefix(pool))
+        .and_then(|rest| rest.strip_prefix(" · "))
+        .unwrap_or(&window.label)
 }
 
 /// Documented process credentials and provider selectors that outrank a CLI's
@@ -1794,6 +1821,23 @@ mod tests {
             UsageStatus::Warning
         );
         assert_eq!(status_for(&[calm], true, false), UsageStatus::Limited);
+    }
+
+    #[test]
+    fn an_antigravity_window_names_its_model_pool() {
+        let mut pooled = window("agy:Gemini Models:gemini-5h", WindowKind::Scoped, 0.2, None);
+        pooled.label = "Gemini Models · 5-hour".into();
+        assert_eq!(model_pool(&pooled), Some("Gemini Models"));
+        assert_eq!(window_name(&pooled), "5-hour");
+        // Claude's model allowances name their period first, and no pool.
+        let mut fable = window("weekly_scoped:fable", WindowKind::Scoped, 0.2, None);
+        fable.label = "Weekly · Fable".into();
+        assert_eq!(model_pool(&fable), None);
+        assert_eq!(window_name(&fable), "Weekly · Fable");
+        assert!(reports_usage_limits(Provider::Antigravity));
+        assert!(!reports_usage_limits(Provider::Muse));
+        assert!(limits_expected(Provider::Antigravity));
+        assert!(!limits_expected(Provider::Claude));
     }
 
     #[test]
