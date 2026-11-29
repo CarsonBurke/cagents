@@ -6176,6 +6176,57 @@ fn an_agent_that_handed_back_its_report_is_not_reported_twice() {
 }
 
 #[test]
+fn retrying_a_repaired_history_page_keeps_earlier_report_bodies() {
+    const ID: &str = "a2753000-0000-4000-8000-000000000001";
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let frames = [
+        json!({
+            "type": "user", "uuid": "result", "sessionId": ID,
+            "origin": {"kind": "task-notification"},
+            "message": {"role": "user", "content": "<task-notification>\n<task-id>a5434</task-id>\n<status>completed</status>\n<summary>Agent \"Review\" finished</summary>\n<result>Findings</result>\n</task-notification>"}
+        }),
+        json!({
+            "type": "user", "uuid": "handback", "sessionId": ID, "isMeta": true,
+            "origin": {"kind": "peer", "from": "a5434", "senderTaskId": "a5434", "body": format!("{HANDBACK_PREAMBLE}\n  Follow-up findings"), "handback": true},
+            "message": {"role": "user", "content": "unused"}
+        }),
+        json!({
+            "type": "assistant", "uuid": "tool", "sessionId": ID,
+            "message": {"role": "assistant", "content": [{"type": "tool_use", "ix": "tool1", "name": "Read", "input": {"file_path": "/tmp/report"}}]}
+        }),
+    ];
+    let original = frames
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let repaired = original.replace(r#""ix":"tool1""#, r#""id":"tool1""#);
+    std::fs::write(file.path(), &original).unwrap();
+    let open = || Claude {
+        history: Some(History::index(File::open(file.path()).unwrap(), ID).unwrap()),
+        ..Claude::default()
+    };
+    let mut retry = open();
+    assert!(retry.command(Command::LoadEarlier).is_err());
+    std::fs::write(file.path(), repaired).unwrap();
+
+    let earlier = |adapter: &mut Claude| {
+        let step = adapter.command(Command::LoadEarlier).unwrap();
+        let [Event::History { items, .. }] = <[_; 1]>::try_from(step.events).unwrap() else {
+            panic!("expected one history page");
+        };
+        items
+    };
+    let fresh = earlier(&mut open());
+    assert!(fresh.iter().any(|item| matches!(
+        &item.content,
+        ItemContent::Delivery { body, .. } if body == "Findings"
+    )));
+    assert_eq!(earlier(&mut retry), fresh);
+}
+
+#[test]
 fn notifications_are_found_however_the_harness_frames_them() {
     let mut adapter = Claude::default();
     let framed = adapter

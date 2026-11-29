@@ -1921,14 +1921,11 @@ impl Claude {
             .filter(|id| self.visible_task_rows.remove(id))
             .collect()
     }
-    fn remember_tool_input(
-        &mut self,
-        parent: Option<&str>,
-        id: &str,
-        input: &Value,
-    ) -> Result<(), String> {
-        if !input.is_object() || encoded_len(input)? > chat::PermissionDenial::INPUT_LIMIT {
-            return Ok(());
+    fn remember_tool_input(&mut self, parent: Option<&str>, id: &str, input: &Value) {
+        if !input.is_object()
+            || !encoded_len(input).is_ok_and(|bytes| bytes <= chat::PermissionDenial::INPUT_LIMIT)
+        {
+            return;
         }
         let key = ScopedId::new(parent, id);
         if !self.tool_inputs.contains_key(&key) {
@@ -1940,7 +1937,6 @@ impl Claude {
                 self.tool_inputs.remove(&expired);
             }
         }
-        Ok(())
     }
     fn send_prompt(
         &mut self,
@@ -2970,7 +2966,7 @@ impl Claude {
                         }
                         // Replayed assistant envelopes must not reset a completed tool result.
                         if !self.completed_tool(child, &item.id) {
-                            self.remember_tool_input(child, &tool_id, &block["input"])?;
+                            self.remember_tool_input(child, &tool_id, &block["input"]);
                             if string(block, "name") == "Agent" {
                                 global_task_removals
                                     .extend(self.task_rows_for_agent(child, &tool_id));
@@ -3060,7 +3056,7 @@ impl Claude {
                         let needs_call = previous.is_none() || kind == Some(ToolKind::Placeholder);
                         let recovered = if needs_call {
                             if let Some(call) = correlated_call {
-                                self.remember_tool_input(child, &tool_id, &call["input"])?;
+                                self.remember_tool_input(child, &tool_id, &call["input"]);
                                 let name = required(call, "name")?;
                                 let content = tool_content(name, &call["input"], &self.cwd);
                                 if matches!(&content, ItemContent::Changes { .. }) {
@@ -8668,7 +8664,7 @@ impl Claude {
                         // accumulate as a plain tool call and the richer
                         // mapping happens here rather than against a prefix.
                         let content = tool_content(name, &parsed, &self.cwd);
-                        self.remember_tool_input(Some(&parent), &item.id, &parsed)?;
+                        self.remember_tool_input(Some(&parent), &item.id, &parsed);
                         if matches!(content, ItemContent::Changes { .. }) {
                             self.edit_tools
                                 .insert(ScopedId::new(Some(&parent), &item.id), name.clone());
@@ -9577,6 +9573,33 @@ struct HistoryRecord {
     tool_calls: HistoryCalls,
     /// Messages that could not be shown at this point, in place of a record.
     gap: Option<Gap>,
+}
+impl HistoryRecord {
+    /// Check the saved block fields the projection requires before any
+    /// record in the page can change the adapter's correlation state.
+    fn validate_for_replay(&self) -> Result<(), String> {
+        if self.gap.is_some() {
+            return Ok(());
+        }
+        required(&self.frame, "uuid")?;
+        // The reader removes supersedes and verifies the names of resolved
+        // off-page calls before handing these records to the projection.
+        if let Some(blocks) = self.frame["message"]["content"].as_array() {
+            for block in blocks {
+                match string(block, "type") {
+                    "tool_use" | "server_tool_use" => {
+                        required(block, "id")?;
+                        required(block, "name")?;
+                    }
+                    "tool_result" => {
+                        required(block, "tool_use_id")?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
 }
 impl std::ops::Deref for HistoryRecord {
     type Target = Value;
@@ -11028,6 +11051,11 @@ impl History {
                     }
                 }
             }
+        }
+        for record in &result {
+            record
+                .validate_for_replay()
+                .map_err(super::SetupError::Invalid)?;
         }
         self.offset = start;
         Ok(result)
