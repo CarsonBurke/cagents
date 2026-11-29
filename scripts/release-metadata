@@ -383,6 +383,11 @@ def git(repository: Path, *args: str) -> str:
 
 SUBJECT = re.compile(r"^(feat|fix|perf)(\([^)]*\))?!?: (.+)$")
 HEADINGS = {"feat": "New", "fix": "Fixed", "perf": "Faster"}
+# Tags pushed for a release that was never published. The release tag ruleset
+# forbids deleting or moving them, so notes for the next release must not start
+# there. v0.2.5's Linux build ran Ghostty code compiled for the build host's CPU
+# and crashed with SIGILL on the draft job's runner.
+ABANDONED_TAGS = frozenset({"v0.2.5"})
 
 
 def previous_release(repository: Path, version: str, advertised_tags: str | None) -> str | None:
@@ -396,7 +401,7 @@ def previous_release(repository: Path, version: str, advertised_tags: str | None
     previous = None
     for line in refs.splitlines():
         oid, _, ref = line.partition("\t")
-        if not ref.startswith(prefix):
+        if not ref.startswith(prefix) or ref.removeprefix("refs/tags/") in ABANDONED_TAGS:
             continue
         earlier = version_key(ref.removeprefix(prefix))
         if earlier is not None and earlier < current and (previous is None or earlier > previous[0]):

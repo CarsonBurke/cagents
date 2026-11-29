@@ -341,6 +341,33 @@ class ReleaseMetadata(unittest.TestCase):
                 printed = run("notes", "--repository", str(repository), "--to", "HEAD", *options).stdout
                 self.assertEqual(printed, expected)
 
+    def test_notes_skip_a_tag_that_was_never_published(self):
+        repository = self.root / "repository"
+        environment = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(repository), *args], check=True, env=environment,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        repository.mkdir()
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "feat: the published release")
+        git("tag", "v0.2.4")
+        git("commit", "-q", "--allow-empty", "-m", "feat: share chats (#1)")
+        git("tag", "v0.2.5")
+        git("commit", "-q", "--allow-empty", "-m", "fix: start on every x86-64 CPU (#2)")
+        expected = "### New\n- Share chats (#1)\n\n### Fixed\n- Start on every x86-64 CPU (#2)\n"
+        printed = run("notes", "--repository", str(repository), "--to", "HEAD", "--version", "0.2.6").stdout
+        self.assertEqual(printed, expected)
+        advertised = subprocess.run(["git", "-C", str(repository), "for-each-ref",
+                                     "--format=%(objectname)%09%(refname)", "refs/tags"],
+                                    check=True, capture_output=True, text=True).stdout
+        printed = subprocess.run([str(SCRIPT), "notes", "--repository", str(repository), "--to", "HEAD",
+                                  "--version", "0.2.6", "--tags-from-stdin"], input=advertised,
+                                 check=True, capture_output=True, text=True).stdout
+        self.assertEqual(printed, expected)
+
     def test_feed_offers_the_newest_signed_release(self):
         self.write()
         (self.release / "release-metadata.json.sig").write_text("signature")

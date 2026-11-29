@@ -231,7 +231,7 @@ tar -xzf "cagents-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 
 ## Install standalone Ceditor on Linux
 
-Starting with 0.2.5, the verified installer, the AppImage and the portable
+Starting with 0.2.6, the verified installer, the AppImage and the portable
 archive include the `ceditor` command. To use the editor without cagents,
 download its own archive. It has the same requirements as cagents: x86_64 Linux with Wayland.
 
@@ -420,7 +420,7 @@ installer.
 
 ## Updating
 
-A manual downgrade to v0.2.4 is unsupported after an archive on v0.2.5 starts
+A manual downgrade to v0.2.4 is unsupported after an archive on v0.2.6 starts
 signing out a managed account. Pending and completed sign-outs require an
 account registry format that v0.2.4 refuses for managed launches and account
 edits. Automatic update rollback can restore the prior installation before the
