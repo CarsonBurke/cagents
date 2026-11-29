@@ -848,6 +848,7 @@ NEW_VERSION_PREPARED=0
 NEW_VERSION_LOCAL_STAGE=0
 NEW_VERSION_LOCAL_RECEIPT=
 PRIVATE_LOCAL_STAGE=0
+APPIMAGE_FIRST_INSTALL=0
 NEW_VERSION_EXISTING=0
 NEW_VERSION_FRESH=0
 NEW_VERSION_RETAINED=0
@@ -2027,6 +2028,9 @@ prepared_marker_contents() {
 retained_marker_contents() {
     printf '{"version":1,"archive_sha256":"%s"}\n' "$ACTUAL_HASH"
 }
+appimage_first_install_receipt() {
+    printf '{"version":1,"archive_sha256":"%s","appimage_first_install":true}\n' "$ACTUAL_HASH"
+}
 if [ -n "$PREPARED_CANDIDATE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$PREFIX/versions/$VERSION" ]; then
     prepared_root=$PREFIX/versions/$VERSION
     [ -d "$prepared_root" ] && [ ! -L "$prepared_root" ] \
@@ -2069,7 +2073,14 @@ if [ -n "$PREPARED_CANDIDATE" ] || [ -e "$PREFIX/versions/$VERSION" ] || [ -L "$
         [ -f "$retained_marker" ] && [ ! -L "$retained_marker" ] \
             && [ "$(find "$retained_marker" -maxdepth 0 -type f -uid "$(id -u)" -perm 0600 -print)" = "$retained_marker" ] \
             || fail 'the retained candidate does not match this verified archive'
-        if [ "$(cat "$retained_marker")" != "$(retained_marker_contents)" ]; then
+        retained_receipt=$(cat "$retained_marker")
+        if [ "$retained_receipt" = "$(appimage_first_install_receipt)" ]; then
+            case $APPIMAGE_CURRENT in
+                -|"versions/$VERSION") APPIMAGE_FIRST_INSTALL=1 ;;
+                *) fail 'the interrupted first AppImage install requires its original selection and verified archive' ;;
+            esac
+            check_local_stage_directories "$PREFIX" "$PREFIX/versions" "$prepared_root"
+        elif [ "$retained_receipt" != "$(retained_marker_contents)" ]; then
             [ -z "$PREPARE_CANDIDATE$PREPARED_CANDIDATE" ] \
                 || fail 'the retained candidate does not match this verified archive'
             CANDIDATE_MARKER_MISMATCH=1
@@ -2108,6 +2119,9 @@ if [ -z "$PREPARE_CANDIDATE" ]; then
             *) PREVIOUS_VERSION_DIR=$PREFIX/$PREVIOUS_CURRENT_TARGET ;;
         esac
     fi
+fi
+if [ "$APPIMAGE_CURRENT" = "versions/$VERSION" ] && [ "$APPIMAGE_FIRST_INSTALL" -eq 0 ]; then
+    fail 'there is no matching first AppImage install to finish; open the AppImage again'
 fi
 if [ "$STAGE_FOR_UPGRADE" -eq 1 ]; then
     if [ "$NEW_VERSION_LOCAL_RECEIPT" = "$LOCAL_FIRST_INSTALL_MARKER" ]; then
@@ -2283,8 +2297,8 @@ if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
     # Pass untrusted existing names as argv, not lines: a newline in an extra
     # name must not split it into two apparently valid archive members.
     find "$NEW_VERSION_DIR" -mindepth 1 -exec sh -c '
-        prepared_root=$1 expected_root=$2 marker=$3 retained=$4 staged=$5 local_archive=$6
-        shift 6
+        prepared_root=$1 expected_root=$2 marker=$3 retained=$4 staged=$5 local_archive=$6 appimage_first_install=$7
+        shift 7
         for actual do
             member=${actual#"$prepared_root/"}
             { [ "$member" = "$marker" ] || [ "$member" = "$retained" ] || [ "$member" = "$staged" ]; } && continue
@@ -2293,13 +2307,17 @@ if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
                     "$local_archive"|.deferred-owner.json) continue ;;
                 esac
             fi
+            if [ "$appimage_first_install" -eq 1 ] && [ "$member" = .deferred-owner.json ]; then
+                [ -f "$actual" ] && [ ! -L "$actual" ] || exit 1
+                continue
+            fi
             [ -e "$expected_root/$member" ] || exit 1
         done
     ' cagents-prepared-tree "$NEW_VERSION_DIR" "$INSTALL_STAGE/$TOP_LEVEL" \
         "$( [ "$NEW_VERSION_PREPARED" -eq 0 ] || printf '%s' "$PREPARED_MARKER" )" \
         "$( [ "$NEW_VERSION_RETAINED" -eq 0 ] || printf '%s' "$RETAINED_MARKER" )" \
         "$( [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] || printf '%s' "$LOCAL_CANDIDATE_MARKER" )" \
-        "$NEW_VERSION_LOCAL_RECEIPT" {} + \
+        "$NEW_VERSION_LOCAL_RECEIPT" "$APPIMAGE_FIRST_INSTALL" {} + \
         || fail 'the prepared candidate contains unexpected entries'
     rm -rf "$INSTALL_STAGE"
 else
@@ -2318,6 +2336,14 @@ else
         printf '%s\n' "$ACTUAL_HASH" > "$INSTALL_STAGE/$TOP_LEVEL/$NEW_VERSION_LOCAL_RECEIPT"
         retained_marker_contents > "$INSTALL_STAGE/$TOP_LEVEL/$RETAINED_MARKER"
         sync -f "$INSTALL_STAGE" || fail 'could not durably prepare the private stage'
+        NEW_VERSION_RETAINED=1
+    elif [ "$APPIMAGE_CURRENT" = - ]; then
+        check_local_stage_directories "$PREFIX" "$PREFIX/versions"
+        # Publish the receipt with the tree, before routing or current can
+        # change. Older selectors already treat this marker as unverified.
+        appimage_first_install_receipt > "$INSTALL_STAGE/$TOP_LEVEL/$RETAINED_MARKER"
+        sync -f "$INSTALL_STAGE" || fail 'could not durably prepare the first AppImage installation'
+        APPIMAGE_FIRST_INSTALL=1
         NEW_VERSION_RETAINED=1
     elif [ "$STAGE_ONLY" -eq 0 ]; then
         # Publish retry metadata with the tree. An interruption after the
@@ -2477,10 +2503,22 @@ if [ "$STAGE_ONLY" -eq 0 ]; then
 fi
 OWNER_CLI=${CAGENTS_INSTALL_OWNER_CLI:-$PREFIX/current/bin/cagents}
 if [ "$STAGE_ONLY" -eq 1 ]; then
+    if [ "$APPIMAGE_CURRENT" = - ] && [ "$APPIMAGE_FIRST_INSTALL" -eq 0 ]; then
+        # An ordinary installer may have left this verified tree before
+        # selecting it. Record recovery before starting deferred publication.
+        check_local_stage_directories "$PREFIX" "$PREFIX/versions" "$NEW_VERSION_DIR"
+        PREPARED_MARKER_TEMP=$(mktemp "$PREFIX/.appimage-first-install.XXXXXX")
+        appimage_first_install_receipt > "$PREPARED_MARKER_TEMP"
+        mv -Tf "$PREPARED_MARKER_TEMP" "$NEW_VERSION_DIR/$RETAINED_MARKER"
+        PREPARED_MARKER_TEMP=
+        sync -f "$NEW_VERSION_DIR" || fail 'could not durably prepare the first AppImage installation'
+        APPIMAGE_FIRST_INSTALL=1
+        NEW_VERSION_RETAINED=1
+    fi
     # Private routing is recorded in the complete candidate tree BEFORE it can
     # become current. The coordinator authenticates the unchanged live owner.
-    if [ -n "$NEW_VERSION_LOCAL_RECEIPT" ]; then
-        # An interrupted private stage may have left this transient routing.
+    if [ -n "$NEW_VERSION_LOCAL_RECEIPT" ] || [ "$APPIMAGE_FIRST_INSTALL" -eq 1 ]; then
+        # An interrupted candidate may have left this transient routing.
         # The archive and executable tree have both passed revalidation.
         rm -f "$NEW_VERSION_DIR/.deferred-owner.json"
     fi
@@ -2579,7 +2617,7 @@ if [ "$HAD_CURRENT" -eq 1 ] && [ "$RESTART_DAEMON" -eq 1 ] && [ "$DAEMON_DEFERRE
         *[!0-9]*) fail 'the shared-model store schema is unreadable; installation was not changed' ;;
     esac
 fi
-if [ "$STAGE_FOR_UPGRADE" -eq 0 ] || [ "$HAD_CURRENT" -eq 0 ]; then
+if [ "$HAD_CURRENT" -eq 0 ] || { [ "$STAGE_FOR_UPGRADE" -eq 0 ] && [ "$APPIMAGE_FIRST_INSTALL" -eq 0 ]; }; then
     CURRENT_TEMP=$PREFIX/.current.$$
     rm -f "$CURRENT_TEMP"
     ln -s "versions/$VERSION" "$CURRENT_TEMP"
@@ -2661,6 +2699,9 @@ if [ "$PRIVATE_LOCAL_STAGE" -eq 1 ]; then
     sync -f "$PREFIX/versions" || fail 'could not durably stage the local build'
 elif [ "$NEW_VERSION_LOCAL_RECEIPT" = "$LOCAL_FIRST_INSTALL_MARKER" ]; then
     sync -f "$PREFIX/versions" || fail 'could not durably publish the first local installation'
+elif [ "$APPIMAGE_FIRST_INSTALL" -eq 1 ]; then
+    sync -f "$PREFIX" "${BIN_LINK%/*}" "${DESKTOP_LINK%/*}" "${AUTOSTART_LINK%/*}" \
+        || fail 'could not durably publish the first AppImage installation'
 fi
 TRANSACTION_COMMITTED=1
 if [ "$NEW_VERSION_RETAINED" -eq 1 ]; then

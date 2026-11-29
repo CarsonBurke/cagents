@@ -26,6 +26,7 @@ owned() {
 # must remain usable after the AppImage is unmounted or deleted.
 unset APPIMAGE APPDIR OWD ARGV0
 expected=-
+open_after_stage=1
 if [[ -e $current || -L $current ]]; then
     [[ -L $current ]] || fail 'invalid installed selection'
     expected=$(readlink -- "$current")
@@ -44,12 +45,22 @@ if [[ -e $current || -L $current ]]; then
     installed=${expected#versions/}
     installed=${installed%%+*}
     newest=$(printf '%s\n' "$version" "$installed" | LC_ALL=C sort -V | tail -n 1)
-    if [[ $newest == "$installed" ]]; then
+    retry=$existing/.cagents-retained-candidate-v1.json
+    first_install='^\{"version":1,"archive_sha256":"[0-9a-f]{64}","appimage_first_install":true\}$'
+    if [[ $expected == "versions/$version" && -f $retry && ! -L $retry ]] &&
+        owned "$retry" && [[ $(stat -c %s -- "$retry") -le 128 ]] &&
+        [[ $(cat -- "$retry") =~ $first_install ]]; then
+        # The installer validates the receipt and tree under its launch fence
+        # before this image can run the selected CLI.
+        :
+    elif [[ $newest == "$installed" ]]; then
         exec "$existing/bin/cagents" ui "$@"
+    else
+        # Even a cold install needs its existing window open before staging.
+        # That window sees the staged installation and offers the usual review.
+        "$existing/bin/cagents" ui "$@"
+        open_after_stage=0
     fi
-    # Even a cold install needs its existing window open before staging.
-    # That window sees the staged installation and offers the usual review.
-    "$existing/bin/cagents" ui "$@"
 fi
 
 CAGENTS_ARCHIVE=$appdir/cagents-$version-x86_64-unknown-linux-gnu.tar.gz \
@@ -57,6 +68,6 @@ CAGENTS_ARCHIVE=$appdir/cagents-$version-x86_64-unknown-linux-gnu.tar.gz \
     sh "$appdir/install.sh" --version "$version" --prefix "$prefix" \
         --stage-only --appimage-current "$expected"
 
-if [[ $expected == - ]]; then
+if [[ $open_after_stage == 1 ]]; then
     exec "$current/bin/cagents" ui "$@"
 fi
