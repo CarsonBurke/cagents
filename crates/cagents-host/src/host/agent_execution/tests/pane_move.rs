@@ -658,7 +658,9 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
 
     // A window saves the same conversation first. Cleanup may retire the
     // empty destination only if the window has left its metadata alone.
-    for rename in [None, Some("Keep for later")] {
+    const INITIAL_TITLE: &str = "Lost race";
+    let renames: [&[&str]; 3] = [&[], &["Keep for later"], &["Temporary", INITIAL_TITLE]];
+    for renames in renames {
         let destination = ChannelId::new();
         let winner = pane(CardKind::Chat(
             host.lock().unwrap().chats[&plain].current_session(),
@@ -671,7 +673,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
                 process_request(&shared, WINDOW, ClientRequest::EditWorkspaceModel { edit })
                     .unwrap();
             };
-            if let Some(title) = rename {
+            for &title in renames {
                 window_edit(ModelEdit::RetitleChannel {
                     id: destination,
                     title: title.into(),
@@ -687,7 +689,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
             pane: Some(CardId::from_uuid(plain.as_uuid())),
             destination: PaneDestination::NewChannel {
                 id: destination,
-                title: "Lost race".into(),
+                title: INITIAL_TITLE.into(),
             },
             operation: uuid::Uuid::new_v4(),
         });
@@ -701,7 +703,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
             after
                 .channel(destination)
                 .map(|channel| channel.title.as_str()),
-            rename,
+            renames.last().copied(),
             "cleanup must preserve a renamed destination and retire an untouched one"
         );
         edit(ModelEdit::ChangeView {
