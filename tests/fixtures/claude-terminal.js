@@ -82,6 +82,39 @@ const accent = (text) => `\x1b[38;5;173m${text}\x1b[39m`;
 const columns = () => Math.max(40, process.stdout.columns || 80);
 const clip = (text, width) => (text.length > width ? `${text.slice(0, width - 1)}…` : text);
 
+// Wraps text at word boundaries to WIDTH columns, at most LIMIT lines, the
+// last ending in an ellipsis when text remains.
+function wrap(text, width, limit) {
+    const lines = [];
+    let current = '';
+    for (const word of text.split(' ')) {
+        const candidate = current ? `${current} ${word}` : word;
+        if (candidate.length <= width) {
+            current = candidate;
+            continue;
+        }
+        if (current) lines.push(current);
+        current = clip(word, width);
+    }
+    if (current) lines.push(current);
+    if (lines.length <= limit) return lines;
+    const kept = lines.slice(0, limit);
+    kept[limit - 1] = `${clip(kept[limit - 1], width - 1)}…`;
+    return kept;
+}
+
+// The working directory as the banner shows it: inside the fixture, its root
+// reads as ~, so captures never show the host's home directory.
+function shownDirectory(directory) {
+    for (let current = directory; ; current = path.dirname(current)) {
+        if (fs.existsSync(path.join(current, '.cagents-fixture-root'))) {
+            const inside = path.relative(current, directory);
+            return inside ? `~/${inside}` : '~';
+        }
+        if (path.dirname(current) === current) return directory;
+    }
+}
+
 function transcriptPath(id) {
     return requireFixtureHome('CLAUDE_CONFIG_DIR', path.join(projectDirectory, `${id}.jsonl`));
 }
@@ -160,8 +193,8 @@ function exit(status) {
 }
 
 function banner() {
-    out(`${accent('✻')} ${bold('Claude Code')} ${dim('offline fixture')}\n`);
-    out(`${dim(`  ${cwd}`)}\n\n`);
+    out(`${accent('✻')} ${bold('Claude Code')}\n`);
+    out(`${dim(`  ${shownDirectory(cwd)}`)}\n\n`);
 }
 
 function describe() {
@@ -171,11 +204,12 @@ function describe() {
         out(`${dim('No messages yet; its transcript is written with the first one.')}\n\n`);
         return;
     }
-    out(`${dim('Resumed conversation')} ${session}\n\n`);
-    const width = columns() - 4;
+    out(`${dim('Resumed conversation')}\n\n`);
+    const width = columns() - 2;
     for (const message of messages.slice(-4)) {
         const mark = message.role === 'user' ? '>' : accent('●');
-        out(`${mark} ${clip(message.text, width)}\n\n`);
+        const [first, ...rest] = wrap(message.text, width, 6);
+        out(`${mark} ${first}\n${rest.map((line) => `  ${line}\n`).join('')}\n`);
     }
 }
 
@@ -331,9 +365,16 @@ process.stdin.on('keypress', (sequence, key = {}) => {
         out(sequence);
     }
 });
+// Lines are drawn for the terminal's width, so a resize, such as the pane
+// settling after launch, redraws them, unless the user has started typing.
 process.stdout.on('resize', () => {
     if (picker) {
         drawPicker();
+    } else if (!line) {
+        out('\x1b[2J\x1b[H');
+        banner();
+        describe();
+        prompt();
     }
 });
 
