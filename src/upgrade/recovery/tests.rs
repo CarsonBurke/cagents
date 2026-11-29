@@ -3574,6 +3574,53 @@ fn complete_files(files: &SettledFiles) {
 }
 
 #[test]
+fn settled_prepared_checks_exact_acknowledged_capture_before_retirement() {
+    let files = settled_files();
+    let record = &files.record;
+    let mut capture = CapturedCensus {
+        producer: Some(CaptureProducer::Acknowledged {
+            job: record.job.clone(),
+            request_hash: record.job_request_hash.clone(),
+        }),
+        source: record.source.clone(),
+        checkpoint_hash: Some(record.checkpoint_hash.clone()),
+        census: record.census.clone(),
+        windows: record.windows.clone(),
+    };
+    persist_bound_capture(&files.checkpoint, &capture).unwrap();
+    let classify = || classify_retained_prepared(&files.checkpoint, &files.target);
+    let settled = classify().unwrap().unwrap();
+    let bound = bound_capture_path(&files.checkpoint, &record.checkpoint_hash);
+    let original = fs::read(&bound).unwrap();
+
+    capture.census = census_with_extension(&record.census, 1);
+    assert_eq!(capture.census, record.census, "the decoded roster agrees");
+    let changed = serde_json::to_vec(&capture).unwrap();
+    save(&bound, &changed);
+    assert!(classify().err().unwrap().contains("acknowledged inventory"));
+    let retire = || {
+        settled.archive_completed(
+            record.successor.as_ref().unwrap(),
+            &[],
+            &[],
+            &record.paused_terminals,
+            &[],
+        )
+    };
+    assert!(retire().unwrap_err().contains("acknowledged inventory"));
+    assert_eq!(fs::read(&files.checkpoint).unwrap(), files.checkpoint_bytes);
+    assert_eq!(fs::read(&files.outcome).unwrap(), files.outcome_bytes);
+    assert_eq!(fs::read(&bound).unwrap(), changed);
+    assert!(!files.checkpoint.with_file_name(ACTIVE_RECOVERY).exists());
+    assert!(!archive_path(&files.checkpoint, &record.checkpoint_hash).exists());
+
+    save(&bound, &original);
+    retire().unwrap();
+    fs::remove_file(bound).unwrap();
+    assert!(verified::completed_archive(&files.checkpoint, &files.target, &settled).unwrap());
+}
+
+#[test]
 fn explicit_retry_reads_only_the_exact_completed_archive() {
     let files = settled_files();
     let hash = &files.record.checkpoint_hash;
