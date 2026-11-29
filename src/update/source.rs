@@ -874,6 +874,10 @@ pub(crate) const RELEASED_SOURCES: &[ReleasedSource] = &[
         protocol: 209,
         release: "0.2.4 local builds",
     },
+    ReleasedSource {
+        protocol: 218,
+        release: "0.2.4",
+    },
 ];
 
 /// Protocols retired since live-update qualification began, with their reasons.
@@ -1004,10 +1008,6 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
     (
         217,
         "intermediate #4527 protocol; superseded by 218 without a qualified installed update source",
-    ),
-    (
-        218,
-        "intermediate #4533 protocol; superseded by 219 without a qualified installed update source",
     ),
     (
         219,
@@ -1876,6 +1876,7 @@ mod admission_message_tests {
                 203,
                 208,
                 209,
+                218,
                 crate::terminal_ipc::PROTOCOL_VERSION
             ]
         );
@@ -1897,7 +1898,7 @@ mod admission_message_tests {
                  protocol 179 (0.1.3+local.43f253ef8), protocol 187 (0.1.3+local.ccd4134c6), \
                  protocol 191 (0.1.3+local.e8bbb84f2), protocol 198 (0.2.0–0.2.3), \
                  protocol 203 (0.2.4+local.cf5aa63a2), protocol 208 (0.2.4 local builds), \
-                 protocol 209 (0.2.4 local builds) and protocol {}.",
+                 protocol 209 (0.2.4 local builds), protocol 218 (0.2.4) and protocol {}.",
                 crate::terminal_ipc::PROTOCOL_VERSION
             )));
             assert!(message.contains("did not request preparation or shutdown"));

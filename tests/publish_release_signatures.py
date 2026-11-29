@@ -921,12 +921,14 @@ class PublisherSignatures(unittest.TestCase):
         self.assertNotIn("installer was invoked", result.stdout)
         self.assertEqual(result.returncode, 1, result.stderr)
 
-    def test_v025_release_notes_describe_the_stopped_v024_upgrade(self):
+    def test_v025_release_notes_describe_the_v024_upgrade_by_platform(self):
         self.drafted()
         path = self.directory / "github/releases/v0.2.5/release.json"
         notes = json.loads(path.read_text())["body"]
         guidance, linux_install, _ = notes.split("```sh\n", 2)
-        self.assertIn("If you installed v0.2.4 with `install.sh` or `install-macos.sh`", guidance)
+        self.assertIn("If you installed the full Linux v0.2.4 build with `install.sh`", guidance)
+        self.assertIn("update in the app or use the stopped terminal procedure below.", guidance)
+        self.assertIn("If you installed v0.2.4 with `install-macos.sh`, use the stopped terminal\nupdate below.", guidance)
         self.assertIn("cagents --no-start daemon stop --require-empty", guidance)
         self.assertIn("cagents --no-start daemon status", guidance)
         self.assertIn("If you used a custom `--prefix`, pass the same path", guidance)
