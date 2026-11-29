@@ -67,6 +67,19 @@ class ReleaseMetadata(unittest.TestCase):
         self.assertEqual(run("check", "--dir", str(self.release)).stdout.strip(),
                          hashlib.sha256(compact).hexdigest())
 
+    def test_check_enforces_the_installed_updaters_byte_limit(self):
+        self.write()
+        path = self.release / "release-metadata.json"
+        raw = path.read_bytes().ljust(4 * 1024 * 1024)
+        path.write_bytes(raw)
+        self.assertEqual(run("check", "--dir", str(self.release)).stdout.strip(),
+                         hashlib.sha256(raw).hexdigest())
+
+        path.write_bytes(raw + b" ")
+        refused = run("check", "--dir", str(self.release), check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("release-metadata.json exceeds 4194304 bytes", refused.stderr)
+
     def test_a_published_release_lists_every_product(self):
         for name in (f"cagents_{VERSION}_amd64.deb", f"cagents-browserless-{VERSION}-x86_64-unknown-linux-gnu.tar.gz",
                      "SHA256SUMS-browserless", f"ceditor-{VERSION}-x86_64-unknown-linux-gnu.tar.gz",
