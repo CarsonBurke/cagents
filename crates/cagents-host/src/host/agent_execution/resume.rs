@@ -179,12 +179,17 @@ fn listed(
             }
             let read = descriptor_in(host, &store, id, agent);
             drop(store);
-            if matches!(purpose, ListingPurpose::Boot)
+            if let Ok(Some(source)) = &read
                 && agent.is_some_and(|agent| agent.console.is_some())
-                && let Ok(Some(source)) = &read
+                && super::super::chat::from_earlier_boot(host, source)
             {
-                in_app.push(source.clone());
-                return Candidate::InAppOnly;
+                return match purpose {
+                    ListingPurpose::Boot => {
+                        in_app.push(source.clone());
+                        Candidate::InAppOnly
+                    }
+                    ListingPurpose::Requested => Candidate::Ends,
+                };
             }
             // What the boot pass needs of each one, read once here.
             match &read {
@@ -229,7 +234,7 @@ fn listed(
         if hosted.contains(&session.id)
             || !in_scope(&agent.placement)
             || !resumable(session)
-            || (matches!(purpose, ListingPurpose::Boot) && agent.console.is_some())
+            || (agent.console.is_some() && super::super::chat::from_earlier_boot(host, session))
             || !may_resume(&origin, Some(agent))
         {
             continue;

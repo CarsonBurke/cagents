@@ -785,6 +785,7 @@ fn a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot() {
     let accepted = submit(&host, &Authority::default(), request).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     let (session, _) = confirmed_conversation(&host, &path, &accepted);
+    assert!(session.terminal.is_none());
     let agent_id = accepted.agent.id;
     let pane_id = CardId::from_uuid(agent_id.as_uuid());
     let store = registry(&host).unwrap();
@@ -824,7 +825,9 @@ fn a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot() {
 
     let host = daemon_on(BootId::new("console-recovery-after-boot"));
     opt_in(true);
-    assert!(ran(after_boot(&host)).resumed.is_empty());
+    let pass = ran(after_boot(&host));
+    assert!(pass.resumed.is_empty() && pass.failed.is_empty());
+    assert!(stopped_in(&host, Scope::Sessions(Sessions::All)).sessions.is_empty());
     {
         let state = host.lock().unwrap();
         assert!(state.chats.is_empty() && state.terminals.is_empty());
