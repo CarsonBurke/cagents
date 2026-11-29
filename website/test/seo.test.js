@@ -93,6 +93,29 @@ test("structured data advertises only verified downloads and reflects Android av
     ...release,
     assets: Object.values(PLATFORMS).map(({ asset }) => ({ name: asset, state: "uploaded" })),
   }))["@graph"];
-  assert.ok(app.downloadUrl.endsWith(`/releases/latest/download/${PLATFORMS.linux.asset}`));
+  assert.equal(app.downloadUrl, `https://github.com/CarsonBurke/cagents/releases/download/v1.2.3/${PLATFORMS.linux.asset}`);
   assert.match(faq.mainEntity.at(-1).acceptedAnswer.text, /Download the APK/);
+});
+
+test("the platform and update answers name only the installers the release carries", () => {
+  const template = "<!--page-metadata--><!--faq-answers-->";
+  const answer = (names) => structuredData(renderHomeSeo(template, {
+    ...release,
+    assets: names.map((name) => ({ name, state: "uploaded" })),
+  }))["@graph"][1].mainEntity[3].acceptedAnswer.text;
+
+  assert.doesNotMatch(answer([]), /Download/);
+  const updates = (names) => structuredData(renderHomeSeo(template, {
+    ...release,
+    assets: names.map((name) => ({ name, state: "uploaded" })),
+  }))["@graph"][1].mainEntity[4].acceptedAnswer.text;
+  assert.doesNotMatch(updates([]), /AppImage/);
+  assert.match(updates([PLATFORMS.linux.asset]), /installations from the AppImage or the verified installer/);
+  assert.match(answer([PLATFORMS.linux.asset]), /Download the AppImage for Linux from this page\./);
+  assert.match(
+    answer([PLATFORMS.linux.asset, PLATFORMS.mac.asset]),
+    /Download the AppImage for Linux or the disk image for macOS from this page\./,
+  );
+  const nothing = structuredData(renderHomeSeo(template, null))["@graph"][1].mainEntity;
+  assert.match(nothing.at(-1).acceptedAnswer.text, /isn't released yet/);
 });
