@@ -201,7 +201,10 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
         if [ -n "${CAGENTS_RELEASE_CARGO_TIMINGS_DIR:-}" ]; then
             set -- "$@" --timings
         fi
+        ghostty_guard=
+        if [ "$product" = cagentsd ] && [ -n "$STAGE" ]; then ghostty_guard=1; fi
         artifact=$(/usr/bin/python3 "$SCRIPT_DIR/build-ceditor-product" "$product" \
+            ${ghostty_guard:+--check-ghostty-baseline} \
             --manifest-path "$ROOT_DIR/Cargo.toml" \
             --locked \
             --profile "$PROFILE" \

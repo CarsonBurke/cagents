@@ -355,6 +355,8 @@ iced_widget = { path = "vendor/iced-widget" }
 [patch.crates-io]
 # Keep rusqlite/Servo compatibility while backporting upstream SQLite 3.50.7.
 libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
+# Build the terminal library for the target's baseline CPU.
+libghostty-vt-sys = { path = "vendor/libghostty-vt-sys" }
 # Display-only immutable full-context layout snapshots; see vendor/cosmic-text/LOCAL_CHANGES.md.
 cosmic-text = { path = "vendor/cosmic-text" }
 harfrust = { path = "vendor/harfrust" }

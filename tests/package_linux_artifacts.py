@@ -123,6 +123,14 @@ product.write_text(body)
 product.chmod(0o755)
 message = {'reason': 'compiler-artifact', 'target': {'name': name, 'kind': ['bin']},
            'executable': str(product)}
+if name == 'cagentsd' and 'MOCK_MISSING_GHOSTTY' not in os.environ:
+    archive_dir = Path(os.environ['MOCK_PRODUCTS']) / 'ghostty' / variant
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    (archive_dir / 'libghostty-vt.a').write_text(os.environ.get(
+        'MOCK_GHOSTTY_INSTRUCTION', '   0:\tc5 f5 ef c0\t vpxor %ymm0,%ymm1,%ymm0\n'))
+    print(json.dumps({'reason': 'build-script-executed',
+                      'linked_libs': ['static=ghostty-vt'],
+                      'linked_paths': ['native=' + str(archive_dir)]}))
 if os.environ.get('MOCK_MISSING_ARTIFACT') != name:
     print(json.dumps(message))
 if os.environ.get('MOCK_AMBIGUOUS_ARTIFACT') == name:
@@ -138,6 +146,13 @@ print(next(package['version'] for package in metadata['packages'] if package['na
 """)
         self.tool("zig", "print(json.dumps({'zig_exe': str(Path(sys.argv[0]).resolve())}, indent=2))\n")
         self.tool("strip", "pass\n")
+        self.tool("objdump", r'''
+assert sys.argv[1:3] == ['-d', '--insn-width=16'], sys.argv
+archive = Path(sys.argv[3])
+assert archive.name == 'libghostty-vt.a', archive
+assert archive.parent.parent == Path(os.environ['MOCK_PRODUCTS']) / 'ghostty', archive
+print(archive.read_text(), end='')
+''')
         self.tool("uname", "print('Linux' if sys.argv[1] == '-s' else 'x86_64')\n")
         self.tool("getconf", "print('glibc 2.99')\n")
         # Inspect the exact staged Debian tree/control bytes without requiring
@@ -395,6 +410,8 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
         self.assertEqual(products, [*PRODUCTS, *PRODUCTS[:3]])
         self.assertEqual([product for product, args in zip(products, builds) if "tokio/signal" in args],
                          ["ceditor"])
+        self.assertEqual([Path(args[-1]).parent.name for args in self.events("objdump")],
+                         ["full", "browserless"])
         self.assertEqual((self.directory / "sherpa-calls").read_text().splitlines(),
                          [str(self.target / "sherpa-onnx")])
 
@@ -422,6 +439,28 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
             report = (self.dist / f"{package}-{VERSION}-sizes.txt").read_text()
             self.assertRegex(report, r"(?m)^build_seconds=[0-9]+$")
             self.assertRegex(report, r"(?m)^editor_build_seconds=[0-9]+$")
+
+    def test_release_rejects_an_evex_instruction_in_the_linked_ghostty_archive(self):
+        result = self.package_release(
+            MOCK_GHOSTTY_INSTRUCTION="   0:\t62 f1 7d 29 ef c0\t vpxord %ymm0,%ymm0,%ymm0{%k1}\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("contains a non-baseline x86-64 instruction", result.stderr)
+        self.assertIn("vpxord", result.stderr)
+        self.assert_build_prefix(2)
+        self.assertFalse(self.dist.exists())
+
+    def test_release_requires_a_disassembled_ghostty_archive(self):
+        for overrides, error in (
+            ({"MOCK_MISSING_GHOSTTY": "1"}, "expected exactly one linked Ghostty archive"),
+            ({"MOCK_GHOSTTY_INSTRUCTION": ""}, "could not disassemble Ghostty archive"),
+        ):
+            with self.subTest(overrides=overrides):
+                self.reset_outputs()
+                result = self.package_release(**overrides)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+                self.assert_build_prefix(2)
+                self.assertFalse(self.dist.exists())
 
     def test_release_reports_a_failed_archive_worker(self):
         result = self.package_release(MOCK_UI_DYNSYM_EXIT="7")
