@@ -757,10 +757,23 @@ main > .section:has(+ .closing) {
   padding-bottom: var(--section-space);
 }
 
+.feature-page .actions {
+  justify-content: start;
+  margin-top: 0.75rem;
+}
+
+.feature-page .shot + .shot {
+  margin-top: 1.5rem;
+}
+
+.feature-page .shot.portrait {
+  max-width: 30rem;
+}
+
 .feature-details {
   display: grid;
   gap: 0.75rem;
-  margin-top: 2.5rem;
+  margin-top: 3rem;
   max-width: 44rem;
 }
 

@@ -2,6 +2,7 @@ import { escapeHtml } from "./html.js";
 import { renderPage } from "./screens.js";
 import { pageMetadata } from "./seo.js";
 
+// Each page shows its screenshots, named as in screens.json, in order.
 export const features = {
   accounts: {
     path: "accounts/",
@@ -29,10 +30,15 @@ export const features = {
 export function renderFeature(html, name, screens) {
   const feature = features[name];
   const displayed = Object.fromEntries(feature.screenshots.map((key) => [key, screens[key]]));
+  // A tall capture would fill the column at several times its size.
+  const figures = feature.screenshots.map((key, index) => {
+    const portrait = screens[key].height > screens[key].width ? " portrait" : "";
+    return `<figure class="shot pane${portrait}"><!--screenshot:${key}${index === 0 ? ":eager" : ""}--></figure>`;
+  });
   const related = Object.entries(features).filter(([key]) => key !== name).map(([, page]) =>
     `<li><a href="../${page.path}">${escapeHtml(page.label)}</a></li>`,
   );
-  return renderPage(html, { screens: displayed })
+  return renderPage(html.replace("<!--feature-screenshots-->", () => figures.join("\n      ")), { screens: displayed })
     .replace("<!--page-metadata-->", () => pageMetadata(feature))
     .replace("<!--related-features-->", () => related.join("\n          "));
 }

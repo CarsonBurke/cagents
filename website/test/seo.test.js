@@ -8,6 +8,8 @@ import { build } from "vite";
 import { SITE } from "../lib/downloads.js";
 import { escapeHtml } from "../lib/html.js";
 import { PLATFORMS, RELEASE_API } from "../lib/release.js";
+import { features, renderFeature } from "../lib/features.js";
+import { loadScreens } from "../lib/screens.js";
 import { renderHomeSeo } from "../lib/seo.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -146,4 +148,18 @@ test("the platform and update answers name only the installers the release carri
   );
   const nothing = structuredData(renderHomeSeo(template, null))["@graph"][1].mainEntity;
   assert.match(nothing.at(-1).acceptedAnswer.text, /isn't released yet/);
+});
+
+test("a feature page shows each listed screenshot in order, loading the first eagerly", (t) => {
+  const screens = loadScreens(new URL("../", import.meta.url));
+  const template = "<!--page-metadata--><main><!--feature-screenshots--><!--related-features--></main>";
+  const listed = features.chat.screenshots;
+  t.after(() => { features.chat.screenshots = listed; });
+  features.chat.screenshots = ["agents", "editor"];
+  const html = renderFeature(template, "chat", screens);
+  const images = [...html.matchAll(/<figure class="shot pane">[\s\S]*?<img src="\/src\/screens\/([a-z-]+)-dark\.webp"[^>]*(fetchpriority="high"|loading="lazy")/g)]
+    .map(([, name, loading]) => [name, loading]);
+  assert.deepEqual(images, [["agents", 'fetchpriority="high"'], ["editor", 'loading="lazy"']]);
+  features.chat.screenshots = ["accounts"];
+  assert.match(renderFeature(template, "chat", screens), /<figure class="shot pane portrait">/);
 });
