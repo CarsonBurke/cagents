@@ -923,6 +923,12 @@ mod tests {
         // mounted inspector still has access to the list it was showing.
         let narrow = 500.0;
         drop(app.workspace.resize_viewport(narrow));
+        let chat_width = app.workspace.card(chat).unwrap().width;
+        drop(
+            app.workspace
+                .set_card_width(chat, crate::workspace::CardWidth::Fixed(narrow))
+                .unwrap(),
+        );
         let end = app.workspace.geometry().max_offset(narrow);
         drop(app.workspace.native_scroll(end, narrow));
         assert_eq!(
@@ -934,6 +940,7 @@ mod tests {
         drop(app.workspace.native_scroll(0.0, narrow));
         assert!(app.inspector_watches(conversation));
         assert!(app.listed_watched_conversations().contains(&conversation));
+        drop(app.workspace.set_card_width(chat, chat_width).unwrap());
         drop(app.workspace.resize_viewport(2400.0));
 
         // Closing one pane's inspector stops only its watch.
