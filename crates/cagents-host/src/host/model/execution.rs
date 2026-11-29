@@ -222,6 +222,31 @@ pub(super) fn migrate_courier_runs(tx: &rusqlite::Transaction<'_>) -> Result<(),
     .map_err(|error| error.to_string())
 }
 
+pub(super) fn migrate_agent_continuations(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE agent_run_continuations (
+             interrupted TEXT PRIMARY KEY REFERENCES agent_runs(id),
+             continuation TEXT NOT NULL UNIQUE REFERENCES agent_runs(id)
+         ) STRICT;
+         INSERT INTO agent_run_continuations(interrupted, continuation)
+         SELECT json_extract(request, '$.acknowledged_interruption'), id FROM agent_runs
+         WHERE json_type(request, '$.acknowledged_interruption') = 'text';",
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Older daemons ignore unknown request fields. Keep the relationship
+/// there until an upgraded daemon can read the continuation table again.
+pub(super) fn downgrade_agent_continuations(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "UPDATE agent_runs
+         SET request = json_set(request, '$.acknowledged_interruption', c.interrupted)
+         FROM agent_run_continuations c WHERE agent_runs.id = c.continuation;
+         DROP TABLE agent_run_continuations;",
+    )
+    .map_err(|error| error.to_string())
+}
+
 impl Registry {
     pub(in crate::host) fn inspect_resident_release(
         &mut self,
@@ -1570,7 +1595,7 @@ impl Registry {
         request: &Submit,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
-        self.submit_agent_with_spec(origin, request, None, None, now_ms)
+        self.submit_agent_with_spec(origin, request, None, None, None, now_ms)
     }
 
     /// `directory` identifies the working directory the caller opened and
@@ -1582,6 +1607,7 @@ impl Registry {
         request: &Submit,
         selected: Option<&crate::agent_execution::Spec>,
         directory: Option<crate::agent_execution::DirectoryIdentity>,
+        acknowledge_interrupted: Option<RunId>,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
         let limits = self.concurrency();
@@ -1589,8 +1615,15 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let accepted =
-            Self::submit_agent_selected_in(&tx, origin, request, selected, now_ms, limits)?;
+        let accepted = Self::submit_agent_selected_in(
+            &tx,
+            origin,
+            request,
+            selected,
+            acknowledge_interrupted,
+            now_ms,
+            limits,
+        )?;
         if let Some(directory) = directory
             && accepted.created
             && matches!(request.destination, Destination::New(_))
@@ -1610,7 +1643,7 @@ impl Registry {
         now_ms: u64,
         limits: Limits,
     ) -> Result<Accepted, AcceptanceError> {
-        Self::submit_agent_selected_in(tx, origin, request, None, now_ms, limits)
+        Self::submit_agent_selected_in(tx, origin, request, None, None, now_ms, limits)
     }
 
     fn submit_agent_selected_in(
@@ -1618,61 +1651,29 @@ impl Registry {
         origin: &Origin,
         request: &Submit,
         selected: Option<&crate::agent_execution::Spec>,
+        acknowledge_interrupted: Option<RunId>,
         now_ms: u64,
         limits: Limits,
     ) -> Result<Accepted, AcceptanceError> {
         request.validate()?;
-        let origin_json = encode(origin)?;
-        let request_json = encode(request)?;
-        let previous: Option<(String, String)> = tx
-            .query_row(
-                "SELECT request, record FROM agent_runs WHERE origin = ?1 AND idempotency_key = ?2",
-                params![origin_json, request.idempotency_key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
-        if let Some((previous, run)) = previous {
-            if decode::<Submit>(&previous)? != *request {
-                return Err(
-                    "The idempotency key already identifies a different agent request".into(),
-                );
-            }
-            let run: Run = decode(&run)?;
-            let agent = read_agent(tx, run.agent)?;
-            return Ok(Accepted {
-                agent,
-                run,
-                created: false,
-            });
+        if let Some(previous) = previous_acceptance(tx, origin, request, acknowledge_interrupted)? {
+            return Ok(previous);
         }
+        let origin_json = encode(origin)?;
         check_parent_depth(tx, origin)?;
 
-        // A follow-up behind an agent's own unfinished run waits for it, so it
-        // adds no concurrent work and is held only to the agent's queue bound.
-        let behind = match &request.destination {
-            Destination::Existing(id) => active_run(tx, *id)?.is_some(),
-            Destination::New(_) => false,
-        };
+        let mut behind = false;
         let agent = match &request.destination {
             Destination::Existing(id) => {
-                let agent = read_agent(tx, *id)?;
-                if &agent.origin != origin {
-                    return Err("This caller does not own the agent".into());
+                let agent = validate_follow_up(tx, origin, *id, acknowledge_interrupted)?;
+                if acknowledge_interrupted.is_some() {
+                    fail_queued_after_interruption(tx, *id, now_ms)?;
                 }
-                if agent.closed {
-                    return Err("The agent is closed".into());
-                }
-                // An interrupted run's effects are unknown; more work waits
-                // until someone has looked. Unfinished runs only queue it.
-                if has_unverified_run(tx, *id)? {
-                    return Err(UNVERIFIED_REFUSAL.into());
-                }
+                // A follow-up behind unfinished work adds no concurrent work.
+                behind = active_run(tx, *id)?.is_some();
                 // An automation's schedule decides when it runs; nothing waits
                 // in its queue.
-                if matches!(agent.origin, Origin::Automation { .. })
-                    && active_run(tx, *id)?.is_some()
-                {
+                if matches!(agent.origin, Origin::Automation { .. }) && behind {
                     return Err(
                         "The agent has unfinished work; wait for it before starting another run"
                             .into(),
@@ -1693,13 +1694,12 @@ impl Registry {
                     )
                     .into());
                 }
-                // A client's follow-up goes behind messages to the agent
-                // that have not become runs yet, as a later message would.
-                // An agent that takes messages as messages keeps no order
-                // between them and its runs.
-                if !request
-                    .idempotency_key
-                    .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
+                // Pending messages follow the explicit recovery prompt.
+                // Until it is accepted, those messages cannot become runs.
+                if acknowledge_interrupted.is_none()
+                    && !request
+                        .idempotency_key
+                        .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
                     && super::lineage::takes_messages_as_runs_in(tx, &agent)?
                     && super::mailbox::messages_wait_for_agent(tx, *id, now_ms)?
                 {
@@ -1742,6 +1742,9 @@ impl Registry {
                 agent
             }
             Destination::New(spec) => {
+                if acknowledge_interrupted.is_some() {
+                    return Err("Only an existing agent can continue an interrupted run".into());
+                }
                 // Persist the resolved account for this accepted launch while
                 // keeping the caller's original request as its retry key.
                 let spec = selected.unwrap_or(spec);
@@ -1828,9 +1831,12 @@ impl Registry {
         };
         // Last, so that a limit is reported only for a request that would be
         // accepted once a slot frees; the transaction's owner drops what the
-        // request created so far. Queued runs wait behind their agent's head
-        // and are not counted.
-        if !behind && let Some(refusal) = concurrency_refusal(tx, &origin_json, limits)? {
+        // request created so far. A continuation takes the slot already held
+        // by the interrupted run, and a queued run adds no slot.
+        if acknowledge_interrupted.is_none()
+            && !behind
+            && let Some(refusal) = concurrency_refusal(tx, &origin_json, limits)?
+        {
             return Err(AcceptanceError::LimitReached(refusal));
         }
         let run = Run {
@@ -1847,8 +1853,15 @@ impl Registry {
         tx.execute(
             "INSERT INTO agent_runs(id, agent, origin, idempotency_key, request, state, revision, record)
              VALUES (?1, ?2, ?3, ?4, ?5, 'accepted', 1, ?6)",
-            params![run.id.to_string(), agent.id.to_string(), origin_json, request.idempotency_key, request_json, encode(&run)?],
+            params![run.id.to_string(), agent.id.to_string(), origin_json, request.idempotency_key, encode(request)?, encode(&run)?],
         ).map_err(|error| error.to_string())?;
+        if let Some(interrupted) = acknowledge_interrupted {
+            tx.execute(
+                "INSERT INTO agent_run_continuations(interrupted, continuation) VALUES (?1, ?2)",
+                params![interrupted.to_string(), run.id.to_string()],
+            )
+            .map_err(|error| error.to_string())?;
+        }
         tx.execute(
             "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
             [],
@@ -1939,10 +1952,18 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
-    /// Whether one of the agent's runs was interrupted without proof of its
-    /// outcome, so the agent takes no more work.
+    /// Whether an unacknowledged interruption blocks further work.
     pub(crate) fn agent_has_unverified_run(&self, agent: AgentId) -> Result<bool, String> {
-        has_unverified_run(&self.db, agent)
+        Ok(unacknowledged_interruption(&self.db, agent)?.is_some())
+    }
+
+    pub(crate) fn validate_agent_follow_up(
+        &self,
+        origin: &Origin,
+        agent: AgentId,
+        acknowledge_interrupted: Option<RunId>,
+    ) -> Result<(), String> {
+        validate_follow_up(&self.db, origin, agent, acknowledge_interrupted).map(|_| ())
     }
 
     /// The agent's unfinished runs, earliest first.
@@ -2034,39 +2055,16 @@ impl Registry {
         origin: &Origin,
         request: &Submit,
     ) -> Result<Option<Accepted>, String> {
-        let row: Option<(String, String)> = self
-            .db
-            .query_row(
-                "SELECT request, record FROM agent_runs WHERE origin = ?1 AND idempotency_key = ?2",
-                params![encode(origin)?, request.idempotency_key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
-        row.map(|(stored, run)| {
-            let mut stored: Submit = decode(&stored)?;
-            // A message's run is that message, by its key. Its prompt is the
-            // daemon's framing of it, whose wording a later version may
-            // change while the run it already became is still unfinished.
-            if request
-                .idempotency_key
-                .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
-            {
-                stored.prompt.clone_from(&request.prompt);
-            }
-            if stored != *request {
-                return Err(
-                    "The idempotency key already identifies a different agent request".into(),
-                );
-            }
-            let run: Run = decode(&run)?;
-            Ok(Accepted {
-                agent: self.agent(run.agent)?,
-                run,
-                created: false,
-            })
-        })
-        .transpose()
+        previous_acceptance(&self.db, origin, request, None)
+    }
+
+    pub(crate) fn previous_agent_continuation(
+        &self,
+        origin: &Origin,
+        request: &Submit,
+        interrupted: RunId,
+    ) -> Result<Option<Accepted>, String> {
+        previous_acceptance(&self.db, origin, request, Some(interrupted))
     }
 
     pub(crate) fn validate_agent_dispatch(&self, accepted: &Accepted) -> Result<(), String> {
@@ -2102,15 +2100,16 @@ impl Registry {
         decode(&record)
     }
 
-    /// The run that says where an agent stands: an interrupted one, when it
-    /// has one, since then it takes no more work and holds an agent slot
-    /// until it is closed, whatever ran after; otherwise its latest.
+    /// The unacknowledged interruption, if it is blocking work, or the
+    /// latest run.
     pub(crate) fn standing_agent_run(&self, agent: AgentId) -> Result<Run, String> {
         let record: String = self
             .db
             .query_row(
-                "SELECT record FROM agent_runs WHERE agent = ?1
-                 ORDER BY state = 'interrupted' DESC, rowid DESC LIMIT 1",
+                &format!(
+                    "SELECT r.record FROM agent_runs r WHERE r.agent = ?1
+                 ORDER BY ({UNACKNOWLEDGED_INTERRUPTION}) DESC, r.rowid DESC LIMIT 1"
+                ),
                 [agent.to_string()],
                 |row| row.get(0),
             )
@@ -3341,8 +3340,8 @@ pub(super) fn agent_is_interactive_in(db: &Connection, id: AgentId) -> Result<bo
 /// naming the caller's own runs among those that hold the slots of the limit
 /// it reached and counting the rest: another caller's agents are not this
 /// caller's to wait on or close. A run holds
-/// one while it is its agent's head and unfinished, or when it was
-/// interrupted and its agent is still open; runs queued behind a head wait
+/// one while it is its agent's head and unfinished, or while its interruption
+/// is unacknowledged and its agent is open. Runs queued behind a head wait
 /// for it and hold nothing.
 fn concurrency_refusal(
     db: &Connection,
@@ -3350,15 +3349,17 @@ fn concurrency_refusal(
     limits: Limits,
 ) -> Result<Option<LimitReached>, String> {
     let mut query = db
-        .prepare_cached(
+        .prepare_cached(&format!(
             "SELECT r.agent, r.id, r.state, r.origin = ?1
              FROM agent_runs r JOIN agents a ON a.id = r.agent
              WHERE (r.state IN ('accepted', 'running', 'waiting')
                     AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
-                        AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting')))
-                OR (r.state = 'interrupted' AND a.closed = 0)
-             ORDER BY r.rowid",
-        )
+                        AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
+                    AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id
+                        AND {UNACKNOWLEDGED_INTERRUPTION}))
+                OR ({UNACKNOWLEDGED_INTERRUPTION} AND a.closed = 0)
+             ORDER BY r.rowid"
+        ))
         .map_err(|error| error.to_string())?;
     let rows = query
         .query_map([origin_json], |row| {
@@ -3419,14 +3420,146 @@ pub(crate) const EARLIER_MESSAGES: &str =
 /// The most prompts an agent holds while its current run continues.
 pub(crate) const MAX_QUEUED: usize = 8;
 
-/// Why an agent whose latest outcome is unknown takes no more work.
-fn has_unverified_run(db: &Connection, agent: AgentId) -> Result<bool, String> {
+/// The same interruption blocks acceptance, determines standing and holds a
+/// slot. Its terminal result remains available even after acknowledgment.
+const UNACKNOWLEDGED_INTERRUPTION: &str = "r.state = 'interrupted'
+    AND NOT EXISTS(SELECT 1 FROM agent_run_continuations c WHERE c.interrupted = r.id)";
+
+fn unacknowledged_interruption(db: &Connection, agent: AgentId) -> Result<Option<RunId>, String> {
     db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE agent = ?1 AND state = 'interrupted')",
+        &format!(
+            "SELECT r.id FROM agent_runs r WHERE r.agent = ?1
+                  AND {UNACKNOWLEDGED_INTERRUPTION} ORDER BY r.rowid DESC LIMIT 1"
+        ),
         [agent.to_string()],
-        |row| row.get(0),
+        |row| row.get::<_, String>(0),
     )
-    .map_err(|e| e.to_string())
+    .optional()
+    .map_err(|error| error.to_string())?
+    .map(|id| id.parse().map_err(|_| "Invalid stored run ID".into()))
+    .transpose()
+}
+
+fn validate_follow_up(
+    db: &Connection,
+    origin: &Origin,
+    id: AgentId,
+    acknowledge_interrupted: Option<RunId>,
+) -> Result<Agent, String> {
+    let agent = read_agent(db, id)?;
+    if &agent.origin != origin {
+        return Err("This caller does not own the agent".into());
+    }
+    if agent.closed {
+        return Err("The agent is closed".into());
+    }
+    let Some(run) = unacknowledged_interruption(db, id)? else {
+        if acknowledge_interrupted.is_some() {
+            return Err("This agent has no unacknowledged interrupted run. Check its latest status before sending more work".into());
+        }
+        return Ok(agent);
+    };
+
+    let pending_launch: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_launches WHERE agent = ?1)",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if pending_launch {
+        return Err(format!(
+            "Run {run} was interrupted without proof of its outcome and left an unresolved provider launch. Close the agent to reconcile the launch"
+        ));
+    }
+    if acknowledge_interrupted != Some(run) {
+        return Err(format!(
+            "Run {run} was interrupted without proof of its outcome. Inspect the conversation, then continue with cagents agent send {id} --acknowledge-interrupted {run} PROMPT"
+        ));
+    }
+    Ok(agent)
+}
+
+/// Earlier prompts were queued before their owner knew the outcome was
+/// uncertain. Keep their unsent results and give any mailbox messages back.
+fn fail_queued_after_interruption(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+    now_ms: u64,
+) -> Result<(), String> {
+    let runs = tx
+        .prepare(&format!(
+            "SELECT r.record, ({UNSENT}) FROM agent_runs r WHERE r.agent = ?1
+             AND r.state IN ('accepted', 'running', 'waiting') ORDER BY r.rowid"
+        ))
+        .map_err(|error| error.to_string())?
+        .query_map([agent.to_string()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+        })
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(|error| error.to_string())?;
+    for (record, unsent) in runs {
+        if !unsent {
+            return Err(
+                "The agent still has an unfinished run that may have reached its provider".into(),
+            );
+        }
+        let run: Run = decode(&record)?;
+        advance_agent_run_in(
+            tx,
+            run.id,
+            run.revision,
+            Update::Finished {
+                state: State::Failed,
+                result: ResultSummary {
+                    diagnostic: Some(UNVERIFIED_BEHIND.into()),
+                    ..Default::default()
+                },
+            },
+            now_ms,
+            Unstarted::Unsubmitted,
+        )?;
+    }
+    Ok(())
+}
+
+fn previous_acceptance(
+    db: &Connection,
+    origin: &Origin,
+    request: &Submit,
+    acknowledge_interrupted: Option<RunId>,
+) -> Result<Option<Accepted>, String> {
+    let row: Option<(String, String, Option<String>)> = db
+        .query_row(
+            "SELECT r.request, r.record, c.interrupted FROM agent_runs r
+             LEFT JOIN agent_run_continuations c ON c.continuation = r.id
+             WHERE r.origin = ?1 AND r.idempotency_key = ?2",
+            params![encode(origin)?, request.idempotency_key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    row.map(|(stored, run, interrupted)| {
+        let mut stored: Submit = decode(&stored)?;
+        // The message's identity is its key. The daemon's framing can
+        // change while the run it became is still unfinished.
+        if request
+            .idempotency_key
+            .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
+        {
+            stored.prompt.clone_from(&request.prompt);
+        }
+        if stored != *request || interrupted != acknowledge_interrupted.map(|id| id.to_string()) {
+            return Err("The idempotency key already identifies a different agent request".into());
+        }
+        let run: Run = decode(&run)?;
+        Ok(Accepted {
+            agent: read_agent(db, run.agent)?,
+            run,
+            created: false,
+        })
+    })
+    .transpose()
 }
 
 /// Why a prompt waiting behind a run that a stop cut short was not sent.
@@ -3437,9 +3570,7 @@ const STOPPED_BEHIND_MESSAGE: &str = "Not run: the agent's process stopped durin
 
 /// Why a prompt waiting behind a run interrupted without proof of its outcome
 /// was not sent.
-pub(crate) const UNVERIFIED_BEHIND: &str = "Not sent: the run ahead of it was interrupted without proof of its outcome, so this agent takes no more runs. Inspect its conversation, then close it and start a new agent to continue";
-
-pub(crate) const UNVERIFIED_REFUSAL: &str = "The agent has unverified work: a run was interrupted without proof of its outcome. Inspect its conversation, then close the agent before giving it more work";
+pub(crate) const UNVERIFIED_BEHIND: &str = "Not sent: the run ahead of it was interrupted without proof of its outcome. Inspect the conversation before continuing the agent";
 
 /// The earliest of `agent`'s runs that has not finished, if any.
 fn active_run(db: &Connection, agent: AgentId) -> Result<Option<RunId>, String> {
@@ -7303,7 +7434,7 @@ mod tests {
             &std::fs::metadata(directory.path()).unwrap(),
         );
         let accepted = registry
-            .submit_agent_with_spec(&Origin::User, &request, None, Some(identity), 1)
+            .submit_agent_with_spec(&Origin::User, &request, None, Some(identity), None, 1)
             .unwrap();
         assert_eq!(
             registry.agent_directory(accepted.agent.id).unwrap(),
@@ -7315,7 +7446,7 @@ mod tests {
             ..identity
         };
         let repeated = registry
-            .submit_agent_with_spec(&Origin::User, &request, None, Some(other), 2)
+            .submit_agent_with_spec(&Origin::User, &request, None, Some(other), None, 2)
             .unwrap();
         assert!(!repeated.created);
         assert_eq!(
@@ -8236,7 +8367,7 @@ mod tests {
 
     /// An agent whose run was interrupted stands at that run, though a
     /// prompt queued behind it is later: the interrupted run keeps its slot
-    /// and the agent takes no more work until it is closed, which is what
+    /// and the agent waits for an acknowledgment. This is what
     /// `agent close --interrupted` looks for.
     #[test]
     fn an_interrupted_run_is_where_its_agent_stands_despite_a_later_queued_run() {
@@ -8275,7 +8406,205 @@ mod tests {
             (standing.id, standing.state),
             (head.run.id, State::Interrupted)
         );
-        assert!(has_unverified_run(&registry.db, head.agent.id).unwrap());
+        assert!(registry.agent_has_unverified_run(head.agent.id).unwrap());
+    }
+
+    #[test]
+    fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
+        let (mut registry, directory, mut spawn) = fixture();
+        let head = registry.submit_agent(&Origin::User, &spawn, 10).unwrap();
+        let agent = head.agent.id;
+        let queued = registry
+            .submit_agent(&Origin::User, &follow_up(agent, "before-restart"), 11)
+            .unwrap();
+        assert!(registry.claim_agent_dispatch(&head, 12).unwrap());
+        registry.interrupt_unproven_agent_runs(13).unwrap();
+        let interrupted = registry.agent_run(head.run.id).unwrap();
+        for index in 1..concurrency::DEFAULT_PER_CALLER {
+            spawn.idempotency_key = format!("other-{index}");
+            registry.submit_agent(&Origin::User, &spawn, 14).unwrap();
+        }
+        spawn.idempotency_key = "needs-a-slot".into();
+        let AcceptanceError::LimitReached(refusal) = registry
+            .submit_agent(&Origin::User, &spawn, 15)
+            .unwrap_err()
+        else {
+            panic!("the interrupted run already holds the slot");
+        };
+        assert_eq!(refusal.running, concurrency::DEFAULT_PER_CALLER);
+        assert!(
+            refusal
+                .holders
+                .iter()
+                .any(|holder| holder.run == interrupted.id)
+        );
+
+        let request = follow_up(agent, "continue");
+        let refuse = registry
+            .submit_agent(&Origin::User, &request, 15)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refuse.contains("interrupted without proof of its outcome"),
+            "{refuse}"
+        );
+        assert!(refuse.contains(&format!("--acknowledge-interrupted {}", interrupted.id)));
+
+        let submit = |registry: &mut Registry, origin: &Origin, acknowledges| {
+            registry.submit_agent_with_spec(origin, &request, None, None, Some(acknowledges), 16)
+        };
+        let foreign = capacity_child_origin(&mut registry);
+        assert!(
+            submit(&mut registry, &foreign, interrupted.id)
+                .unwrap_err()
+                .to_string()
+                .contains("does not own")
+        );
+        assert!(submit(&mut registry, &Origin::User, queued.run.id).is_err());
+
+        let pending = source();
+        registry.reserve_agent_launch(agent, &pending).unwrap();
+        assert!(
+            submit(&mut registry, &Origin::User, interrupted.id)
+                .unwrap_err()
+                .to_string()
+                .contains("unresolved provider launch")
+        );
+        assert_eq!(registry.standing_agent_run(agent).unwrap(), interrupted);
+        registry
+            .clear_quiescent_agent_launch(agent, &pending)
+            .unwrap();
+
+        // Both a discarded queued run and the slot transfer wait for the
+        // continuation to commit successfully.
+        registry
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_continuation BEFORE INSERT ON agent_run_continuations
+             BEGIN SELECT RAISE(ABORT, 'fixture refused continuation'); END;",
+            )
+            .unwrap();
+        assert!(submit(&mut registry, &Origin::User, interrupted.id).is_err());
+        assert_eq!(
+            registry.agent_run(queued.run.id).unwrap().state,
+            State::Accepted
+        );
+        assert_eq!(registry.standing_agent_run(agent).unwrap(), interrupted);
+        registry
+            .db
+            .execute_batch("DROP TRIGGER refuse_continuation;")
+            .unwrap();
+
+        let accepted = submit(&mut registry, &Origin::User, interrupted.id).unwrap();
+        assert_eq!(accepted.agent.id, agent);
+        let queued = registry.agent_run(queued.run.id).unwrap();
+        assert_eq!(queued.state, State::Failed);
+        assert_eq!(queued.result.diagnostic.as_deref(), Some(UNVERIFIED_BEHIND));
+        assert!(!registry.agent_has_unverified_run(agent).unwrap());
+        assert_eq!(registry.agent_run(interrupted.id).unwrap(), interrupted);
+        assert_eq!(registry.standing_agent_run(agent).unwrap(), accepted.run);
+        assert_eq!(
+            registry.unfinished_agent_runs(agent).unwrap(),
+            [accepted.run.clone()]
+        );
+
+        let AcceptanceError::LimitReached(refusal) = registry
+            .submit_agent(&Origin::User, &spawn, 17)
+            .unwrap_err()
+        else {
+            panic!("the continuation must take exactly the interrupted run's slot");
+        };
+        assert_eq!(refusal.running, concurrency::DEFAULT_PER_CALLER);
+        assert!(
+            refusal
+                .holders
+                .iter()
+                .any(|holder| holder.run == accepted.run.id)
+        );
+        assert!(
+            !refusal
+                .holders
+                .iter()
+                .any(|holder| holder.run == interrupted.id)
+        );
+
+        drop(registry);
+        let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+        let retry = submit(&mut registry, &Origin::User, interrupted.id).unwrap();
+        assert!(!retry.created);
+        assert_eq!(retry.run, accepted.run);
+        assert!(registry.submit_agent(&Origin::User, &request, 18).is_err());
+
+        finish_capacity_run(&mut registry, &accepted);
+        assert!(
+            registry
+                .submit_agent(&Origin::User, &spawn, 31)
+                .unwrap()
+                .created
+        );
+        let next = registry
+            .submit_agent(&Origin::User, &follow_up(agent, "ordinary"), 32)
+            .unwrap_err();
+        assert!(matches!(next, AcceptanceError::LimitReached(_)));
+    }
+
+    #[test]
+    fn an_old_acknowledgment_cannot_clear_a_new_interruption() {
+        let (mut registry, directory, request) = fixture();
+        let first = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+        assert!(registry.claim_agent_dispatch(&first, 11).unwrap());
+        registry.interrupt_unproven_agent_runs(12).unwrap();
+
+        let follow_up = follow_up(first.agent.id, "continue");
+        let continue_run = |registry: &mut Registry, request: &Submit, interrupted| {
+            registry.submit_agent_with_spec(
+                &Origin::User,
+                request,
+                None,
+                None,
+                Some(interrupted),
+                13,
+            )
+        };
+        let second = continue_run(&mut registry, &follow_up, first.run.id).unwrap();
+        assert!(registry.claim_agent_dispatch(&second, 14).unwrap());
+        registry.interrupt_unproven_agent_runs(15).unwrap();
+
+        let retry = continue_run(&mut registry, &follow_up, first.run.id).unwrap();
+        assert!(!retry.created);
+        assert_eq!(retry.run.id, second.run.id);
+        assert_eq!(retry.run.state, State::Interrupted);
+        let different = Submit {
+            idempotency_key: "different".into(),
+            ..follow_up.clone()
+        };
+        let stale = continue_run(&mut registry, &different, first.run.id).unwrap_err();
+        assert!(
+            stale
+                .to_string()
+                .contains(&format!("--acknowledge-interrupted {}", second.run.id))
+        );
+        let third = continue_run(&mut registry, &different, second.run.id).unwrap();
+        drop(registry);
+        let db = directory.path().join("model.sqlite3");
+        Registry::downgrade_at(&db, 36).unwrap();
+        let mut registry = Registry::at(&db).unwrap();
+        for (request, interrupted, continuation) in [
+            (&follow_up, first.run.id, second.run.id),
+            (&different, second.run.id, third.run.id),
+        ] {
+            let retry = continue_run(&mut registry, request, interrupted).unwrap();
+            assert!(!retry.created);
+            assert_eq!(retry.run.id, continuation);
+        }
+        assert!(!registry.agent_has_unverified_run(first.agent.id).unwrap());
+        assert_eq!(
+            registry.standing_agent_run(first.agent.id).unwrap(),
+            third.run
+        );
+        for run in [first.run.id, second.run.id] {
+            assert_eq!(registry.agent_run(run).unwrap().state, State::Interrupted);
+        }
     }
 
     /// Configured limits replace the defaults in every connection opened

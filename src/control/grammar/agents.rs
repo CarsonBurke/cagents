@@ -4,7 +4,7 @@ use super::{FIELDS_HELP, PathBuf, Subcommand, parse_positive_seconds};
 use crate::{
     account::AccountId,
     agent::Provider,
-    model::{AgentId, ChannelId},
+    model::{AgentId, ChannelId, RunId},
 };
 
 // Parsed once per CLI invocation and dispatched at once, so boxing `Spawn` would only add indirection.
@@ -89,6 +89,10 @@ pub enum AgentCommand {
         /// prompts already waiting still run first.
         #[arg(long)]
         interrupt: bool,
+        /// After inspecting the conversation, acknowledge the uncertain outcome
+        /// of this interrupted run and start a new run. Use the full run ID.
+        #[arg(long, value_name = "RUN_ID", conflicts_with = "interrupt")]
+        acknowledge_interrupted: Option<RunId>,
         #[command(flatten)]
         retry: RetryArgs,
         #[command(flatten)]
@@ -164,17 +168,16 @@ pub enum AgentCommand {
             conflicts_with = "interrupted"
         )]
         agent: Option<String>,
-        /// Close every open agent of yours with an interrupted run, releasing
-        /// the agent slots interrupted runs hold.
+        /// Close your open agents whose interrupted runs still hold a slot.
         #[arg(long)]
         interrupted: bool,
     },
     /// Show or change how many agent runs may be active at once.
     #[command(
         after_help = "A run holds a slot while it is accepted, running or waiting, and an \
-        interrupted run holds one until its agent is closed. A caller is a session and its \
-        successors, your shells together, or one automation. The daemon applies a change at \
-        its next submission."
+        interrupted run holds one until its owner acknowledges it or closes the agent. A caller \
+        is a session and its successors, your shells together, or one automation. The daemon \
+        applies a change at its next submission."
     )]
     Limits {
         /// Runs one caller may hold at once.

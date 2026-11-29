@@ -153,11 +153,30 @@ A run moves from `Accepted` to `Running`, may enter `Waiting`, and finishes as `
 
 Acceptance and its dispatch claim commit to the daemon's SQLite registry with `synchronous=FULL` before spawning a provider or submitting a prompt. An identical request with the same caller and idempotency key returns the original IDs; it does not send the prompt again. Reusing a key for different content fails. Because each commit waits on the disk, the CLI allows the daemon 30 seconds to answer a submission, rather than the 5 seconds it allows ordinary requests. The CLI generates a key when `--idempotency-key` is omitted and retries once with it, on a new connection, when the daemon's answer is lost. A submission that still fails reports its key in the error; retry by hand with the identical request and that key.
 
-If a daemon restart loses proof of an accepted prompt's outcome, the run becomes `Interrupted`. Its external effects may already have happened. It is never resent automatically and retains its concurrency reservation until explicitly reconciled/closed (see [Concurrent runs](#concurrent-runs)). A private pending launch record preserves ownership if a process started but its final descriptor could not be committed. Such a record is not exposed as an adoptable UI session. A startup failure that retains a known hosted session reports that descriptor; inspect or close it before deciding how to proceed.
+If a daemon restart loses proof of an accepted prompt's outcome, the run becomes
+`Interrupted`. Its effects may already have happened. `agent send` refuses a
+new prompt and shows the full interrupted run ID. Inspect the conversation with
+`cagents transcript AGENT`. If the stopped conversation requires an explicit
+resume, run `cagents resume AGENT` first. Then give the same agent a fresh prompt:
+
+```sh
+cagents agent send AGENT --acknowledge-interrupted RUN_ID 'Continue from the work already present' --wait
+```
+
+Use the full run ID from the refusal and a fresh idempotency key if you supply
+one. Acceptance transfers the reserved slot to the new run. `agent status` and
+`agent wait AGENT` then follow the new run, and `agent wait RUN_ID` still shows
+the original interrupted result. Prompts previously queued behind the
+interruption are marked unsent. Pending mailbox messages can follow the new run.
+
+A private pending launch record preserves ownership if a process started but
+its final descriptor could not be committed. Such a record is not exposed as
+an adoptable UI session. A startup failure that retains a known hosted session
+reports that descriptor. Inspect or close it before deciding how to proceed.
 
 ### Concurrent runs
 
-A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot until its agent is closed, because its effects are unknown. Runs queued behind their agent's current run hold none until it finishes. Each caller may hold 8 slots at once, and all callers together 32. A caller is a session lineage, the user's shells together, or one automation. These are the daemon's own limits, separate from a provider's limit on its subagents.
+A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot until its owner acknowledges it with a new prompt or closes the agent. Runs queued behind their agent's current run hold none until it finishes. Each caller may hold 8 slots at once, and all callers together 32. A caller is a session lineage, the user's shells together, or one automation. These are the daemon's own limits, separate from a provider's limit on its subagents.
 
 A submission past either limit is refused before anything is accepted, so the same command succeeds once a slot frees. The CLI reports it as `limit_reached`, retryable, listing the caller's own runs that hold slots; other callers' runs are only counted:
 
@@ -167,13 +186,13 @@ Yours:
   1a2b3c4d  reviewer  running
   5e6f7a8b  interrupted
   ...
-Retry once one finishes (`cagents agent wait AGENT`), or close one you no longer need (`cagents agent close AGENT`). An interrupted run keeps its slot until its agent is closed; `cagents agent close --interrupted` closes all of yours.
+Retry once one finishes (`cagents agent wait AGENT`), or close one you no longer need (`cagents agent close AGENT`). Use `cagents agent close --interrupted` to close your interrupted agents, or inspect a conversation and transfer its slot to a new run with `cagents agent send --acknowledge-interrupted`.
 A person can raise the limit with `cagents agent limits --per-caller N`.
 ```
 
 With `--json`, `error.details` has `scope` (`caller` or `global`), `running`, `limit`, `retryable: true`, `yours` (how many of the runs are the caller's) and `holders`: up to 64 of the caller's own runs, each with its `agent`, `run` and `state`. The daemon sends the refusal as `QueueFull` with `retryable: true`, and its message carries the same fields, so an older client still sees a refusal it can retry.
 
-`cagents agent close --interrupted` closes every open agent of yours with an interrupted run, which `agent list` shows as its state, and so frees their slots.
+`cagents agent close --interrupted` closes every open agent of yours whose interruption still needs acknowledgment, freeing its slot.
 
 An automation's run refused for either limit waits instead of failing. Its firing stays queued without a run and gives the counts in its details. It remains the automation's active firing, so later occurrences are skipped as overlapping and only the automation's name can be edited while it waits. The scheduler starts the run when another run's end frees a slot. It also asks after 2 seconds, doubling the delay up to a minute, which covers a slot freed another way, such as a raised limit. `cagents automation cancel` ends the wait. Pausing or resuming the automation, or closing its project, skips the firing.
 

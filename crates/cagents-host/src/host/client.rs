@@ -501,7 +501,8 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
                         },
                 }
                 | ClientRequest::Agent {
-                    operation: crate::agent_execution::Operation::Close(_),
+                    operation: crate::agent_execution::Operation::Close(_)
+                        | crate::agent_execution::Operation::CloseInterrupted { .. },
                     ..
                 }
         ) || matches!(

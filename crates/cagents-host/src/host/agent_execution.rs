@@ -257,13 +257,23 @@ enum FollowUpInterrupt {
 
 type StartDecision = (Start, Option<FollowUpInterrupt>);
 
-/// Accepts `request` and starts it. A follow-up that could not start is
-/// still accepted, and its run records why; the error says so too.
 fn accept(
     host: &SharedHost,
     authority: &Authority,
     request: Submit,
     interrupt: bool,
+) -> Result<(Accepted, Result<StartDecision, String>), crate::agent_execution::AcceptanceError> {
+    accept_with_acknowledgment(host, authority, request, interrupt, None)
+}
+
+/// Accepts `request` and starts it. A follow-up that could not start is
+/// still accepted, and its run records why; the error says so too.
+fn accept_with_acknowledgment(
+    host: &SharedHost,
+    authority: &Authority,
+    request: Submit,
+    interrupt: bool,
+    acknowledge_interrupted: Option<RunId>,
 ) -> Result<(Accepted, Result<StartDecision, String>), crate::agent_execution::AcceptanceError> {
     request.validate_client()?;
     let origin = origin(host, authority)?;
@@ -271,10 +281,21 @@ fn accept(
         return Err(crate::agent_execution::AcceptanceError::UpdateInProgress);
     }
     let registry = registry(host)?;
-    let previous = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .previous_agent_acceptance(&origin, &request)?;
+    let previous = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let previous = match acknowledge_interrupted {
+            Some(run) => store.previous_agent_continuation(&origin, &request, run)?,
+            None => store.previous_agent_acceptance(&origin, &request)?,
+        };
+        if previous.is_none()
+            && let Destination::Existing(agent) = request.destination
+        {
+            // Report the interruption before examining the usage limit or
+            // handing pending messages to the provider.
+            store.validate_agent_follow_up(&origin, agent, acknowledge_interrupted)?;
+        }
+        previous
+    };
     if let Some(previous) = previous {
         // A retry can start its waiting run, but the original request alone
         // can grant a stop. Work may have advanced in the meantime.
@@ -344,14 +365,36 @@ fn accept(
     // order they were accepted in. One sent meanwhile is handed over too.
     let mut attempts = 0;
     let accepted = loop {
-        if let Destination::Existing(agent) = &request.destination {
-            mailbox::hand_earlier(host, &registry, *agent, limited)?;
-        }
-        match registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .submit_agent_with_spec(&origin, &request, selected.as_ref(), recorded, now())
+        if acknowledge_interrupted.is_none()
+            && let Destination::Existing(agent) = request.destination
         {
+            mailbox::hand_earlier(host, &registry, &origin, agent, limited)?;
+        }
+        // A conditional close holds the same gate from checking the
+        // interruption through teardown. Release it before calling start.
+        let accepted = {
+            let gate = match request.destination {
+                Destination::Existing(agent) if acknowledge_interrupted.is_some() => {
+                    Some(agent_gate(host, agent))
+                }
+                _ => None,
+            };
+            let _guard = gate
+                .as_ref()
+                .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .submit_agent_with_spec(
+                    &origin,
+                    &request,
+                    selected.as_ref(),
+                    recorded,
+                    acknowledge_interrupted,
+                    now(),
+                )
+        };
+        match accepted {
             Err(crate::agent_execution::AcceptanceError::Invalid(error))
                 if error == crate::host::model::EARLIER_MESSAGES && attempts < 3 =>
             {
@@ -504,7 +547,7 @@ fn start_with_interrupt(
     let id = accepted.run.id;
     let gate = start_gate(host, accepted.agent.id);
     let _starting = gate.lock().unwrap_or_else(|p| p.into_inner());
-    let (agent, run, queued, behind, dispatched_head) = {
+    let (agent, run, queued, behind, dispatched_head, blocked) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let behind = store.run_ahead_of(id)?;
         let dispatched_head = match behind {
@@ -517,6 +560,7 @@ fn start_with_interrupt(
             store.agent_run_is_queued(id)?,
             behind,
             dispatched_head,
+            store.agent_has_unverified_run(accepted.agent.id)?,
         )
     };
     if !queued {
@@ -557,11 +601,7 @@ fn start_with_interrupt(
     }
     // Work ahead of it ended without proof of what it did, as at a restart
     // during that run, so nothing more goes until someone has looked.
-    if registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_has_unverified_run(agent.id)?
-    {
+    if blocked {
         let refusal = crate::host::model::UNVERIFIED_BEHIND.to_owned();
         if finish_failure_registry(&registry, id, State::Failed, refusal.clone()) {
             announce(host, &registry);
@@ -1546,7 +1586,7 @@ pub(super) fn status(
     if agent.origin != origin {
         return Err("This caller does not own the agent".into());
     }
-    let run = registry.latest_agent_run(id)?;
+    let run = registry.standing_agent_run(id)?;
     Ok((agent, run))
 }
 fn now() -> u64 {
@@ -2077,14 +2117,32 @@ fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSessi
 }
 
 fn close(host: &SharedHost, authority: &Authority, id: AgentId) -> Result<Agent, String> {
+    close_with_condition(host, authority, id, None)
+}
+
+fn close_with_condition(
+    host: &SharedHost,
+    authority: &Authority,
+    id: AgentId,
+    interrupted: Option<RunId>,
+) -> Result<Agent, String> {
     let origin = origin(host, authority)?;
     let gate = agent_gate(host, id);
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host)?;
-    let agent = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .preflight_agent_close(&origin, id)?;
+    let agent = {
+        let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let agent = store.preflight_agent_close(&origin, id)?;
+        if let Some(expected) = interrupted
+            && !agent.closed
+        {
+            let standing = store.standing_agent_run(id)?;
+            if standing.id != expected || standing.state != State::Interrupted {
+                return Err("The listed interruption no longer blocks this agent. Check its current status before closing it".into());
+            }
+        }
+        agent
+    };
     let close_unpublished_startup = || {
         if let Some(HostedSession::Chat(session)) = agent.session.as_ref()
             && super::chat::retained_actor::has_local_startup(host, session.id)
@@ -2262,6 +2320,18 @@ pub(super) fn process_request(
                 crate::agent_execution::Reply::Prompted { accepted, start }
             })
         }
+        crate::agent_execution::Operation::ContinueInterrupted {
+            request,
+            interrupted,
+        } => {
+            if !matches!(request.destination, Destination::Existing(_)) {
+                return Err("Only an existing agent can continue an interrupted run".into());
+            }
+            let (accepted, decision) =
+                accept_with_acknowledgment(host, &authority, request, false, Some(interrupted))?;
+            let (start, _) = decision.map_err(|error| unstarted(host, &accepted, error))?;
+            Ok(crate::agent_execution::Reply::Prompted { accepted, start })
+        }
         other => process(host, authority, other).map_err(Into::into),
     }
 }
@@ -2277,7 +2347,8 @@ pub(super) fn process(
         // a caller of this one gets their sentences.
         operation @ (Operation::Console { .. }
         | Operation::Submit(_)
-        | Operation::Prompt { .. }) => {
+        | Operation::Prompt { .. }
+        | Operation::ContinueInterrupted { .. }) => {
             process_request(host, authority, operation).map_err(String::from)
         }
         Operation::Status(id) => {
@@ -2313,6 +2384,9 @@ pub(super) fn process(
             Ok(Reply::Listed(summaries))
         }
         Operation::Close(id) => close(host, &authority, id).map(Reply::Closed),
+        Operation::CloseInterrupted { agent, interrupted } => {
+            close_with_condition(host, &authority, agent, Some(interrupted)).map(Reply::Closed)
+        }
         Operation::Directory(scope) => {
             directory::read(host, &authority, scope).map(Reply::Directory)
         }

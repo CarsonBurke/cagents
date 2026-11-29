@@ -373,7 +373,7 @@ fn to_agent(
     if unverified {
         return Ok((Some(Handoff::Held {
             agent: agent.id,
-            reason: "A run of it was interrupted without proof of what it did, so cagents starts no more runs for it".into(),
+            reason: "A run was interrupted without proof of its outcome. Only the agent's owner can acknowledge it and continue".into(),
         }), false));
     }
     if limited {
@@ -437,6 +437,7 @@ fn to_agent(
 pub(super) fn hand_earlier(
     host: &SharedHost,
     registry: &SharedRegistry,
+    origin: &crate::agent_execution::Origin,
     agent: crate::model::AgentId,
     limited: bool,
 ) -> Result<(), String> {
@@ -464,17 +465,15 @@ pub(super) fn hand_earlier(
             Some(Handoff::NoSlot { .. }) => "every agent slot is taken".to_owned(),
             Some(Handoff::Waiting { .. }) => "the agent's queue of waiting prompts is full".into(),
             Some(Handoff::Behind { .. }) => "an earlier one waits".into(),
-            // Work of unknown outcome holds back the follow-up too; say so
-            // as its own refusal would.
-            Some(Handoff::Held { .. })
-                if registry
+            Some(Handoff::Held { reason, .. }) => {
+                // The agent may have been interrupted since the caller's
+                // first check. Report that refusal with the exact run ID.
+                registry
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .agent_has_unverified_run(agent)? =>
-            {
-                return Err(crate::host::model::UNVERIFIED_REFUSAL.into());
+                    .validate_agent_follow_up(origin, agent, None)?;
+                reason
             }
-            Some(Handoff::Held { reason, .. }) => reason,
         };
         return Err(format!(
             "{}{EARLIER}: {why}. Send this once it has",

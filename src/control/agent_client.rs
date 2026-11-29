@@ -82,7 +82,9 @@ impl ControlClient {
         // Requests that wait on teardown or a durable commit get a longer
         // budget than an ordinary reply; a caller's own deadline still bounds it.
         let budget = match &operation {
-            Operation::Close(_) => Some(CHAT_CLOSE_TIMEOUT + Duration::from_secs(35)),
+            Operation::Close(_) | Operation::CloseInterrupted { .. } => {
+                Some(CHAT_CLOSE_TIMEOUT + Duration::from_secs(35))
+            }
             Operation::SendMessage(_)
             | Operation::Send(_)
             | Operation::Compact(_)
@@ -95,9 +97,10 @@ impl ControlClient {
                 command: crate::agent_execution::ConsoleCommand::Submit { .. },
                 ..
             } => Some(AGENT_SUBMIT_TIMEOUT),
-            Operation::Prompt { .. } | Operation::Deliver(_) | Operation::Resume(_) => {
-                Some(AGENT_RESUME_TIMEOUT)
-            }
+            Operation::Prompt { .. }
+            | Operation::ContinueInterrupted { .. }
+            | Operation::Deliver(_)
+            | Operation::Resume(_) => Some(AGENT_RESUME_TIMEOUT),
             _ => None,
         }
         .map(|budget| Instant::now() + budget);

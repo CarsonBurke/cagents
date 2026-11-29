@@ -435,7 +435,8 @@ use crate::{
 /// Version 250 keeps historical terminal recipes out of routine descriptors
 /// and provides a source-scoped, read-only lineage request.
 /// Version 251 lets windows reserve IDs before saving fresh shell recipes.
-pub const PROTOCOL_VERSION: u16 = 251;
+/// Version 252 lets an owner continue or close an agent against an exact interruption.
+pub const PROTOCOL_VERSION: u16 = 252;
 pub const TERMINAL_LINEAGE_PROTOCOL: u16 = 250;
 pub const TERMINAL_ID_BATCH_SIZE: usize = 8;
 /// The refusal of a retired channel-work request or workspace edit.

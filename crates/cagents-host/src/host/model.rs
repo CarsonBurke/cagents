@@ -46,9 +46,7 @@ pub(super) mod floor;
 pub(super) use execution::{AuthorityError, ResidentRelease};
 mod lineage;
 mod mailbox;
-pub(super) use execution::{
-    AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UNVERIFIED_REFUSAL,
-};
+pub(super) use execution::{AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND};
 pub(crate) use mailbox::DeliveredFrames;
 pub(super) use mailbox::{MESSAGE_RUN_KEY, MessageHandoff};
 mod native_actor;
@@ -73,7 +71,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 36;
+const SCHEMA_VERSION: u32 = 37;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -1464,6 +1462,10 @@ fn migrate_through(
         tx.execute_batch(views::store::RETIRED_PANES_BY_ID)
             .map_err(|error| error.to_string())?;
         schema::migration_checkpoint(36)?;
+    }
+    if version < 37 && target >= 37 {
+        execution::migrate_agent_continuations(tx)?;
+        schema::migration_checkpoint(37)?;
     }
     Ok(())
 }

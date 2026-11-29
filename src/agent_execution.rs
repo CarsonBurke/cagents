@@ -735,6 +735,16 @@ pub enum Operation {
     CompactTracked(String),
     CompactionStatus(uuid::Uuid),
     SessionsWithPlacement(directory::Scope),
+    /// Submit a new prompt after inspecting this exact interrupted run.
+    ContinueInterrupted {
+        request: Submit,
+        interrupted: RunId,
+    },
+    /// Close an agent if this interruption still blocks it.
+    CloseInterrupted {
+        agent: AgentId,
+        interrupted: RunId,
+    },
 }
 
 /// What became of a prompt accepted for an existing agent.
@@ -786,9 +796,8 @@ pub struct ConsoleView {
     pub run: Run,
 }
 
-/// An open agent and the run that says where it stands: its interrupted run
-/// when it has one, which holds its slot until the agent is closed, and
-/// otherwise its latest.
+/// An open agent and its standing run: its unacknowledged interruption,
+/// when one blocks work and holds a slot, or its latest run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub agent: Agent,
