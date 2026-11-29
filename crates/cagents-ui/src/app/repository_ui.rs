@@ -253,6 +253,7 @@ impl Cagents {
         if save_finished && closing_card == Some(card) {
             tasks.push(self.advance_dirty_close());
         }
+        tasks.extend(self.resume_project_channel_deletions());
         if !self.project_ui.closing.is_empty() {
             tasks.push(self.complete_closed_projects());
         }

@@ -1388,6 +1388,7 @@ impl OwedProjection {
 /// What `update` notes before dispatching its message, for the projection
 /// and the postlude that follow it.
 struct UpdateEntry {
+    channel_cleanup_paused: bool,
     notice_control: Option<NoticeSeverity>,
     /// The update's workspace pipeline timing is on, so its chrome
     /// projection times its phases too.
@@ -18669,6 +18670,8 @@ impl Application for Cagents {
         // An update can run inside another's admission, before that one's
         // handler: its postlude answers only for its own messages.
         let enclosing_scope_changed = std::mem::take(&mut self.attention_scope_changed);
+        let channel_cleanup_paused =
+            self.update_prepared || self.workspace.pending_close().is_some();
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
@@ -18676,6 +18679,7 @@ impl Application for Cagents {
         let task = self.finish_update(
             task,
             UpdateEntry {
+                channel_cleanup_paused,
                 notice_control,
                 timed: _workspace_timing.is_some(),
                 settled_projection,
@@ -21385,6 +21389,7 @@ impl Cagents {
     /// behind: notices, the close queue, attention and keyboard focus.
     fn finish_update(&mut self, task: Task<Message>, entry: UpdateEntry) -> Task<Message> {
         let UpdateEntry {
+            channel_cleanup_paused,
             notice_control,
             timed,
             settled_projection,
@@ -21408,11 +21413,18 @@ impl Cagents {
         let settings_due = self.settings_blur_pending();
         let settings = self.flush_settings_on_blur();
         let (close, advanced) = self.settle_close_queue();
-        let task = Task::batch([task, settings, close]);
+        let channels = if channel_cleanup_paused {
+            self.resume_project_channel_deletions()
+        } else {
+            None
+        };
+        let resumed = channels.is_some();
+        let task = Task::batch([task, settings, close].into_iter().chain(channels));
         // The shared tail can change the workspace of a repaint or camera
         // update too. A close that is still waiting owes no extra work.
         if settings_due
             || advanced
+            || resumed
             || scoped_source.is_some_and(|source| source.as_ptr() != Arc::as_ptr(&self.durable))
         {
             projection = Projection::Full;

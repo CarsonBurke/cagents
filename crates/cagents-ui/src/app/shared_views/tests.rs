@@ -454,6 +454,103 @@ fn channel_move_fixture_with_kind(kind: Option<CardKind>) -> (Cagents, ChannelId
     (app, source, destination, pane)
 }
 
+#[test]
+fn peer_project_close_resumes_after_channel_transfer_settles() {
+    enum Reply {
+        Committed,
+        Refused,
+        ScopeRefused,
+    }
+    for reply in [Reply::Committed, Reply::Refused, Reply::ScopeRefused] {
+        let (mut app, source, destination, pane) = channel_move_fixture();
+        let project = app.durable.channels[0].project_id;
+        let repository = app.workspace_model.projects[0].repository.clone();
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "Fixture".into(),
+            repository.clone(),
+            Vec::new(),
+            Vec::new(),
+        ));
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        drop(app.move_pane_to_channel(pane.id, destination));
+        let request = rx.try_recv_request().unwrap();
+        let ModelEdit::ChangeView {
+            scope, operation, ..
+        } = &request.edit
+        else {
+            panic!("expected the move request");
+        };
+        let operation = *operation;
+        let error = "The project closed before the move.".into();
+        let removals = |model: &WorkspaceModel| {
+            model
+                .views
+                .iter()
+                .map(|view| ViewRevision {
+                    scope: view.scope.clone(),
+                    before: Some(view.revision),
+                    after: None,
+                })
+                .collect()
+        };
+        let mut removed_views = removals(&app.workspace_model);
+        let response = match reply {
+            Reply::Committed => {
+                // The move committed first, but its receipt arrives after the
+                // observer reports the project close.
+                let before: &WorkspaceModel = &app.workspace_model;
+                let mut moved = before.clone();
+                let destination = Scope::Channel(destination);
+                views::transfer(&mut moved.views, scope, pane.id, &destination, None).unwrap();
+                advance_views(&mut moved, &[scope.clone(), destination]);
+                removed_views = removals(&moved);
+                commit_view_edit(before, &moved, request, EditEffects::default())
+            }
+            Reply::Refused => ModelUpdate::PaneTransferFailed { operation, error },
+            Reply::ScopeRefused => ModelUpdate::ViewRefused {
+                scope: scope.clone(),
+                operation,
+                error,
+            },
+        };
+        let close = test_server::observed(
+            &app.workspace_model,
+            app.workspace_model.sequence + 2,
+            ModelEdit::CloseProject {
+                repository: repository.clone(),
+            },
+            EditEffects {
+                views: removed_views,
+                closed: vec![pane.id],
+                removed_projects: vec![repository],
+                removed_channels: vec![source, destination],
+                ..Default::default()
+            },
+        );
+        drop(app.apply_workspace_model_updates(vec![close]));
+        assert!(app.pane_transfer_pending(pane.id));
+        assert!(app.channel_ui.was_deleted(source));
+        assert!(app.card_state(pane.id).unwrap().existence.is_open());
+        assert!(!app.project_ui.close_in_flight.contains(&project));
+
+        drop(app.apply_workspace_model_updates(vec![response]));
+        assert!(!app.pane_transfer_pending(pane.id));
+        assert!(app.workspace_model.views.is_empty());
+        assert!(app.channel_ui.was_deleted(source));
+        assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+        assert!(
+            app.durable
+                .channels
+                .iter()
+                .all(|channel| channel.id != source)
+        );
+        assert!(app.project_ui.close_in_flight.contains(&project));
+    }
+}
+
 fn edit_moving_terminal(app: &mut Cagents, card: CardId, source: ChannelId) -> Pane {
     use super::super::chrome_ui::Action;
     drop(app.update_chrome(Action::Rename(card)));
