@@ -276,13 +276,12 @@ async fn fetch(
         .and_then(|value| value.to_str().ok())
         .unwrap_or(&document.content_type)
         .to_owned();
-    let name = file_name(
-        headers
-            .get(header::CONTENT_DISPOSITION)
-            .and_then(|value| value.to_str().ok()),
-        &url,
-        is_pdf_type(&content_type),
-    );
+    // Quoted parameters may contain non-ASCII bytes. Keep the header's
+    // delimiters and other parameters even when those bytes are not UTF-8.
+    let disposition = headers
+        .get(header::CONTENT_DISPOSITION)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()));
+    let name = file_name(disposition.as_deref(), &url, is_pdf_type(&content_type));
 
     let cache = cache.to_owned();
     let (directory, path, file) = tokio::task::spawn_blocking(move || {
@@ -615,6 +614,9 @@ fn quoted_parameter(text: &str) -> Option<(String, &str)> {
 
 /// RFC 8187 encodes the extended filename as charset'language'value.
 fn extended_filename(value: &str) -> Option<String> {
+    if !value.is_ascii() {
+        return None;
+    }
     let (charset, rest) = value.split_once('\'')?;
     let (_, encoded) = rest.split_once('\'')?;
     (charset.eq_ignore_ascii_case("utf-8") && !encoded.is_empty()).then(|| percent_decode(encoded))
@@ -898,7 +900,7 @@ pub(super) mod tests {
 
     pub(crate) async fn fetch_preview_fixture(cache: &Path) -> (UnrenderableDocument, Fetched) {
         let (base, served) = serve(vec![
-            "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 5\r\nConnection: close\r\n\r\n%PDF-".into(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 5\r\nConnection: close\r\n\r\n%PDF-",
         ])
         .await;
         let document = document(base.join("paper.pdf").unwrap(), |_| Some("session=1"));
@@ -927,7 +929,9 @@ pub(super) mod tests {
 
     /// Serves `responses` in order, one per connection, and returns each
     /// request's head as it arrived.
-    async fn serve(responses: Vec<String>) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
+    async fn serve(
+        responses: Vec<impl AsRef<[u8]> + Send + 'static>,
+    ) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         (
@@ -938,14 +942,14 @@ pub(super) mod tests {
 
     fn serve_on(
         listener: tokio::net::TcpListener,
-        responses: Vec<String>,
+        responses: Vec<impl AsRef<[u8]> + Send + 'static>,
     ) -> tokio::task::JoinHandle<Vec<String>> {
         tokio::spawn(async move {
             let mut requests = Vec::new();
             for response in responses {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 requests.push(read_request(&mut stream).await);
-                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.write_all(response.as_ref()).await.unwrap();
                 stream.shutdown().await.unwrap();
             }
             requests
@@ -1033,6 +1037,41 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn a_download_keeps_quoted_filenames_when_the_header_contains_non_ascii_bytes() {
+        let cache = tempfile::tempdir().unwrap();
+        let cases: &[(&[u8], &str)] = &[
+            (b"attachment; note=\"caf\xe9\"; filename=\"a;b.zip\"", "a;b.zip"),
+            (r#"attachment; filename="mémo;.zip""#.as_bytes(), "mémo;.zip"),
+            (
+                r#"attachment; filename*=UTF-8''mémo.zip; filename="a;b.zip""#.as_bytes(),
+                "a;b.zip",
+            ),
+            (
+                b"attachment; note=\"caf\xe9\"; filename=\"a;b.zip\"; filename*=UTF-8''m%C3%A9mo%3B.zip",
+                "mémo;.zip",
+            ),
+        ];
+        for &(disposition, expected) in cases {
+            let mut response =
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: "
+                    .to_vec();
+            response.extend_from_slice(disposition);
+            response.extend_from_slice(b"\r\nContent-Length: 2\r\nConnection: close\r\n\r\nPK");
+            let (base, served) = serve(vec![response]).await;
+            let fetched = finish(fetch_document(
+                document(base.join("fallback.zip").unwrap(), |_| None),
+                cache.path().to_owned(),
+                FetchMode::Download,
+            ))
+            .await
+            .unwrap();
+
+            assert_eq!(fetched.file_name(), expected);
+            served.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn cookies_are_dropped_after_an_origin_change_even_on_return() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = url(&format!("http://{}/", listener.local_addr().unwrap()));
@@ -1079,7 +1118,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_cut_off_download_leaves_nothing_in_the_cache() {
         let (base, served) = serve(vec![
-            "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 100\r\nConnection: close\r\n\r\n%PDF-".into(),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 100\r\nConnection: close\r\n\r\n%PDF-",
         ])
         .await;
         let cache = tempfile::tempdir().unwrap();
@@ -1218,7 +1257,7 @@ pub(super) mod tests {
     #[tokio::test]
     async fn a_refused_fetch_says_what_the_server_answered() {
         let (base, served) = serve(vec![
-            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         ])
         .await;
         let cache = tempfile::tempdir().unwrap();
