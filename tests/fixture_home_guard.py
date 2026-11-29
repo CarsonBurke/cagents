@@ -292,6 +292,17 @@ class Home(unittest.TestCase):
             (products / "cagents").chmod(0o700)
         return [str(products / "sh"), "-c", 'sh "$@"; exit $?', "caller"]
 
+    def install_claude_continuity(self):
+        root = self.base / "updater1513-contract"
+        root.mkdir(mode=0o700)
+        (root / MARKER).touch(mode=0o600)
+        (root / "bin").mkdir()
+        (root / "scripts").mkdir()
+        shutil.copy2(PYTHON_HELPER, root / "scripts/fixture_home.py")
+        provider = root / "bin/claude"
+        shutil.copy2(FIXTURES / "claude-upgrade-continuity.py", provider)
+        return provider
+
     def prepare_case(self, case):
         script = self.install(case) if case.installed else FIXTURES / case.filename
         command = (["sh", str(script)] if script.suffix == ".sh" or case.installed
@@ -353,15 +364,7 @@ class Home(unittest.TestCase):
                 result = self.run_command(["git", *arguments], cwd=self.home / "project")
                 self.assertEqual(result.returncode, 0, result.stderr)
         elif mode == "continuity":
-            installed = self.base / "updater1513-contract"
-            installed.mkdir(mode=0o700)
-            (installed / MARKER).touch(mode=0o600)
-            (installed / "bin").mkdir()
-            (installed / "scripts").mkdir()
-            shutil.copy2(PYTHON_HELPER, installed / "scripts/fixture_home.py")
-            target = installed / "bin/claude"
-            shutil.copy2(script, target)
-            command = [sys.executable, "-I", "-B", str(target), "--version"]
+            command = [sys.executable, "-I", "-B", str(self.install_claude_continuity()), "--version"]
         return command
 
 
@@ -415,6 +418,41 @@ runpy.run_path(target,run_name='__main__')
 
 
 class FixtureEntryContracts(Home):
+    def test_claude_continuity_publishes_a_complete_completion_marker(self):
+        provider = self.install_claude_continuity().resolve()
+        root = provider.parent.parent
+        workload = root / "fixture-inputs/workload"
+        for leaf in ("account-alpha", "account-beta", "project"):
+            (workload / leaf).mkdir(parents=True, mode=0o700)
+        (root / "home").mkdir(mode=0o700)
+        env = {**self.env, "HOME": str(root / "home"),
+               "CLAUDE_CONFIG_DIR": str(workload / "account-alpha")}
+        marker = root / "provider-done"
+        # A direct write can expose an empty marker before writing its contents.
+        # Catch that open deterministically without racing a reader or a close.
+        monitor = """\
+import os
+import runpy
+import sys
+
+provider, marker = sys.argv[1:]
+
+def check(event, arguments):
+    if event == "open" and arguments[0] == marker and arguments[2] & (os.O_WRONLY | os.O_RDWR):
+        raise AssertionError("provider completion marker must not be opened for writing")
+
+sys.addaudithook(check)
+runpy.run_path(provider, run_name="__main__")
+"""
+        prompt = json.dumps({
+            "type": "user", "uuid": "fixture-prompt", "message": {"content": "LIVE_WORK_1513"},
+        })
+        result = self.run_command([sys.executable, "-I", "-B", "-c", monitor, str(provider), str(marker)],
+                                  env=env, cwd=workload / "project", input=prompt + "\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1])["type"], "result")
+        self.assertEqual(marker.read_text(), "done")
+
     def test_omp_starts_with_a_python_shim_on_the_caller_path(self):
         shim = self.base / "mise/shims/python3"
         shim.parent.mkdir(parents=True)
