@@ -14,6 +14,7 @@ in which two subagents failed with oversized provider diagnostics:
 Each diagnostic ends with a line naming its byte count, which the preview
 leaves out; a copy holding that line holds the whole original. The prompt
 `retry-cannot-start` adds a worker whose retry fails before a second agent end.
+`full-child-history` fills its live buffer before sending the saved transcript.
 `--resume ID` reopens the conversation as ID; otherwise each process starts a
 new one.
 
@@ -80,6 +81,7 @@ class Peer:
         self.session = session
         self.clock = 100
         self.retry_status = None
+        self.delay_child_history = False
         self.history = [
             message("user", 1, "Start both offline workers."),
             message("assistant", 2, "Both workers failed. Their diagnostics are in their tabs."),
@@ -118,14 +120,38 @@ class Peer:
         for value in (user, reply):
             self.send({"type": "message_start", "message": value})
             self.send({"type": "message_end", "message": value})
-        if user["content"][0]["text"] == "retry-cannot-start" and self.retry_status is None:
+        prompt = user["content"][0]["text"]
+        if prompt in {"retry-cannot-start", "full-child-history"} and self.retry_status is None:
             self.retry_status = "running"
+            self.delay_child_history = prompt == "full-child-history"
             self.send({"type": "subagent_lifecycle", "payload": self.retry_worker()})
         self.send({"type": "agent_end", "isTerminal": True, "messages": [user, reply]})
 
     def retry_worker(self):
         return {"id": RETRY_CHILD, "agent": "task", "description": "Retry worker",
                 "task": RETRY_TASK, "status": self.retry_status}
+
+    def delayed_retry_messages(self, request):
+        text = "Live child output arrived while its earlier transcript was still loading. "
+        text += "The child then reported its final status without starting another retry."
+        earlier = message("user", 10, "Earlier saved child prompt")
+        latest = message("assistant", 11, text)
+        if self.retry_status == "failed":
+            self.answer(request, {"messages": [earlier, latest]})
+            return
+        for index in range(127):
+            partial = message("assistant", 11, text[:index + 1])
+            event = {"type": "message_update", "assistantMessageEvent": {
+                "type": "text_delta", "contentIndex": 0, "partial": partial,
+                "delta": text[index:index + 1],
+            }}
+            self.send({"type": "subagent_event", "payload": {"id": RETRY_CHILD, "event": event}})
+        finished = {"type": "message_end", "message": latest}
+        self.send({"type": "subagent_event", "payload": {"id": RETRY_CHILD, "event": finished}})
+        self.retry_status = "failed"
+        self.send({"type": "subagent_progress", "payload": self.retry_worker()})
+        self.send({"type": "subagent_lifecycle", "payload": self.retry_worker()})
+        self.answer(request, {"messages": [earlier]})
 
     def retry_messages(self, request):
         user = message("user", 10, RETRY_TASK)
@@ -172,7 +198,10 @@ class Peer:
             self.answer(request, {"subagents": children})
         elif kind == "get_subagent_messages":
             if request.get("subagentId") == RETRY_CHILD and self.retry_status is not None:
-                self.retry_messages(request)
+                if self.delay_child_history:
+                    self.delayed_retry_messages(request)
+                else:
+                    self.retry_messages(request)
                 return
             child = CHILDREN.get(request.get("subagentId"))
             if child is None:
