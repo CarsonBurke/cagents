@@ -2275,7 +2275,15 @@ fi
 find "$INSTALL_STAGE/$TOP_LEVEL/share" -type d -exec chmod 0755 {} +
 find "$INSTALL_STAGE/$TOP_LEVEL/share" -type f -exec chmod 0644 {} +
 
+local_source=
 if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
+    # A standby can exit after publishing its selector and retiring the
+    # stage marker. If rollback restores another selection, the archive
+    # receipt permits revalidation without relying on the retired marker.
+    if [ "$NEW_VERSION_LOCAL_RECEIPT" = "$LOCAL_STAGE_ARCHIVE_MARKER" ] \
+        && [ "$PRIVATE_LOCAL_STAGE" -eq 1 ] && ! [ "$PREFIX/current" -ef "$NEW_VERSION_DIR" ]; then
+        local_source=$LOCAL_SOURCE_MARKER
+    fi
     # Re-extract the authenticated archive and repeat desktop normalization.
     # A private marker alone is not evidence that its executable tree survived.
     find "$INSTALL_STAGE/$TOP_LEVEL" -printf '%P\n' > "$DOWNLOAD_DIR/expected-tree"
@@ -2297,27 +2305,28 @@ if [ "$NEW_VERSION_EXISTING" -eq 1 ]; then
     # Pass untrusted existing names as argv, not lines: a newline in an extra
     # name must not split it into two apparently valid archive members.
     find "$NEW_VERSION_DIR" -mindepth 1 -exec sh -c '
-        prepared_root=$1 expected_root=$2 marker=$3 retained=$4 staged=$5 local_archive=$6 appimage_first_install=$7
-        shift 7
+        prepared_root=$1 expected_root=$2 marker=$3 retained=$4 staged=$5
+        local_archive=$6 local_source=$7 appimage_first_install=$8 owner_uid=$(id -u)
+        shift 8
         for actual do
             member=${actual#"$prepared_root/"}
-            { [ "$member" = "$marker" ] || [ "$member" = "$retained" ] || [ "$member" = "$staged" ]; } && continue
-            if [ -n "$local_archive" ]; then
-                case "$member" in
-                    "$local_archive"|.deferred-owner.json) continue ;;
-                esac
-            fi
-            if [ "$appimage_first_install" -eq 1 ] && [ "$member" = .deferred-owner.json ]; then
-                [ -f "$actual" ] && [ ! -L "$actual" ] || exit 1
-                continue
-            fi
+            case "$member" in
+                "$marker"|"$retained"|"$staged"|"$local_archive") continue ;;
+                "$local_source")
+                    [ "$(find "$actual" -maxdepth 0 -type f -uid "$owner_uid" -perm 0600 -links 1 -print)" = "$actual" ] || exit 1
+                    continue ;;
+                .deferred-owner.json)
+                    [ -n "$local_archive" ] || [ "$appimage_first_install" -eq 1 ] || exit 1
+                    [ -f "$actual" ] && [ ! -L "$actual" ] || exit 1
+                    continue ;;
+            esac
             [ -e "$expected_root/$member" ] || exit 1
         done
     ' cagents-prepared-tree "$NEW_VERSION_DIR" "$INSTALL_STAGE/$TOP_LEVEL" \
         "$( [ "$NEW_VERSION_PREPARED" -eq 0 ] || printf '%s' "$PREPARED_MARKER" )" \
         "$( [ "$NEW_VERSION_RETAINED" -eq 0 ] || printf '%s' "$RETAINED_MARKER" )" \
         "$( [ "$NEW_VERSION_LOCAL_STAGE" -eq 0 ] || printf '%s' "$LOCAL_CANDIDATE_MARKER" )" \
-        "$NEW_VERSION_LOCAL_RECEIPT" "$APPIMAGE_FIRST_INSTALL" {} + \
+        "$NEW_VERSION_LOCAL_RECEIPT" "$local_source" "$APPIMAGE_FIRST_INSTALL" {} + \
         || fail 'the prepared candidate contains unexpected entries'
     rm -rf "$INSTALL_STAGE"
 else
@@ -2697,6 +2706,9 @@ if [ "$PRIVATE_LOCAL_STAGE" -eq 1 ]; then
     fi
     write_local_stage_marker "${stage_source##*/}" "$LOCAL_CANDIDATE_MARKER"
     sync -f "$PREFIX/versions" || fail 'could not durably stage the local build'
+    if [ -n "$local_source" ]; then
+        rm -f "$NEW_VERSION_DIR/$local_source" || fail 'could not remove the previous local selection marker'
+    fi
 elif [ "$NEW_VERSION_LOCAL_RECEIPT" = "$LOCAL_FIRST_INSTALL_MARKER" ]; then
     sync -f "$PREFIX/versions" || fail 'could not durably publish the first local installation'
 elif [ "$APPIMAGE_FIRST_INSTALL" -eq 1 ]; then
