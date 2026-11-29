@@ -82,13 +82,16 @@ def hover_observe(driver, session, window_id, x, y, known_frames):
         if not focused():
             return None
         key = frame_key(frame)
-        if key in known_frames:
-            return {'frame_key': key}
-        variety, _ = driver.frame_stats(frame)
-        if variety < driver.PAINTED_MIN_VARIETY:
-            return None
-        runs = driver.ocr_runs(frame)
+        known = key in known_frames
+        if not known:
+            variety, _ = driver.frame_stats(frame)
+            if variety < driver.PAINTED_MIN_VARIETY:
+                return None
+        # AT-SPI can become available while the captured pixels stay the same.
         declared, _ = driver.a11y_runs(session)
+        if known and not declared:
+            return {'frame_key': key} if focused() else None
+        runs = driver.ocr_runs(frame)
         if declared:
             runs = driver.merge_sources(declared, runs)
         if not focused():
