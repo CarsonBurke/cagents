@@ -88,9 +88,26 @@ async fn wait_for_close(host: &SharedHost) {
 
 async fn run(host: &SharedHost, provider: Provider, operation: Operation) -> ProviderStatus {
     let path = probe::refresh_search_path().await;
-    let path = path.as_deref();
-    let mut status = super::provider_status::inspect(provider, path).await;
-    let Some(install) = Install::discover().filter(|_| provider == Provider::Claude) else {
+    let install = (provider == Provider::Claude)
+        .then(Install::discover)
+        .flatten();
+    run_on_path(host, provider, operation, path.as_deref(), install).await
+}
+
+async fn run_on_path(
+    host: &SharedHost,
+    provider: Provider,
+    operation: Operation,
+    path: Option<&OsStr>,
+    install: Option<Install>,
+) -> ProviderStatus {
+    let mut status = if operation.schedules() {
+        // Check the PATH entry before automatic maintenance runs any provider code.
+        ProviderStatus::locate_on_path(provider, path)
+    } else {
+        super::provider_status::inspect(provider, path).await
+    };
+    let Some(install) = install else {
         return finish(
             status,
             (
@@ -453,5 +470,79 @@ async fn periodically(host: &Weak<HostLock>) {
         }
         drop(shared);
         tokio::time::sleep(INTERVAL).await;
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../../tests/support/user_fixture.rs"]
+mod user_fixture;
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{Install, Operation, Provider, ProviderUpdateResult, run_on_path};
+    use crate::account::provider_install::ProviderInstallMethod;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[tokio::test]
+    async fn scheduled_update_does_not_run_a_shadowing_executable() {
+        if !super::user_fixture::enter() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let directory = root
+            .path()
+            .join("lib/node_modules/@anthropic-ai/claude-code/bin");
+        fs::create_dir_all(&directory).unwrap();
+        let program = directory.join("claude");
+        let marker = directory.join("ran");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+: > "${0%/*}/ran"
+test "$*" = --version || exit 1
+printf '3.1.0 (Claude Code)\n'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let install_root = root.path().join("managed-claude");
+        fs::create_dir_all(install_root.join("bin")).unwrap();
+        fs::copy(&program, install_root.join("bin/claude")).unwrap();
+        let search_path = std::env::join_paths([directory, install_root.join("bin")]).unwrap();
+        let path = Some(search_path.as_os_str());
+        let install = || {
+            Some(Install {
+                root: install_root.clone(),
+            })
+        };
+        let host = super::super::service::test_host();
+
+        let scheduled = run_on_path(
+            &host,
+            Provider::Claude,
+            Operation::Scheduled,
+            path,
+            install(),
+        )
+        .await;
+        assert_eq!(scheduled.last_result, Some(ProviderUpdateResult::Skipped));
+        assert_eq!(scheduled.executable.as_deref(), Some(program.as_path()));
+        assert_eq!(scheduled.install_method, ProviderInstallMethod::Unknown);
+        assert_eq!(scheduled.version, None);
+        assert!(!marker.exists());
+        assert!(!install_root.join("bin/ran").exists());
+        assert!(!install_root.join("update.lock").exists());
+
+        let requested =
+            run_on_path(&host, Provider::Claude, Operation::Update, path, install()).await;
+        assert_eq!(requested.last_result, Some(ProviderUpdateResult::Skipped));
+        assert_eq!(
+            requested.install_method,
+            ProviderInstallMethod::Npm {
+                prefix: root.path().canonicalize().unwrap(),
+            }
+        );
+        assert_eq!(requested.version.as_deref(), Some("3.1.0"));
+        assert!(marker.exists());
     }
 }
