@@ -22,7 +22,7 @@ use cosmic::iced::advanced::{
     renderer::{self, Renderer as _},
     widget::{Operation, Tree, operation, tree},
 };
-use cosmic::iced::{Color, Event, Length, Point, Rectangle, Size, Vector, mouse, window};
+use cosmic::iced::{Color, Event, Length, Point, Rectangle, Size, Vector, mouse, touch, window};
 use cosmic::{Element, Renderer, Theme};
 
 use super::hover_reveal::Region;
@@ -36,6 +36,10 @@ const ACTIONS: usize = 2;
 /// room, so the two ends read alike.
 const LEAD: f32 = crate::interaction::OVERFLOW_FADE;
 
+/// How far a focused action's ring is drawn outside its bounds: its border
+/// and then the outline past it.
+const RING_REACH: f32 = crate::design::BORDER_WIDTH * 2.0;
+
 /// What a row is drawn on, for actions laid over its end to paint the same
 /// colour the row shows there.
 #[derive(Clone, Copy)]
@@ -48,9 +52,15 @@ pub struct RowFill {
 
 impl RowFill {
     /// The colour a [`sidebar_button_style`](crate::sidebar::sidebar_button_style)
-    /// row shows over its ground, opaque.
-    pub fn color(self, theme: &Theme, hovered: bool) -> Color {
-        crate::sidebar::opaque_row_fill(theme, (self.ground)(theme), hovered, self.selected)
+    /// row shows over its ground, opaque: at rest, `hovered` by the pointer,
+    /// or `pressed` by it.
+    pub fn color(self, theme: &Theme, hovered: bool, pressed: bool) -> Color {
+        let pointer = match (hovered, pressed) {
+            (false, _) => 0.0,
+            (true, false) => crate::sidebar::HOVERED_ROW_ALPHA,
+            (true, true) => crate::sidebar::PRESSED_ROW_ALPHA,
+        };
+        crate::sidebar::opaque_row_fill(theme, (self.ground)(theme), pointer, self.selected)
     }
 }
 
@@ -127,6 +137,9 @@ struct State {
     /// Whether the actions showed at the last event, which decides whether
     /// their overlays, such as a tooltip, may show.
     revealed: bool,
+    /// Whether the row is held down by a press the actions did not take,
+    /// which the row's button shows in a deeper fill the actions' must match.
+    pressed: bool,
 }
 
 impl<Message> RowEndWidget<'_, Message> {
@@ -157,6 +170,13 @@ impl<Message> RowEndWidget<'_, Message> {
             width: bounds.x + bounds.width - (start - LEAD),
             height: bottom - top,
         }
+    }
+
+    /// Where the shown actions draw: what they [`cover`](Self::cover), and
+    /// around it as far as a focused action's ring reaches past its bounds,
+    /// within what is visible.
+    fn layer(&self, layout: Layout<'_>, viewport: &Rectangle) -> Option<Rectangle> {
+        self.cover(layout).expand(RING_REACH).intersection(viewport)
     }
 
     /// The cursor the title and the marks see: none over what the shown
@@ -226,15 +246,20 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
             &layout::Limits::with_compression(Size::ZERO, Size::new(room, max.height), compression),
         );
         let natural = title.size().width.min(room) + gap + marks_width;
-        let width = if max.width.is_finite() {
-            max.width.max(natural)
-        } else {
-            natural
-        };
         // The actions show over the row rather than in it, so its height is
         // the title's and the marks': revealing them grows nothing.
         let height = title.size().height.max(marks.size().height);
-        let size = limits.resolve(Length::Fill, Length::Shrink, Size::new(width, height));
+        // The row fills what it is given, unless it is asked to shrink or
+        // given no end, when it is as wide as what it shows.
+        let size = limits.resolve(Length::Fill, Length::Shrink, Size::new(natural, height));
+        let size = Size {
+            width: if size.width.is_finite() {
+                size.width
+            } else {
+                natural
+            },
+            ..size
+        };
         let actions = actions.as_widget_mut().layout(
             actions_tree,
             renderer,
@@ -327,6 +352,7 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
                 viewport,
             );
             if shell.is_event_captured() {
+                track_press(tree.state.downcast_mut(), event, false);
                 return;
             }
         }
@@ -343,6 +369,12 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
                 shell,
                 viewport,
             );
+        }
+        if let Some((region, _)) = &self.reveal {
+            // A press over the row that nothing in it takes presses the
+            // row's button, which the region spans.
+            let row = !shell.is_event_captured() && region.hovered();
+            track_press(tree.state.downcast_mut(), event, row);
         }
     }
 
@@ -417,14 +449,16 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
             );
             return;
         };
-        let cover = self.cover(layout);
-        let Some(clip) = cover.intersection(viewport) else {
+        let Some(clip) = self.layer(layout, viewport) else {
             return;
         };
+        let cover = self.cover(layout);
         // A layer of its own draws the fill over the title's text, which a
-        // quad in the title's layer would go beneath.
+        // quad in the title's layer would go beneath. Actions shown only for
+        // keyboard focus are on the row's resting fill.
+        let pressed = tree.state.downcast_ref::<State>().pressed;
         renderer.with_layer(clip, |renderer| {
-            let color = fill.color(theme, region.hovered());
+            let color = fill.color(theme, region.hovered(), pressed);
             let lead = Rectangle {
                 width: LEAD,
                 ..cover
@@ -462,22 +496,35 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         let revealed = self.reveal.is_some() && tree.state.downcast_ref::<State>().revealed;
-        let shown = if revealed { ACTIONS } else { MARKS };
-        let layouts: Vec<Layout<'b>> = (0..3).map(|index| nth(layout, index)).collect();
-        let overlays: Vec<_> = self
-            .children
-            .iter_mut()
-            .zip(tree.children.iter_mut())
-            .zip(layouts)
-            .enumerate()
-            .filter(|(index, _)| *index == TITLE || *index == shown)
-            .filter_map(|(_, ((child, tree), layout))| {
-                child
-                    .as_widget_mut()
-                    .overlay(tree, layout, renderer, viewport, translation)
-            })
-            .collect();
-        (!overlays.is_empty()).then(|| overlay::Group::with_children(overlays).overlay())
+        let [title, marks, actions] = &mut self.children;
+        let [title_tree, marks_tree, actions_tree] = &mut tree.children[..] else {
+            unreachable!("three children");
+        };
+        let (end, end_tree, end_at) = if revealed {
+            (actions, actions_tree, ACTIONS)
+        } else {
+            (marks, marks_tree, MARKS)
+        };
+        let title = title.as_widget_mut().overlay(
+            title_tree,
+            nth(layout, TITLE),
+            renderer,
+            viewport,
+            translation,
+        );
+        let end = end.as_widget_mut().overlay(
+            end_tree,
+            nth(layout, end_at),
+            renderer,
+            viewport,
+            translation,
+        );
+        match (title, end) {
+            (Some(title), Some(end)) => {
+                Some(overlay::Group::with_children(vec![title, end]).overlay())
+            }
+            (title, end) => title.or(end),
+        }
     }
 
     fn a11y_nodes(
@@ -505,6 +552,22 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
                 .collect::<Vec<_>>()
                 .into_iter(),
         )
+    }
+}
+
+/// Whether the row stays pressed after `event`: a press holds it when it
+/// reached the `row`, and lifting or leaving lets it go, as its button does.
+fn track_press(state: &mut State, event: &Event, row: bool) {
+    match event {
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        | Event::Touch(touch::Event::FingerPressed { .. }) => state.pressed = row,
+        Event::Mouse(
+            mouse::Event::ButtonReleased(mouse::Button::Left) | mouse::Event::CursorLeft,
+        )
+        | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
+            state.pressed = false;
+        }
+        _ => {}
     }
 }
 
@@ -596,6 +659,105 @@ mod tests {
             assert_eq!(actions.width, 60.0);
             assert_eq!(actions.y, -6.0, "centred on the row, over its edges");
         }
+    }
+
+    /// A row asked to shrink, or given no end, is as wide as what it shows
+    /// rather than all it could have.
+    #[test]
+    fn a_shrinking_row_is_as_wide_as_its_content() {
+        let renderer = super::super::accessibility_probe::headless_renderer();
+        for limits in [
+            layout::Limits::with_compression(
+                Size::ZERO,
+                Size::new(WIDTH, 40.0),
+                Size::new(true, false),
+            ),
+            layout::Limits::new(Size::ZERO, Size::new(f32::INFINITY, 40.0)),
+        ] {
+            let mut element: Element<'_, ()> = row_end(fixed(50.0, 16.0), Some(fixed(20.0, 12.0)))
+                .gap(GAP)
+                .into();
+            let mut tree = Tree::new(&element);
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let layout = Layout::new(&node);
+            assert_eq!(node.size().width, 50.0 + GAP + 20.0);
+            let marks = nth(layout, MARKS).bounds();
+            assert_eq!(marks.x + marks.width, node.size().width);
+        }
+    }
+
+    /// Shown actions draw in a layer clipped around what they cover, which
+    /// must leave room for a focused action's ring outside its bounds: at
+    /// the row's end, and above and below actions taller than the title.
+    #[test]
+    fn a_focused_actions_ring_is_drawn_whole() {
+        let region = Region::new();
+        let mut widget = RowEndWidget {
+            children: [title(), fixed(20.0, 12.0), fixed(60.0, 28.0)],
+            gap: GAP,
+            reveal: Some((region, fill())),
+        };
+        let renderer = super::super::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(&widget as &dyn Widget<(), Theme, Renderer>);
+        let node = widget.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(WIDTH, 40.0)),
+        );
+        let layout = Layout::new(&node);
+        let viewport = Rectangle::new(Point::new(-100.0, -100.0), Size::new(1000.0, 1000.0));
+        let actions = nth(layout, ACTIONS).bounds();
+        let layer = widget.layer(layout, &viewport).expect("visible");
+        let ring = actions.expand(crate::design::BORDER_WIDTH * 2.0);
+        assert_eq!(layer.intersection(&ring), Some(ring));
+        // Within what is visible, still.
+        let visible = Rectangle::new(Point::ORIGIN, Size::new(WIDTH, 16.0));
+        assert_eq!(
+            widget
+                .layer(layout, &visible)
+                .map(|layer| visible.intersection(&layer) == Some(layer)),
+            Some(true)
+        );
+    }
+
+    /// The actions' fill deepens with the row's: hovered over resting, and
+    /// pressed over hovered, the press held only while it was the row's.
+    #[test]
+    fn the_actions_fill_follows_a_press_on_the_row() {
+        let theme = Theme::dark();
+        let fill = RowFill {
+            ground: |_| Color::BLACK,
+            selected: true,
+        };
+        let luma = |color: Color| color.r + color.g + color.b;
+        let [rest, hovered, pressed] = [(false, false), (true, false), (true, true)]
+            .map(|(hovered, pressed)| luma(fill.color(&theme, hovered, pressed)));
+        assert!(
+            rest < hovered && hovered < pressed,
+            "{rest} {hovered} {pressed}"
+        );
+        assert_eq!(
+            fill.color(&theme, false, true),
+            fill.color(&theme, false, false)
+        );
+
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let mut state = State::default();
+        track_press(&mut state, &press, true);
+        assert!(state.pressed);
+        track_press(
+            &mut state,
+            &Event::Mouse(mouse::Event::CursorEntered),
+            false,
+        );
+        assert!(state.pressed, "only a press, lift or leave changes it");
+        track_press(&mut state, &release, false);
+        assert!(!state.pressed);
+        track_press(&mut state, &press, false);
+        assert!(!state.pressed, "a press an action took is not the row's");
     }
 
     /// While actions show, the pointer over them is theirs: the title

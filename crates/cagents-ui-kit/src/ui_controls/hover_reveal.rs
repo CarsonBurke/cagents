@@ -38,7 +38,8 @@ impl Region {
     }
 }
 
-/// `content`, whose bounds reveal the [`reveal`]s built with `region`.
+/// `content`, whose bounds reveal the actions of the [`row_end`](super::row_end)s
+/// built with `region`.
 pub fn region<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     region: &Region,

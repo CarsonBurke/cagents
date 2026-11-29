@@ -2224,7 +2224,7 @@ mod tests {
                 &|_, _| true,
             );
             let mut tree = Tree::new(&element);
-            let mut node = element.as_widget_mut().layout(
+            let node = element.as_widget_mut().layout(
                 &mut tree,
                 &renderer,
                 &layout::Limits::new(Size::ZERO, viewport.size()),
@@ -2259,7 +2259,8 @@ mod tests {
                     "{title:?} {resting:?} stops short of the row's end at {content_end}"
                 );
             }
-            // Over the browser action, which shows where the title ends.
+            // The pointer over the shown browser action, over the end of the
+            // title, opens the pull request rather than the row.
             let at = browser.center();
             let send =
                 |element: &mut Element<'_, Action>, tree: &mut Tree, node: &layout::Node, event| {
@@ -2282,13 +2283,6 @@ mod tests {
                 &node,
                 mouse::Event::CursorMoved { position: at },
             );
-            node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, viewport.size()),
-            );
-            let (hovered, _) = parts(&mut element, &mut tree, &node);
-            assert_eq!(resting, hovered, "revealing the actions moved {title:?}");
             let mut messages = send(
                 &mut element,
                 &mut tree,

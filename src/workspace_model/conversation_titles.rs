@@ -233,54 +233,136 @@ fn without_image_placeholders(text: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// A Markdown link, such as the `[$solve-task](/home/me/.codex/skills/…)`
-/// Codex writes for a skill mention, reads as its text. An image reads as
-/// its alternative text. Anything that only resembles a link, such as a
-/// bracket with no target after it, stays as written.
+/// Codex writes for a skill mention, reads as its text, as does a link in
+/// another link's text. An image reads as its alternative text. Anything
+/// that only resembles a link stays as written: a bracket with no target
+/// after it, an escaped bracket, or a link quoted in a code span.
+///
+/// One pass over the text, whatever it holds: titles are read from prompts
+/// as they arrive, and a pasted log of brackets must cost no more than prose.
 fn without_markdown_links(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains("](") {
         return std::borrow::Cow::Borrowed(text);
     }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find('[') {
-        let Some((label, after)) = link(&rest[open..]) else {
-            out.push_str(&rest[..=open]);
-            rest = &rest[open + 1..];
-            continue;
-        };
-        let lead = &rest[..open];
-        out.push_str(lead.strip_suffix('!').unwrap_or(lead));
-        out.push_str(label);
-        rest = after;
-    }
-    out.push_str(rest);
-    std::borrow::Cow::Owned(out)
-}
-
-/// The text of the `[text](target)` link `text` starts with, and what
-/// follows it. The text and the target may hold balanced brackets and
-/// parentheses, as paths do; a link with no target is not one.
-fn link(text: &str) -> Option<(&str, &str)> {
-    let close = 1 + closing(&text[1..], '[', ']')?;
-    let target = text[close + 1..].strip_prefix('(')?;
-    let end = closing(target, '(', ')')?;
-    (!target[..end].trim().is_empty()).then(|| (&text[1..close], &target[end + 1..]))
-}
-
-/// Where `close` ends what an `open` before `text` began, past nested pairs.
-fn closing(text: &str, open: char, close: char) -> Option<usize> {
-    let mut depth = 0usize;
-    for (index, c) in text.char_indices() {
-        if c == open {
-            depth += 1;
-        } else if c == close {
-            if depth == 0 {
-                return Some(index);
+    let bytes = text.as_bytes();
+    let parens = matching_parens(bytes);
+    let spans = code_spans(bytes);
+    // What is kept, and the spans of it that open links found later, which
+    // are left out once every link is known.
+    let mut kept = Vec::with_capacity(bytes.len());
+    let mut openers: Vec<usize> = Vec::new();
+    let mut cuts: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let next = match bytes[index] {
+            b'\\' if index + 1 < bytes.len() => index + 2,
+            b'`' => spans[index].unwrap_or(index + 1),
+            b'[' => {
+                let image = index > 0 && bytes[index - 1] == b'!' && !escaped(bytes, index - 1);
+                openers.push(kept.len() - usize::from(image));
+                index + 1
             }
-            depth -= 1;
+            b']' => {
+                let target = (index + 1 < bytes.len() && bytes[index + 1] == b'(')
+                    .then(|| parens[index + 1])
+                    .flatten()
+                    .filter(|&end| !text[index + 2..end].trim().is_empty());
+                match (openers.pop(), target) {
+                    (Some(opener), Some(end)) => {
+                        let start = opener + usize::from(kept[opener] == b'!');
+                        cuts.push(opener..start + 1);
+                        index = end + 1;
+                        continue;
+                    }
+                    _ => index + 1,
+                }
+            }
+            _ => index + 1,
+        };
+        kept.extend_from_slice(&bytes[index..next]);
+        index = next;
+    }
+    cuts.sort_unstable_by_key(|cut| cut.start);
+    let mut out = Vec::with_capacity(kept.len());
+    let mut from = 0;
+    for cut in cuts {
+        out.extend_from_slice(&kept[from..cut.start]);
+        from = cut.end;
+    }
+    out.extend_from_slice(&kept[from..]);
+    // Only whole ASCII brackets and exclamation marks were cut.
+    std::borrow::Cow::Owned(String::from_utf8(out).expect("cut at ASCII"))
+}
+
+/// Whether the byte at `index` follows an unescaped backslash.
+fn escaped(bytes: &[u8], index: usize) -> bool {
+    bytes[..index]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+/// For each `(`, the index of the `)` that closes it past nested pairs, as
+/// a path or a URL holds them.
+fn matching_parens(bytes: &[u8]) -> Vec<Option<usize>> {
+    let mut matches = vec![None; bytes.len()];
+    let mut open = Vec::new();
+    for (index, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' => open.push(index),
+            b')' => {
+                if let Some(start) = open.pop() {
+                    matches[start] = Some(index);
+                }
+            }
+            _ => {}
         }
     }
-    None
+    matches
+}
+
+/// For each run of backticks that opens a code span, the index just past
+/// the run of as many that closes it.
+fn code_spans(bytes: &[u8]) -> Vec<Option<usize>> {
+    let mut runs = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'`' {
+            let start = index;
+            while index < bytes.len() && bytes[index] == b'`' {
+                index += 1;
+            }
+            runs.push((start, index));
+        } else {
+            index += 1;
+        }
+    }
+    let mut spans = vec![None; bytes.len()];
+    // Walking back, the nearest later run of each length closes a run.
+    let mut later = std::collections::HashMap::new();
+    for &(start, end) in runs.iter().rev() {
+        let length = end - start;
+        spans[start] = later.insert(length, end);
+    }
+    // A run that closes one span cannot open the next.
+    let mut index = 0;
+    while index < bytes.len() {
+        match spans[index] {
+            Some(close) => {
+                let mut cleared = index + 1;
+                while cleared < close {
+                    spans[cleared] = None;
+                    cleared += 1;
+                }
+                index = close;
+            }
+            None => index += 1,
+        }
+    }
+    spans
 }
 
 #[cfg(feature = "host")]
@@ -413,6 +495,26 @@ mod tests {
             without_markdown_links("Compare [a](b) with [c]()"),
             "Compare a with [c]()"
         );
+        // A link in another's text reads as text too.
+        assert_eq!(
+            without_markdown_links("See [the [notes](n.md) here](i.md)"),
+            "See the notes here"
+        );
+        // Escaped brackets and quoted links stay as written.
+        assert_eq!(
+            without_markdown_links(r"Keep \[a](b), `[c](d)` and ``e`[f](g)``"),
+            r"Keep \[a](b), `[c](d)` and ``e`[f](g)``"
+        );
+        assert_eq!(without_markdown_links("`x [a](b)"), "`x a");
+    }
+
+    /// Text full of what never closes into a link stays as written.
+    #[test]
+    fn unclosed_links_stay_as_written() {
+        for unit in ["[", "[a](", "](", "(", "`", "![x]"] {
+            let text = format!("{}](", unit.repeat(64));
+            assert_eq!(without_markdown_links(&text), text);
+        }
     }
 
     #[test]

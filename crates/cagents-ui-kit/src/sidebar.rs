@@ -9783,7 +9783,7 @@ fn quick_delete_width(covers: f32) -> f32 {
 fn hovered_row_end(selected: bool, width: f32, lead: f32) -> theme::Container<'static> {
     theme::Container::custom(move |theme| {
         let ground: cosmic::iced::Color = theme.cosmic().primary(false).base.into();
-        let fill = opaque_row_fill(theme, ground, true, selected);
+        let fill = opaque_row_fill(theme, ground, HOVERED_ROW_ALPHA, selected);
         let radius = theme.cosmic().corner_radii.radius_s;
         let opaque = (lead / width).clamp(0.0, 1.0);
         cosmic::iced::widget::container::Style {
@@ -9810,16 +9810,16 @@ fn hovered_row_end(selected: bool, width: f32, lead: f32) -> theme::Container<'s
 
 /// The fill a row in [`sidebar_button_style`] shows over `ground`, made
 /// opaque: what a control laid over the row's end paints so the row runs
-/// on beneath it unseen.
+/// on beneath it unseen. `pointer` is how much the pointer deepens it:
+/// nothing, [`HOVERED_ROW_ALPHA`] or [`PRESSED_ROW_ALPHA`].
 pub fn opaque_row_fill(
     theme: &cosmic::Theme,
     ground: cosmic::iced::Color,
-    hovered: bool,
+    pointer: f32,
     selected: bool,
 ) -> cosmic::iced::Color {
     let ink: cosmic::iced::Color = theme.current_container().on.into();
-    let alpha = if hovered { HOVERED_ROW_ALPHA } else { 0.0 }
-        + if selected { SELECTED_ROW_ALPHA } else { 0.0 };
+    let alpha = pointer + if selected { SELECTED_ROW_ALPHA } else { 0.0 };
     design::mix(ground, ink, alpha)
 }
 
@@ -13931,7 +13931,9 @@ pub fn navigation_row_style(selected: bool) -> theme::Button {
 /// How strongly a selected navigation row is tinted with the text color.
 pub const SELECTED_ROW_ALPHA: f32 = 0.10;
 /// How much more strongly a hovered sidebar row is.
-const HOVERED_ROW_ALPHA: f32 = 0.06;
+pub(crate) const HOVERED_ROW_ALPHA: f32 = 0.06;
+/// How much more strongly a sidebar row held down by the pointer is.
+pub(crate) const PRESSED_ROW_ALPHA: f32 = 0.10;
 
 /// Inset navigation fills use the theme radius; project labels remain plain on hover.
 fn row_button_style<const HOVER: bool>(selected: bool) -> theme::Button {
@@ -13988,7 +13990,7 @@ fn row_button_style<const HOVER: bool>(selected: bool) -> theme::Button {
                     theme,
                     focused,
                     SELECTED,
-                    if HOVER { 0.1 } else { 0.0 },
+                    if HOVER { PRESSED_ROW_ALPHA } else { 0.0 },
                     false,
                 )
             }),
