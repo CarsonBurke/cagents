@@ -637,6 +637,15 @@ mod tests {
             return;
         }
 
+        // Another harness thread can fork while the candidate copy is open for
+        // writing and keep it busy even after our thread closes the descriptor.
+        if crate::test_fixture::isolated_case::isolated_fixture_case(concat!(
+            module_path!(),
+            "::refused_start_transport_keeps_current"
+        )) {
+            return;
+        }
+
         let fixture = tempfile::tempdir_in("/var/tmp").unwrap();
         let prefix = fixture.path().join("install");
         let candidate = prefix.join("versions/new/bin");
