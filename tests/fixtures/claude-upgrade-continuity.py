@@ -17,7 +17,7 @@ for _fixture_parent in Path(__file__).resolve().parents:
     if (_fixture_parent / "scripts/fixture_home.py").is_file():
         sys.path.insert(0, str(_fixture_parent / "scripts"))
         break
-from fixture_home import require_fixture_home
+from fixture_home import atomic_fixture_write, require_fixture_home
 
 require_fixture_home("CLAUDE_CONFIG_DIR")
 import json, os, pathlib, sys, time, uuid, stat
@@ -138,4 +138,6 @@ for line in sys.stdin:
                     time.sleep(0.02)
             time.sleep(0.04)
         send({'type':'result','uuid':str(uuid.uuid5(uuid.UUID(session), 'final')),'subtype':'success','is_error':False,'session_id':session,'usage':{'input_tokens':7,'output_tokens':40}})
-        (root/'provider-done').write_text('done')
+        # The admission fixture can close this provider as soon as the marker appears.
+        with atomic_fixture_write("CLAUDE_CONFIG_DIR", root / "provider-done") as receipt:
+            receipt.write("done")
