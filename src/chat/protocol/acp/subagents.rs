@@ -13,14 +13,15 @@
 //! they were started. A child is therefore matched to a call only on
 //! evidence: the one call of the turn not yet matched, or the one whose
 //! prompt names what the child asks to do. A child that cannot be matched
-//! is provisionally listed under its own session ID. If matching another
-//! child leaves one possible pair, the entries merge when the turn ends.
+//! is provisionally listed under its own session ID. The entries merge
+//! at turn end if later steps identify the invocation, or if matching
+//! other children leaves one possible pair.
 use super::tool_item;
 use super::tools::{self, Calls};
 use crate::chat::{Event, ToolStatus};
 use crate::notifications::Kind;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// The child sessions whose steps are kept, as the parent keeps its calls.
 pub(super) const MAX_CHILDREN: usize = 16;
@@ -66,25 +67,22 @@ struct Child {
     calls: Calls,
 }
 
-#[derive(Default)]
-enum UnmatchedChildren {
-    #[default]
-    None,
-    One {
-        id: String,
-        candidates: Vec<String>,
-    },
-    /// More than one child to place, or a call forgotten at the retention limit.
-    Ambiguous,
+struct Invocation {
+    id: String,
+    prompt: String,
+    /// When the call began, within this turn.
+    sequence: usize,
 }
 
-impl UnmatchedChildren {
-    fn could_belong_to(&self, invocation: &str) -> bool {
-        match self {
-            Self::None => false,
-            Self::One { candidates, .. } => candidates.iter().any(|id| id == invocation),
-            Self::Ambiguous => true,
-        }
+struct ProvisionalChild {
+    id: String,
+    /// Only calls already begun at the first child step can have started it.
+    invocation_cutoff: usize,
+}
+
+impl ProvisionalChild {
+    fn eligible(&self, call: &Invocation) -> bool {
+        call.sequence < self.invocation_cutoff
     }
 }
 
@@ -92,8 +90,11 @@ impl UnmatchedChildren {
 pub(super) struct Subagents {
     /// Subagents started this turn that no child has been matched to, with
     /// their prompts, in the order they were started.
-    unmatched: Vec<(String, String)>,
-    unmatched_children: UnmatchedChildren,
+    unmatched: Vec<Invocation>,
+    provisional: Vec<ProvisionalChild>,
+    next_invocation: usize,
+    /// The retention limit has hidden a potential match or competing child.
+    incomplete: bool,
     /// The subagents of this turn, which end with it.
     live: Vec<String>,
     /// This turn's calls still pending, such as one awaiting the reader's
@@ -190,10 +191,14 @@ impl Subagents {
         if self.unmatched.len() == MAX_INVOCATIONS {
             self.unmatched.remove(0);
             // Retention dropping a call is no evidence of who started a child.
-            self.unmatched_children = UnmatchedChildren::Ambiguous;
+            self.incomplete = true;
         }
-        self.unmatched
-            .push((listing.subagent.clone(), listing.prompt.clone()));
+        self.unmatched.push(Invocation {
+            id: listing.subagent.clone(),
+            prompt: listing.prompt.clone(),
+            sequence: self.next_invocation,
+        });
+        self.next_invocation += 1;
         self.keep_live(listing.subagent.clone());
         listing.event(ToolStatus::Running)
     }
@@ -260,19 +265,21 @@ impl Subagents {
                 });
                 if live {
                     self.keep_live(child.clone());
-                    self.unmatched_children = match self.unmatched_children {
-                        UnmatchedChildren::None => UnmatchedChildren::One {
+                    if self.provisional.len() == MAX_CHILDREN {
+                        self.incomplete = true;
+                    } else {
+                        self.provisional.push(ProvisionalChild {
                             id: child.clone(),
-                            candidates: self.unmatched.iter().map(|(id, _)| id.clone()).collect(),
-                        },
-                        _ => UnmatchedChildren::Ambiguous,
-                    };
+                            invocation_cutoff: self.next_invocation,
+                        });
+                    }
                 }
             }
             if self.order.len() == MAX_CHILDREN
                 && let Some(oldest) = self.order.pop_front()
                 && let Some(gone) = self.children.remove(&oldest)
             {
+                self.incomplete |= self.provisional.iter().any(|child| child.id == oldest);
                 if self.evicted.len() == MAX_INVOCATIONS {
                     self.evicted.pop_front();
                 }
@@ -299,57 +306,113 @@ impl Subagents {
 
     /// The call that started this child, when the evidence names one.
     fn matched(&mut self, update: &Value) -> Option<String> {
+        if self.incomplete {
+            return None;
+        }
         let index = match self.unmatched.as_slice() {
             [] => None,
-            [(id, _)] if !self.unmatched_children.could_belong_to(id) => Some(0),
+            [call] if !self.provisional.iter().any(|child| child.eligible(call)) => Some(0),
             _ => {
-                let evidence: Vec<_> = tools::evidence(update)
-                    .into_iter()
-                    .filter(|text| text.len() >= MIN_EVIDENCE)
-                    .collect();
+                let evidence = tools::evidence(update);
                 let mut named = self
                     .unmatched
                     .iter()
                     .enumerate()
-                    .filter(|(_, (_, prompt))| {
-                        evidence.iter().any(|text| prompt.contains(text.as_str()))
-                    });
+                    .filter(|(_, call)| evidence.iter().any(|text| names(&call.prompt, text)));
                 match (named.next(), named.next()) {
-                    (Some((index, _)), None) => Some(index),
+                    (Some((index, call)), None)
+                        if !self.provisional.iter().any(|child| {
+                            child.eligible(call)
+                                && self.evidence(child).is_none_or(|mut evidence| {
+                                    evidence.any(|text| names(&call.prompt, &text))
+                                })
+                        }) =>
+                    {
+                        Some(index)
+                    }
                     _ => None,
                 }
             }
         };
-        index.map(|index| self.unmatched.remove(index).0)
+        index.map(|index| self.unmatched.remove(index).id)
     }
 
-    /// A single child and call left at the end of this turn can be paired
-    /// if the call was a candidate when the child first appeared. Waiting
-    /// until settlement keeps more calls from invalidating that inference.
-    fn reconcile(&mut self) -> Option<Event> {
-        let UnmatchedChildren::One { id, candidates } =
-            std::mem::take(&mut self.unmatched_children)
-        else {
-            return None;
-        };
-        let [(target, _)] = self.unmatched.as_slice() else {
-            return None;
-        };
-        if !candidates.contains(target) {
-            return None;
+    fn evidence(&self, child: &ProvisionalChild) -> Option<impl Iterator<Item = String> + '_> {
+        self.children.get(&child.id)?.calls.evidence()
+    }
+
+    /// Waiting until settlement keeps the child's live approval identity
+    /// stable and gives other provisional children time to report evidence.
+    fn reconcile(&mut self, events: &mut Vec<Event>) {
+        if self.incomplete {
+            return;
         }
-        if let Some(child) = self.children.get_mut(&id) {
-            child.subagent.clone_from(target);
-        } else if let Some((_, subagent)) = self.evicted.iter_mut().find(|(child, _)| *child == id)
+        let provisional = std::mem::take(&mut self.provisional);
+        let mut candidates = Vec::with_capacity(provisional.len());
+        let mut mentions = HashMap::<usize, usize>::new();
+        for child in provisional {
+            if !self.unmatched.iter().any(|call| child.eligible(call)) {
+                continue;
+            }
+            let Some(evidence) = self.evidence(&child) else {
+                return;
+            };
+            let mut named = HashSet::new();
+            for text in evidence {
+                for call in &self.unmatched {
+                    if child.eligible(call) && names(&call.prompt, &text) {
+                        named.insert(call.sequence);
+                    }
+                }
+            }
+            for sequence in &named {
+                *mentions.entry(*sequence).or_default() += 1;
+            }
+            candidates.push((child, named));
+        }
+        candidates.retain(|(child, named)| {
+            let Some(sequence) = named
+                .iter()
+                .next()
+                .filter(|sequence| named.len() == 1 && mentions[sequence] == 1)
+            else {
+                return true;
+            };
+            let Some(index) = self
+                .unmatched
+                .iter()
+                .position(|call| call.sequence == *sequence)
+            else {
+                return true;
+            };
+            let Some(event) = self.merge_child(&child.id, index) else {
+                return true;
+            };
+            events.push(event);
+            false
+        });
+
+        if let [(child, named)] = candidates.as_slice()
+            && named.is_empty()
         {
-            subagent.clone_from(target);
-        } else {
-            return None;
+            let mut eligible = self
+                .unmatched
+                .iter()
+                .enumerate()
+                .filter(|(_, call)| child.eligible(call));
+            if let (Some((index, _)), None) = (eligible.next(), eligible.next()) {
+                events.extend(self.merge_child(&child.id, index));
+            }
         }
-        self.live.retain(|live| *live != id);
+    }
+
+    fn merge_child(&mut self, id: &str, index: usize) -> Option<Event> {
+        let target = &self.unmatched[index].id;
+        self.children.get_mut(id)?.subagent.clone_from(target);
+        self.live.retain(|live| live.as_str() != id);
         Some(Event::SubagentMerged {
-            from: id,
-            into: target.clone(),
+            from: id.to_owned(),
+            into: self.unmatched.remove(index).id,
         })
     }
 
@@ -389,7 +452,7 @@ impl Subagents {
     /// says why. Whatever they still ran stopped with the turn.
     pub fn settle(&mut self, outcome: Kind) -> Vec<Event> {
         let mut events = Vec::new();
-        events.extend(self.reconcile());
+        self.reconcile(&mut events);
         for child in self.children.values_mut() {
             for (item, content) in child.calls.stop_running() {
                 events.push(Event::SubagentItem {
@@ -416,6 +479,9 @@ impl Subagents {
             });
         }
         self.unmatched.clear();
+        self.provisional.clear();
+        self.next_invocation = 0;
+        self.incomplete = false;
         self.held.clear();
         events
     }
@@ -429,8 +495,7 @@ impl Subagents {
         }
         let index = self.live.iter().position(|live| *live == subagent)?;
         self.live.remove(index);
-        self.unmatched
-            .retain(|(unmatched, _)| *unmatched != subagent);
+        self.unmatched.retain(|call| call.id != subagent);
         Some(Event::Subagent {
             id: subagent,
             kind: String::new(),
@@ -452,6 +517,10 @@ impl Subagents {
     pub fn working(&self) -> bool {
         !self.live.is_empty()
     }
+}
+
+fn names(prompt: &str, text: &str) -> bool {
+    text.len() >= MIN_EVIDENCE && prompt.contains(text)
 }
 
 /// The ID the subagent the call `id` started is listed under: the ID of the

@@ -748,7 +748,8 @@ class Agent:
         elif "background" in words:
             stop = self.background(session)
         elif "subagent" in words:
-            stop = self.subagent(session, parallel="parallel" in words)
+            stop = self.subagent(session, parallel="parallel" in words,
+                                 late_identity="late" in words)
         elif "garbage" in words:
             self.say(session, "Before the stray line. ")
             noise("fake-acp-agent: a diagnostic line that is not JSON")
@@ -983,22 +984,23 @@ class Agent:
         self.say(session, "The build finished.")
         return "end_turn"
 
-    def subagent(self, session, parallel):
+    def subagent(self, session, parallel, late_identity):
         """Antigravity 1.5.17 completes the invocation when the child starts.
         Only steps needing approval reach the parent, with a child session
         prefix on the tool call ID. Loading replays only the invocations."""
-        if parallel:
+        if parallel or late_identity:
             self.invoke_subagent(session, "Diff Reviewer", "Review the changes and report.")
         self.invoke_subagent(session, "Release Checker",
                              "Run `make check` in the project and report whether it passes.")
-        self.say(session, "I asked two subagents to work." if parallel else
+        self.say(session, "I asked two subagents to work." if parallel or late_identity else
                  "I asked a subagent to run the checks. Waiting for its report.")
         self.usage(session)
         if parallel:
             review = self.subagent_command(session, "git diff --stat", "Three files changed.\n")
             if review == "cancelled":
                 return review
-        checks = self.subagent_command(session, "make check", "All 214 checks passed.\n")
+        checks = self.subagent_command(session, "make check", "All 214 checks passed.\n",
+                                       sparse=late_identity)
         if checks == "cancelled":
             return checks
         if checks == "allowed":
@@ -1017,13 +1019,17 @@ class Agent:
                        record=False)
         session.update({"sessionUpdate": "tool_call", **invoke, "status": "completed"})
 
-    def subagent_command(self, session, line, output):
+    def subagent_command(self, session, line, output, sparse=False):
         command = {"toolCallId": f"{uuid.uuid4()}:call_{str(uuid.uuid4().int)[:19]}",
                    "name": "run_command", "kind": "execute", "title": line,
                    "rawInput": {"CommandLine": line, "Cwd": session.cwd,
                                 "WaitMsBeforeAsync": 5000}}
-        session.update({"sessionUpdate": "tool_call", **command, "status": "pending"},
-                       record=False)
+        if sparse:
+            session.update({"sessionUpdate": "tool_call_update", "toolCallId": command["toolCallId"],
+                            "status": "pending"}, record=False)
+        else:
+            session.update({"sessionUpdate": "tool_call", **command, "status": "pending"},
+                           record=False)
         asked = self.call("session/request_permission", {
             "sessionId": session.id,
             "toolCall": {"sessionUpdate": "tool_call", **command, "status": "pending"},
