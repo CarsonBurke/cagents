@@ -41,14 +41,30 @@ def _directory(path, *, parents_checked=False):
     return True
 
 
-def _entries(path, *, parents_checked=False):
-    if not _directory(path, parents_checked=parents_checked):
-        return ()
-    entries = tuple(sorted(path.iterdir()))
+def _entry_modes(path, *, parents_checked=False, skip_unsafe=False):
+    try:
+        if not _directory(path, parents_checked=parents_checked):
+            return
+        entries = sorted(path.iterdir())
+    except (OSError, ValueError):
+        if skip_unsafe:
+            return
+        raise
     for entry in entries:
-        if stat.S_ISLNK(entry.lstat().st_mode):
+        try:
+            mode = entry.lstat().st_mode
+        except OSError:
+            if skip_unsafe:
+                continue
+            raise
+        if not stat.S_ISLNK(mode):
+            yield entry, mode
+        elif not skip_unsafe:
             raise ValueError(f"symlink in build inventory: {entry}")
-    return entries
+
+
+def _entries(path, *, parents_checked=False):
+    return tuple(entry for entry, _ in _entry_modes(path, parents_checked=parents_checked))
 
 
 def _files(path, suffix):
@@ -91,22 +107,23 @@ def _has_unit_directories(profile):
     return False
 
 
-def _profile_paths(build):
-    for first in _entries(build):
-        if first.name.startswith(".") or not stat.S_ISDIR(first.lstat().st_mode):
+def _profile_paths(build, *, skip_unsafe=False):
+    for first, mode in _entry_modes(build, skip_unsafe=skip_unsafe):
+        if first.name.startswith(".") or not stat.S_ISDIR(mode):
             continue
-        entries = _entries(first, parents_checked=True)
-        has_markers = PROFILE_MARKERS.intersection(entry.name for entry in entries)
+        entries = tuple(_entry_modes(first, parents_checked=True, skip_unsafe=skip_unsafe))
+        has_markers = PROFILE_MARKERS.intersection(entry.name for entry, _ in entries)
         if first.name in CARGO_AUXILIARY_DIRS and not has_markers:
             continue
-        children = [entry for entry in entries
-                    if not entry.name.startswith(".") and stat.S_ISDIR(entry.lstat().st_mode)]
+        children = [entry for entry, mode in entries
+                    if not entry.name.startswith(".") and stat.S_ISDIR(mode)]
         if not children or has_markers:
             yield first
         else:
             for child in children:
                 if child.name not in CARGO_AUXILIARY_DIRS or PROFILE_MARKERS.intersection(
-                        entry.name for entry in _entries(child, parents_checked=True)):
+                        entry.name for entry, _ in _entry_modes(child, parents_checked=True,
+                                                                 skip_unsafe=skip_unsafe)):
                     yield child
 
 
@@ -116,24 +133,37 @@ def cargo_output_root(path, names):
         return True
     if "CACHEDIR.TAG" not in names:
         return False
-    try:
-        # CACHEDIR.TAG is generic. A nested Cargo target does not establish
-        # ownership of its tagged ancestor or that ancestor's other files.
-        return any(_has_fingerprints(profile) for profile in _entries(path)
-                   if not profile.name.startswith(".") and stat.S_ISDIR(profile.lstat().st_mode))
-    except (OSError, ValueError):
-        return False
+    # CACHEDIR.TAG is generic. A nested Cargo target does not establish
+    # ownership of its tagged ancestor or that ancestor's other files.
+    for profile, mode in _entry_modes(path, skip_unsafe=True):
+        try:
+            if (not profile.name.startswith(".") and stat.S_ISDIR(mode)
+                    and _has_fingerprints(profile)):
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
-def incremental_directories(build, *, require_fingerprints=False):
+def incremental_directories(build):
     """Profile-level rustc caches, excluding similarly named package data.
 
     An unreadable or symlinked structure raises so a caller that repairs
     interrupted caches cannot mark it as verified.
     """
     return tuple(profile / "incremental" for profile in _profile_paths(Path(build))
-                 if _directory(profile / "incremental")
-                 and (not require_fingerprints or _has_fingerprints(profile)))
+                 if _directory(profile / "incremental"))
+
+
+def fingerprinted_incremental_directories(build):
+    """Pruning candidates, verified individually so unsafe profiles can be skipped."""
+    for profile in _profile_paths(Path(build), skip_unsafe=True):
+        incremental = profile / "incremental"
+        try:
+            if _directory(incremental) and _has_fingerprints(profile):
+                yield incremental
+        except (OSError, ValueError):
+            continue
 
 
 @dataclass(frozen=True)

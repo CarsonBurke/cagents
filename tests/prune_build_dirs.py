@@ -693,17 +693,34 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
 
     def test_incremental_state_through_a_symlink_or_outside_a_profile_stays(self):
         target = self.target(self.roots / "lane/target")
+        separate = self.target(self.roots / "lane/intermediates", marker="fingerprint")
         elsewhere = self.target(self.root / "elsewhere/target")
         linked = self.incremental(elsewhere, "cagents-0aaaaaaaaaaaaaaa", profile="release")
         (target / "release").symlink_to(elsewhere / "release")
+        (separate / "release").symlink_to(elsewhere / "release")
+        unrelated = self.roots / "cache"
+        unrelated.mkdir()
+        (unrelated / "CACHEDIR.TAG").write_bytes((separate / "CACHEDIR.TAG").read_bytes())
+        (unrelated / "release").symlink_to(elsewhere / "release")
+        stale = [self.incremental(build, "cagents-0bbbbbbbbbbbbbbb")
+                 for build in (target, separate)]
         # Cargo 1.100 keeps a package named `incremental` in a profile's build/.
         package = target / "debug/build/incremental/0123456789abcdef"
         (package / "fingerprint").mkdir(parents=True)
+        nested = target / "aarch64-unknown-linux-gnu/debug"
+        (nested / ".fingerprint").mkdir(parents=True)
+        (nested / ".cargo-lock").write_text("")
+        (nested / "incremental").symlink_to(linked.parent)
         self.settle()
         (target / "debug/deps/fresh.rmeta").write_text("")
-        self.prune()
+        (separate / "debug/deps/fresh.rmeta").write_text("")
+        output = self.prune()
+        self.assertTrue(unrelated.exists())
         self.assertTrue(linked.exists())
         self.assertTrue(package.exists())
+        for crate in stale:
+            self.assertFalse(crate.exists(), output)
+            self.assertIn(f"removed {crate}", output)
 
     def test_incremental_state_in_a_profile_without_a_build_lock_stays(self):
         target = self.target(self.roots / "lane/target")

@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from cargo_build_layout import ArtifactUnit, BuildProfile, CargoDirectories, copied_profiles
+from cargo_build_layout import ArtifactUnit, BuildProfile, CargoDirectories, copied_profiles, incremental_directories
 
 
 class CargoBuildLayout(unittest.TestCase):
@@ -315,6 +315,15 @@ class CargoBuildLayout(unittest.TestCase):
         self.target.joinpath("debug").mkdir(parents=True)
         (self.target / "debug/cagents.d").symlink_to(self.root / "absent")
         self.assert_unknown(self.directories.profile("debug"))
+
+    def test_incremental_verification_refuses_an_incomplete_inventory(self):
+        self.legacy()
+        incremental = self.build / "debug/incremental"
+        incremental.mkdir()
+        self.assertEqual(incremental_directories(self.build), (incremental,))
+        (self.build / "release").symlink_to(self.build / "debug")
+        with self.assertRaisesRegex(ValueError, "symlink in build inventory"):
+            incremental_directories(self.build)
 
     def test_scan_failure_disables_shortcuts_without_a_partial_result(self):
         self.modern()
