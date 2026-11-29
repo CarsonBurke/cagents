@@ -1754,12 +1754,14 @@ independent process evidence. The production peer check in
 `src/daemon/peer_scope.rs` also recognizes Linux session cgroups.
 
 Run the native probe for [#4624](https://github.com/CarsonBurke/cagents/issues/4624)
-from an external user session with access to the OS user manager:
+from an external user session with access to the OS user manager and Python 3.9 or later:
 
 ```sh
 /usr/bin/python3 -I -B scripts/qualify-hosted-identity.py
 # macOS background user domain
 /usr/bin/python3 -I -B scripts/qualify-hosted-identity.py --domain user
+# Require the Mac to be at the login screen before testing the background domain.
+/usr/bin/python3 -I -B scripts/qualify-hosted-identity.py --domain user --require-no-gui
 ```
 
 The probe uses a private socket. A payload execs in a new process session and
@@ -1794,20 +1796,31 @@ holder's session scope still has that identity even if a later move fails.
 [Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html) ·
 [systemd-run](https://www.freedesktop.org/software/systemd/man/latest/systemd-run.html)
 
-**macOS launch paths.** The GUI and background launchd jobs worked on one
-logged-in Mac. The background job needed `LimitLoadToSessionType=Background`
-when bootstrapped into `user/UID`. Production holders are currently daemon
-children. A launchd-backed holder would need authenticated startup without
-inherited daemon descriptors and a boot-scoped record of the assigned
-coalition published before releasing the payload. A replacement can compare
-fresh peer observations to that record after the owner exits. Validate that
-handoff and the private `PROC_PIDCOALITIONINFO` ABI on the supported releases
-and login states before adopting it. `LOCAL_PEERPID` names the peer socket's
-last user. The exit watch covers the lifetime of the process it opens, so the
-probe does not qualify exact connect-time attribution under PID reuse or
-socket transfer. [XNU coalitions](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/coalitions.md) ·
-[XNU process query](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info_private.h) ·
-[XNU socket peer options](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_usrreq.c)
+**macOS launchd handoff.** On Apple Silicon macOS 26.6.2 (25G83), the Aqua
+and Background jobs authenticated to the first observer with a one-time
+startup token. The observer refused a wrong token and a replay. It published the
+coalition reported by `PROC_PIDCOALITIONINFO` with the current boot UUID
+before acknowledging startup and releasing the payload. The replacement
+recovered that record, matched a fresh connection after reparenting to PID 1,
+and distinguished it from an ordinary external shell. The token is
+scoped to the private fixture and assumes the same-UID trust model below.
+Both runs had an active GUI login. A Background session without a GUI login
+and older macOS releases remain unverified. [#4686](https://github.com/CarsonBurke/cagents/issues/4686) ·
+[XNU coalitions](https://github.com/apple-oss-distributions/xnu/blob/main/doc/observability/coalitions.md) ·
+[XNU process query](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info_private.h)
+
+**macOS socket attribution.** A same-UID external process queued a request,
+passed its socket to the job, and exited. While the job held the socket idle,
+`LOCAL_PEERPID` still reported the exited process and the exit watch could
+not open it. After the job wrote to the socket, the observer read the external
+request first and its lifetime-checked coalition query reported the job.
+The exit watch covers the process it opens. The socket option reports the
+last user, and `LOCAL_PEERTOKEN` looks that PID up when queried. Connect-time
+process identity before watch enrollment and authorship on a transferred
+socket are both unproved. A change to user-scoped mutation defaults needs separate,
+operation-bound authorization. [#5170](https://github.com/CarsonBurke/cagents/issues/5170) ·
+[Current XNU socket peer options](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_usrreq.c#L810-L889) ·
+[Big Sur XNU socket peer options](https://github.com/apple-oss-distributions/xnu/blob/xnu-7195.141.2/bsd/kern/uipc_usrreq.c#L728-L798)
 
 **Unavailable containment.** Current launches continue on missing or refused
 enrollment. The fallback observations show why that mode cannot prove a

@@ -144,6 +144,8 @@ JOBS = (
               syntax=(("bash", "packaging/appimage/AppRun"),)),
         Suite("macOS installer publication", "tests/installer_macos.py", sources=("install-macos.sh",),
               syntax=(("sh", "install-macos.sh"),)),
+        Suite("hosted identity record", "tests/qualify_hosted_identity.py",
+              sources=("scripts/qualify-hosted-identity.py",)),
         Suite("pinned sherpa-onnx libraries", "tests/sherpa_onnx_libs.py", sources=("scripts/sherpa-onnx-libs",)),
         Suite("formatter", "tests/check_format.py",
               sources=("scripts/check-format", "scripts/check-format-cache.py"),
