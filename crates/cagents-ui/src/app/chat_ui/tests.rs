@@ -28799,3 +28799,105 @@ fn an_unanswered_question_s_row_still_shows_what_it_asked() {
         );
     }
 }
+
+/// What is sent to a conversation a confirmed update replaces waits in
+/// its queue, is saved to go after the window reopens, and goes, in the
+/// order it was written, as soon as an update given up stops holding it.
+#[test]
+fn prompts_held_by_a_confirmed_update_go_once_it_stops_holding_them() {
+    use crate::app::update_ui::tests::{awaiting, daemon_preview, review_ready, session};
+    use crate::update::{
+        UpdatePhase,
+        impact::{Disposition, SessionImpact},
+    };
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let card = live_chat(&mut app, Some("held"));
+    let (id, target) = {
+        let runtime = chat_runtime(&app, card);
+        (runtime.session.id, runtime.target)
+    };
+    let confirmation = daemon_preview(vec![SessionImpact {
+        id,
+        ..session("held", Disposition::Interrupted)
+    }]);
+    let mut job = awaiting(&confirmation);
+    job.phase = UpdatePhase::WaitingForIdle;
+    let poll = review_ready(&mut app, job.clone());
+    drop(app.update(poll));
+    for text in ["first", "second"] {
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text(text));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    }
+    let held = chat_runtime(&app, card);
+    assert_eq!(
+        held.followups
+            .iter()
+            .map(|followup| followup.text.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert!(held.commands.in_flight().is_none(), "nothing starts a turn");
+    assert!(held.composer.text().trim().is_empty());
+    assert_eq!(held.queue_title(2), "Queued · 2 · held for the update");
+
+    let saved = app.persistent_workspace();
+    assert_eq!(
+        saved.chat_update_held[&card]
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"],
+        "a window the update closes reopens with them to send"
+    );
+
+    job.phase = UpdatePhase::Failed;
+    drop(
+        app.update(Message::UpdateUi(crate::app::update_ui::Action::Polled(
+            Some(job.id.clone()),
+            Ok(Some(job.clone())),
+        ))),
+    );
+    let pending = chat_runtime(&app, card)
+        .commands
+        .in_flight()
+        .expect("the held prompts go once the update stops holding them");
+    assert!(!chat_runtime(&app, card).update_holds);
+    assert_eq!(pending.followups.len(), 2, "both go, as one prompt");
+    let sent = pending.sent.as_deref().unwrap_or_default();
+    assert!(
+        sent.find("first")
+            .is_some_and(|first| sent.find("second") > Some(first)),
+        "in the order they were written: {sent:?}"
+    );
+}
+
+/// Prompts an update held when it closed the window go, on their own, once
+/// the conversation reopens with nothing holding them any longer.
+#[test]
+fn prompts_saved_by_an_update_go_once_their_conversation_reopens() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    app.chat_ui.held_for_update.insert(
+        card,
+        vec![crate::model::UpdateHeldPrompt {
+            text: "held over the update".into(),
+            attachments: Vec::new(),
+        }],
+    );
+    drop(app.dispatch_queued(target));
+    assert!(!app.chat_ui.held_for_update.contains_key(&card));
+    let pending = chat_runtime(&app, card)
+        .commands
+        .in_flight()
+        .expect("the saved prompt goes once nothing holds it");
+    assert_eq!(pending.sent.as_deref(), Some("held over the update"));
+    assert!(
+        !app.persistent_workspace()
+            .chat_update_held
+            .contains_key(&card),
+        "sent, it is no longer saved to send again"
+    );
+}

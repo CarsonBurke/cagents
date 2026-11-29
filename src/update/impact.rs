@@ -300,15 +300,16 @@ impl SessionImpact {
             && let SessionCause::AgentRunUnconfirmed { queued_prompts } = self.reason
         {
             reason.push_str(if self.disposition == Disposition::WaitsForIdle {
-                " Updating now"
+                " Updating now ends"
             } else {
-                " Updating"
+                " Updating ends"
             });
-            reason.push_str(" can leave this agent’s run without a confirmed result. The agent may then stop taking new work");
-            if queued_prompts {
-                reason.push_str(", leaving its queued prompts unsent");
-            }
-            reason.push_str(". Messages can still reach the conversation.");
+            reason.push_str(" this agent’s current run as stopped");
+            reason.push_str(if queued_prompts {
+                "; its queued prompts are sent after the update, in order."
+            } else {
+                "; the agent takes new prompts after the update."
+            });
         }
         SessionReview {
             id: self.id,
@@ -414,6 +415,8 @@ impl DaemonImpact {
     /// A renewed short-lived capability may retain consent only for the same
     /// daemon and exact session owners. Waiting authorizes the observed busy
     /// conversations to become idle; it never authorizes an extra interruption.
+    /// Interrupting authorizes stopping the turns of the reviewed
+    /// conversations, whenever they run, never their background tasks.
     pub fn preserves_consent(&self, observed: &Self) -> bool {
         fn keyed(
             sessions: &[SessionImpact],
@@ -453,12 +456,46 @@ impl DaemonImpact {
                                     current.disposition,
                                     Disposition::Resumes | Disposition::Continues
                                 ))
+                            // Interrupting authorizes stopping a turn that
+                            // ends before the update or starts after the
+                            // review, to resume after it: the same
+                            // conversation, with no background task beyond
+                            // those reviewed and no new warning above.
                             || (self.policy == Policy::Interrupt
-                                && previous.disposition == Disposition::Interrupted
-                                && current.disposition == Disposition::Resumes))
+                                && matches!(
+                                    (previous.disposition, current.disposition),
+                                    (Disposition::Interrupted, Disposition::Resumes)
+                                        | (Disposition::Resumes, Disposition::Interrupted)
+                                )))
                 })
             })
     }
+}
+
+/// How many conversations a summary of a waiting update names; the rest are
+/// counted.
+const FINISHING_NAMED: usize = 3;
+
+/// "1 turn still finishing: Fix login", "4 turns still finishing: A, B, C
+/// and 1 more", for the conversations a confirmed update waits for, in order.
+/// `None` when there are none.
+pub fn finishing_summary<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let names: Vec<_> = names.into_iter().collect();
+    let count = names.len();
+    if count == 0 {
+        return None;
+    }
+    let mut named = names
+        .iter()
+        .take(FINISHING_NAMED)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if count > FINISHING_NAMED {
+        named.push_str(&format!(" and {} more", count - FINISHING_NAMED));
+    }
+    let turns = if count == 1 { "turn" } else { "turns" };
+    Some(format!("{count} {turns} still finishing: {named}"))
 }
 
 /// Why a reviewed update was not installed: what its preview said had to be
@@ -695,11 +732,18 @@ pub(super) mod tests {
         settled.sessions[0].disposition = Disposition::Resumes;
         assert!(confirmed.preserves_consent(&settled));
         assert!(
-            !settled.preserves_consent(&confirmed),
-            "a new turn needs consent"
+            settled.preserves_consent(&confirmed),
+            "a turn the same conversation starts after the review is stopped to resume too"
+        );
+        let mut tasks = confirmed.clone();
+        tasks.sessions[0].interrupted_subagents = vec!["background".into()];
+        assert!(
+            !settled.preserves_consent(&tasks),
+            "a late turn's background tasks were never reviewed"
         );
         settled.sessions[0].identity.push_str(" replacement owner");
         assert!(!confirmed.preserves_consent(&settled));
+        assert!(!settled.preserves_consent(&confirmed));
     }
 
     #[test]
@@ -1148,6 +1192,13 @@ impl Preview {
                 )
             })
             .collect()
+    }
+
+    /// What a confirmed update still waits for, at a glance: "2 turns still
+    /// finishing: Fix login, Audit the parser". `None` once nothing is left.
+    pub fn finishing_summary(&self) -> Option<String> {
+        let waiting = self.waiting_for_idle();
+        finishing_summary(waiting.iter().map(|(_, name)| name.as_str()))
     }
 
     pub(super) fn with_inspection(

@@ -1767,6 +1767,13 @@ fn start_phrase(start: &cagents::agent_execution::Start, handles: Handles) -> St
     match start {
         Start::Sent { resumed: false } => "; sending it to the agent".into(),
         Start::Sent { resumed: true } => "; reopened the agent's conversation to send it".into(),
+        // The daemon holds prompts for a confirmed update without saying so;
+        // this computer's update is the one it holds them for.
+        Start::Queued { behind: None }
+            if cagents::device::selected().is_none() && cagents::instance::update_drains() =>
+        {
+            "; a cagents update holds it, unsent, until it installs, then it starts".into()
+        }
         Start::Queued { behind } => {
             let ahead = match behind {
                 Some(run) => format!("run {}", handles.name(*run)),

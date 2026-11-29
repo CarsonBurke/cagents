@@ -3076,7 +3076,7 @@ impl Runtime {
     }
 
     /// The queue's heading: how many wait, and how a Send now stands.
-    fn queue_title(&self, count: usize) -> String {
+    pub(super) fn queue_title(&self, count: usize) -> String {
         let send_now = self.send_now_count();
         match self.snapshot.send_now {
             Some(chat::SendNow::Requested | chat::SendNow::Delivering) if send_now > 0 => {
@@ -3092,6 +3092,9 @@ impl Runtime {
             // control shows no tooltip, so the heading says why.
             _ if self.snapshot.stopping() && send_now > 0 => {
                 format!("Queued · {count} · waiting for the turn to stop")
+            }
+            _ if self.update_holds && !self.followups.is_empty() => {
+                format!("Queued · {count} · held for the update")
             }
             _ if self.queue_held() => format!("Queued · {count} · waiting for you"),
             _ => format!("Queued · {count}"),

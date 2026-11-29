@@ -205,7 +205,7 @@ cagents daemon stop --confirm
 | `daemon start` | Start the daemon if it is not already running |
 | `daemon status` | Report whether the daemon runs, with `cli_version` and `daemon_version` |
 | `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the daemon at boot through a systemd user unit, and optionally resume stopped sessions when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
-| `daemon upgrade [--yes] [--interrupt]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
+| `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
 | `daemon stop` | Stop the daemon and wait for exit (see below) |
 | `daemon preflight` | Print a short-lived shutdown capability for `daemon stop --confirm` |
 | `daemon prepare-upgrade --yes` | Checkpoint resumable sessions and stop for a full upgrade |
@@ -336,10 +336,17 @@ set of executables.
 
 Before replacing a daemon, the confirmation names each affected session and
 whether it continues, resumes, waits for idle, or is blocked. Supported held
-Codex servers keep their process, active turn, and approvals. Other native
-providers wait for idle by default; choosing interruption explicitly authorizes
-ending their active turn before resuming the saved conversation. Accepted agent
-launches and automation prechecks must settle first. While anything blocks the
+Codex servers keep their process, active turn, and approvals. By default the
+update interrupts other native providers' active turns and resumes their saved
+conversations on the new daemon; an agent's interrupted run ends as stopped,
+and the agent then takes its queued prompts in order. Choosing to wait instead
+lets each turn finish first. From confirmation until the new daemon serves,
+new turns are held rather than started: prompts sent to a conversation the
+update replaces wait in its queue, and agent follow-ups wait in their mailbox;
+new agent launches are refused until the update ends.
+Held work starts once, in order, on whichever daemon serves next, including the
+current one when the update fails or is cancelled. Accepted agent launches and
+automation prechecks must settle first. While anything blocks the
 update, the application offers no way to confirm it: the update becomes
 available once the blockers clear. Only `daemon upgrade` in a terminal can
 confirm stopping blocked work, and the application's review names the exact
@@ -363,7 +370,8 @@ to run `cagents --no-start daemon stop --require-empty`. Confirm that its
 without `--restart-daemon`, and reopen the application. For a newer service,
 choose a newer release. The update is never handed to an older build's worker.
 `--yes` skips the
-interactive prompt; `--interrupt` additionally permits native turn interruption.
+interactive prompt and accepts the default, which interrupts active native
+turns and resumes them; `--wait-for-idle` waits for them to finish instead.
 Saved panes that cannot reconnect reopen stopped, with a reason and a recovery
 action in the review. A changed inventory requires another review.
 Unsaved window work blocks replacement, and failures remain visible in the

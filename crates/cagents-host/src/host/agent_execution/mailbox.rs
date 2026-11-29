@@ -210,7 +210,9 @@ pub(super) fn with_open_control<T>(host: &SharedHost, work: impl FnOnce() -> T) 
     Some(work())
 }
 
-/// Check under control admission before claiming or starting provider work.
+/// Check under control admission before claiming or starting provider work:
+/// a confirmed update holds it from its confirmation until it is installed,
+/// and the successor starts what was held.
 pub(in crate::host) fn defers_for_update(host: &SharedHost) -> bool {
     let courier = host
         .lock()
@@ -218,12 +220,38 @@ pub(in crate::host) fn defers_for_update(host: &SharedHost) -> bool {
         .mailbox
         .clone();
     // A daemon can serve requests after recovery without a background courier.
-    // Synchronous admission still has to honor the launch fence.
+    // Synchronous admission still has to honor the launch fence and drain.
     courier.as_ref().map_or_else(
-        crate::instance::update_in_progress,
+        crate::instance::update_holds_new_work,
         Handle::defers_for_update,
     )
 }
+
+/// Whether an update has gone past holding new work to saving windows and
+/// installing, when the daemon accepts no new work at all. Until then, work
+/// it holds is accepted and waits for the update.
+pub(in crate::host) fn refuses_for_update(host: &SharedHost) -> bool {
+    let courier = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .mailbox
+        .clone();
+    match courier
+        .as_ref()
+        .and_then(|courier| courier.0.update_runtime.as_ref())
+    {
+        Some(runtime) => crate::instance::update_fence_held_in(runtime).unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot check the update fence before accepting work");
+            true
+        }),
+        None if courier.is_some() => false,
+        None => crate::instance::update_in_progress(),
+    }
+}
+
+/// Why an agent did not take a message as a run yet: a confirmed update
+/// holds it. The courier hands it over once the update is installed.
+const UPDATE_HOLDS: &str = "a cagents update holds new turns until it installs, and the agent then takes it as its next run";
 
 /// Leaves a message as `post` does, and has an agent cagents hosts take it as
 /// its next run: now, reopening its conversation if its process ended, or
@@ -243,7 +271,7 @@ pub(in crate::host) fn hand(
         // pending just as the courier would, including when it could reopen
         // an agent whose provider exited.
         if defers_for_update(host) {
-            return Err("message delivery is paused while cagents updates".into());
+            return Err(UPDATE_HOLDS.into());
         }
         let registry = registry(host)?;
         let seal = host
@@ -2056,6 +2084,45 @@ mod tests {
             state.generation
         };
         drop(fence);
+        courier.wait_for_scan(generation + 1);
+        assert!(courier.handle.0.state.lock().unwrap().update == UpdateWait::Open);
+        assert_eq!(with_control(&host, || "delivered"), Some("delivered"));
+    }
+
+    /// A confirmed update's drain holds new work as its fence does, but
+    /// lets requests through to be accepted and held: only the fence refuses
+    /// them. Releasing the drain wakes the courier to start what it held.
+    #[test]
+    fn courier_holds_work_while_an_update_drains_without_refusing_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = directory.path().join("run");
+        std::fs::create_dir(&runtime).unwrap();
+        let host = crate::host::service::test_host();
+        {
+            let mut state = host.lock().unwrap();
+            state.execution_registry = Some(Arc::new(Mutex::new(
+                crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
+            )));
+            state.mailbox_seal = Some(Arc::new(Seal::new([7; 32])));
+        }
+        let courier = Courier::start_in(&host, Some(runtime.clone())).unwrap();
+        courier.wait_for_scan(0);
+        assert!(!defers_for_update(&host));
+        assert!(!refuses_for_update(&host));
+
+        let drain = crate::instance::UpdateDrain::acquire_in(&runtime).unwrap();
+        assert!(defers_for_update(&host), "a drain holds new work");
+        assert!(
+            !refuses_for_update(&host),
+            "a drain accepts work to hold it"
+        );
+        assert!(with_control(&host, || panic!("started while draining")).is_none());
+        let generation = {
+            let state = courier.handle.0.state.lock().unwrap();
+            assert!(state.update == UpdateWait::Held);
+            state.generation
+        };
+        drop(drain);
         courier.wait_for_scan(generation + 1);
         assert!(courier.handle.0.state.lock().unwrap().update == UpdateWait::Open);
         assert_eq!(with_control(&host, || "delivered"), Some("delivered"));

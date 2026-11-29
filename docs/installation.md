@@ -482,8 +482,8 @@ without replacing the running daemon; saved windows reopen with that daemon's
 matching UI. Finish the staged update with `cagents daemon upgrade`, or with
 the application's update control (see [In-app updates](#in-app-updates)). The
 command displays the same impact, asks for approval, and waits for completion.
-`--yes` skips the prompt; `--interrupt` additionally permits active native
-turns to stop. The review groups panes by what happens after the update. Panes
+`--yes` skips the prompt; active native turns are interrupted and resumed
+after the update unless you pass `--wait-for-idle`. The review groups panes by what happens after the update. Panes
 that cannot reconnect reopen stopped; each lists how to reopen its conversation
 or restart its terminal. The update keeps the saved panes and their files.
 If the running service still reports an item that needs attention, resolve it

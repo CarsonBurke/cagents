@@ -443,7 +443,7 @@ fn policy_choice(
             if daemon.policy == Policy::WhenIdle {
                 ("Review interruption instead", Policy::Interrupt)
             } else {
-                ("Wait for idle instead", Policy::WhenIdle)
+                ("Wait for turns to finish instead", Policy::WhenIdle)
             }
         })
 }
@@ -532,7 +532,8 @@ impl IdleWait<'_> {
     fn label(&self) -> String {
         match self.sessions().count() {
             0 => "Update starting".into(),
-            count => format!("Update waiting for {count}"),
+            1 => "1 turn still finishing".into(),
+            count => format!("{count} turns still finishing"),
         }
     }
 
@@ -1077,6 +1078,47 @@ impl Cagents {
         Some(IdleWait { job, confirmation })
     }
 
+    /// Whether a confirmed update holds new turns in the conversation `id`:
+    /// it replaces the daemon, which stops or waits for that conversation's
+    /// provider. A prompt written meanwhile waits in the composer's queue and
+    /// goes once the update is installed or given up. A provider that lives
+    /// through the update keeps taking prompts.
+    pub(super) fn update_holds_turns(&self, id: crate::model::TerminalId) -> bool {
+        use crate::update::impact::{Disposition, SessionKind};
+        let Some(job) = self.update_ui.job.as_ref() else {
+            return false;
+        };
+        let confirmation = match job.phase {
+            UpdatePhase::WaitingForIdle => job.active_confirmation(),
+            UpdatePhase::ClosingWindows | UpdatePhase::Installing => job.confirmation.as_ref(),
+            _ => return false,
+        };
+        confirmation.is_some_and(|confirmation| {
+            confirmation.preview.replaces_daemon
+                && confirmation.preview.daemon.as_ref().is_some_and(|daemon| {
+                    daemon.sessions.iter().any(|session| {
+                        session.id == id
+                            && session.kind == SessionKind::NativeChat
+                            && session.disposition != Disposition::Continues
+                    })
+                })
+        })
+    }
+
+    /// Whether a confirmed update holds new turns in any conversation.
+    fn update_holds_any_turns(&self) -> bool {
+        self.update_ui.job.as_ref().is_some_and(|job| {
+            job.confirmation.as_ref().is_some_and(|confirmation| {
+                confirmation.preview.daemon.as_ref().is_some_and(|daemon| {
+                    daemon
+                        .sessions
+                        .iter()
+                        .any(|session| self.update_holds_turns(session.id))
+                })
+            })
+        })
+    }
+
     /// How wide the header's update control is, for the tab strip to leave
     /// room for it: an icon, or the waiting update's labelled chip.
     pub(super) fn update_control_width(&self) -> f32 {
@@ -1175,9 +1217,9 @@ impl Cagents {
         .spacing(space::S);
         let summary = match remaining.len() {
             0 => "Nothing is left to wait for; the update is starting.".to_owned(),
-            1 => "It starts as soon as this conversation finishes its current work. Nothing has been interrupted.".to_owned(),
+            1 => "It starts as soon as this conversation finishes its current work. Nothing has been interrupted; new messages to it wait and are sent after the update.".to_owned(),
             count => format!(
-                "It starts as soon as these {count} conversations finish their current work. Nothing has been interrupted."
+                "It starts as soon as these {count} conversations finish their current work. Nothing has been interrupted; new messages to them wait and are sent after the update."
             ),
         };
         let mut body = vec![heading.into(), notice_body(summary)];
@@ -1481,7 +1523,16 @@ impl Cagents {
     /// later polls refresh it.
     pub(super) fn update_update_ui(&mut self, action: Action) -> Task<Message> {
         let asked = self.update_ui.confirmation.is_some();
+        let held = self.update_holds_any_turns();
         let task = self.apply_update_action(action);
+        self.sync_chat_update_holds();
+        // An update given up, or installed while this window stayed open,
+        // lets the prompts it held go, in the order they were written.
+        let task = if held && !self.update_holds_any_turns() {
+            Task::batch([task, self.dispatch_followups_held_for_update()])
+        } else {
+            task
+        };
         // A wait that ended, or a review that came up, takes the popover.
         let task = Task::batch([task, self.reconcile_update_popup()]);
         let label = self.idle_wait().map(|wait| wait.label());
@@ -2762,7 +2813,7 @@ pub(in crate::app) mod tests {
         assert_eq!(app.update_ui.job.as_ref().unwrap().message, job.message);
     }
 
-    fn daemon_preview(
+    pub(in crate::app) fn daemon_preview(
         sessions: Vec<crate::update::impact::SessionImpact>,
     ) -> crate::update::UpdateConfirmation {
         use crate::model::{BootId, HostIncarnation, HostSessionId, HostSessionProof};
@@ -2806,7 +2857,7 @@ pub(in crate::app) mod tests {
         }
     }
 
-    fn session(
+    pub(in crate::app) fn session(
         title: &str,
         disposition: crate::update::impact::Disposition,
     ) -> crate::update::impact::SessionImpact {
@@ -2821,7 +2872,7 @@ pub(in crate::app) mod tests {
         }
     }
 
-    fn awaiting(confirmation: &crate::update::UpdateConfirmation) -> UpdateJob {
+    pub(in crate::app) fn awaiting(confirmation: &crate::update::UpdateConfirmation) -> UpdateJob {
         UpdateJob {
             id: uuid::Uuid::new_v4().to_string(),
             version: "9.8.7".into(),
@@ -2956,8 +3007,11 @@ pub(in crate::app) mod tests {
         drop(other.update(poll_other));
         assert!(other.update_ui.confirmation.is_none());
         assert!(!other.modal_is_open());
-        assert_eq!(other.idle_wait().unwrap().label(), "Update waiting for 2");
-        assert_eq!(app.idle_wait().unwrap().label(), "Update waiting for 2");
+        assert_eq!(
+            other.idle_wait().unwrap().label(),
+            "2 turns still finishing"
+        );
+        assert_eq!(app.idle_wait().unwrap().label(), "2 turns still finishing");
         let ids = custom_widget_ids(&mut app.view());
         assert_eq!(
             ids.iter()
@@ -2988,7 +3042,7 @@ pub(in crate::app) mod tests {
         poll(&mut app, &job);
         assert!(app.update_popup_is_open());
         let wait = app.idle_wait().unwrap();
-        assert_eq!(wait.label(), "Update waiting for 1");
+        assert_eq!(wait.label(), "1 turn still finishing");
         assert_eq!(
             wait.remaining()
                 .into_iter()

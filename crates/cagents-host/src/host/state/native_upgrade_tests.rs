@@ -2495,7 +2495,7 @@ fn verify_agent_run_warning(
             }
         );
         let reason = session.review().reason;
-        assert!(reason.contains("without a confirmed result"), "{reason}");
+        assert!(reason.contains("current run as stopped"), "{reason}");
         assert!(!reason.contains("queued prompts"), "{reason}");
     }
     // Interrupt the exact active run. The held message runs stay unclaimed.

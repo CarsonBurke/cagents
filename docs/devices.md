@@ -187,8 +187,9 @@ the installer first, `--check` gives the command to run on the Mac.
 
 Both paths use the device's update review. Terminals keep their processes.
 Other work can wait until idle or require a decision. Run the command in a
-terminal to review it, or pass `--yes` to accept the safe choice. Add
-`--interrupt` to allow active work to stop. `--check` reports what would happen
+terminal to review it, or pass `--yes` to accept it; active turns are then
+interrupted and resumed after the update. Add `--wait-for-idle` to let them
+finish first. `--check` reports what would happen
 without changing the device.
 
 A compatible device stays as it is. If the device runs a newer protocol,

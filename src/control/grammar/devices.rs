@@ -57,15 +57,20 @@ pub enum DeviceCommand {
         /// A device name from devices.json.
         name: String,
         /// Accept the device's update review without a prompt: terminals
-        /// continue, other conversations wait until idle, and anything else
-        /// that would stop blocks the update.
+        /// continue, active turns are interrupted and resume after the
+        /// update, and anything else that would stop blocks the update.
         #[arg(long)]
         yes: bool,
-        /// Also permit active native turns on the device to stop.
+        /// Wait for active native turns on the device to finish instead of
+        /// interrupting them.
         #[arg(long)]
+        wait_for_idle: bool,
+        /// Interrupt active native turns on the device; the turns resume
+        /// after the update. This is the default.
+        #[arg(long, hide = true, conflicts_with = "wait_for_idle")]
         interrupt: bool,
         /// Only report what an update would do, changing nothing.
-        #[arg(long, conflicts_with_all = ["yes", "interrupt"])]
+        #[arg(long, conflicts_with_all = ["yes", "interrupt", "wait_for_idle"])]
         check: bool,
     },
 }

@@ -277,7 +277,13 @@ fn accept_with_acknowledgment(
 ) -> Result<(Accepted, Result<StartDecision, String>), crate::agent_execution::AcceptanceError> {
     request.validate_client()?;
     let origin = origin(host, authority)?;
-    if mailbox::defers_for_update(host) {
+    // While a confirmed update holds new turns, a prompt for an agent that
+    // exists waits for it like any queued prompt. A new agent would hold the
+    // update itself until its provider started, so it is refused, as it is
+    // once the update installs.
+    if mailbox::refuses_for_update(host)
+        || (matches!(request.destination, Destination::New(_)) && mailbox::defers_for_update(host))
+    {
         return Err(crate::agent_execution::AcceptanceError::UpdateInProgress);
     }
     let registry = registry(host)?;
@@ -595,6 +601,11 @@ fn start_with_interrupt(
             None
         });
         return Ok((Start::Queued { behind }, target));
+    }
+    // A confirmed update holds it, unsent and durable, for the daemon that
+    // serves after the update; that daemon's courier starts it in order.
+    if mailbox::defers_for_update(host) {
+        return Ok((Start::Queued { behind: None }, None));
     }
     if agent.closed {
         return Err("The agent is closed".into());

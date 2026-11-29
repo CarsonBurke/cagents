@@ -190,6 +190,7 @@ pub(super) fn long_lived_workspace() -> WorkspaceState {
         chat_draft_deliveries: HashMap::new(),
         chat_draft_models: HashMap::new(),
         chat_waiting_messages: HashMap::new(),
+        chat_update_held: HashMap::new(),
         kept_chat_drafts: HashMap::new(),
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),

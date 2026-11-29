@@ -45,8 +45,9 @@ const COMPRESSION: u32 = 1;
 pub struct Options {
     /// Accept the device's update review without a prompt.
     pub yes: bool,
-    /// Permit active native turns on the device to stop.
-    pub interrupt: bool,
+    /// Wait for active native turns on the device to finish rather than
+    /// interrupting them to resume after the update.
+    pub wait_for_idle: bool,
 }
 
 /// What `update` did.
@@ -1073,7 +1074,9 @@ impl Session {
         if options.yes {
             remote.push_str(" --yes");
         }
-        if options.interrupt {
+        // Every device line reads `--interrupt`; those before interruption
+        // became the default would otherwise wait for idle.
+        if !options.wait_for_idle {
             remote.push_str(" --interrupt");
         }
         let mut command = ssh(self.control.as_deref());
