@@ -4,7 +4,7 @@ use crate::{
     account::{
         Account, AccountId,
         home::Homes,
-        registry::{Registered, Store},
+        registry::{ArchiveState, Registered, Store},
         remote::{Archived, Operation as Lifecycle, RemovalPlan},
     },
     agent::Provider,
@@ -14,7 +14,8 @@ use crate::{
     model::{CardId, CardKind, ChannelId, LaunchRecipe, ProjectKind, TerminalId},
     terminal::TerminalSpawnOptions,
     terminal_ipc::{
-        ChatExecutionEnvironment, ClientRequest, ProtocolError, ServerResponse, TerminalDescriptor,
+        ChatExecutionEnvironment, ClientRequest, ProtocolError, ProtocolErrorCode, ServerResponse,
+        TerminalDescriptor,
     },
     workspace_model::{
         ModelEdit,
@@ -90,7 +91,8 @@ fn removal_counts_copies_resumes_and_archives_through_the_selected_daemon() {
         return;
     }
     let Some(root) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
-        let private = crate::fixture_tempdir().unwrap();
+        // The owned Codex listener needs a short Unix socket address.
+        let private = tempfile::tempdir_in("/var/tmp").unwrap();
         let root = private.path();
         fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(root.join(".cagents-fixture-root"), []).unwrap();
@@ -158,7 +160,7 @@ fixture=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 case "$CODEX_HOME/" in "$fixture/"*) ;; *) exit 70 ;; esac
 if [ "${{1:-}}" = logout ]; then
     test ! -f "$CODEX_HOME/refuse-logout" || exit 72
-    : > "$CODEX_HOME/logged-out"
+    printf '%s\n' logout >> "$CODEX_HOME/logged-out"
     rm -f -- "$CODEX_HOME/fixture-login"
     exit 0
 fi
@@ -173,13 +175,16 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
     let path = format!("{}:/usr/bin:/bin", bin.display());
     // Exercise the production dispatcher using the harness's synthetic host
     // and client record. The process keeps its inherited authority.
-    let host = account_lifecycle::tests::host();
-    assert!(
-        host.lock()
-            .unwrap()
-            .install_model(Registry::open().unwrap())
-    );
-    let client = FixtureClient(host);
+    let daemon = || {
+        let host = account_lifecycle::tests::host();
+        assert!(
+            host.lock()
+                .unwrap()
+                .install_model(Registry::open().unwrap())
+        );
+        FixtureClient(host)
+    };
+    let client = daemon();
     let plan = Lifecycle::RemovalPlan {
         id: source_id.clone(),
     };
@@ -305,17 +310,55 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
     );
     assert!(!source_home.join("logged-out").exists());
     fs::remove_file(&target_transcript).unwrap();
-    let moved: Archived =
-        serde_json::from_value(client.lifecycle(move_and_archive).unwrap()).unwrap();
-    assert_eq!(moved.moved, 1);
-    assert_eq!(
-        fs::read(&source_transcript).unwrap(),
-        fs::read(&target_transcript).unwrap()
+    let history = fs::read(&source_transcript).unwrap();
+    store.fail_next_write_for_test();
+    let not_pending = client.lifecycle(move_and_archive.clone()).unwrap_err();
+    assert!(
+        not_pending
+            .message
+            .contains("test account registry write failure")
     );
-    assert!(source_home.join("logged-out").exists());
+    assert_eq!(store.load().unwrap().archive_state(source_key), None);
+    assert_eq!(fs::read(&target_transcript).unwrap(), history);
+    assert!(source_home.join("fixture-login").exists());
+    assert!(!source_home.join("logged-out").exists());
+
+    store.fail_write_after_for_test(1);
+    let unconfirmed = client.lifecycle(move_and_archive.clone()).unwrap_err();
+    assert!(
+        unconfirmed
+            .message
+            .contains("Saving the sign-out confirmation failed"),
+        "{unconfirmed:?}"
+    );
+    assert_eq!(fs::read(&source_transcript).unwrap(), history);
+    assert_eq!(fs::read(&target_transcript).unwrap(), history);
+    assert_eq!(
+        fs::read_to_string(source_home.join("logged-out")).unwrap(),
+        "logout\n"
+    );
     assert!(!source_home.join("fixture-login").exists());
     assert!(!target_home.join("fixture-login").exists());
-    assert!(store.load().unwrap().is_archived(source_key));
+    assert_eq!(
+        store.load().unwrap().archive_state(source_key),
+        Some(ArchiveState::SignOutPending)
+    );
+
+    drop(client);
+    let client = daemon();
+    let blocked = client
+        .request(ClientRequest::ChatStart {
+            session: source.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: ChatExecutionEnvironment::default(),
+        })
+        .unwrap_err();
+    assert_eq!(
+        blocked.code,
+        ProtocolErrorCode::AccountRemoved,
+        "{blocked:?}"
+    );
 
     let mut replacement = source.clone();
     replacement.id = TerminalId::new();
@@ -352,6 +395,25 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
         })
         .unwrap();
 
+    // Continuing on the recovered account can extend its published transcript.
+    let mut continued = history.clone();
+    continued
+        .extend_from_slice(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\"}}\n");
+    fs::write(&target_transcript, &continued).unwrap();
+    let retried: Archived =
+        serde_json::from_value(client.lifecycle(move_and_archive).unwrap()).unwrap();
+    assert_eq!(retried.moved, 1);
+    assert_eq!(fs::read(&source_transcript).unwrap(), history);
+    assert_eq!(fs::read(&target_transcript).unwrap(), continued);
+    assert_eq!(
+        fs::read_to_string(source_home.join("logged-out")).unwrap(),
+        "logout\nlogout\n"
+    );
+    assert_eq!(
+        store.load().unwrap().archive_state(source_key),
+        Some(ArchiveState::SignedOut)
+    );
+
     let archive = Lifecycle::Archive {
         id: archive_id.clone(),
         move_to: None,
@@ -365,8 +427,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
             .contains("sign-out")
     );
     let hidden = store.load().unwrap();
-    assert!(hidden.is_archived(archive_key));
-    assert!(!hidden.is_signed_out(archive_key));
+    assert_eq!(
+        hidden.archive_state(archive_key),
+        Some(ArchiveState::SignOutPending)
+    );
     fs::remove_file(archive_home.join("refuse-logout")).unwrap();
     client.lifecycle(archive).unwrap();
     let registry = store.load().unwrap();

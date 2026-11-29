@@ -3,7 +3,7 @@ use crate::account::{
     Account, AccountId,
     handoff::Inventory,
     home::Homes,
-    registry::{LIST_PATIENCE, Registry, Store, patiently},
+    registry::{ArchiveState, LIST_PATIENCE, Registry, Store, patiently},
 };
 
 pub(super) fn source(
@@ -80,12 +80,13 @@ pub(super) fn archive(
     crate::secure_file::validate_owned_directory(&home)?;
     let moved = if let Some(target) = target {
         let original = inventory(&source)?;
-        let staged = original.stage_to(&inventory(&target)?)?;
+        let retrying_sign_out = registry.archive_state(key) == Some(ArchiveState::SignOutPending);
+        let staged = original.stage_to(&inventory(&target)?, retrying_sign_out)?;
         let count = staged.len();
         reservation.verify()?;
         for transcript in staged {
             transcript.commit().map_err(|error| format!(
-                "{error}. All source transcripts were kept and the account was not signed out. Some copies may already be on the target."
+                "{error}. All source transcripts were kept. Some copies may already be on the target."
             ))?;
         }
         count
@@ -97,9 +98,9 @@ pub(super) fn archive(
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        reservation.hide_before_sign_out(store, key)?;
-        // A crash after logout leaves the account hidden. A retry reuses any
-        // published copies and repeats sign-out until it can be confirmed.
+        reservation.record_sign_out_pending(store, key)?;
+        // Saved conversations can recover onto a copied target even if
+        // logout or saving its confirmation is interrupted.
         runtime.block_on(crate::account::probe::logout(source)).map_err(|error| format!(
             "{error}. The account is hidden from routing and its history is still on disk. Retry archive to finish signing out."
         ))?;
