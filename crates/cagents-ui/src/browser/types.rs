@@ -1,5 +1,6 @@
 use std::{ops::Range, path::PathBuf};
 
+use cosmic::iced::keyboard::key::Physical as PhysicalKey;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -177,7 +178,7 @@ pub enum ButtonState {
     Released,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BrowserMouseButton {
     Left,
     Middle,
@@ -236,7 +237,7 @@ pub enum BrowserInput {
     Key {
         state: ButtonState,
         key: String,
-        code: String,
+        physical_key: PhysicalKey,
         location: BrowserKeyLocation,
         modifiers: BrowserModifiers,
         repeat: bool,
