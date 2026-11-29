@@ -86,7 +86,7 @@ pub(super) fn archive(
         let count = staged.len();
         reservation.verify()?;
         staged.into_iter()
-            .try_for_each(crate::account::handoff::Staged::commit)
+            .try_for_each(|transcript| transcript.commit(destination.home()))
             .and_then(|()| original.verify_published(&destination, retrying_sign_out))
             .map_err(|error| format!(
                 "{error}. All source transcripts were kept. Some copies may already be on the target."

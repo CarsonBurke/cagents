@@ -17,9 +17,9 @@ const ABANDONED: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 
 type TranscriptReader = fn(&Path) -> io::Result<Vec<u8>>;
 
 /// A conversation's history copied beside its place on the alternate account
-/// while the original conversation still runs. [`Staged::commit`] publishes
-/// the final history, adding anything written after staging. Dropping an
-/// unpublished stage removes its copy.
+/// while the original conversation still runs. Committing publishes the final
+/// history, adding anything written after staging. Dropping an unpublished
+/// stage removes its copy.
 #[must_use = "a staged transcript is removed unless it is committed"]
 pub struct Staged {
     source: PathBuf,
@@ -44,26 +44,22 @@ enum Publication {
     Visible(io::Error),
 }
 
-impl Publication {
-    fn after_sync(result: io::Result<()>) -> Self {
-        match result {
-            Ok(()) => Self::Synced,
-            Err(error) => Self::Visible(error),
-        }
-    }
-}
-
 impl Staged {
     /// Publish and sync before an account removal can proceed.
-    pub fn commit(self) -> Result<(), String> {
-        self.commit_with(fs_safety::sync_directory)
+    pub(crate) fn commit(self, home: &fs_safety::Root) -> Result<(), String> {
+        self.commit_with(home, fs_safety::sync_directory)
     }
 
     fn commit_with(
         mut self,
-        sync_directory: impl FnOnce(&fs_safety::Root) -> io::Result<()>,
+        home: &fs_safety::Root,
+        sync_directory: impl FnMut(&fs_safety::Root) -> io::Result<()>,
     ) -> Result<(), String> {
-        let publication = commit_transcript(&mut self, sync_directory).map_err(commit_error)?;
+        require_named_home(home).map_err(commit_error)?;
+        let publication = commit_transcript(&mut self, |parent| {
+            sync_archive_directories(home, parent, sync_directory)
+        })
+        .map_err(commit_error)?;
         match publication {
             Publication::Synced => Ok(()),
             Publication::Visible(error) => Err(commit_error(error)),
@@ -337,9 +333,63 @@ fn parent_path(destination: &Path) -> io::Result<&Path> {
 }
 
 fn open_read_parent(destination: &Path) -> io::Result<fs_safety::Root> {
-    let path = parent_path(destination)?;
+    open_directory(parent_path(destination)?)
+}
+
+fn open_directory(path: &Path) -> io::Result<fs_safety::Root> {
     crate::secure_file::reject_symlink_components(path)?;
     fs_safety::Root::open_local(path)
+}
+
+fn require_named_home(home: &fs_safety::Root) -> io::Result<()> {
+    if identity(&open_directory(home.path())?.metadata()?) != identity(&home.metadata()?) {
+        return Err(io::Error::other("The alternate account home changed"));
+    }
+    Ok(())
+}
+
+fn sync_archive_directories(
+    home: &fs_safety::Root,
+    parent: &fs_safety::Root,
+    mut sync: impl FnMut(&fs_safety::Root) -> io::Result<()>,
+) -> io::Result<()> {
+    let relative = parent
+        .path()
+        .strip_prefix(home.path())
+        .map_err(|_| io::Error::other("The transcript escapes the alternate account home"))?;
+    let mut directories = vec![home.try_clone()?];
+    for component in relative.components() {
+        let child = fs_safety::open_directory_beneath(
+            directories.last().unwrap(),
+            Path::new(component.as_os_str()),
+        )
+        .map_err(io::Error::other)?;
+        directories.push(child);
+    }
+    let changed = || io::Error::other("The alternate account history directory changed");
+    if identity(&directories.last().unwrap().metadata()?) != identity(&parent.metadata()?) {
+        return Err(changed());
+    }
+    // A directory left by an interrupted archive can already exist without
+    // its entry being durable. Sync every link up to the inventoried home.
+    for directory in directories.iter().rev() {
+        sync(directory).map_err(|error| {
+            io::Error::other(format!(
+                "Could not sync {}: {error}",
+                directory.path().display()
+            ))
+        })?;
+    }
+    // An open directory can still sync successfully after it has been moved.
+    for (directory, child) in directories.iter().zip(directories.iter().skip(1)) {
+        let name = child.path().file_name().expect("child has a name");
+        let named =
+            fs_safety::metadata_beneath(directory, Path::new(name)).map_err(io::Error::other)?;
+        if !named.is_dir() || identity(&named) != identity(&child.metadata()?) {
+            return Err(changed());
+        }
+    }
+    require_named_home(home)
 }
 
 fn open_parent(destination: &Path) -> io::Result<fs_safety::Root> {
@@ -478,7 +528,8 @@ fn publish(
     }
     temporary.require_link(parent)?;
     rename(parent, temporary.name(), name).map_err(io::Error::other)?;
-    Ok(Publication::after_sync(sync_directory(parent)))
+    let result = sync_directory(parent);
+    verify_publication(parent, destination, temporary.identity, result)
 }
 
 fn sync_existing(
@@ -491,6 +542,15 @@ fn sync_existing(
     // directory sync failed. Sync the file we compared and its link.
     let matched = identity(&file.metadata()?);
     let result = file.sync_all().and_then(|()| sync_directory(parent));
+    verify_publication(parent, destination, matched, result)
+}
+
+fn verify_publication(
+    parent: &fs_safety::Root,
+    destination: &Path,
+    matched: (u64, u64),
+    sync_result: io::Result<()>,
+) -> io::Result<Publication> {
     if !destination
         .file_name()
         .is_some_and(|name| still_named(parent, name, matched))
@@ -500,7 +560,10 @@ fn sync_existing(
             "The alternate account history changed while syncing",
         ));
     }
-    Ok(Publication::after_sync(result))
+    Ok(match sync_result {
+        Ok(()) => Publication::Synced,
+        Err(error) => Publication::Visible(error),
+    })
 }
 
 mod sweep;
@@ -521,7 +584,7 @@ mod tests {
 
     fn copy_transcript(source: &Path, destination: &Path) -> io::Result<()> {
         stage_at(source, destination)?
-            .commit()
+            .commit(&open_read_parent(source)?)
             .map_err(io::Error::other)
     }
     #[test]
@@ -577,7 +640,9 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             assert!(staged.temporary.is_none());
         }
-        staged.commit().unwrap();
+        staged
+            .commit(&open_directory(directory.path()).unwrap())
+            .unwrap();
         let after = fs::metadata(&target).unwrap();
         assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
         assert_eq!(after.mode(), before.mode());
@@ -721,7 +786,9 @@ mod tests {
         let staged = stage_at(&source, &target).unwrap();
         fs::write(&source, b"one\n").unwrap();
 
-        staged.commit().unwrap();
+        staged
+            .commit(&open_directory(directory.path()).unwrap())
+            .unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"one\n");
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
     }
@@ -744,7 +811,7 @@ mod tests {
 
         assert!(
             staged
-                .commit()
+                .commit(&open_directory(directory.path()).unwrap())
                 .unwrap_err()
                 .contains("bounded regular file")
         );
@@ -770,7 +837,12 @@ mod tests {
         // SAFETY: the NUL-terminated pathname outlives this call.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
 
-        assert!(staged.commit().unwrap_err().contains("replaced or removed"));
+        assert!(
+            staged
+                .commit(&open_directory(directory.path()).unwrap())
+                .unwrap_err()
+                .contains("replaced or removed")
+        );
         assert!(!target.exists());
         assert_eq!(fs::read(original).unwrap(), b"history\n");
         assert!(temporary.exists());
@@ -825,9 +897,19 @@ mod tests {
     fn strict_retry_must_sync_a_previously_published_history() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.jsonl");
-        let target = directory.path().join("account/sessions/target.jsonl");
+        let account = directory.path().join("account");
+        let target = account.join("sessions/2026/11/27/target.jsonl");
         let bytes = b"history\n";
         fs::write(&source, bytes).unwrap();
+        fs::create_dir_all(account.join("sessions/2026")).unwrap();
+        let home = open_directory(&account).unwrap();
+        let expected = [
+            account.join("sessions/2026/11/27"),
+            account.join("sessions/2026/11"),
+            account.join("sessions/2026"),
+            account.join("sessions"),
+            account.clone(),
+        ];
         let stage_for_archive = || {
             stage_transcript(
                 source.clone(),
@@ -839,34 +921,92 @@ mod tests {
             )
             .unwrap()
         };
-        let failed_sync = |parent: &fs_safety::Root| {
-            assert_eq!(parent.path(), target.parent().unwrap());
-            assert_eq!(fs::read(&target).unwrap(), bytes);
-            Err(io::Error::other("injected directory sync failure"))
+        let fail_at_year = |staged: Staged| {
+            let mut synced = Vec::new();
+            let error = staged
+                .commit_with(&home, |directory| {
+                    assert_eq!(fs::read(&target).unwrap(), bytes);
+                    synced.push(directory.path().to_owned());
+                    if directory.path() == expected[2] {
+                        return Err(io::Error::other("injected directory sync failure"));
+                    }
+                    fs_safety::sync_directory(directory)
+                })
+                .unwrap_err();
+            assert!(error.contains("injected directory sync failure"));
+            assert_eq!(synced, expected[..3]);
         };
 
         let first = stage_for_archive();
         assert!(first.temporary.is_some());
-        assert!(
-            first
-                .commit_with(failed_sync)
-                .unwrap_err()
-                .contains("injected directory sync failure")
-        );
+        fail_at_year(first);
         let published = identity(&fs::metadata(&target).unwrap());
         let retry = stage_for_archive();
         assert!(retry.temporary.is_none());
-        assert!(
-            retry
-                .commit_with(failed_sync)
-                .unwrap_err()
-                .contains("injected directory sync failure")
-        );
+        fail_at_year(retry);
 
-        stage_for_archive().commit().unwrap();
+        let mut synced = Vec::new();
+        stage_for_archive()
+            .commit_with(&home, |directory| {
+                synced.push(directory.path().to_owned());
+                fs_safety::sync_directory(directory)
+            })
+            .unwrap();
+        assert_eq!(synced, expected);
         assert_eq!(identity(&fs::metadata(&target).unwrap()), published);
         assert_eq!(fs::read(&source).unwrap(), bytes);
         assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn strict_commit_refuses_an_ancestor_replaced_during_sync() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = open_directory(directory.path()).unwrap();
+        let source = home.path().join("source.jsonl");
+        let sessions = home.path().join("sessions");
+        let leaf = sessions.join("day");
+        let target = leaf.join("target.jsonl");
+        fs::write(&source, b"history\n").unwrap();
+
+        let error = stage_at(&source, &target)
+            .unwrap()
+            .commit_with(&home, |directory| {
+                fs_safety::sync_directory(directory)?;
+                if directory.path() == home.path() {
+                    let old = sessions.with_extension("old");
+                    fs::rename(&sessions, &old)?;
+                    fs::create_dir(&sessions)?;
+                    fs::rename(old.join("day"), &leaf)?;
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.contains("history directory changed"));
+        assert_eq!(fs::read(&target).unwrap(), b"history\n");
+        assert_eq!(fs::read(&source).unwrap(), b"history\n");
+    }
+
+    #[test]
+    fn strict_commit_refuses_a_new_transcript_removed_during_ancestor_sync() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = open_directory(directory.path()).unwrap();
+        let source = home.path().join("source.jsonl");
+        let target = home.path().join("sessions/target.jsonl");
+        fs::write(&source, b"history\n").unwrap();
+
+        let error = stage_at(&source, &target)
+            .unwrap()
+            .commit_with(&home, |directory| {
+                fs_safety::sync_directory(directory)?;
+                if directory.path() == home.path() {
+                    fs::remove_file(&target)?;
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(error.contains("history changed while syncing"));
+        assert!(!target.exists());
+        assert_eq!(fs::read(&source).unwrap(), b"history\n");
     }
 
     #[test]
