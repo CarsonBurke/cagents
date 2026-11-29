@@ -114,6 +114,11 @@ impl Bodies {
         spill.end = SPILL_BYTES;
         self.spill = Some(spill);
     }
+
+    #[cfg(test)]
+    pub(super) fn truncate_spill(&self) {
+        self.spill.as_ref().unwrap().file.set_len(0).unwrap();
+    }
 }
 
 pub(super) struct Region {
@@ -195,6 +200,7 @@ pub(super) enum Kind {
     Command(CommandAction),
     Agent,
     SendMessage,
+    Skill,
     Placeholder,
     Tool,
     Changes,
@@ -212,6 +218,7 @@ impl Tool {
             ItemContent::Command { action, .. } => Kind::Command(*action),
             ItemContent::Tool { name, .. } if name == "Agent" => Kind::Agent,
             ItemContent::Tool { name, .. } if name == "SendMessage" => Kind::SendMessage,
+            ItemContent::Tool { name, .. } if name == "Skill" => Kind::Skill,
             ItemContent::Tool { name, input, .. } if name == "Tool" && input.is_empty() => {
                 Kind::Placeholder
             }
