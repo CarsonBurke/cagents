@@ -67,6 +67,7 @@ impl<'a> Decryptor<'a> {
         keys: &mut impl Keys,
         attempt: impl Fn(&Key) -> Option<Zeroizing<String>>,
     ) -> Result<Zeroizing<String>, Error> {
+        cancelled(self.cancel)?;
         let stored = self
             .stored
             .get_or_insert_with(|| match keys.passwords(self.keyring) {
@@ -76,6 +77,7 @@ impl<'a> Decryptor<'a> {
                     Vec::new()
                 }
             });
+        cancelled(self.cancel)?;
         if let Some(value) = try_keys(stored, 0, &attempt).or_else(|| attempt(&derive(b""))) {
             return Ok(value);
         }

@@ -588,7 +588,7 @@ impl Cagents {
                 let cancel = self.browser_import.cancel.clone();
                 return cosmic::task::future(async move {
                     let extracted = tokio::task::spawn_blocking(move || {
-                        let mut keys = cagents_browser_import::DesktopKeys::default();
+                        let mut keys = cagents_browser_import::DesktopKeys::new(&cancel);
                         let mut cookies = Vec::new();
                         let mut seen = BTreeSet::new();
                         let mut bytes = 0usize;

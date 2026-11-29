@@ -5,15 +5,22 @@
 //! Only the requested browser's entry is read. Unrelated items, labels and
 //! secrets are never listed or logged, and failures carry no detail.
 
-use crate::{Error, Keyring, Keys};
+use crate::{Error, Keyring, Keys, cancelled};
 use secret_service::{EncryptionType, blocking::SecretService};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::AtomicBool,
+    time::Duration,
+};
 use zbus::zvariant::OwnedObjectPath;
 use zeroize::Zeroizing;
 
 type Passwords = Vec<Zeroizing<Vec<u8>>>;
 
-pub struct DesktopKeys {
+const UNLOCKED_PROBE_DEADLINE: Duration = Duration::from_secs(2);
+
+pub struct DesktopKeys<'a> {
+    cancel: &'a AtomicBool,
     kde: bool,
     available: HashMap<Keyring, Result<SecretServiceKeys, Error>>,
     // Cache each attempted source, including denials, across profiles.
@@ -28,14 +35,15 @@ enum Source {
     KWallet5,
 }
 
-impl Default for DesktopKeys {
-    fn default() -> Self {
+impl<'a> DesktopKeys<'a> {
+    pub fn new(cancel: &'a AtomicBool) -> Self {
         let kde = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
             desktop
                 .split(':')
                 .any(|name| name.eq_ignore_ascii_case("KDE"))
         });
         Self {
+            cancel,
             kde,
             available: HashMap::new(),
             deferred: HashMap::new(),
@@ -44,11 +52,11 @@ impl Default for DesktopKeys {
     }
 }
 
-impl Keys for DesktopKeys {
+impl Keys for DesktopKeys<'_> {
     fn passwords(&mut self, keyring: Keyring) -> Result<Passwords, Error> {
         self.available
             .entry(keyring)
-            .or_insert_with(|| unlocked(keyring))
+            .or_insert_with(|| unlocked(keyring, self.cancel, UNLOCKED_PROBE_DEADLINE))
             .as_ref()
             .map(|keys| keys.passwords.clone())
             .map_err(|error| *error)
@@ -102,22 +110,70 @@ fn read(item: &secret_service::blocking::Item<'_>) -> Option<Zeroizing<Vec<u8>>>
         .filter(|secret| !secret.is_empty())
 }
 
+fn unlocked(
+    keyring: Keyring,
+    cancel: &AtomicBool,
+    deadline: Duration,
+) -> Result<SecretServiceKeys, Error> {
+    cancelled(cancel)?;
+    // This runs in the synchronous extraction worker. The asynchronous probe
+    // lets a timeout drop the pending D-Bus call without leaving a worker behind.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| Error::KeyringDenied)?;
+    runtime.block_on(probe_unlocked(cancel, deadline, async |found| {
+        unlocked_items(keyring, found).await
+    }))
+}
+
+async fn probe_unlocked(
+    cancel: &AtomicBool,
+    deadline: Duration,
+    read: impl AsyncFnOnce(&mut SecretServiceKeys) -> Result<(), Error>,
+) -> Result<SecretServiceKeys, Error> {
+    let mut found = SecretServiceKeys::default();
+    let outcome = {
+        let probe = tokio::time::timeout(deadline, read(&mut found));
+        tokio::pin!(probe);
+        loop {
+            tokio::select! {
+                result = &mut probe => break result,
+                () = tokio::time::sleep(Duration::from_millis(50)) => cancelled(cancel)?,
+            }
+        }
+    };
+    match outcome {
+        Ok(result) => result.map(|()| found),
+        // A later call may stall after earlier items already supplied
+        // usable passwords. Try those before asking a desktop to unlock.
+        Err(_) if !found.passwords.is_empty() || !found.locked.is_empty() => Ok(found),
+        Err(_) => Err(Error::KeyringDenied),
+    }
+}
+
 /// Only items with the selected browser's Chromium application attribute.
-fn unlocked(keyring: Keyring) -> Result<SecretServiceKeys, Error> {
-    let Ok(service) = SecretService::connect(EncryptionType::Dh) else {
-        return Ok(SecretServiceKeys::default());
+async fn unlocked_items(keyring: Keyring, found: &mut SecretServiceKeys) -> Result<(), Error> {
+    let Ok(service) = secret_service::SecretService::connect(EncryptionType::Dh).await else {
+        return Ok(());
     };
     let items = service
         .search_items(HashMap::from([("application", keyring.application())]))
+        .await
         .map_err(|_| Error::KeyringDenied)?;
-    Ok(SecretServiceKeys {
-        passwords: items.unlocked.iter().filter_map(read).collect(),
-        locked: items
-            .locked
-            .into_iter()
-            .map(|item| item.item_path)
-            .collect(),
-    })
+    found.locked = items
+        .locked
+        .into_iter()
+        .map(|item| item.item_path)
+        .collect();
+    for item in items.unlocked {
+        if let Ok(secret) = item.get_secret().await
+            && !secret.is_empty()
+        {
+            found.passwords.push(Zeroizing::new(secret));
+        }
+    }
+    Ok(())
 }
 
 fn unlock(
@@ -250,4 +306,192 @@ fn kwallet(
     } else {
         vec![Zeroizing::new(password.as_bytes().to_vec())]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+        sync::{Arc, atomic::Ordering},
+        time::Instant,
+    };
+    use tokio::sync::Notify;
+    use zbus::zvariant::OwnedValue;
+
+    struct StalledSecretService(Arc<Notify>);
+
+    #[zbus::interface(name = "org.freedesktop.Secret.Service")]
+    impl StalledSecretService {
+        async fn open_session(
+            &self,
+            _algorithm: &str,
+            _input: OwnedValue,
+        ) -> (OwnedValue, OwnedObjectPath) {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    struct Wallet;
+
+    #[zbus::interface(name = "org.kde.KWallet")]
+    impl Wallet {
+        #[zbus(name = "isEnabled")]
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        #[zbus(name = "networkWallet")]
+        fn network_wallet(&self) -> &str {
+            "test wallet"
+        }
+
+        #[zbus(name = "open")]
+        fn open(&self, wallet: &str, _window: i64, application: &str) -> i32 {
+            assert_eq!(wallet, "test wallet");
+            assert_eq!(application, "cagents");
+            1
+        }
+
+        #[zbus(name = "readPassword")]
+        fn read_password(
+            &self,
+            handle: i32,
+            folder: &str,
+            entry: &str,
+            _application: &str,
+        ) -> &str {
+            assert_eq!(handle, 1);
+            assert_eq!(folder, Keyring::Chromium.kwallet_folder());
+            assert_eq!(entry, Keyring::Chromium.entry());
+            "fixture password"
+        }
+
+        #[zbus(name = "close")]
+        fn close(&self, _handle: i32, _force: bool, _application: &str) -> i32 {
+            0
+        }
+    }
+
+    struct Process(Child);
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn stalled_secret_service_allows_wallet_fallback_and_cancellation() {
+        const CHILD: &str = "CAGENTS_TEST_PRIVATE_KEYRING";
+        if std::env::var_os(CHILD).is_some() {
+            exercise_private_bus();
+            return;
+        }
+        let mut bus = Process(
+            Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut address = String::new();
+        BufReader::new(bus.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        assert!(!address.is_empty());
+        let mut child = Process(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "keyring::tests::stalled_secret_service_allows_wallet_fallback_and_cancellation",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("DBUS_SESSION_BUS_ADDRESS", address.trim())
+                .env("XDG_CURRENT_DESKTOP", "KDE")
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert!(status.success(), "private keyring fixture failed: {status}");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "private keyring fixture timed out"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_probe_keeps_passwords_read_before_a_later_call_stalls() {
+        let cancel = AtomicBool::new(false);
+        let available = probe_unlocked(&cancel, Duration::ZERO, async |found| {
+            found
+                .passwords
+                .push(Zeroizing::new(b"fixture password".to_vec()));
+            std::future::pending().await
+        })
+        .await
+        .unwrap();
+        assert_eq!(available.passwords[0].as_slice(), b"fixture password");
+    }
+
+    fn exercise_private_bus() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let received = Arc::new(Notify::new());
+                let _bus = zbus::connection::Builder::session()
+                    .unwrap()
+                    .serve_at(
+                        "/org/freedesktop/secrets",
+                        StalledSecretService(Arc::clone(&received)),
+                    )
+                    .unwrap()
+                    .name("org.freedesktop.secrets")
+                    .unwrap()
+                    .serve_at("/modules/kwalletd6", Wallet)
+                    .unwrap()
+                    .name("org.kde.kwalletd6")
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap();
+
+                let fallback = tokio::task::spawn_blocking(|| {
+                    let cancel = AtomicBool::new(false);
+                    let mut keys = DesktopKeys::new(&cancel);
+                    assert!(matches!(
+                        keys.passwords(Keyring::Chromium),
+                        Err(Error::KeyringDenied)
+                    ));
+                    let passwords = keys
+                        .deferred_passwords(Keyring::Chromium, 0)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(passwords[0].as_slice(), b"fixture password");
+                });
+                received.notified().await;
+                fallback.await.unwrap();
+
+                let cancel = Arc::new(AtomicBool::new(false));
+                let probe_cancel = Arc::clone(&cancel);
+                let probe = tokio::task::spawn_blocking(move || {
+                    unlocked(Keyring::Chromium, &probe_cancel, Duration::from_secs(60))
+                });
+                received.notified().await;
+                cancel.store(true, Ordering::Relaxed);
+                assert!(matches!(probe.await.unwrap(), Err(Error::Cancelled)));
+            });
+    }
 }
