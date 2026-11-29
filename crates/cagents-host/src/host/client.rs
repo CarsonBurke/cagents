@@ -620,19 +620,39 @@ pub(super) fn ensure_control_open(host: &SharedHost) -> Result<(), ProtocolError
     Ok(())
 }
 
-/// Fresh read-only clients must still complete their Connect handshake while
-/// the ordinary exit caller retains original child tickets. This is not the
-/// general mutation gate used by account/worktree/provider operations.
+/// Fresh read-only clients can connect while ordinary exit waits for
+/// already admitted operations or retains original child tickets.
 fn ensure_inspection_open(host: &SharedHost) -> Result<(), ProtocolError> {
     if host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .ordinary_exit_cleanup_pending()
+        .ordinary_exit_admitted()
     {
         Ok(())
     } else {
         ensure_control_open(host)
     }
+}
+
+fn ordinary_exit_waiting_for_control(host: &SharedHost) -> bool {
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .ordinary_exit_waiting_for_control()
+}
+
+/// These requests observe host state under its mutex or authenticate their
+/// own connection. Neither needs to retain admission across shutdown.
+fn exit_inspection_request(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::BuildInfo
+            | ClientRequest::StartupState
+            | ClientRequest::List
+            | ClientRequest::ListPage { .. }
+            | ClientRequest::ReadTerminalLineage { .. }
+            | ClientRequest::ListResidentTerminals
+            | ClientRequest::Authenticate { .. }
+    )
 }
 
 fn chat_startup_request(request: &ClientRequest) -> bool {
@@ -657,7 +677,7 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
     if !host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .ordinary_exit_cleanup_pending()
+        .ordinary_exit_admitted()
     {
         return ensure_control_open(host).map_err(|mut failure| {
             // This refused startup admitted no provider work. The same card
@@ -669,24 +689,19 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
             failure
         });
     }
-    if matches!(
-        request,
-        ClientRequest::BuildInfo
-            | ClientRequest::StartupState
-            | ClientRequest::List
-            | ClientRequest::ListPage { .. }
-            | ClientRequest::ReadTerminalLineage { .. }
-            | ClientRequest::ListResidentTerminals
-            | ClientRequest::Attach { .. }
-            | ClientRequest::Detach { .. }
-            | ClientRequest::Snapshot { .. }
-            | ClientRequest::TerminalAcknowledge { .. }
-            | ClientRequest::AcknowledgeRedraw { .. }
-            | ClientRequest::WatchTerminals
-            | ClientRequest::Authenticate { .. }
-            | ClientRequest::CloseTerminalChecked { .. }
-            | ClientRequest::CloseTerminalSource { .. }
-    ) {
+    if exit_inspection_request(request)
+        || matches!(
+            request,
+            ClientRequest::Attach { .. }
+                | ClientRequest::Detach { .. }
+                | ClientRequest::Snapshot { .. }
+                | ClientRequest::TerminalAcknowledge { .. }
+                | ClientRequest::AcknowledgeRedraw { .. }
+                | ClientRequest::WatchTerminals
+                | ClientRequest::CloseTerminalChecked { .. }
+                | ClientRequest::CloseTerminalSource { .. }
+        )
+    {
         return Ok(());
     }
     if let ClientRequest::ShutdownV1 { version, .. } = request
@@ -1583,6 +1598,9 @@ fn process_wire_request(
                     .ok_or_else(control_gate::busy)?
             };
             (Some(exclusive), None)
+        }
+        None if exit_inspection_request(&request) && ordinary_exit_waiting_for_control(host) => {
+            (None, None)
         }
         // A snapshot waits for the worker's next frame, which can take
         // seconds. It is admitted as terminal I/O only while its read is
@@ -3320,7 +3338,10 @@ fn prepare_resume(
     ProtocolError,
 > {
     let gate = control_gate(host);
-    let _control = gate.shared();
+    // A plain handshake publishes only the already authenticated host proof.
+    // Resume still waits for admitted mutations so it can attach safely.
+    let _control =
+        (!(cursors.is_empty() && ordinary_exit_waiting_for_control(host))).then(|| gate.shared());
     ensure_inspection_open(host).map_err(|mut failure| {
         // A refused Connect has admitted no mutations or uncertain writes.
         // Only this shutdown gate is retryable; expected-host/proof validation

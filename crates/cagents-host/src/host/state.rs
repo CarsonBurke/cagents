@@ -466,6 +466,7 @@ pub(crate) struct HostState {
     shutdown_requested: bool,
     /// Ordinary exit has closed new child reservations but still owns exact
     /// preexisting tickets. This is independent of terminal/model inventory.
+    ordinary_exit_control_pending: bool,
     ordinary_exit_cleanup_pending: bool,
     /// Registration and the final delivery snapshot share this HostState lock.
     /// A client thread accepted before the seal may register only as closed.
@@ -694,6 +695,7 @@ impl HostState {
             last_viewport_epoch: 0,
             shutting_down: false,
             shutdown_requested: false,
+            ordinary_exit_control_pending: false,
             ordinary_exit_cleanup_pending: false,
             ordinary_exit_registration_closed: false,
             checked_close_replies: BTreeSet::new(),
@@ -2947,7 +2949,22 @@ impl HostState {
         }
     }
 
+    pub(super) fn begin_ordinary_exit_control(&mut self) {
+        self.ordinary_exit_control_pending = true;
+        self.shutting_down = true;
+        self.shutdown_requested = true;
+    }
+
+    pub(super) fn ordinary_exit_waiting_for_control(&self) -> bool {
+        self.ordinary_exit_control_pending
+    }
+
+    pub(super) fn ordinary_exit_admitted(&self) -> bool {
+        self.ordinary_exit_control_pending || self.ordinary_exit_cleanup_pending
+    }
+
     pub(super) fn begin_ordinary_exit_cleanup(&mut self) {
+        self.ordinary_exit_control_pending = false;
         self.ordinary_exit_cleanup_pending = true;
         self.shutting_down = true;
         self.shutdown_requested = true;
@@ -3110,7 +3127,7 @@ impl HostState {
             }
         }
         // A late startup result cannot revoke already-owned ordinary exit.
-        if !self.ordinary_exit_cleanup_pending {
+        if !self.ordinary_exit_admitted() {
             if self.shutting_down
                 && let Some(courier) = &self.mailbox
             {

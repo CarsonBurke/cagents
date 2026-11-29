@@ -533,6 +533,40 @@ fn startup_error_reports_the_actual_host_failure_instead_of_ready_timeout() {
 }
 
 #[test]
+fn ordinary_exit_serves_inspection_while_admitted_control_is_busy() {
+    const NAME: &str =
+        "host::exit_drain_tests::ordinary_exit_serves_inspection_while_admitted_control_is_busy";
+    let Some(_) = private_runtime(NAME) else {
+        return;
+    };
+    let paths = RuntimePaths::discover().unwrap();
+    let (host, completed, running) = run_host();
+    let gate = host.lock().unwrap().control_gate.clone();
+    let admitted = gate.shared();
+    host.lock().unwrap().request_shutdown();
+    crate::daemon::wake();
+    wait_for(|| host.lock().unwrap().ordinary_exit_admitted());
+    assert!(!host.lock().unwrap().ordinary_exit_cleanup_pending());
+    assert_lease_held(&paths);
+
+    let mut inspection = Rpc::connect(&paths.socket);
+    assert!(matches!(
+        inspection.request(ClientRequest::List).unwrap(),
+        ServerResponse::Listed { terminals } if terminals.is_empty()
+    ));
+    assert!(completed.try_recv().is_err());
+
+    // Release only the admitted holder. The open read-only socket supplies
+    // no wake for the accept loop's handover to the exit writer.
+    drop(admitted);
+    completed.recv_timeout(EVENTUALLY).unwrap().unwrap();
+    running.join().unwrap();
+    assert!(!paths.socket.exists());
+    assert!(!HostLease::is_held(&paths).unwrap());
+    drop(inspection);
+}
+
+#[test]
 fn ordinary_host_exit_keeps_fresh_clients_and_lease_until_late_original_is_reaped() {
     const NAME: &str = "host::exit_drain_tests::ordinary_host_exit_keeps_fresh_clients_and_lease_until_late_original_is_reaped";
     let Some(root) = private_runtime(NAME) else {

@@ -1714,6 +1714,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         let progress_epoch = ordinary_exit_drain
             .as_ref()
             .map(|drain| drain.progress_epoch());
+        let exit_requested = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_shutting_down();
         if let Some(drain) = &ordinary_exit_drain {
             if !ordinary_cleanup_started {
                 ordinary_cleanup_started = finish_shutdown_owners(&host, &mut runtime_error, false);
@@ -1732,32 +1736,36 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 sealed_deliveries = Some(state.close_ordinary_exit_registration());
                 break;
             }
-        } else if host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_shutting_down()
-        {
-            let Some(drain) = begin_ordinary_exit(&host) else {
-                break; // saved committed-successor decision, before teardown
-            };
-            ordinary_exit_drain = Some(drain);
+        } else if exit_requested {
+            match begin_ordinary_exit(&host, runtime_error.is_none()) {
+                OrdinaryExit::WaitingForControl => {}
+                OrdinaryExit::CommittedUpgrade => break,
+                OrdinaryExit::Draining(drain) => {
+                    ordinary_exit_drain = Some(drain);
 
-            // Stop autonomous producers once, then use the original ordinary
-            // cleanup paths. No producer/reaper waits while holding control.
-            drop(stall_watch.take());
-            drop(automation_broker.take());
-            drop(courier.take());
-            host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
-            drop(work_board.take());
-            ordinary_cleanup_started = finish_shutdown_owners(&host, &mut runtime_error, false);
-            tracing::info!(pending = %ordinary_exit_drain.as_ref().unwrap().pending_description(),
-                "ordinary daemon exit retains its listener and lease until exact child absence is sealed");
-            continue;
+                    // Stop autonomous producers once, then use the original
+                    // cleanup paths, outside control admission.
+                    drop(stall_watch.take());
+                    drop(automation_broker.take());
+                    drop(courier.take());
+                    host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
+                    drop(work_board.take());
+                    ordinary_cleanup_started =
+                        finish_shutdown_owners(&host, &mut runtime_error, false);
+                    tracing::info!(pending = %ordinary_exit_drain.as_ref().unwrap().pending_description(),
+                        "ordinary daemon exit retains its listener and lease until exact child absence is sealed");
+                    continue;
+                }
+            }
         }
 
-        let deadline =
-            lifecycle.maintain(&host, client_capacity.active.load(Ordering::Acquire) != 0);
-        if ordinary_exit_drain.is_none()
+        let waiting_for_control = exit_requested && ordinary_exit_drain.is_none();
+        let deadline = if waiting_for_control {
+            None
+        } else {
+            lifecycle.maintain(&host, client_capacity.active.load(Ordering::Acquire) != 0)
+        };
+        if !exit_requested
             && host
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1765,8 +1773,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         {
             #[cfg(all(test, target_os = "linux"))]
             exit_drain_tests::lifecycle_retention_tests::observe_lifecycle_idle_shutdown();
-            // Lifecycle idle uses the same begin/seal path as requested exit.
-            // A pending drain must keep accepting inspection and checked Close.
+            // A newly requested idle exit must try the writer before waiting
+            // for new socket activity.
             continue;
         }
         let fatal = match accept_client(
@@ -1781,8 +1789,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             // exits, a holder exits, a signal arrives, or a real retention/development
             // idle deadline expires. There is no periodic polling timer.
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                daemon::wait_for_activity_until(&listener, deadline, lifecycle.waiting_holders())
-                    .err()
+                let holders = if waiting_for_control {
+                    &[]
+                } else {
+                    lifecycle.waiting_holders()
+                };
+                daemon::wait_for_activity_until(&listener, deadline, holders).err()
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
             Err(error) => Some(error),
@@ -1849,26 +1861,31 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
 }
 
-/// The ordinary exit caller owns the permit. Keep reservation closure and
-/// public quiescence under the existing writer, then release both locks before
-/// invoking any producer Drop, provider cleanup, child wait or client work.
-fn begin_ordinary_exit(host: &SharedHost) -> Option<crate::daemon::child_reaper::ExitDrain> {
-    let gate = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate);
-    let _control = gate.exclusive();
-    // Save intentional successor transfer BEFORE finish_upgrade takes its
-    // state. Such a handoff is not a claim of original-child absence.
-    if host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .has_committed_upgrade()
-    {
-        return None;
-    }
+enum OrdinaryExit {
+    WaitingForControl,
+    CommittedUpgrade,
+    Draining(crate::daemon::child_reaper::ExitDrain),
+}
+
+/// The shutdown latch and an upgrade's final admission share HostState.
+/// Keep inspection open while previously admitted operations still finish.
+fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryExit {
+    let gate = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.has_committed_upgrade() {
+            return OrdinaryExit::CommittedUpgrade;
+        }
+        state.begin_ordinary_exit_control();
+        Arc::clone(&state.control_gate)
+    };
+    let Some(_control) = gate.exit_exclusive(listener_available) else {
+        return OrdinaryExit::WaitingForControl;
+    };
     let drain = crate::daemon::child_reaper::begin_exit_drain();
     host.lock()
         .unwrap_or_else(|p| p.into_inner())
         .begin_ordinary_exit_cleanup();
-    Some(drain)
+    OrdinaryExit::Draining(drain)
 }
 
 fn close_shutdown_deliveries(host: &SharedHost, deliveries: &[Arc<delivery::DeliveryQueue>]) {
