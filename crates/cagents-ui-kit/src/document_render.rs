@@ -500,9 +500,12 @@ struct ParsedDocument {
 
 impl ParsedDocument {
     fn open(path: &Path) -> Result<Self, String> {
-        let bytes = read_document(path)?;
-        let pdf = Pdf::new(Arc::new(bytes))
-            .map_err(|error| format!("This PDF could not be read: {error:?}."))?;
+        Self::parse(Arc::new(read_document(path)?))
+    }
+
+    fn parse(bytes: Arc<Vec<u8>>) -> Result<Self, String> {
+        let pdf =
+            Pdf::new(bytes).map_err(|error| format!("This PDF could not be read: {error:?}."))?;
         let count = pdf.pages().len();
         if count == 0 {
             return Err("This PDF declares no pages.".into());
@@ -873,6 +876,10 @@ mod tests {
             "<< /Length 43 >>\nstream\n0 0 0 rg 0 0 10 11 re f\n1 1 1 rg\nendstream",
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
         ];
+        pdf_from_objects(&objects)
+    }
+
+    pub(super) fn pdf_from_objects(objects: &[&str]) -> Vec<u8> {
         let mut pdf = String::from("%PDF-1.7\n");
         let mut offsets = Vec::new();
         for (index, body) in objects.iter().enumerate() {

@@ -15,7 +15,8 @@ use super::{
     DocumentPage, FRAME_HEADER_BYTES, MAX_HELPER_CPU_SECONDS, MAX_PDF_PAGES, MAX_STDERR_BYTES,
     MAX_ZOOM_FACTOR, MIN_ZOOM_FACTOR, PAGE_SIZE_BYTES, PDF_PAGE_SCALE, PageHeader, PageSize,
     ParsedDocument, Path, PathBuf, PdfTone, REAP_GRACE, RENDER_TIMEOUT, Read, Stdio, Write,
-    decode_sizes, helper_command, helper_failure, restrict_helper_resources, u64_at, write_frame,
+    decode_sizes, helper_command, helper_failure, read_document, restrict_helper_resources, u64_at,
+    write_frame,
 };
 
 pub(super) const SESSION_ARG: &str = "--session";
@@ -23,6 +24,9 @@ pub(super) const SESSION_ARG: &str = "--session";
 const REQUEST_BYTES: usize = 16;
 // Hidden panes can retain their viewer state, including its page cache.
 const HELPER_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+// Leave room for decoding the next page and for its raster under the helper's
+// address-space limit. A single unusually large page may use more during render.
+const RETAINED_PAGE_STREAM_BYTES: usize = 32 * 1024 * 1024;
 const TIMED_OUT: &str = "This document could not be rendered in time.";
 
 #[derive(Debug, PartialEq)]
@@ -80,6 +84,7 @@ pub(super) fn serve(path: &Path) -> Result<(), String> {
         &mut io::stdin().lock(),
         &mut io::stdout().lock(),
         arm_cpu_limit,
+        RETAINED_PAGE_STREAM_BYTES,
     )
 }
 
@@ -88,8 +93,9 @@ fn serve_pages(
     input: &mut impl Read,
     output: &mut impl Write,
     reset_cpu_budget: impl Fn() -> io::Result<()>,
+    stream_budget: usize,
 ) -> Result<(), String> {
-    let mut document = None;
+    let mut session = None;
     let mut bytes = [0; REQUEST_BYTES];
     loop {
         // EOF before a request means the reader has closed its document.
@@ -101,13 +107,65 @@ fn serve_pages(
         let request = PageRequest::decode(bytes)
             .ok_or_else(|| "The document render request was not understood.".to_owned())?;
         reset_cpu_budget().map_err(safety_error)?;
-        let include_sizes = document.is_none();
-        let document = match &mut document {
-            Some(document) => document,
-            slot => slot.insert(ParsedDocument::open(path)?),
+        let include_sizes = session.is_none();
+        let session = match &mut session {
+            Some(session) => session,
+            slot => slot.insert(PageSession {
+                bytes: Arc::new(read_document(path)?),
+                parsed: None,
+            }),
         };
-        let page = document.render(request.index, request.tone, request.zoom)?;
+        let page = session.render(&request, stream_budget)?;
         write_frame(output, &page, include_sizes)?;
+    }
+}
+
+struct PageSession {
+    bytes: Arc<Vec<u8>>,
+    parsed: Option<ParsedPages>,
+}
+
+struct ParsedPages {
+    document: ParsedDocument,
+    rendered: Vec<bool>,
+    stream_bytes: usize,
+}
+
+impl PageSession {
+    fn render(
+        &mut self,
+        request: &PageRequest,
+        stream_budget: usize,
+    ) -> Result<DocumentPage, String> {
+        let parsed = match &mut self.parsed {
+            Some(parsed) => parsed,
+            slot => {
+                let document = ParsedDocument::parse(Arc::clone(&self.bytes))?;
+                let rendered = vec![false; document.sizes.len()];
+                slot.insert(ParsedPages {
+                    document,
+                    rendered,
+                    stream_bytes: 0,
+                })
+            }
+        };
+        let page = parsed
+            .document
+            .render(request.index, request.tone, request.zoom)?;
+        if !std::mem::replace(&mut parsed.rendered[request.index], true) {
+            // Hayro keeps the decoded stream with the page. Once rendering
+            // has used it, reading its length needs no additional decoding.
+            let bytes = parsed.document.pdf.pages()[request.index]
+                .page_stream()
+                .map_or(0, <[u8]>::len);
+            parsed.stream_bytes = parsed.stream_bytes.saturating_add(bytes);
+            if parsed.stream_bytes >= stream_budget {
+                // Keep the original file bytes for the next parse. The frame
+                // already owns its raster and the parent has the geometry.
+                self.parsed = None;
+            }
+        }
+        Ok(page)
     }
 }
 
@@ -377,7 +435,7 @@ mod tests {
     use crate::{
         document_render::{
             frame_header, frame_sizes,
-            tests::{helper, one_page_pdf},
+            tests::{helper, one_page_pdf, pdf_from_objects},
         },
         editor::PdfPage,
     };
@@ -414,10 +472,16 @@ mod tests {
             frames: Vec::new(),
         };
         let budgets = std::cell::Cell::new(0);
-        serve_pages(&path, &mut requests.as_slice(), &mut output, || {
-            budgets.set(budgets.get() + 1);
-            Ok(())
-        })
+        serve_pages(
+            &path,
+            &mut requests.as_slice(),
+            &mut output,
+            || {
+                budgets.set(budgets.get() + 1);
+                Ok(())
+            },
+            RETAINED_PAGE_STREAM_BYTES,
+        )
         .unwrap();
         assert_eq!(budgets.get(), 2);
 
@@ -439,6 +503,69 @@ mod tests {
             "the page sizes travel only once"
         );
         assert_eq!(&pixels[..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn the_helper_releases_decoded_streams_at_the_budget_without_changing_frames() {
+        use std::cell::Cell;
+
+        let black = "0 0 0 rg 0 0 10 11 re f\n";
+        let red = "1 0 0 rg 0 0 10 11 re f\n";
+        let stream = |text: &str| format!("<< /Length {} >>\nstream\n{text}endstream", text.len());
+        let bytes = pdf_from_objects(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 21 11] /Contents 5 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 11 21] /Contents 6 0 R >>",
+            &stream(black),
+            &stream(red),
+        ]);
+        let budget = black.len() + red.len();
+        let mut session = PageSession {
+            bytes: Arc::new(bytes),
+            parsed: None,
+        };
+        let first = PageRequest::at(0, PdfTone::Original, PDF_PAGE_SCALE);
+        let second = PageRequest::at(1, PdfTone::Original, PDF_PAGE_SCALE);
+        let original = session.render(&first, budget).unwrap();
+        let repeat = session.render(&first, budget).unwrap();
+        let parsed = session.parsed.as_ref().unwrap();
+        assert_eq!(parsed.stream_bytes, black.len());
+        assert!(Arc::ptr_eq(&original.sizes, &repeat.sizes));
+        session.render(&second, budget).unwrap();
+        assert!(session.parsed.is_none());
+        assert_eq!(session.render(&first, budget).unwrap(), original);
+
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("report.pdf");
+        let requests = [
+            first.encode(),
+            first.encode(),
+            second.encode(),
+            first.encode(),
+        ]
+        .concat();
+        let render = |stream_budget| {
+            fs::write(&path, session.bytes.as_slice()).unwrap();
+            let mut frames = Vec::new();
+            let requests_seen = Cell::new(0);
+            serve_pages(
+                &path,
+                &mut requests.as_slice(),
+                &mut frames,
+                || {
+                    // Reopening a changed pathname after rotation would fail.
+                    if requests_seen.replace(requests_seen.get() + 1) == 1 {
+                        fs::remove_file(&path)?;
+                    }
+                    Ok(())
+                },
+                stream_budget,
+            )
+            .unwrap();
+            frames
+        };
+        assert_eq!(render(budget), render(usize::MAX));
     }
 
     #[tokio::test]
