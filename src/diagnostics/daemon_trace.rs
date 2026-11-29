@@ -59,14 +59,12 @@ impl<S: Subscriber> Layer<S> for Events {
             Level::ERROR => TraceLevel::Error,
             _ => return,
         };
-        let path = metadata
-            .file()
-            .map(source_path)
-            .unwrap_or(metadata.target());
-        let at = match metadata.line() {
-            Some(line) => SourceText(bounded(&format!("{path}:{line}"))),
-            None => SourceText(bounded(path)),
+        // The log bridge has no static source location and carries the real
+        // location as dynamic data. Only persist native tracing metadata.
+        let (Some(file), Some(line)) = (metadata.file(), metadata.line()) else {
+            return;
         };
+        let at = SourceText(bounded(&format!("{}:{line}", source_path(file))));
         let name = metadata.name();
         let event = Event::DaemonTrace {
             level,
@@ -170,7 +168,7 @@ mod tests {
                 || {
                     tracing::info!("discard_info");
                     if level == Level::WARN {
-                        tracing::warn!(name: "retained_resume_attach_failed", text = %secret, "provider returned {secret}");
+                        tracing::warn!(name: "The restarted conversation did not take over its agent", text = %secret, "provider returned {secret}");
                     } else {
                         tracing::error!(text = %secret, "provider returned {secret}");
                     }
@@ -196,7 +194,7 @@ mod tests {
             [
                 super::super::Record { event: Event::DaemonTrace { level: TraceLevel::Warn, at, name: Some(name) }, .. },
                 super::super::Record { event: Event::DaemonTrace { level: TraceLevel::Error, name: None, .. }, .. }
-            ] if at.as_str().contains("daemon_trace.rs:") && name.as_str() == "retained_resume_attach_failed"
+            ] if at.as_str().contains("daemon_trace.rs:") && name.as_str() == "The restarted conversation did not take over its agent"
         ));
         assert_ne!(records[0].run, records[1].run);
     }

@@ -1719,10 +1719,10 @@ impl<'a> RestartAttachment<'a> {
         match adopt_resumed(host, &self) {
             Ok(changed) => changed,
             Err(error) => {
+                const ATTACH_FAILED: &str =
+                    "The restarted conversation did not take over its agent";
                 tracing::warn!(
-                    name: "retained_resume_attach_failed",
-                    chat = %self.session.id, %error,
-                    "The restarted conversation did not take over its agent"
+                    name: ATTACH_FAILED, chat = %self.session.id, %error, "{ATTACH_FAILED}"
                 );
                 false
             }

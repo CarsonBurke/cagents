@@ -381,9 +381,11 @@ The daemon retains warning and error callsites in
 `$XDG_STATE_HOME` when set. Development builds use their own storage directory.
 The log rotates through five private files of at most 2 MiB each. Records
 contain the level, source location, build version and any name declared at
-the callsite. They omit formatted messages and field values, which can
-contain prompts or other private data. Look up the source location at the
-recorded build version for the full diagnostic text.
+the callsite. A fixed warning such as a restarted conversation failing to
+take over its agent is available directly when the callsite names it.
+Records omit formatted messages and field values, which can contain prompts
+or other private data. Look up the source location at the recorded build
+version for the full diagnostic text.
 
 The adjacent `diagnostics/cagentsd.0.jsonl` lifecycle log includes recovered
 panic locations. Run `cagents diagnostics` to summarize those lifecycle records.
