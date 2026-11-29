@@ -1,7 +1,7 @@
 //! Exact row ownership across publications that only record an observation time.
 
 use crate::chat::Item;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 #[derive(Default)]
@@ -14,6 +14,20 @@ pub(super) struct Owners {
 struct Alias {
     current: Weak<Item>,
     anchor: Weak<Item>,
+}
+
+pub(super) fn is_tail_extension(previous: &[Arc<Item>], current: &[Arc<Item>]) -> bool {
+    if previous.is_empty()
+        || previous.len() >= current.len()
+        || !previous
+            .iter()
+            .zip(current)
+            .all(|(old, next)| old.id == next.id)
+    {
+        return false;
+    }
+    let mut ids = HashSet::with_capacity(current.len());
+    current.iter().all(|item| ids.insert(item.id.as_str()))
 }
 
 impl Owners {
@@ -42,8 +56,8 @@ impl Owners {
                 .any(|alias| owner.ptr_eq(&alias.anchor))
     }
 
-    /// The caller supplies the two windows of one conversation with the same
-    /// ordered IDs. A changed window discards its aliases before consulting this.
+    /// The caller supplies two windows whose existing ordered rows line up.
+    /// Rows appended at the live edge have no earlier action owners to carry.
     pub(super) fn observe(
         &mut self,
         previous: &[Arc<Item>],
