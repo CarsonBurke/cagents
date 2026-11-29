@@ -15553,6 +15553,63 @@ fn a_saved_stop_settles_only_its_tools_across_older_pages() {
 }
 
 #[test]
+fn a_saved_stop_follows_results_across_task_notices_but_not_message_forks() {
+    const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
+    let notices = [
+        json!({"type":"system","subtype":"task_started","uuid":"task-start",
+            "parentUuid":"call-carrier","task_id":"background","tool_use_id":"other-agent"}),
+        json!({"type":"user","uuid":"task-start","parentUuid":"call-carrier","isMeta":true,
+            "origin":{"kind":"task-notification"},
+            "message":{"role":"user","content":"<task-notification><task-id>background</task-id><status>completed</status></task-notification>"}}),
+    ];
+    for notice in notices {
+        for (result_parent, fork, status) in [
+            ("call-carrier", false, ToolStatus::Stopped),
+            ("task-start", false, ToolStatus::Stopped),
+            ("call-carrier", true, ToolStatus::Denied),
+            ("task-start", true, ToolStatus::Denied),
+        ] {
+            let mut transcript = tempfile::tempfile().unwrap();
+            let mut refusal = stop_refusal();
+            refusal["parentUuid"] = json!(result_parent);
+            for frame in [stop_call(), notice.clone(), refusal] {
+                writeln!(transcript, "{frame}").unwrap();
+            }
+            if fork {
+                let sibling = json!({"type":"assistant","uuid":"fork","parentUuid":"call-carrier",
+                "message":{"content":[{"type":"text","text":"Another branch"}]}});
+                writeln!(transcript, "{sibling}").unwrap();
+            }
+            transcript.rewind().unwrap();
+            let mut history = History::index_for_start(
+                transcript,
+                SESSION,
+                4096,
+                16,
+                vec![StopReceipt {
+                    id: "saved:stop".into(),
+                    anchors: vec!["missing-live-refusal".into(), "call-carrier".into()],
+                }],
+            )
+            .unwrap();
+            let mut adapter = Claude::default();
+            let mut step = Step::default();
+            for record in history.page().unwrap() {
+                adapter.history_message(&record, &mut step).unwrap();
+            }
+            let items = last_items(&step.events);
+            let tool = items.iter().find(|item| item.id == "toolu_stop").unwrap();
+            assert_eq!(
+                tool.content.status(),
+                Some(status),
+                "{notice}, parent: {result_parent}, fork: {fork}"
+            );
+            assert!(items.iter().any(|item| item.id == "saved:stop"));
+        }
+    }
+}
+
+#[test]
 fn a_saved_stop_respects_a_scheduled_turn_boundary_and_sibling_branch() {
     const SESSION: &str = "4a6def45-da52-4c57-a1bc-1932312dab8e";
     let mut transcript = tempfile::tempfile().unwrap();
