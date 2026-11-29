@@ -1973,6 +1973,8 @@ impl Cagents {
                     ),
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
+                    self.card_state(card)
+                        .map(|state| self.card_display_title(state)),
                 );
                 if !runtime.closed_elsewhere
                     && let Some(recovery) = self.account_recovery_controls(card)
@@ -2085,6 +2087,13 @@ pub(super) fn family_label(provider: Provider) -> &'static str {
         Provider::Antigravity => "Antigravity",
         Provider::Muse => "Muse",
     }
+}
+
+/// Whether a provider's conversation `title` reads as the pane header's
+/// `shown` name, as it does once it has become the channel's name.
+fn names_same_pane(title: &str, shown: &str) -> bool {
+    title.trim() == shown.trim()
+        || crate::workspace_model::channel_title(title).is_some_and(|named| named == shown)
 }
 
 /// The worktree a conversation runs in.
@@ -3654,6 +3663,7 @@ impl Runtime {
             None,
             fresh_available,
             None,
+            None,
         )
     }
 
@@ -3673,6 +3683,7 @@ impl Runtime {
         reset_controls: Option<crate::app::account_ui::resets::Controls>,
         fresh_available: bool,
         provider_note: Option<String>,
+        pane_title: Option<&str>,
     ) -> Element<'a, Message> {
         let transition = transition.into();
         let transitioning = !matches!(transition, ViewTransition::Idle);
@@ -4171,9 +4182,16 @@ impl Runtime {
         // and a genuine failure reaches them through the error surface
         // further down. Notices are prose in the transcript now, beside the
         // rest of what the session said.
+        //
+        // The pane's header names the pane, and a provider's name for its
+        // conversation becomes that name, so repeating it here stacked the
+        // same words twice. The heading stays only where it says something
+        // the header doesn't: a pane the user renamed, or the primary chat of
+        // a channel the user named.
         let mut content: Vec<Element<'_, Message>> = snapshot
             .title
             .iter()
+            .filter(|title| !pane_title.is_some_and(|shown| names_same_pane(title, shown)))
             .map(|title| -> Element<'_, Message> { design::heading(title.as_str()).into() })
             .collect();
         if self.changes.open {
@@ -10227,5 +10245,28 @@ mod prepared_disclosure_tests {
             assert!(Arc::ptr_eq(&current[0], &palettes[0]));
             assert!(Arc::ptr_eq(&current[1], &palettes[1]));
         }
+    }
+}
+
+#[cfg(test)]
+mod pane_heading_tests {
+    use super::names_same_pane;
+
+    #[test]
+    fn a_conversation_named_like_its_pane_is_not_repeated() {
+        assert!(names_same_pane(
+            "Take Over Claude Lead",
+            "Take Over Claude Lead"
+        ));
+        assert!(names_same_pane(
+            "  Take Over Claude Lead\n",
+            "Take Over Claude Lead"
+        ));
+    }
+
+    #[test]
+    fn a_renamed_pane_keeps_the_conversation_heading() {
+        assert!(!names_same_pane("Take Over Claude Lead", "Release review"));
+        assert!(!names_same_pane("Take Over Claude Lead", "Claude"));
     }
 }
