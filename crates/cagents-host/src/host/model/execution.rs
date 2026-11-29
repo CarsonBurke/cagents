@@ -8575,8 +8575,8 @@ mod tests {
         assert_eq!(registry.agent_run(interrupted.id).unwrap(), interrupted);
         assert_eq!(registry.standing_agent_run(agent).unwrap(), accepted.run);
         assert_eq!(
-            registry.unfinished_agent_runs(agent).unwrap(),
-            [accepted.run.clone()]
+            registry.unfinished_agent_runs(agent).unwrap().as_slice(),
+            std::slice::from_ref(&accepted.run)
         );
 
         let AcceptanceError::LimitReached(refusal) = registry
