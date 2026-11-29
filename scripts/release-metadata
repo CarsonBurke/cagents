@@ -381,7 +381,7 @@ def feed(directory: Path, destination: Path, generation: int, bridge: Path | Non
         target = Path(os.path.relpath(downloads.resolve() / release.name, latest.parent.resolve()))
         newest = max(
             (key for path in downloads.iterdir() if path.name.startswith("v")
-             and not path.is_symlink() and path.is_dir()
+             and path.is_dir()
              and (key := version_key(path.name[1:])) is not None),
             default=release_key,
         )
