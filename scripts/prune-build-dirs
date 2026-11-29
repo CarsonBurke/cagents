@@ -71,7 +71,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
-from cargo_build_layout import PROFILE_LOCKS, cargo_output_root, incremental_directories
+from cargo_build_layout import PROFILE_LOCKS, cargo_output_root, fingerprinted_incremental_directories
 
 
 def account_home() -> Path:
@@ -349,11 +349,9 @@ def incremental_crates(build: Path):
     another run's renamed copies, which it did not finish removing, with
     whether each is one. Rustc keeps a directory per crate, profile, feature
     set and dependency graph and removes none when those change."""
-    try:
-        directories = incremental_directories(build, require_fingerprints=True)
-    except (OSError, ValueError):
-        return
-    for incremental in directories:
+    for incremental in fingerprinted_incremental_directories(build):
+        if deadline_passed():
+            return
         try:
             with os.scandir(incremental) as entries:
                 crates = [Path(entry.path) for entry in entries
