@@ -4,7 +4,6 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs,
-    io::Read,
     os::unix::fs::{PermissionsExt, symlink},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
@@ -646,6 +645,7 @@ fn a_shell_location_title_gives_way_to_the_foreground_command() {
 #[cfg(target_os = "linux")]
 #[test]
 fn fallback_process_title_tracks_foreground_process_directory() {
+    use std::io::Read as _;
     use std::os::unix::process::CommandExt;
     let directory = tempfile::tempdir().unwrap();
     let foreground_directory = directory.path().join("alpha");

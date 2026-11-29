@@ -19795,11 +19795,19 @@ impl Cagents {
                 // device; the chooser shows this computer, whose images are
                 // what it can send there.
                 let dialog = if crate::device::is_remote() {
+                    // The XDG portal filters by MIME type; macOS's native
+                    // panel only by extension.
+                    #[cfg(not(target_os = "macos"))]
                     let images = ["image/png", "image/jpeg", "image/gif", "image/webp"]
                         .into_iter()
                         .fold(file_chooser::FileFilter::new("Images"), |filter, mime| {
                             filter.mimetype(mime)
                         });
+                    #[cfg(target_os = "macos")]
+                    let images = ["png", "jpg", "jpeg", "gif", "webp"].into_iter().fold(
+                        file_chooser::FileFilter::new("Images"),
+                        |filter, extension| filter.extension(extension),
+                    );
                     file_chooser::open::Dialog::new()
                         .title("Attach images from this computer")
                         .filter(images)
