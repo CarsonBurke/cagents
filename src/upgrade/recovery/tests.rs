@@ -3376,6 +3376,52 @@ fn settled_files_with_daemon(boot_id: BootId, install_daemon: impl FnOnce(&Path)
 }
 
 #[test]
+fn cold_prepared_classification_and_retirement_require_the_bound_census() {
+    let files = settled_files();
+    let historical = classify_retained_prepared(&files.checkpoint, &files.target)
+        .unwrap()
+        .unwrap();
+    let mut capture = CapturedCensus {
+        producer: Some(CaptureProducer::Acknowledged {
+            job: files.record.job.clone(),
+            request_hash: files.record.job_request_hash.clone(),
+        }),
+        source: files.record.source.clone(),
+        checkpoint_hash: Some(files.record.checkpoint_hash.clone()),
+        census: files.record.census.clone(),
+        windows: files.record.windows.clone(),
+    };
+    persist_bound_capture(&files.checkpoint, &capture).unwrap();
+    let recovered = classify_retained_prepared(&files.checkpoint, &files.target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.witness, historical.witness);
+
+    capture.census = census_with_extension(&capture.census, 1);
+    assert_eq!(capture.census, files.record.census);
+    let path = bound_capture_path(&files.checkpoint, &files.record.checkpoint_hash);
+    fs::remove_file(&path).unwrap();
+    persist_bound_capture(&files.checkpoint, &capture).unwrap();
+    let message = "Prepared authority changed its acknowledged inventory";
+    let Err(error) = classify_retained_prepared(&files.checkpoint, &files.target) else {
+        panic!("the exact stored census differs from the independently bound capture");
+    };
+    assert!(error.contains(message), "{error}");
+    let error = recovered
+        .archive_completed(
+            files.record.successor.as_ref().unwrap(),
+            &[],
+            &[],
+            &files.record.paused_terminals,
+            &files.record.paused_chats,
+        )
+        .unwrap_err();
+    assert!(error.contains(message), "{error}");
+    assert_eq!(fs::read(&files.checkpoint).unwrap(), files.checkpoint_bytes);
+    assert_eq!(fs::read(&files.outcome).unwrap(), files.outcome_bytes);
+}
+
+#[test]
 fn historical_prepared_missing_page_keeps_exact_manual_census() {
     let mut files = settled_files();
     let chat_root = crate::test_fixture::tempdir().unwrap();
