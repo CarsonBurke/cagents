@@ -200,6 +200,89 @@ fn managed_pane_retries_the_original_cleanup_before_replacing_its_provider() {
 }
 
 #[test]
+fn daemon_upgrade_keeps_the_unpublished_startup_cleanup_owner() {
+    use super::super::state::LOCAL_STARTUP_CLEANUP_MESSAGE;
+    use crate::terminal_ipc::{ClientRequest, SHUTDOWN_VERSION, ShutdownOperation};
+
+    if super::super::agent_execution::tests::isolated(
+        "host::chat::startup_tests::daemon_upgrade_keeps_the_unpublished_startup_cleanup_owner",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let FailedPane {
+        host,
+        source,
+        failure,
+        lease: _lease,
+        ..
+    } = failed_managed_pane();
+    let capability = {
+        let mut state = host.lock().unwrap();
+        state.register_client(1);
+        assert!(state.chat_spawning.is_empty());
+        assert!(!state.chats.contains_key(&source.id));
+        state.shutdown_preflight(Instant::now()).unwrap().capability
+    };
+
+    for request in [
+        ClientRequest::UpgradeImpact {
+            policy: crate::update::impact::Policy::Interrupt,
+        },
+        ClientRequest::Shutdown,
+        ClientRequest::ShutdownV1 {
+            version: SHUTDOWN_VERSION,
+            operation: ShutdownOperation::Preflight,
+        },
+        ClientRequest::ShutdownV1 {
+            version: SHUTDOWN_VERSION,
+            operation: ShutdownOperation::Confirm {
+                capability: capability.clone(),
+            },
+        },
+        ClientRequest::PrepareUpgrade {
+            capability: capability.clone(),
+            relaunch_agents: false,
+        },
+    ] {
+        let error = super::super::client::process_request(&host, 1, request).unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::TerminalUnavailable);
+        assert!(error.retryable);
+        assert_eq!(error.message, LOCAL_STARTUP_CLEANUP_MESSAGE);
+    }
+    let error = super::super::state::prepare_upgrade(&host, capability, false).unwrap_err();
+    assert_eq!(error.message, LOCAL_STARTUP_CLEANUP_MESSAGE);
+    let state = host.lock().unwrap();
+    assert!(!state.shutting_down);
+    assert!(state.native_actor_startups.contains_key(&source.id));
+    drop(state);
+    assert!(
+        !failure
+            .provider
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .is_completed()
+    );
+
+    failure.ready.store(true, Ordering::Relaxed);
+    close_retained_from_pane(&host, &source).unwrap();
+    assert!(host.lock().unwrap().native_actor_startups.is_empty());
+    let (response, _, _) = super::super::client::process_request(
+        &host,
+        1,
+        ClientRequest::ShutdownV1 {
+            version: SHUTDOWN_VERSION,
+            operation: ShutdownOperation::Preflight,
+        },
+    )
+    .unwrap();
+    assert!(matches!(response, ServerResponse::ShutdownPreflight(_)));
+}
+
+#[test]
 fn both_close_paths_retire_a_failed_managed_pane_after_proving_cleanup() {
     use super::super::agent_execution;
     use crate::agent_execution::{Authority, Operation, Reply};

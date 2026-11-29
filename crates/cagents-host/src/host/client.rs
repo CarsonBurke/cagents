@@ -1625,6 +1625,14 @@ fn process_wire_request(
         )
     {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.has_local_startup_cleanup() {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::TerminalUnavailable,
+                super::state::LOCAL_STARTUP_CLEANUP_MESSAGE,
+                true,
+            )
+            .into());
+        }
         if !state.terminal_retirements.is_empty() {
             let failed = state
                 .terminal_retirements

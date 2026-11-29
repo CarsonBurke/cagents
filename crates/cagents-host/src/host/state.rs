@@ -45,6 +45,7 @@ const SHUTDOWN_CONFIRMATION_TTL: Duration = Duration::from_secs(60);
 const MAX_SHUTDOWN_CAPABILITIES: usize = 32;
 
 pub(super) const RETAINED_CHILD_CLEANUP_MESSAGE: &str = "Original helper cleanup is still retained or quarantined outside the session inventory; termination was not requested. Wait for exact cleanup, or resolve retained ownership diagnostics before retrying.";
+pub(super) const LOCAL_STARTUP_CLEANUP_MESSAGE: &str = "A failed native start still owns cleanup. Retry or close that conversation before shutdown or upgrade.";
 
 /// Why the shared model cannot be served.
 ///
@@ -2715,6 +2716,14 @@ impl HostState {
         (tasks.len() as u64, identity)
     }
 
+    /// A failed in-process launch can still own a provider without a resident
+    /// chat. Neither shutdown nor an upgrade checkpoint carries its context.
+    pub(super) fn has_local_startup_cleanup(&self) -> bool {
+        self.native_actor_startups
+            .values()
+            .any(|startup| startup.local_source().is_some())
+    }
+
     fn validate_upgrade_capability(
         &mut self,
         capability: &ShutdownCapability,
@@ -2753,6 +2762,9 @@ impl HostState {
             return Err(
                 "Sessions are still starting; wait for reservations to settle and retry".into(),
             );
+        }
+        if self.has_local_startup_cleanup() {
+            return Err(LOCAL_STARTUP_CLEANUP_MESSAGE.into());
         }
         // This observes only already-published external custody. A worker or
         // join lane can publish later without taking control_gate; this is not
