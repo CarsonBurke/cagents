@@ -274,7 +274,6 @@ impl Journal {
         }
         self.0
             .transaction::<_, diesel::result::Error, _>(|db| {
-                prune_acknowledged(db, ids.len() as i64)?;
                 let rows = diesel::update(
                     notices::table.filter(notices::id.eq_any(ids.keys().map(ToString::to_string))),
                 )
@@ -284,7 +283,7 @@ impl Journal {
                 for (session, id) in rows {
                     remember_notice_withdrawal(db, &session, &id)?;
                 }
-                Ok(())
+                prune_acknowledged(db, 0)
             })
             .map_err(|error| error.to_string())
     }
@@ -2429,25 +2428,23 @@ mod tests {
                 .map(|session| (session.parse().unwrap(), through)),
         );
         let mut delivery = BTreeMap::new();
-        super::super::apply_predecessor_read_page(
-            &mut journal,
-            &mut pending.predecessor_reads,
-            &mut delivery,
-            |_, _| {},
-        )
-        .unwrap();
-        assert!(pending.predecessor_reads.contains_key(&replaced));
-        let later = journal
-            .record(event(replaced, "after the read"), false)
-            .unwrap()
-            .unwrap();
+        let mut writer = Journal::open(&path).unwrap();
+        let mut later = None;
         super::super::apply_predecessor_reads(
             &mut journal,
             &mut pending.predecessor_reads,
             &mut delivery,
-            |_, _| {},
+            |_, session| {
+                assert_ne!(session, replaced);
+                if later.is_none() {
+                    later = writer
+                        .record(event(replaced, "after the read"), false)
+                        .unwrap();
+                }
+            },
         )
         .unwrap();
+        let later = later.unwrap();
         assert!(pending.predecessor_reads.is_empty());
         assert_eq!(
             notices::table
@@ -2457,6 +2454,42 @@ mod tests {
                 .unwrap(),
             vec![later.id.to_string()]
         );
+    }
+
+    #[test]
+    fn predecessor_read_preserves_newer_acknowledged_replay_evidence() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("attention.sqlite3");
+        let mut journal = Journal::open(&path).unwrap();
+        let old = TerminalId::new();
+        let previous = journal
+            .record(event(old, "older unread"), false)
+            .unwrap()
+            .unwrap();
+        fill_session_notices(&mut journal, true);
+        let latest = TerminalId::new();
+        let latest_notice = journal
+            .record(event(latest, "newest"), false)
+            .unwrap()
+            .unwrap();
+        journal.acknowledge(latest_notice.id).unwrap();
+        let limit = journal.latest_ordinal().unwrap();
+        let ids = journal
+            .unread_predecessor_ids(&[(old, limit)].into())
+            .unwrap();
+        assert_eq!(ids, [(previous.id, old)].into());
+        journal.acknowledge_predecessor_ids(&ids).unwrap();
+        let evicted = diesel::select(diesel::dsl::exists(notices::table.find(old.to_string())))
+            .get_result::<bool>(&mut journal.0)
+            .unwrap();
+        assert!(!evicted);
+        let oldest_recent = "10000000-0000-0000-0000-000000000002";
+        let replay_retained = diesel::select(diesel::dsl::exists(
+            seen::table.filter(seen::session.eq(oldest_recent)),
+        ))
+        .get_result::<bool>(&mut journal.0)
+        .unwrap();
+        assert!(replay_retained);
     }
 
     #[test]

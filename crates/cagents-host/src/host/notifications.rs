@@ -840,33 +840,35 @@ fn apply_predecessor_reads(
     delivery: &mut BTreeMap<Target, Notice>,
     mut cleared: impl FnMut(Uuid, TerminalId),
 ) -> Result<(), String> {
-    while !reads.is_empty() {
-        apply_predecessor_read_page(journal, reads, delivery, &mut cleared)?;
+    let mut pending = std::mem::take(reads).into_iter();
+    let mut first_error = None;
+    loop {
+        let page: BTreeMap<_, _> = pending.by_ref().take(journal::QUERY_BATCH).collect();
+        if page.is_empty() {
+            return first_error.map_or(Ok(()), Err);
+        }
+        if let Err(error) = apply_predecessor_read_page(journal, &page, delivery, &mut cleared) {
+            // A failed page must not prevent other exact notices from being
+            // acknowledged or suppressed before desktop delivery resumes.
+            reads.extend(page);
+            first_error.get_or_insert(error);
+        }
     }
-    Ok(())
 }
 
 fn apply_predecessor_read_page(
     journal: &mut Journal,
-    reads: &mut BTreeMap<TerminalId, i64>,
+    page: &BTreeMap<TerminalId, i64>,
     delivery: &mut BTreeMap<Target, Notice>,
     mut cleared: impl FnMut(Uuid, TerminalId),
 ) -> Result<(), String> {
-    let page: BTreeMap<_, _> = reads
-        .iter()
-        .take(journal::QUERY_BATCH)
-        .map(|(&session, &through)| (session, through))
-        .collect();
-    let exact = journal.unread_predecessor_ids(&page)?;
+    let exact = journal.unread_predecessor_ids(page)?;
     // The person already read these exact notices. A failed disk write
     // must not allow a waiting desktop delivery to announce them again.
     delivery.retain(|_, notice| !exact.contains_key(&notice.id));
     journal.acknowledge_predecessor_ids(&exact)?;
     for (id, session) in exact {
         cleared(id, session);
-    }
-    for session in page.keys() {
-        reads.remove(session);
     }
     Ok(())
 }
@@ -3036,34 +3038,46 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("attention.sqlite");
         let mut journal = Journal::open(&path).unwrap();
-        let predecessor = TerminalId::new();
+        let predecessor = TerminalId::from_uuid(Uuid::from_u128(1));
+        let next_page = TerminalId::from_uuid(Uuid::from_u128(u128::MAX));
         let previous = journal
             .record(attention_event(predecessor, "before"), false)
             .unwrap()
             .unwrap();
+        let later_page = journal
+            .record(attention_event(next_page, "also before"), false)
+            .unwrap()
+            .unwrap();
         let through = journal.latest_ordinal().unwrap();
-        let mut reads = [(predecessor, through)].into();
+        let first_page = (1..=journal::QUERY_BATCH)
+            .map(|id| (TerminalId::from_uuid(Uuid::from_u128(id as u128)), through));
+        let mut reads: BTreeMap<_, _> = first_page.clone().chain([(next_page, through)]).collect();
         let unrelated = journal
             .record(attention_event(TerminalId::new(), "unrelated"), false)
             .unwrap()
             .unwrap();
         let mut delivery = [
             (previous.event.target(), previous.clone()),
+            (later_page.event.target(), later_page.clone()),
             (unrelated.event.target(), unrelated.clone()),
         ]
         .into();
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute_batch("CREATE TRIGGER refuse_ack BEFORE UPDATE OF acknowledged ON notices BEGIN SELECT raise(ABORT, 'temporarily cannot write'); END;").unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER refuse_ack BEFORE UPDATE OF acknowledged ON notices
+             WHEN OLD.id = '{}' BEGIN SELECT raise(ABORT, 'temporarily cannot write'); END;",
+            previous.id
+        ))
+        .unwrap();
+        let mut cleared = Vec::new();
         assert!(
-            apply_predecessor_reads(
-                &mut journal,
-                &mut reads,
-                &mut delivery,
-                |_, _| unreachable!()
-            )
+            apply_predecessor_reads(&mut journal, &mut reads, &mut delivery, |id, session| {
+                cleared.push((id, session));
+            })
             .is_err()
         );
-        assert_eq!(reads, [(predecessor, through)].into());
+        assert_eq!(cleared, [(later_page.id, next_page)]);
+        assert_eq!(reads, first_page.collect());
         assert_eq!(
             delivery,
             [(unrelated.event.target(), unrelated.clone())].into()
@@ -3081,7 +3095,11 @@ mod tests {
         )
         .unwrap();
         assert!(reads.is_empty());
-        assert_eq!(journal.list().unwrap(), [replacement, unrelated]);
+        let notices = journal.list().unwrap();
+        assert_eq!(notices[0], replacement);
+        assert_eq!(notices[1], unrelated);
+        assert_eq!(notices[2].id, later_page.id);
+        assert!(notices[2].acknowledged);
     }
 
     #[test]
