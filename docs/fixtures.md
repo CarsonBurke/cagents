@@ -31,6 +31,7 @@ person.
 | An Oh My Pi chat whose subagents failed with oversized diagnostics, one retained in full and one only as a preview | [The offline OMP peer](#an-offline-oh-my-pi), installed by `native-evidence start SIDE --omp` |
 | An offline ACP agent shaped like Antigravity or Muse, with tools, approvals, stops, saved sessions and sign-in failures | [`tests/fixtures/fake-acp-agent.py`](#an-offline-acp-agent) |
 | The offer, after an update, to resume conversations whose work it stopped | [`tests/fixtures/update-resume-scene.sh`](#an-update-that-stopped-work-in-progress), which records an ended update over four offline agents and reopens the window |
+| A device window, connected to a second daemon on the same computer | [The fixture device](#a-device), `fixture-device`, reached through the fixture's offline `ssh` |
 | Test a script's contract without a compositor or Cargo | The stubbed Python suites in `tests/*.py`, such as `tests/native_evidence.py` |
 
 From a terminal or chat that cagents hosts, your shell carries
@@ -52,7 +53,7 @@ directories, so nothing reaches the real desktop, daemon or provider config:
 2. **Fixture** (`TASK/fixture`): the app's HOME and XDG directories, a
    project repository, and `bin/` with the synthetic `claude`, a `gh` that
    fails until [switched on](#an-offline-github), a `curl` that always
-   fails, an `xdg-open` that records each link the app opens in
+   fails, an `ssh` that reaches only the [fixture device](#a-device), an `xdg-open` that records each link the app opens in
    `state/opened-urls` rather than starting a browser and, for a session
    started with `--codex`, an [offline `codex`](#an-offline-codex), or an
    explicitly selected
@@ -281,6 +282,31 @@ evidence cli work --all --fresh >/dev/null
 sleep 5
 evidence shot work-board-rate-limited
 ```
+
+## A device
+
+The fixture's `ssh` is [`tests/fixtures/fixture-ssh.sh`](../tests/fixtures/fixture-ssh.sh).
+Each directory under `$CAGENTS_EVIDENCE_FIXTURE/devices/` is a host it
+resolves; the fixture creates `fixture-device`. Any other host fails as an
+unknown name would. It runs the command as a noninteractive SSH login does:
+from an empty environment, with the device's own `home/`, XDG directories and
+a private runtime directory under the session's, and with the matched
+`cagents` of the window that ran it first on `PATH`. A device window therefore
+starts and reaches a second daemon, with its own state and image store, over
+the same `cagents daemon bridge` a real device uses. Multiplexing options are
+accepted and every stream runs on its own.
+
+Save a profile whose host is `fixture-device` and whose command is the default
+`cagents`, through **Connect to a device…** or in the fixture's
+`devices.json`, then choose it from the window's device menu:
+
+```sh
+evidence env sh -c 'printf %s "{\"devices\":[{\"name\":\"fixture-device\",\"host\":\"fixture-device\"}]}" \
+    >"$CAGENTS_EVIDENCE_FIXTURE/config/cagents-development/devices.json"'
+```
+
+Processes the device starts carry `CAGENTS_FIXTURE_DEVICE_OF`, so `stop`
+reaps its daemon with the session's.
 
 ## An offline GitHub
 
