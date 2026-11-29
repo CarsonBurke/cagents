@@ -19,7 +19,7 @@ use std::{
     ops::Range,
     os::unix::fs::FileExt as _,
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use serde::Deserialize;
@@ -153,18 +153,7 @@ impl Rollout {
                     digests.sort_unstable();
                     GeneratedDigests::Exact(digests.into_boxed_slice())
                 } else {
-                    // Only item-bearing records can supply a generated ID.
-                    // Remember their digest membership once at a fixed cost
-                    // per batch. A positive hint still requires normal replay.
-                    let mut filter = Box::<DigestFilter>::default();
-                    if self.visit_id_hints(batch, |hint| {
-                        filter.insert(hint);
-                        true
-                    })? {
-                        GeneratedDigests::Filter(filter)
-                    } else {
-                        GeneratedDigests::Unknown
-                    }
+                    GeneratedDigests::Overflow(OnceLock::new())
                 };
                 return Ok(IdHints {
                     possible: Some(ids.clone()),
@@ -187,6 +176,18 @@ impl Rollout {
         } else {
             IdHints::default()
         })
+    }
+
+    fn digest_filter(&self, batch: &Batch) -> Option<Box<DigestFilter>> {
+        // Only item-bearing records can supply a generated ID. Remember
+        // their membership once, on the first short lookup in this batch.
+        let mut filter = Box::<DigestFilter>::default();
+        self.visit_id_hints(batch, |hint| {
+            filter.insert(hint);
+            true
+        })
+        .ok()?
+        .then_some(filter)
     }
 
     fn visit_id_hints(
@@ -312,8 +313,7 @@ struct GeneratedIds {
 
 enum GeneratedDigests {
     Exact(Box<[IdHint]>),
-    Filter(Box<DigestFilter>),
-    Unknown,
+    Overflow(OnceLock<Option<Box<DigestFilter>>>),
 }
 
 /// Three disjoint 11-bit positions from the existing 40-bit cursor digest.
@@ -343,11 +343,13 @@ impl DigestFilter {
 }
 
 impl GeneratedIds {
-    fn may_have_digest(&self, hint: IdHint) -> bool {
+    fn may_have_digest(&self, hint: IdHint, rollout: &Rollout, batch: &Batch) -> bool {
         match &self.digests {
             GeneratedDigests::Exact(digests) => digests.binary_search(&hint).is_ok(),
-            GeneratedDigests::Filter(filter) => filter.may_contain(hint),
-            GeneratedDigests::Unknown => true,
+            GeneratedDigests::Overflow(filter) => filter
+                .get_or_init(|| rollout.digest_filter(batch))
+                .as_ref()
+                .is_none_or(|filter| filter.may_contain(hint)),
         }
     }
 }
@@ -365,7 +367,7 @@ impl IdHints {
     pub fn cached_hint_count(&self) -> usize {
         match self.generated.as_ref().map(|generated| &generated.digests) {
             Some(GeneratedDigests::Exact(digests)) => digests.len(),
-            Some(GeneratedDigests::Filter(_) | GeneratedDigests::Unknown) => 0,
+            Some(GeneratedDigests::Overflow(_)) => 0,
             None => self.possible.as_ref().map_or(0, |possible| possible.len()),
         }
     }
@@ -385,7 +387,7 @@ impl IdHints {
         self.may_have_digest(hint) || self.may_have_line(generated_line(id))
     }
 
-    pub fn may_match_cursor(&self, hints: CursorHints) -> bool {
+    pub fn may_match_cursor(&self, rollout: &Rollout, batch: &Batch, hints: CursorHints) -> bool {
         self.may_have_digest(hints.exact)
             || self.may_have_line(hints.line)
             || hints.short.is_some_and(|hint| {
@@ -393,7 +395,7 @@ impl IdHints {
                     || self
                         .generated
                         .as_ref()
-                        .is_some_and(|generated| generated.may_have_digest(hint))
+                        .is_some_and(|generated| generated.may_have_digest(hint, rollout, batch))
             })
     }
 }
@@ -1335,10 +1337,12 @@ mod tests {
                 let items = rollout.replay(batch).unwrap();
                 let hints = rollout.id_hints(batch, 100).unwrap();
                 for item in &items {
-                    assert!(hints.may_match_cursor(CursorHints::new(&item.id)));
-                    assert!(hints.may_match_cursor(CursorHints::new(
-                        &crate::agent_execution::transcript::cursor(&item.id)
-                    )));
+                    assert!(hints.may_match_cursor(&rollout, batch, CursorHints::new(&item.id)));
+                    assert!(hints.may_match_cursor(
+                        &rollout,
+                        batch,
+                        CursorHints::new(&crate::agent_execution::transcript::cursor(&item.id))
+                    ));
                 }
                 items
             })
@@ -1379,14 +1383,14 @@ mod tests {
             let hints = rollout
                 .id_hints(&batches[0], if capture_ids { 0 } else { 100 })
                 .unwrap();
-            assert!(hints.may_match_cursor(CursorHints::new("escaped")));
-            assert!(!hints.may_match_cursor(CursorHints::new("unrelated")));
+            assert!(hints.may_match_cursor(&rollout, &batches[0], CursorHints::new("escaped")));
+            assert!(!hints.may_match_cursor(&rollout, &batches[0], CursorHints::new("unrelated")));
             if capture_ids {
                 assert!(hints.may_have_id(IdHint::new("line-1"), "line-1"));
                 assert!(!hints.may_have_id(IdHint::new("line-3"), "line-3"));
             }
             let hints = rollout.id_hints(&batches[1], 100).unwrap();
-            assert!(hints.may_match_cursor(CursorHints::new("last")));
+            assert!(hints.may_match_cursor(&rollout, &batches[1], CursorHints::new("last")));
             assert_eq!(rollout.replay(&batches[1]).unwrap()[0].id, "last");
             assert!(
                 rollout
@@ -1433,18 +1437,29 @@ mod tests {
         let middle = rollout.id_hints(&batches[1], 0).unwrap();
         let last = rollout.id_hints(&batches[2], 0).unwrap();
         assert_eq!(middle.cached_hint_count() + last.cached_hint_count(), 0);
-        assert_eq!(LINE_HASHES.get(), 5, "overflow hashes only potential items");
-        for (batch, hints, line) in [
+        let lookups = [
             (&batches[0], &first, "line-2"),
             (&batches[1], &middle, "line-6"),
             (&batches[2], &last, "line-10"),
-        ] {
+        ];
+        for (batch, hints, line) in lookups {
             let items = rollout.replay(batch).unwrap();
             assert_eq!(items[0].id, line);
-            assert!(hints.may_match_cursor(CursorHints::new(line)));
+            assert!(hints.may_match_cursor(&rollout, batch, CursorHints::new(line)));
+        }
+        assert_eq!(
+            LINE_HASHES.get(),
+            3,
+            "exact lookups keep the overflow filter cold"
+        );
+        for (batch, hints, line) in lookups {
             for _ in 0..4 {
-                assert!(hints.may_match_cursor(CursorHints::new(&cursor(line))));
-                assert!(!hints.may_match_cursor(CursorHints::new(&cursor("missing"))));
+                assert!(hints.may_match_cursor(&rollout, batch, CursorHints::new(&cursor(line))));
+                assert!(!hints.may_match_cursor(
+                    &rollout,
+                    batch,
+                    CursorHints::new(&cursor("missing"))
+                ));
             }
         }
         assert_eq!(

@@ -791,17 +791,18 @@ impl History for Codex {
             let cursor = *self
                 .cursor_hints
                 .get_or_insert_with(|| CursorHints::new(before));
-            let batch = self
+            let batch = &self.index.batches[index];
+            let hints = self
                 .index
                 .hints
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .for_batch(&self.rollout, &self.index.batches[index], index)
+                .for_batch(&self.rollout, batch, index)
                 .map_err(|error| error.to_string())?;
-            if batch.may_match_cursor(cursor) {
+            if hints.may_match_cursor(&self.rollout, batch, cursor) {
                 return Ok(None);
             }
-            self.skipped.push((index, batch));
+            self.skipped.push((index, hints));
         }
         self.remaining = index;
         Ok(Some(index != 0))
