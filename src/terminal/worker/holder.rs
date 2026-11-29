@@ -792,7 +792,7 @@ fn watched(
         descriptors,
     )?;
     if let Some(wait_status) = exited {
-        let _ = exits.try_send(Ok(exit_status(wait_status)));
+        let _ = exits.try_send(Ok(Some(exit_status(wait_status))));
     }
     let (acknowledge, acknowledged) = crossbeam_channel::bounded(1);
     holder.acknowledged = Some(acknowledged);
@@ -805,6 +805,11 @@ fn watched(
     let watch = Watch::start(
         reader,
         &root,
+        holder
+            .pin
+            .as_ref()
+            .ok_or("original terminal holder pin unavailable")?
+            .process(),
         released,
         exits,
         acknowledge,
@@ -2912,6 +2917,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .unwrap()
+                .unwrap()
                 .exit_code(),
             0
         );
@@ -3045,6 +3051,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .unwrap()
+                .unwrap()
                 .exit_code(),
             0
         );
@@ -3151,6 +3158,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .unwrap()
+                .unwrap()
                 .exit_code(),
             0
         );
@@ -3182,6 +3190,7 @@ mod tests {
         assert_eq!(
             exited
                 .recv_timeout(Duration::from_secs(5))
+                .unwrap()
                 .unwrap()
                 .unwrap()
                 .exit_code(),
@@ -3217,6 +3226,7 @@ mod tests {
 
         let status = exited
             .recv_timeout(Duration::from_secs(5))
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(status.exit_code(), 7);
@@ -3926,6 +3936,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .unwrap()
+                .unwrap()
                 .exit_code(),
             7
         );
@@ -3958,6 +3969,7 @@ mod tests {
         assert_eq!(
             exited
                 .recv_timeout(Duration::from_secs(5))
+                .unwrap()
                 .unwrap()
                 .unwrap()
                 .exit_code(),
@@ -4087,6 +4099,7 @@ mod tests {
         let status = exited
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
+            .unwrap()
             .unwrap();
         assert_eq!(status.exit_code(), 3);
         // A root that is already gone counts as hung up.
@@ -4112,11 +4125,10 @@ mod tests {
 
         let mut writer = File::from(held.master.duplicate().unwrap());
         std::io::Write::write_all(&mut writer, b"\n").unwrap();
-        let error = exited
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap_err();
-        assert!(error.contains("exit status is unknown"), "{error}");
+        assert!(matches!(
+            exited.recv_timeout(Duration::from_secs(5)),
+            Ok(Ok(None))
+        ));
         drop(held);
     }
 
@@ -4196,6 +4208,7 @@ mod tests {
         let status = exited
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
+            .unwrap()
             .unwrap();
         assert_eq!(status.exit_code(), 6);
     }
@@ -4210,6 +4223,7 @@ mod tests {
         let held = adopt(&socket, exits).unwrap().held;
         let status = exited
             .recv_timeout(Duration::from_secs(1))
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(status.exit_code(), 9);
@@ -4255,6 +4269,7 @@ mod tests {
         std::io::Write::write_all(&mut writer, b"\n").unwrap();
         let status = exited
             .recv_timeout(Duration::from_secs(5))
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(status.exit_code(), 2);

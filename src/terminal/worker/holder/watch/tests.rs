@@ -13,17 +13,22 @@ struct Stream {
 }
 impl Stream {
     fn start() -> Self {
+        // Pins this current process, and never signals it.
+        let process = PinnedProcess::open(std::process::id()).unwrap();
+        Self::watching(&process, &process)
+    }
+
+    fn watching(root: &PinnedProcess, holder: &PinnedProcess) -> Self {
         let (owner, peer) = UnixStream::pair().unwrap();
         peer.set_write_timeout(Some(Duration::from_secs(1)))
             .unwrap();
-        // Pins this current process, and never signals it.
-        let root = PinnedProcess::open(std::process::id()).unwrap();
         let (released, release) = std::io::pipe().unwrap();
         let (exits, received) = crossbeam_channel::bounded(2);
         let (acknowledge, acknowledgements) = crossbeam_channel::bounded(1);
         let watch = Watch::start(
             owner.try_clone().unwrap(),
-            &root,
+            root,
+            holder,
             released,
             exits,
             acknowledge,
@@ -270,6 +275,25 @@ fn original_control_eof_never_reports_a_still_live_root_as_exited() {
 }
 
 #[test]
+fn original_control_eof_and_a_dead_root_do_not_prove_holder_exit() {
+    let mut root = Command::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let root_pin = PinnedProcess::open(root.id()).unwrap();
+    let holder = PinnedProcess::open(std::process::id()).unwrap();
+    let mut stream = Stream::watching(&root_pin, &holder);
+    drop(root.stdin.take());
+    assert!(root.wait().unwrap().success());
+    drop(stream.peer.take());
+    assert!(matches!(
+        stream.exits.recv_timeout(Duration::from_millis(100)),
+        Err(crossbeam_channel::RecvTimeoutError::Timeout)
+    ));
+    assert!(stream.stop());
+}
+
+#[test]
 fn actual_framed_exit_is_published_once_before_detach_ack() {
     let mut stream = Stream::start();
     stream.send(Report::Exited {
@@ -279,6 +303,7 @@ fn actual_framed_exit_is_published_once_before_detach_ack() {
         stream
             .exits
             .recv_timeout(Duration::from_secs(2))
+            .unwrap()
             .unwrap()
             .unwrap()
             .exit_code(),

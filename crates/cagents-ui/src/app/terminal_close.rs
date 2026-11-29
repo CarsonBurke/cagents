@@ -1344,6 +1344,12 @@ impl Cagents {
         intent.generation = self.terminal_close_generation;
         let intent = intent.clone();
         let authority = self.terminal_cleanup_authority(intent.card);
+        let last_worker = self
+            .shared_views
+            .terminal_source_workers
+            .get(&intent.card)
+            .filter(|(terminal, _)| *terminal == intent.terminal)
+            .map(|(_, worker)| worker.clone());
         // A close that won't stop to ask lets the pane leave now; the
         // daemon's answer either removes it for good or brings it back with
         // what happened.
@@ -1358,7 +1364,7 @@ impl Cagents {
             let proof = intent.proof.clone();
             let generation = intent.generation;
             let outcome = tokio::task::spawn_blocking(move || {
-                revalidate_and_close(&intent, allow_active, &authority)
+                revalidate_and_close(&intent, allow_active, &authority, last_worker.as_ref())
             })
             .await
             .unwrap_or_else(|error| {
@@ -1692,6 +1698,7 @@ fn revalidate_and_close(
     intent: &CloseIntent,
     allow_active: bool,
     authority: &super::shared_views::TerminalCleanupAuthority,
+    last_worker: Option<&crate::workspace_model::views::TerminalRemovalBasis>,
 ) -> CloseOutcome {
     if let Some(source) = &intent.completed_source {
         let run = || -> Result<CloseOutcome, String> {
@@ -1743,6 +1750,23 @@ fn revalidate_and_close(
         };
         return run().unwrap_or_else(CloseOutcome::Unreachable);
     }
+    // A holder loss can leave an ended result in the daemon after this window
+    // dropped its surface. Its last observed worker may release that result
+    // through the canonical capture. It cannot authorize an active close.
+    if intent.probe_only
+        && authority.worker().is_none()
+        && let Some(source) = &intent.saved_source
+        && let Some(worker) = last_worker
+        && let Some(capture) = authority.capture()
+        && let Some(outcome) = close_result_without_status(source, worker, capture)
+    {
+        return match outcome {
+            CloseOutcome::Closed => {
+                CloseOutcome::ClosedWithBasis(authority.receipt(worker.clone()))
+            }
+            outcome => outcome,
+        };
+    }
     let mut basis = None;
     let outcome = close_or_prove_gone(
         intent,
@@ -1769,6 +1793,42 @@ fn revalidate_and_close(
     match (outcome, basis) {
         (CloseOutcome::NotHosted, Some(basis)) => CloseOutcome::NotHostedWithBasis(basis),
         (outcome, _) => outcome,
+    }
+}
+
+fn close_result_without_status(
+    source: &TerminalSession,
+    worker: &crate::workspace_model::views::TerminalRemovalBasis,
+    capture: &crate::workspace_model::views::CapturedTerminalSource,
+) -> Option<CloseOutcome> {
+    use crate::workspace_model::views::TerminalRemovalBasis;
+    let TerminalRemovalBasis::Worker { owner, .. } = worker else {
+        return None;
+    };
+    let path = crate::terminal::ipc::daemon_socket_path().ok()?;
+    let mut client = ControlClient::connect(&path).ok()?;
+    if client.proof() != owner || !owner.is_complete() {
+        return None;
+    }
+    let result = client.close_captured_terminal_source(
+        source.clone(),
+        worker.clone(),
+        true,
+        false,
+        Some(capture.clone()),
+    );
+    // Older daemons and workers still running may refuse a release from a
+    // live descriptor. Keep the pane's existing read-only absence check.
+    if result.as_ref().is_err_and(|error| {
+        error.failure_class().is_some_and(|class| {
+            class.reason == crate::terminal_ipc::ProtocolErrorCode::InvalidRequest
+        })
+    }) {
+        return None;
+    }
+    match source_close_outcome(result) {
+        CloseOutcome::Active | CloseOutcome::Stale => None,
+        outcome => Some(outcome),
     }
 }
 

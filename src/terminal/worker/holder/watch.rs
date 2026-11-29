@@ -1,4 +1,4 @@
-//! Observe only the already-authenticated original control socket/root pin.
+//! Observe only the authenticated original control socket and process pins.
 //! Descriptor handover remains synchronous; this parser handles report frames.
 use super::*;
 use tokio::io::unix::AsyncFd;
@@ -12,6 +12,7 @@ impl Watch {
     pub(super) fn start(
         control: UnixStream,
         root: &PinnedProcess,
+        holder: &PinnedProcess,
         released: std::io::PipeReader,
         exits: Sender<ChildExit>,
         acknowledge: Sender<Result<Acknowledgement, String>>,
@@ -21,19 +22,29 @@ impl Watch {
         // Register every owned descriptor before admitting the observer.
         let _entered = runtime.enter();
         let control = AsyncFd::new(control).map_err(|error| error.to_string())?;
-        // A second descriptor for the pin's exit readiness, owned by the
-        // observer; it is only ever polled.
-        let root = root
-            .exit_readiness()
-            .try_clone_to_owned()
-            .map_err(|error| format!("watch terminal root: {error}"))?;
-        let root = AsyncFd::with_interest(root, tokio::io::Interest::READABLE)
-            .map_err(|error| error.to_string())?;
+        let observe_exit = |process: &PinnedProcess| {
+            AsyncFd::with_interest(
+                process.exit_readiness().try_clone_to_owned()?,
+                tokio::io::Interest::READABLE,
+            )
+        };
+        let root = observe_exit(root).map_err(|error| format!("watch terminal root: {error}"))?;
+        let holder =
+            observe_exit(holder).map_err(|error| format!("watch terminal holder: {error}"))?;
         let released = AsyncFd::new(released).map_err(|error| error.to_string())?;
         let (finished, done) = crossbeam_channel::bounded::<()>(0);
         let task = runtime.spawn(async move {
             let _finished = finished;
-            observe(control, root, released, exits, acknowledge, reported).await;
+            observe(
+                control,
+                root,
+                holder,
+                released,
+                exits,
+                acknowledge,
+                reported,
+            )
+            .await;
         });
         Ok(Self { task, done })
     }
@@ -54,6 +65,7 @@ impl Watch {
 async fn observe(
     control: AsyncFd<UnixStream>,
     root: AsyncFd<OwnedFd>,
+    holder: AsyncFd<OwnedFd>,
     released: AsyncFd<std::io::PipeReader>,
     exits: Sender<ChildExit>,
     acknowledge: Sender<Result<Acknowledgement, String>>,
@@ -68,7 +80,7 @@ async fn observe(
         match response {
             Ok(Some(Report::Exited { wait_status })) if !reported => {
                 reported = true;
-                let _ = exits.try_send(Ok(exit_status(wait_status)));
+                let _ = exits.try_send(Ok(Some(exit_status(wait_status))));
             }
             Ok(Some(Report::Detached)) => {
                 let _ = acknowledge.try_send(Ok(Acknowledgement::Detached));
@@ -92,15 +104,15 @@ async fn observe(
     if reported {
         return;
     }
-    tracing::warn!("a terminal holder ended before its root process; the terminal stays attached");
-    // Control EOF alone cannot certify the root's exit. Wait for that original
-    // pin, or for the owner's release, without synthesizing a known status.
+    tracing::warn!("terminal holder control closed without a root exit report");
+    // A socket failure alone cannot establish either process's exit. The
+    // original holder may still be serving a parked terminal.
     tokio::select! {
         biased;
         _ = released.readable() => {},
-        result = root.readable() => {
+        result = async { tokio::try_join!(root.readable(), holder.readable()) } => {
             if result.is_ok() {
-                let _ = exits.try_send(Err("the terminal's holder ended before it, so its exit status is unknown".into()));
+                let _ = exits.try_send(Ok(None));
             }
         },
     }

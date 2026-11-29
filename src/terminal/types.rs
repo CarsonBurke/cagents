@@ -111,6 +111,10 @@ pub enum TerminalEvent {
         signal: Option<String>,
         intentional: bool,
     },
+    /// Worker cleanup finished after the exact holder and root exited
+    /// without a reported wait status. The wire carries the existing notice.
+    #[cfg(feature = "host")]
+    CompletedWithoutStatus,
     ConversationTitleChanged(String),
     WorkingDirectoryChanged(std::path::PathBuf),
     ClipboardText {

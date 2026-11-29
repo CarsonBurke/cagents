@@ -2153,6 +2153,251 @@ sys.exit(3)
     assert!(!host.lock().unwrap().terminals.contains_key(&session.id));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn lost_holder_allows_close_after_its_original_root_exits() {
+    lost_holder_retirement(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn lost_holder_close_waits_for_a_redirected_job() {
+    lost_holder_retirement(true);
+}
+
+#[cfg(target_os = "linux")]
+fn lost_holder_retirement(with_job: bool) {
+    use super::super::fixture_test;
+    use crate::{
+        daemon::PinnedProcess,
+        model::{
+            CardId, CardKind, HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity,
+            TerminalSession,
+        },
+        terminal_ipc::TerminalCloseResult,
+        workspace_model::{
+            ModelEdit,
+            views::{CapturedTerminalSource, Pane, Scope},
+        },
+    };
+
+    const RUNTIME: &str = "CAGENTS_LOST_TERMINAL_HOLDER_RUNTIME";
+    let Some(runtime) = std::env::var_os(RUNTIME).map(PathBuf::from) else {
+        let runtime = fixture_test::root("th-", &std::env::temp_dir());
+        let root = runtime.path();
+        let test = thread::current();
+        let command = fixture_test::exact(
+            crate::process::CommandSpec::new(std::env::current_exe().unwrap()),
+            test.name().unwrap(),
+        );
+        let command = fixture_test::private_paths(command, root, root)
+            .env(RUNTIME, root)
+            .timeout(Duration::from_secs(180));
+        fixture_test::run_logged(&command, root, "stdout.log", "stderr.log")
+            .assert_passed(&command);
+        return;
+    };
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new(uuid::Uuid::new_v4().to_string()),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: HostIncarnation::new(uuid::Uuid::new_v4().to_string()),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut state = super::super::state::HostState::new(proof.clone());
+    state.install_model(super::super::model::Registry::at(&runtime.join("model.sqlite3")).unwrap());
+    state.enable_holder_recovery();
+    state.register_client(1);
+    let host = Arc::new(super::super::state::HostLock::new(state));
+    let request = |request| process_request(&host, 1, request).unwrap().0;
+    let spawn = |command: &str| {
+        let id = TerminalId::new();
+        let recipe = LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), command.into()],
+            working_directory: runtime.clone(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        assert!(matches!(
+            request(ClientRequest::Spawn {
+                session: TerminalSession {
+                    id,
+                    launch: recipe.clone(),
+                    owned_codex_listener: None,
+                    predecessor: None,
+                    recovery_origin: None,
+                    transcript_path: None,
+                    resume_hint: None,
+                    continuity: TerminalContinuity::RelaunchAvailable {
+                        recipe,
+                        last_exit: None,
+                    },
+                },
+                options: Default::default(),
+            }),
+            ServerResponse::Spawned { .. }
+        ));
+        id
+    };
+    let command = if with_job {
+        r#"trap '' HUP
+           /bin/sleep 120 </dev/null >/dev/null 2>&1 &
+           printf '%s\n' "$!" > job.pid
+           printf '\033]2;Holder loss fixture\007'
+           exec /bin/cat"#
+    } else {
+        r#"trap '' HUP; printf '\033]2;Holder loss fixture\007'; exec /bin/cat"#
+    };
+    let terminal = spawn(command);
+    let neighbor = spawn("exec /bin/cat");
+    let list = || match request(ClientRequest::List) {
+        ServerResponse::Listed { terminals } => terminals,
+        response => panic!("expected terminal inventory, got {response:?}"),
+    };
+    crate::test_timing::eventually("the original root to ignore HUP and set its title", || {
+        list().iter().any(|row| {
+            row.session.id == terminal && row.title.as_deref() == Some("Holder loss fixture")
+        })
+    });
+    let handle = host.lock().unwrap().terminals[&terminal].handle.clone();
+    handle.use_product_shutdown_budget_for_test();
+    let source = list()
+        .into_iter()
+        .find(|row| row.session.id == terminal)
+        .unwrap()
+        .session;
+    let scope = Scope::Worktree {
+        repository: runtime.clone(),
+        path: runtime.clone(),
+    };
+    let edit = |edit| request(ClientRequest::EditWorkspaceModel { edit });
+    edit(ModelEdit::OpenProject {
+        repository: runtime.clone(),
+        name: "terminal fixture".into(),
+        kind: Default::default(),
+    });
+    edit(ModelEdit::SeedView {
+        scope: scope.clone(),
+        panes: vec![Pane {
+            id: CardId::new(),
+            title: "terminal fixture".into(),
+            user_title: None,
+            pending_terminal_start: false,
+            width_fraction: 1.0,
+            scope: None,
+            kind: CardKind::Terminal(source.clone()),
+        }],
+        closed: vec![],
+    });
+    let model = host.lock().unwrap().read_model().unwrap();
+    let view = model.views.iter().find(|view| view.scope == scope).unwrap();
+    let capture = CapturedTerminalSource {
+        registry: model.identity,
+        repository: runtime.clone(),
+        scope,
+        view_revision: view.revision,
+        model_sequence: model.sequence,
+        before: Box::new(view.panes[0].clone()),
+    };
+    let basis = host
+        .lock()
+        .unwrap()
+        .terminal_removal_basis(&source)
+        .unwrap();
+    let close = || ClientRequest::CloseTerminalSource {
+        session: source.clone(),
+        basis: basis.clone(),
+        completed_only: true,
+        allow_active: false,
+        capture: Some(capture.clone()),
+    };
+    let live = process_request(&host, 1, close()).unwrap_err();
+    assert_eq!(live.code, ProtocolErrorCode::InvalidRequest);
+    let record = handle.holder_identity().unwrap();
+    let holder = PinnedProcess::open(record.holder.pid.try_into().unwrap()).unwrap();
+    let root = PinnedProcess::open(record.root.pid.try_into().unwrap()).unwrap();
+    assert!(record.holder.is_current() && record.root.is_current());
+    assert!(holder.signal(libc::SIGKILL).unwrap());
+    crate::test_timing::eventually("the exact holder to exit", || holder.exited().unwrap());
+    assert!(!root.exited().unwrap());
+    assert!(list().iter().any(|row| {
+        row.session.id == terminal && row.session.continuity.can_resume_live(&proof)
+    }));
+    assert!(root.signal(libc::SIGKILL).unwrap());
+
+    let outcome = if with_job {
+        let pid: libc::pid_t = std::fs::read_to_string(runtime.join("job.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let job = PinnedProcess::open(pid.try_into().unwrap()).unwrap();
+        // SAFETY: query only the session of this test's pinned child.
+        assert_eq!(unsafe { libc::getsid(pid) }, record.root.pid);
+        crate::test_timing::eventually("the terminal to retain its pending cleanup", || {
+            handle.awaiting_natural_cleanup()
+        });
+        assert!(matches!(
+            request(close()),
+            ServerResponse::TerminalCloseChecked {
+                outcome: TerminalCloseResult::Unknown(_),
+                ..
+            }
+        ));
+        assert!(!job.exited().unwrap());
+        assert!(job.signal(libc::SIGKILL).unwrap());
+        crate::test_timing::eventually("the pinned same-session job to exit", || {
+            job.exited().unwrap()
+        });
+        request(close())
+    } else {
+        let ended = crate::test_timing::wait_for(
+            "inventory to record the root's unknown exit status",
+            || {
+                let session = list()
+                    .into_iter()
+                    .find(|row| row.session.id == terminal)
+                    .unwrap()
+                    .session;
+                if let TerminalContinuity::RelaunchAvailable {
+                    last_exit: Some(exit),
+                    ..
+                } = &session.continuity
+                {
+                    assert_eq!((exit.code, exit.signal.as_deref()), (None, None));
+                    return Some(session);
+                }
+                None
+            },
+        );
+        request(ClientRequest::ReleaseCompletedTerminal {
+            session: ended,
+            allow_active: false,
+        })
+    };
+    assert!(matches!(
+        outcome,
+        ServerResponse::TerminalCloseChecked {
+            outcome: TerminalCloseResult::Closed,
+            ..
+        }
+    ));
+    let remaining = list();
+    assert!(remaining.iter().all(|row| row.session.id != terminal));
+    assert!(remaining.iter().any(|row| {
+        row.session.id == neighbor && row.session.continuity.can_resume_live(&proof)
+    }));
+    let discovery = crate::terminal::holder::socket(&paths.directory.join("holders"), terminal);
+    assert!(!discovery.exists() && !discovery.with_extension("json").exists());
+    request(ClientRequest::ShutdownTerminal {
+        terminal_id: neighbor,
+    });
+}
+
 #[test]
 fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
     use std::os::unix::{

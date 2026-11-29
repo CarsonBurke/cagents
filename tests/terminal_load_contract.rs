@@ -140,6 +140,9 @@ fn wait_for_title(events: &EventReceiver<TerminalEvent>, expected: &str) {
             }) => panic!(
                 "terminal exited before title {expected:?}: code={exit_code}, signal={signal:?}"
             ),
+            Ok(TerminalEvent::CompletedWithoutStatus) => {
+                panic!("terminal exited before title {expected:?} with unknown status")
+            }
             Err(error) => panic!("failed waiting for title {expected:?}: {error}"),
         }
     }

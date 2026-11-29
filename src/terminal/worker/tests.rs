@@ -806,7 +806,7 @@ fn a_terminal_whose_root_exits_ends_its_output_without_an_error() {
         .recv_timeout(Duration::from_secs(5))
         .unwrap()
         .unwrap();
-    assert!(status.success());
+    assert!(status.unwrap().success());
 }
 
 #[test]
@@ -1760,7 +1760,7 @@ fn checked_close_reconciles_queued_natural_root_exit() {
         .child_exit_rx
         .recv_deadline(Instant::now() + Duration::from_secs(5))
         .unwrap();
-    assert_eq!(report.as_ref().unwrap().exit_code(), 7);
+    assert_eq!(report.as_ref().unwrap().as_ref().unwrap().exit_code(), 7);
     assert!(!worker.child.unreaped());
     assert!(!handle.is_completed());
     let (relay, original_exit) = crossbeam_channel::bounded(1);
@@ -1858,7 +1858,7 @@ fn deferred_close_requires_the_actual_exit_report_and_pty_eof() {
             .child_exit_rx
             .recv_deadline(Instant::now() + Duration::from_secs(5))
             .unwrap();
-        assert_eq!(report.as_ref().unwrap().exit_code(), 7);
+        assert_eq!(report.as_ref().unwrap().as_ref().unwrap().exit_code(), 7);
         assert!(!worker.child.unreaped());
         let (exit_relay, exits) = crossbeam_channel::bounded(1);
         worker.child_exit_rx = exits;
@@ -1974,7 +1974,7 @@ fn natural_close_cannot_replace_a_sealed_destructive_close_obligation() {
         .child_exit_rx
         .recv_deadline(Instant::now() + Duration::from_secs(5))
         .unwrap();
-    assert_eq!(report.as_ref().unwrap().exit_code(), 7);
+    assert_eq!(report.as_ref().unwrap().as_ref().unwrap().exit_code(), 7);
     let (relay, exits) = crossbeam_channel::bounded(1);
     relay.send(report).unwrap();
     worker.child_exit_rx = exits;
@@ -2092,7 +2092,7 @@ os._exit(0)
             .child_exit_rx
             .recv_deadline(Instant::now() + Duration::from_secs(5))
             .unwrap();
-        assert_eq!(report.as_ref().unwrap().exit_code(), 7);
+        assert_eq!(report.as_ref().unwrap().as_ref().unwrap().exit_code(), 7);
         let (relay, exits) = crossbeam_channel::bounded(1);
         relay.send(report).unwrap();
         worker.child_exit_rx = exits;
@@ -2201,7 +2201,7 @@ fn deferred_close_does_not_certify_pty_failure_as_drain() {
                 .child_exit_rx
                 .recv_deadline(Instant::now() + Duration::from_secs(5))
                 .unwrap();
-            assert_eq!(report.as_ref().unwrap().exit_code(), 7);
+            assert_eq!(report.as_ref().unwrap().as_ref().unwrap().exit_code(), 7);
             let (exit_relay, exits) = crossbeam_channel::bounded(1);
             exit_relay.send(report).unwrap();
             worker.child_exit_rx = exits;
@@ -2311,7 +2311,7 @@ fn deferred_natural_close_keeps_registered_holder_receipt_authority() {
             .child_exit_rx
             .recv_deadline(Instant::now() + Duration::from_secs(5))
             .unwrap();
-        assert_eq!(report.as_ref().unwrap().exit_code(), 7);
+        assert_eq!(report.as_ref().unwrap().as_ref().unwrap().exit_code(), 7);
         assert!(!worker.child.unreaped());
         let (relay, exits) = crossbeam_channel::bounded(1);
         relay.send(report).unwrap();
@@ -3560,6 +3560,7 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
             "shutdown with expected exit {expected_code:?} delayed {:?}",
             started.elapsed()
         );
+        let status = status.expect("the original holder reported its wait status");
         match expected_code {
             Some(code) => assert_eq!(status.exit_code(), code),
             None => assert!(status.signal().is_some()),
@@ -3592,7 +3593,8 @@ fn shutdown_does_not_fabricate_completion_when_holder_reporting_fails() {
         matches!(shutdown_child_exit(&held.child, None, &disconnected, true, ShutdownBudget::PRODUCT), Err(message) if message == "child reaper closed")
     );
     assert!(matches!(
-        child_exit_event(&mut false, Err("child reaper closed".into()), false),
+        child_exit_events(&mut false, Err("child reaper closed".into()), false)
+            .and_then(|events| events.observed),
         Some(TerminalEvent::Error { .. })
     ));
     let _ = exits.recv_timeout(CHILD_SHUTDOWN_DEADLINE);
@@ -3655,7 +3657,7 @@ fn leader_exit_does_not_end_output_capture_or_redraw_credit() {
     let published = Arc::clone(&worker.published);
     worker.publish_snapshot(true);
     let mut exited = false;
-    worker.handle_child_exit(&mut exited, Ok(ExitStatus::with_exit_code(0)));
+    worker.handle_child_exit(&mut exited, Ok(Some(ExitStatus::with_exit_code(0))));
     assert!(matches!(
         events.try_recv(),
         Ok(TerminalEvent::Exited { .. })
@@ -4606,7 +4608,7 @@ fn hidden_idle_wait_is_driven_by_commands_and_child_exit_channels() {
     ));
 
     child_exit_tx
-        .send(Ok(ExitStatus::with_exit_code(7)))
+        .send(Ok(Some(ExitStatus::with_exit_code(7))))
         .unwrap();
     assert!(matches!(
         wait_for_worker_event(
@@ -4619,7 +4621,7 @@ fn hidden_idle_wait_is_driven_by_commands_and_child_exit_channels() {
             FOREGROUND_POLL_MIN,
             None,
         ),
-        WorkerEvent::ChildExit(Some(Ok(status))) if status.exit_code() == 7
+        WorkerEvent::ChildExit(Some(Ok(Some(status)))) if status.exit_code() == 7
     ));
 }
 
@@ -4630,8 +4632,12 @@ fn child_exit_is_published_exactly_once() {
     let mut exited = false;
 
     for status in [7, 8] {
-        if let Some(event) =
-            child_exit_event(&mut exited, Ok(ExitStatus::with_exit_code(status)), false)
+        if let Some(event) = child_exit_events(
+            &mut exited,
+            Ok(Some(ExitStatus::with_exit_code(status))),
+            false,
+        )
+        .and_then(|events| events.observed)
         {
             deliveries.fetch_add(1, Ordering::SeqCst);
             event_tx.send(event).unwrap();
@@ -4656,7 +4662,7 @@ fn close_receipt_suppresses_only_its_requested_kill_not_crashes_or_wait_errors()
 
     let killed = || ExitStatus::from(std::process::ExitStatus::from_raw(libc::SIGKILL));
     assert!(matches!(
-        child_exit_event(&mut false, Ok(killed()), true),
+        child_exit_events(&mut false, Ok(Some(killed())), true).and_then(|events| events.observed),
         Some(TerminalEvent::Exited {
             intentional: true,
             signal: Some(_),
@@ -4664,7 +4670,7 @@ fn close_receipt_suppresses_only_its_requested_kill_not_crashes_or_wait_errors()
         })
     ));
     assert!(matches!(
-        child_exit_event(&mut false, Ok(killed()), false),
+        child_exit_events(&mut false, Ok(Some(killed())), false).and_then(|events| events.observed),
         Some(TerminalEvent::Exited {
             intentional: false,
             ..
@@ -4672,14 +4678,15 @@ fn close_receipt_suppresses_only_its_requested_kill_not_crashes_or_wait_errors()
     ));
     let crashed = ExitStatus::from(std::process::ExitStatus::from_raw(libc::SIGSEGV));
     assert!(matches!(
-        child_exit_event(&mut false, Ok(crashed), true),
+        child_exit_events(&mut false, Ok(Some(crashed)), true).and_then(|events| events.observed),
         Some(TerminalEvent::Exited {
             intentional: false,
             ..
         })
     ));
     assert!(matches!(
-        child_exit_event(&mut false, Ok(ExitStatus::with_exit_code(7)), true),
+        child_exit_events(&mut false, Ok(Some(ExitStatus::with_exit_code(7))), true)
+            .and_then(|events| events.observed),
         Some(TerminalEvent::Exited {
             exit_code: 7,
             intentional: false,
@@ -4687,7 +4694,8 @@ fn close_receipt_suppresses_only_its_requested_kill_not_crashes_or_wait_errors()
         })
     ));
     assert!(matches!(
-        child_exit_event(&mut false, Err("reaper failed".into()), true),
+        child_exit_events(&mut false, Err("reaper failed".into()), true)
+            .and_then(|events| events.observed),
         Some(TerminalEvent::Error {
             operation: "wait for child",
             ..
