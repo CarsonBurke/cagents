@@ -313,7 +313,7 @@ impl Store {
                 self.file_revision,
                 self.file_keys,
                 self.applied_files,
-                self.provider_earlier,
+                self.file_history_incomplete,
                 self.child_files_seen,
                 self.file_index_incomplete,
             ) = before;
@@ -325,7 +325,7 @@ impl Store {
             self.file_revision,
             self.file_keys,
             self.applied_files,
-            self.provider_earlier,
+            self.file_history_incomplete,
             self.child_files_seen,
             self.file_index_incomplete,
         )
@@ -498,6 +498,7 @@ impl Store {
         self.file_revision = self.file_revision.saturating_add(1);
         self.child_files_seen = false;
         self.file_index_incomplete = false;
+        self.file_history_incomplete = false;
         self.db.execute("DELETE FROM file_paths", [])?;
         self.db.execute("UPDATE file_metadata SET valid=1", [])?;
         self.file_keys = 0;
@@ -506,7 +507,7 @@ impl Store {
     }
     pub(crate) fn publish_files(&mut self, state: &mut Snapshot) -> Result<(), String> {
         if state.file_changes.revision != self.file_revision
-            || state.file_changes.coverage.has_unloaded_history != self.provider_earlier
+            || state.file_changes.coverage.has_unloaded_history != self.file_history_incomplete
             || state.file_changes.coverage.has_incomplete_delegated_history != self.child_files_seen
             || state.file_changes.coverage.has_uncached_changes != self.file_index_incomplete
         {
@@ -874,6 +875,25 @@ mod tests {
         store.publish_files(&mut state).unwrap();
         state.file_changes.as_ref().clone()
     }
+    fn retained_summary(reader: &super::super::CacheReader) -> FileChangesSummary {
+        let reply = reader
+            .file_query(&Command::LoadFileChanges {
+                request_id: 1,
+                after: None,
+            })
+            .unwrap()
+            .unwrap();
+        let crate::chat::FileChangeReply::Files(summary) = reply else {
+            panic!("expected files");
+        };
+        summary
+    }
+    fn history_edits() -> Vec<Item> {
+        ["a.rs", "b.rs"]
+            .into_iter()
+            .map(|path| item(path, path, DIFF, ToolStatus::Succeeded, ChangeKind::Updated))
+            .collect()
+    }
     fn page(
         store: &mut Store,
         key: FileChangeKey,
@@ -894,6 +914,84 @@ mod tests {
         }
     }
     const DIFF: &str = "--- a/a.rs\n+++ b/a.rs\n@@ -1 +1,2 @@\n-old\n+new\n+another\n";
+    #[test]
+    fn retained_reader_sees_partial_coverage_between_history_item_commits() {
+        for event in [
+            Event::History {
+                items: history_edits(),
+                has_earlier: false,
+                unfetched: None,
+            },
+            Event::LatestHistory {
+                items: history_edits(),
+                has_earlier: false,
+                unfetched: None,
+            },
+        ] {
+            let mut store = Store::new().unwrap();
+            let reader = store.reader();
+            store
+                .apply(Event::Item(item(
+                    "existing",
+                    "existing.rs",
+                    DIFF,
+                    ToolStatus::Succeeded,
+                    ChangeKind::Updated,
+                )))
+                .unwrap();
+            let before = retained_summary(&reader);
+            assert_eq!(before.total_files, 1);
+            assert!(!before.coverage.has_unloaded_history);
+
+            let during = reader.clone();
+            store.after_history_item_commit = Some(Box::new(move || {
+                let partial = retained_summary(&during);
+                assert_eq!(partial.total_files, 2);
+                assert!(partial.coverage.has_unloaded_history);
+            }));
+            store.apply(event).unwrap();
+            assert!(store.after_history_item_commit.is_none());
+
+            let after = retained_summary(&reader);
+            assert_eq!(after.total_files, 3);
+            assert!(!after.coverage.has_unloaded_history);
+        }
+    }
+
+    #[test]
+    fn failed_history_merge_keeps_coverage_partial_until_retried() {
+        let mut store = Store::new().unwrap();
+        let reader = store.reader();
+        let page = || Event::LatestHistory {
+            items: history_edits(),
+            has_earlier: false,
+            unfetched: None,
+        };
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_second_item BEFORE INSERT ON items
+                 WHEN NEW.id='b.rs' BEGIN SELECT RAISE(ABORT,'injected item failure'); END;",
+            )
+            .unwrap();
+        let error = store.apply(page()).unwrap_err();
+        assert!(error.contains("injected item failure"), "{error}");
+        let partial = retained_summary(&reader);
+        assert_eq!(partial.total_files, 1);
+        assert!(partial.coverage.has_unloaded_history);
+        assert!(summary(&mut store).coverage.has_unloaded_history);
+        assert!(!store.window().unwrap().has_earlier);
+
+        store
+            .db
+            .execute_batch("DROP TRIGGER reject_second_item")
+            .unwrap();
+        store.apply(page()).unwrap();
+        let complete = retained_summary(&reader);
+        assert_eq!(complete.total_files, 2);
+        assert!(!complete.coverage.has_unloaded_history);
+    }
+
     #[test]
     fn reader_keeps_file_revision_and_patch_bytes_in_one_committed_view() {
         let mut store = Store::new().unwrap();
