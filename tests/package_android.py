@@ -144,6 +144,21 @@ class PackageAndroid(unittest.TestCase):
         self.assertEqual(self.verify().returncode, 0)
         self.assert_refused(self.build(), "--output must be a new directory")
 
+    def test_build_ignores_local_commit_replacements(self):
+        self.write(self.checkout / "scripts/gradle-remote",
+                   GRADLE.replace("echo gradle", "echo replacement-gradle"), 0o755)
+        self.git("add", "scripts/gradle-remote")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "replacement release source")
+        self.git("replace", self.commit, "HEAD")
+
+        result = self.build()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), ["gradle", "apksigner"])
+        self.assertEqual((self.output / "android-build-receipt").read_text().splitlines()[0],
+                         self.commit)
+
     def test_refuses_missing_insecure_and_wrong_signing_material_before_gradle(self):
         self.assert_refused(self.build(self.root / "absent"), "No such file")
         password = self.signing / "store.pass"
