@@ -64,8 +64,8 @@ restart the UI while your agents keep working.
 ## Install
 
 cagents runs on **Linux x86_64 with Wayland**, glibc 2.35 or newer, and Git 2.36
-or newer. A preview for **Apple Silicon Macs** on macOS 11 or newer ships with
-each release from 0.2.4. The installers download releases with `curl`; no
+or newer. A preview for **Apple Silicon Macs** on macOS 11 or newer is available
+starting with release 0.2.4. The installers download releases with `curl`; no
 GitHub account is needed.
 
 Follow the installation guide for the checksum-verified installer
@@ -79,21 +79,21 @@ Install the agent CLIs you want to use and sign in with your own accounts.
 
 ## Your first session
 
-Launch **cagents** from your application menu (on a Mac, **Cagents** is in the
-Applications folder of your home folder), or run:
+Launch **cagents** from your application menu, open **Cagents** from
+Applications on a Mac, or run:
 
 ```sh
 cagents ui
 ```
 
-Add a repository in **Projects**, select a worktree, and press `Ctrl+Shift+T`
-to open a terminal. Start your agent there, or choose **New tab → New thread**
-for a native chat.
+Add a repository in **Projects**, select a worktree, and open a terminal with
+`Ctrl+Shift+T` on Linux or `Cmd+Shift+T` on a Mac. Start your agent there, or
+choose **New tab → New thread** for a native chat.
 
 Choose **New tab → Resume conversation** to reopen a saved chat, including
 conversations from configured provider history. Move between panes with
-`Alt+Q` and `Alt+R` (or `Ctrl+PageUp` and `Ctrl+PageDown`); resize the focused
-pane with `Alt+W`.
+`Alt+Q` and `Alt+R` (or `Ctrl+PageUp` and `Ctrl+PageDown`). Use the command
+palette's **Cycle pane width** action to resize the focused pane.
 On a Mac, move between panes with `Cmd+Option+Left` and `Cmd+Option+Right`,
 and change the focused pane's width with `Cmd+Option+R`. The command palette
 shows each action's shortcut, and the

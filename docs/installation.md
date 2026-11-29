@@ -24,8 +24,8 @@ refuse there even when you type them yourself.
 ## Requirements
 
 The main release target is **Linux x86_64 with glibc**, built on Ubuntu
-22.04, running in a **Wayland** session. From 0.2.4, releases also include a
-preview build for **Apple Silicon Macs** running macOS 11 or newer; see
+22.04, running in a **Wayland** session. Release 0.2.4 introduced a preview
+for **Apple Silicon Macs** running macOS 11 or newer. See
 [Install on Apple Silicon macOS](#install-on-apple-silicon-macos). X11, musl,
 ARM Linux, Intel Macs, Windows, and other package formats are not supported yet. A normal graphical login
 provides an absolute `XDG_RUNTIME_DIR`, which cagents uses for the private
@@ -243,9 +243,8 @@ Check with `git --version`; if Git is missing or older, install a current one,
 for example with the Xcode Command Line Tools (`xcode-select --install`) or
 Homebrew.
 
-**Install from a disk image.** Download and open the
-[Apple Silicon disk image](https://github.com/CarsonBurke/cagents/releases/latest/download/Cagents-arm64.dmg)
-when it is available for the latest release.
+**Install from a disk image.** On the [Releases](https://github.com/CarsonBurke/cagents/releases)
+page, choose a release with a `Cagents-arm64.dmg` asset. Download and open it.
 
 1. Drag Cagents to Applications. In Finder, open the copy in Applications.
 2. If macOS blocks the ad hoc signed app, dismiss the alert. Open **System
@@ -258,17 +257,15 @@ when it is available for the latest release.
 After that, double-click Cagents to open it. [Apple’s first-open instructions](https://support.apple.com/en-us/102445)
 
 **Install from Terminal.** Use this method for releases without a disk image,
-or to verify the installer and archive before running them. It downloads the
-files and checksum manifest from one release and installs the verified archive
-offline:
+or to verify the installer and archive before running them. The command below
+uses v0.2.4. To use another release, change `tag` to a version with an Apple
+Silicon archive, `install-macos.sh` and `SHA256SUMS-macos`.
 
 ```sh
 (
   set -eu
   releases='https://github.com/CarsonBurke/cagents/releases'
-  latest="$(curl -fsSL --proto '=https' -o /dev/null -w '%{url_effective}' "$releases/latest")"
-  tag="${latest##*/}"
-  case "$tag" in v[0-9]*) ;; *) echo 'Expected a versioned release tag' >&2; exit 1 ;; esac
+  tag='v0.2.4'
   version="${tag#v}"
   download_dir="$(mktemp -d)"
   trap 'rm -rf "$download_dir"' 0
@@ -336,12 +333,27 @@ installer again to remove cagents. `--uninstall` removes the app, its links and
 the login item and keeps your settings, sessions and transcripts; `--purge`
 removes those too. Stop the daemon first, as for an update.
 If you dragged Cagents from a disk image, move that copy to the Trash as well.
+Set `tag` to the macOS release you installed.
 
 ```sh
-curl -fsSL --proto '=https' https://github.com/CarsonBurke/cagents/releases/latest/download/install-macos.sh | sh -s -- --uninstall
+(
+  set -eu
+  tag='v0.2.4'
+  download_dir="$(mktemp -d)"
+  trap 'rm -rf "$download_dir"' 0
+  trap 'exit 1' HUP INT TERM
+  cd "$download_dir"
+  release="https://github.com/CarsonBurke/cagents/releases/download/$tag"
+  curl -fsSL --proto '=https' --fail-early --remote-name-all \
+    "$release/install-macos.sh" "$release/SHA256SUMS-macos"
+  awk '$2 == "install-macos.sh" { print; found++ } END { exit(found != 1) }' \
+    SHA256SUMS-macos > installer-checksum
+  shasum -a 256 -c installer-checksum
+  sh ./install-macos.sh --uninstall
+)
 ```
 
-Pass `--help` the same way for every option. The sections below describe the
+Replace `--uninstall` with `--help` to list the options. The sections below describe the
 Linux installer.
 
 ## What the installer does

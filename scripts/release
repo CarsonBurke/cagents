@@ -718,7 +718,7 @@ cut_cleanup() {
 
 # Named apart from the cut command, which it would otherwise shadow.
 cut_release() {
-    local status released selected sha behind tip answer bundle protocol key building remote_refs tags
+    local status released selected sha behind tip answer bundle protocol key building remote_refs tags revision ref resolved_ref
     local prebuild_status=0 tip_version
     trap cut_cleanup EXIT
     trap 'exit 129' HUP
@@ -736,7 +736,19 @@ cut_release() {
     fi
     released=$(sed -n 's#.*refs/tags/v##p' <<< "$tags" | jq -R . | jq -sc .)
     if [[ -n $COMMIT ]]; then
-        sha=$(repository_git rev-parse --verify "$COMMIT^{commit}") || fail "unknown commit: $COMMIT"
+        revision=$COMMIT
+        ref=${revision%%[~^]*}
+        # Resolve symbolic aliases such as origin/HEAD without writing refs.
+        resolved_ref=$(repository_git rev-parse --symbolic-full-name --verify --end-of-options "$ref" 2>/dev/null) \
+            || resolved_ref=$ref
+        case $resolved_ref in
+            origin/main|remotes/origin/main|refs/remotes/origin/main)
+                # Use the advertised tip for this selector without refreshing
+                # the caller's tracking ref, including during a dry run.
+                revision=$MAIN${revision#"$ref"}
+                ;;
+        esac
+        sha=$(repository_git rev-parse --verify --end-of-options "$revision^{commit}") || fail "unknown commit: $COMMIT"
         repository_git merge-base --is-ancestor "$sha" "$MAIN" || fail "$sha is not on main"
         if [[ $ACTIONS == false ]]; then
             jq -e --arg sha "$sha" '.bundles[] | select(.sha == $sha and .passed == true)' <<< "$status" >/dev/null \

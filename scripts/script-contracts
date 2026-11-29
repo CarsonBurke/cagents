@@ -142,7 +142,7 @@ JOBS = (
         Suite("installer coordinator extraction", "tests/installer_coordinator.py", isolated=False),
         Suite("AppImage launch", "tests/appimage.py", sources=("packaging/appimage/AppRun",),
               syntax=(("bash", "packaging/appimage/AppRun"),)),
-        Suite("macOS installer publication", "tests/installer_macos.py", sources=("install-macos.sh",),
+        Suite("macOS installer publication", "tests/installer_macos.py", sources=("install-macos.sh", "docs/installation.md"),
               syntax=(("sh", "install-macos.sh"),)),
         Suite("macOS disk image", "tests/macos_disk_image.py",
               sources=("scripts/package-macos", "packaging/macos/first-launch", "packaging/macos/launcher.c"),
