@@ -1535,15 +1535,8 @@ esac
         self.assertTrue((self.home / '.local/bin/cagents').is_file())
         self.assertFalse((candidate / '.cagents-retained-candidate-v1.json').exists())
 
-    def test_install_local_retries_an_interrupted_private_stage(self):
+    def local_install_fixture(self):
         self.prefix = self.home / 'data/cagents-install'
-        previous = self.installed_cli(guarded=True, version='9.9.8')
-        daemon = Path(self.environment['FIXTURE_DAEMON_STATE'])
-        daemon.write_text('original owner\n')
-        original_daemon = daemon.stat()
-        public = self.home / '.local/bin/cagents'
-        public.parent.mkdir(parents=True)
-        public.symlink_to(self.prefix / 'current/bin/cagents')
         checkout = self.directory / 'checkout'
         scripts = checkout / 'scripts'
         scripts.mkdir(parents=True)
@@ -1570,18 +1563,95 @@ cp "$CAGENTS_ARCHIVE" "$CAGENTS_CHECKSUMS" "$CAGENTS_DIST_DIR/"
         git('init', '-q', '--initial-branch=main')
         git('add', '.')
         git('commit', '-qm', 'fixture')
+        def run(*arguments):
+            return subprocess.run(['bash', str(scripts / 'install-local'), '--this-commit', *arguments],
+                                  cwd=checkout, env=self.environment, text=True, capture_output=True,
+                                  timeout=INSTALL_TIMEOUT_SECONDS)
+
         version = f'{VERSION}+local.{git("rev-parse", "--short=9", "HEAD")}'
         self.package(version=version)
+        return version, builds, git, run
+
+    def assert_first_local_install_retries(self, *, after_selector):
+        self.add_editor_to_archive()
+        version, builds, _, run = self.local_install_fixture()
+        if after_selector:
+            interruption_tool = self.tools / 'mv'
+            self.executable(interruption_tool, '''#!/bin/sh
+/usr/bin/mv "$@" || exit
+for destination do :; done
+case "$destination" in
+    */current) kill -KILL "$PPID" ;;
+esac
+''')
+        else:
+            interruption_tool = self.tools / 'rmdir'
+            self.executable(interruption_tool, '''#!/bin/sh
+/usr/bin/rmdir "$@" || exit
+case ${1##*/} in
+    .staging.*) kill -KILL "$PPID" ;;
+esac
+''')
+        interrupted = run('--stage-only')
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        interruption_tool.unlink()
+
+        current = self.prefix / 'current'
+        candidate = self.prefix / 'versions' / version
+        executable = candidate / 'bin/cagents'
+        original = executable.stat()
+        public = self.home / '.local/bin/cagents'
+        self.assertFalse(public.is_symlink())
+        self.assertEqual(current.is_symlink(), after_selector)
+        receipt = candidate / '.cagents-local-first-install-v1'
+        self.assertEqual(receipt.read_text().strip(), hashlib.sha256(self.archive.read_bytes()).hexdigest())
+        self.assertEqual(stat.S_IMODE(receipt.stat().st_mode), 0o600)
+        if not after_selector:
+            self.installed_cli(guarded=True, version='9.9.8')
+            refused = run('--stage-only')
+            self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+            self.assertIn('a different version is already selected', refused.stderr)
+            self.assertEqual(current.readlink(), Path('versions/9.9.8'))
+            self.assertFalse(public.is_symlink())
+            self.assertTrue(receipt.exists())
+            current.unlink()
+
+        retried = run('--yes')
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertIn('The terminal service starts when you open cagents.', retried.stdout)
+        self.assertEqual(current.readlink(), Path(f'versions/{version}'))
+        self.assertEqual(public.resolve(), executable)
+        self.assertTrue(os.path.samestat(original, executable.stat()))
+        self.assertTrue((self.home / 'config/autostart/dev.cagents.Cagents.Daemon.desktop').is_file())
+        self.assert_editor_launches('bundled')
+        self.assertEqual(builds.read_text().splitlines(), [version])
+        self.assertFalse((self.downloads / 'cagents-install-local' / version).exists())
+        self.assertFalse(receipt.exists())
+        self.assertFalse((candidate / '.cagents-local-candidate-v1').exists())
+        self.assertFalse((candidate / '.cagents-retained-candidate-v1.json').exists())
+        self.assertFalse(any(e['event'] in ('daemon-start-fixture', 'daemon-stop', 'upgrade')
+                             for e in self.events()))
+
+    def test_install_local_retries_a_first_install_interrupted_after_tree_publication(self):
+        self.assert_first_local_install_retries(after_selector=False)
+
+    def test_install_local_retries_a_first_install_interrupted_after_selector_publication(self):
+        self.assert_first_local_install_retries(after_selector=True)
+
+    def test_install_local_retries_an_interrupted_private_stage(self):
+        version, builds, git, run = self.local_install_fixture()
+        previous = self.installed_cli(guarded=True, version='9.9.8')
+        daemon = Path(self.environment['FIXTURE_DAEMON_STATE'])
+        daemon.write_text('original owner\n')
+        original_daemon = daemon.stat()
+        public = self.home / '.local/bin/cagents'
+        public.parent.mkdir(parents=True)
+        public.symlink_to(self.prefix / 'current/bin/cagents')
         output = self.downloads / 'cagents-install-local' / version
         candidate = self.prefix / 'versions' / version
         receipt = candidate / '.cagents-local-stage-archive-v1'
         marker = candidate / '.cagents-local-candidate-v1'
         pending = candidate / '.cagents-retained-candidate-v1.json'
-
-        def run(*arguments):
-            return subprocess.run(['bash', str(scripts / 'install-local'), '--this-commit', *arguments],
-                                  cwd=checkout, env=self.environment, text=True, capture_output=True,
-                                  timeout=INSTALL_TIMEOUT_SECONDS)
 
         rmdir = self.tools / 'rmdir'
         self.executable(rmdir, '''#!/bin/sh
@@ -1599,6 +1669,16 @@ esac
         self.assertEqual(json.loads(pending.read_text())['archive_sha256'],
                          hashlib.sha256(self.archive.read_bytes()).hexdigest())
         self.assertTrue(os.path.samestat(original_daemon, daemon.stat()))
+
+        current = self.prefix / 'current'
+        prior_target = current.readlink()
+        current.unlink()
+        refused = run('--stage-only')
+        self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+        self.assertIn('the private stage no longer has a selected installation', refused.stderr)
+        self.assertFalse(current.is_symlink())
+        self.assertTrue(pending.exists())
+        current.symlink_to(prior_target)
 
         legacy = self.install('--stage-only', version=version)
         self.assertNotEqual(legacy.returncode, 0, legacy.stdout + legacy.stderr)
@@ -1666,7 +1746,6 @@ esac
         # revision is installed. That prior archive is no longer retry input.
         shutil.copyfile(self.payload / 'bin/cagents', candidate / 'bin/cagents')
         marker.rename(candidate / '.cagents-local-source-v1')
-        current = self.prefix / 'current'
         current.unlink()
         current.symlink_to(f'versions/{version}')
         git('commit', '-q', '--allow-empty', '-m', 'next fixture build')
