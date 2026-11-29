@@ -123,6 +123,17 @@ pub struct Profile {
     /// their steps under `<child session ID>:<call ID>`, as Antigravity
     /// 1.5.17 does.
     pub subagents: bool,
+    /// Whether what the agent sends as its thoughts, `agent_thought_chunk`,
+    /// is progress written for the reader ("Discovered X. Need to verify
+    /// Y."), which the transcript shows as narration between the steps, as
+    /// it does Claude's narration and Codex's commentary. Otherwise thoughts
+    /// are reasoning, folded away.
+    ///
+    /// Only an agent known to send summaries alone qualifies: reasoning
+    /// shown as narration would put the model's private working in the
+    /// transcript's prose, while a summary folded as reasoning is only a
+    /// click away.
+    pub thoughts_narrate: bool,
 }
 
 /// The ACP server's command line, and the settings to apply once its
@@ -341,9 +352,20 @@ struct Queued {
 /// A text stream being written into one item.
 struct Segment {
     role: Role,
-    thinking: bool,
+    voice: Voice,
     message: Option<String>,
     id: String,
+}
+
+/// How the transcript shows a stream of text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Voice {
+    /// The agent's or the reader's message.
+    Message,
+    /// The agent's reasoning, folded away.
+    Reasoning,
+    /// The agent's progress between steps, as prose.
+    Narration,
 }
 
 /// An open `session/request_permission`.
@@ -1650,7 +1672,12 @@ impl Acp {
                     self.went_on();
                     self.at_work(&mut events);
                 }
-                self.chunk(role, kind == "agent_thought_chunk", update, &mut events);
+                let voice = match kind {
+                    "agent_thought_chunk" if self.profile.thoughts_narrate => Voice::Narration,
+                    "agent_thought_chunk" => Voice::Reasoning,
+                    _ => Voice::Message,
+                };
+                self.chunk(role, voice, update, &mut events);
                 if live
                     && events
                         .iter()
@@ -1797,7 +1824,7 @@ impl Acp {
         }
     }
 
-    fn chunk(&mut self, role: Role, thinking: bool, update: &Value, events: &mut Vec<Event>) {
+    fn chunk(&mut self, role: Role, voice: Voice, update: &Value, events: &mut Vec<Event>) {
         let content = &update["content"];
         let delta = match content["type"].as_str() {
             Some("text") => content["text"].as_str().map(str::to_owned),
@@ -1846,16 +1873,16 @@ impl Acp {
         let message = update["messageId"].as_str().map(str::to_owned);
         let continues = self.segment.as_ref().is_some_and(|segment| {
             segment.role == role
-                && segment.thinking == thinking
+                && segment.voice == voice
                 && (message.is_none() || segment.message == message)
         });
         if !continues {
             let base = message.as_ref().map(|message| {
                 format!(
                     "acp-{}:{message}",
-                    match (role, thinking) {
+                    match (role, voice) {
                         (Role::User, _) => "user",
-                        (_, true) => "thought",
+                        (_, Voice::Reasoning | Voice::Narration) => "thought",
                         _ => "message",
                     }
                 )
@@ -1877,7 +1904,7 @@ impl Acp {
             };
             self.segment = Some(Segment {
                 role,
-                thinking,
+                voice,
                 message,
                 id,
             });
@@ -1892,11 +1919,13 @@ impl Acp {
         // that later chunks extend and Copy can read; a bare delta with no
         // such start is only a suffix the store won't offer to copy. The
         // reader's own message stays a delta stream for history replay.
+        // A delta carries no phase, so the opening item is also what says
+        // narration is narration, live and replayed alike.
         events.push(if continues || role == Role::User {
             Event::TextDelta {
                 id,
                 role,
-                thinking,
+                thinking: voice == Voice::Reasoning,
                 delta,
             }
         } else {
@@ -1905,8 +1934,11 @@ impl Acp {
                 role,
                 content: ItemContent::Text {
                     text: delta,
-                    thinking,
-                    phase: chat::Phase::Final,
+                    thinking: voice == Voice::Reasoning,
+                    phase: match voice {
+                        Voice::Narration => chat::Phase::Commentary,
+                        Voice::Message | Voice::Reasoning => chat::Phase::Final,
+                    },
                 },
                 started_at: None,
                 at: None,
@@ -2557,6 +2589,7 @@ pub(crate) static TEST_PROFILE: Profile = Profile {
     cancel_stops_background: true,
     backgrounds_commands: true,
     subagents: true,
+    thoughts_narrate: false,
 };
 
 #[cfg(test)]

@@ -39,6 +39,9 @@ pub static PROFILE: Profile = Profile {
     cancel_stops_background: false,
     backgrounds_commands: false,
     subagents: false,
+    // Muse's models offer reasoning effort, and what its thoughts carry has
+    // not been recorded, so they stay reasoning.
+    thoughts_narrate: false,
 };
 
 /// `muse acp` options that set up the server and mean the same there.

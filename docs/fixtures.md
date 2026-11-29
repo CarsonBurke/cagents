@@ -1588,6 +1588,7 @@ The first of these words a prompt contains chooses what it does:
 
 | Word | The agent |
 | --- | --- |
+| `thoughts` | streams several short thoughts, one of three paragraphs, between three commands, as Antigravity reports its progress, then answers. In the Antigravity shape these are narration; Muse's stay reasoning rows |
 | `tools` | updates a plan, runs `ls -1` and edits `notes.md` with a diff |
 | `work` | replays the [conversation work](#conversation-work) turn: its messages, shell commands with their output, and edits with their diffs |
 | `edits` | edits three files in one step (a two-hunk change to `src/config.rs`, a new `src/error.rs` and a deleted `docs/legacy-config.md`), then rewrites `src/handlers.rs` with a long patch |
