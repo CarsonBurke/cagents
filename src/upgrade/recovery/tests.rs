@@ -2528,6 +2528,7 @@ fn recovery_outcome_requires_disjoint_complete_inventory_including_paired_termin
     let terminal = preparation.authority.census.terminals[0].clone();
     let mut record = RecoveryRecord {
         version: 2,
+        terminal_histories: Default::default(),
         origin: preparation.authority.origin.clone(),
         job: preparation.authority.job.clone(),
         request_identity: preparation.authority.request_identity.clone(),
@@ -2618,6 +2619,7 @@ fn issued_chat_aliases_bind_the_original_allocation_and_each_serving_proof() {
     later.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("later-successor");
     let mut record = RecoveryRecord {
         version: 2,
+        terminal_histories: Default::default(),
         origin: Origin::AcknowledgedPrepare,
         windows: Vec::new(),
         adopted_terminal_descriptors: Vec::new(),
@@ -2919,6 +2921,7 @@ fn settled_prepared_is_read_only_history_without_active_update_authority() {
     };
     let record = RecoveryRecord {
         version: 2,
+        terminal_histories: Default::default(),
         origin: authority.origin,
         job: authority.job,
         request_identity: digest(
@@ -3168,6 +3171,7 @@ fn settled_prepared_is_read_only_history_without_active_update_authority() {
     .unwrap();
     let earlier_bytes = serde_json::to_vec(&earlier).unwrap();
     let earlier_retired = Retirement {
+        chat_history: None,
         version: 1,
         checkpoint_hash: earlier.checkpoint_hash.clone(),
         outcome_hash: digest(&earlier_bytes),
@@ -3203,6 +3207,7 @@ fn settled_prepared_is_read_only_history_without_active_update_authority() {
     // Simulate a crash after the durable plan but before rename. Ordinary
     // classification remains retryable and nothing reads archive recipes.
     let planned = Retirement {
+        chat_history: None,
         version: 1,
         checkpoint_hash: record.checkpoint_hash.clone(),
         outcome_hash: digest(&original),
@@ -3335,6 +3340,7 @@ fn settled_files_with_daemon(boot_id: BootId, install_daemon: impl FnOnce(&Path)
     successor.host_incarnation = HostIncarnation::new("settled-successor");
     let record = RecoveryRecord {
         version: 2,
+        terminal_histories: Default::default(),
         origin: Origin::AcknowledgedPrepare,
         job: authority.job,
         request_identity: digest(

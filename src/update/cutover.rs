@@ -89,7 +89,7 @@ pub fn startup_checkpoint() -> Result<StartupCheckpoint, UpdateError> {
         .and_then(|store| store.map_or(Ok(None), |store| store.load_with_digest()));
     match checkpoint {
         Ok(None) => Ok(StartupCheckpoint::Absent),
-        Ok(Some((checkpoint, saved_digest))) => {
+        Ok(Some((checkpoint, saved_digest, ready_digest))) => {
             let source = checkpoint.proof.clone();
             if checkpoint.phase == Phase::Ready
                 && let Some(ready_digest) = selected_parked_checkpoint(&checkpoint, &saved_digest)?
@@ -99,8 +99,8 @@ pub fn startup_checkpoint() -> Result<StartupCheckpoint, UpdateError> {
                     digest: ready_digest,
                 });
             }
-            match checkpoint.adoption_ready_digest() {
-                Ok(Some(ready_digest)) => Ok(StartupCheckpoint::AdoptionOnly {
+            match ready_digest {
+                Some(ready_digest) => Ok(StartupCheckpoint::AdoptionOnly {
                     source,
                     saved_digest,
                     ready_digest,

@@ -207,6 +207,7 @@ fn checked_close_waits_for_an_adopted_reaped_roots_exact_release() {
             options: super::super::TerminalSpawnOptions::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         }),
         ..TerminalConfig::default()
     };
@@ -291,6 +292,7 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
         options: crate::terminal::TerminalSpawnOptions::default(),
         execution_environment: None,
         execution_recipe: None,
+        archived_history: None,
     };
     let handle = TerminalHandle::spawn(
         source.clone(),
@@ -1202,6 +1204,7 @@ fn completed_worker_survives_two_daemon_crashes_without_relaunching() {
                     options: crate::terminal::TerminalSpawnOptions::default(),
                     execution_environment: None,
                     execution_recipe: None,
+                    archived_history: None,
                 },
                 None,
             )
@@ -2223,6 +2226,7 @@ fn deferred_natural_close_keeps_registered_holder_receipt_authority() {
         options: crate::terminal::TerminalSpawnOptions::default(),
         execution_environment: None,
         execution_recipe: None,
+        archived_history: None,
     };
     let (commands, inbox) = command_channel(1);
     let (events, event_receiver) = crossbeam_channel::unbounded();

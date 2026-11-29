@@ -155,6 +155,8 @@ enum Request {
         /// this field, and the caller bounds their reply before returning it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sources: Option<Vec<Session>>,
+        #[serde(default)]
+        archive_reference: bool,
     },
     Adopt {
         source: Session,
@@ -163,6 +165,8 @@ enum Request {
         application: Option<String>,
         #[serde(default)]
         only_requested_source: bool,
+        #[serde(default)]
+        archive_reference: bool,
     },
     PinnedLaunchDirectory,
     /// Stop the provider and every child of the holder.
@@ -613,6 +617,8 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
         execution_console: None,
         paired_holder: None,
         previous_sources: Vec::new(),
+        archive_head: None,
+        archive_enabled: false,
         confirmed_thread: None,
         server_version: None,
         server_identity: None,
@@ -877,6 +883,7 @@ fn inspect_with_capabilities(
         &Request::Inspect {
             proof: proof.clone(),
             sources: sources.map(<[Session]>::to_vec),
+            archive_reference: true,
         },
         TIMEOUT,
     )?;
@@ -889,6 +896,7 @@ fn inspect_with_capabilities(
             directory_pin,
             sparing_release,
         }) if matches!(protocol, 2 | PROTOCOL) && actual == *record => {
+            recovery = recovery.import_history()?;
             recovery.validate_original_role(&record.boot, &record.application)?;
             retain_inspected_sources(&mut recovery, sources);
             Ok((
@@ -968,11 +976,13 @@ fn adopt_with_history(
             proof: proof.clone(),
             application: Some(crate::instance::APPLICATION_ID.into()),
             only_requested_source: !import_history,
+            archive_reference: true,
         },
         TIMEOUT,
     )?;
     match receive(&control, TIMEOUT)? {
-        Some(Report::Adopted(mut recovery)) => {
+        Some(Report::Adopted(recovery)) => {
+            let mut recovery = recovery.import_history()?;
             recovery.validate_original_role(&record.boot, &record.application)?;
             if recovery.source.id != source.id
                 || recovery.source.proof.as_ref() != Some(proof)
@@ -1146,7 +1156,10 @@ impl Residence {
             directory,
             listener,
             record,
-            recovery: spawn.recovery,
+            recovery: Recovery {
+                archive_enabled: true,
+                ..spawn.recovery
+            },
             child,
             child_events,
             released: None,
@@ -1340,10 +1353,10 @@ impl Residence {
                 if checkpoint.phase == Phase::Prepared
                     && checkpoint.preserve_carried
                     && self.recovery.source.proof.as_ref() == Some(&checkpoint.proof)
-                    && checkpoint.chats.iter().any(|chat| {
-                        chat.source == self.recovery.source
-                            || self.recovery.previous_sources.contains(&chat.source)
-                    }) =>
+                    && checkpoint
+                        .chats
+                        .iter()
+                        .any(|chat| self.recovery.recognizes(&chat.source)) =>
             {
                 self.child.spare_update_server();
                 self.release_scope = Some(ReleaseScope::Update);
@@ -1545,25 +1558,33 @@ impl Residence {
                 continue;
             }
             match request {
-                Request::Inspect { sources, .. } => {
-                    let _ = send(
-                        &control,
-                        &Report::Inspected {
+                Request::Inspect {
+                    sources,
+                    archive_reference,
+                    ..
+                } => {
+                    let report = match self
+                        .recovery
+                        .select_sources(sources.as_deref(), archive_reference)
+                    {
+                        Ok(recovery) => Report::Inspected {
                             protocol: PROTOCOL,
                             record: self.record.clone(),
-                            recovery: self.recovery.select_sources(sources.as_deref()),
+                            recovery,
                             exited: self.exited(),
                             directory_pin: true,
                             sparing_release: true,
                         },
-                        TIMEOUT,
-                    );
+                        Err(error) => Report::Failed(error),
+                    };
+                    let _ = send(&control, &report, TIMEOUT);
                 }
                 Request::Adopt {
                     source,
                     proof,
                     application,
                     only_requested_source,
+                    archive_reference,
                 } => {
                     let application =
                         application.unwrap_or_else(|| self.record.application.clone());
@@ -1582,12 +1603,13 @@ impl Residence {
                             self.owner_application = application;
                             let sources =
                                 only_requested_source.then(|| std::slice::from_ref(&source));
-                            if send(
-                                &control,
-                                &Report::Adopted(self.recovery.select_sources(sources)),
-                                TIMEOUT,
-                            )
-                            .is_ok()
+                            let report =
+                                match self.recovery.select_sources(sources, archive_reference) {
+                                    Ok(recovery) => Report::Adopted(recovery),
+                                    Err(error) => Report::Failed(error),
+                                };
+                            if send(&control, &report, TIMEOUT).is_ok()
+                                && matches!(report, Report::Adopted(_))
                             {
                                 return self.attend(control);
                             }
@@ -2200,6 +2222,7 @@ while not pathlib.Path('exit-launcher').exists() and time.monotonic() < deadline
         let request = Request::Inspect {
             proof: proof.clone(),
             sources: Some(vec![first.clone(), forged.clone()]),
+            archive_reference: false,
         };
         let legacy: LegacyRequest =
             serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
@@ -2212,7 +2235,7 @@ while not pathlib.Path('exit-launcher').exists() and time.monotonic() < deadline
         let Request::Inspect { sources, .. } = request else {
             unreachable!();
         };
-        let selected = recovery.select_sources(sources.as_deref());
+        let selected = recovery.select_sources(sources.as_deref(), false).unwrap();
         assert_eq!(selected.source, recovery.source);
         assert_eq!(selected.previous_sources, vec![first]);
         assert!(!selected.recognizes(&forged));
@@ -2242,11 +2265,14 @@ while not pathlib.Path('exit-launcher').exists() and time.monotonic() < deadline
             .unwrap()
             .len()
         };
-        let before = bytes(recovery.select_sources(None));
+        let before = bytes(recovery.select_sources(None, false).unwrap());
         let after = bytes(selected);
-        let current_only = bytes(recovery.select_sources(Some(&[])));
+        let current_only = bytes(recovery.select_sources(Some(&[]), false).unwrap());
         recovery.previous_sources.truncate(1);
-        assert_eq!(after, bytes(recovery.select_sources(sources.as_deref())));
+        assert_eq!(
+            after,
+            bytes(recovery.select_sources(sources.as_deref(), false).unwrap())
+        );
         println!(
             "Native holder inspection payload: {before} to {after} bytes ({current_only} current-only)"
         );
@@ -2266,6 +2292,7 @@ while not pathlib.Path('exit-launcher').exists() and time.monotonic() < deadline
             proof: actual_proof,
             application,
             only_requested_source,
+            ..
         } = decoded
         else {
             panic!("legacy request changed operation");
@@ -2285,6 +2312,7 @@ while not pathlib.Path('exit-launcher').exists() and time.monotonic() < deadline
             proof: actual_proof,
             application,
             only_requested_source,
+            ..
         } = serde_json::from_value::<Request>(current).unwrap()
         else {
             panic!("current request changed operation");
@@ -2712,6 +2740,7 @@ exec /bin/sleep 60
                 &Request::Inspect {
                     proof: proof.clone(),
                     sources: None,
+                    archive_reference: false,
                 },
                 TIMEOUT,
             )
@@ -2825,6 +2854,7 @@ exec /bin/sleep 60
                 &Request::Inspect {
                     proof,
                     sources: None,
+                    archive_reference: false,
                 },
                 TIMEOUT,
             )

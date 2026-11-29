@@ -130,6 +130,8 @@ enum Request {
         /// An observation of current custody does not import earlier owners.
         #[serde(default)]
         omit_history: bool,
+        #[serde(default)]
+        archive_reference: bool,
     },
     Attach {
         protocol: u32,
@@ -167,6 +169,8 @@ enum Report {
         screen_lost: bool,
         #[serde(default)]
         protects_replay: bool,
+        #[serde(default)]
+        archives_history: bool,
     },
     /// Carries the PTY master, then a pin of the root, to a successor.
     Attached {
@@ -384,6 +388,7 @@ pub(super) fn spawn_reserved(
             checked_launch_directory(identity, directory)
         })
         .transpose()?;
+    let recovery = recovery.map(Recovery::compact_history).transpose()?;
     let expected_directory = launch_directory.as_ref().map(|pin| pin.0);
     let directory_fd = launch_directory.as_ref().map(|pin| pin.1.as_fd());
     #[cfg(test)]
@@ -640,6 +645,12 @@ fn attach_with_replay_protection(
             &proof,
         )?;
     }
+    let recovery = match (&evidence, recovery) {
+        (Some(record), Some(recovery)) => {
+            Some(prepare_registered_adoption(socket, record, recovery)?)
+        }
+        (_, recovery) => recovery,
+    };
     let failed =
         |error: io::Error| format!("adopt terminal holder at {}: {error}", socket.display());
     let control = crate::daemon::holder_registry::connect(socket).map_err(failed)?;
@@ -2002,6 +2013,7 @@ fn hand_over(
             Request::Inspect {
                 proof,
                 omit_history,
+                archive_reference,
             },
             _,
         )) => {
@@ -2017,9 +2029,12 @@ fn hand_over(
                     options: recovery.options.clone(),
                     execution_environment: recovery.execution_environment.clone(),
                     execution_recipe: recovery.execution_recipe.clone(),
+                    archived_history: None,
                 }
-            } else {
+            } else if archive_reference {
                 recovery.clone()
+            } else {
+                recovery.clone().with_history().map_err(io::Error::other)?
             };
             // Size belongs to the live PTY, not the original spawn recipe.
             let mut size: libc::winsize = unsafe { std::mem::zeroed() };
@@ -2044,6 +2059,7 @@ fn hand_over(
                     recovery: Box::new(recovery),
                     screen_lost: replay.screen_lost,
                     protects_replay: true,
+                    archives_history: true,
                 },
                 &[],
                 deadline,
@@ -2087,11 +2103,7 @@ fn hand_over(
                         && source.launch == current.source.launch
                         && source.continuity.live_proof() == current.source.continuity.live_proof()
                 }))
-            || (next.source == current.source
-                && !current
-                    .previous_sources
-                    .iter()
-                    .all(|source| next.previous_sources.contains(source)))
+            || !next.preserves_history(current).map_err(io::Error::other)?
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -2149,7 +2161,11 @@ pub fn inspect(
     expected: &Record,
     proof: &crate::model::HostSessionProof,
 ) -> Result<(Recovery, bool), String> {
-    inspect_replay(socket, expected, proof, false).map(|(recovery, lost, _)| (recovery, lost))
+    let (mut recovery, lost, _, archives_history) = inspect_replay(socket, expected, proof, false)?;
+    if !archives_history {
+        recovery.archived_history = recovery.legacy_history(expected)?.flatten();
+    }
+    Ok((recovery.with_history()?, lost))
 }
 
 /// Reads only the immediate issuing owner and its execution settings.
@@ -2158,7 +2174,7 @@ pub fn inspect_current(
     expected: &Record,
     proof: &crate::model::HostSessionProof,
 ) -> Result<(Recovery, bool), String> {
-    inspect_replay(socket, expected, proof, true).map(|(recovery, lost, _)| (recovery, lost))
+    inspect_replay(socket, expected, proof, true).map(|(recovery, lost, _, _)| (recovery, lost))
 }
 
 #[cfg(target_os = "macos")]
@@ -2167,7 +2183,40 @@ pub fn protects_replay(
     expected: &Record,
     proof: &crate::model::HostSessionProof,
 ) -> Result<bool, String> {
-    inspect_replay(socket, expected, proof, true).map(|(_, _, supported)| supported)
+    inspect_replay(socket, expected, proof, true).map(|(_, _, supported, _)| supported)
+}
+
+fn prepare_registered_adoption(
+    socket: &Path,
+    record: &Record,
+    recovery: Recovery,
+) -> Result<Recovery, String> {
+    let proof = recovery
+        .source
+        .continuity
+        .live_proof()
+        .ok_or("Adoption has no successor proof")?;
+    let (mut current, _, _, archives_history) = inspect_replay(socket, record, &proof, false)?;
+    if archives_history {
+        return recovery.transfer_history_from(&current);
+    }
+
+    // The first transfer to a new daemon keeps a legacy holder's inline
+    // history usable by an old rollback reader. Later transfers can keep
+    // archived history because the issuing daemon understands this binding.
+    let current_binding = current.legacy_history(record)?;
+    let migrated = current_binding.is_some();
+    current.archived_history = current_binding.flatten();
+    let same_owner = current.source.continuity.live_proof().as_ref() == Some(&proof);
+    let recovery = if migrated {
+        recovery.transfer_history_from(&current)?
+    } else {
+        recovery
+    };
+    if !same_owner {
+        recovery.bind_legacy_history(record)?;
+    }
+    Ok(recovery)
 }
 
 fn inspect_replay(
@@ -2175,7 +2224,7 @@ fn inspect_replay(
     expected: &Record,
     proof: &crate::model::HostSessionProof,
     omit_history: bool,
-) -> Result<(Recovery, bool, bool), String> {
+) -> Result<(Recovery, bool, bool, bool), String> {
     let control =
         crate::daemon::holder_registry::connect(socket).map_err(|error| error.to_string())?;
     let peer = peer_credentials(&control).map_err(|error| error.to_string())?;
@@ -2196,6 +2245,7 @@ fn inspect_replay(
         &Request::Inspect {
             proof: proof.clone(),
             omit_history,
+            archive_reference: true,
         },
         &[],
     )
@@ -2206,6 +2256,7 @@ fn inspect_replay(
             recovery,
             screen_lost,
             protects_replay,
+            archives_history,
         },
         descriptors,
     )) = receive::<Report>(&control).map_err(|error| error.to_string())?
@@ -2221,8 +2272,9 @@ fn inspect_replay(
     if omit_history {
         recovery.previous_sources.clear();
         recovery.relaunches.clear();
+        recovery.archived_history = None;
     }
-    Ok((recovery, screen_lost, protects_replay))
+    Ok((recovery, screen_lost, protects_replay, archives_history))
 }
 
 fn authorize_successor(pid: i32, proof: &crate::model::HostSessionProof) -> io::Result<()> {
@@ -3548,6 +3600,7 @@ mod tests {
                 options: crate::terminal::TerminalSpawnOptions::default(),
                 execution_environment: None,
                 execution_recipe: None,
+                archived_history: None,
             };
             let (exits, _exited) = crossbeam_channel::bounded(1);
             assert!(
@@ -3773,6 +3826,15 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         };
+        let (wire, _, _, archives_history) =
+            inspect_replay(&socket, &record, &third, false).unwrap();
+        assert!(archives_history);
+        assert_eq!(wire.previous_sources, next.previous_sources[1..]);
+        assert!(wire.archived_history.is_some());
+        assert_eq!(
+            wire.with_history().unwrap().previous_sources,
+            next.previous_sources
+        );
         let (exits, _) = crossbeam_channel::bounded(1);
         let Attachment::Parked(retry) = attach(&socket, exits, Some(next.clone())).unwrap() else {
             panic!("the next candidate must be able to park the same terminal");
@@ -3956,6 +4018,7 @@ mod tests {
             options: Default::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         };
         let (exits, _exited) = crossbeam_channel::bounded(1);
         let mut held = spawn_recoverable(

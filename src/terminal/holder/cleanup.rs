@@ -20,9 +20,11 @@ use std::{
 struct Receipt {
     record: Record,
     sources: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<crate::upgrade::handoff::TerminalHistory>,
 }
 
-fn digest(source: &TerminalSession) -> Result<[u8; 32], String> {
+pub(super) fn digest(source: &TerminalSession) -> Result<[u8; 32], String> {
     use sha2::{Digest, Sha256};
     let mut source = source.clone();
     let proof = source
@@ -55,6 +57,7 @@ pub(crate) fn publish(record: &Record, recovery: &Recovery) -> Result<(), String
             .chain(std::iter::once(&recovery.source))
             .map(digest)
             .collect::<Result<_, _>>()?,
+        history: recovery.archived_history.clone(),
     };
     let directory = super::directory()?;
     let destination = directory.join(format!(
@@ -173,15 +176,45 @@ fn confirmed_receipt(
         return Err("Terminal close receipt is oversized".into());
     }
     let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    Ok(receipt.record == *expected
+    let released = receipt.record == *expected
         && receipt.record.kind == Kind::Terminal
         && matches!(receipt.record.version, 4 | 5)
         && (receipt.record.application == crate::instance::APPLICATION_ID
             || role.is_some_and(|role| role.matches(&receipt.record, proof)))
         && receipt.record.boot == proof.boot_id
         && holder_exited(&receipt.record.holder)?
-        && !receipt.record.root.is_current()
-        && source.is_none_or(|digest| receipt.sources.contains(&digest)))
+        && !receipt.record.root.is_current();
+    if !released {
+        return Ok(false);
+    }
+    let Some(source) = source else {
+        return Ok(true);
+    };
+    if receipt.sources.contains(&source) {
+        return Ok(true);
+    }
+    let history = match receipt.history {
+        Some(history) => Some(history),
+        None => match receipt.sources.last() {
+            Some(&owner) => {
+                crate::upgrade::handoff::Store::read_holder_lineage_binding(expected, owner)?
+                    .flatten()
+            }
+            None => None,
+        },
+    };
+    let Some(history) = history else {
+        return Ok(false);
+    };
+    let store = crate::upgrade::handoff::Store::observe_existing()?
+        .ok_or("The terminal close receipt's lineage store is missing")?;
+    let (issued, _) = store.read_terminal_history(&history)?;
+    for descriptor in issued {
+        if descriptor.id == expected.terminal && digest(&descriptor)? == source {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// An orphan holder may remain a zombie until its new parent reaps it. Its
@@ -346,6 +379,7 @@ mod tests {
             options: crate::terminal::TerminalSpawnOptions::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         };
         let mut root = Held::start();
         let mut holder = Held::start();

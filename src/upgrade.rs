@@ -8,7 +8,9 @@ use crate::lineage_birth::LineageBirth;
 use crate::model::HostSessionProof;
 use crate::model::{LaunchRecipe, TerminalSession};
 #[cfg(any(feature = "host", feature = "ui", test))]
-use std::{fs, io};
+use std::fs;
+#[cfg(any(feature = "host", feature = "ui"))]
+use std::io;
 use std::{os::unix::fs::MetadataExt, path::Path};
 
 /// Whether an upgrade relaunches agents it cannot resume exactly into their
@@ -1182,8 +1184,7 @@ pub mod handoff {
     use crate::terminal_ipc::TerminalSpawnOptions;
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
-    #[cfg(any(feature = "host", test, target_os = "macos"))]
-    use std::io::Write;
+    use std::io::{self, Write};
     use std::{ffi::OsStr, path::PathBuf};
 
     /// Legacy relaunches use 1, carried terminals 2, retained native owners 3,
@@ -1206,7 +1207,6 @@ pub mod handoff {
 
     /// Enforce the durable limit while serializing, before allocating a full
     /// report. Launch environments and recovery lineages are client supplied.
-    #[cfg(any(feature = "host", test))]
     fn encode_bounded(value: &impl Serialize, overflow: &'static str) -> Result<Vec<u8>, String> {
         struct Bounded {
             bytes: Vec<u8>,
@@ -1312,6 +1312,8 @@ pub mod handoff {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub preserve_carried: bool,
         pub chats: Vec<Chat>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        terminal_history: std::collections::BTreeMap<crate::model::TerminalId, TerminalHistory>,
     }
 
     impl Checkpoint {
@@ -1330,6 +1332,7 @@ pub mod handoff {
                 carried,
                 preserve_carried: false,
                 chats,
+                terminal_history: Default::default(),
             }
         }
 
@@ -1498,6 +1501,15 @@ pub mod handoff {
                     return Err("Upgrade checkpoint contains duplicate conversation writers".into());
                 }
             }
+            if self
+                .terminal_history
+                .iter()
+                .any(|(id, reference)| !ids.contains(id) || !reference.is_well_formed())
+            {
+                return Err(
+                    "Upgrade checkpoint has inconsistent terminal history references".into(),
+                );
+            }
             for chat in &self.chats {
                 let paired_carried = self
                     .carried
@@ -1621,9 +1633,20 @@ pub mod handoff {
         }
     }
 
-    /// Validate the complete supported host payload without granting replay or
-    /// mutation authority. Recovery receipts must bind valid checkpoint bytes,
-    /// not a reduced status/index shape that omits recipes or spawn options.
+    /// Validate the complete host payload without granting replay or mutation
+    /// authority. The receipt binds the original bytes, including history heads.
+    pub(crate) fn validate_checkpoint_at(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let checkpoint = decode_checkpoint(bytes)?;
+        if !checkpoint.terminal_history.is_empty() {
+            let directory = path.parent().ok_or("Upgrade storage has no directory")?;
+            let store = Store::observe_directory(directory)?
+                .ok_or("The upgrade lineage store disappeared")?;
+            store.expand_terminal_history(checkpoint)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn validate_checkpoint_bytes(bytes: &[u8]) -> Result<(), String> {
         decode_checkpoint(bytes).map(|_| ())
     }
@@ -1651,7 +1674,7 @@ pub mod handoff {
         /// Reverse that change only if the payload authorizes holder adoption
         /// for every original owner.
         #[cfg(any(test, all(target_os = "macos", feature = "host")))]
-        pub(crate) fn adoption_ready_digest(mut self) -> Result<Option<String>, String> {
+        fn adoption_ready_digest(&self, saved: &[u8]) -> Result<Option<String>, String> {
             if self.phase != Phase::Restoring
                 || !self.preserve_carried
                 || !self.terminals.is_empty()
@@ -1662,10 +1685,31 @@ pub mod handoff {
             {
                 return Ok(None);
             }
-            self.phase = Phase::Ready;
-            let bytes = encode_checkpoint(&self)?;
+            let bytes = checkpoint_phase_bytes(saved, Phase::Ready)?;
             Ok(Some(format!("{:x}", Sha256::digest(&bytes))))
         }
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn checkpoint_phase_bytes(bytes: &[u8], to: Phase) -> Result<Vec<u8>, String> {
+        #[derive(Deserialize)]
+        struct RawPhase<'a> {
+            #[serde(borrow)]
+            phase: &'a serde_json::value::RawValue,
+        }
+        let observed: RawPhase<'_> =
+            serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+        // RawValue borrows this exact slice. Preserve every other byte,
+        // including a legacy writer's version and original field ordering.
+        let phase = observed.phase.get().as_bytes();
+        let start = phase.as_ptr() as usize - bytes.as_ptr() as usize;
+        let end = start + phase.len();
+        let replacement = serde_json::to_vec(&to).map_err(|error| error.to_string())?;
+        let updated = [&bytes[..start], &replacement, &bytes[end..]].concat();
+        if updated.len() as u64 > MAX_BYTES {
+            return Err("Upgrade checkpoint phase would exceed the durable byte limit".into());
+        }
+        Ok(updated)
     }
 
     fn decode_checkpoint(bytes: &[u8]) -> Result<Checkpoint, String> {
@@ -1960,9 +2004,12 @@ pub mod handoff {
     }
 
     mod recovered;
+    mod terminal_lineage;
     #[cfg(test)]
     use recovered::RECOVERED_FILE;
     pub use recovered::{RecoveredChat, RecoveredChats};
+    pub use terminal_lineage::Reference as TerminalHistory;
+    pub(super) use terminal_lineage::TerminalHistories;
 
     /// A restoring provider can take its full attachment timeout even when
     /// there is no upgrade inventory (for example, after a daemon crash).
@@ -2116,21 +2163,28 @@ pub mod handoff {
         /// A holder making a release decision must not promote previously
         /// untrusted storage into private evidence.
         pub(crate) fn observe_existing() -> Result<Option<Self>, String> {
-            let directory = Self::directory()?;
-            crate::secure_file::reject_symlink_components(&directory)
+            Self::observe_directory(&Self::directory()?)
+        }
+
+        pub(super) fn observe_directory(directory: &Path) -> Result<Option<Self>, String> {
+            crate::secure_file::reject_symlink_components(directory)
                 .map_err(|error| error.to_string())?;
             // A remote window still needs the launch fence and reservation
             // for the Mac installation that owns its window state.
-            let root = match fs_safety::Root::open_local(&directory) {
+            let root = match fs_safety::Root::open_local(directory) {
                 Ok(root) => root,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => return Err(error.to_string()),
             };
+            Self::from_private_root(root).map(Some)
+        }
+
+        fn from_private_root(root: fs_safety::Root) -> Result<Self, String> {
             let metadata = root.metadata().map_err(|error| error.to_string())?;
             if metadata.uid() != crate::daemon::current_uid() || metadata.mode() & 0o077 != 0 {
                 return Err("Upgrade evidence directory is not privately owned".into());
             }
-            Ok(Some(Self::from_root(root)))
+            Ok(Self::from_root(root))
         }
 
         pub(crate) fn has_checkpoint(&self) -> Result<bool, String> {
@@ -2269,6 +2323,15 @@ pub mod handoff {
             &self,
             expected_digest: Option<&str>,
         ) -> Result<Option<Checkpoint>, String> {
+            self.load_for_restore_with_digest(expected_digest)
+                .map(|saved| saved.map(|(checkpoint, _)| checkpoint))
+        }
+
+        #[cfg(any(feature = "host", test))]
+        pub fn load_for_restore_with_digest(
+            &self,
+            expected_digest: Option<&str>,
+        ) -> Result<Option<(Checkpoint, String)>, String> {
             let Some(bytes) = self.read_bytes()? else {
                 if expected_digest.is_some() {
                     return Err(
@@ -2277,34 +2340,51 @@ pub mod handoff {
                 }
                 return Ok(None);
             };
-            if expected_digest
-                .is_some_and(|expected| format!("{:x}", Sha256::digest(&bytes)) != expected)
-            {
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            if expected_digest.is_some_and(|expected| digest != expected) {
                 return Err("The acknowledged Ready checkpoint changed before restoration".into());
             }
-            decode_checkpoint(&bytes).map(Some)
+            let checkpoint = self.expand_terminal_history(decode_checkpoint(&bytes)?)?;
+            Ok(Some((checkpoint, digest)))
         }
 
         #[cfg(any(feature = "host", test))]
         pub fn save(&self, checkpoint: &Checkpoint) -> Result<(), String> {
-            self.write_named(FILE, &encode_checkpoint(checkpoint)?)
+            let compact = self.checkpoint_with_terminal_history(checkpoint.clone())?;
+            self.write_named(FILE, &encode_checkpoint(&compact)?)
         }
 
-        #[cfg(all(target_os = "macos", feature = "host"))]
-        #[doc(hidden)]
-        pub fn save_with_digest(&self, checkpoint: &Checkpoint) -> Result<String, String> {
-            let bytes = encode_checkpoint(checkpoint)?;
+        /// Claim or return the existing payload, preserving its version and
+        /// inline representation for an installed source that may have to return.
+        #[cfg(any(feature = "host", test))]
+        pub fn transition_restore_phase(
+            &self,
+            expected_digest: &str,
+            to: Phase,
+        ) -> Result<String, String> {
+            let bytes = self.read_bytes()?.ok_or("Upgrade checkpoint disappeared")?;
+            if format!("{:x}", Sha256::digest(&bytes)) != expected_digest {
+                return Err(
+                    "Upgrade checkpoint changed before its restore phase transition".into(),
+                );
+            }
+            let bytes = checkpoint_phase_bytes(&bytes, to)?;
             self.write_named(FILE, &bytes)?;
             Ok(format!("{:x}", Sha256::digest(&bytes)))
         }
 
         #[cfg(all(target_os = "macos", feature = "host"))]
-        pub(crate) fn load_with_digest(&self) -> Result<Option<(Checkpoint, String)>, String> {
+        pub(crate) fn load_with_digest(
+            &self,
+        ) -> Result<Option<(Checkpoint, String, Option<String>)>, String> {
             self.read_bytes()?
                 .map(|bytes| {
+                    let checkpoint = decode_checkpoint(&bytes)?;
+                    let ready_digest = checkpoint.adoption_ready_digest(&bytes)?;
                     Ok((
-                        decode_checkpoint(&bytes)?,
+                        checkpoint,
                         format!("{:x}", Sha256::digest(&bytes)),
+                        ready_digest,
                     ))
                 })
                 .transpose()
@@ -2344,12 +2424,10 @@ pub mod handoff {
         }
 
         /// Atomically and durably creates `name`, preserving any prior evidence.
-        #[cfg(any(feature = "host", test))]
         pub(super) fn create_named(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
             self.publish_named(name, bytes, fs_safety::rename_new_within)
         }
 
-        #[cfg(any(feature = "host", test, target_os = "macos"))]
         fn publish_named(
             &self,
             name: &str,
@@ -2674,7 +2752,10 @@ pub mod handoff {
             Ok(std::iter::once(ABANDONED_FILE.to_owned())
                 .chain(jobs)
                 .filter_map(|name| match self.read_named(&name) {
-                    Ok(Some(bytes)) => Some(decode_checkpoint(&bytes)),
+                    Ok(Some(bytes)) => Some(
+                        decode_checkpoint(&bytes)
+                            .and_then(|saved| self.expand_terminal_history(saved)),
+                    ),
                     Ok(None) => None,
                     Err(error) => Some(Err(error)),
                 }))
@@ -2839,16 +2920,20 @@ pub mod handoff {
             checkpoint.phase = Phase::Ready;
             store.save(&checkpoint).unwrap();
             let acknowledged = store.checkpoint_status().unwrap().unwrap().digest;
-            assert_eq!(checkpoint.clone().adoption_ready_digest().unwrap(), None);
+            let ready = store.read_bytes().unwrap().unwrap();
+            assert_eq!(checkpoint.adoption_ready_digest(&ready).unwrap(), None);
             checkpoint.phase = Phase::Restoring;
             store.save(&checkpoint).unwrap();
             let restored = store.load().unwrap().unwrap();
             assert_eq!(
-                restored.adoption_ready_digest().unwrap().as_deref(),
+                restored
+                    .adoption_ready_digest(&store.read_bytes().unwrap().unwrap())
+                    .unwrap()
+                    .as_deref(),
                 Some(acknowledged.as_str())
             );
             checkpoint.preserve_carried = false;
-            assert_eq!(checkpoint.adoption_ready_digest().unwrap(), None);
+            assert_eq!(checkpoint.adoption_ready_digest(&ready).unwrap(), None);
             assert_eq!(
                 store.checkpoint_status().unwrap().unwrap().phase,
                 Phase::Restoring

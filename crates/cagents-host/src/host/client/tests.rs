@@ -2256,6 +2256,7 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
         options: Default::default(),
         execution_environment: None,
         execution_recipe: None,
+        archived_history: None,
     };
     let handle = crate::terminal::TerminalHandle::spawn(
         source.clone(),

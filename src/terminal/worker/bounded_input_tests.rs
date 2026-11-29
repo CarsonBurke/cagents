@@ -1240,6 +1240,7 @@ fn wrapped_handoff_retains_coalesced_input_and_refuses_before_transfer() {
             options: crate::terminal::TerminalSpawnOptions::default(),
             execution_environment: None,
             execution_recipe: None,
+            archived_history: None,
         };
         let (commands, receiver) = command_channel(4);
         let (events, received) = crossbeam_channel::unbounded();
@@ -1704,6 +1705,7 @@ while True: time.sleep(1)
         options: crate::terminal::TerminalSpawnOptions::default(),
         execution_environment: None,
         execution_recipe: None,
+        archived_history: None,
     };
     let original = TerminalHandle::spawn(
         session.clone(),
