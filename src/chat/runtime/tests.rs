@@ -5179,6 +5179,73 @@ fn claude_clean_pipe_eof_requires_initialization_but_requested_close_does_not() 
 }
 
 #[test]
+fn omp_resume_times_out_before_the_initial_history_arrives() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _budget = QUICK_STARTUP.scope();
+    let directory = tempfile::tempdir().unwrap();
+    let provider = directory.path().join("omp");
+    std::fs::write(
+        &provider,
+        r#"#!/usr/bin/python3
+import json
+import sys
+
+print('{"type":"ready"}', flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    command = request["type"]
+    if command == "negotiate_protocol":
+        data = {}
+    elif command == "get_state":
+        data = {"sessionId": sys.argv[-1]}
+    elif command == "get_messages_page":
+        sys.stdin.read()
+        break
+    else:
+        continue
+    print(json.dumps({"type": "response", "command": command, "id": request["id"],
+                      "success": True, "data": data}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let session = uuid::Uuid::new_v4().to_string();
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: crate::model::LaunchRecipe {
+            program: provider.to_string_lossy().into_owned(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([(
+                "HOME".into(),
+                directory.path().to_string_lossy().into_owned(),
+            )]),
+            unset_environment: Default::default(),
+        },
+        session_id: Some(session.clone()),
+        draft_model: None,
+    };
+    let (spec, mut adapter) = super::super::protocol::create(&launch).unwrap();
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle =
+        LocalHandle::start(spec, adapter, initial, store, Some(session.clone()), |_| {}).unwrap();
+
+    let snapshot = finish_initialization_pipe(&handle);
+    assert_eq!(
+        handle.confirmed_session_id().as_deref(),
+        Some(session.as_str())
+    );
+    assert!(!snapshot.ready);
+    assert!(
+        snapshot.error.as_deref().is_some_and(|error| error
+            .contains("initialization timed out before the provider reported it was ready")),
+        "{snapshot:?}"
+    );
+}
+
+#[test]
 fn claude_automatically_refreshes_context_only_when_shown() {
     let (_directory, handle) = claude_initialization_pipe(
         r#"def reply(request, body):

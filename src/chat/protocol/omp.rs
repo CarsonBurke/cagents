@@ -944,6 +944,11 @@ impl Adapter for Omp {
     fn initialize(&mut self) -> Result<Step, String> {
         Ok(Step::default())
     }
+
+    fn initialization_pending(&self) -> bool {
+        !self.started
+    }
+
     fn command(&mut self, command: Command) -> Result<Step, String> {
         if !self.ready {
             return Err("OMP is still initializing its structured connection.".into());
@@ -4659,6 +4664,7 @@ mod tests {
                 state_request: Some("state".into()),
                 ..Default::default()
             };
+            assert_eq!(adapter.initialization_pending(), !started);
             let failure = adapter
                 .receive(json!({"type":"response","id":"state","command":"get_state","success":false,"error":"No session"}))
                 .unwrap();
