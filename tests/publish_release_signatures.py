@@ -926,9 +926,10 @@ class PublisherSignatures(unittest.TestCase):
         path = self.directory / "github/releases/v0.2.5/release.json"
         notes = json.loads(path.read_text())["body"]
         guidance, linux_install, _ = notes.split("```sh\n", 2)
-        self.assertIn("If you installed v0.2.4 yourself", guidance)
+        self.assertIn("If you installed v0.2.4 with `install.sh` or `install-macos.sh`", guidance)
         self.assertIn("cagents --no-start daemon stop --require-empty", guidance)
         self.assertIn("cagents --no-start daemon status", guidance)
+        self.assertIn("If you used a custom `--prefix`, pass the same path", guidance)
         self.assertNotIn("--restart-daemon", linux_install)
 
     def test_terminal_install_notes_stop_after_the_first_failed_transfer(self):

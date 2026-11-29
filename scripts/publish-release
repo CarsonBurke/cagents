@@ -796,11 +796,12 @@ Installed builds verify the release signature before offering an update.
 EOF
     if [[ $VERSION == 0.2.5 ]]; then
         cat <<'EOF'
-If you installed v0.2.4 yourself, update with the terminal installer for your
-platform below. Save your work, finish or close every hosted session, and quit
-all cagents windows. Run `cagents --no-start daemon stop --require-empty` in a
-system terminal and confirm that `cagents --no-start daemon status` reports
-stopped before installing.
+If you installed v0.2.4 with `install.sh` or `install-macos.sh`, update using
+the terminal instructions for your platform below. Save your work, finish or
+close every hosted session, and quit all cagents windows. Run
+`cagents --no-start daemon stop --require-empty` in a system terminal and
+confirm that `cagents --no-start daemon status` reports stopped before
+installing. If you used a custom `--prefix`, pass the same path when updating.
 
 EOF
     fi
