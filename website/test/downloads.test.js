@@ -5,16 +5,17 @@ import { qrSvg } from "../lib/qr.js";
 import { downloadLinks, fetchLatestRelease, PLATFORMS } from "../lib/release.js";
 import { detectPlatform } from "../src/platform.js";
 
-const latest = "https://github.com/CarsonBurke/cagents/releases/latest/download/";
+const tag = "v0.2.5";
+const download = `https://github.com/CarsonBurke/cagents/releases/download/${tag}/`;
 // The shape of GitHub's latest-release response, trimmed to what the build reads.
 const releaseWith = (...names) => ({
-  tag_name: "v0.2.5",
+  tag_name: tag,
   assets: names.map((name) => ({ name, browser_download_url: `https://example.test/${name}` })),
 });
 
-test("a platform links to its asset only when the latest release has it", () => {
+test("a platform links to the exact release that has its asset", () => {
   const links = downloadLinks(releaseWith("cagents-x86_64.AppImage", "cagents-linux-x86_64.tar.gz"));
-  assert.deepEqual(links.linux, { href: `${latest}cagents-x86_64.AppImage`, direct: true });
+  assert.deepEqual(links.linux, { href: `${download}cagents-x86_64.AppImage`, direct: true });
   assert.deepEqual(links.mac, { href: PLATFORMS.mac.fallback, direct: false });
   assert.deepEqual(links.android, { href: PLATFORMS.android.fallback, direct: false });
 });
@@ -30,8 +31,18 @@ test("every platform falls back to its guide when the release can't be read", ()
   assert.match(PLATFORMS.android.fallback, /mobile\/README\.md#build$/);
 });
 
+test("an uploaded asset needs a valid published release tag", () => {
+  const release = releaseWith("cagents-x86_64.AppImage");
+  for (const tag_name of [undefined, "", "../latest", "v0.2.5-rc.1"]) {
+    assert.deepEqual(downloadLinks({ ...release, tag_name }).linux, {
+      href: PLATFORMS.linux.fallback,
+      direct: false,
+    });
+  }
+});
+
 test("an asset still uploading is not linked", () => {
-  const release = { assets: [{ name: "cagents-x86_64.AppImage", state: "new" }] };
+  const release = { tag_name: tag, assets: [{ name: "cagents-x86_64.AppImage", state: "new" }] };
   assert.equal(downloadLinks(release).linux.direct, false);
 });
 
@@ -49,7 +60,7 @@ test("the build sends a token only when it has one", async () => {
 test("all three assets link directly once released", () => {
   const links = downloadLinks(releaseWith(...Object.values(PLATFORMS).map(({ asset }) => asset)));
   for (const [platform, { asset }] of Object.entries(PLATFORMS)) {
-    assert.deepEqual(links[platform], { href: `${latest}${asset}`, direct: true });
+    assert.deepEqual(links[platform], { href: `${download}${asset}`, direct: true });
   }
 });
 
@@ -61,6 +72,7 @@ test("reading the release never throws", async () => {
       throw new TypeError("fetch failed");
     },
     async () => ({ ok: true, status: 200, json: async () => ({ message: "Not Found" }) }),
+    async () => ({ ok: true, status: 200, json: async () => ({ assets: [] }) }),
     async () => ({ ok: true, status: 200, json: async () => JSON.parse("not json") }),
   ];
   for (const fetch of answers) assert.equal(await fetchLatestRelease({ fetch, log: quiet }), null);
