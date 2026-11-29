@@ -145,6 +145,7 @@ fn start_failure(error: ipc::ProtocolError) -> StartFailure {
         ProtocolErrorCode::DaemonBusy if class.is_daemon_busy() => Recovery::Busy,
         ProtocolErrorCode::NotAdmitted => Recovery::NotAdmitted,
         ProtocolErrorCode::AccountSwitchSourceClosed => Recovery::AccountSwitchSourceClosed,
+        ProtocolErrorCode::TerminalHandoffSourceClosed => Recovery::TerminalHandoffSourceClosed,
         _ => match class.retry_advice() {
             RetryAdvice::Retry => Recovery::Retry,
             RetryAdvice::AfterStartupRecovery => Recovery::UpdateRecovery,
@@ -401,7 +402,7 @@ struct Wire {
 }
 struct PendingCommand {
     prompt: bool,
-    reply: crossbeam_channel::Sender<Result<Option<crate::model::TerminalSession>, String>>,
+    reply: crossbeam_channel::Sender<Result<Option<crate::model::TerminalSession>, StartFailure>>,
 }
 type Pending = Arc<Mutex<BTreeMap<u64, PendingCommand>>>;
 type FilePending =
@@ -2839,13 +2840,16 @@ impl ClientHandle {
                 || (!retained_resume
                     && (!matches!(
                         session.launch.provider,
-                        crate::agent::Provider::Claude | crate::agent::Provider::Codex
+                        crate::agent::Provider::Claude
+                            | crate::agent::Provider::Codex
+                            | crate::agent::Provider::Muse
                     ) || session.launch.session_id.is_none()
                         || session.proof.is_none()
-                        || session.terminal.is_some())))
+                        || (session.terminal.is_some()
+                            && session.launch.provider != crate::agent::Provider::Muse))))
         {
             return Err(StartFailure::from(
-                "Only an exact stopped standalone conversation can be resumed in its card",
+                "Only an exact stopped conversation can be resumed in its card",
             ));
         }
         if let Some(expected) = &upgrade_expected
@@ -3507,7 +3511,7 @@ impl ClientHandle {
                     if reply.prompt && matches!(&envelope.message, ServerMessage::Response { response: ServerResponse::Accepted }) {
                         prompt_accepted.store(true, Ordering::Release);
                     }
-                    let result = match &envelope.message { ServerMessage::Response { response: ServerResponse::Accepted | ServerResponse::Detached } => Ok(None), ServerMessage::Error(error) => Err(error.message.clone()), _ => Err("Unexpected chat command response".into()) };
+                    let result = match envelope.message { ServerMessage::Response { response: ServerResponse::Accepted | ServerResponse::Detached } => Ok(None), ServerMessage::Error(error) => Err(start_failure(error)), _ => Err("Unexpected chat command response".into()) };
                     let _ = reply.reply.try_send(result);
                     // Request-specific command failures are delivered to the
                     // caller; they do not make presentation unavailable.
@@ -3716,7 +3720,7 @@ impl ClientHandle {
             }
             let _=visibility_stop.try_send(());
             for (_, reply) in std::mem::take(&mut *pending.lock().unwrap_or_else(|p| p.into_inner())) {
-                let _ = reply.reply.try_send(Err(failure.clone()));
+                let _ = reply.reply.try_send(Err(failure.clone().into()));
             }
             for (_,reply) in std::mem::take(&mut *file_pending.lock().unwrap_or_else(|p|p.into_inner())) {
                 let _=reply.try_send(Err(failure.clone()));
@@ -3882,7 +3886,7 @@ impl ClientHandle {
     fn request_response(
         &self,
         request: ClientRequest,
-    ) -> Result<Option<crate::model::TerminalSession>, String> {
+    ) -> Result<Option<crate::model::TerminalSession>, StartFailure> {
         if !self.inner.alive.load(Ordering::Acquire) {
             return Err("Chat is disconnected; exact reattachment is required".into());
         }
@@ -3910,13 +3914,15 @@ impl ClientHandle {
                 },
             );
         }
-        let result = transmit(&self.inner.wire, &self.inner.proof, id, request).and_then(|()| {
-            response
-                .recv_timeout(Duration::from_secs(40))
-                .map_err(|_| {
-                    "Chat request acknowledgement timed out; do not retry blindly".to_string()
-                })?
-        });
+        let result = transmit(&self.inner.wire, &self.inner.proof, id, request)
+            .map_err(StartFailure::from)
+            .and_then(|()| {
+                response
+                    .recv_timeout(Duration::from_secs(40))
+                    .map_err(|_| {
+                        "Chat request acknowledgement timed out; do not retry blindly".to_string()
+                    })?
+            });
         self.inner
             .pending
             .lock()
@@ -3925,12 +3931,14 @@ impl ClientHandle {
         result
     }
     fn request(&self, request: ClientRequest) -> Result<(), String> {
-        self.request_response(request).map(|_| ())
+        self.request_response(request)
+            .map(|_| ())
+            .map_err(|failure| failure.message)
     }
 
     /// The daemon retains and replays the resulting terminal across lost replies.
     /// Credentials stay entirely within the host's native/PTY execution context.
-    pub fn return_terminal(&self) -> Result<crate::model::TerminalSession, String> {
+    pub fn return_terminal(&self) -> Result<crate::model::TerminalSession, StartFailure> {
         let terminal = self
             .request_response(ClientRequest::ChatReturnTerminal {
                 chat_id: self.inner.id,

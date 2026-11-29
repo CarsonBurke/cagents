@@ -11,6 +11,23 @@ pub(super) struct Owners {
 }
 
 impl Owners {
+    pub(super) fn require_stopped_pair(
+        &self,
+        expected: Option<&crate::terminal::TerminalHandle>,
+    ) -> Result<(), ProtocolError> {
+        match (&self.paired, expected) {
+            (None, None) => Ok(()),
+            (Some((_, worker)), Some(expected))
+                if worker.same_worker(expected) && worker.is_completed() =>
+            {
+                Ok(())
+            }
+            _ => Err(retryable_unavailable(
+                "The previous terminal no longer matches the stopped conversation.",
+            )),
+        }
+    }
+
     pub(super) fn capture(state: &HostState, record: &Record) -> Result<Self, ProtocolError> {
         let target = CloseTarget::capture(state, record)?;
         let paired = match (&record.session.terminal, &record.paired_terminal) {

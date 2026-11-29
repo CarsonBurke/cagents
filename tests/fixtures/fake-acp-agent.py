@@ -787,6 +787,10 @@ class Agent:
         if session.id in self.cancelled:
             stop = "cancelled"
         if stop == "cancelled":
+            if SHAPE == "muse" and marked("deny-unmatched-on-cancel"):
+                session.mode = "denyUnmatched"
+                session.update({"sessionUpdate": "current_mode_update",
+                                "currentModeId": session.mode}, record=False)
             time.sleep(float(os.environ.get("FAKE_ACP_CANCEL_SECONDS") or 0))
         result = {"stopReason": stop}
         if SHAPE == "agy":

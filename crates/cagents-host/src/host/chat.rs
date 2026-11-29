@@ -2571,10 +2571,10 @@ fn start_publishing(
     upgrade_restart: Option<UpgradeRestart<'_>>,
     pane: Option<crate::terminal_ipc::PaneChatStart>,
     reconnect: Option<&codex_reconnect::Managed>,
-    direct_resume: Option<&CloseTarget>,
+    direct_resume: Option<(&CloseTarget, Option<&str>)>,
 ) -> Result<StartPublication, ProtocolError> {
     let restart_launch = upgrade_restart.map(|restart| restart.launch);
-    if let Some(original) = direct_resume {
+    if let Some((original, _)) = direct_resume {
         original.require_current(host)?;
         direct_resume_account(&original.handle)?;
     }
@@ -2913,9 +2913,29 @@ fn start_publishing(
     // Saved read-only history receives recorded removals, never fresh defaults
     // or transient execution credentials.
     let empty_execution_environment = BTreeMap::new();
+    let mut resume_launch = None;
+    let mut resume_environment = None;
+    if let Some((original, Some(mode))) = direct_resume {
+        let mut launch = recorded_process_launch.clone();
+        if !chat::apply_acp_permission_mode(&mut launch.recipe, launch.provider, mode) {
+            return Err(unavailable(
+                "The stopped conversation's permission mode cannot be restored.",
+            ));
+        }
+        // Use the stopped provider's environment on the device that ran it.
+        // Do not put execution credentials or late policy in the pane descriptor.
+        let mut environment = original.handle.recovery_environment();
+        // The recovery baseline omits login-shell PATH discovery. Keep the
+        // PATH that found this provider without copying transient authority.
+        if let Some(path) = original.handle.execution_environment().0.remove("PATH") {
+            environment.insert("PATH".into(), path);
+        }
+        resume_environment = Some(environment);
+        resume_launch = Some(launch);
+    }
     let mut process_launch = prepare_native_process_launch(
-        recorded_process_launch,
-        (!saved_history_only && source.is_none()).then(|| {
+        resume_launch.as_ref().unwrap_or(recorded_process_launch),
+        (!saved_history_only && source.is_none() && resume_environment.is_none()).then(|| {
             crate::model::agent_recovery::fresh_native_environment(session.launch.provider, false)
         }),
         if saved_history_only {
@@ -2926,7 +2946,7 @@ fn start_publishing(
         if saved_history_only {
             None
         } else {
-            source_execution.as_ref()
+            resume_environment.as_ref().or(source_execution.as_ref())
         },
     )?;
     #[cfg(target_os = "linux")]
@@ -2934,6 +2954,7 @@ fn start_publishing(
         && session.terminal.is_none()
         && reconnect.is_none()
         && execution.is_none()
+        && resume_environment.is_none()
         && !saved_history_only
         && !process_launch.recipe.unset_environment.contains("PATH")
     {
@@ -3282,7 +3303,7 @@ fn start_publishing(
     };
     let mut managed_startup = None;
     let result = (|| {
-        if let Some(original) = direct_resume {
+        if let Some((original, _)) = direct_resume {
             original.require_current(host)?;
             require_same_account_for_direct_resume(original, &spec, session.launch.provider)?;
         }
@@ -3596,7 +3617,7 @@ fn start_publishing(
             }
         }
         if !remote {
-            if let Some(original) = direct_resume {
+            if let Some((original, _)) = direct_resume {
                 let confirmation = direct_resume_account(&original.handle)
                     .and_then(|captured| {
                         require_same_resume_account(captured, direct_resume_account(&handle)?)
@@ -3764,21 +3785,36 @@ fn start_publishing(
             }
         }
         let installed_handle = record.handle.clone();
-        if let Some(original) = direct_resume {
-            let Some((_, instance)) = state
-                .account_switch_resumes
+        if let Some((original, mode)) = direct_resume {
+            if mode.is_some() && original.source.terminal.is_some() {
+                let pair = state
+                    .chats
+                    .get(&id)
+                    .ok_or_else(|| retryable_unavailable("The stopped chat disappeared"))
+                    .and_then(|previous| paired_close::Owners::capture(&state, previous))
+                    .and_then(|owners| {
+                        owners.require_stopped_pair(record.paired_terminal.as_ref())
+                    });
+                if let Err(failure) = pair {
+                    drop(state);
+                    let _ = record.handle.close();
+                    return Err(failure);
+                }
+            }
+            let Some(resume) = state
+                .direct_chat_resumes
                 .get_mut(&id)
-                .filter(|(_, instance)| *instance == SwitchExecution::Stopped(original.instance))
+                .filter(|resume| resume.execution == ResumeExecution::Stopped(original.instance))
             else {
                 drop(state);
                 let _ = record.handle.close();
                 return Err(retryable_unavailable(
-                    "The account-switch recovery changed before the replacement was installed",
+                    "The stopped conversation changed before its replacement was installed",
                 ));
             };
-            *instance = SwitchExecution::Reopened(execution_instance);
+            resume.execution = ResumeExecution::Reopened(execution_instance);
         } else {
-            state.account_switch_resumes.remove(&id);
+            state.direct_chat_resumes.remove(&id);
         }
         let retired = state.chats.insert(id, record);
         if let Some(previous) = &retired {
@@ -4387,12 +4423,25 @@ struct AdmittedSwitch {
     history: crate::account::handoff::Staged,
 }
 
-pub(super) type AccountSwitchResume = (Session, SwitchExecution);
+pub(super) struct DirectResume {
+    source: Session,
+    execution: ResumeExecution,
+    /// The final ACP policy when teardown itself made a terminal handoff impossible.
+    permission_mode: Option<String>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SwitchExecution {
+enum ResumeExecution {
     Stopped(uuid::Uuid),
     Reopened(uuid::Uuid),
+}
+
+fn terminal_handoff_source_closed() -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::TerminalHandoffSourceClosed,
+        "Muse stopped during the switch because the terminal cannot use its current permission mode. Resume the conversation in chat to continue.",
+        false,
+    )
 }
 
 /// Everything [`recover_account`] checks before it changes anything. An
@@ -4528,7 +4577,7 @@ fn recover_account(
         let publication = history.commit_after_close();
         {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            state.account_switch_resumes.remove(&source.id);
+            state.direct_chat_resumes.remove(&source.id);
             if publication.is_err()
                 && original.handle.actor_identity().is_none()
                 && state
@@ -4536,9 +4585,13 @@ fn recover_account(
                     .get(&source.id)
                     .is_some_and(|record| original.matches(record))
             {
-                state.account_switch_resumes.insert(
+                state.direct_chat_resumes.insert(
                     source.id,
-                    (source.clone(), SwitchExecution::Stopped(original.instance)),
+                    DirectResume {
+                        source: source.clone(),
+                        execution: ResumeExecution::Stopped(original.instance),
+                        permission_mode: None,
+                    },
                 );
             }
         }
@@ -4661,11 +4714,11 @@ fn recover_account(
     if !automatic {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state
-            .account_switch_resumes
+            .direct_chat_resumes
             .get(&source.id)
-            .is_some_and(|(original, _)| original == &source)
+            .is_some_and(|resume| resume.source == source && resume.permission_mode.is_none())
         {
-            state.account_switch_resumes.remove(&source.id);
+            state.direct_chat_resumes.remove(&source.id);
         }
     }
     response
@@ -4679,7 +4732,7 @@ fn resume_direct(
     source: Session,
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
 ) -> Result<ServerResponse, ProtocolError> {
-    let (current, ended) = {
+    let (current, ended, permission_mode) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(source.proof.as_ref(), state.proof())?;
         let changed =
@@ -4693,17 +4746,17 @@ fn resume_direct(
                 "The original conversation is changing. Try again when it settles.",
             ));
         }
-        let execution = state
-            .account_switch_resumes
+        let (execution, permission_mode) = state
+            .direct_chat_resumes
             .get(&source.id)
-            .filter(|(original, _)| *original == source)
-            .map(|(_, execution)| *execution)
+            .filter(|resume| resume.source == source)
+            .map(|resume| (resume.execution, resume.permission_mode.clone()))
             .ok_or_else(changed)?;
-        let record = state.chats.get_mut(&source.id).ok_or_else(changed)?;
+        let record = state.chats.get(&source.id).ok_or_else(changed)?;
         let expected_execution = if record.handle.is_completed() {
-            SwitchExecution::Stopped(record.execution_instance)
+            ResumeExecution::Stopped(record.execution_instance)
         } else {
-            SwitchExecution::Reopened(record.execution_instance)
+            ResumeExecution::Reopened(record.execution_instance)
         };
         let current = record.current_session();
         let mut expected = source.clone();
@@ -4714,20 +4767,28 @@ fn resume_direct(
             || source.launch.session_id.is_none()
             || !source.has_valid_native_continuity()
             || record.handle.confirmed_session_id() != source.launch.session_id
-            || source.terminal.is_some()
-            || record.paired_terminal.is_some()
+            || (permission_mode.is_none()
+                && (source.terminal.is_some() || record.paired_terminal.is_some()))
             || record.returning_terminal
             || record.handle.actor_identity().is_some()
             || record.handle.is_read_only_history()
         {
             return Err(changed());
         }
-        if matches!(execution, SwitchExecution::Reopened(_)) {
+        if permission_mode.is_some() {
+            // A converted Muse pane still names its old terminal. Keep that
+            // exact, stopped alias so the pane and any queued input keep
+            // their existing identity.
+            paired_close::Owners::capture(&state, record)?
+                .require_stopped_pair(record.paired_terminal.as_ref())?;
+        }
+        if matches!(execution, ResumeExecution::Reopened(_)) {
+            let record = state.chats.get_mut(&source.id).expect("checked exact chat");
             let (session, handle, instance) = record.subscribe(client);
             drop(state);
             return current_session_snapshot(host, session, handle, instance);
         }
-        (current, CloseTarget::from_record(record))
+        (current, CloseTarget::from_record(record), permission_mode)
     };
     let session = normalize_start_session(
         host,
@@ -4748,7 +4809,7 @@ fn resume_direct(
         None,
         None,
         None,
-        Some(&ended),
+        Some((&ended, permission_mode.as_deref())),
     )?
     .into_response(host)?;
     if let ServerResponse::ChatAttached { session, .. } = &response {
@@ -5928,8 +5989,19 @@ fn process_inner(
                         "Too many unacknowledged terminal handoffs; save existing replacements before converting another chat",
                     ));
                 }
-                let owners =
-                    paired_close::Owners::capture(&state, attached(&state, client, chat_id)?)?;
+                let record = attached(&state, client, chat_id)?;
+                if state
+                    .direct_chat_resumes
+                    .get(&chat_id)
+                    .is_some_and(|resume| {
+                        resume.permission_mode.is_some()
+                            && resume.execution
+                                == ResumeExecution::Stopped(record.execution_instance)
+                    })
+                {
+                    return Err(terminal_handoff_source_closed());
+                }
+                let owners = paired_close::Owners::capture(&state, record)?;
                 let closing =
                     capacity::Reservation::closing(host, &mut state, &owners.target.source)?;
                 (owners, closing)
@@ -6037,11 +6109,28 @@ fn process_inner(
                 Err(reason) => {
                     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                     owners.require_locked(&state, &closing)?;
-                    state
-                        .chats
-                        .get_mut(&chat_id)
-                        .expect("checked actor")
-                        .returning_terminal = false;
+                    let record = state.chats.get_mut(&chat_id).expect("checked actor");
+                    record.returning_terminal = false;
+                    let resume = snapshot
+                        .permission_mode
+                        .as_ref()
+                        .filter(|mode| {
+                            session.launch.provider == Provider::Muse
+                                && mode.as_str() == "dontAsk"
+                                && session.launch.session_id.is_some()
+                                && record.handle.is_completed()
+                                && record.handle.actor_identity().is_none()
+                                && record.handle.launch_account_scope().is_ok()
+                        })
+                        .map(|mode| DirectResume {
+                            source: record.current_session(),
+                            execution: ResumeExecution::Stopped(owners.target.instance),
+                            permission_mode: Some(mode.clone()),
+                        });
+                    let can_resume = resume.is_some();
+                    if let Some(resume) = resume {
+                        state.direct_chat_resumes.insert(chat_id, resume);
+                    }
                     state.inventory_changed();
                     drop(state);
                     changed_owned(
@@ -6052,9 +6141,11 @@ fn process_inner(
                             generation: snapshot.generation,
                         },
                     );
-                    return Err(unavailable(format!(
-                        "{reason} The chat stopped during the switch. Reopen it in chat to continue."
-                    )));
+                    return Err(if can_resume {
+                        terminal_handoff_source_closed()
+                    } else {
+                        unavailable(format!("{reason} The chat stopped during the switch."))
+                    });
                 }
             };
             if directory.is_some() && recipe.working_directory != terminal.launch.working_directory

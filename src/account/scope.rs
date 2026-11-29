@@ -114,20 +114,25 @@ impl LaunchAccountScope {
                 "The provider launch needs an absolute working directory for account scope".into(),
             );
         }
-        let variable = super::home_variable(provider)
-            .ok_or("This provider has no attested credential-directory scope")?;
-        let selected = environment(variable).filter(|value| !value.is_empty());
-        let path = match selected {
-            Some(path) => cwd.join(path),
-            None => {
-                let home = environment("HOME")
-                    .filter(|value| !value.is_empty())
-                    .ok_or("The provider launch has no effective credential home")?;
-                cwd.join(home).join(if provider == Provider::Claude {
-                    ".claude"
-                } else {
-                    ".codex"
-                })
+        let path = if provider == Provider::Muse {
+            super::muse_config(&|name| environment(name).and_then(|value| value.into_string().ok()))
+                .map(|path| cwd.join(path))
+                .ok_or("The provider launch has no effective credential home")?
+        } else {
+            let variable = super::home_variable(provider)
+                .ok_or("This provider has no attested credential-directory scope")?;
+            match environment(variable).filter(|value| !value.is_empty()) {
+                Some(path) => cwd.join(path),
+                None => {
+                    let home = environment("HOME")
+                        .filter(|value| !value.is_empty())
+                        .ok_or("The provider launch has no effective credential home")?;
+                    cwd.join(home).join(if provider == Provider::Claude {
+                        ".claude"
+                    } else {
+                        ".codex"
+                    })
+                }
             }
         };
         let canonical_home = path.canonicalize().map_err(|error| {

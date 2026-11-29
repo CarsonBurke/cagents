@@ -766,10 +766,18 @@ pub fn apply_acp_permission_mode(
     let Some(acp) = provider.acp() else {
         return false;
     };
-    let own = acp.own_mode(meaning);
-    if !acp.modes.iter().any(|(mode, _)| *mode == own) {
-        return false;
-    }
+    let own = if provider == Provider::Muse {
+        let Some(meaning) = crate::agent::muse::approval_meaning(meaning) else {
+            return false;
+        };
+        acp.own_mode(meaning)
+    } else {
+        let own = acp.own_mode(meaning);
+        if !acp.modes.iter().any(|(mode, _)| *mode == own) {
+            return false;
+        }
+        own
+    };
     // Muse accepts an explicit default, which pins the chosen policy over
     // configuration and switches. Antigravity's CLI requires it to be omitted.
     let mode = (provider == Provider::Muse || own != acp.default_mode).then_some(own);
@@ -910,6 +918,8 @@ pub enum Recovery {
     /// The original actor stopped before account history publication failed.
     /// Its exact conversation can be resumed without sending the draft.
     AccountSwitchSourceClosed,
+    /// Terminal handoff closed the source, which can be resumed explicitly.
+    TerminalHandoffSourceClosed,
     /// The daemon refused this start and reported that repeating it cannot help.
     /// Keep the saved conversation and diagnostic without offering a retry.
     Blocked,

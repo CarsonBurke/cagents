@@ -1910,17 +1910,225 @@ fn muse_return_refuses_an_unrepresentable_live_mode_before_closing() {
 
 #[test]
 fn muse_return_leaves_a_reopenable_chat_if_its_mode_changes_during_close() {
-    let (host, chat_id, handle) = muse_return_actor(true);
-    let failure = process(&host, 1, ClientRequest::ChatReturnTerminal { chat_id }).unwrap_err();
+    muse_return_during_close(false);
+}
+
+#[test]
+fn muse_return_reopens_a_chat_with_its_stopped_original_terminal() {
+    muse_return_during_close(true);
+}
+
+fn muse_return_during_close(converted: bool) {
+    use crate::chat::client::ClientHandle;
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+
+    if isolated_completion_wake_case("CAGENTS_MUSE_HANDOFF_FIXTURE") {
+        return;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = home.parent().unwrap();
+    let install = |path: &str, content: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        path
+    };
+    install(".cagents-fixture-root", "");
+    install(
+        "scripts/fixture_home.py",
+        include_str!("../../../../../scripts/fixture_home.py"),
+    );
+    install(
+        "fake-acp-agent.py",
+        include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
+    );
+    install("acp/deny-unmatched-on-cancel", "");
+    std::fs::create_dir_all(root.join("config/muse")).unwrap();
+    let provider = install(
+        "muse",
+        r#"#!/bin/sh
+set -eu
+root=$(dirname "$0")
+if [ "$1" = resume ]; then
+    touch "$root/terminal-started"
+    exit 1
+fi
+export FAKE_ACP_STATE="$root/acp"
+export FAKE_ACP_LOG="$root/acp/frames.log"
+export FAKE_ACP_SHAPE=muse
+exec /usr/bin/python3 "$root/fake-acp-agent.py" "$@"
+"#,
+    );
+    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host = completion_wake_host();
+    let connect = |session, intent, client| {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let host = host.clone();
+        let serving =
+            thread::spawn(move || super::super::client::serve_fixture_user(peer, client, host));
+        (
+            ClientHandle::fixture_connect(stream, session, intent, None),
+            serving,
+        )
+    };
+    let mut session = chat::fresh_session(
+        Provider::Muse,
+        TerminalId::new(),
+        root.to_owned(),
+        &crate::account::Account::system(Provider::Muse),
+    )
+    .unwrap();
+    session.launch.recipe.program = provider.to_str().unwrap().into();
+    let chat_id = session.id;
+    let former_terminal = converted.then(|| {
+        // Construct the old completed worker and descriptor a conversion
+        // retains while its native chat runs.
+        host.lock().unwrap().register_client(9);
+        let launch = LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "exit 0".into()],
+            working_directory: root.to_owned(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let terminal = crate::model::TerminalSession {
+            id: chat_id,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            launch: launch.clone(),
+            continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+                recipe: launch,
+                last_exit: None,
+            },
+            resume_hint: None,
+            transcript_path: None,
+        };
+        let descriptor =
+            super::super::state::spawn_terminal(&host, 9, terminal, Default::default()).unwrap();
+        let worker = host.lock().unwrap().terminals[&chat_id].handle.clone();
+        completion_wait_until(|| worker.is_completed());
+        let record = host.lock().unwrap().terminals.remove(&chat_id).unwrap();
+        (descriptor.session, record)
+    });
+    let (client, serving) = connect(session, chat::Intent::Start, 1);
+    let client = client.unwrap();
+    let handle = host.lock().unwrap().chats[&chat_id].handle.clone();
+    completion_wait_until(|| handle.snapshot(None).is_some_and(|snapshot| snapshot.ready));
+    let original_worker = former_terminal
+        .as_ref()
+        .map(|(_, terminal)| terminal.handle.clone());
+    let (client, serving) = if let Some((terminal, worker)) = former_terminal {
+        {
+            let mut state = host.lock().unwrap();
+            let record = state.chats.get_mut(&chat_id).unwrap();
+            record.session.terminal = Some(Box::new(terminal));
+            record.paired_terminal = Some(worker.handle.clone());
+            state.terminals.insert(chat_id, worker);
+        }
+        drop(client);
+        serving.join().unwrap();
+        let source = host.lock().unwrap().chats[&chat_id].current_session();
+        let (client, serving) = connect(source, chat::Intent::RestoreExisting, 1);
+        (client.unwrap(), serving)
+    } else {
+        (client, serving)
+    };
+    let source = host.lock().unwrap().chats[&chat_id].current_session();
+    let session_id = source.launch.session_id.clone().unwrap();
+    let (unadmitted, unadmitted_server) = connect(source.clone(), chat::Intent::Resume, 2);
     assert!(
-        failure.message.contains("Reopen it in chat to continue"),
+        unadmitted.is_err(),
+        "ordinary running Muse chats do not have a resume receipt"
+    );
+    unadmitted_server.join().unwrap();
+    client
+        .send(Command::Prompt {
+            text: "hold".into(),
+            attachments: Vec::new(),
+            mode: chat::PromptMode::Send,
+        })
+        .unwrap();
+    let frames = || {
+        std::fs::read_to_string(root.join("acp/frames.log"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    completion_wait_until(|| {
+        frames()
+            .iter()
+            .any(|frame| frame["method"] == "session/prompt")
+    });
+    let failure = client.return_terminal().unwrap_err();
+    assert_eq!(
+        failure.recovery,
+        chat::Recovery::TerminalHandoffSourceClosed,
         "{failure:?}"
     );
+    assert_eq!(client.return_terminal().unwrap_err(), failure);
     assert!(handle.is_completed());
-    let state = host.lock().unwrap();
-    assert!(!state.chats[&chat_id].returning_terminal);
-    assert!(state.terminals.is_empty());
-    assert!(state.handoff_terminals.is_empty());
+    {
+        let state = host.lock().unwrap();
+        assert!(!state.chats[&chat_id].returning_terminal);
+        assert_eq!(state.terminals.len(), usize::from(converted));
+        assert!(state.handoff_terminals.is_empty());
+    }
+    assert!(
+        frames()
+            .iter()
+            .all(|frame| frame["method"] != "session/load")
+    );
+    let mut wrong = source.clone();
+    wrong.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    let (refused, refused_server) = connect(wrong, chat::Intent::Resume, 3);
+    assert!(refused.is_err());
+    refused_server.join().unwrap();
+    let (reopened, reopened_server) = connect(source.clone(), chat::Intent::Resume, 4);
+    let reopened = reopened.unwrap();
+    assert_eq!(reopened.session(), source);
+    if let Some(original) = original_worker {
+        let state = host.lock().unwrap();
+        assert!(state.terminals[&chat_id].handle.same_worker(&original));
+        assert!(original.is_completed());
+    }
+    assert!(reopened.snapshot().ready);
+    assert_eq!(
+        reopened.snapshot().permission_mode.as_deref(),
+        Some("dontAsk")
+    );
+    let (retry, retry_server) = connect(source, chat::Intent::Resume, 5);
+    let retry = retry.unwrap();
+    let frames = frames();
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["method"] == "session/new")
+            .count(),
+        1
+    );
+    let loads: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["method"] == "session/load")
+        .collect();
+    assert_eq!(loads.len(), 1, "a repeated resume must attach");
+    assert_eq!(loads[0]["params"]["sessionId"], session_id);
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|frame| frame["method"] == "session/prompt")
+            .count(),
+        1
+    );
+    assert!(!root.join("terminal-started").exists());
+    drop(retry);
+    reopened.close().unwrap();
+    drop(reopened);
+    drop(client);
+    for server in [serving, reopened_server, retry_server] {
+        server.join().unwrap();
+    }
 }
 
 fn muse_return_actor(changes_during_close: bool) -> (SharedHost, TerminalId, Handle) {

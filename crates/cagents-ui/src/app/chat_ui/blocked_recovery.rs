@@ -98,6 +98,7 @@ impl Reopen {
             | chat::Recovery::Unreached
             | chat::Recovery::NotAdmitted
             | chat::Recovery::AccountSwitchSourceClosed
+            | chat::Recovery::TerminalHandoffSourceClosed
             | chat::Recovery::Capacity
             | chat::Recovery::Fresh => None,
         }

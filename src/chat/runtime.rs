@@ -795,13 +795,14 @@ impl LocalHandle {
                     if matches!(
                         spec.transport,
                         TransportSpec::JsonLines | TransportSpec::OwnedUnixWebSocket { .. }
-                    ) && source
-                        .launch
-                        .recipe
-                        .environment
-                        .get(crate::account::routing::AUTOMATIC_MARKER)
-                        .map(String::as_str)
-                        == Some("1") =>
+                    ) && (source.launch.provider == crate::agent::Provider::Muse
+                        || source
+                            .launch
+                            .recipe
+                            .environment
+                            .get(crate::account::routing::AUTOMATIC_MARKER)
+                            .map(String::as_str)
+                            == Some("1")) =>
                 {
                     Some(source.launch.provider)
                 }

@@ -428,7 +428,10 @@ use crate::{
 /// Version 244 appends the session listing with saved-pane placement
 /// annotations and carries a resumed chat's descriptor on a transfer edge.
 /// Retained CLIs keep their existing directory replies.
-pub const PROTOCOL_VERSION: u16 = 244;
+///
+/// Version 245 distinguishes a terminal handoff refusal after closing its
+/// source when the same conversation can be resumed in chat.
+pub const PROTOCOL_VERSION: u16 = 245;
 /// The refusal of a retired channel-work request or workspace edit.
 pub const RETIRED_CHANNEL_WORK: &str =
     "Channel work was removed; the Work board (`cagents work`) tracks pull requests";
@@ -1972,6 +1975,11 @@ impl Serialize for ProtocolError {
             {
                 code.legacy_code()
             }
+            code @ ProtocolErrorCode::TerminalHandoffSourceClosed
+                if older_clients::encoding_before(failure::TERMINAL_HANDOFF_SOURCE_CLOSED) =>
+            {
+                code.legacy_code()
+            }
             code => code,
         };
         let mut error = serializer.serialize_struct("ProtocolError", 3)?;
@@ -2052,6 +2060,9 @@ pub enum ProtocolErrorCode {
     /// A switch stopped its original actor, then failed to publish history
     /// before starting the alternate account.
     AccountSwitchSourceClosed,
+    /// Terminal handoff proved the chat stopped and left it available for
+    /// explicit exact resume.
+    TerminalHandoffSourceClosed,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
