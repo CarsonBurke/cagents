@@ -8,7 +8,10 @@ use iced::advanced::{
     widget::{Id, Operation, Tree, operation, tree},
 };
 use iced::{Event, Point, Rectangle, Size, Vector};
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, OnceCell},
+    rc::Rc,
+};
 
 const OVERSCAN: f32 = 600.0;
 #[cfg(test)]
@@ -290,10 +293,12 @@ impl Shape {
     }
 }
 
+type LogicalIndex = HashMap<u64, Vec<(std::ops::Range<usize>, usize, bool)>>;
+
 #[derive(Default)]
 struct State {
     axis: Axis,
-    width: f32,
+    constraint: f32,
     heights: HashMap<u64, Height>,
     cross_extents: std::collections::BTreeMap<u32, usize>,
     mounted: Vec<(usize, u64)>,
@@ -304,8 +309,7 @@ struct State {
     shapes: Vec<Shape>,
     observed: Option<Viewport>,
     positions: HashMap<u64, usize>,
-    anchors: HashSet<u64>,
-    logical: HashMap<u64, Vec<(std::ops::Range<usize>, usize, bool)>>,
+    logical: OnceCell<LogicalIndex>,
     aliased: Vec<usize>,
     aliases: HashMap<Id, Vec<usize>>,
 }
@@ -315,7 +319,9 @@ struct State {
 #[derive(Default)]
 struct PrefixSums {
     values: Vec<f32>,
-    tree: Vec<f32>,
+    // Measurements come and go as rows are laid out and resize invalidates
+    // them. Extra precision keeps those corrections from accumulating drift.
+    tree: Vec<f64>,
 }
 impl PrefixSums {
     fn new(values: Vec<f32>) -> Self {
@@ -324,7 +330,7 @@ impl PrefixSums {
             values,
         };
         for at in 1..index.tree.len() {
-            index.tree[at] += index.values[at - 1];
+            index.tree[at] += f64::from(index.values[at - 1]);
             let next = at + (at & at.wrapping_neg());
             if next < index.tree.len() {
                 index.tree[next] += index.tree[at];
@@ -338,7 +344,7 @@ impl PrefixSums {
             sum += self.tree[end];
             end &= end - 1;
         }
-        sum
+        sum as f32
     }
     fn total(&self) -> f32 {
         self.prefix(self.values.len())
@@ -347,7 +353,7 @@ impl PrefixSums {
         if self.values[index] == value {
             return;
         }
-        let delta = value - self.values[index];
+        let delta = f64::from(value) - f64::from(self.values[index]);
         self.values[index] = value;
         let mut at = index + 1;
         while at < self.tree.len() {
@@ -356,17 +362,27 @@ impl PrefixSums {
         }
     }
     fn partition_point(&self, predicate: impl Fn(f32) -> bool) -> usize {
-        let mut low = 0;
-        let mut high = self.values.len() + 1;
-        while low < high {
-            let middle = low + (high - low) / 2;
-            if predicate(self.prefix(middle)) {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
+        if !predicate(0.0) {
+            return 0;
         }
-        low
+        // Fenwick cells hold successive power-of-two spans. Walk those spans
+        // directly, so selecting a viewport takes one logarithmic lookup.
+        let count = self.values.len();
+        let mut span = count.checked_ilog2().map_or(0, |exponent| 1 << exponent);
+        let mut index = 0;
+        let mut offset = 0.0;
+        while span != 0 {
+            let next = index + span;
+            if next <= count {
+                let candidate = offset + self.tree[next];
+                if predicate(candidate as f32) {
+                    index = next;
+                    offset = candidate;
+                }
+            }
+            span /= 2;
+        }
+        index + 1
     }
 }
 
@@ -420,12 +436,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
             Axis::Vertical => limits.max().width,
             Axis::Horizontal => self.cross_estimate,
         };
-        let width_changed = state.width != constraint || state.axis != self.axis;
+        let constraint_changed = state.constraint != constraint || state.axis != self.axis;
         state.axis = self.axis;
-        if width_changed {
-            state.heights.clear();
-            state.width = constraint;
-        }
         // A transcript builds its column again for every frame, mostly with
         // the same rows: a streaming answer changes one row's revision.
         // Rebuilding every index for that is work in the length of the
@@ -437,7 +449,29 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
                     .iter()
                     .zip(&state.shapes)
                     .all(|(row, shape)| shape.indexes(row)));
-        if !width_changed && !reshaped && state.descriptors != self.revision {
+        if constraint_changed {
+            state.constraint = constraint;
+            state.cross_extents.clear();
+            let measured = std::mem::take(&mut state.heights);
+            if !reshaped {
+                // A resize invalidates measured geometry, not row identities.
+                // Reset just the measured offsets unless enough rows have
+                // been visited for a linear pass to be cheaper.
+                let count = self.rows.len();
+                let update_cost = count.checked_ilog2().unwrap_or(0) as usize + 1;
+                if measured.len() > count / update_cost || state.positions.len() != count {
+                    state.offsets = PrefixSums::new(
+                        self.rows.iter().map(|row| row.estimate.max(0.0)).collect(),
+                    );
+                } else {
+                    for key in measured.into_keys() {
+                        let index = state.positions[&key];
+                        state.offsets.set(index, self.rows[index].estimate.max(0.0));
+                    }
+                }
+            }
+        }
+        if !reshaped && state.descriptors != self.revision {
             for (index, (row, shape)) in self.rows.iter().zip(&mut state.shapes).enumerate() {
                 if shape.revision != row.revision || shape.estimate != row.estimate {
                     shape.revision = row.revision;
@@ -454,7 +488,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
             }
             state.descriptors = self.revision;
         }
-        if width_changed || reshaped {
+        if reshaped {
             #[cfg(test)]
             REINDEXES.with(|count| count.set(count.get() + 1));
             state.shapes = self.rows.iter().map(Shape::of).collect();
@@ -463,12 +497,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
                 .iter()
                 .enumerate()
                 .map(|(index, row)| (row.key, index))
-                .collect();
-            state.anchors = self
-                .rows
-                .iter()
-                .filter(|row| row.anchor)
-                .map(|row| row.key)
                 .collect();
             state.aliases.clear();
             state.aliased.clear();
@@ -486,19 +514,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
                     }
                 }
             }
-            state.logical.clear();
-            for (index, row) in self.rows.iter().enumerate() {
-                for logical in row.logical.iter().cloned().chain(row.descendants.iter()) {
-                    state.logical.entry(logical.identity).or_default().push((
-                        logical.bytes.clone(),
-                        index,
-                        logical.chunk,
-                    ));
-                }
-            }
+            state.logical.take();
             // Retain only descriptors still loaded by the transcript window.
-            let keys: HashSet<_> = self.rows.iter().map(|row| row.key).collect();
-            state.heights.retain(|key, _| keys.contains(key));
+            state
+                .heights
+                .retain(|key, _| state.positions.contains_key(key));
             state.cross_extents.clear();
             for measured in state.heights.values() {
                 *state
@@ -884,7 +904,29 @@ pub(super) fn logical_bounds(
     byte: usize,
 ) -> Option<(Rectangle, u8)> {
     let state = state.downcast_ref::<State>()?;
-    let ranges = state.logical.get(&identity)?;
+    // Only explicit Find navigation needs the index over every logical range.
+    // Layout, scrolling and reader anchoring can use the sparse row geometry.
+    let ranges = state
+        .logical
+        .get_or_init(|| {
+            let mut index = LogicalIndex::new();
+            for (position, shape) in state.shapes.iter().enumerate() {
+                for logical in shape
+                    .logical
+                    .iter()
+                    .cloned()
+                    .chain(shape.descendants.iter())
+                {
+                    index.entry(logical.identity).or_default().push((
+                        logical.bytes,
+                        position,
+                        logical.chunk,
+                    ));
+                }
+            }
+            index
+        })
+        .get(&identity)?;
     let at = ranges
         .partition_point(|(range, _, _)| range.start <= byte)
         .saturating_sub(1);
@@ -924,21 +966,15 @@ pub(super) fn anchor_points(
     let Some(state) = state.downcast_ref::<State>() else {
         return vec![];
     };
-    let mut keys: HashSet<_> = state
-        .mounted
-        .iter()
-        .map(|(_, key)| *key)
-        .filter(|key| state.anchors.contains(key))
-        .collect();
-    keys.extend(
-        wanted
-            .iter()
-            .filter(|key| state.anchors.contains(key))
-            .copied(),
-    );
-    keys.into_iter()
-        .filter_map(|key| {
-            let index = *state.positions.get(&key)?;
+    let mounted = state.mounted.iter().map(|&(index, key)| (index, key, true));
+    let remembered = wanted.iter().filter_map(|key| {
+        let index = *state.positions.get(key)?;
+        (!state.realized.contains(&index)).then_some((index, *key, false))
+    });
+    mounted
+        .chain(remembered)
+        .filter(|(index, ..)| state.shapes[*index].anchor)
+        .map(|(index, key, mounted)| {
             let top = state.offsets.prefix(index);
             let rectangle = match state.axis {
                 Axis::Vertical => Rectangle {
@@ -954,8 +990,7 @@ pub(super) fn anchor_points(
                     height: bounds.height,
                 },
             };
-            let mounted = state.mounted.iter().any(|(_, mounted)| *mounted == key);
-            Some((key, rectangle, mounted))
+            (key, rectangle, mounted)
         })
         .collect()
 }
@@ -1616,13 +1651,22 @@ mod tests {
 
     #[test]
     fn logical_navigation_uses_only_descriptor_offsets_until_a_chunk_is_mounted() {
-        let mut state = State {
+        let logical = |bytes| {
+            Shape::of(&{
+                let mut row = Row::space(0, 0, 0.0);
+                row.logical = Some(LogicalRange {
+                    identity: 42,
+                    bytes,
+                    chunk: true,
+                });
+                row
+            })
+        };
+        let state = State {
             offsets: PrefixSums::new(vec![1000.0, 500.0]),
+            shapes: vec![logical(0..100), logical(100..200)],
             ..Default::default()
         };
-        state
-            .logical
-            .insert(42, vec![(0..100, 0, true), (100..200, 1, true)]);
         let bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(720.0, 1500.0));
         let (first, stage) = logical_bounds(&state, bounds, 42, 50).unwrap();
         assert_eq!((first.y, stage), (520.0, 2));
@@ -1634,6 +1678,78 @@ mod tests {
             state.mounted.is_empty(),
             "no offscreen row was instantiated"
         );
+    }
+
+    #[test]
+    fn resizing_keeps_offscreen_indexes_and_invalidates_old_measurements() {
+        let renderer = crate::app::tests::headless_renderer();
+        let window = Rc::new(Cell::new(Some(Viewport {
+            top: 0.0,
+            height: 100.0,
+            bottom: false,
+        })));
+        let offscreen_alias = Id::unique();
+        let build = |identity| {
+            let mut rows: Vec<_> = (0..1000).map(|key| Row::space(key, 0, 20.0)).collect();
+            rows[0] = Row::new(0, 0, 20.0, None, || {
+                widget::Space::new().height(80.0).into()
+            });
+            rows[800].aliases.push(offscreen_alias.clone());
+            rows[800].logical = Some(LogicalRange {
+                identity,
+                bytes: 0..20,
+                chunk: false,
+            });
+            column(rows, window.clone())
+        };
+        let render = |tree: &mut Tree, element: &mut Element<'_, Message>, width| {
+            tree.diff(element.as_widget_mut());
+            element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, f32::INFINITY)),
+            )
+        };
+        let mut element = build(42);
+        let mut tree = Tree::new(&element);
+        let first = render(&mut tree, &mut element, 600.0);
+        let state = tree.state.downcast_ref::<State>();
+        assert_eq!(first.size().height, 20_060.0);
+        assert!(
+            state.logical.get().is_none(),
+            "layout does not index Find ranges"
+        );
+        let index_count = REINDEXES.with(Cell::get);
+        assert_eq!(
+            logical_bounds(state, first.bounds(), 42, 10).unwrap().0.y,
+            16_070.0,
+        );
+
+        window.set(Some(Viewport {
+            top: 8000.0,
+            height: 100.0,
+            bottom: false,
+        }));
+        let second = render(&mut tree, &mut element, 480.0);
+        let state = tree.state.downcast_ref::<State>();
+        assert_eq!(REINDEXES.with(Cell::get), index_count);
+        assert!(
+            state.logical.get().is_some(),
+            "resizing preserves the Find index"
+        );
+        assert_eq!(state.aliases[&offscreen_alias], vec![800]);
+        assert_eq!(second.size().height, 20_000.0);
+        assert_eq!(
+            logical_bounds(state, second.bounds(), 42, 10).unwrap().0.y,
+            16_010.0,
+        );
+
+        let third = render(&mut tree, &mut build(43), 480.0);
+        let state = tree.state.downcast_ref::<State>();
+        assert_eq!(REINDEXES.with(Cell::get), index_count + 1);
+        assert!(state.logical.get().is_none());
+        assert!(logical_bounds(state, third.bounds(), 42, 10).is_none());
+        assert!(logical_bounds(state, third.bounds(), 43, 10).is_some());
     }
 
     #[test]
