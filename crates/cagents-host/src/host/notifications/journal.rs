@@ -1974,6 +1974,57 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn journal_opens_keep_posix_locks() {
+        use std::{fs::File, os::fd::AsRawFd, process::Command};
+
+        const VISITOR: &str = "CAGENTS_ATTENTION_JOURNAL_LOCK_TEST_VISITOR";
+        let probe = |file: &File, command, kind| {
+            // SAFETY: flock consists of integer fields and accepts zero start.
+            let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+            lock.l_type = kind as libc::c_short;
+            lock.l_whence = libc::SEEK_SET as libc::c_short;
+            lock.l_len = 1;
+            // SAFETY: file and flock remain live for this lock operation.
+            let result = unsafe { libc::fcntl(file.as_raw_fd(), command, &mut lock) };
+            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            i32::from(lock.l_type)
+        };
+        if let Some(path) = std::env::var_os(VISITOR) {
+            let file = File::open(path).unwrap();
+            assert_eq!(probe(&file, libc::F_GETLK, libc::F_WRLCK), libc::F_RDLCK);
+            println!("journal lock verified");
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("attention.sqlite3");
+        let writer = Journal::open(&path).unwrap();
+        // SQLite leaves this byte alone. A raw close still clears its lock,
+        // which the later SQLite connection cannot silently reacquire.
+        let lock_file = File::open(&path).unwrap();
+        probe(&lock_file, libc::F_SETLK, libc::F_RDLCK);
+        let reader = Journal::open_reader(&path).unwrap();
+        let reopened = Journal::open(&path).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "host::notifications::journal::tests::journal_opens_keep_posix_locks",
+                "--nocapture",
+            ])
+            .env(VISITOR, &path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("journal lock verified"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        drop((reopened, reader, writer, lock_file));
+    }
+
+    #[test]
     fn database_uri_preserves_unusual_file_names_and_uri_metacharacters() {
         #[cfg(target_os = "linux")]
         use std::os::unix::ffi::OsStringExt;
