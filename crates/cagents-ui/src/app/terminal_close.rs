@@ -628,15 +628,11 @@ impl Cagents {
     /// Closes a fenced pane, whatever its kind, or a kept copy of a draft,
     /// like any other pane - it leaves the shared view and can be reopened
     /// from recently closed - but asks nothing of its agent. Its saved
-    /// session is unconfirmed, or belongs to the pane beside the copy, so no
-    /// session may be stopped on its behalf.
+    /// session is unconfirmed or held only as saved draft data.
     pub(super) fn close_fenced_card(&mut self, card: CardId) -> Option<Task<Message>> {
         if !self.shared_views.quarantined.contains(&card) && !self.is_retained_chat_copy(card) {
             return None;
         }
-        Arc::make_mut(&mut self.durable)
-            .pending_chat_admissions
-            .remove(&card);
         Some(self.request_card_removal(card))
     }
 
@@ -1180,8 +1176,10 @@ impl Cagents {
             let terminal = session.id;
             self.retained_outputs.remove(&terminal);
         }
-        // A closed card is never reopened, so its filing is spent.
-        Arc::make_mut(&mut self.durable).card_scopes.remove(&id);
+        // A closed card is never reopened, so its filing and admission are spent.
+        let durable = Arc::make_mut(&mut self.durable);
+        durable.card_scopes.remove(&id);
+        durable.pending_chat_admissions.remove(&id);
         let operation_id = self.record_detached_close(id);
         if let Some(card) = self.card_state_mut(id) {
             card.existence = Existence::Closed {

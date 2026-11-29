@@ -1899,7 +1899,7 @@ fn reload(saved: &crate::model::WorkspaceState) -> Cagents {
         .unwrap();
     let loaded = store.load_workspace(saved.id, None).unwrap().unwrap();
     let (mut restored, _, _, _, _) = cached_chat();
-    restored.chat_ui = chat_ui::State::with_drafts(loaded.chat_drafts.clone());
+    restored.chat_ui = chat_ui::State::for_workspace(&loaded);
     restored.durable = Arc::new(loaded);
     restored.workspace = Cagents::rebuild_workspace(&restored.durable);
     restored.shared_views = State::for_workspace(&restored.durable);
@@ -2196,6 +2196,96 @@ fn saved_copy_beside_a_pane_with_its_own_draft_stays_closable_without_blocking()
         "Words typed since",
         Healed::Kept,
     );
+}
+
+#[test]
+fn retained_copy_stays_readable_and_closable_after_its_pane_retires() {
+    if isolated("retained_copy_stays_readable_and_closable_after_its_pane_retires") {
+        return;
+    }
+    let (mut app, active, hidden, mut lead, sibling, identity) = channel_with_sibling();
+    let old = chat_session(&lead);
+    let copy = add_saved_copy(&mut app, hidden, &lead, &old);
+    let CardKind::Chat(replacement) = &mut lead.kind else {
+        unreachable!()
+    };
+    replacement.launch.session_id = Some("replacement-thread".into());
+    let canonical = current_owner(&mut lead);
+    app.card_state_mut(lead.id).unwrap().kind = lead.kind.clone();
+    let text = "Draft for the original conversation  ";
+    let file = crate::chat::Attachment::file("/fixture-project/notes.txt");
+    app.chat_ui = chat_ui::State::with_draft_attachments(
+        HashMap::from([(copy, text.into())]),
+        HashMap::from([(copy, vec![file.clone()])]),
+    );
+    let mut app = reload(&app.persistent_workspace());
+    let daemon = ScriptedDaemon::with_upgrade(Some(UpgradeScript {
+        source: canonical.clone(),
+        canonical: canonical.clone(),
+        refuse_lineage: false,
+        attachable: vec![chat_session(&sibling)],
+    }));
+    let startup = app.initialize_runtimes();
+    settle(&mut app, startup);
+    assert!(!app.is_retained_chat_copy(lead.id));
+    assert!(
+        app.waits_on_update_recovery(),
+        "the shared chats still wait"
+    );
+
+    let mut view = View::empty(hidden);
+    view.panes = vec![lead.clone(), sibling.clone()];
+    let mut model = model(identity, active, hidden, view);
+    admit(&mut app, active, hidden, model.clone());
+    assert!(daemon.requests().contains(&canonical));
+    assert!(visible_text(&app, copy).contains(chat_ui::RETAINED_COPY_TITLE));
+
+    let view = &mut model.views[1];
+    view.panes.retain(|pane| pane.id != lead.id);
+    view.retired.push(lead.id);
+    view.revision += 1;
+    model.sequence += 1;
+    let read = app.apply_workspace_model_update(ModelUpdate::Read(model.clone()));
+    settle(&mut app, read);
+    assert!(!app.card_state(lead.id).unwrap().existence.is_open());
+
+    let check_copy = |app: &mut Cagents| {
+        assert!(app.workspace.card(copy).is_some());
+        assert!(!app.waits_on_update_recovery());
+        let visible = visible_text(app, copy);
+        assert!(
+            visible.contains(chat_ui::RETAINED_COPY_TITLE)
+                && visible.contains("Close copy")
+                && visible.contains(text)
+                && visible.contains(&file.label()),
+            "{visible}"
+        );
+        assert_eq!(
+            app.persistent_workspace().chat_draft_attachments[&copy],
+            [file.clone()]
+        );
+    };
+    check_copy(&mut app);
+
+    let mut restored = reload(&app.persistent_workspace());
+    let startup = restored.initialize_runtimes();
+    settle(&mut restored, startup);
+    admit(&mut restored, active, hidden, model);
+    check_copy(&mut restored);
+    let attached = daemon.requests();
+    let close = restored.update(Message::CloseCard(copy));
+    let mut committed = false;
+    settle_observing(&mut restored, close, |_, message| {
+        if matches!(message, Message::CommitClose(id) if id == copy) {
+            assert!(!committed, "closing a saved copy must commit once");
+            committed = true;
+        }
+        Some(message)
+    });
+    assert!(committed);
+    assert!(!restored.card_state(copy).unwrap().existence.is_open());
+    assert!(!restored.durable.pending_chat_admissions.contains_key(&copy));
+    assert_eq!(daemon.requests(), attached);
 }
 
 /// Two reboots can leave two copies beside one lead. Only one copy's text
