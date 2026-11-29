@@ -5391,8 +5391,13 @@ fn resume_exited_claude(late_switch: bool) {
             },
             "the first turn never settled",
         );
-        let generation = handle.attachment_snapshot().generation;
         fs::write(root.join("fail-handoff-on-shutdown"), "").unwrap();
+        // Read the actor after its readiness reply. The proxy's resident
+        // snapshot can still be one publication behind the conditional close.
+        let generation = handle
+            .snapshot(None)
+            .expect("live actor snapshot")
+            .generation;
         let Err(refusal) = process(
             &host,
             1,
