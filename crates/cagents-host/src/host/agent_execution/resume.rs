@@ -179,6 +179,13 @@ fn listed(
             }
             let read = descriptor_in(host, &store, id, agent);
             drop(store);
+            if matches!(purpose, ListingPurpose::Boot)
+                && agent.is_some_and(|agent| agent.console.is_some())
+                && let Ok(Some(source)) = &read
+            {
+                in_app.push(source.clone());
+                return Candidate::InAppOnly;
+            }
             // What the boot pass needs of each one, read once here.
             match &read {
                 Ok(Some(source)) if resumable(source) => {
@@ -222,6 +229,7 @@ fn listed(
         if hosted.contains(&session.id)
             || !in_scope(&agent.placement)
             || !resumable(session)
+            || (matches!(purpose, ListingPurpose::Boot) && agent.console.is_some())
             || !may_resume(&origin, Some(agent))
         {
             continue;
@@ -685,6 +693,21 @@ pub(super) fn reopen(
         })
         .unwrap_or(source);
     let earlier_boot = super::super::chat::from_earlier_boot(host, source);
+    // A chat descriptor can omit the terminal while the registry still
+    // binds the original console to its agent. A chat-only start would
+    // take over that agent and lose the console binding.
+    if (earlier_boot || super::super::chat::from_earlier_boot(host, saved))
+        && registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_for_session(saved.id)?
+            .is_some_and(|agent| agent.console.is_some())
+    {
+        return Err(
+            "This managed agent console must reopen with its saved terminal; the provider was not started"
+                .into(),
+        );
+    }
     if basis == Basis::Boot && !earlier_boot {
         return Err(
             "This boot already ran this conversation, so it is not resumed by itself".into(),

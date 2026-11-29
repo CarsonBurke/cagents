@@ -761,6 +761,128 @@ fn after_a_reboot_an_agent_no_pane_shows_resumes_too() {
     assert_eq!(after.proof.as_ref(), Some(host.lock().unwrap().proof()));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot() {
+    use crate::{model::CardId, workspace_model::views::Pane};
+
+    if isolated_with_console_cli(
+        "host::agent_execution::tests::resume::a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    let cli = root.join("console/cagents");
+    std::fs::write(&cli, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!();
+    };
+    spec.surface = Surface::Terminal;
+    let accepted = submit(&host, &Authority::default(), request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let (session, _) = confirmed_conversation(&host, &path, &accepted);
+    let agent_id = accepted.agent.id;
+    let pane_id = CardId::from_uuid(agent_id.as_uuid());
+    let store = registry(&host).unwrap();
+    let console = {
+        let mut store = store.lock().unwrap();
+        let agent = store.agent(agent_id).unwrap();
+        let console = agent.console.unwrap();
+        store
+            .bind_agent(
+                agent_id,
+                agent.session.as_ref(),
+                HostedSession::Chat(session.clone()),
+            )
+            .unwrap();
+        store
+            .apply(&ModelEdit::SeedView {
+                scope: agent.placement,
+                closed: Vec::new(),
+                panes: vec![Pane {
+                    id: pane_id,
+                    title: "Saved agent console".into(),
+                    user_title: None,
+                    pending_terminal_start: false,
+                    width_fraction: 1.0,
+                    kind: CardKind::Terminal(console.clone()),
+                    scope: None,
+                }],
+            })
+            .unwrap();
+        console
+    };
+    let terminal = host.lock().unwrap().terminals[&console.id].handle.clone();
+    terminal.shutdown().unwrap();
+    drop(terminal);
+    crate::host::finish_chat_shutdown(&host).unwrap();
+    drop(host);
+
+    let host = daemon_on(BootId::new("console-recovery-after-boot"));
+    opt_in(true);
+    assert!(ran(after_boot(&host)).resumed.is_empty());
+    {
+        let state = host.lock().unwrap();
+        assert!(state.chats.is_empty() && state.terminals.is_empty());
+    }
+
+    let store = registry(&host).unwrap();
+    let error = crate::host::agent_execution::resume::resume(
+        &host,
+        &Authority::default(),
+        &agent_id.to_string(),
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("must reopen with its saved terminal"),
+        "{error}"
+    );
+
+    let accepted = submit(
+        &host,
+        &Authority::default(),
+        Submit {
+            name: None,
+            destination: Destination::Existing(agent_id),
+            prompt: "Keep the original console".into(),
+            idempotency_key: "after-console-reboot".into(),
+        },
+    )
+    .unwrap();
+    let attempted = settled(&host, accepted.run.id);
+    assert_eq!(attempted.state, State::Failed, "{attempted:?}");
+    assert!(
+        attempted
+            .result
+            .diagnostic
+            .as_deref()
+            .is_some_and(|reason| reason.contains("managed agent console")),
+        "{attempted:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("spawns")).unwrap(),
+        "spawn\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("prompts")).unwrap(),
+        "prompt\n"
+    );
+    let store = store.lock().unwrap();
+    assert_eq!(
+        store.pane_view(pane_id).unwrap().unwrap().panes[0].kind,
+        CardKind::Terminal(console.clone())
+    );
+    let bound = store.agent(agent_id).unwrap();
+    assert_eq!(bound.console, Some(console));
+    assert_eq!(bound.session, Some(HostedSession::Chat(session)));
+    let state = host.lock().unwrap();
+    assert!(state.chats.is_empty() && state.terminals.is_empty());
+}
+
 /// The first daemon of a boot cannot tell whether a conversation this boot
 /// ran still has a writer, so it leaves it for the person.
 #[test]
