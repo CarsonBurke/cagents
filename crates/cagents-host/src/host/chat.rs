@@ -1594,7 +1594,7 @@ fn settle_lost_execution_after_startup(
     host: &SharedHost,
     session: &Session,
     proof: &HostSessionProof,
-    startup: Option<&retained_actor::Startup>,
+    startup: Option<&retained_actor::ClosedStartup>,
 ) -> Result<(), String> {
     if !claimed_for_close(&host.lock().unwrap_or_else(|p| p.into_inner()), session) {
         return Err("This conversation's Close lost its claim; it was not closed".into());
@@ -1607,7 +1607,7 @@ fn settle_lost_execution_after_startup(
         .retained_agent_sources(session.id)?;
     if let Some(startup) = startup
         && sources.iter().any(|source| {
-            !matches!(source, crate::agent_execution::HostedSession::Chat(source) if startup.matches(source))
+            !matches!(source, crate::agent_execution::HostedSession::Chat(source) if startup.startup.matches(source))
         })
     {
         return Err("The retained startup belongs to another exact descriptor".into());
@@ -1966,7 +1966,7 @@ fn what_holds_after_startup(
     host: &SharedHost,
     session: &Session,
     proof: &HostSessionProof,
-    settled_startup: Option<&retained_actor::Startup>,
+    settled_startup: Option<&retained_actor::ClosedStartup>,
 ) -> Result<Option<Holds>, String> {
     // A receipt exact cleanup did not consume names another descriptor of
     // the terminal. It confirms that one's close, and says nothing either way
@@ -1978,8 +1978,9 @@ fn what_holds_after_startup(
             || state.chat_handoffs.contains_key(&session.id)
             || state.native_actor_startups.values().any(|startup| {
                 (startup.source.id == session.id || startup.requested.id == session.id)
-                    && settled_startup
-                        .is_none_or(|settled| !Arc::ptr_eq(&startup.context, &settled.context))
+                    && settled_startup.is_none_or(|settled| {
+                        !Arc::ptr_eq(&startup.context, &settled.startup.context)
+                    })
             })
         {
             return Ok(Some(Holds::InProgress));
@@ -2009,33 +2010,70 @@ fn what_holds_after_startup(
     }) {
         return Ok(Some(Holds::LaunchUnconfirmed));
     }
-    // A proved teardown for this daemon's exact unpublished local provider
-    // suffices when the descriptor cannot also name an independent owner.
-    if settled_startup.is_some_and(|startup| {
-        startup.matches(session)
-            && startup.source.proof.as_ref() == Some(proof)
-            && [session, &startup.source].into_iter().all(|source| {
-                source.terminal.is_none()
-                    && !source.native_continuity.retains_provider()
-                    && source.owned_codex_listener.is_none()
+    let mut owned_startup = None;
+    if let Some(closed) = settled_startup {
+        let startup = &closed.startup;
+        let issued = &startup.source;
+        if startup.matches(session)
+            && issued.proof.as_ref() == Some(proof)
+            && [session, issued].into_iter().all(|source| {
+                source.terminal.is_none() && !source.native_continuity.retains_provider()
             })
-    }) && session.proof.as_ref().is_none_or(|issued| issued == proof)
-        && agent.as_ref().is_none_or(|agent| agent.console.is_none())
-        && owners.as_ref().is_ok_and(Vec::is_empty)
-    {
-        return Ok(None);
+            && agent.as_ref().is_none_or(|agent| agent.console.is_none())
+            && owners.as_ref().is_ok_and(Vec::is_empty)
+        {
+            if session.owned_codex_listener.is_none()
+                && issued.owned_codex_listener.is_none()
+                && session.proof.as_ref().is_none_or(|saved| saved == proof)
+            {
+                return Ok(None);
+            }
+            // The holder can consume its receipt while proving this startup's
+            // teardown. Inspect the issued endpoint even if Close came from
+            // the original request, which may only name a bare remote.
+            if closed.outcome == chat::protocol::LaunchOutcome::TeardownProved
+                && let Some(owned) = &startup.owned_codex
+                && issued.owns_codex_listener()
+                && session.launch.session_id == issued.launch.session_id
+                && let Some(listener) = &issued.owned_codex_listener
+                && session
+                    .recorded_codex_socket()
+                    .is_none_or(|socket| socket == listener.socket)
+                && session
+                    .owned_codex_listener
+                    .as_ref()
+                    .is_none_or(|saved| saved.socket == listener.socket)
+            {
+                owned_startup = Some((issued, owned));
+            }
+        }
     }
     use super::upgrade_inspect::ExecutionEnd;
-    match super::upgrade_inspect::execution_end(session, &proof.boot_id, owners.clone()) {
+    let issued = owned_startup.map(|(issued, _)| issued);
+    match super::upgrade_inspect::execution_end(session, &proof.boot_id, owners, issued) {
         ExecutionEnd::Ended => {}
         ExecutionEnd::Running => return Ok(Some(Holds::Running)),
         ExecutionEnd::Starting => return Ok(Some(Holds::Starting)),
         ExecutionEnd::Unproved => return Ok(Some(Holds::Unproved)),
     }
-    match session
+    if let Some((issued, owned)) = owned_startup
+        && let Some(thread) = issued.launch.session_id.as_deref()
+    {
+        match codex_owners::writer(owned.writer_lock.as_deref(), thread) {
+            Ok(Some(_)) => return Ok(Some(Holds::Running)),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(format!(
+                    "{LOST_EXECUTION_UNPROVED}. Codex writer inspection failed with {error}"
+                ));
+            }
+        }
+    }
+    let inspected = issued.unwrap_or(session);
+    match inspected
         .owned_codex_listener
         .as_ref()
-        .filter(|_| session.owns_codex_listener())
+        .filter(|_| inspected.owns_codex_listener())
     {
         Some(listener)
             if owned_listener::served(&listener.socket).map_err(|error| error.to_string())? =>
@@ -2617,7 +2655,12 @@ fn start_publishing(
         return Ok(StartPublication::Attached(response, None));
     }
     // A failed pre-discovery helper still owns its exact cleanup context.
-    retained_actor::reconcile_startup_for_start(host, &session).map_err(setup_error)?;
+    let reconciled =
+        retained_actor::reconcile_startup_for_start(host, &session).map_err(setup_error)?;
+    let retrying = match &reconciled {
+        retained_actor::ReconciledStartup::Retained(startup) => Some(startup.as_ref()),
+        _ => None,
+    };
     // A named Claude Start in place of an owner an earlier boot left runs under
     // the account home that owner used.
     if session.launch.provider == Provider::Claude
@@ -2630,7 +2673,8 @@ fn start_publishing(
     }
     // Reserve before provider/account initialization. Pending owners recovered above
     // use their own exact reservation through restore.
-    let mut admission = capacity::Reservation::new_with_source(host, &session, source.as_ref())?;
+    let mut admission =
+        capacity::Reservation::new_with_source(host, &session, source.as_ref(), retrying)?;
     if pane.is_none() {
         pane_start::validate_known_allocation(host, &session)?;
     }
@@ -3232,7 +3276,7 @@ fn start_publishing(
         }
         if state.chat_spawning.iter().any(|(id, pending)| {
             *id != session.id && same_conversation(&pending.launch, &session.launch)
-        }) || retained_actor::local_startup_conflicts(&state, &session)
+        }) || retained_actor::local_startup_conflicts(&state, &session, retrying)
         {
             return Err(retryable_unavailable(
                 "This exact conversation is already starting",
@@ -3536,6 +3580,7 @@ fn start_publishing(
                     requested: requested_source.clone(),
                     context,
                     local: false,
+                    owned_codex: None,
                     failed_close: None,
                 },
             );
@@ -3545,6 +3590,16 @@ fn start_publishing(
                 requested: requested_source.clone(),
                 context: context.clone(),
                 local: true,
+                owned_codex: (session.terminal.is_none()
+                    && matches!(
+                        spec.transport,
+                        chat::protocol::TransportSpec::OwnedUnixWebSocket { .. }
+                    ))
+                .then(|| retained_actor::OwnedCodexStartup {
+                    writer_lock: process_launch.session_id.as_deref().and_then(|thread| {
+                        chat::protocol::codex::thread_writer_lock(&process_launch, thread)
+                    }),
+                }),
                 failed_close: None,
             });
         }
@@ -3823,6 +3878,14 @@ fn start_publishing(
                 .forget_resident(previous.execution_instance);
         }
         state.chat_added(id);
+        if retrying.is_some_and(|retrying| {
+            state
+                .native_actor_startups
+                .get(&id)
+                .is_some_and(|pending| pending.same_launch(retrying))
+        }) {
+            state.native_actor_startups.remove(&id);
+        }
         if let Some(context) = &execution {
             context.installed();
         }
@@ -6724,7 +6787,7 @@ fn close_captured_with_startup(
         super::agent_execution::retired(host, &record.session).map_err(unavailable)?;
     }
     drop(record);
-    if let Some(startup) = local_startup {
+    if let Some(retained_actor::ClosedStartup { startup, .. }) = local_startup {
         retained_actor::forget_startup(host, &startup.source, &startup.context);
     }
     super::state::retire_recovered_upgrade_chat(host, chat_id);

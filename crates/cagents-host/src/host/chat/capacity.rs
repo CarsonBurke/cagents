@@ -339,7 +339,7 @@ impl Reservation {
 
     #[cfg(test)]
     pub(super) fn new(host: &SharedHost, source: &Session) -> Result<Option<Self>, ProtocolError> {
-        Self::new_with_source(host, source, None)
+        Self::new_with_source(host, source, None, None)
     }
 
     /// A full daemon first makes room by stopping a finished chat nobody is
@@ -348,10 +348,11 @@ impl Reservation {
         host: &SharedHost,
         source: &Session,
         terminal_proof: Option<&HostSessionProof>,
+        retrying: Option<&retained_actor::Startup>,
     ) -> Result<Option<Self>, ProtocolError> {
-        match Self::admit(host, source, terminal_proof, true) {
+        match Self::admit(host, source, terminal_proof, true, retrying) {
             Err(refused) if refused.code == ProtocolErrorCode::ChatCapacity && make_room(host) => {
-                Self::admit(host, source, terminal_proof, true)
+                Self::admit(host, source, terminal_proof, true, retrying)
             }
             admitted => admitted,
         }
@@ -364,7 +365,7 @@ impl Reservation {
         host: &SharedHost,
         source: &Session,
     ) -> Result<Option<Self>, ProtocolError> {
-        Self::admit(host, source, None, false)
+        Self::admit(host, source, None, false, None)
     }
 
     fn admit(
@@ -372,6 +373,7 @@ impl Reservation {
         source: &Session,
         terminal_proof: Option<&HostSessionProof>,
         needs_slot: bool,
+        retrying: Option<&retained_actor::Startup>,
     ) -> Result<Option<Self>, ProtocolError> {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down {
@@ -386,7 +388,17 @@ impl Reservation {
         if state.native_closing.contains_key(&source.id) {
             return Err(retryable_unavailable("Chat is already starting or closing"));
         }
-        if retained_actor::local_startup_conflicts(&state, source) {
+        if let Some(retrying) = retrying
+            && !state
+                .native_actor_startups
+                .get(&source.id)
+                .is_some_and(|pending| pending.same_launch(retrying))
+        {
+            return Err(retryable_unavailable(
+                "The failed startup changed before retry could reserve it",
+            ));
+        }
+        if retained_actor::local_startup_conflicts(&state, source, retrying) {
             return Err(retryable_unavailable(
                 "The provider's startup cleanup is still unconfirmed",
             ));
@@ -475,7 +487,7 @@ impl Reservation {
         }
         // A resident that already holds a slot keeps it for its own
         // recovery; replacing a history reader with a writer needs one.
-        if needs_slot && !holding(&state, &source.id) {
+        if needs_slot && retrying.is_none() && !holding(&state, &source.id) {
             require_available(&state)?;
         }
         state.chat_spawning.insert(source.id, source.clone());
@@ -1715,6 +1727,7 @@ mod tests {
                 source.id,
                 retained_actor::Startup {
                     local: false,
+                    owned_codex: None,
                     source: source.clone(),
                     requested: source.clone(),
                     context,
@@ -2910,6 +2923,7 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
                             source.id,
                             retained_actor::Startup {
                                 local: false,
+                                owned_codex: None,
                                 source: source.clone(),
                                 requested: source.clone(),
                                 failed_close: None,

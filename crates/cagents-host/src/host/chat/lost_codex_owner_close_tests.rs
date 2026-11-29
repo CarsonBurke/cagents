@@ -26,7 +26,13 @@ fn isolated(test: &str) -> Option<std::path::PathBuf> {
         crate::host::upgrade_inspect::wait_out_starting_processes_for_test();
         return Some(root);
     }
-    let directory = fixture_test::root(".tmp", &std::env::temp_dir());
+    // Darwin's usual per-user TMPDIR can exceed the Codex listener's address
+    // limit before the allocation identifier and socket name are appended.
+    #[cfg(target_os = "macos")]
+    let base = std::path::PathBuf::from("/var/tmp");
+    #[cfg(target_os = "linux")]
+    let base = std::env::temp_dir();
+    let directory = fixture_test::root(".tmp", &base);
     let root = directory.path();
     let selector = format!("host::chat::lost_codex_owner_close_tests::{test}");
     let command = fixture_test::exact(
@@ -629,7 +635,7 @@ fn a_receipt_for_another_descriptor_does_not_hold_the_close() {
 /// never listens.
 struct Spawned {
     holder: Option<chat::native_holder::Holder>,
-    _context: Arc<chat::protocol::ExecutionContext>,
+    context: Arc<chat::protocol::ExecutionContext>,
     _working: tempfile::TempDir,
 }
 
@@ -658,6 +664,12 @@ impl Spawned {
     }
 
     fn running(source: &Session, program: &str, arguments: &[&str]) -> Self {
+        let started = Self::starting(source, program, arguments);
+        started.context.installed();
+        started
+    }
+
+    fn starting(source: &Session, program: &str, arguments: &[&str]) -> Self {
         let working = tempfile::tempdir_in("/var/tmp").unwrap();
         let context = Arc::new(chat::protocol::ExecutionContext::new(Some(Arc::new(
             std::fs::File::open(working.path()).unwrap(),
@@ -679,10 +691,9 @@ impl Spawned {
             unset_environment: Default::default(),
         };
         let holder = chat::native_holder::spawn(spec, source.clone()).unwrap();
-        context.installed();
         Self {
             holder: Some(holder),
-            _context: context,
+            context,
             _working: working,
         }
     }
@@ -1165,7 +1176,6 @@ fn bound_agent(fixture: &Fixture, root: &std::path::Path) -> crate::agent_execut
     accepted
 }
 
-#[cfg(target_os = "linux")]
 fn agent_closed(fixture: &Fixture, id: crate::model::AgentId) -> bool {
     let registry = fixture
         .host
@@ -1180,6 +1190,172 @@ fn agent_closed(fixture: &Fixture, id: crate::model::AgentId) -> bool {
             .retained_agent_authority_source(fixture.source.id)
             .unwrap()
             .is_none()
+}
+
+#[test]
+fn pane_close_retires_owned_codex_startup_after_its_receipt_is_consumed() {
+    let Some(root) =
+        isolated("pane_close_retires_owned_codex_startup_after_its_receipt_is_consumed")
+    else {
+        return;
+    };
+    close_failed_owned_startup(&root, true);
+}
+
+#[test]
+fn agent_close_retires_owned_codex_startup_after_its_receipt_is_consumed() {
+    let Some(root) =
+        isolated("agent_close_retires_owned_codex_startup_after_its_receipt_is_consumed")
+    else {
+        return;
+    };
+    close_failed_owned_startup(&root, false);
+}
+
+fn close_failed_owned_startup(root: &std::path::Path, from_pane: bool) {
+    use crate::{
+        agent_execution::{Operation, Reply},
+        chat::protocol::LaunchOutcome,
+    };
+    use std::process::{Command, Stdio};
+
+    let mut fixture = Fixture::new(root);
+    let issued = fixture.source.clone();
+    let socket = fixture.socket().to_owned();
+    // Keep the pane's original request and the issued descriptor available.
+    // Only the latter names the listener chosen for this launch.
+    let mut requested = issued.clone();
+    requested.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("previous");
+    requested.reset_owned_codex_listener();
+    if from_pane {
+        fixture.source = requested.clone();
+    }
+    let agent = bound_agent(&fixture, root).agent.id;
+    let mut started = Spawned::starting(&issued, "/bin/sleep", &["60"]);
+    let original = Spawned::record(&issued);
+    fixture.host.lock().unwrap().native_actor_startups.insert(
+        issued.id,
+        retained_actor::Startup {
+            source: issued.clone(),
+            requested,
+            context: started.context.clone(),
+            local: true,
+            owned_codex: Some(retained_actor::OwnedCodexStartup { writer_lock: None }),
+            failed_close: None,
+        },
+    );
+    // Lose the uninstalled handle. The launch cleanup owner requests teardown
+    // through its original channel and consumes the holder's exact receipt.
+    started.holder.take().unwrap().preserve();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match started.context.reconcile_cleanup().unwrap() {
+            LaunchOutcome::TeardownProved => break,
+            LaunchOutcome::Uncertain => {
+                assert!(Instant::now() < deadline, "startup cleanup did not settle");
+                thread::sleep(Duration::from_millis(10));
+            }
+            LaunchOutcome::NoProvider => panic!("this startup spawned a provider"),
+        }
+    }
+    assert!(!original.root.is_current());
+    assert!(
+        chat::native_holder::closed_source_for_stop(&issued, issued.proof.as_ref().unwrap())
+            .unwrap()
+            .is_none()
+    );
+
+    let close = || {
+        if from_pane {
+            close_retained_from_pane(&fixture.host, &fixture.source)
+        } else {
+            match super::super::agent_execution::process(
+                &fixture.host,
+                Default::default(),
+                Operation::Close(agent),
+            )? {
+                Reply::Closed(agent) if agent.closed => Ok(()),
+                reply => panic!("unexpected close reply: {reply:?}"),
+            }
+        }
+    };
+    let assert_pending = || {
+        let registry = super::super::agent_execution::registry(&fixture.host).unwrap();
+        let registry = registry.lock().unwrap();
+        assert!(!registry.agent(agent).unwrap().closed);
+        assert!(
+            registry
+                .retained_agent_authority_source(issued.id)
+                .unwrap()
+                .is_some()
+        );
+        drop(registry);
+        let state = fixture.host.lock().unwrap();
+        assert!(state.chats.is_empty());
+        assert!(state.native_actor_startups.contains_key(&issued.id));
+    };
+
+    let thread = issued.launch.session_id.as_deref().unwrap();
+    let mut writer = CodexProcess::new(root, &["resume", thread]);
+    if !from_pane {
+        let retry = codex_start(&fixture).unwrap_err();
+        assert!(
+            retry.message.contains(&writer.refusal()),
+            "{}",
+            retry.message
+        );
+        assert_pending();
+    }
+    let refusal = close().unwrap_err();
+    assert!(
+        refusal.contains("Codex is still running for this conversation"),
+        "{refusal}"
+    );
+    assert!(writer.0.try_wait().unwrap().is_none());
+    assert_pending();
+    drop(writer);
+
+    // An app-server can learn the thread over RPC. Its argv does not have
+    // to name it while it holds the rollout open for writing.
+    let rollout = root.join(format!("rollout-2026-11-29T00-00-00-{thread}.jsonl"));
+    let mut writer = CodexProcess(
+        Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(std::fs::File::create(rollout).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let refusal = close().unwrap_err();
+    assert!(
+        refusal.contains("Codex is still running for this conversation"),
+        "{refusal}"
+    );
+    assert!(writer.0.try_wait().unwrap().is_none());
+    assert_pending();
+    drop(writer);
+
+    let parent = socket.parent().unwrap();
+    crate::secure_file::prepare_private_directory(parent).unwrap();
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    let refusal = close().unwrap_err();
+    assert!(
+        refusal.contains("Codex is still running for this conversation"),
+        "{refusal}"
+    );
+    assert_pending();
+    drop(listener);
+    std::fs::remove_file(&socket).unwrap();
+
+    close().unwrap();
+    assert!(agent_closed(&fixture, agent));
+    assert!(
+        !fixture
+            .host
+            .lock()
+            .unwrap()
+            .native_actor_startups
+            .contains_key(&issued.id)
+    );
 }
 
 /// The pane of a Codex agent whose holder and provider died in this boot.
