@@ -1021,6 +1021,22 @@ pub(super) fn shown_path<'a>(path: &'a str, working_directory: &std::path::Path)
     }
 }
 
+/// The caption over an expanded command: where it ran, when that is
+/// somewhere other than the conversation's own directory, where commands run
+/// unless they say otherwise. There it would only repeat a path the
+/// conversation already names, so it says what the surface holds instead.
+pub(super) fn command_caption<'a>(
+    working_directory: &'a str,
+    conversation_directory: &std::path::Path,
+) -> Cow<'a, str> {
+    if working_directory.is_empty()
+        || lexical(std::path::Path::new(working_directory)) == lexical(conversation_directory)
+    {
+        return Cow::Borrowed("Command");
+    }
+    shown_path(working_directory, conversation_directory)
+}
+
 /// `path` with `.`, `..` and repeated separators taken out, as written.
 fn lexical(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::Component;
@@ -2967,6 +2983,27 @@ mod tests {
         assert_eq!(shown_path("/home/user/project/src/../a.rs", root), "a.rs");
         // A relative path is the agent's own, shown as it gave it.
         assert_eq!(shown_path("../other/a.rs", root), "../other/a.rs");
+    }
+
+    #[test]
+    fn a_command_names_its_directory_only_when_it_ran_elsewhere() {
+        let root = std::path::Path::new("/home/user/project");
+        assert_eq!(command_caption("", root), "Command");
+        assert_eq!(command_caption("/home/user/project", root), "Command");
+        assert_eq!(command_caption("/home/user/project/", root), "Command");
+        assert_eq!(
+            command_caption("/home/user/project/crates/../", root),
+            "Command"
+        );
+        assert_eq!(
+            command_caption("/home/user/project/crates/ui", root),
+            "crates/ui"
+        );
+        assert_eq!(
+            command_caption("/home/user/project-two", root),
+            "/home/user/project-two"
+        );
+        assert_eq!(command_caption("/tmp", root), "/tmp");
     }
 
     /// A message sent with a provider's own tool, as the step's reading
