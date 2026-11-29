@@ -975,13 +975,17 @@ def trim(slot, budget, pressed):
     measured, crates = {}, []
     moved = 0
     build = Path(slot).resolve() / "src/target"
-    try:
-        incremental_directories = layout.incremental_directories(build)
-    except (OSError, ValueError):
-        incremental_directories = ()
-    for incremental in incremental_directories:
-        for crate in os.scandir(incremental):
-            if not crate.is_dir(follow_symlinks=False):
+    for incremental in layout.prunable_incremental_directories(build, require_fingerprints=False):
+        try:
+            with os.scandir(incremental) as entries:
+                candidates = list(entries)
+        except OSError:
+            continue
+        for crate in candidates:
+            try:
+                if not crate.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
                 continue
             # What rustc would remove at the crate's next compile goes first,
             # so the budget keeps sessions a compile can start from.
@@ -1002,12 +1006,18 @@ def trim(slot, budget, pressed):
             except OSError:
                 pass
             size, last, seen = 0, 0.0, set()
-            for session in os.scandir(crate.path):
+            try:
+                with os.scandir(crate.path) as entries:
+                    sessions = list(entries)
+            except OSError:
+                continue
+            for session in sessions:
                 try:
-                    last = max(last, session.stat(follow_symlinks=False).st_mtime)
+                    status = session.stat(follow_symlinks=False)
                 except OSError:
                     continue
-                if not session.is_dir(follow_symlinks=False):
+                last = max(last, status.st_mtime)
+                if not stat.S_ISDIR(status.st_mode):
                     continue
                 key = os.path.relpath(session.path, slot)
                 if session.name.endswith("-working"):
@@ -1092,7 +1102,8 @@ def sweep_dependencies(slot, cutoff):
     """
     moved = 0
     build = Path(slot).resolve() / "src/target"
-    for profile in layout.CargoDirectories(build, build).profiles(allow_unfingerprinted=True):
+    directories = layout.CargoDirectories(build, build)
+    for profile in directories.profiles(allow_unfingerprinted=True, skip_unsafe=True):
         for unit in profile.units:
             parts = []
             newest = 0.0

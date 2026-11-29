@@ -3051,6 +3051,56 @@ class Trim(unittest.TestCase):
         self.assertTrue(compiling.exists())
         self.assertFalse(idle.exists())
 
+    def test_incremental_trim_skips_an_unsafe_profile_and_trims_its_siblings(self):
+        idle = incremental_session(self.slot, "idle-1", age=60)
+        outside = incremental_session(self.slot / "outside", "keep-1", age=60)
+        build = self.slot / "src/target"
+        release = build / "release"
+        release.mkdir()
+        (release / "incremental").symlink_to(outside.parent, target_is_directory=True)
+
+        # Repair needs a complete inventory before attesting to the cache.
+        self.assertFalse(self.repair_incremental(build))
+        self.assertTrue(idle.is_dir())
+        self.assertFalse((build / ".cagents-incremental-verified").exists())
+
+        self.assertGreater(self.trim(0), 0)
+        self.assertFalse(idle.exists())
+        self.assertTrue(outside.is_dir())
+
+    def test_incremental_trim_keeps_an_unreadable_cache_and_trims_its_siblings(self):
+        idle = incremental_session(self.slot, "idle-1", age=60)
+        unreadable_crate = incremental_session(self.slot, "keep-1", age=60)
+        unreadable_profile = incremental_session(self.slot, "keep-2", age=60, profile="release")
+        scandir = os.scandir
+
+        def scan(path):
+            if Path(path) in (unreadable_crate, unreadable_profile.parent):
+                raise PermissionError(path)
+            return scandir(path)
+
+        with patch.object(os, "scandir", side_effect=scan):
+            self.assertGreater(self.trim(0), 0)
+        self.assertFalse(idle.exists())
+        self.assertTrue(unreadable_crate.is_dir())
+        self.assertTrue(unreadable_profile.is_dir())
+
+    def test_unsafe_profile_marker_does_not_turn_example_outputs_into_a_profile(self):
+        idle = incremental_session(self.slot, "idle-1", age=60, profile="dev-runtime")
+        examples = incremental_session(self.slot, "keep-1", age=60, profile="debug/examples")
+        build = self.slot / "src/target"
+        fingerprint = build / "debug/examples/.fingerprint/example-1a/lib-example"
+        fingerprint.parent.mkdir(parents=True)
+        fingerprint.write_text("example")
+        os.utime(fingerprint, (100, 100))
+        (build / "debug/incremental").symlink_to(examples.parent, target_is_directory=True)
+
+        self.assertGreater(self.trim(0), 0)
+        self.assertFalse(idle.exists())
+        self.assertTrue(examples.is_dir())
+        self.assertEqual(self.agent["sweep_dependencies"](str(self.slot), 200), 0)
+        self.assertTrue(fingerprint.is_file())
+
     def test_the_large_session_compiled_last_stays_though_it_crosses_the_budget(self):
         small = incremental_session(self.slot, "small-1", age=3600)
         large = incremental_session(self.slot, "large-1", age=60, size=256 * 1024)
@@ -3241,6 +3291,20 @@ class Trim(unittest.TestCase):
             sweep.__globals__["evict"].assert_called_once_with(str(self.slot), fingerprint)
         self.assertTrue(fingerprint.is_dir())
         self.assertTrue(output.is_file())
+
+    def test_dependency_sweep_skips_an_unsafe_profile_and_sweeps_its_siblings(self):
+        build = self.slot / "src/target"
+        outside = self.slot / "outside"
+        for profile in (build / "debug", outside):
+            fingerprint = profile / ".fingerprint/old-1a/lib-old"
+            fingerprint.parent.mkdir(parents=True)
+            fingerprint.write_text("old")
+            os.utime(fingerprint, (100, 100))
+        (build / "release").symlink_to(outside, target_is_directory=True)
+
+        self.assertGreater(self.agent["sweep_dependencies"](str(self.slot), 200), 0)
+        self.assertFalse((build / "debug/.fingerprint/old-1a").exists())
+        self.assertTrue((outside / ".fingerprint/old-1a/lib-old").is_file())
 
     def test_a_removal_a_build_waits_for_does_not_wait_behind_an_idle_one(self):
         evicted = self.slot / "evicted"
