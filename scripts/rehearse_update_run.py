@@ -898,7 +898,8 @@ class Rehearsal:
                     if payload is None:
                         return output, payload
                     key = payload['frame_key']
-                    if isinstance(key, str) and (key in arguments[3:] or isinstance(payload['runs'], list)):
+                    if isinstance(key, str) and (isinstance(payload.get('runs'), list)
+                            or ('runs' not in payload and key in arguments[3:])):
                         return output, payload
             except (KeyError, TypeError, ValueError):
                 pass
@@ -1247,9 +1248,8 @@ class Rehearsal:
         self.call('wm', 'action', 'focus-window', '--id', window['id'])
         return self.observe_focused_window(window)
 
-    def observe_focused_window(self, window, *, with_text=True):
-        flags = () if with_text else ('--no-text',)
-        _, text = self.call('drive', '--json', 'observe', *flags, timeout=30)
+    def observe_focused_window(self, window):
+        _, text = self.call('drive', '--json', 'observe', timeout=30)
         observation = json.loads(text)
         observed = observation['window']
         return observation if observed['id'] == window['id'] and observed.get('focused') else None
@@ -1342,42 +1342,28 @@ class Rehearsal:
 
     def header_observations(self, window, observation, row, positions):
         """Move over every header position, reusing OCR for identical frames."""
-        previous = self.ocr_frame_key(observation)
-        known = {previous: observation} if previous is not None else {}
+        key = self.ocr_frame_key(observation) if self.fast_native else None
+        known = {key: observation} if key is not None else {}
         for x in positions:
-            if previous is not None and self.fast_native:
-                result = self.try_native_observation('header-hover', window['id'], x, row, *known)
-                if result is not None:
-                    _, captured = result
-                    if captured is None:
-                        yield x, None
-                        return
-                    observation = known.get(captured['frame_key'], captured)
-                    previous = self.ocr_frame_key(observation)
-                    if previous is not None:
-                        known[previous] = observation
-                    else:
-                        known.clear()
-                    yield x, observation
+            result = (self.try_native_observation('header-hover', window['id'], x, row, *known)
+                      if known and self.fast_native else None)
+            if result is None:
+                self.call('drive', 'hover', f'{x},{row}', timeout=30)
+                observation = self.observe_focused_window(window)
+            else:
+                _, observation = result
+                if observation is not None and 'runs' not in observation:
+                    yield x, known[observation['frame_key']]
                     continue
-            self.call('drive', 'hover', f'{x},{row}', timeout=30)
-            if previous is not None:
-                frame = self.observe_focused_window(window, with_text=False)
-                if frame is None:
-                    yield x, None
-                    return
-                if self.image_key(frame.get('frame')) == previous:
-                    yield x, observation
-                    continue
-            observation = self.observe_focused_window(window)
             if observation is None:
                 yield x, None
                 return
             # Opening a notices popover can overwrite the driver's frame
             # before the caller requests the next header position.
-            previous = self.ocr_frame_key(observation)
-            if previous is not None:
-                known[previous] = observation
+            if self.fast_native and (key := self.ocr_frame_key(observation)) is not None:
+                known[key] = observation
+            else:
+                known.clear()
             yield x, observation
 
     def settled_header_observations(self, window, observation, row, positions):
@@ -1392,17 +1378,13 @@ class Rehearsal:
         if not deferred:
             return
         self.park_pointer()
-        final = self.observe_focused_window(window, with_text=False)
+        final = self.observe_focused_window(window)
         if final is None:
             yield None, None
-        elif self.blank_header_positions(final, row, deferred) != deferred:
-            # A control may have appeared or moved during the scan. Read
-            # all deferred positions whenever that part of the header changed.
-            observation = self.observe_focused_window(window)
-            if observation is None:
-                yield None, None
-                return
-            yield from self.header_observations(window, observation, row, (x for x in positions if x in deferred))
+        elif final.get('source') != 'ocr' or self.blank_header_positions(final, row, deferred) != deferred:
+            # Revisit the skipped positions when controls change or the
+            # accessibility tree supplies current labels.
+            yield from self.header_observations(window, final, row, (x for x in positions if x in deferred))
 
     def header_offers_update(self, version):
         """Before an in-app update, finds the main window's update control by

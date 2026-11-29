@@ -1435,6 +1435,33 @@ class HeaderDriver(unittest.TestCase):
         self.assertEqual(harness.wait_stable.call_count, 3)
         harness.wait_stable.assert_called_with(session, settle=driver.FRAME_SETTLE_SECONDS)
 
+    def test_a_cached_frame_still_reads_newly_available_accessibility(self):
+        import rehearse_update_driver as driver
+
+        frame = Mock(mode="RGB", width=1280, height=800)
+        frame.tobytes.return_value = b"identical pixels"
+        key = driver.frame_key(frame)
+        declared = SimpleNamespace(text="Update failed")
+        recognized = SimpleNamespace(text="Channels")
+        harness = Mock()
+        harness.session_awake.return_value = nullcontext()
+        harness.wait_stable.return_value = frame
+        harness.ocr_runs.return_value = [recognized]
+        harness.a11y_runs.side_effect = [(None, None), ([declared], None)]
+        harness.merge_sources.return_value = [declared, recognized]
+        session = Mock()
+        session.niri_json.return_value = {"id": 1}
+
+        with patch.object(driver.time, "sleep"):
+            cached = driver.hover_observe(harness, session, 1, 1160, 21, (key,))
+            current = driver.hover_observe(harness, session, 1, 1136, 21, (key,))
+
+        self.assertEqual(cached, {"frame_key": key})
+        self.assertEqual(current, {"frame_key": key, "source": "a11y+ocr",
+                                   "runs": [vars(declared), vars(recognized)]})
+        harness.ocr_runs.assert_called_once_with(frame)
+        harness.merge_sources.assert_called_once_with([declared], [recognized])
+
 
 class UpdateCompleted(unittest.TestCase):
     def test_only_a_complete_status_for_the_target_without_refusal_passes(self):
@@ -1497,8 +1524,7 @@ class ShownUpdateOutcome(unittest.TestCase):
         state = root / "home/.local/share/cagents-install/.update"
         state.mkdir(parents=True)
         (state / "status.json").write_text(json.dumps(status))
-        rehearsal = run.Rehearsal.__new__(run.Rehearsal)
-        rehearsal.root, rehearsal.errors = root, []
+        rehearsal = run.Rehearsal(root, "fixture")
         rehearsal.update_worker_running = lambda: False
         rehearsal.mapped = lambda: {"main": {"id": 1}}
         rehearsal.actions = []
@@ -1562,7 +1588,7 @@ class ShownUpdateOutcome(unittest.TestCase):
         tooltip = {"window": window, "frame": "tooltip", "source": "ocr",
                    "runs": [{"text": "Update failed: fixture"}]}
         tooltip["frame_key"] = "changed"
-        with patch.object(rehearsal, "image_key", return_value="initial"), \
+        with patch.object(rehearsal, "image_key", return_value="initial") as pixels, \
                 patch.object(rehearsal, "run_step", side_effect=[
                     (0, '{"frame_key": "initial"}'), (0, json.dumps(tooltip)),
                     (0, '{"frame_key": "initial"}'), (0, 'null'),
@@ -1572,6 +1598,7 @@ class ShownUpdateOutcome(unittest.TestCase):
             self.assertEqual(next(scan), (1136, tooltip))
             self.assertEqual(list(scan), [(1112, initial), (1088, None)])
 
+        pixels.assert_called_once_with("initial")
         self.assertEqual([step.args for step in call.call_args_list], [
             ("__native-observe", "header-hover", 1, 1160, 21, "initial"),
             ("__native-observe", "header-hover", 1, 1136, 21, "initial"),
@@ -1584,19 +1611,31 @@ class ShownUpdateOutcome(unittest.TestCase):
         rehearsal = run.Rehearsal("/private", "fixture")
         window = {"id": 1, "size": [1280, 800], "focused": True}
         initial = {"window": window, "frame": "initial", "source": "ocr", "runs": []}
-        frame = json.dumps({"window": window, "frame": "same"})
-        wrong = json.dumps({"window": window | {"id": 2}, "frame": "same"})
+        current = initial | {"source": "a11y+ocr", "runs": [{"text": "Update failed: fixture"}]}
+        wrong = current | {"window": window | {"id": 2}}
         with patch.object(rehearsal, "image_key", return_value="same"), \
                 patch.object(rehearsal, "run_step", side_effect=[
-                    (run.UNSUPPORTED, ""), (0, ""), (0, frame), (0, ""), (0, wrong),
+                    (run.UNSUPPORTED, ""), (0, ""), (0, json.dumps(current)), (0, ""), (0, json.dumps(wrong)),
                 ]) as call:
             self.assertEqual(list(rehearsal.header_observations(window, initial, 21, (1160, 1136))),
-                             [(1160, initial), (1136, None)])
-        self.assertEqual([step.args[:3] for step in call.call_args_list], [
-            ("__native-observe", "header-hover", 1),
+                             [(1160, current), (1136, None)])
+        self.assertEqual([step.args for step in call.call_args_list], [
+            ("__native-observe", "header-hover", 1, 1160, 21, "same"),
             ("drive", "hover", "1160,21"), ("drive", "--json", "observe"),
             ("drive", "hover", "1136,21"), ("drive", "--json", "observe"),
         ])
+
+    def test_header_scan_prefers_fresh_accessibility_to_cached_ocr(self):
+        import rehearse_update_run as run
+
+        rehearsal = run.Rehearsal("/private", "fixture")
+        window = {"id": 1, "size": [1280, 800], "focused": True}
+        initial = {"window": window, "frame_key": "same", "source": "ocr", "runs": []}
+        current = {"frame_key": "same", "source": "a11y+ocr", "runs": [{"text": "Update failed"}]}
+        with patch.object(rehearsal, "run_step", return_value=(0, json.dumps(current))):
+            observed = list(rehearsal.header_observations(window, initial, 21, (1160,)))
+
+        self.assertEqual(observed, [(1160, current)])
 
     def test_a_broken_native_observer_gets_a_full_budget_for_the_cli_retry(self):
         import rehearse_update_run as run
@@ -1635,16 +1674,32 @@ class ShownUpdateOutcome(unittest.TestCase):
         rehearsal = run.Rehearsal("/private", "fixture")
         window = {"id": 1}
         initial = {"window": window, "source": "ocr"}
-        final = {"window": window, "frame": "later.png"}
-        updated = {"runs": [{"text": "Update failed"}]}
+        final = initial | {"frame": "later.png", "runs": [{"text": "Update failed"}]}
         with patch.object(rehearsal, "blank_header_positions", side_effect=[{1160, 1136}, {1160}]), \
                 patch.object(rehearsal, "park_pointer"), \
-                patch.object(rehearsal, "observe_focused_window", side_effect=[final, updated]), \
+                patch.object(rehearsal, "observe_focused_window", return_value=final), \
                 patch.object(rehearsal, "header_observations",
                              side_effect=lambda window, observation, row, positions:
                              ((x, observation) for x in positions)):
             self.assertEqual(list(rehearsal.settled_header_observations(window, initial, 21, (1160, 1136, 1112))),
-                             [(1112, initial), (1160, updated), (1136, updated)])
+                             [(1112, initial), (1160, final), (1136, final)])
+
+    def test_deferred_header_positions_get_scanned_when_accessibility_appears(self):
+        import rehearse_update_run as run
+
+        rehearsal = run.Rehearsal("/private", "fixture")
+        window = {"id": 1}
+        initial = {"window": window, "source": "ocr", "runs": []}
+        current = initial | {"source": "a11y+ocr", "runs": [{"text": "Update failed"}]}
+        with patch.object(rehearsal, "blank_header_positions", return_value={1160}), \
+                patch.object(rehearsal, "park_pointer"), \
+                patch.object(rehearsal, "observe_focused_window", return_value=current) as observe, \
+                patch.object(rehearsal, "header_observations",
+                             side_effect=lambda window, observation, row, positions:
+                             ((x, observation) for x in positions)):
+            self.assertEqual(list(rehearsal.settled_header_observations(window, initial, 21, (1160, 1136))),
+                             [(1136, initial), (1160, current)])
+        observe.assert_called_once_with(window)
 
     def test_only_uniform_positions_in_a_painted_full_output_are_deferred(self):
         import rehearse_update_run as run
