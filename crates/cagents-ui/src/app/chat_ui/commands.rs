@@ -1053,7 +1053,7 @@ impl Runtime {
         unconfirmed.retry
             && !self.disconnected
             && self.queued.is_none()
-            && !self.snapshot.exited
+            && !self.provider_stopped()
             && self.snapshot.read_only_reason.is_none()
             && self.handle().is_some_and(|handle| {
                 std::ptr::eq(Arc::as_ptr(handle), unconfirmed.connection.as_ptr())
@@ -1740,6 +1740,15 @@ mod tests {
         );
 
         settle(&mut app, card, Ok(()));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(!runtime.snapshot.exited);
+        runtime.resume_failed = true;
+        drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert!(runtime.commands.find_unconfirmed(key).is_some());
+        assert!(runtime.commands.in_flight().is_none());
+        runtime.resume_failed = false;
+
         drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.unconfirmed().is_empty());

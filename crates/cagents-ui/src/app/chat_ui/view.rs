@@ -2759,7 +2759,7 @@ impl Runtime {
                 .any(|outgoing| outgoing.in_transcript())
             || self.attachment_chooser_pending.is_some()
             || self.disconnected
-            || snapshot.exited
+            || self.provider_stopped()
         {
             return None;
         }
@@ -3040,7 +3040,7 @@ impl Runtime {
     fn send_now_offered(&self) -> bool {
         self.send_now_count() > 0
             && !self.disconnected
-            && !self.snapshot.exited
+            && !self.provider_stopped()
             && self.snapshot.read_only_reason.is_none()
     }
 
@@ -4489,8 +4489,7 @@ impl Runtime {
                     .into(),
             );
         } else if self.start_blocked.is_some()
-            || ((self.disconnected || self.resume_failed || snapshot.exited)
-                && self.auth_error().is_none())
+            || ((self.disconnected || self.provider_stopped()) && self.auth_error().is_none())
         {
             content.push(self.stopped_controls(
                 transitioning,
@@ -6429,7 +6428,7 @@ impl Runtime {
         }
         if own && let Some(mode) = &self.snapshot.fast_mode {
             let available = !self.disconnected
-                && !self.snapshot.exited
+                && !self.provider_stopped()
                 && self.queued.is_none()
                 && self.snapshot.ready
                 && self.snapshot.capabilities.fast_mode
@@ -7666,7 +7665,7 @@ impl Runtime {
     fn queue_view(&self) -> Option<Element<'_, Message>> {
         let target = self.target;
         let caps = &self.snapshot.capabilities;
-        let available = !self.disconnected && !self.snapshot.exited;
+        let available = !self.disconnected && !self.provider_stopped();
         let control = |name, label: &'static str, enabled: bool, message: Action| {
             crate::ui_controls::icon_button(name, label)
                 .compact()

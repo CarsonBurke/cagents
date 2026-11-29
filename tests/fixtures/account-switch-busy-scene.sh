@@ -20,6 +20,8 @@
 # switch for that reason before changing anything; the scene then removes the
 # copy and sends again. VARIANT=late introduces a conflict during shutdown,
 # after the copy was staged, and verifies the draft and source account.
+# VARIANT=late-stopped also refuses the original account's resume and asks a
+# side question while the pane is stopped.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
@@ -103,12 +105,14 @@ release() {
 }
 trap release EXIT
 refresh() { # Ask the app to check the system Codex account again now.
-    local at
+    local at x y
     "$ne" cli account info --account codex/system --refresh | rg 'Limited'
     at=$(locate '\+1')
     [ -n "$at" ] || { echo 'Could not locate the Codex account status.' >&2; return 1; }
-    "$ne" drive click "$at" >/dev/null
-    "$ne" drive wait 'Linked account' --timeout 10 >/dev/null
+    IFS=, read -r x y <<< "$at"
+    # Aim inside the chip so a shorter countdown or count cannot move it.
+    "$ne" drive click "$((x - 55)),$y" >/dev/null
+    "$ne" drive wait 'System default' --timeout 10 >/dev/null
     step refresh-open
     # The check button sits just right of the account's plan chip.
     at=$("$ne" drive observe 2>/dev/null |
@@ -184,14 +188,20 @@ refresh
 
 composer
 "$ne" drive type 'Now list the open questions.' >/dev/null
-if [ "${VARIANT:-}" = late ]; then
+if [[ ${VARIANT:-} == late || ${VARIANT:-} == late-stopped ]]; then
     "$ne" env sh -c 'touch "$HOME/.codex/fixture-fail-handoff-on-close"
         for account in .codex "$1"; do
             touch "$HOME/$account/fixture-resume-audit"
             printf "[]\n" >"$HOME/$account/fixture-turn-audit.json"
         done' sh "$alternate"
+    if [ "$VARIANT" = late-stopped ]; then
+        "$ne" env sh -c ': > "$HOME/.codex/fixture-refuse-thread-resume"'
+    fi
     "$ne" drive key Return >/dev/null
-    if [ "${SIDE:-after}" = before ]; then
+    if [ "$VARIANT" = late-stopped ]; then
+        "$ne" drive wait 'did not start' --timeout 30 >/dev/null
+        "$ne" env sh -c 'test -s "$HOME/.codex/fixture-refuse-thread-resume"'
+    elif [ "${SIDE:-after}" = before ]; then
         sleep 8
     else
         for attempt in $(seq 1 30); do
@@ -201,7 +211,6 @@ if [ "${VARIANT:-}" = late ]; then
             sleep 1
         done
     fi
-    shot late-publication
     "$ne" env sh -c 'set -e
         test ! -e "$HOME/.codex/fixture-fail-handoff-on-close"
         grep -R -F fixture_shutdown "$HOME/.codex/sessions" >/dev/null
@@ -210,6 +219,15 @@ if [ "${VARIANT:-}" = late ]; then
         for account in .codex "$1"; do
             test "$(cat "$HOME/$account/fixture-turn-audit.json")" = "[]"
         done' sh "$alternate"
+    if [ "$VARIANT" = late-stopped ]; then
+        composer
+        "$ne" drive key ctrl+a >/dev/null
+        "$ne" drive type '/btw Keep the draft?' >/dev/null
+        "$ne" drive key Return >/dev/null
+        shot side-question-draft
+        exit 0
+    fi
+    shot late-publication
     if [ "${SIDE:-after}" = before ]; then
         "$ne" env sh -c 'test ! -s "$HOME/.codex/fixture-resume-audit"'
         "$ne" drive wait Reconnect --timeout 5 >/dev/null
