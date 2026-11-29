@@ -1801,6 +1801,93 @@ fn new_chat_pins_selected_home_credential_policy_and_system_resolves_the_default
 }
 
 #[test]
+fn an_untouched_muse_draft_returns_using_its_recorded_recipe() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat_for_provider(&mut app, Provider::Muse);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.snapshot.permission_mode.as_deref(), Some("auto"));
+    assert!(runtime.session.launch.recipe.arguments.is_empty());
+
+    drop(app.update(Message::ChatUi(Action::Switch(card))));
+    assert!(local_return(&app).1.launch.arguments.is_empty());
+}
+
+#[test]
+fn a_muse_drafts_chosen_mode_is_saved_and_used_for_the_terminal() {
+    for (mode, approval) in [("auto", "on-request"), ("manual", "untrusted")] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.new_native_chat_with_lifetime(
+            Provider::Muse,
+            Some(FIXTURE_DIRECTORY.into()),
+            true,
+        ));
+        let card = app.workspace.focused().unwrap();
+        assert!(app.chat_is_unused_default(card));
+        let target = chat_runtime(&app, card).target;
+        drop(app.update(Message::ChatUi(Action::PermissionMode(target, mode.into()))));
+
+        let saved = app.persistent_workspace();
+        let mut restored = reload_draft_model_workspace(&saved);
+        let runtime = chat_runtime(&restored, card);
+        assert!(runtime.is_draft());
+        assert_eq!(runtime.snapshot.permission_mode.as_deref(), Some(mode));
+        assert_eq!(
+            runtime.session.launch.recipe.arguments,
+            ["--approval-mode", approval]
+        );
+
+        drop(restored.update(Message::ChatUi(Action::Switch(card))));
+        assert_eq!(
+            local_return(&restored).1.launch.arguments,
+            ["--approval-mode", approval]
+        );
+    }
+}
+
+#[test]
+fn a_muse_permission_choice_keeps_its_draft_when_muse_is_missing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat_for_provider(&mut app, Provider::Muse);
+    let target = chat_runtime(&app, card).target;
+    assert!(app.chat_is_unused(card));
+    drop(app.update(Message::ChatUi(Action::PermissionMode(
+        target,
+        "auto".into(),
+    ))));
+    let session = chat_runtime(&app, card).session.clone();
+    assert!(!app.chat_is_unused(card));
+
+    app.account_ui.set_cli_for_test(Provider::Muse, false);
+    app.account_ui.set_cli_for_test(Provider::Codex, true);
+    app.settle_discovery_for_test();
+    assert_eq!(chat_runtime(&app, card).session, session);
+}
+
+#[test]
+fn a_muse_chat_without_an_id_returns_using_its_provider_report() {
+    for (reported, arguments) in [
+        (None, vec![]),
+        (Some("manual"), vec!["--approval-mode", "untrusted"]),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Muse, None);
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        // The pane can still show its startup preview while the provider's
+        // publication is waiting to be rendered.
+        Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("auto".into());
+        let handle = runtime.handle().unwrap();
+        handle.publish_snapshot_for_test(Snapshot {
+            ready: true,
+            permission_mode: reported.map(str::to_owned),
+            ..Snapshot::default()
+        });
+        drop(app.update(Message::ChatUi(Action::Switch(card))));
+        assert_eq!(local_return(&app).1.launch.arguments, arguments);
+    }
+}
+
+#[test]
 fn an_unstarted_muse_chat_cannot_open_a_terminal_in_deny_unmatched_mode() {
     let mut session = fresh_chat_session(
         Provider::Muse,
