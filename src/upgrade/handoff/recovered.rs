@@ -203,6 +203,30 @@ fn same_recovery_launch(left: &chat::Launch, right: &chat::Launch) -> bool {
 }
 
 #[cfg(any(feature = "host", test))]
+impl Chat {
+    /// Derive recovery aliases after the exact issued source and its effective
+    /// launch have been validated. The checkpoint itself keeps the issued
+    /// source, including the former thread ID needed to prove its owner.
+    pub fn restrict_recovery_lineage_to_confirmed_thread(&mut self) -> bool {
+        let confirmed = &self.launch;
+        if self.source.launch.session_id.is_none()
+            || self.source.launch.session_id == confirmed.session_id
+        {
+            return false;
+        }
+        self.source
+            .launch
+            .session_id
+            .clone_from(&confirmed.session_id);
+        self.previous_sources.retain(|alias| {
+            alias.source.launch.session_id == confirmed.session_id
+                && same_recovery_launch(&alias.launch, confirmed)
+        });
+        true
+    }
+}
+
+#[cfg(any(feature = "host", test))]
 fn follows_published_chat(evidence: &Chat, replacement: &chat::Session) -> bool {
     let source = &evidence.source;
     same_issued_source(source, &evidence.launch, replacement)
@@ -629,7 +653,7 @@ impl Store {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let publication = self.plan_recovered_with_head(&entries, head, true)?;
+        let publication = self.plan_recovered_with_head(&entries, head)?;
         // Check storage before stopping source owners. No preflight data
         // becomes visible as replay or lookup evidence.
         let (mut file, temporary) =
@@ -722,7 +746,7 @@ impl Store {
 
     #[cfg(any(feature = "host", test))]
     fn plan_recovered(&self, entries: &[RecoveredChat]) -> Result<RecoveredPublication, String> {
-        self.plan_recovered_with_head(entries, self.read_recovered()?, false)
+        self.plan_recovered_with_head(entries, self.read_recovered()?)
     }
 
     #[cfg(any(feature = "host", test))]
@@ -730,7 +754,6 @@ impl Store {
         &self,
         entries: &[RecoveredChat],
         mut head: BTreeMap<crate::model::TerminalId, StoredChat>,
-        preparing: bool,
     ) -> Result<RecoveredPublication, String> {
         let mut archive = Vec::new();
         let mut bindings = head
@@ -751,27 +774,17 @@ impl Store {
                 return Err("Recovered conversation evidence changed its exact identity".into());
             }
             let mut entry = entry.clone();
-            if !preparing
-                && entry.evidence.source.launch.session_id.is_some()
-                && entry.evidence.source.launch.session_id != entry.evidence.launch.session_id
+            if entry
+                .evidence
+                .restrict_recovery_lineage_to_confirmed_thread()
             {
-                // Older checkpoints could pair frozen argv and a former thread
-                // ID with a newly confirmed effective launch. Record the
-                // confirmed descriptor, including on retries of the same bytes.
-                let confirmed = &entry.evidence.launch;
-                entry
-                    .evidence
-                    .source
-                    .launch
-                    .session_id
-                    .clone_from(&confirmed.session_id);
-                entry.evidence.previous_sources.retain(|alias| {
-                    alias.source.launch.session_id == confirmed.session_id
-                        && same_recovery_launch(&alias.launch, confirmed)
-                });
+                // A running actor can confirm a different thread while its
+                // issued descriptor stays frozen. The checkpoint still needs
+                // that exact source, but its recovered head and preflight must
+                // both plan publication for the confirmed thread.
                 entry
                     .aliases
-                    .retain(|alias| alias.launch.session_id == confirmed.session_id);
+                    .retain(|alias| alias.launch.session_id == entry.evidence.launch.session_id);
             }
             entry.aliases.retain(|alias| {
                 *alias != entry.evidence.source
@@ -1422,17 +1435,12 @@ mod tests {
             .unwrap();
         assert_eq!(reset.evidence.previous_sources.len(), 1);
         let before_reset = store.read_named(RECOVERED_FILE).unwrap();
-        assert_eq!(
-            store
-                .plan_recovered_with_head(
-                    std::slice::from_ref(&reset),
-                    store.read_recovered().unwrap(),
-                    true,
-                )
-                .err()
-                .unwrap(),
-            "Recovered conversation lineage changed its effective launch",
-        );
+        store
+            .plan_recovered_with_head(
+                std::slice::from_ref(&reset),
+                store.read_recovered().unwrap(),
+            )
+            .unwrap();
         assert_eq!(store.read_named(RECOVERED_FILE).unwrap(), before_reset);
 
         // An earlier writer could already have saved these Ready bytes.
