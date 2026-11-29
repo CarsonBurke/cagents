@@ -731,6 +731,89 @@ fn the_current_model_and_effort_are_checked_again_before_the_first_prompt() {
 }
 
 #[test]
+fn the_first_prompt_rechecks_effort_that_the_destination_initially_omitted() {
+    for switch_model in [false, true] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let model = if switch_model {
+            "gemini-3.8-flash"
+        } else {
+            "gemini-4-neon"
+        };
+        let mut options = agy_new()["configOptions"].clone();
+        let mut without_effort = options.as_array().unwrap().clone();
+        without_effort.remove(1);
+        let catalog = |options| {
+            update(
+                &session,
+                json!({"sessionUpdate": "config_option_update", "configOptions": options}),
+            )
+        };
+        acp.receive(catalog(json!(without_effort))).unwrap();
+        let selected = acp
+            .command(Command::SetModel {
+                model: model.into(),
+                reasoning: Some("high".into()),
+            })
+            .unwrap();
+        if switch_model {
+            without_effort[0]["currentValue"] = json!(model);
+            let confirmed = acp
+                .receive(reply(
+                    only_write(&selected),
+                    json!({"configOptions": without_effort}),
+                ))
+                .unwrap();
+            assert!(confirmed.writes.is_empty());
+        } else {
+            assert!(selected.writes.is_empty());
+        }
+        assert!(acp.accepts_turn().is_ok());
+
+        options[0]["currentValue"] = json!(model);
+        options[1]["currentValue"] = json!("low");
+        acp.receive(catalog(options.clone())).unwrap();
+        let error = acp
+            .command(Command::Prompt {
+                text: "hello".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            })
+            .err()
+            .expect("the provider has yet to confirm the requested effort");
+        assert!(error.contains("did not confirm reasoning level"), "{error}");
+
+        options[1]["currentValue"] = json!("high");
+        acp.receive(catalog(options)).unwrap();
+        assert_eq!(prompt(&mut acp, "hello")["method"], "session/prompt");
+    }
+}
+
+#[test]
+fn the_first_prompt_rechecks_standalone_launch_effort_that_was_initially_omitted() {
+    let mut acp = adapter(&["--reasoning", "high"], None);
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), agy_initialize()))
+        .unwrap();
+    let mut session = agy_new();
+    session["configOptions"].as_array_mut().unwrap().remove(1);
+    let ready = acp.receive(reply(only_write(&opened), session)).unwrap();
+    assert!(ready.writes.is_empty());
+    assert!(acp.accepts_turn().is_ok());
+
+    let mut options = agy_new()["configOptions"].clone();
+    options[1]["currentValue"] = json!("low");
+    acp.receive(update(
+        &acp.session.clone().unwrap(),
+        json!({"sessionUpdate": "config_option_update", "configOptions": options}),
+    ))
+    .unwrap();
+    let error = acp.accepts_turn().unwrap_err();
+    assert!(error.contains("did not confirm reasoning level"), "{error}");
+}
+
+#[test]
 fn an_unconfirmed_first_model_choice_retires_the_session_on_deadline() {
     let mut acp = adapter(&[], None);
     ready(&mut acp);
@@ -3709,6 +3792,114 @@ fn subagents_keep_competing_evidence_provisional() {
             .iter()
             .any(|event| matches!(event, Event::SubagentMerged { .. }))
     );
+}
+
+#[test]
+fn subagents_cannot_claim_an_earlier_childs_only_eligible_invocation() {
+    for late_evidence in [false, true] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let turn = prompt(&mut acp, "Start subagents in stages.");
+        for (id, role, task, status) in [
+            ("test", "Tester", "Run make test", "completed"),
+            ("failed", "Builder", "Build the change", "in_progress"),
+        ] {
+            acp.receive(update(&session, invoke(id, role, task, status)))
+                .unwrap();
+        }
+        let step = acp
+            .receive(update(
+                &session,
+                child_command(CHILD, "first", "pwd", "completed"),
+            ))
+            .unwrap();
+        assert_eq!(child_steps(&step)[0].0, CHILD);
+
+        for (id, role, task, status) in [
+            ("failed", "Builder", "Build the change", "failed"),
+            ("late", "Reviewer", "Review the tests", "completed"),
+        ] {
+            acp.receive(update(&session, invoke(id, role, task, status)))
+                .unwrap();
+        }
+        if late_evidence {
+            acp.receive(update(
+                &session,
+                child_command(OTHER_CHILD, "first", "pwd", "completed"),
+            ))
+            .unwrap();
+        }
+        let step = acp
+            .receive(update(
+                &session,
+                child_command(OTHER_CHILD, "test", "make test", "completed"),
+            ))
+            .unwrap();
+        assert_eq!(child_steps(&step)[0].0, OTHER_CHILD);
+        let settled = acp
+            .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert!(
+            !settled
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::SubagentMerged { .. }))
+        );
+    }
+}
+
+#[test]
+fn subagents_preserve_the_eligible_invocations_of_multiple_earlier_children() {
+    const LATE_CHILD: &str = "0f4e7b52-9a1d-4c8e-b7a3-2d6f1e9c5a04";
+    for late_evidence in [false, true] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let turn = prompt(&mut acp, "Start subagents in stages.");
+        for (id, role, task) in [
+            ("test", "Tester", "Run make test"),
+            ("build", "Builder", "Build the change"),
+        ] {
+            acp.receive(update(&session, invoke(id, role, task, "completed")))
+                .unwrap();
+        }
+        for child in [CHILD, OTHER_CHILD] {
+            let step = acp
+                .receive(update(
+                    &session,
+                    child_command(child, "first", "pwd", "completed"),
+                ))
+                .unwrap();
+            assert_eq!(child_steps(&step)[0].0, child);
+        }
+        acp.receive(update(
+            &session,
+            invoke("late", "Reviewer", "Review the tests", "completed"),
+        ))
+        .unwrap();
+        if late_evidence {
+            acp.receive(update(
+                &session,
+                child_command(LATE_CHILD, "first", "pwd", "completed"),
+            ))
+            .unwrap();
+        }
+        let step = acp
+            .receive(update(
+                &session,
+                child_command(LATE_CHILD, "test", "make test", "completed"),
+            ))
+            .unwrap();
+        assert_eq!(child_steps(&step)[0].0, LATE_CHILD);
+        let settled = acp
+            .receive(reply(&turn, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        assert!(
+            !settled
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::SubagentMerged { .. }))
+        );
+    }
 }
 
 #[test]

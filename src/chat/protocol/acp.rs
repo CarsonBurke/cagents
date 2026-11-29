@@ -286,6 +286,11 @@ struct ConfirmedChoice {
     setter: config::Setter,
 }
 
+enum FirstReasoning {
+    Confirmed(ConfirmedChoice),
+    Unavailable(String),
+}
+
 /// What a request cagents sent is waiting to hear.
 #[derive(Debug)]
 enum Pending {
@@ -375,7 +380,7 @@ struct Acp {
     first_model_deadline: Option<Instant>,
     first_prompt_started: bool,
     first_model: Option<ConfirmedChoice>,
-    first_reasoning: Option<ConfirmedChoice>,
+    first_reasoning: Option<FirstReasoning>,
     /// A mode update can arrive after readiness and before dispatch reaches
     /// this actor. Check the launch's mode again at the first correlated turn.
     first_run_mode: Option<ConfirmedChoice>,
@@ -652,9 +657,12 @@ impl Acp {
                     "{} does not offer the {what} {value:?} in this conversation.",
                     self.profile.label
                 );
-                if matches!(setting, Setting::Reasoning(_)) {
-                    // An unavailable level is a catalog limitation. Only a
-                    // level we could ask the provider to set needs a receipt.
+                if let Setting::Reasoning(level) = &setting {
+                    // The initial catalog can omit a requested level. It
+                    // becomes required if the provider offers it before send.
+                    if self.choosing_first_model() {
+                        self.first_reasoning = Some(FirstReasoning::Unavailable(level.clone()));
+                    }
                     step.events.push(Event::Error {
                         message,
                         fatal: false,
@@ -698,21 +706,22 @@ impl Acp {
         if !self.config.confirms_model(&setter, model) {
             return false;
         }
-        let effort =
-            if let Some(level) = reasoning.filter(|level| self.config.offers_reasoning(level)) {
+        let effort = match reasoning {
+            Some(level) if self.config.offers_reasoning(level) => {
                 let Some(setter) = self.config.reasoning_setter() else {
                     return false;
                 };
                 if !self.config.confirms_reasoning(&setter, level) {
                     return false;
                 }
-                Some(ConfirmedChoice {
+                Some(FirstReasoning::Confirmed(ConfirmedChoice {
                     value: level.to_owned(),
                     setter,
-                })
-            } else {
-                None
-            };
+                }))
+            }
+            Some(level) => Some(FirstReasoning::Unavailable(level.to_owned())),
+            None => None,
+        };
         self.first_model = Some(ConfirmedChoice {
             value: model.to_owned(),
             setter,
@@ -750,12 +759,25 @@ impl Acp {
         {
             return Some(self.unconfirmed_setting("model", value));
         }
-        if let Some(ConfirmedChoice { value, setter }) = &self.first_reasoning
-            && !self.config.confirms_reasoning(setter, value)
-        {
-            return Some(self.unconfirmed_setting("reasoning level", value));
+        match &self.first_reasoning {
+            Some(FirstReasoning::Confirmed(ConfirmedChoice { value, setter }))
+                if !self.config.confirms_reasoning(setter, value) =>
+            {
+                Some(self.unconfirmed_setting("reasoning level", value))
+            }
+            // A catalog update can make the requested level available after
+            // the model was confirmed and before the first prompt is sent.
+            Some(FirstReasoning::Unavailable(level))
+                if self.config.offers_reasoning(level)
+                    && self
+                        .config
+                        .reasoning_setter()
+                        .is_none_or(|setter| !self.config.confirms_reasoning(&setter, level)) =>
+            {
+                Some(self.unconfirmed_setting("reasoning level", level))
+            }
+            _ => None,
         }
-        None
     }
 
     fn unconfirmed_setting(&self, what: &str, value: &str) -> String {
@@ -802,7 +824,7 @@ impl Acp {
                 if confirmed {
                     if self.choosing_first_model() {
                         self.first_model = Some(choice(model));
-                        self.first_reasoning = None;
+                        self.first_reasoning = reasoning.clone().map(FirstReasoning::Unavailable);
                     }
                     // The destination catalog may replace the effort option
                     // and its values, as it does in Muse.
@@ -817,7 +839,7 @@ impl Acp {
             Setting::Reasoning(level) => {
                 let confirmed = options.is_some() && self.config.confirms_reasoning(&setter, level);
                 if confirmed && self.choosing_first_model() {
-                    self.first_reasoning = Some(choice(level));
+                    self.first_reasoning = Some(FirstReasoning::Confirmed(choice(level)));
                 }
                 confirmed
             }
