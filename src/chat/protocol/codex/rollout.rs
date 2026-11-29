@@ -164,7 +164,7 @@ impl Rollout {
             ExplicitIds::Unscanned => {}
         }
         let mut hints = Vec::new();
-        let complete = self.visit_id_hints(batch, |hint| {
+        let complete = self.visit_id_hints(batch, true, |hint| {
             if hints.len() == max_hints {
                 return false;
             }
@@ -182,8 +182,13 @@ impl Rollout {
         // Only item-bearing records can supply a generated ID. Remember
         // their membership once, on the first short lookup in this batch.
         let mut filter = Box::<DigestFilter>::default();
-        self.visit_id_hints(batch, |hint| {
+        let mut candidates = 0;
+        self.visit_id_hints(batch, false, |hint| {
+            if candidates == MAX_FILTER_CANDIDATES {
+                return false;
+            }
             filter.insert(hint);
+            candidates += 1;
             true
         })
         .ok()?
@@ -193,6 +198,7 @@ impl Rollout {
     fn visit_id_hints(
         &self,
         batch: &Batch,
+        include_explicit: bool,
         mut accept: impl FnMut(IdHint) -> bool,
     ) -> std::io::Result<bool> {
         let mut reader =
@@ -207,7 +213,7 @@ impl Rollout {
             else {
                 return Ok(false);
             };
-            if let Some(hint) = record.hint(line)
+            if let Some(hint) = record.hint(line, include_explicit)
                 && !accept(hint)
             {
                 return Ok(false);
@@ -321,6 +327,10 @@ enum GeneratedDigests {
 #[derive(Default)]
 struct DigestFilter([u64; 32]);
 
+/// Keep the expected false-positive rate below 4%. Dense or unindexable
+/// batches keep the prior exact range check to avoid repeated full replay.
+const MAX_FILTER_CANDIDATES: usize = 256;
+
 impl DigestFilter {
     fn positions(hint: IdHint) -> [usize; 3] {
         let digest =
@@ -349,7 +359,10 @@ impl GeneratedIds {
             GeneratedDigests::Overflow(filter) => filter
                 .get_or_init(|| rollout.digest_filter(batch))
                 .as_ref()
-                .is_none_or(|filter| filter.may_contain(hint)),
+                .map_or_else(
+                    || self.lines.clone().any(|line| line_hint(line) == hint),
+                    |filter| filter.may_contain(hint),
+                ),
         }
     }
 }
@@ -490,7 +503,7 @@ fn capture_explicit_ids(bytes: &[u8], line: usize, ids: &mut Vec<IdHint>) -> boo
             return false;
         };
         return record
-            .hint(line)
+            .hint(line, true)
             .is_none_or(|hint| push_explicit(ids, hint));
     }
     for offset in byte_positions(bytes, b'"') {
@@ -573,7 +586,7 @@ struct IdentityRecord<'a> {
 }
 
 impl IdentityRecord<'_> {
-    fn hint(self, line: usize) -> Option<IdHint> {
+    fn hint(self, line: usize, include_explicit: bool) -> Option<IdHint> {
         let payload = self.payload.unwrap_or_default();
         let explicit = match RecordKind::of(Some(&self.kind), Some(&payload.kind)) {
             RecordKind::Message | RecordKind::AgentMessage => payload.id,
@@ -584,10 +597,10 @@ impl IdentityRecord<'_> {
             | RecordKind::Compacted => None,
             RecordKind::TurnStart | RecordKind::RawOutput | RecordKind::Other => return None,
         };
-        Some(match explicit.as_deref().filter(|id| !id.is_empty()) {
-            Some(id) => IdHint::new(id),
-            None => line_hint(line),
-        })
+        match explicit.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => include_explicit.then(|| IdHint::new(id)),
+            None => Some(line_hint(line)),
+        }
     }
 }
 
@@ -1467,6 +1480,31 @@ mod tests {
             5,
             "repeated lookups reuse digest membership"
         );
+    }
+
+    #[test]
+    fn a_dense_overflow_batch_keeps_exact_membership() {
+        use crate::agent_execution::transcript::cursor;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rollout.jsonl");
+        let records = vec![message("assistant", "answer"); MAX_FILTER_CANDIDATES + 1];
+        std::fs::write(&path, lines(&records)).unwrap();
+        let rollout = Rollout::open(&path).unwrap();
+        let batches = rollout.batches(1, true).unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        let hints = rollout.id_hints(batch, 0).unwrap();
+
+        assert!(hints.may_match_cursor(&rollout, batch, CursorHints::new(&cursor("line-0"))));
+        assert!(!hints.may_match_cursor(&rollout, batch, CursorHints::new(&cursor("missing"))));
+        let GeneratedIds {
+            digests: GeneratedDigests::Overflow(filter),
+            ..
+        } = hints.generated.unwrap()
+        else {
+            panic!("expected overflow membership");
+        };
+        assert!(filter.get().unwrap().is_none());
     }
 
     fn lines(records: &[Value]) -> String {
