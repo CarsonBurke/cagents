@@ -1364,6 +1364,153 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertTrue(Path(self.environment['FIXTURE_DAEMON_STATE']).exists())
         self.assertFalse(marker.exists(), 'a verified completed install clears failure bookkeeping')
 
+    def test_interrupted_first_marker_write_allows_an_ordinary_install_retry(self):
+        marker = self.prefix / ".cagents-install-root"
+        self.write(marker, "")
+        marker.chmod(0o600)
+
+        retry = self.install()
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertEqual(marker.read_text(), "cagents install root\n")
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+        self.assertTrue((self.home / ".local/bin/cagents").is_file())
+
+    def test_interrupted_marker_publication_leaves_a_recoverable_pending_file(self):
+        move = self.tools / "mv"
+        self.executable(move, '''#!/bin/sh
+for argument do destination=$argument; done
+case $destination in
+    */.cagents-install-root) exit 7 ;;
+esac
+exec /usr/bin/mv "$@"
+''')
+        marker = self.prefix / ".cagents-install-root"
+
+        interrupted = self.install()
+
+        self.assertNotEqual(interrupted.returncode, 0, interrupted.stdout + interrupted.stderr)
+        self.assertIn("cannot publish the installation marker", interrupted.stderr)
+        self.assertFalse(marker.exists())
+        pending, = self.prefix.glob(".cagents-install-root.pending.??????")
+        self.assertEqual(pending.read_text(), "cagents install root\n")
+        self.assertEqual(pending.stat().st_mode & 0o777, 0o600)
+        self.assertFalse((self.prefix / "current").exists())
+        move.unlink()
+
+        retry = self.install()
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertEqual(marker.read_text(), "cagents install root\n")
+        self.assertFalse(pending.exists())
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+
+    def test_incomplete_first_marker_does_not_claim_a_prefix_with_user_files(self):
+        marker = self.prefix / ".cagents-install-root"
+        unrelated = self.prefix / "unrelated"
+        self.write(marker, "cagents install root")
+        marker.chmod(0o600)
+        self.write(unrelated, "fixture user file\n")
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(marker.read_text(), "cagents install root")
+        self.assertIn("refusing to use non-empty unowned directory", result.stderr)
+        self.assertEqual(unrelated.read_text(), "fixture user file\n")
+        self.assertFalse((self.prefix / "current").exists())
+
+    def test_incomplete_first_marker_does_not_claim_a_shared_prefix(self):
+        marker = self.prefix / ".cagents-install-root"
+        self.write(marker, "cagents install")
+        marker.chmod(0o600)
+        self.prefix.chmod(0o775)
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("directory you do not privately own", result.stderr)
+        self.assertEqual(marker.read_text(), "cagents install")
+        self.assertFalse((self.prefix / "current").exists())
+
+    def test_first_marker_refuses_an_unsafe_pending_path(self):
+        marker = self.prefix / ".cagents-install-root"
+        pending = marker.with_name(".cagents-install-root.pending.AbCd12")
+        unrelated = self.directory / "user file outside the prefix"
+        self.write(unrelated, "")
+        unrelated.chmod(0o600)
+        self.prefix.mkdir()
+        pending.symlink_to(unrelated)
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("unsafe pending installation marker", result.stderr)
+        self.assertEqual(pending.readlink(), unrelated)
+        self.assertEqual(unrelated.read_text(), "")
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.prefix / "current").exists())
+
+    def test_first_marker_can_be_published_while_another_pending_file_is_written(self):
+        marker = self.prefix / ".cagents-install-root"
+        pending = marker.with_name(".cagents-install-root.pending.AbCd12")
+        self.write(pending, "")
+        pending.chmod(0o600)
+        self.executable(self.tools / "find", '''#!/bin/sh
+/usr/bin/find "$@" || exit
+case $1 in
+    */.cagents-install-root.pending.AbCd12) printf '%s\\n' 'cagents install root' > "$1" ;;
+esac
+''')
+
+        result = self.install()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(marker.read_text(), "cagents install root\n")
+        self.assertFalse(pending.exists())
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+
+    def test_competing_publication_can_collect_a_pending_marker_before_rename(self):
+        self.executable(self.tools / "mv", '''#!/bin/sh
+set -eu
+for argument do destination=$argument; done
+case $destination in
+    */.cagents-install-root)
+        competing=$(mktemp "$destination.pending.XXXXXX")
+        cat "$2" > "$competing"
+        /usr/bin/mv -Tf "$competing" "$destination"
+        rm -f "$2"
+        exit 7
+        ;;
+esac
+exec /usr/bin/mv "$@"
+''')
+        marker = self.prefix / ".cagents-install-root"
+
+        result = self.install()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(marker.read_text(), "cagents install root\n")
+        self.assertEqual(list(self.prefix.glob(".cagents-install-root.pending.*")), [])
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+
+    def test_published_marker_retry_only_cleans_its_own_pending_names(self):
+        marker = self.prefix / ".cagents-install-root"
+        residue = self.prefix / ".cagents-install-root.pending.AbCd12"
+        foreign = self.prefix / ".cagents-install-root.pending.!!!!!!"
+        self.write(marker, "cagents install root\n")
+        self.write(residue, "cagents install")
+        self.write(foreign, "")
+        residue.chmod(0o600)
+        foreign.chmod(0o600)
+
+        retry = self.install()
+
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertFalse(residue.exists())
+        self.assertEqual(foreign.read_text(), "")
+        self.assertEqual((self.prefix / "current").readlink(), Path(f"versions/{VERSION}"))
+
     def test_interrupted_candidate_move_allows_an_ordinary_install_retry(self):
         rmdir = self.tools / 'rmdir'
         self.executable(rmdir, '''#!/bin/sh
@@ -1403,6 +1550,7 @@ esac
         shutil.copy2(ROOT / 'install.sh', checkout / 'install.sh')
         shutil.copy2(ROOT / 'scripts/install-local', scripts / 'install-local')
         self.write(checkout / 'Cargo.toml', '[package]\nname = "fixture"\nversion = "9.9.9"\n')
+        self.write(checkout / 'mise.toml', '')
         builds = self.directory / 'builds'
         self.executable(scripts / 'package-linux.sh', '''#!/bin/sh
 set -eu
