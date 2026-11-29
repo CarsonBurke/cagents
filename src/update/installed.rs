@@ -128,12 +128,27 @@ pub(super) fn complete_selection(
     switch: Option<crate::install_guard::CurrentExchange>,
     candidate: &InstallLayout,
 ) -> Result<(), UpdateError> {
+    let selected = publish_selection(switch, candidate)?;
+    #[cfg(target_os = "linux")]
+    if selected {
+        refresh_selected_editor_mime_database(candidate);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = selected;
+    Ok(())
+}
+
+/// Returns whether this publication selected the staged Linux installation.
+pub(super) fn publish_selection(
+    switch: Option<crate::install_guard::CurrentExchange>,
+    candidate: &InstallLayout,
+) -> Result<bool, UpdateError> {
     let switched = switch.is_some();
     if let Some(switch) = switch {
         switch.commit()?;
     }
     #[cfg(target_os = "linux")]
-    let switched = {
+    let (switched, selected) = {
         // After an interrupted commit the selector may already be in place.
         // A local marker allows the verified retry to settle its launchers.
         let staged = !switched
@@ -149,8 +164,10 @@ pub(super) fn complete_selection(
             // must not report the verified serving daemon as a failed startup.
             tracing::warn!(%error, "Could not publish the selected Ceditor launchers");
         }
-        switched || (selected && staged)
+        (switched || (selected && staged), selected)
     };
+    #[cfg(not(target_os = "linux"))]
+    let selected = false;
     if switched {
         match fs::rename(
             candidate.version_root.join(LOCAL_STAGE_MARKER),
@@ -161,7 +178,7 @@ pub(super) fn complete_selection(
             Err(error) => eprintln!("Could not retire the local staging marker: {error}"),
         }
     }
-    Ok(())
+    Ok(selected)
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -945,17 +962,23 @@ pub(super) fn restore_current(
         let _ = fs::remove_file(&temporary);
     }
     replaced?;
-    if candidate.join("bin/ceditor").is_file()
-        && !prefix.join(previous).join("bin/ceditor").is_file()
-        && let Some(dirs) = directories::BaseDirs::new()
-    {
-        restore_editor_launchers(prefix, dirs.home_dir(), dirs.data_dir());
+    if let Some(dirs) = directories::BaseDirs::new() {
+        let remove_editor = candidate.join("bin/ceditor").is_file()
+            && !prefix.join(previous).join("bin/ceditor").is_file();
+        if remove_editor {
+            restore_editor_launchers(prefix, dirs.home_dir(), dirs.data_dir());
+        }
+        #[cfg(target_os = "linux")]
+        if !remove_editor && owns_editor_desktop(prefix, dirs.data_dir()) {
+            refresh_editor_mime_database(dirs.data_dir());
+        }
     }
     Ok(())
 }
 
+const EDITOR_DESKTOP: &str = "applications/io.github.cagents.ceditor.desktop";
 const EDITOR_ASSETS: &[&str] = &[
-    "applications/io.github.cagents.ceditor.desktop",
+    EDITOR_DESKTOP,
     "icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg",
 ];
 const STANDALONE_EDITOR_LINK: &str = "../lib/ceditor/current/bin/ceditor";
@@ -1020,13 +1043,79 @@ fn publish_local_editor_launchers(candidate: &InstallLayout) -> Result<(), Updat
     for member in EDITOR_ASSETS {
         let path = dirs.data_dir().join(member);
         let target = candidate.prefix.join("current/share").join(member);
-        if member.starts_with("applications/") && owned_link_to(&path, &target) {
+        if *member == EDITOR_DESKTOP && owned_link_to(&path, &target) {
             replace_owned_editor_link(&path, &target, &target)?;
         } else {
             publish_editor_link(&path, &target)?;
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn refresh_selected_editor_mime_database(candidate: &InstallLayout) {
+    let Some(dirs) = directories::BaseDirs::new() else {
+        return;
+    };
+    let data = dirs.data_dir();
+    let still_selected = || {
+        selected_candidate(&candidate.prefix, &candidate.version_root).is_ok()
+            && candidate.version_root.join("bin/ceditor").is_file()
+            && owns_editor_desktop(&candidate.prefix, data)
+    };
+    if !still_selected() {
+        return;
+    }
+    refresh_editor_mime_database(data);
+    if !still_selected() {
+        // A superseding selection may have refreshed its cache before this
+        // scan wrote out the previous entries. Refresh the actual entries once.
+        refresh_editor_mime_database(data);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn owns_editor_desktop(prefix: &Path, data: &Path) -> bool {
+    let desktop = data.join(EDITOR_DESKTOP);
+    let target = prefix.join("current/share").join(EDITOR_DESKTOP);
+    // An earlier installer can have used an alias for this prefix.
+    owned_link_to(&desktop, &target)
+        || (fs::symlink_metadata(&desktop)
+            .is_ok_and(|meta| meta.is_symlink() && meta.uid() == crate::daemon::current_uid())
+            && desktop.canonicalize().ok().is_some_and(|resolved| {
+                target.canonicalize().as_ref().is_ok_and(|p| p == &resolved)
+            }))
+}
+
+fn refresh_editor_mime_database(
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] data: &Path,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let Some(executable) = std::env::split_paths(&path)
+            .filter(|directory| directory.is_absolute())
+            .map(|directory| directory.join("update-desktop-database"))
+            .find(|candidate| {
+                fs::metadata(candidate)
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+            })
+        else {
+            return;
+        };
+        let mut command = Command::new(executable);
+        crate::install_guard::sanitize_child_environment(&mut command);
+        command.arg(data.join("applications"));
+        if let Err(error) = bounded_command(
+            &mut command,
+            "refreshing Ceditor file associations",
+            64 * 1024,
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        ) {
+            tracing::warn!(%error, "Could not refresh Ceditor file associations");
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1103,14 +1192,19 @@ fn prepare_editor_router(launcher: &Path) -> io::Result<()> {
 /// Returning to a release without Ceditor retires its managed links and
 /// restores a valid standalone command.
 fn restore_editor_launchers(prefix: &Path, home: &Path, data: &Path) {
-    fn remove_link(link: &Path, target: &Path) {
-        if owned_link_to(link, target)
-            && let Err(error) = fs::remove_file(link)
-        {
-            eprintln!(
-                "Could not remove the obsolete Ceditor link at {}: {error}",
-                link.display()
-            );
+    fn remove_link(link: &Path, target: &Path) -> bool {
+        if !owned_link_to(link, target) {
+            return false;
+        }
+        match fs::remove_file(link) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!(
+                    "Could not remove the obsolete Ceditor link at {}: {error}",
+                    link.display()
+                );
+                false
+            }
         }
     }
 
@@ -1128,10 +1222,12 @@ fn restore_editor_launchers(prefix: &Path, home: &Path, data: &Path) {
     }
 
     for member in EDITOR_ASSETS {
-        remove_link(
-            &data.join(member),
-            &prefix.join("current/share").join(member),
-        );
+        let path = data.join(member);
+        if remove_link(&path, &prefix.join("current/share").join(member))
+            && *member == EDITOR_DESKTOP
+        {
+            refresh_editor_mime_database(data);
+        }
     }
 
     let launcher = prefix.join(".ceditor-launcher");
@@ -1747,14 +1843,71 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
         const FIXTURE: &str = "CAGENTS_LOCAL_EDITOR_SELECTION_FIXTURE";
         let Some(scenario) = std::env::var_os(FIXTURE) else {
-            for scenario in ["absent", "standalone", "preferred", "interrupted"] {
+            for scenario in [
+                "absent",
+                "standalone",
+                "preferred",
+                "interrupted",
+                "retained",
+                "foreign",
+            ] {
                 let root = tempfile::tempdir().unwrap();
+                let tools = root.path().join("tools");
+                fs::create_dir(&tools).unwrap();
+                // Keep the executable's writer out of this test process so
+                // another test's fork cannot inherit a writable descriptor.
+                let output = Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        r#"umask 077; printf '%s' "$2" > "$1" && /bin/chmod 700 "$1""#,
+                        "write-refresh-fixture",
+                    ])
+                    .arg(tools.join("update-desktop-database"))
+                    .arg(
+                        r#"#!/bin/sh
+[ "$#" -eq 1 ] && [ "$1" = "$XDG_DATA_HOME/applications" ] || exit 64
+desktop=$1/io.github.cagents.ceditor.desktop
+cache=$(
+    printf '%s\n' '[MIME Cache]'
+    if [ -f "$desktop" ]; then
+        while IFS= read -r line; do
+            case "$line" in
+                MimeType=*)
+                    type=${line#MimeType=}
+                    printf '%s=io.github.cagents.ceditor.desktop;\n' "${type%;}"
+                    ;;
+            esac
+        done < "$desktop"
+    fi
+)
+# Simulate a replacement winning after this refresh read its input.
+if [ -f "$XDG_DATA_HOME/supersede-during-refresh" ]; then
+    install=$XDG_DATA_HOME/../install
+    rm "$XDG_DATA_HOME/supersede-during-refresh" &&
+        ln -s versions/source "$install/.fixture-current" &&
+        mv -Tf "$install/.fixture-current" "$install/current" &&
+        "$0" "$1" || exit 65
+fi
+printf '%s\n' "$cache" > "$1/mimeinfo.cache"
+"#,
+                    )
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                let path = std::env::var_os("PATH").unwrap_or_default();
                 let selector = thread::current().name().unwrap().to_owned();
                 let output = Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", &selector, "--nocapture"])
                     .env(FIXTURE, scenario)
                     .env("HOME", root.path().join("home"))
                     .env("XDG_DATA_HOME", root.path().join("data"))
+                    .env(
+                        "PATH",
+                        std::env::join_paths(
+                            std::iter::once(tools).chain(std::env::split_paths(&path)),
+                        )
+                        .unwrap(),
+                    )
                     .output()
                     .unwrap();
                 assert!(output.status.success(), "{scenario}: {output:?}");
@@ -1791,7 +1944,11 @@ mod tests {
         for member in EDITOR_ASSETS {
             let asset = target.join("share").join(member);
             fs::create_dir_all(asset.parent().unwrap()).unwrap();
-            fs::write(asset, "bundled asset").unwrap();
+            if *member == EDITOR_DESKTOP {
+                fs::write(asset, "[Desktop Entry]\nMimeType=text/plain;\n").unwrap();
+            } else {
+                fs::write(asset, "bundled icon").unwrap();
+            }
         }
         private_create(&target.join(LOCAL_STAGE_MARKER))
             .unwrap()
@@ -1799,7 +1956,38 @@ mod tests {
             .unwrap();
         let public = home.join(".local/bin/ceditor");
         let standalone = scenario == "standalone" || scenario == "preferred";
+        let retained = scenario == "retained";
+        let desktop = data.join(EDITOR_DESKTOP);
+        fs::create_dir_all(desktop.parent().unwrap()).unwrap();
+        let cache = desktop.with_file_name("mimeinfo.cache");
+        let cache_for = |mime| format!("[MIME Cache]\n{mime}=io.github.cagents.ceditor.desktop;\n");
         let mut independent_assets = Vec::new();
+        if retained {
+            fs::copy(&editor, previous.join("bin/ceditor")).unwrap();
+            let member = previous.join("share").join(EDITOR_DESKTOP);
+            fs::create_dir_all(member.parent().unwrap()).unwrap();
+            fs::write(member, "[Desktop Entry]\nMimeType=text/markdown;\n").unwrap();
+            symlink(prefix.join("current/share").join(EDITOR_DESKTOP), &desktop).unwrap();
+        }
+        if scenario == "foreign" {
+            let member = home
+                .parent()
+                .unwrap()
+                .join("other-install/current/share")
+                .join(EDITOR_DESKTOP);
+            fs::create_dir_all(member.parent().unwrap()).unwrap();
+            fs::write(&member, "[Desktop Entry]\nMimeType=text/markdown;\n").unwrap();
+            symlink(member, &desktop).unwrap();
+            independent_assets.push(desktop.clone());
+        }
+        let baseline = if retained {
+            cache_for("text/markdown")
+        } else if standalone || scenario == "foreign" {
+            "[MIME Cache]\ntext/markdown=independent.desktop;\n".into()
+        } else {
+            "[MIME Cache]\n".into()
+        };
+        fs::write(&cache, &baseline).unwrap();
         if standalone {
             let source = home.join(".local/lib/ceditor/current/bin/ceditor");
             fs::create_dir_all(source.parent().unwrap()).unwrap();
@@ -1824,10 +2012,8 @@ mod tests {
             }
             fs::create_dir_all(public.parent().unwrap()).unwrap();
             symlink(STANDALONE_EDITOR_LINK, &public).unwrap();
-            let desktop = data.join(EDITOR_ASSETS[0]);
-            fs::create_dir_all(desktop.parent().unwrap()).unwrap();
             fs::write(&desktop, "standalone desktop").unwrap();
-            independent_assets.push(desktop);
+            independent_assets.push(desktop.clone());
         }
         let launch = |edition| {
             let output = Command::new(&public).arg("one file.rs").output().unwrap();
@@ -1847,9 +2033,14 @@ mod tests {
             assert!(!entry_exists(&public).unwrap());
         }
         assert!(!prefix.join(".ceditor-launcher").exists());
+        assert_eq!(fs::read_to_string(&cache).unwrap(), baseline);
         if scenario == "interrupted" {
             switch.unwrap().commit().unwrap();
             complete_selection(None, &candidate).unwrap();
+        } else if retained {
+            assert!(publish_selection(switch, &candidate).unwrap());
+            assert_eq!(fs::read_to_string(&cache).unwrap(), baseline);
+            refresh_selected_editor_mime_database(&candidate);
         } else {
             complete_selection(switch, &candidate).unwrap();
         }
@@ -1859,10 +2050,21 @@ mod tests {
             "bundled"
         });
         assert!(target.join(LOCAL_SOURCE_MARKER).is_file());
+        let selected_cache = if independent_assets.contains(&desktop) {
+            baseline.clone()
+        } else {
+            cache_for("text/plain")
+        };
+        assert_eq!(fs::read_to_string(&cache).unwrap(), selected_cache);
         for member in EDITOR_ASSETS {
             let asset = data.join(member);
             if independent_assets.contains(&asset) {
-                assert_eq!(fs::read_to_string(asset).unwrap(), "standalone desktop");
+                let content = if standalone {
+                    "standalone desktop"
+                } else {
+                    "[Desktop Entry]\nMimeType=text/markdown;\n"
+                };
+                assert_eq!(fs::read_to_string(asset).unwrap(), content);
             } else {
                 assert_eq!(
                     fs::read_link(asset).unwrap(),
@@ -1871,6 +2073,33 @@ mod tests {
             }
         }
         restore_current(&prefix, &target, &previous).unwrap();
+        assert_eq!(fs::read_to_string(&cache).unwrap(), baseline);
+        if retained {
+            launch("bundled");
+            assert_eq!(
+                fs::read_link(&desktop).unwrap(),
+                prefix.join("current/share").join(EDITOR_DESKTOP)
+            );
+            fs::write(&cache, "new selection's cache").unwrap();
+            refresh_selected_editor_mime_database(&candidate);
+            assert_eq!(fs::read_to_string(&cache).unwrap(), "new selection's cache");
+
+            let switch = crate::install_guard::CurrentExchange::prepare(
+                &prefix,
+                Path::new("versions/candidate"),
+                Path::new("versions/source"),
+            )
+            .unwrap();
+            assert!(publish_selection(Some(switch), &candidate).unwrap());
+            fs::write(data.join("supersede-during-refresh"), "").unwrap();
+            refresh_selected_editor_mime_database(&candidate);
+            assert_eq!(
+                fs::read_link(prefix.join("current")).unwrap(),
+                Path::new("versions/source")
+            );
+            assert_eq!(fs::read_to_string(&cache).unwrap(), baseline);
+            return;
+        }
         if standalone {
             assert_eq!(
                 fs::read_link(&public).unwrap(),

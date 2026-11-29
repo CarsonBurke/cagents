@@ -40,10 +40,26 @@ impl LocalPublication {
         })
     }
 
-    pub fn publish(self) -> Result<(), UpdateError> {
+    fn verify(&self) -> Result<(), UpdateError> {
         if installed::stamp(&self.candidate.version_root)? != self.stamp {
             return Err(invalid("The replacement build changed after it was parked"));
         }
+        Ok(())
+    }
+
+    /// Publish the selection before reporting readiness. The desktop cache
+    /// refresh belongs outside the host lock and the listener loop.
+    #[cfg(target_os = "linux")]
+    pub fn publish(self) -> Result<Option<impl FnOnce() + Send>, UpdateError> {
+        self.verify()?;
+        let selected = installed::publish_selection(Some(self.switch), &self.candidate)?;
+        Ok(selected
+            .then_some(move || installed::refresh_selected_editor_mime_database(&self.candidate)))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn publish(self) -> Result<(), UpdateError> {
+        self.verify()?;
         installed::complete_selection(Some(self.switch), &self.candidate)
     }
 }

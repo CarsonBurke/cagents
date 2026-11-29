@@ -325,10 +325,13 @@ fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPub
     let publication = pending.take().unwrap();
     // Linux keeps its established matched inspection route for retained work.
     #[cfg(target_os = "linux")]
+    let mut refresh_editor_mime = None;
+    #[cfg(target_os = "linux")]
     let result = publication
         .publication
         .expect("Linux publication requires a prepared selector")
         .publish()
+        .map(|refresh| refresh_editor_mime = refresh)
         .map_err(|error| error.to_string());
     #[cfg(target_os = "macos")]
     let result = (|| {
@@ -395,6 +398,18 @@ fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPub
     }
     state.publishing_startup = false;
     state.recheck_history_readers();
+    #[cfg(target_os = "linux")]
+    {
+        drop(state);
+        drop(publication._admission);
+        if let Some(refresh) = refresh_editor_mime
+            && let Err(error) = std::thread::Builder::new()
+                .name("cagents-editor-mime".into())
+                .spawn(refresh)
+        {
+            tracing::warn!(%error, "Could not schedule Ceditor file association refresh");
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
