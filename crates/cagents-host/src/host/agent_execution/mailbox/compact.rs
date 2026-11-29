@@ -56,10 +56,9 @@ pub(in crate::host::agent_execution) fn compact(
     }
     let (lineage, lineages) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let agents = store.agents(None)?;
-        let lineages = routing_lineages(&store, &agents, &live, None)?;
+        let lineages = routing_lineages(&store, &live, None)?;
         let lineage = resolve_id(
-            &agents,
+            &store,
             &live,
             &|id| lineages.get(&id).copied().unwrap_or(Lineage(id)),
             &prefix,
