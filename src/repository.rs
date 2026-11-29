@@ -6269,7 +6269,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             tempfile::tempdir().map_err(|error| ValidationError::Io(error.to_string()))?;
         let index = scratch.path().join("index");
         checkout.copy_index(&index)?;
-        let git = checkout.git(self, &index, !request.tracked.is_empty(), cancellation)?;
+        let git = checkout.git(self, &index, &request.tracked, cancellation)?;
         let index_listing = read_options(git.clone()).args([
             "-c",
             "advice.sparseIndexExpanded=false",
