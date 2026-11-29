@@ -10979,7 +10979,7 @@ mod app_tests {
             format!("Work ({alias}) or fixture@invalid"),
         );
         assert_eq!(
-            display.text("/linked/customer@example.com/home"),
+            display.path("/linked/customer@example.com/home"),
             format!("/linked/{alias}/home"),
         );
         assert_ne!(
@@ -10993,9 +10993,38 @@ mod app_tests {
             "fixture@invalid",
             "fixture@host.EXAMPLE",
             "fixture@localhost",
+            r#""Fixture @ work"@example.test"#,
+            "$fixture@invalid",
         ] {
             assert_eq!(display.address(fixture), fixture);
             assert_eq!(AddressDisplay::Hidden.address(fixture), fixture);
+            let label = format!("Work ({fixture})");
+            assert_eq!(display.text(&label), label);
+            assert_eq!(AddressDisplay::Hidden.text(&label), label);
+        }
+    }
+
+    #[test]
+    fn evidence_embedded_mailboxes_use_the_standalone_alias() {
+        let display = AddressDisplay::Aliased([1; blake3::KEY_LEN]);
+        for mailbox in [
+            r#""Sample @ work"@example.com"#,
+            r#""An escaped \"quote\" and \\ slash"@example.com"#,
+            "$sample@example.com",
+            "!#$%&'*+-/=?^_~sample@example.com",
+            "♥sample·work@example.com",
+            "sample@[IPv6:2001:db8::1]",
+        ] {
+            let label = format!("Work <{mailbox}>, fixture@example.test");
+            assert_eq!(
+                display.text(&label),
+                format!("Work <{}>, fixture@example.test", display.address(mailbox)),
+            );
+            assert_eq!(
+                AddressDisplay::Hidden.text(&label),
+                "Work <Account identity hidden>, fixture@example.test",
+            );
+            assert_eq!(AddressDisplay::Original.text(&label), label);
         }
     }
 
