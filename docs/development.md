@@ -1862,11 +1862,11 @@ noninteractive run must return `LAError.notInteractive` with no receipt.
 Other errors leave the fixture untouched and the interaction check unqualified.
 Record the OS build, session, visible reason, interaction and receipt.
 
-On Apple Silicon macOS 26.6.2 (25G83), the self-test passed and a noninteractive
-run from an external SSH Background session returned `LAError.notInteractive`
-with no receipt. A GUI login was active. The self-test covers substitution of a
-different verb or target, reuse for a second identical request, cancellation and
-late callbacks.
+On Apple Silicon macOS 26.6.2 (25G83), the self-test passed. Noninteractive
+runs in an Aqua launchd job and an external SSH Background session each
+returned `LAError.notInteractive` with no receipt. A GUI login was active.
+The self-test covers substitution of a different verb or target, reuse for a
+second identical request, cancellation and late callbacks.
 
 The remaining evidence is the interactive approval and cancellation, supported
 older releases, and a Background session with no GUI login. Before changing

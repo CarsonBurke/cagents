@@ -154,11 +154,16 @@ guard getuid() != 0, ProcessInfo.processInfo.environment["CAGENTS_AGENT_AUTHORIT
     exit(EXIT_FAILURE)
 }
 if arguments == ["--self-test"] {
-    selfTest()
+    DispatchQueue.main.async {
+        selfTest()
+        exit(EXIT_SUCCESS)
+    }
 } else if arguments.count == 1, let probe = Probe(rawValue: arguments[0]) {
-    runProbe(probe)
-    dispatchMain()
+    DispatchQueue.main.async {
+        runProbe(probe)
+    }
 } else {
     print("Usage: qualify-macos-authorization.swift --self-test | --expect-no-interaction | --expect-approval | --expect-cancel")
     exit(EXIT_FAILURE)
 }
+dispatchMain()
