@@ -3,6 +3,7 @@
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 cagents::stamp_version!();
+cagents::test_binary_setup!();
 
 mod app;
 mod preferences;
@@ -43,6 +44,9 @@ struct Arguments {
 }
 
 fn main() -> std::process::ExitCode {
+    if let Some(code) = cagents::file_read::hook() {
+        return code;
+    }
     // `ceditor` previews documents through the same helper, and the helper is
     // whichever executable is running, so this binary answers the internal
     // `--internal-render-page` mode too. It comes before diagnostics because

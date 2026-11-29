@@ -27,6 +27,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 tempfile = "3.21"
 
+[dev-dependencies]
+cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
+
 # Keep the standalone editor's Linux backends aligned with the ADE shell.
 [target.'cfg(target_os = "linux")'.dependencies]
 libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["wayland", "x11"] }

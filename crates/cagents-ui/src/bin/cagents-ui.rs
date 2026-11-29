@@ -49,6 +49,9 @@ pub(crate) fn main_with_before_start(
     // an update fence keeps the old name until it exits. Best effort: a
     // window repeats this when it takes the lease and reports failure there.
     let _ = cagents::instance::mark_lease_capable_process();
+    if let Some(code) = cagents::file_read::hook() {
+        return code;
+    }
     // The document render helper answers before anything else exists. Its
     // stdout is a binary page frame, so a tracing subscriber, a panic hook
     // writing a crash record, the window lease or the launcher handshake

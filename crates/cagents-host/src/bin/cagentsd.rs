@@ -46,6 +46,9 @@ fn command() -> clap::Command {
 cagents::stamp_version!();
 
 fn main() -> std::process::ExitCode {
+    if let Some(code) = cagents::file_read::hook() {
+        return code;
+    }
     if let Some(result) = cagents_host::host::run_retained_actor_helper() {
         return match result {
             // The startup owner treats this private status as proved teardown.

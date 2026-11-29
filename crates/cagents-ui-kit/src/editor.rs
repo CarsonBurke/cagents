@@ -219,27 +219,6 @@ pub fn validate_repo_path(path: &Path) -> Result<(), FileIoError> {
     Ok(())
 }
 
-/// Whether the open file begins with a PDF header, leaving it rewound.
-///
-/// The header is read through a reference and the descriptor seeked back to
-/// the start, so the caller still reads the whole file from byte zero. A short
-/// file simply does not match.
-fn starts_with_pdf_header(file: &File) -> io::Result<bool> {
-    const HEADER: &[u8] = b"%PDF-";
-    let mut probe = [0u8; HEADER.len()];
-    let mut read = 0;
-    while read < probe.len() {
-        match (&*file).read(&mut probe[read..]) {
-            Ok(0) => break,
-            Ok(count) => read += count,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    (&*file).seek(io::SeekFrom::Start(0))?;
-    Ok(&probe[..read] == HEADER)
-}
-
 /// Loads one file, already classified and decoded for the view.
 ///
 /// A symbolic link is followed as long as it stays inside the worktree, and
@@ -499,17 +478,15 @@ fn load_regular_file(
     // or a hostile local process can put a different object behind it before
     // the read. The kind and the size are therefore taken again from the file
     // whose bytes are actually about to be read.
-    let file = fs_safety::open_beneath(root, relative_path).map_err(resolve_error)?;
-    let metadata = fs_safety::metadata_of(&file).map_err(io_error)?;
-    if !metadata.is_file() {
+    let mut file =
+        crate::file_read::Reader::open_beneath(root, relative_path).map_err(resolve_error)?;
+    let info = file.info;
+    if !info.regular {
         return Ok(FileContent::ReadOnly(ReadOnlyReason::NotRegularFile));
     }
-    // What the file is decides how large it is allowed to be, so the header is
-    // read from the open descriptor before any byte limit applies. A document
-    // held to the editable-text limit would reject the ordinary case, and
-    // raising that limit for everything would let an 8 megabyte text file
-    // become a 192 megabyte one.
-    let document = starts_with_pdf_header(&file).map_err(io_error)?;
+    // A document has its own larger limit. Probe the signature on the
+    // same open descriptor without reading a whole document into the editor.
+    let document = file.prefix(5).map_err(io_error)? == b"%PDF-";
     let kind = if document {
         OversizeKind::Document
     } else {
@@ -519,9 +496,9 @@ fn load_regular_file(
         OversizeKind::Document => MAX_DOCUMENT_BYTES,
         OversizeKind::Editable => MAX_EDITABLE_FILE_BYTES,
     };
-    if metadata.len() > limit {
+    if info.bytes > limit {
         return Ok(FileContent::ReadOnly(ReadOnlyReason::Oversize {
-            bytes: metadata.len(),
+            bytes: info.bytes,
             limit,
             kind,
         }));
@@ -549,10 +526,7 @@ fn load_regular_file(
 
     // A file can grow after metadata was read. Bound the read itself, not only
     // its result, so a concurrently growing file cannot exhaust memory.
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(io_error)?;
+    let bytes = file.read_up_to(limit + 1).map_err(io_error)?;
     if bytes.len() as u64 > limit {
         return Ok(FileContent::ReadOnly(ReadOnlyReason::Oversize {
             bytes: bytes.len() as u64,

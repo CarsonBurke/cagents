@@ -415,13 +415,13 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
 /// Read the producer's exact concrete filename on its owning device. Resolve
 /// relative names only against the verified conversation cwd; never search
 /// directories, expand patterns, or reinterpret a path on the UI computer.
+#[cfg(any(feature = "host", feature = "ui"))]
 pub fn read_image_file(
     root: &std::path::Path,
     path: &std::path::Path,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
     let limit = limit.min(crate::chat::MAX_INLINE_IMAGE_BYTES);
-    use std::os::unix::fs::OpenOptionsExt;
     if !path.is_absolute() && !root.is_absolute() {
         return Err("the conversation working directory is unavailable".into());
     }
@@ -429,13 +429,8 @@ pub fn read_image_file(
     // legitimately name /tmp artifacts or a sibling worktree.
     let path = root.join(path);
     let io_error = |error: std::io::Error| format!("{}: {error}", path.display());
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(&path)
-        .map_err(io_error)?;
-    let metadata = file.metadata().map_err(io_error)?;
-    if !metadata.is_file() {
+    let file = crate::file_read::Reader::open_nonblocking(&path).map_err(io_error)?;
+    if !file.info.regular {
         return Err(format!(
             "{}: the image must be a regular file",
             path.display()
@@ -448,10 +443,11 @@ pub fn read_image_file(
             limit / 1024
         )
     };
-    if metadata.len() > limit as u64 {
+    if file.info.bytes > limit as u64 {
         return Err(too_large());
     }
-    let bytes = crate::fs_safety::read_bounded(&mut file, limit as u64)
+    let bytes = file
+        .read_up_to(limit as u64 + 1)
         .map_err(|error| error.to_string())?;
     if bytes.len() > limit {
         return Err(too_large());
@@ -609,15 +605,13 @@ fn parse_navigation(bytes: &[u8]) -> Result<Vec<NavigationWorktree>, String> {
 
 #[cfg(feature = "host")]
 fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String, String> {
-    let mut file = crate::fs_safety::open_beneath(root, path).map_err(|error| error.to_string())?;
-    if !file
-        .metadata()
-        .map_err(|error| error.to_string())?
-        .is_file()
-    {
+    let file =
+        crate::file_read::Reader::open_beneath(root, path).map_err(|error| error.to_string())?;
+    if !file.info.regular {
         return Err("only regular text files can be edited".into());
     }
-    let bytes = crate::fs_safety::read_bounded(&mut file, MAX_TEXT_BYTES)
+    let bytes = file
+        .read_up_to(MAX_TEXT_BYTES + 1)
         .map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_TEXT_BYTES {
         return Err("text exceeds remote editor limit (512 KiB)".into());

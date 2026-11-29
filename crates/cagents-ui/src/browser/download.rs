@@ -54,7 +54,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_FILE_NAME: usize = 200;
 
 /// How far into a file a PDF's signature may start.
-const PDF_SIGNATURE_WINDOW: usize = 1024;
+const PDF_SIGNATURE_WINDOW: u16 = 1024;
 
 /// How a fetch is getting on.
 #[derive(Debug, Clone)]
@@ -335,7 +335,7 @@ async fn fetch(
     let mut file = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
     let mut body = response.into_body();
     let mut received = 0u64;
-    let mut head = Vec::with_capacity(PDF_SIGNATURE_WINDOW);
+    let mut head = Vec::with_capacity(usize::from(PDF_SIGNATURE_WINDOW));
     let mut reported = Instant::now();
     let _ = output
         .send(FetchProgress::Receiving { received, total })
@@ -351,8 +351,8 @@ async fn fetch(
         };
         received = received.saturating_add(data.len() as u64);
         check_preview_size(received, limit)?;
-        if head.len() < PDF_SIGNATURE_WINDOW {
-            let wanted = (PDF_SIGNATURE_WINDOW - head.len()).min(data.len());
+        if head.len() < usize::from(PDF_SIGNATURE_WINDOW) {
+            let wanted = (usize::from(PDF_SIGNATURE_WINDOW) - head.len()).min(data.len());
             head.extend_from_slice(&data[..wanted]);
         }
         file.write_all(&data)
@@ -442,22 +442,22 @@ async fn local_file(url: &Url, limit: Option<u64>) -> Result<Fetched, FetchFailu
     let path = url
         .to_file_path()
         .map_err(|()| "This file's location can't be read.".to_owned())?;
-    let missing = |_| "The file is no longer there.".to_owned();
-    let metadata = tokio::fs::metadata(&path).await.map_err(missing)?;
-    check_preview_size(metadata.len(), limit)?;
-    let mut head = vec![0; PDF_SIGNATURE_WINDOW];
-    let read = {
-        use tokio::io::AsyncReadExt;
-        let mut file = tokio::fs::File::open(&path).await.map_err(missing)?;
-        file.read(&mut head).await.map_err(missing)?
-    };
-    head.truncate(read);
-    Ok(Fetched {
-        path,
-        bytes: metadata.len(),
-        is_pdf: is_pdf(&head),
-        cache: None,
+    tokio::task::spawn_blocking(move || {
+        let missing = |_| "The file is no longer there.".to_owned();
+        check_preview_size(fs::metadata(&path).map_err(missing)?.len(), limit)?;
+        let file = crate::file_read::Reader::open(&path).map_err(missing)?;
+        let bytes = file.info.bytes;
+        check_preview_size(bytes, limit)?;
+        let head = file.read_once(PDF_SIGNATURE_WINDOW).map_err(missing)?;
+        Ok(Fetched {
+            path,
+            bytes,
+            is_pdf: is_pdf(&head),
+            cache: None,
+        })
     })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Copies a fetched file into `directory` under its own name or the first
@@ -467,7 +467,7 @@ pub fn save_into(fetched: &Fetched, directory: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(directory)?;
     let name = fetched.file_name();
     let (stem, extension) = split_extension(&name);
-    let mut source = File::open(&fetched.path)?;
+    let source = crate::file_read::Reader::open(&fetched.path)?;
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     if fetched.cache.is_some() {
@@ -479,12 +479,12 @@ pub fn save_into(fetched: &Fetched, directory: &Path) -> io::Result<PathBuf> {
         } else {
             format!("{stem} ({attempt}){extension}")
         });
-        let mut target = match options.open(&candidate) {
+        let target = match options.open(&candidate) {
             Ok(target) => target,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         };
-        if let Err(error) = io::copy(&mut source, &mut target) {
+        if let Err(error) = source.copy_to(&target) {
             drop(target);
             let _ = fs::remove_file(&candidate);
             return Err(error);
@@ -908,19 +908,28 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn saving_the_reader_s_own_file_copies_it() {
+    fn a_local_pdf_is_probed_and_saved_as_a_copy() {
         let root = tempfile::tempdir().unwrap();
         let own = root.path().join("own.pdf");
-        std::fs::write(&own, b"%PDF-").unwrap();
-        let fetched = Fetched {
-            path: own.clone(),
-            bytes: 5,
-            is_pdf: true,
-            cache: None,
-        };
-        let saved = save_into(&fetched, &root.path().join("Downloads")).unwrap();
-        assert!(own.exists());
-        assert_eq!(std::fs::read(saved).unwrap(), b"%PDF-");
+        fs::write(&own, b"%PDF-").unwrap();
+        let url = Url::from_file_path(&own).unwrap();
+        let runtime = test_runtime();
+        assert!(matches!(
+            runtime.block_on(local_file(&url, Some(4))),
+            Err(FetchFailure::PreviewTooLarge)
+        ));
+        let fetched = runtime.block_on(local_file(&url, Some(5))).unwrap();
+        assert!(fetched.is_pdf);
+        assert_eq!(fetched.bytes, 5);
+
+        let downloads = root.path().join("Downloads");
+        let first = save_into(&fetched, &downloads).unwrap();
+        let second = save_into(&fetched, &downloads).unwrap();
+        assert_eq!(first, downloads.join("own.pdf"));
+        assert_eq!(second, downloads.join("own (1).pdf"));
+        for path in [own, first, second] {
+            assert_eq!(fs::read(path).unwrap(), b"%PDF-");
+        }
     }
 
     fn test_runtime() -> tokio::runtime::Runtime {
