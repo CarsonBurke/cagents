@@ -1678,9 +1678,8 @@ impl Store {
         }
         let before = registry.clone();
         let result = change(&mut registry)?;
-        let version = registry.version_for_write();
-        if registry != before || before.version > version {
-            registry.version = version;
+        if registry != before {
+            registry.version = registry.version_for_write();
             registry.revision = before
                 .revision
                 .checked_add(1)
@@ -1814,6 +1813,13 @@ mod tests {
         saved.version = 6;
         write(&store.directory, &store.path(), &saved).unwrap();
         store.update(|_| ()).unwrap();
+        assert_eq!(store.load().unwrap(), saved);
+
+        let codex = Account::system(Provider::Codex);
+        store
+            .update(|registry| registry.set_default(&codex))
+            .unwrap();
+        saved.set_default(&codex);
         saved.version = 5;
         saved.revision += 1;
         assert_eq!(store.load().unwrap(), saved);
