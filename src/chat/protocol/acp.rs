@@ -1882,12 +1882,35 @@ impl Acp {
                 id,
             });
         }
-        let id = self.segment.as_ref().map(|segment| segment.id.clone());
-        events.push(Event::TextDelta {
-            id: id.unwrap_or_default(),
-            role,
-            thinking,
-            delta,
+        let id = self
+            .segment
+            .as_ref()
+            .map(|segment| segment.id.clone())
+            .unwrap_or_default();
+        // ACP never closes a message with a whole item. The first chunk
+        // opens it as one, so the transcript holds an authoritative start
+        // that later chunks extend and Copy can read; a bare delta with no
+        // such start is only a suffix the store won't offer to copy. The
+        // reader's own message stays a delta stream for history replay.
+        events.push(if continues || role == Role::User {
+            Event::TextDelta {
+                id,
+                role,
+                thinking,
+                delta,
+            }
+        } else {
+            Event::Item(Item {
+                id,
+                role,
+                content: ItemContent::Text {
+                    text: delta,
+                    thinking,
+                    phase: chat::Phase::Final,
+                },
+                started_at: None,
+                at: None,
+            })
         });
     }
 }

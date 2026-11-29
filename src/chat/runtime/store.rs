@@ -5016,6 +5016,38 @@ mod tests {
         );
     }
 
+    /// A message opened by an item and extended by deltas, as ACP streams it,
+    /// keeps one copy source that covers every chunk.
+    #[test]
+    fn an_item_extended_by_deltas_copies_whole() {
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        store
+            .apply(Event::Item(Item {
+                id: "acp-message:1".into(),
+                role: Role::Assistant,
+                content: ItemContent::Text {
+                    text: "Hello".into(),
+                    thinking: false,
+                    phase: crate::chat::Phase::Final,
+                },
+                started_at: None,
+                at: None,
+            }))
+            .unwrap();
+        store
+            .apply(Event::TextDelta {
+                id: "acp-message:1".into(),
+                role: Role::Assistant,
+                thinking: false,
+                delta: ", world".into(),
+            })
+            .unwrap();
+        store.window().unwrap();
+        let source = store.copy_projection[0].clone().expect("copyable");
+        assert_eq!(source.bytes, 12);
+        assert_eq!(store.text_copy(&source, 0).unwrap().text, "Hello, world");
+    }
+
     /// Output streaming past the excerpt size keeps one row with the same ID,
     /// so a reader who opened it keeps it open, and its copy source grows with
     /// it rather than being replaced.
