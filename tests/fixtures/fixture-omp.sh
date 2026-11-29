@@ -8,4 +8,4 @@ set -eu
 require_fixture_home HOME
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 fixture=${here%/bin}
-exec python3 -I "$fixture/libexec/omp/omp-child-errors.py" "$@"
+exec /usr/bin/python3 -I "$fixture/libexec/omp/omp-child-errors.py" "$@"

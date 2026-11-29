@@ -415,7 +415,17 @@ runpy.run_path(target,run_name='__main__')
 
 
 class FixtureEntryContracts(Home):
-    pass
+    def test_omp_starts_with_a_python_shim_on_the_caller_path(self):
+        shim = self.base / "mise/shims/python3"
+        shim.parent.mkdir(parents=True)
+        shim.write_text("#!/bin/sh\nexit 78\n")
+        shim.chmod(0o700)
+        self.env["PATH"] = os.pathsep.join((str(shim.parent), "/usr/bin", "/bin"))
+        self.marked()
+        command = self.prepare_case(Case("fixture-omp.sh", "HOME", "stdio", "omp"))
+        result = self.run_command(command)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"type": "ready"})
 
 
 class FixtureDevice(Home):
