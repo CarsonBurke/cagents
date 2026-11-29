@@ -2035,12 +2035,14 @@ impl ChipTone {
         }
     }
 
-    /// The chip's text in the same tone as its gauge.
+    /// The figure beside the chip's gauge. The gauge carries the tone; the
+    /// figure stays in ordinary ink, because a low allowance said twice, in a
+    /// coloured ring and coloured words, shouted where a glance is enough.
     pub(super) fn text_class(self) -> cosmic::theme::Text {
         match self {
-            Self::Current => cosmic::theme::Text::Default,
-            Self::Low | Self::Attention => cosmic::theme::Text::Custom(design::warning_text),
-            Self::Exhausted => cosmic::theme::Text::Custom(design::destructive_text),
+            Self::Current | Self::Low | Self::Attention | Self::Exhausted => {
+                cosmic::theme::Text::Default
+            }
             // A caption's own muted ink.
             Self::Stale => cosmic::theme::Text::Custom(design::muted_text),
         }

@@ -8,11 +8,9 @@
 
 use super::*;
 
-/// Above and below the block's row.
-const ROW_GAP: f32 = space::XXS;
-
-/// The block: its pane's status and place.
-const HEIGHT: f32 = design::list::TWO_LINE_HEIGHT + 2.0 * ROW_GAP;
+/// The block: its pane's status and place. It is as tall as a pane header,
+/// so the rule under it continues the one under the pane's header beside it.
+const HEIGHT: f32 = design::HEADER_CONTENT_HEIGHT;
 
 /// What the block, and the rail an inspector collapses to, say the pane's
 /// agent is doing.
@@ -65,16 +63,13 @@ impl Cagents {
                 .width(Length::Fill)
                 .center_y(Length::Fill)
                 .into(),
-            widget::container(toggle)
-                .align_y(Alignment::Start)
-                .height(Length::Fill)
-                .into(),
+            widget::container(toggle).center_y(Length::Fill).into(),
         ])
         .spacing(design::list::GAP)
         .height(Length::Fill);
         let block = widget::container(row)
             .padding(
-                Padding::from([ROW_GAP, design::list::GUTTER])
+                Padding::from([0.0, design::list::GUTTER])
                     .left(design::list::GUTTER + design::list::INSET),
             )
             .width(Length::Fill)

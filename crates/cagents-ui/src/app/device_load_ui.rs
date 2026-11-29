@@ -53,11 +53,11 @@ impl Gauge {
         }
     }
 
+    /// The figure beside the ring, in ordinary ink: the ring's tone already
+    /// says a reading is high.
     fn text_class(&self) -> cosmic::theme::Text {
         match self.level() {
-            Level::Critical => cosmic::theme::Text::Custom(design::destructive_text),
-            Level::Warning => cosmic::theme::Text::Custom(design::warning_text),
-            Level::Normal => cosmic::theme::Text::Default,
+            Level::Critical | Level::Warning | Level::Normal => cosmic::theme::Text::Default,
             Level::Unknown => cosmic::theme::Text::Custom(design::muted_text),
         }
     }
