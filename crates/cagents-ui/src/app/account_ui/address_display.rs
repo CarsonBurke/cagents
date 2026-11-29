@@ -1,5 +1,27 @@
 use std::{borrow::Cow, sync::LazyLock};
 
+static MAILBOX: LazyLock<regex::Regex> = LazyLock::new(|| mailbox_pattern("/"));
+static MAILBOX_IN_PATH: LazyLock<regex::Regex> = LazyLock::new(|| mailbox_pattern(""));
+
+fn mailbox_pattern(slash: &str) -> regex::Regex {
+    // Match quoted local parts before bare ones so spaces, escaped quotes,
+    // and internal @ signs are included in the same alias. Bare local parts
+    // include ASCII mailbox punctuation and SMTPUTF8 characters.
+    regex::Regex::new(&format!(
+        r#"(?x)
+        (?:
+            "(?:[^"\\\r\n]|\\[^\r\n])*"
+            | [a-zA-Z0-9.!$%&'*+=?^_{{|}}~{slash}\x23\x60[^\x00-\x7f\s\p{{Cc}}]-]+
+        )
+        @
+        (?:
+            [\p{{L}}\p{{N}}\p{{M}}-]+(?:\.[\p{{L}}\p{{N}}\p{{M}}-]+)*
+            | \[[\x21-\x5a\x5e-\x7e]+\]
+        )"#,
+    ))
+    .expect("account mailbox pattern")
+}
+
 /// A native evidence task supplies the same private key to each of its windows
 /// and revisions, so an alias can be compared across captures.
 #[derive(Clone, Copy, Default)]
@@ -60,19 +82,24 @@ impl AddressDisplay {
         Cow::Owned(format!("Account {}", &digest[..10]))
     }
 
-    /// Account labels, organization names and paths may contain an address
+    /// Account labels and organization names may contain an address
     /// alongside other text. Preserve the surrounding text in evidence.
     pub(super) fn text(self, value: &str) -> Cow<'_, str> {
+        self.redact(value, &MAILBOX)
+    }
+
+    /// A slash in a provider home separates path components.
+    pub(super) fn path(self, value: &str) -> Cow<'_, str> {
+        self.redact(value, &MAILBOX_IN_PATH)
+    }
+
+    fn redact<'a>(self, value: &'a str, mailbox: &LazyLock<regex::Regex>) -> Cow<'a, str> {
         if matches!(self, Self::Original) || !value.contains('@') {
             return Cow::Borrowed(value);
         }
-        static EMAIL: LazyLock<regex::Regex> = LazyLock::new(|| {
-            regex::Regex::new(r"[\p{L}\p{N}\p{M}._%+-][\p{L}\p{N}\p{M}._%+!#$&'*=?^`{|}~-]*@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)*")
-                .expect("account address pattern")
-        });
         let mut redacted = String::new();
         let mut start = 0;
-        for found in EMAIL.find_iter(value) {
+        for found in mailbox.find_iter(value) {
             let alias = self.address(found.as_str());
             if alias == found.as_str() {
                 continue;

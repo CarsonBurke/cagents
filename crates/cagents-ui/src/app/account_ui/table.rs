@@ -807,7 +807,7 @@ fn link_form<'a>(state: &'a State, provider: Provider, path: &'a str) -> Element
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
             crate::ui_controls::field::text("Absolute path to the provider home", path)
-                .secure(state.address_display.text(path) != path)
+                .secure(state.address_display.path(path) != path)
                 .id(link_id())
                 .on_input(|value| Message::AccountUi(Action::LinkInput(value)))
                 .on_submit(|_| Message::AccountUi(Action::LinkCommit))
@@ -1301,7 +1301,7 @@ fn account_cell<'a>(
         let home = home.to_string_lossy();
         subtitle.push(format!(
             "Existing home · {}",
-            state.address_display.text(&home)
+            state.address_display.path(&home)
         ));
     }
     if renaming.is_some() {
@@ -2155,6 +2155,60 @@ pub(in crate::app) mod tests {
         table.escape();
         assert_eq!(table.rename, None);
         assert!(!table.has_popup());
+    }
+
+    #[test]
+    fn evidence_account_label_and_rename_field_hide_complete_mailboxes() {
+        use iced::{
+            Size,
+            advanced::{mouse, renderer::Style},
+            runtime::{UserInterface, user_interface::Cache},
+        };
+
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.account_ui.alias_addresses_for_test();
+        let id = Account::system(Provider::Codex).id();
+        for (mailbox, redact) in [
+            (r#""Sample @ work"@example.com"#, true),
+            ("$sample@example.com", true),
+            (r#""Sample @ work"@example.test"#, false),
+        ] {
+            let label = format!("Work <{mailbox}>");
+            app.account_ui.set_fixture_label(&id, Some(&label));
+            let alias = app.account_ui.display_address(mailbox);
+            let expected_label = format!("Work <{alias}>");
+            for renaming in [false, true] {
+                app.account_ui.table.rename = renaming.then(|| (id.clone(), label.clone()));
+                let account = app.account_ui.account(&id).unwrap();
+                let mut ui = UserInterface::build(
+                    account_cell(&app, account, None),
+                    Size::new(500.0, 200.0),
+                    Cache::new(),
+                    &mut renderer,
+                );
+                ui.draw(
+                    &mut renderer,
+                    &cosmic::theme::active(),
+                    &Style::default(),
+                    mouse::Cursor::Unavailable,
+                );
+                let accessible = ui.a11y_nodes(mouse::Cursor::Unavailable);
+                let entry = accessible
+                    .root()
+                    .iter()
+                    .chain(accessible.children())
+                    .map(|node| node.node())
+                    .find(|node| node.label() == Some(expected_label.as_str()))
+                    .expect("the account label uses the identity alias");
+                let expected_value = if redact {
+                    "•".repeat(label.chars().count())
+                } else {
+                    label.clone()
+                };
+                assert_eq!(entry.value(), renaming.then_some(expected_value.as_str()));
+            }
+        }
     }
 
     #[test]
