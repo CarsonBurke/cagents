@@ -165,7 +165,19 @@ pub(super) struct FrozenFamily {
 
 impl FrozenFamily {
     pub(super) fn capture(root: &RootIdentity, deadline: Instant) -> Result<Self, String> {
-        Self::capture_with(root, deadline, census)
+        #[cfg(target_os = "linux")]
+        let read = |deadline, previous: Option<&ProcessCensus>| {
+            prepare_census(deadline)?;
+            let daemon = this_daemon();
+            census_with(deadline, |entry, started_before| {
+                previous
+                    .and_then(|past| past.reusable_family_row(&root.process, daemon, entry))
+                    .map_or_else(|| entry.read_at(started_before), |row| Ok(row.clone()))
+            })
+        };
+        #[cfg(target_os = "macos")]
+        let read = |deadline, _: Option<&ProcessCensus>| census(deadline);
+        Self::capture_with(root, deadline, read)
     }
 
     fn freeze_root(root: &RootIdentity, deadline: Instant) -> Result<Self, String> {
@@ -194,15 +206,19 @@ impl FrozenFamily {
     fn capture_with(
         root: &RootIdentity,
         deadline: Instant,
-        mut read_census: impl FnMut(Instant) -> Result<ProcessCensus, String>,
+        mut read_census: impl FnMut(Instant, Option<&ProcessCensus>) -> Result<ProcessCensus, String>,
     ) -> Result<Self, String> {
         let mut family = Self::freeze_root(root, deadline)?;
+        #[cfg(target_os = "linux")]
+        let mut previous: Option<ProcessCensus> = None;
+        #[cfg(target_os = "macos")]
+        let previous: Option<ProcessCensus> = None;
         #[cfg(target_os = "linux")]
         let mut census_backoff = Duration::from_millis(2);
         let mut changing_family_passes = 0;
         loop {
             check_deadline(deadline)?;
-            let census = read_census(deadline)?;
+            let census = read_census(deadline, previous.as_ref())?;
             let owned = process_family(
                 &root.process,
                 &census.processes,
@@ -254,6 +270,10 @@ impl FrozenFamily {
                 if changing_family_passes == MAX_FAMILY_PASSES {
                     return Err(CENSUS_UNSTABLE.into());
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    previous = Some(census);
+                }
                 continue;
             }
             // Establish the fixed point only after a complete census with
@@ -277,6 +297,7 @@ impl FrozenFamily {
                 if Instant::now() >= deadline {
                     return Err(CENSUS_UNSTABLE.into());
                 }
+                previous = Some(census);
                 census_backoff = (census_backoff * 2).min(Duration::from_millis(24));
                 continue;
             }
@@ -634,6 +655,29 @@ struct ProcessCensus {
 
 #[cfg(target_os = "linux")]
 impl ProcessCensus {
+    fn reusable_family_row(
+        &self,
+        root: &CloseProcess,
+        daemon: libc::pid_t,
+        entry: LinuxProcessEntry,
+    ) -> Option<&CloseProcess> {
+        // The next roster has to name the same proc directory. An older
+        // foreign process cannot join the terminal's session or become a
+        // descendant of its younger leader. Reuse that classification across
+        // matching roster entries and still read the daemon for exclusion.
+        // proc_fill_cache can emit inode 1 when it cannot instantiate a
+        // directory entry. A repeated placeholder never establishes identity.
+        if entry.inode <= 1 || entry.pid == daemon || self.roster.entry(entry.pid) != Some(&entry) {
+            return None;
+        }
+        let index = self
+            .processes
+            .binary_search_by_key(&entry.pid, |row| row.pid)
+            .ok()?;
+        let row = &self.processes[index];
+        (!LinuxCensusScope::Family(root).read_again(row)).then_some(row)
+    }
+
     fn confirms(
         &self,
         scope: LinuxCensusScope<'_>,
@@ -677,7 +721,7 @@ impl ProcessCensus {
     }
 }
 
-fn census(deadline: Instant) -> Result<ProcessCensus, String> {
+fn prepare_census(deadline: Instant) -> Result<(), String> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(finished) = DELAY_NEXT_CENSUS.take() {
         // Exercise capture's deadline without a real uninterruptible process.
@@ -690,7 +734,11 @@ fn census(deadline: Instant) -> Result<ProcessCensus, String> {
     if FAIL_NEXT_CENSUS.replace(false) {
         return Err("injected terminal process census failure".into());
     }
-    check_deadline(deadline)?;
+    check_deadline(deadline)
+}
+
+fn census(deadline: Instant) -> Result<ProcessCensus, String> {
+    prepare_census(deadline)?;
     #[cfg(target_os = "linux")]
     let read_process = LinuxProcessEntry::read_at;
     census_with(deadline, read_process)
@@ -1150,6 +1198,13 @@ fn process_family(
     let excluded = daemon_subtree(daemon, processes);
     let mut children: HashMap<libc::pid_t, Vec<&CloseProcess>> = HashMap::new();
     for process in processes {
+        #[cfg(target_os = "linux")]
+        if process.start < root.start && process.session != root.session {
+            // An older foreign row may retain a parent PID from the last
+            // census. Even if that PID now names a terminal job, the older
+            // process cannot descend from this terminal.
+            continue;
+        }
         children.entry(process.parent).or_default().push(process);
     }
     let mut family: Vec<_> = frozen
@@ -1261,6 +1316,78 @@ mod tests {
             assert!(scope.outside(&younger, true));
             assert!(!scope.outside(&job, true));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn family_census_retry_reads_only_rows_that_can_have_changed_its_scope() {
+        let root = roster_row(10, 10, 100);
+        let daemon = 25;
+        let pids = [10, 20, 21, 22, 23, 24, daemon, 26, 27, 28];
+        let roster = |started_before| {
+            let mut roster = test_roster(started_before, pids);
+            roster.entries.last_mut().unwrap().inode = 1;
+            roster
+        };
+        let mut detached = roster_row(24, 24, 102);
+        detached.parent = root.pid;
+        let mut older = roster_row(20, 20, 90);
+        // The older outsider's previous parent PID now belongs to a job
+        // in the terminal. Reusing the old row must not attach it to that job.
+        older.parent = 21;
+        let previous = ProcessCensus {
+            roster: roster(110),
+            processes: vec![
+                root.clone(),
+                older,
+                roster_row(21, 21, 90),
+                roster_row(22, 10, 101),
+                roster_row(23, 23, root.start),
+                detached.clone(),
+                roster_row(daemon, daemon, 80),
+                // PID 26 was enumerated but its previous stat was missing.
+                roster_row(27, 27, 90),
+                // PID 28 was listed without a reliable proc-directory inode.
+                roster_row(28, 28, 90),
+            ],
+        };
+        let mut current = roster(120);
+        current
+            .entries
+            .iter_mut()
+            .find(|entry| entry.pid == 21)
+            .unwrap()
+            .inode += 1;
+        let replacement = roster_row(21, 10, 111);
+        let mut reads = Vec::new();
+        let rows = linux_census_rows(
+            &current.entries,
+            Instant::now() + Duration::from_secs(2),
+            |entry| {
+                if let Some(row) = previous.reusable_family_row(&root, daemon, entry) {
+                    return Ok(row.clone());
+                }
+                reads.push(entry.pid);
+                Ok(match entry.pid {
+                    21 => replacement.clone(),
+                    26 => roster_row(26, 26, 112),
+                    pid => previous
+                        .processes
+                        .iter()
+                        .find(|row| row.pid == pid)
+                        .unwrap()
+                        .clone(),
+                })
+            },
+        )
+        .unwrap();
+        // The old foreign rows for 20 and 27 skip stat. A recycled PID,
+        // a previous stat gap or a placeholder still needs a fresh read.
+        assert_eq!(reads, [28, 26, daemon, 24, 23, 22, 21, 10]);
+        let family = process_family(&root, &rows, &[], daemon);
+        assert!(family.contains(&replacement));
+        assert!(family.contains(&detached));
+        assert!(!family.iter().any(|row| matches!(row.pid, 20 | 27)));
     }
 
     #[cfg(target_os = "linux")]
@@ -1485,7 +1612,8 @@ mod tests {
         ] {
             let mut passes = 0;
             let deadline = Instant::now() + Duration::from_secs(1);
-            let result = FrozenFamily::capture_with(&root, deadline, |_| {
+            let result = FrozenFamily::capture_with(&root, deadline, |_, previous| {
+                assert_eq!(previous.is_some(), passes != 0);
                 passes += 1;
                 Ok(ProcessCensus {
                     processes: vec![root.process.clone()],
