@@ -1862,7 +1862,7 @@ impl Cagents {
                                 widget::icon(glyph.handle())
                                     .size(design::ROW_ICON_SIZE)
                                     .into(),
-                                crate::ui_controls::fade_text(&entry.name)
+                                crate::ui_controls::file_label(&entry.name)
                                     .width(Length::Fill)
                                     .into(),
                             ])
@@ -2245,7 +2245,7 @@ impl Cagents {
                         widget::icon(Icon::Folder.handle())
                             .size(design::ROW_ICON_SIZE)
                             .into(),
-                        crate::ui_controls::fade_text(&entry.name)
+                        crate::ui_controls::file_label(&entry.name)
                             .width(Length::Fill)
                             .into(),
                     ])

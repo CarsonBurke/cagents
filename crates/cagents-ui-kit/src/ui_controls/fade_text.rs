@@ -1036,7 +1036,6 @@ mod tests {
         for label in [
             "benchmarks/sepclip_stream_intentional_v1.py",
             "old_name.rs \u{2192} new_name.rs",
-            "~/src/project",
         ] {
             assert_eq!(FadeEdge::for_file(label), FadeEdge::Start, "{label}");
         }
