@@ -193,11 +193,7 @@ impl<'de> Deserialize<'de> for UsageReset {
 
 impl UsageReset {
     pub(super) fn tracks_unused_limits(&self) -> bool {
-        self.unused_limit_hold.is_some()
-            || self
-                .claude_usage
-                .as_ref()
-                .is_some_and(|usage| !usage.observed_at.is_empty())
+        self.unused_limit_hold.is_some() || self.claude_usage.is_some()
     }
 
     pub(super) fn window_observed_at(&self, key: &str) -> Option<u64> {

@@ -888,8 +888,8 @@ pub(super) fn reset_clears_window(scopes: &[super::ResetScope], window: &UsageWi
 
 fn update_reset_holds(snapshot: &mut UsageSnapshot, reported: &[UsageWindow], observed_at: u64) {
     for reset in &mut snapshot.resets {
-        // Only the provider's inventory can offer a grant. Live figures can
-        // change a hold that was placed because the grant had nothing to refill.
+        // Only the provider's inventory can offer a grant. Live figures
+        // update whether an offered grant has usage to refill.
         if !reset.tracks_unused_limits() {
             continue;
         }
@@ -2233,6 +2233,21 @@ mod reset_tests {
         assert!(usage.resets.iter().all(|reset| !reset.usable));
         assert!(fable_event(0.2).apply(&mut usage, 1_004, 1_004));
         assert!(usage.resets.iter().all(|reset| reset.usable));
+    }
+
+    #[test]
+    fn fresh_positive_inventory_can_hold_a_grant_when_live_usage_clears() {
+        let mut previous = fable_inventory(1_000, 0, 0, 1, false);
+        assert!(fable_event(0.4).apply(&mut previous, 1_001, 1_001));
+        let mut current = fable_inventory(1_002, 30, 40, 1, false);
+        assert!(!current.retain_newer_scoped_reset_usage(&previous, 1_002, |_| true));
+        assert!(current.resets.iter().all(|reset| reset.usable));
+
+        assert!(fable_event(0.0).apply(&mut current, 1_003, 1_003));
+        assert_eq!(current.windows[1].used, 0.0);
+        assert!(!current.resets[0].usable);
+        assert!(current.resets[1].usable);
+        assert!(!fable_event(0.4).apply(&mut current, 1_002, 1_003));
     }
 
     #[test]
