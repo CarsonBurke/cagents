@@ -1145,7 +1145,7 @@ trap : TERM
 # runs, which the product then refuses as a checkout: a failure that says
 # nothing about the cut.
 marker=$(git_above "$(dirname -- "$root")")
-[[ ! -f $report ]] || sed -n '/^Total duration:/p;/^Outcome:/p;/^Regressions/,/^Steps/{/^Steps/d;/^Notes:$/{N;/\n$/d;};p;}' "$report" || :
+[[ ! -f $report ]] || sed -n '/^Total duration:/p;/^Native desktop admission:/p;/^Duration excluding native desktop admission:/p;/^Outcome:/p;/^Regressions/,/^Steps/{/^Steps/d;/^Notes:$/{N;/\n$/d;};p;}' "$report" || :
 # The update worker's own record: the cut's on the staged path, the
 # published build's in the app. A failed or refused job is what reopened
 # windows report as "Update failed" or "Update not installed".

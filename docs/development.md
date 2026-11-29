@@ -3078,9 +3078,12 @@ OLD's CLI exits on it, and a worker older than NEW may record Failed for an
 update NEW's windows rightly accept (#3877). There NEW must be serving and every
 window must reopen on NEW. No window may show "Update failed" or "Update not
 installed" from reopening until the worker has exited and 12 seconds more.
-After that, the harness hovers each header control to read its tooltip, and
-opens any notices control. An update control asking to retry or reopen fails
-the run, and so do any error notice and any warning about the update. All of
+After that, the harness reads settled header tooltips and opens any notices
+control. For completed updates with bundled header icons, it hovers positions
+that could contain a control and checks the remaining positions again for any
+newly painted controls. It reuses OCR for identical image tiles. An update
+control asking to retry or reopen fails the run, as does any error notice or
+warning about the update. All of
 it is kept in `records/after/update-shown.json`. Only OLD's protocol refusal
 of NEW becomes a note in the report; any other status that is not `Complete`
 still fails the run. The Notes also say whether a window confirmed "Updated to
@@ -3251,8 +3254,10 @@ private processes on completion; keep manual sessions short.
 Do not run the harness inside `native-evidence`: both acquire the same native
 lock, so the inner invocation would wait on its caller.
 
-`report.txt` contains step durations, the complete update transcript, prompts,
-refusals, comparison changes and seed verification. `records/before/` and
+`report.txt` contains elapsed time, time queued for native desktop admission,
+elapsed time excluding that queue, step durations, the complete update
+transcript, prompts, refusals, comparison changes and seed verification.
+`records/before/` and
 `records/after/` contain CLI envelopes and stable `snapshot.json` inventories,
 including read-only SQLite/WAL card and terminal recipe rows for each window.
 `shots/` contains a WebP for each mapped window before and after. A missing

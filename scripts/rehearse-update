@@ -84,7 +84,8 @@ DIR holds one private user. Its path must be short (sockets live below it).
   env CMD...           Run CMD as the private user, without the desktop.
   app CMD...           Run CMD as the private user inside the desktop.
   drive ARGS...        niri-harness against the desktop (observe, click, ...).
-  shot NAME            Capture DIR/shots/NAME.webp.
+  shot NAME [--frame DRIVER_FRAME]
+                       Capture DIR/shots/NAME.webp or save an observed frame.
   record NAME          Write DIR/records/NAME/: daemon status, terminals,
                        sessions, channels, saved panes and their processes.
   stop                 End everything the private user runs, the daemon too.
@@ -602,6 +603,15 @@ run_inner() {
         printf 'DBUS_SESSION_BUS_ADDRESS=%s\n' "${DBUS_SESSION_BUS_ADDRESS:-}"
         printf 'XDG_RUNTIME_DIR=%s\n' "$XDG_RUNTIME_DIR"
     } >"$desktop/env"
+    # These sockets belong to the one nested session, which lives until stop.
+    # Resolve them once before launching the app or issuing compositor IPC.
+    if ! timeout -k 5 30 niri-harness --session "$session_name" env |
+        sed -n 's/^export //p' |
+        grep -E '^(WAYLAND_DISPLAY|NIRI_SOCKET|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE)=' >"$desktop/app-env"; then
+        printf 'the nested desktop did not report its environment\n' >"$desktop/failed"
+        timeout -k 5 30 niri-harness stop "$session_name" >>"$logs/harness.log" 2>&1 || :
+        return 1
+    fi
     touch -- "$desktop/ready"
     while [ ! -e "$desktop/stop" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.5; done
     timeout -k 5 30 niri-harness stop "$session_name" >>"$logs/harness.log" 2>&1 || :
@@ -630,27 +640,29 @@ desktop_env() {
 # runtime directory stays the desktop's: the app's is the private user's.
 desktop_variables() {
     desktop_live && [ -e "$desktop/ready" ] || die 'no desktop is running; run: desktop start'
-    local harness
-    harness=$(resolve_niri_harness)
-    desktop_env timeout -k 5 30 "$harness" --session "$session_name" env | sed -n 's/^export //p' | grep -E '^(WAYLAND_DISPLAY|NIRI_SOCKET|XDG_CURRENT_DESKTOP|XDG_SESSION_TYPE)='
+    cat -- "$desktop/app-env"
 }
 
 cmd_app() {
     require_init
-    local variables=() line display_runtime
-    display_runtime=$(sed -n 's/^XDG_RUNTIME_DIR=//p' "$desktop/env" 2>/dev/null) || :
+    local variables=() line display= socket= nested_env
+    nested_env=$(desktop_variables) || return
     while IFS= read -r line; do
         line=${line//\'/}
         line=${line//\"/}
         # A relative Wayland display resolves against the desktop's runtime.
         case $line in
-            WAYLAND_DISPLAY=/*) ;;
-            WAYLAND_DISPLAY=*) line=WAYLAND_DISPLAY=$display_runtime/${line#WAYLAND_DISPLAY=} ;;
-            NIRI_SOCKET=*) ;;
+            WAYLAND_DISPLAY=/*) display=${line#WAYLAND_DISPLAY=} ;;
+            WAYLAND_DISPLAY=*) display=$desktop/rt/${line#WAYLAND_DISPLAY=} ;;
+            NIRI_SOCKET=*) socket=${line#NIRI_SOCKET=} ;;
+            XDG_CURRENT_DESKTOP=* | XDG_SESSION_TYPE=*) variables+=("$line") ;;
         esac
-        variables+=("$line")
-    done < <(desktop_variables)
-    user_env "${variables[@]}" "$@"
+    done <<<"$nested_env"
+    display=$(realpath -m -- "$display") || return
+    socket=$(realpath -m -- "$socket") || return
+    [ "${display%/*}" = "$desktop/rt" ] && [ "${socket%/*}" = "$desktop/rt" ] ||
+        die 'nested display and niri socket must belong to the rehearsal desktop'
+    user_env WAYLAND_DISPLAY="$display" NIRI_SOCKET="$socket" "${variables[@]}" "$@"
 }
 
 cmd_drive() {
@@ -660,11 +672,31 @@ cmd_drive() {
     desktop_env timeout -k 5 300 "$harness" --no-heal --session "$session_name" "$@"
 }
 
+cmd_native_observe() {
+    require_init
+    desktop_live && [ -e "$desktop/ready" ] || die 'no desktop is running'
+    local harness
+    harness=$(resolve_niri_harness)
+    desktop_env timeout -k 2 25 /usr/bin/python3 -I -B "$tool_root/scripts/rehearse_update_driver.py" \
+        "$harness" "$session_name" "$harness_root" "$@"
+}
+
 cmd_shot() {
+    require_init
     local name=${1:?shot needs a name}
     [[ $name =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]] || die 'shot names use letters, digits and hyphens' 2
-    cmd_drive shot "$name" >/dev/null
-    magick "$harness_root/shots/$name.png" -quality 92 "$root/shots/$name.webp"
+    local frame=$harness_root/shots/$name.png
+    if [ "$#" -eq 1 ]; then
+        cmd_drive shot "$name" >/dev/null
+    elif [ "$#" -eq 3 ] && [ "$2" = --frame ]; then
+        # Only accept a frame the private driver captured inside this session.
+        frame=$(realpath -e -- "$3") || die 'observed frame is missing'
+        [ "${frame%/*}" = "$harness_root/shots" ] && [ -f "$frame" ] ||
+            die 'observed frame is outside the rehearsal desktop'
+    else
+        die 'shot NAME [--frame DRIVER_FRAME]' 2
+    fi
+    magick "$frame" -quality 92 "$root/shots/$name.webp"
     printf '%s\n' "$root/shots/$name.webp"
 }
 
@@ -912,6 +944,7 @@ case $command in
     env) require_init; user_env "$@" ;;
     app) cmd_app "$@" ;;
     drive) cmd_drive "$@" ;;
+    __native-observe) cmd_native_observe "$@" ;;
     shot) cmd_shot "$@" ;;
     record) cmd_record "$@" ;;
     stop) cmd_stop ;;

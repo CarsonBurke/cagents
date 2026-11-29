@@ -8,7 +8,7 @@ import copy
 import hashlib
 import json
 import fcntl
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, nullcontext, redirect_stdout
 import os
 from pathlib import Path
 import sqlite3
@@ -24,7 +24,8 @@ import termios
 import threading
 import shutil
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 SCRIPT = REPOSITORY / "scripts/rehearse-update"
@@ -876,7 +877,7 @@ class BundledCeditor(unittest.TestCase):
             (bin_dir/'cagents').touch()
             (root/'records/after').mkdir(parents=True)
             window = {'id': 3, 'pid': 30}
-            observation = {'window': window, 'painted': True}
+            observation = {'window': window, 'painted': True, 'frame': '/private/editor.png'}
 
             for failure in ('', 'stale editor version', 'stale editor process', 'unpainted window',
                             'replaced daemon', 'wrong daemon image', 'wrong daemon version'):
@@ -906,7 +907,8 @@ class BundledCeditor(unittest.TestCase):
                             rehearsal.verify_bundled_ceditor('new')
                             self.assertEqual([entry.args for entry in call.call_args_list], [
                                 ('env', public/'cagents', '--version'), ('env', public/'ceditor', '--version'),
-                                ('ceditor', 'start-installed'), ('shot', 'after-ceditor'),
+                                ('ceditor', 'start-installed'), ('shot', 'after-ceditor',
+                                                                '--frame', observation['frame']),
                             ])
             evidence = json.loads((root/'records/after/bundled-ceditor.json').read_text())
             self.assertEqual(evidence['ceditor_executable'], str(bin_dir/'ceditor'))
@@ -1353,7 +1355,7 @@ class ChatViews(unittest.TestCase):
             window = {'id':42}
             def call(*args,**kwargs):
                 calls.append(args)
-                return 0, json.dumps({'window':window,'painted':True,'runs':[
+                return 0, json.dumps({'window':window,'painted':True,'frame':'/private/frame.png','runs':[
                     {'ref':'sidebar-row','text':'Visible canonical channel','x':33,'y':134}]})
             with patch.object(rehearsal,'cli',side_effect=cli), \
                     patch.object(rehearsal,'call',side_effect=call), \
@@ -1364,7 +1366,8 @@ class ChatViews(unittest.TestCase):
             self.assertTrue(all(item['agent']=='seed-agent' for item in evidence))
             for selection_call in selected.call_args_list:
                 self.assertEqual(selection_call.args[2:4],('seed-agent','seed-channel'))
-            self.assertIn(('drive','click','--stale-ok','sidebar-row'),calls)
+            self.assertIn(('drive','click','--stale-ok','sidebar-row','--settle','0'),calls)
+            self.assertIn(('shot','before-claude-main','--frame','/private/frame.png'),calls)
             self.assertFalse(any('spawn' in call for call in calls))
             chat['launch']['session_id'] = None
             def conflicting_view(root,slot,*args):
@@ -1375,6 +1378,62 @@ class ChatViews(unittest.TestCase):
                     patch.object(scenario,'selected_chat',side_effect=conflicting_view):
                 with self.assertRaisesRegex(RuntimeError,'two windows disagree'):
                     rehearsal.capture_chats('before')
+
+
+class HeaderDriver(unittest.TestCase):
+    def test_tile_cache_reuses_exact_input_and_geometry(self):
+        import rehearse_update_driver as driver
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            engine = SimpleNamespace(_ocr_tile=Mock(
+                side_effect=[[{'text': 'original'}], [{'text': 'moved'}], [{'text': 'changed'}], [], []]))
+            read = engine._ocr_tile
+            driver.cache_ocr_tiles(engine, root/'cache')
+
+            def recognize(name, pixels, x=0):
+                tile = root/name
+                tile.write_bytes(pixels)
+                return engine._ocr_tile((str(tile), x, 0, 45.0))
+
+            self.assertEqual(recognize('first', b'header'), [{'text': 'original'}])
+            self.assertEqual(recognize('repeat', b'header'), [{'text': 'original'}])
+            self.assertFalse((root/'repeat').exists())
+            self.assertEqual(recognize('shifted', b'header', x=1), [{'text': 'moved'}])
+            self.assertEqual(recognize('changed', b'Header'), [{'text': 'changed'}])
+            self.assertEqual(recognize('empty', b'blank'), [])
+            self.assertEqual(recognize('empty-again', b'blank'), [])
+            self.assertEqual(read.call_count, 5)
+
+    def test_only_focused_painted_frames_supply_new_or_cached_text(self):
+        import rehearse_update_driver as driver
+
+        frame = Mock(width=1280, height=800)
+        frame.convert.return_value.tobytes.return_value = b'captured pixels'
+        key = driver.frame_key(frame)
+        harness = Mock()
+        harness.session_awake.return_value = nullcontext()
+        harness.wait_stable.return_value = frame
+        harness.frame_stats.return_value = (0.2, (1280, 800))
+        harness.PAINTED_MIN_VARIETY = 0.02
+        harness.ocr_runs.return_value = [SimpleNamespace(text="Update failed")]
+        harness.a11y_runs.return_value = (None, None)
+        session = Mock()
+        session.niri_json.return_value = {"id": 1}
+
+        with patch.object(driver.time, 'sleep') as wait:
+            changed = driver.hover_observe(harness, session, 1, 1160, 21, ())
+            cached = driver.hover_observe(harness, session, 1, 1136, 21, (key,))
+            session.niri_json.side_effect = [{"id": 1}, {"id": 2}]
+            wrong = driver.hover_observe(harness, session, 1, 1112, 21, (key,))
+
+        self.assertEqual(changed, {"frame_key": key, "source": "ocr", "runs": [{"text": "Update failed"}]})
+        self.assertEqual(cached, {"frame_key": key})
+        self.assertIsNone(wrong)
+        self.assertEqual(wait.call_count, 3)
+        harness.ocr_runs.assert_called_once_with(frame)
+        self.assertEqual(harness.wait_stable.call_count, 3)
+        harness.wait_stable.assert_called_with(session, settle=driver.FRAME_SETTLE_SECONDS)
 
 
 class UpdateCompleted(unittest.TestCase):
@@ -1482,7 +1541,7 @@ class ShownUpdateOutcome(unittest.TestCase):
             with patch.object(run.time, "sleep"):
                 failed, updated = rehearsal.watch_shown_update("2.0.0", settle=0)
             self.assertEqual((failed, updated, rehearsal.errors), ({}, ["main"], []))
-            self.assertIn(("drive", "key", "Escape"), rehearsal.actions)
+            self.assertIn(("drive", "key", "Escape", "--settle", "0"), rehearsal.actions)
 
     def test_the_header_scan_must_find_the_offered_update_before_it_counts(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1502,33 +1561,57 @@ class ShownUpdateOutcome(unittest.TestCase):
         initial = {"window": window, "frame": "initial", "source": "ocr", "runs": []}
         tooltip = {"window": window, "frame": "tooltip", "source": "ocr",
                    "runs": [{"text": "Update failed: fixture"}]}
-        frames = {"initial": b"same", "unchanged": b"same", "changed": b"tooltip", "tooltip": b"tooltip"}
-        def observed(path, **geometry):
-            return 0, json.dumps({"window": window | geometry, "frame": path})
-
-        answers = iter([
-            (0, ""), observed("unchanged"),
-            (0, ""), observed("changed"), (0, json.dumps(tooltip)),
-            (0, ""), observed("changed"),
-            (0, ""), observed("changed", focused=False),
-        ])
-        with patch.object(rehearsal, "frame_pixels", side_effect=frames.get), \
-                patch.object(rehearsal, "call", side_effect=answers) as call:
-            scan = rehearsal.header_observations(window, initial, 21, 24, 96, 120)
+        tooltip["frame_key"] = "changed"
+        with patch.object(rehearsal, "image_key", return_value="initial"), \
+                patch.object(rehearsal, "run_step", side_effect=[
+                    (0, '{"frame_key": "initial"}'), (0, json.dumps(tooltip)),
+                    (0, '{"frame_key": "initial"}'), (0, 'null'),
+                ]) as call:
+            scan = rehearsal.header_observations(window, initial, 21, (1160, 1136, 1112, 1088))
             self.assertEqual(next(scan), (1160, initial))
             self.assertEqual(next(scan), (1136, tooltip))
-            # The open/read/close/read notices flow reuses the same driver
-            # screenshot filename after the scan gives the result back.
-            frames["tooltip"] = b"closed popover"
-            self.assertEqual(list(scan), [(1112, tooltip), (1088, None)])
+            self.assertEqual(list(scan), [(1112, initial), (1088, None)])
 
         self.assertEqual([step.args for step in call.call_args_list], [
-            ("drive", "hover", "1160,21"), ("drive", "--json", "observe", "--no-text"),
-            ("drive", "hover", "1136,21"), ("drive", "--json", "observe", "--no-text"),
-            ("drive", "--json", "observe"),
-            ("drive", "hover", "1112,21"), ("drive", "--json", "observe", "--no-text"),
-            ("drive", "hover", "1088,21"), ("drive", "--json", "observe", "--no-text"),
+            ("__native-observe", "header-hover", 1, 1160, 21, "initial"),
+            ("__native-observe", "header-hover", 1, 1136, 21, "initial"),
+            ("__native-observe", "header-hover", 1, 1112, 21, "initial", "changed"),
+            ("__native-observe", "header-hover", 1, 1088, 21, "initial", "changed"),
         ])
+
+    def test_an_older_driver_falls_back_to_the_focused_cli_observation(self):
+        import rehearse_update_run as run
+        rehearsal = run.Rehearsal("/private", "fixture")
+        window = {"id": 1, "size": [1280, 800], "focused": True}
+        initial = {"window": window, "frame": "initial", "source": "ocr", "runs": []}
+        frame = json.dumps({"window": window, "frame": "same"})
+        wrong = json.dumps({"window": window | {"id": 2}, "frame": "same"})
+        with patch.object(rehearsal, "image_key", return_value="same"), \
+                patch.object(rehearsal, "run_step", side_effect=[
+                    (run.UNSUPPORTED, ""), (0, ""), (0, frame), (0, ""), (0, wrong),
+                ]) as call:
+            self.assertEqual(list(rehearsal.header_observations(window, initial, 21, (1160, 1136))),
+                             [(1160, initial), (1136, None)])
+        self.assertEqual([step.args[:3] for step in call.call_args_list], [
+            ("__native-observe", "header-hover", 1),
+            ("drive", "hover", "1160,21"), ("drive", "--json", "observe"),
+            ("drive", "hover", "1136,21"), ("drive", "--json", "observe"),
+        ])
+
+    def test_a_broken_native_observer_gets_a_full_budget_for_the_cli_retry(self):
+        import rehearse_update_run as run
+
+        cli = (0, '{"window": {"id": 1, "focused": true}, "runs": []}')
+        for attempt in ((124, "timed out"), (0, "{}"), (0, "invalid JSON")):
+            with self.subTest(attempt=attempt):
+                rehearsal = run.Rehearsal("/private", "fixture")
+                with patch.object(rehearsal, "run_step", side_effect=[attempt, cli, cli]) as step:
+                    self.assertEqual(rehearsal.call("drive", "--json", "observe", timeout=30), cli)
+                    self.assertEqual(rehearsal.call("drive", "--json", "observe", timeout=30), cli)
+                self.assertEqual([call.args for call in step.call_args_list],
+                                 [("__native-observe", "observe"), ("drive", "--json", "observe"),
+                                  ("drive", "--json", "observe")])
+                self.assertEqual([call.kwargs["timeout"] for call in step.call_args_list], [30, 30, 30])
 
     def test_header_scan_reads_accessibility_observations_even_when_the_pixels_match(self):
         import rehearse_update_run as run
@@ -1536,15 +1619,52 @@ class ShownUpdateOutcome(unittest.TestCase):
         window = {"id": 1, "size": [1280, 800], "focused": True}
         initial = {"window": window, "frame": "same", "source": "a11y+ocr", "runs": []}
         tooltip = initial | {"runs": [{"text": "Update failed: fixture"}]}
-        with patch.object(rehearsal, "frame_pixels") as pixels, \
+        with patch.object(rehearsal, "image_key") as pixels, \
                 patch.object(rehearsal, "call", side_effect=[(0, ""), (0, json.dumps(tooltip))]) as call:
-            results = list(rehearsal.header_observations(window, initial, 21, 24, 24, 120))
+            results = list(rehearsal.header_observations(window, initial, 21, (1160,)))
 
         pixels.assert_not_called()
         self.assertEqual(results, [(1160, tooltip)])
         self.assertEqual([step.args for step in call.call_args_list], [
             ("drive", "hover", "1160,21"), ("drive", "--json", "observe"),
         ])
+
+    def test_the_deferred_header_positions_are_scanned_if_a_control_appears(self):
+        import rehearse_update_run as run
+
+        rehearsal = run.Rehearsal("/private", "fixture")
+        window = {"id": 1}
+        initial = {"window": window, "source": "ocr"}
+        final = {"window": window, "frame": "later.png"}
+        updated = {"runs": [{"text": "Update failed"}]}
+        with patch.object(rehearsal, "blank_header_positions", side_effect=[{1160, 1136}, {1160}]), \
+                patch.object(rehearsal, "park_pointer"), \
+                patch.object(rehearsal, "observe_focused_window", side_effect=[final, updated]), \
+                patch.object(rehearsal, "header_observations",
+                             side_effect=lambda window, observation, row, positions:
+                             ((x, observation) for x in positions)):
+            self.assertEqual(list(rehearsal.settled_header_observations(window, initial, 21, (1160, 1136, 1112))),
+                             [(1112, initial), (1160, updated), (1136, updated)])
+
+    def test_only_uniform_positions_in_a_painted_full_output_are_deferred(self):
+        import rehearse_update_run as run
+
+        observation = {"window": {"app_id": "dev.cagents.Cagents", "size": [1280, 800]},
+                       "output": {"scale": 1, "width": 1280, "height": 800},
+                       "painted": True, "frame": "fixture.png"}
+        image = Mock(size=(1280, 800), width=1280, height=800, mode="RGB")
+        image.crop.return_value.getextrema.side_effect = [
+            ((22, 22), (23, 24), (25, 25)), ((22, 22), (23, 23), (25, 25)),
+        ]
+        image_module = SimpleNamespace(open=lambda path: nullcontext(image))
+        with patch.dict(sys.modules, {"PIL": SimpleNamespace(Image=image_module)}):
+            blank = run.Rehearsal.blank_header_positions
+            self.assertEqual(blank(observation, 21, (1160, 1136)), {1136})
+            self.assertEqual(blank(observation | {"painted": False}, 21, (1160,)), set())
+            self.assertEqual(blank(observation | {"output": observation["output"] | {"scale": 2}},
+                                   21, (1160,)), set())
+            self.assertEqual(blank(observation | {"window": observation["window"] | {"size": [900, 650]}},
+                                   21, (1160,)), set())
 
     def test_a_notices_popover_that_does_not_open_is_an_unknown_outcome(self):
         import rehearse_update_run as run
@@ -1802,6 +1922,19 @@ class CandidateNamespace(unittest.TestCase):
 
 
 class NativeLockWaiter(unittest.TestCase):
+    def test_queued_admission_records_only_the_wait_for_the_slot(self):
+        import rehearse_update_run as run
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / '.rehearse-update').write_text(f'{root}\n')
+            (root / 'desktop').mkdir()
+            output = io.StringIO()
+            with patch.object(run.native_slots, 'acquire', return_value=1), \
+                    patch.object(run.time, 'monotonic', side_effect=[100.25, 102.5]), redirect_stdout(output):
+                self.assertEqual(run.wait_native_lock(root, [4, 5], os.getppid(), queue=3), 0)
+            self.assertEqual(output.getvalue(), '1\n')
+            self.assertEqual((root / 'desktop/slot-wait-seconds').read_text(), '2.250\n')
+
     def waiting_child(self, peer):
         deadline=time.monotonic()+HANG_GUARD
         while time.monotonic()<deadline:
@@ -3085,7 +3218,7 @@ else:sys.exit(2)
                 pass
             peer.communicate(timeout=HANG_GUARD)
 
-    def test_drive_and_display_query_only_receive_allowlisted_environment(self):
+    def test_drive_and_app_receive_only_their_private_environments(self):
         self.assertEqual(self.call("init").returncode, 0)
         desktop = self.root / "desktop"
         (desktop / "home").mkdir(parents=True)
@@ -3095,30 +3228,35 @@ else:sys.exit(2)
                                      "DBUS_SESSION_BUS_ADDRESS=unix:path=/fixture\n"
                                      f"XDG_RUNTIME_DIR={desktop}/rt\n"
                                      "PRIVATE_SECRET=must-not-pass\n")
+        (desktop / "app-env").write_text("WAYLAND_DISPLAY='nested-wayland'\n"
+                                         f"NIRI_SOCKET='{desktop}/rt/niri.sock'\n"
+                                         "HOME=/real-home\nPATH=/real-bin\nCODEX_HOME=/real-provider\n"
+                                         "/unexpected-command\n")
         tools = self.root / "caller-tools"
         tools.mkdir()
         harness = tools / "niri-harness"
-        harness.write_text("#!/usr/bin/python3\nimport json,os,sys,pathlib\n"
-                           "value=json.dumps(dict(os.environ))\n"
-                           "if sys.argv[-1:]==['env']:\n"
-                           " pathlib.Path(os.environ['HOME'],'seen.json').write_text(value)\n"
-                           " print(\"export WAYLAND_DISPLAY='fixture-wayland'\")\n"
-                           "else: print(value)\n")
+        harness.write_text("#!/usr/bin/python3\nimport json,os\nprint(json.dumps(dict(os.environ)))\n")
         harness.chmod(0o755)
         caller = {**os.environ, "PATH": str(tools)+":"+os.environ["PATH"],
                   "PRIVATE_SECRET": "caller-secret", "CODEX_HOME": "/real-provider"}
         result = self.call("drive", "observe", env=caller)
         self.assertEqual(result.returncode, 0, result.stderr)
-        environments = [json.loads(result.stdout)]
-        result = self.call("app", "/usr/bin/true", env=caller)
+        environment = json.loads(result.stdout)
+        result = self.call("app", "/usr/bin/python3", "-c", "import json,os; print(json.dumps(dict(os.environ)))",
+                           env=caller)
         self.assertEqual(result.returncode, 0, result.stderr)
-        environments.append(json.loads((desktop / "home/seen.json").read_text()))
-        for environment in environments:
-            self.assertEqual(set(environment) - {"LC_CTYPE"},
-                             {"HOME", "PATH", "LANG", "TERM", "WAYLAND_DISPLAY",
-                              "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"})
-            self.assertEqual(environment["HOME"], str(desktop / "home"))
-            self.assertEqual(environment["PATH"], str(desktop / "tools")+":/usr/local/bin:/usr/bin:/bin")
+        app = json.loads(result.stdout)
+        self.assertEqual(app["WAYLAND_DISPLAY"], str(desktop / "rt/nested-wayland"))
+        self.assertEqual(app["NIRI_SOCKET"], str(desktop / "rt/niri.sock"))
+        self.assertEqual(app["HOME"], str(self.root / "home"))
+        self.assertEqual(app["CODEX_HOME"], str(self.root / "home/.codex"))
+        self.assertTrue(app["PATH"].startswith(str(self.root / "bin")+":"))
+        self.assertNotIn("PRIVATE_SECRET", app)
+        self.assertEqual(set(environment) - {"LC_CTYPE"},
+                         {"HOME", "PATH", "LANG", "TERM", "WAYLAND_DISPLAY",
+                          "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"})
+        self.assertEqual(environment["HOME"], str(desktop / "home"))
+        self.assertEqual(environment["PATH"], str(desktop / "tools")+":/usr/local/bin:/usr/bin:/bin")
 
 
 class RefusalIdentity(unittest.TestCase):

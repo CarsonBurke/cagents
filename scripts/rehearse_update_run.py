@@ -50,6 +50,7 @@ def wait_native_lock(root, descriptors, parent_pid, queue=None):
     try:
         for signum in (signal.SIGTERM,signal.SIGINT,signal.SIGHUP):
             previous[signum]=signal.signal(signum,interrupted)
+        started = time.monotonic()
         try:
             index=native_slots.acquire(queue,descriptors,None,cancelled)
         except native_slots.Cancelled:
@@ -57,6 +58,7 @@ def wait_native_lock(root, descriptors, parent_pid, queue=None):
         if stop.exists():
             return 75
         if queue is not None:
+            (root/'desktop/slot-wait-seconds').write_text(f'{time.monotonic()-started:.3f}\n')
             print(index)
         return 0
     finally:
@@ -64,6 +66,7 @@ def wait_native_lock(root, descriptors, parent_pid, queue=None):
             signal.signal(signum,handler)
 
 import native_slots
+from rehearse_update_driver import UNSUPPORTED, frame_key
 import rehearse_update_records as records
 
 
@@ -860,6 +863,7 @@ class Rehearsal:
         self.errors = []
         self.notes = []
         self.shown_updated = []
+        self.fast_native = True
 
     def require_fixture_state(self):
         require_fixture_home('HOME', self.root/'home')
@@ -867,6 +871,43 @@ class Rehearsal:
         require_fixture_home('CODEX_HOME', self.root/'home/.codex')
 
     def call(self, *args, timeout=90, check=True):
+        if self.fast_native and args == ('drive', '--json', 'observe'):
+            result = self.try_native_observation('observe', timeout=timeout)
+            if result is not None:
+                return 0, result[0]
+        if self.fast_native and args[:2] == ('drive', 'hover') and args[3:] == ('--settle', '0'):
+            result = self.try_native_observation('move', args[2], timeout=timeout)
+            if result is not None:
+                return 0, result[0]
+        return self.run_step(*args, timeout=timeout, check=check)
+
+    def try_native_observation(self, command, *arguments, timeout=30):
+        code, output = self.run_step('__native-observe', command, *arguments,
+                                     timeout=timeout, check=False)
+        if code == 0:
+            try:
+                payload = json.loads(output)
+                if command == 'observe':
+                    window = payload['window']
+                    if (isinstance(window, dict) and isinstance(window['id'], int)
+                            and isinstance(window['focused'], bool) and isinstance(payload['runs'], list)):
+                        return output, payload
+                elif command == 'move' and payload is True:
+                    return output, payload
+                elif command == 'header-hover':
+                    if payload is None:
+                        return output, payload
+                    key = payload['frame_key']
+                    if isinstance(key, str) and (key in arguments[3:] or isinstance(payload['runs'], list)):
+                        return output, payload
+            except (KeyError, TypeError, ValueError):
+                pass
+        self.fast_native = False
+        if code != UNSUPPORTED:
+            self.notes.append('the native observation helper failed; resumed command-line observations')
+        return None
+
+    def run_step(self, *args, timeout, check):
         start = time.monotonic()
         try:
             result = subprocess.run([self.shell, '--root', str(self.root), *map(str, args)],
@@ -1189,9 +1230,17 @@ class Rehearsal:
                 raise RuntimeError(f'observe selected the wrong window for {slot}')
             observed[slot] = evidence
             if shots:
-                self.call('shot', f'{shots}-{slot}', timeout=45)
+                self.save_observed_shot(f'{shots}-{slot}', evidence)
         Path(output).write_text(json.dumps(observed, indent=2, sort_keys=True)+'\n')
         return observed
+
+    def save_observed_shot(self, name, observation):
+        self.call('shot', name, '--frame', observation['frame'], timeout=45)
+
+    def park_pointer(self, *, check=True):
+        # The following observation has its own settle check. There is no
+        # tooltip to read at this position.
+        self.call('drive', 'hover', '850,750', '--settle', '0', timeout=30, check=check)
 
     def observe_window(self, window):
         """Focuses WINDOW and observes its text, or None if another was observed."""
@@ -1238,7 +1287,7 @@ class Rehearsal:
                 or data.get('running') is not True or data.get('daemon_version') != version):
             raise RuntimeError(f'bundled Ceditor did not leave the matched {version} daemon serving')
 
-        self.call('shot', 'after-ceditor', timeout=45)
+        self.save_observed_shot('after-ceditor', observation)
         evidence = {'version': version, 'cli_executable': str(cli), 'ceditor_executable': str(editor),
                     'daemon_executable': str(daemon), 'daemon_identity': owner, 'window': observation}
         output = root/'records/after/bundled-ceditor.json'
@@ -1248,34 +1297,76 @@ class Rehearsal:
     HEADER = {'row': 21, 'step': 24, 'span': 420, 'right': 120}
 
     @staticmethod
-    def frame_pixels(path):
+    def image_key(path):
         if not isinstance(path, str) or not path:
             return None
         try:
             from PIL import Image
             with Image.open(path) as image:
-                return image.size, image.convert('RGB').tobytes()
+                return frame_key(image)
         except (ImportError, OSError, TypeError):
             return None
 
-    def ocr_frame(self, observation):
+    def ocr_frame_key(self, observation):
         # An accessibility observation can change even when pixels don't.
         if observation.get('source') == 'ocr':
-            return self.frame_pixels(observation.get('frame'))
+            return observation.get('frame_key') or self.image_key(observation.get('frame'))
         return None
 
-    def header_observations(self, window, observation, row, step, span, right):
-        """Move over every header position, reusing OCR for identical frames."""
+    def header_positions(self, observation, step, span, right):
         width = observation['window']['size'][0]
-        pixels = self.ocr_frame(observation)
-        for x in range(width-right, max(width-right-span, 0), -step):
+        return range(width-right, max(width-right-span, 0), -step)
+
+    @staticmethod
+    def blank_header_positions(observation, row, positions):
+        """Find positions with no painted control in a full-size Cagents header."""
+        window, output = observation['window'], observation.get('output', {})
+        if (window.get('app_id') != 'dev.cagents.Cagents' or observation.get('painted') is not True
+                or output.get('scale') != 1 or window.get('size') != [output.get('width'), output.get('height')]):
+            return set()
+        try:
+            from PIL import Image
+            with Image.open(observation['frame']) as image:
+                if image.mode != 'RGB' or image.size != tuple(window['size']):
+                    return set()
+                # The settled update and notices controls always paint a
+                # centered icon in a 30 px target (ui_controls::IconButton).
+                # A uniform rectangle covering that target and its neighbors
+                # cannot contain either control. Other layouts use the scan.
+                return {x for x in positions if 32 <= x < image.width-32
+                        and 15 <= row < image.height-15
+                        and all(low == high for low, high in
+                                image.crop((x-32, row-15, x+33, row+16)).getextrema())}
+        except (ImportError, KeyError, OSError, TypeError):
+            return set()
+
+    def header_observations(self, window, observation, row, positions):
+        """Move over every header position, reusing OCR for identical frames."""
+        previous = self.ocr_frame_key(observation)
+        known = {previous: observation} if previous is not None else {}
+        for x in positions:
+            if previous is not None and self.fast_native:
+                result = self.try_native_observation('header-hover', window['id'], x, row, *known)
+                if result is not None:
+                    _, captured = result
+                    if captured is None:
+                        yield x, None
+                        return
+                    observation = known.get(captured['frame_key'], captured)
+                    previous = self.ocr_frame_key(observation)
+                    if previous is not None:
+                        known[previous] = observation
+                    else:
+                        known.clear()
+                    yield x, observation
+                    continue
             self.call('drive', 'hover', f'{x},{row}', timeout=30)
-            if pixels is not None:
+            if previous is not None:
                 frame = self.observe_focused_window(window, with_text=False)
                 if frame is None:
                     yield x, None
                     return
-                if self.frame_pixels(frame.get('frame')) == pixels:
+                if self.image_key(frame.get('frame')) == previous:
                     yield x, observation
                     continue
             observation = self.observe_focused_window(window)
@@ -1284,8 +1375,34 @@ class Rehearsal:
                 return
             # Opening a notices popover can overwrite the driver's frame
             # before the caller requests the next header position.
-            pixels = self.ocr_frame(observation)
+            previous = self.ocr_frame_key(observation)
+            if previous is not None:
+                known[previous] = observation
             yield x, observation
+
+    def settled_header_observations(self, window, observation, row, positions):
+        # A missing accessibility tree is normal for older installed builds.
+        # Where one answers, keep observing it at every position.
+        deferred = (self.blank_header_positions(observation, row, positions)
+                    if observation.get('source') == 'ocr' else set())
+        if len(deferred) == len(positions):
+            # A real header also paints its other toolbar controls.
+            deferred.clear()
+        yield from self.header_observations(window, observation, row, (x for x in positions if x not in deferred))
+        if not deferred:
+            return
+        self.park_pointer()
+        final = self.observe_focused_window(window, with_text=False)
+        if final is None:
+            yield None, None
+        elif self.blank_header_positions(final, row, deferred) != deferred:
+            # A control may have appeared or moved during the scan. Read
+            # all deferred positions whenever that part of the header changed.
+            observation = self.observe_focused_window(window)
+            if observation is None:
+                yield None, None
+                return
+            yield from self.header_observations(window, observation, row, (x for x in positions if x in deferred))
 
     def header_offers_update(self, version):
         """Before an in-app update, finds the main window's update control by
@@ -1294,20 +1411,22 @@ class Rehearsal:
         window = self.mapped()['main']
         observation = self.observe_window(window)
         if observation is not None:
-            for _, observation in self.header_observations(window, observation, **self.HEADER):
+            row = self.HEADER['row']
+            positions = self.header_positions(observation, self.HEADER['step'], self.HEADER['span'], self.HEADER['right'])
+            for _, observation in self.header_observations(window, observation, row, positions):
                 if observation is None:
                     break
                 words = ' '.join(run.get('text','') for run in observation.get('runs',[]))
                 if visible_phrase(words, 'Update to') and version in words:
-                    self.call('drive', 'hover', '850,750', timeout=30, check=False)
+                    self.park_pointer(check=False)
                     return words
-        self.call('drive', 'hover', '850,750', timeout=30, check=False)
+        self.park_pointer(check=False)
         self.errors.append(f'the header scan found no control offering {version} before the update, '
                            'so finding no failure there afterwards would prove nothing')
         return None
 
     def inspect_header(self, slot, window, *, row=HEADER['row'], step=HEADER['step'], span=HEADER['span'],
-                       right=HEADER['right'], shot='after-update-header', any_error=True):
+                       right=HEADER['right'], shot='after-update-header', any_error=True, painted_icons=False):
         """Hovers each place a control can sit in WINDOW's header, right to
         left from just before the window controls, and reads what it says.
 
@@ -1321,7 +1440,9 @@ class Rehearsal:
             return evidence
         evidence['observed'] = True
         seen = set()
-        for x, observation in self.header_observations(window, observation, row, step, span, right):
+        positions = self.header_positions(observation, step, span, right)
+        scan = self.settled_header_observations if painted_icons else self.header_observations
+        for x, observation in scan(window, observation, row, positions):
             if observation is None:
                 evidence['observed'] = False
                 break
@@ -1332,14 +1453,14 @@ class Rehearsal:
             seen.add(problem)
             control = {'x': x, 'problem': problem, 'words': words}
             if problem.startswith('Application'):
-                self.call('drive', 'click', f'{x},{row}', timeout=30)
+                self.call('drive', 'click', f'{x},{row}', '--settle', '0', timeout=30)
                 # Away from the control, its tooltip goes and only an open
                 # popover still shows the heading; it must open and then close.
-                self.call('drive', 'hover', '850,750', timeout=30)
+                self.park_pointer()
                 opened = self.observe_window(window)
                 popover = ' '.join(run.get('text','') for run in (opened or {}).get('runs',[]))
                 control['popover'] = popover
-                self.call('drive', 'key', 'Escape', timeout=30)
+                self.call('drive', 'key', 'Escape', '--settle', '0', timeout=30)
                 closed = self.observe_window(window)
                 after = ' '.join(run.get('text','') for run in (closed or {}).get('runs',[]))
                 if (opened is None or closed is None or not visible_phrase(popover, 'Application notices')
@@ -1350,7 +1471,7 @@ class Rehearsal:
                 evidence['updated'] = evidence['updated'] or bool(shown_update_outcome(
                     {slot: {'runs': [{'text': popover}]}}, self.update_version)[1])
             evidence['controls'].append(control)
-        self.call('drive', 'hover', '850,750', timeout=30, check=False)
+        self.park_pointer(check=False)
         self.call('shot', f'{shot}-{slot}', timeout=45, check=False)
         return evidence
 
@@ -1421,10 +1542,16 @@ class Rehearsal:
         if not failed:
             # Neither the update control's label nor the notices are on the
             # screen until hovered or opened, so read each header control.
+            # These released builds bundle both centered glyphs. Leave older
+            # theme-dependent icons and incomplete updates to the full scan.
+            version_match = re.fullmatch(r'0\.2\.(\d+)(?:[+-][\w.+-]+)?', version)
+            painted_icons = (version_match is not None and int(version_match[1]) >= 3
+                             and not update_completed(self.root, version))
             for slot, window in sorted(self.mapped().items()):
                 if slot == 'ceditor':
                     continue
-                headers[slot] = self.inspect_header(slot, window, shot=f'after-{name}-header', any_error=any_error)
+                headers[slot] = self.inspect_header(slot, window, shot=f'after-{name}-header', any_error=any_error,
+                                                    painted_icons=painted_icons)
                 problem = next((row for row in headers[slot]['controls'] if row['problem']), None)
                 if problem:
                     failed[slot] = problem['problem']
@@ -1543,9 +1670,9 @@ class Rehearsal:
                 if navigation['window']['id'] != window['id']:
                     raise RuntimeError(f'chat navigation selected the wrong window for {slot}')
                 reference = sidebar_channel_ref(navigation,title)
-                self.call('drive','click','--stale-ok',reference,timeout=30)
+                self.call('drive','click','--stale-ok',reference,'--settle','0',timeout=30)
                 # Keep hover labels away from subsequent navigation and shots.
-                self.call('drive','hover','850,750',timeout=30)
+                self.park_pointer()
                 required_thread = None
                 if side != 'before':
                     previous = next(view for view in originals
@@ -1586,13 +1713,15 @@ class Rehearsal:
                         or (projection is not None and status['data']['agent'] != actual_agent)
                         or selected_chat(self.root,slot,original['id'],channel_id,expected,required_thread) is None):
                     raise RuntimeError('seeded chat ownership or thread changed during native capture')
-                _, observed = self.call('drive','--json','observe',timeout=30)
+                # The store proves the exact selection. Retain the painted
+                # window itself as evidence without recognizing its text again.
+                _, observed = self.call('drive','--json','observe','--no-text',timeout=30)
                 observation = json.loads(observed)
                 if (observation['window']['id'] != window['id'] or not observation.get('painted')
                         or observation['window'].get('focused') is False):
                     raise RuntimeError(f'chat observation selected the wrong window for {slot}')
                 shot = f'{side}-{provider}-{slot}'
-                self.call('shot',shot,timeout=45)
+                self.save_observed_shot(shot, observation)
                 evidence.append({'provider':provider,'slot':slot,'agent':original['id'],
                                  'selection':selected,'navigation_label':title,
                                  'observation':observation,'shot':f'shots/{shot}.webp'})
@@ -1651,8 +1780,8 @@ class Rehearsal:
             observation = json.loads(text)
             if observation['window']['id'] != window['id']:
                 raise RuntimeError('console navigation selected another window')
-            self.call('drive','click','--stale-ok',sidebar_channel_ref(observation,title),timeout=30)
-            self.call('drive','hover','850,750',timeout=30)
+            self.call('drive','click','--stale-ok',sidebar_channel_ref(observation,title),'--settle','0',timeout=30)
+            self.park_pointer()
             data = self.root/'home/.local/share/cagents'
             database = data/'sessions.sqlite3' if slot=='main' else data/'windows'/slot/'sessions.sqlite3'
             deadline = time.monotonic()+15
@@ -1677,13 +1806,13 @@ class Rehearsal:
                 time.sleep(.1)
             if not selected:
                 raise RuntimeError(f'{slot} did not select the original console pane')
-            _, text = self.call('drive','--json','observe',timeout=30)
+            _, text = self.call('drive','--json','observe','--no-text',timeout=30)
             observed = json.loads(text)
             if (observed['window']['id'] != window['id'] or not observed.get('painted')
                     or observed['window'].get('focused') is False):
                 raise RuntimeError('console capture did not show the focused native window')
             shot = f'{side}-console-{slot}'
-            self.call('shot',shot,timeout=45)
+            self.save_observed_shot(shot, observed)
             views.append({'slot':slot,'selection':selected,'observation':observed,
                           'shot':f'shots/{shot}.webp'})
         if len(views)!=2:
@@ -2487,9 +2616,16 @@ class Rehearsal:
             code, _ = self.call('stop',timeout=150,check=False)
             if code:
                 self.errors.append('cleanup failed; inspect private processes and native lock')
+            elapsed = time.monotonic()-start
+            admission = self.root/'desktop/slot-wait-seconds'
+            timings = [f'Total duration: {elapsed:.3f}s']
+            if admission.is_file():
+                waited = float(admission.read_text())
+                timings += [f'Native desktop admission: {waited:.3f}s',
+                            f'Duration excluding native desktop admission: {elapsed-waited:.3f}s']
             report = [f'Rehearsal: {self.root}',f'OLD: {args.old_version}',f'NEW: {args.new_version}',
                       f'Ceditor: {"bundled" if args.bundled_ceditor else args.ceditor or "disabled"}',
-                      f'Total duration: {time.monotonic()-start:.3f}s',
+                      *timings,
                       f'Outcome: {"FAIL" if self.errors else "PASS"}', '', 'Regressions / evidence gaps:',
                       *self.errors, '', 'Notes:', *self.notes, '', 'Steps (seconds, exit):']
             for step in self.steps:
