@@ -137,10 +137,11 @@ impl Capture {
         true
     }
 
-    pub(super) fn has_confirmed_text(&self) -> bool {
-        self.entries.iter().any(|entry| {
-            entry.details.exited_source.is_some() && !entry.details.queued_text.is_empty()
-        })
+    /// An exact empty queue also replaces the earlier optimistic capture.
+    pub(super) fn has_confirmed_exit(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.details.exited_source.is_some())
     }
 
     pub(super) fn save(&self, state: &Path, job: &str) -> Result<(), UpdateError> {
