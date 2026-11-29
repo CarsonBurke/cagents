@@ -128,6 +128,8 @@ EXTERNAL_GUARDED = {
     "resumed-helper-scene.sh": "NewWriterContracts",
     "step-failures-scene.sh": "NewWriterContracts",
     "work-board-scene.sh": "NewWriterContracts",
+    "website-scene.py": "NewWriterContracts",
+    "website-scene.sh": "NewWriterContracts",
 }
 
 OUTSIDE_GUARDED = {
@@ -1221,6 +1223,17 @@ class NewWriterContracts(Home):
                 self.assert_untouched([sys.executable, "-I", str(FIXTURES / script), *args],
                                       "CAGENTS_EVIDENCE_FIXTURE", self.home)
 
+    def test_website_scene_steps_refuse_an_unmarked_fixture(self):
+        scene = str(FIXTURES / "website-scene.py")
+        for arguments, variable, path in (
+            (["homes", str(self.home)], "HOME", self.home / "home"),
+            (["regression-turn", str(self.home), str(self.home / "project")],
+             "CODEX_HOME", self.home / "home/.codex"),
+            (["board", str(self.home)], "fixture project", self.home / "projects/acme-api"),
+        ):
+            with self.subTest(step=arguments[0]):
+                self.assert_untouched([sys.executable, "-I", scene, *arguments], variable, path)
+
     def test_history_writers_check_the_resolved_transcript_path(self):
         self.marked()
         config = self.home / "home/.claude"
@@ -1240,6 +1253,7 @@ class NewWriterContracts(Home):
             ("resumed-helper", [], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
             ("step-failures", ["theme", "dark"], "HOME", self.home / "home"),
             ("work-board", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude/fixture-frames.jsonl"),
+            ("website", ["live"], "CLAUDE_CONFIG_DIR", self.home / "home/.claude"),
         ):
             with self.subTest(script=script):
                 self.assert_untouched(["bash", str(FIXTURES / f"{script}-scene.sh"), *args], variable, path)

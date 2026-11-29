@@ -17,6 +17,7 @@ person.
 | GitHub availability, project avatars or a worktree's pull request in the sidebar, offline | The fixture's forge, [`tests/fixtures/fixture-gh.sh`](#an-offline-github), switched on by `home/.config/fixture-forge` |
 | A saved Claude conversation damaged by a crash and a huge tool output, to resume | [`tests/fixtures/claude-damaged-history.py`](../tests/fixtures/claude-damaged-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; it writes the transcript under the fixture HOME's `.claude` |
 | A chat whose inspector lists the pull requests and worktrees it worked on | [`tests/fixtures/conversation-work.py`](#conversation-work), run through `scripts/native-evidence env python3 ...` before starting a Claude chat, or an Antigravity or Muse chat prompted with `work` |
+| The website's screenshots, in both themes from one state | [The website scene](#the-website-scene) |
 | A Work board of fourteen GitHub projects, optionally with the account's GraphQL quota spent | [`tests/fixtures/work-board-projects.py`](#many-projects-on-the-work-board), run through `scripts/native-evidence env python3 ...` |
 | A pull request review read from cache while GitHub is unavailable, with a restored draft line comment | [`tests/fixtures/offline-review-cache.py`](#an-offline-cached-review), run through `scripts/native-evidence env python3 ...` once the app has started |
 | A fresh pull request review, with different casing in the Git remote and the forge | [The live review fixture](#a-fresh-review-from-the-offline-forge) |
@@ -246,6 +247,66 @@ authority refusal still applies before fixture setup. This fixture tests a
 rejected synthetic caller, not the permissions of a valid hosted session.
 It uses the same offline providers and isolated provider homes as other
 native-evidence scenes.
+
+## The website scene
+
+The screenshots on the website come from
+[`tests/fixtures/website-scene.sh`](../tests/fixtures/website-scene.sh), which
+builds on the sidebar seed. It gives acme-api a channel, **Fix the token
+refresh race**, where a Claude Code chat fixes the race and a Codex chat adds
+its regression test. It also adds a chat on a second Claude Code account in the
+feat-webhook-retries worktree, whose uncommitted `src/api.rs` and `notes.md`
+are the review's and the editor's subject. Every Claude Code and Codex login
+is invented, and their usage and reset times are in
+[`tests/fixtures/website-scene.py`](../tests/fixtures/website-scene.py). Its
+`board` step dates the other worktrees and seeds their pull requests on the
+[offline forge](#an-offline-github), so the Work board has cards in Active,
+In progress, In review and Stale.
+
+```sh
+export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/website
+scripts/native-evidence build after .
+tests/fixtures/website-scene.sh prepare
+scripts/native-evidence start after --width 3200 --height 2000 --acp --codex tool-rows
+scripts/native-evidence nested niri msg output winit scale 2
+tests/fixtures/website-scene.sh live
+```
+
+Each image is a crop of the 3200×2000 window, given below as
+width×height+left+top in its pixels:
+
+| Image | What the window shows | Crop |
+| --- | --- | --- |
+| `workspace` | The channel, both chats side by side | 3196x1860+2+88 |
+| `workspace-mobile` | The channel, after `scripts/native-evidence nested niri msg action set-column-width 534` narrows the window | 1068x1100+0+100 |
+| `accounts` | The Accounts page in the right half | 1328x1610+1858+100 |
+| `agents` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1250x1060+528+100 |
+| `agents-terminal` | The same chat switched to its terminal | 1240x800+528+140 |
+| `review` | The work account's chat, with source control and the diff of `src/api.rs` beside it | 2310x1216+886+88 |
+| `editor` | The same chat, with `src/api.rs` open in the editor | 2400x1263+528+88 |
+| `worktrees` | The Work board filling the window | 2668x1404+528+88 |
+
+Take both themes of a scene in the same session, one shot straight after the
+other, and move the pointer off every control first, so neither frame has a
+hover the other lacks. To change theme, close the window, set `app_theme` in
+the fixture's `config/cagents-development/settings.toml`, and run
+`scripts/native-evidence relaunch`: the window comes back with the same panes.
+Check that it did, since a relaunch can also open the selected sidebar item
+beside them. The resumed terminal can't come back that way, because a relaunch
+can't confirm its saved session, so switch **App theme** in Settings for that
+scene instead. A few things only settle after a step of their own:
+
+- The accounts linked by `live` appear after the first relaunch.
+- Reset times count down, so press each account's refresh button just before
+  each accounts shot.
+- Take the Work board in a session of its own, running
+  `tests/fixtures/website-scene.sh board` instead of `live`. Without the chats,
+  no card's age is counted in minutes, so it reads the same in both frames.
+  Capture within about 20 minutes: acme-api's feat-webhook-retries then turns
+  three hours old and leaves Active. Open the board from the title bar's Work
+  button, wait for the pull requests to load, focus the board and press
+  <kbd>Alt</kbd>+<kbd>W</kbd> until it fills the window, so all five lanes
+  show.
 
 ## Many projects on the Work board
 
