@@ -764,7 +764,7 @@ def shared_chat_descriptor(root, card_id, channel_id):
     return None
 
 
-def selected_chat(root, slot, card_id, channel_id, expected, required_thread=None):
+def selected_chat(root, slot, card_id, channel_id, expected, required_thread=None, *, source_version=None):
     """Read the exact saved selection; visible labels grant no identity."""
     database = window_store(root, slot)
     with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=1)) as connection:
@@ -785,11 +785,14 @@ def selected_chat(root, slot, card_id, channel_id, expected, required_thread=Non
         proof = expected.get('proof')
         thread = launch.get('session_id')
         thread_source = database.name
-        # The published Codex view can cache the descriptor from before the
-        # provider named its thread. Require the independently saved shared
-        # descriptor to match agent status before filling that one field.
+        # The published 0.2.4 Codex view can cache its descriptor before the
+        # provider names the thread. Bind the missing field to the saved shared
+        # pane only when that pane independently agrees with daemon status.
         expected_thread = expected['launch'].get('session_id')
-        if thread is None and launch.get('provider')=='Codex' and expected_thread:
+        codex = expected['launch'].get('provider') == 'Codex'
+        if required_thread is not None and codex and expected_thread != required_thread:
+            return None
+        if source_version == '0.2.4' and thread is None and codex and expected_thread:
             shared = shared_chat_descriptor(root,card_id,channel_id)
             if shared and records.as_printed(shared,expected)==expected:
                 thread = launch['session_id'] = expected_thread
@@ -812,6 +815,29 @@ def selected_chat(root, slot, card_id, channel_id, expected, required_thread=Non
             return None
         return {'database':str(database), 'workspace':row[0], 'card':card_id,
                 'channel':channel_id, 'session':descriptor, 'thread_source':thread_source}
+
+
+def verify_codex_resume(before, after, source, restored):
+    """Require provider acknowledgement of the exact thread after the update starts."""
+    thread = source['launch']['session_id']
+    socket = restored['owned_codex_listener']['socket']
+    fixture = str(Path(after['root'])/'libexec/codex/rehearsal-codex.py')
+    listeners = [row['pid'] for row in after['processes'] if fixture in row['argv']
+                 and f'unix://{socket}' in row['argv'] and row['state'] not in ('Z','X')]
+    if len(listeners) != 1:
+        raise RuntimeError('the restored Codex chat has no uniquely identified provider listener')
+    previous = before['fixture_events']
+    observed = after['fixture_events']
+    if observed[:len(previous)] != previous:
+        raise RuntimeError('Codex provider evidence was replaced or truncated')
+    started = after['target']['started']
+    requests = [row for row in observed[len(previous):] if row.get('event') == 'request'
+                and row.get('pid') == listeners[0] and row.get('socket') == socket and row['time'] >= started]
+    if any(row['method'] == 'thread/start' for row in requests):
+        raise RuntimeError('the update started a new Codex thread for the seeded chat')
+    if not any(row['method'] == 'thread/resume' and row.get('thread_id') == thread
+               and row.get('parent') is True and row.get('errors') == [] for row in requests):
+        raise RuntimeError(f'the provider did not confirm resuming the original Codex thread {thread}')
 
 
 def refusal_preserved_processes(records):
@@ -1685,7 +1711,7 @@ class Rehearsal:
                     raise RuntimeError(f'channel navigation lost focus for {slot}')
         return False
 
-    def capture_chats(self, side, *, baseline='before'):
+    def capture_chats(self, side, *, baseline='before', source_version=None):
         """Exercise the seeded chats themselves, preserving UUID-bound evidence."""
         seeds = json.loads((self.root/'seeds.json').read_text())['items']
         targets = [item for item in seeds if item['state'] in ('named-chat','codex-chat')]
@@ -1722,16 +1748,19 @@ class Rehearsal:
                 if not self.focus_seeded_card(slot,window,title,original['id'],channel_id):
                     self.call('shot',f'{side}-{provider}-{slot}-selection-failed',timeout=45,check=False)
                     raise RuntimeError(f'{slot} did not focus exact seeded {provider} card {original["id"]}')
-                required_thread = None
+                previous = None
                 if side != 'before':
                     previous = next(view for view in originals
                                     if view['agent']==original['id'] and view['slot']==slot)
-                    required_thread = previous['selection']['session']['launch']['session_id']
+                original_session = previous['selection']['session'] if previous else None
+                required_thread = original_session['launch']['session_id'] if original_session else None
                 _, status = self.cli('--no-start','agent','status',original['id'])
                 actual_agent = status['data']['agent']
                 actual = status['data']['agent']['session']['Chat']
                 if actual['id'] != chat['id'] or actual['launch']['provider'] != chat['launch']['provider']:
                     raise RuntimeError('opening a seeded chat allocated a different session')
+                if original_session and actual['id'] != original_session['id']:
+                    raise RuntimeError('the restored card changed its original chat session')
                 expected = actual
                 projection = None
                 if snapshots:
@@ -1743,7 +1772,8 @@ class Rehearsal:
                 selected = None
                 while time.monotonic()<deadline:
                     try:
-                        selected = selected_chat(self.root,slot,original['id'],channel_id,expected,required_thread)
+                        selected = selected_chat(self.root,slot,original['id'],channel_id,expected,required_thread,
+                                                 source_version=source_version)
                     except (sqlite3.Error, OSError):
                         selected = None
                     if selected:
@@ -1759,8 +1789,11 @@ class Rehearsal:
                 _, status = self.cli('--no-start','agent','status',original['id'])
                 settled = status['data']['agent']['session']['Chat']
                 if (settled['id'] != actual['id'] or settled.get('proof') != actual.get('proof')
+                        or (provider == 'codex' and required_thread is not None and projection is None
+                            and settled['launch'].get('session_id') != required_thread)
                         or (projection is not None and status['data']['agent'] != actual_agent)
-                        or selected_chat(self.root,slot,original['id'],channel_id,expected,required_thread) is None):
+                        or selected_chat(self.root,slot,original['id'],channel_id,expected,required_thread,
+                                         source_version=source_version) is None):
                     raise RuntimeError('seeded chat ownership or thread changed during native capture')
                 # The store proves the exact selection. Retain the painted
                 # window itself as evidence without recognizing its text again.
@@ -2499,7 +2532,7 @@ class Rehearsal:
                 # the update's status while OLD's worker is still verifying.
                 self.call('launch','empty')
                 self.wait_windows(['main','second','empty'])
-            self.capture_chats('before')
+            baseline_chats = self.capture_chats('before',source_version=args.old_version)
             self.capture_console('before')
             code, _ = self.call('record','before',timeout=150,check=False)
             if code:
@@ -2611,11 +2644,24 @@ class Rehearsal:
             # The shared recovery verifier qualifies paused presentations before
             # inspecting them. Capture again afterwards to retain the final UI.
             self.call('record','after',timeout=150)
-            self.capture_chats('after')
+            source_version = args.old_version if args.fail_new_daemon or args.expect_refusal else None
+            restored_chats = self.capture_chats('after',source_version=source_version)
             self.capture_console('after')
             code, _ = self.call('record','after',timeout=150,check=False)
             if code:
                 self.errors.append('after record has evidence gaps')
+            if args.feed and args.old_version == '0.2.4' and source_version is None:
+                codex = next((view['selection']['session'] for view in baseline_chats
+                              if view['provider'] == 'codex'), None)
+                if codex is not None:
+                    before, after = (records.read_json(self.root/'records'/name/'snapshot.json')
+                                     for name in ('before','after'))
+                    paused, _ = records.verified_pauses(before, after)
+                    if codex['id'] not in paused:
+                        restored = next(view['selection']['session'] for view in restored_chats
+                                        if view['provider'] == 'codex')
+                        verify_codex_resume(before, after, codex, restored)
+                        self.notes.append(f'Codex provider resumed original thread {codex["launch"]["session_id"]}')
             if args.expect_console_refusal:
                 self.errors.extend(refusal_preserved_processes(self.root/'records'))
             if args.expect_refusal:

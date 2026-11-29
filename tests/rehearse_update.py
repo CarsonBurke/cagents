@@ -1383,7 +1383,7 @@ class ChatViews(unittest.TestCase):
                 db.commit()
                 self.assertIsNone(scenario.selected_chat(root,'main','exact-card','exact-channel',descriptor))
 
-    def test_codex_projection_can_use_the_exact_thread_from_the_shared_pane(self):
+    def test_only_024_source_can_use_the_exact_codex_thread_from_the_shared_pane(self):
         scenario = self.module()
         with tempfile.TemporaryDirectory(prefix='ru-shared-thread-',dir='/var/tmp') as directory:
             root = Path(directory)
@@ -1401,8 +1401,9 @@ class ChatViews(unittest.TestCase):
                            ('agent','workspace','chat',json.dumps(local_chat),'"open"'))
                 db.execute('INSERT INTO metadata VALUES (?,?)',
                            ('workspace:workspace:navigation:active_thread','"channel"'))
-            def selected(required_thread=None):
-                return scenario.selected_chat(root,'main','agent','channel',expected,required_thread)
+            def selected(required_thread=None, *, source_version='0.2.4', agent=expected):
+                return scenario.selected_chat(root,'main','agent','channel',agent,required_thread,
+                                              source_version=source_version)
             self.assertIsNone(selected())
             shared = local.with_name('workspace-model.sqlite3')
             with closing(sqlite3.connect(shared)) as db, db:
@@ -1414,10 +1415,51 @@ class ChatViews(unittest.TestCase):
             self.assertEqual(selected('known-thread')['session'],expected)
             self.assertEqual(selected()['thread_source'],'workspace-model.sqlite3')
             self.assertIsNone(selected('different-thread'))
-            with closing(sqlite3.connect(shared)) as db, db:
-                db.execute('UPDATE panes SET descriptor=?',
-                           (json.dumps({'kind':'chat',**expected,'proof':{**expected['proof'],'boot_id':'other'}}),))
-            self.assertIsNone(selected())
+            for source_version in (None, '0.2.3', '0.2.6'):
+                with self.subTest(source_version=source_version):
+                    self.assertIsNone(selected('known-thread', source_version=source_version))
+            with closing(sqlite3.connect(local)) as db:
+                # The shared pane cannot repair a foreign local chat or proof.
+                for foreign in ({**local_chat,'id':'other'},
+                                {**local_chat,'proof':{**expected['proof'],'boot_id':'other'}},
+                                {**local_chat,'launch':{**local_chat['launch'],'provider':'Claude'}}):
+                    with db:
+                        db.execute('UPDATE cards SET content_json=?', (json.dumps(foreign),))
+                    self.assertIsNone(selected('known-thread'))
+                with db:
+                    db.execute('UPDATE cards SET content_json=?', (json.dumps(local_chat),))
+                with closing(sqlite3.connect(shared)) as db_shared, db_shared:
+                    db_shared.execute('UPDATE panes SET descriptor=?',
+                                      (json.dumps({'kind':'chat',**expected,'proof':{**expected['proof'],'boot_id':'other'}}),))
+                self.assertIsNone(selected())
+                # The restored view and agent must both name the old thread.
+                with db:
+                    db.execute('UPDATE cards SET content_json=?', (json.dumps(expected),))
+                self.assertEqual(selected('known-thread', source_version=None)['thread_source'],'sessions.sqlite3')
+                self.assertIsNone(selected('different-thread', source_version=None))
+                self.assertIsNone(selected('known-thread', source_version=None, agent=local_chat))
+
+    def test_codex_resume_requires_a_post_update_ack_for_the_original_parent_thread(self):
+        scenario = self.module()
+        source = {'launch':{'session_id':'original-thread'}}
+        restored = {'owned_codex_listener':{'socket':'/codex.sock'}}
+        ack = {'event':'request','method':'thread/resume','thread_id':'original-thread',
+               'socket':'/codex.sock','parent':True,'errors':[],'time':20,'pid':200}
+        before = {'fixture_events':[{**ack,'time':8,'pid':100}]}
+        after = {'root':'/private','target':{'started':10},'processes':[
+            {'pid':200,'state':'S','argv':['/private/libexec/codex/rehearsal-codex.py','unix:///codex.sock']}]}
+        def verify(*events):
+            observed = {**after,'fixture_events':before['fixture_events']+list(events)}
+            scenario.verify_codex_resume(before,observed,source,restored)
+        verify(ack)
+        for wrong in ({'time':9},{'pid':100},{'thread_id':'fresh-thread'},{'socket':'/other.sock'},
+                      {'parent':False},{'errors':[{'message':'thread not found'}]}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(RuntimeError,'did not confirm resuming'):
+                verify({**ack,**wrong})
+        with self.assertRaisesRegex(RuntimeError,'started a new Codex thread'):
+            verify(ack,{**ack,'method':'thread/start'})
+        with self.assertRaisesRegex(RuntimeError,'evidence was replaced or truncated'):
+            scenario.verify_codex_resume(before,{**after,'fixture_events':[ack]},source,restored)
 
     def test_capture_uses_seed_ids_and_labels_only_to_navigate(self):
         scenario = self.module()
@@ -1449,16 +1491,17 @@ class ChatViews(unittest.TestCase):
                     patch.object(rehearsal,'mapped',return_value={'main':window,'second':window}), \
                     patch.object(scenario,'focused_card_in_channel',return_value=True), \
                     patch.object(scenario,'selected_chat',return_value={'session':chat}) as selected:
-                evidence = rehearsal.capture_chats('before')
+                evidence = rehearsal.capture_chats('before',source_version='0.2.4')
             self.assertEqual(len(evidence),2)
             self.assertTrue(all(item['agent']=='seed-agent' for item in evidence))
             for selection_call in selected.call_args_list:
                 self.assertEqual(selection_call.args[2:4],('seed-agent','seed-channel'))
+                self.assertEqual(selection_call.kwargs,{'source_version':'0.2.4'})
             self.assertIn(('drive','click','--stale-ok','sidebar-row','--settle','0'),calls)
             self.assertIn(('shot','before-claude-main','--frame','/private/frame.png'),calls)
             self.assertFalse(any('spawn' in call for call in calls))
             chat['launch']['session_id'] = None
-            def conflicting_view(root,slot,*args):
+            def conflicting_view(root,slot,*args,**kwargs):
                 return {'session':{**chat,'launch':{**chat['launch'],'session_id':f'thread-{slot}'}}}
             with patch.object(rehearsal,'cli',side_effect=cli), \
                     patch.object(rehearsal,'call',side_effect=call), \
