@@ -21,6 +21,7 @@ use crate::{
     chat::{self, Session},
     model::{AgentId, BootId, ChannelId, TerminalId},
     terminal_ipc::{ClientRequest, ProtocolError, ServerResponse},
+    upgrade::floor,
 };
 use std::{
     collections::BTreeSet,
@@ -634,7 +635,7 @@ struct BootStart {
     provider: super::super::chat::BootProvider,
     /// A retained or paired start must confirm before the saved pane moves.
     recovery: Session,
-    paired: bool,
+    paired_source: Option<Session>,
 }
 
 /// Reopens `source`'s conversation as its pane would, and moves the pane
@@ -647,19 +648,42 @@ pub(super) fn reopen(
     let registry = registry(host)?;
     // An agent's record keeps the descriptor it launched; the window showing
     // it saves the conversation its provider confirmed into the pane.
-    let learned = if source.launch.session_id.is_none() {
+    let read_pane = || {
         registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .chat_pane_descriptor(source.id)?
-            .filter(|pane| {
-                pane.launch.session_id.is_some()
-                    && crate::agent_execution::same_chat_process(pane, source)
-            })
+            .chat_pane_descriptor(source.id)
+    };
+    let unnamed = source.launch.session_id.is_none();
+    let pane = if unnamed { read_pane()? } else { None };
+    let source = pane
+        .as_ref()
+        .filter(|pane| {
+            pane.launch.session_id.is_some()
+                && crate::agent_execution::same_chat_process(pane, source)
+        })
+        .unwrap_or(source);
+    // A paused history reader omits the terminal and has the reader's
+    // proof. The exact stopped source determines which processes to reopen.
+    let floor = floor::load().ok();
+    let original = floor_resume_source(host, floor.as_ref(), source)?;
+    let saved = original.unwrap_or(source);
+    // The registry may still hold the original pane or an issued alias.
+    // Use it for the pane update only if it names this same stopped source.
+    let pane_for_resume = if original.is_some() && !unnamed {
+        read_pane()?
     } else {
         None
     };
-    let source = learned.as_ref().unwrap_or(source);
+    let expected_pane = pane_for_resume
+        .as_ref()
+        .or(pane.as_ref())
+        .filter(|pane| {
+            original.is_some()
+                && (*pane == source
+                    || floor_resume_source(host, floor.as_ref(), pane) == Ok(original))
+        })
+        .unwrap_or(source);
     let earlier_boot = super::super::chat::from_earlier_boot(host, source);
     if basis == Basis::Boot && !earlier_boot {
         return Err(
@@ -681,17 +705,13 @@ pub(super) fn reopen(
             hosted.is_some_and(|record| !record.handle.is_read_only_history()),
         )
     };
-    let codex_pair = will_reopen_codex_terminal(source)?;
+    let codex_pair = will_reopen_codex_terminal(saved)?;
     if codex_pair && basis == Basis::Prompt {
         return Err(format!(
             "Run `cagents resume {}` to reopen the conversation and its terminal before sending a prompt",
             source.id
         ));
     }
-    // An update that stopped this conversation names the original it resumes.
-    let original = crate::upgrade::floor::load()
-        .ok()
-        .and_then(|ledger| ledger.resume_source(source).cloned());
     // A successor prepared but never started is prepared again, as its pane
     // does: that is what refuses while an earlier process may still write
     // its conversation.
@@ -700,15 +720,14 @@ pub(super) fn reopen(
         || original.is_some()
         || codex_pair;
     let mut start = if prepare {
-        let asked = original.unwrap_or_else(|| source.clone());
         let ServerResponse::ChatResumePrepared { session: prepared } =
             request(ClientRequest::ChatPrepareResume {
-                source: asked.clone(),
+                source: saved.clone(),
             })?
         else {
             return Err("The daemon answered the resume with something else".into());
         };
-        start_prepared(&asked, prepared)?
+        start_prepared(saved, prepared)?
     } else {
         if source.launch.session_id.is_none() {
             return Err(
@@ -754,12 +773,17 @@ pub(super) fn reopen(
                 .map_err(|error| error.message)?;
         let keeps_source = codex_pair || matches!(provider, Some(BootProvider::Confirming(_)));
         if !keeps_source {
-            save_pane(host, &registry, source, &session);
+            save_pane(host, &registry, expected_pane, &session);
         }
         let boot = provider.map(|provider| BootStart {
             provider,
-            recovery: if keeps_source { source } else { &session }.clone(),
-            paired: codex_pair,
+            recovery: if keeps_source {
+                expected_pane
+            } else {
+                &session
+            }
+            .clone(),
+            paired_source: codex_pair.then(|| saved.clone()),
         });
         return Ok(Reopened {
             session,
@@ -788,15 +812,62 @@ pub(super) fn reopen(
         return Err("The daemon answered the start with something else".into());
     };
     if codex_pair {
-        return finish_codex_pair(host, &registry, source, started);
+        return finish_codex_pair(host, &registry, expected_pane, started);
     }
-    save_pane(host, &registry, source, &started);
+    save_pane(host, &registry, expected_pane, &started);
     Ok(Reopened {
         session: started,
         note: None,
         starting: None,
         boot: None,
     })
+}
+
+/// A history projection omits ownership details that can distinguish two
+/// update epochs of the same chat. Recheck the mounted reader's exact origin
+/// against the durable floor before using such a projection to start work.
+fn floor_resume_source<'a>(
+    host: &SharedHost,
+    floor: Option<&'a floor::Ledger>,
+    source: &'a Session,
+) -> Result<Option<&'a Session>, String> {
+    let Some((floor, saved)) =
+        floor.and_then(|floor| floor.resume_source(source).map(|saved| (floor, saved)))
+    else {
+        return Ok(None);
+    };
+    if !floor.history_replacement(saved, source)
+        || floor
+            .records
+            .iter()
+            .any(|record| record.chats.contains(saved) && record.aliases.contains(source))
+    {
+        return Ok(Some(saved));
+    }
+    let mounted = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&source.id)
+            .filter(|record| record.handle.is_read_only_history() && record.session == *source)
+            .and_then(|_| state.upgrade_chats.get(&source.id)?.first())
+            .map(|entry| entry.source.clone())
+    };
+    let mut matches = floor
+        .records
+        .iter()
+        .flat_map(|record| &record.chats)
+        .filter(|saved| saved.id == source.id && floor.history_replacement(saved, source));
+    if let Some(mounted) = mounted {
+        return matches
+            .find(|saved| **saved == mounted)
+            .map(Some)
+            .ok_or_else(|| "The saved source of this paused history has changed".into());
+    }
+    if matches.any(|other| other != saved) {
+        return Err("More than one stopped update source matches this paused history".into());
+    }
+    Ok(Some(saved))
 }
 
 fn will_reopen_codex_terminal(source: &Session) -> Result<bool, String> {
@@ -838,25 +909,41 @@ fn retry_codex_pair(
     let Some(started) = hosted_provider(host, running.session.id) else {
         return Ok(None);
     };
-    let source = {
-        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let mut found = None;
-        for id in store.lineage_succession(running.session.lineage)? {
-            if id == started.id || !may_resume(origin, open_agent(agents, id)) {
-                continue;
-            }
-            let Some(source) = store.chat_pane_descriptor(id)? else {
-                continue;
-            };
-            if will_reopen_codex_terminal(&source) == Ok(true)
-                && is_exact_paired_successor(&source, &started)
-            {
-                found = Some(source);
-                break;
-            }
+    let prior = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .lineage_succession(running.session.lineage)?;
+    let mut floor = None;
+    let mut source = None;
+    for id in prior {
+        if id == started.id || !may_resume(origin, open_agent(agents, id)) {
+            continue;
         }
-        found
-    };
+        let Some(pane) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chat_pane_descriptor(id)?
+        else {
+            continue;
+        };
+        if pane.launch.provider != crate::agent::Provider::Codex {
+            continue;
+        }
+        let floor = floor.get_or_insert_with(|| floor::load().ok());
+        let saved = match floor_resume_source(host, floor.as_ref(), &pane) {
+            Ok(source) => source.unwrap_or(&pane),
+            // Another saved conversation in the lineage can be ambiguous
+            // without affecting the provider the caller already has.
+            Err(reason) if is_exact_paired_successor(&pane, &started) => return Err(reason),
+            Err(_) => continue,
+        };
+        if will_reopen_codex_terminal(saved) == Ok(true)
+            && is_exact_paired_successor(saved, &started)
+        {
+            source = Some(pane);
+            break;
+        }
+    }
     let Some(source) = source else {
         return Ok(None);
     };
@@ -1605,11 +1692,12 @@ impl PendingBoot {
                     Err("The reopened conversation stopped as soon as it started".into())
                 } else if !ready {
                     return false;
-                } else if self.start.paired {
+                } else if let Some(source) = &self.start.paired_source {
                     start.release();
                     let Some(outcome) = mailbox::with_control(host, || {
                         finish_boot_codex_pair(
                             host,
+                            source,
                             &self.start.recovery,
                             &mut self.resumed,
                             handle,
@@ -1665,6 +1753,7 @@ fn finish_boot_retained(
 fn finish_boot_codex_pair(
     host: &SharedHost,
     source: &Session,
+    expected_pane: &Session,
     resumed: &mut Resumed,
     expected: &chat::runtime::Handle,
 ) -> Result<(), String> {
@@ -1679,7 +1768,14 @@ fn finish_boot_codex_pair(
     }
     .filter(|started| is_exact_paired_successor(source, started))
     .ok_or("The resumed provider changed before its terminal could be reopened")?;
-    let finished = attach_codex_pair(host, &registry, source, started, Some(expected), false);
+    let finished = attach_codex_pair(
+        host,
+        &registry,
+        expected_pane,
+        started,
+        Some(expected),
+        false,
+    );
     resumed.note = finished.note;
     Ok(())
 }
@@ -1845,6 +1941,46 @@ mod tests {
             owned_codex_listener: None,
             native_continuity: Default::default(),
         }
+    }
+
+    #[test]
+    fn ambiguous_floor_projection_requires_the_mounted_reader() {
+        use crate::host::state::{HostLock, HostState};
+        use std::sync::Arc;
+
+        let mut original = conversation(Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
+        original.launch.provider = crate::agent::Provider::Codex;
+        original.launch.recipe.program = "codex".into();
+        let epoch = |name: &str| HostSessionProof {
+            host_incarnation: HostIncarnation::new(name),
+            ..original.proof.clone().unwrap()
+        };
+        let other = Session {
+            proof: Some(epoch("other")),
+            ..original.clone()
+        };
+        let proof = epoch("reader");
+        let reader = Session {
+            proof: Some(proof.clone()),
+            ..original.clone()
+        };
+        let record = |session: Session| {
+            floor::Record::new(session.proof.clone().unwrap(), vec![session], vec![])
+        };
+        let host = Arc::new(HostLock::new(HostState::new(proof)));
+        let mut floor = floor::Ledger {
+            records: vec![record(other), record(original.clone())],
+        };
+        assert!(floor_resume_source(&host, Some(&floor), &reader).is_err());
+        assert_eq!(
+            floor_resume_source(&host, Some(&floor), &original).unwrap(),
+            Some(&original)
+        );
+        floor.records.remove(0);
+        assert_eq!(
+            floor_resume_source(&host, Some(&floor), &reader).unwrap(),
+            Some(&original)
+        );
     }
 
     #[test]

@@ -2453,6 +2453,271 @@ fn verify_agent_run_warning(
     (agent, queued)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_resume_reopens_the_pair_from_a_mounted_floor_history() {
+    use crate::{
+        agent_execution::{Authority, Operation, Reply},
+        model::{CardId, CardKind, TerminalContinuity, TerminalSession},
+        terminal_ipc::{ClientRequest, ServerResponse},
+        upgrade::floor::{Record, StoppedSnapshot},
+        workspace_model::{
+            ModelEdit,
+            views::{Pane, Scope},
+        },
+    };
+
+    let retry = match std::env::var(MODE).as_deref() {
+        Ok("floor-resume-original") => false,
+        Ok("floor-resume-retry") => true,
+        _ => {
+            if crate::retained_fixture::run_isolated() {
+                return;
+            }
+            let test = thread::current().name().unwrap().to_owned();
+            run_isolated(&test, "floor-resume-original");
+            run_isolated(&test, "floor-resume-retry");
+            return;
+        }
+    };
+    let root = PathBuf::from(std::env::var_os("CAGENTS_UPGRADE_ROOT").unwrap());
+    let program = install_provider(&root);
+    let old = HostSessionProof {
+        host_session_id: HostSessionId::new("floor-resume-fixture"),
+        host_incarnation: HostIncarnation::new("source"),
+        boot_id: crate::model::BootId::new("earlier-boot"),
+    };
+    let proof = HostSessionProof {
+        host_incarnation: HostIncarnation::new("successor"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        ..old.clone()
+    };
+    let mut source = provider_session(&root, &program, &old);
+    source.proof = Some(old.clone());
+    source.launch.session_id = Some(THREAD.into());
+    source.terminal = Some(Box::new(TerminalSession {
+        id: source.id,
+        launch: source.launch.terminal_recipe().unwrap(),
+        owned_codex_listener: source.owned_codex_listener.clone(),
+        continuity: TerminalContinuity::Live {
+            host_session_id: old.host_session_id.clone(),
+            boot_id: old.boot_id.clone(),
+            host_incarnation: old.host_incarnation.clone(),
+        },
+        recovery_origin: None,
+        predecessor: None,
+        transcript_path: None,
+        resume_hint: None,
+    }));
+    let mut floor = Record::new(old.clone(), vec![source.clone()], vec![source.id]);
+    floor.snapshots.push(StoppedSnapshot {
+        source: source.clone(),
+        snapshot: crate::chat::Snapshot {
+            session_id: source.launch.session_id.clone(),
+            ..Default::default()
+        },
+        limitation: None,
+    });
+    floor.save().unwrap();
+    // An earlier unpaired capture can project to the same reader. The
+    // mounted reader's origin distinguishes the exact pair we resume.
+    let previous = HostSessionProof {
+        host_incarnation: HostIncarnation::new("previous"),
+        ..old
+    };
+    let mut unpaired = source.clone();
+    unpaired.proof = Some(previous.clone());
+    unpaired.reset_owned_codex_listener();
+    unpaired.terminal = None;
+    Record::new(previous, vec![unpaired.clone()], vec![])
+        .save()
+        .unwrap();
+
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut state = HostState::new(proof);
+    state.enable_holder_recovery();
+    state.install_model(super::super::model::Registry::at(&root.join("registry.sqlite3")).unwrap());
+    state.register_client(1);
+    let host = Arc::new(HostLock::new(state));
+    let request = |request| {
+        super::super::client::process_request(&host, 1, request)
+            .unwrap()
+            .0
+    };
+    let ServerResponse::UpgradeChatResolved { session } =
+        request(ClientRequest::ResolveUpgradeChat {
+            source: source.clone(),
+        })
+    else {
+        panic!("expected the stopped history resolution");
+    };
+    let ServerResponse::ChatAttached {
+        session: reader_session,
+        ..
+    } = request(ClientRequest::ChatAttach { session })
+    else {
+        panic!("expected the stopped history attachment");
+    };
+    assert!(reader_session.terminal.is_none());
+    let floor = crate::upgrade::floor::load().unwrap();
+    assert!(floor.history_replacement(&source, &reader_session));
+    assert!(floor.history_replacement(&unpaired, &reader_session));
+    let history = host.lock().unwrap().chats[&source.id].handle.clone();
+    crate::test_timing::wait_for("the floor reader to finish loading", || {
+        history.snapshot(None).filter(|snapshot| snapshot.exited)
+    });
+    assert!(history.is_read_only_history());
+
+    let registry = super::super::agent_execution::registry(&host).unwrap();
+    let saved = if retry {
+        reader_session
+    } else {
+        source.clone()
+    };
+    let channel = crate::model::ChannelId::new();
+    let mut model = registry.lock().unwrap();
+    model
+        .apply(&ModelEdit::OpenProject {
+            repository: root.join("project"),
+            name: "Recovery".into(),
+            kind: Default::default(),
+        })
+        .unwrap();
+    model
+        .apply(&ModelEdit::CreateChannel {
+            id: channel,
+            repository: root.join("project"),
+            title: "Recovery".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+    model
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Channel(channel),
+            closed: vec![],
+            panes: vec![Pane {
+                id: CardId::new(),
+                title: "Paused Codex".into(),
+                user_title: None,
+                kind: CardKind::Chat(saved.clone()),
+                width_fraction: 1.0,
+                pending_terminal_start: false,
+                scope: None,
+            }],
+        })
+        .unwrap();
+    drop(model);
+    let resume = || {
+        let ServerResponse::Agent(Reply::Resumed(resumed)) = request(ClientRequest::Agent {
+            authority: Authority::default(),
+            operation: Operation::Resume(source.id.to_string()),
+        }) else {
+            panic!("expected a resumed conversation")
+        };
+        resumed
+    };
+    let exec = super::super::agent_execution::EXECUTION_CLIENT;
+    let mut close = CloseFixtureChat(&host, exec, None);
+    let partial = if retry {
+        // Force a terminal admission refusal without spawning extra workers.
+        let reservations: Vec<_> = (0..MAX_TERMINALS).map(|_| TerminalId::new()).collect();
+        host.lock()
+            .unwrap()
+            .spawning
+            .extend(reservations.iter().copied());
+        let partial = resume();
+        close.2 = Some(partial.session);
+        let mut state = host.lock().unwrap();
+        for id in reservations {
+            state.spawning.remove(&id);
+        }
+        assert!(
+            partial
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("terminal limit")),
+            "{partial:?}"
+        );
+        assert!(!state.terminals.contains_key(&partial.session));
+        drop(state);
+        assert_eq!(
+            registry
+                .lock()
+                .unwrap()
+                .chat_pane_descriptor(source.id)
+                .unwrap(),
+            Some(saved)
+        );
+        Some(partial.session)
+    } else {
+        None
+    };
+    let resumed = resume();
+    close.2 = Some(resumed.session);
+    assert_eq!(resumed.stopped, source.id);
+    assert_ne!(resumed.session, source.id);
+    assert_eq!(resumed.already_running, retry);
+    assert_eq!(
+        resumed.note.as_deref(),
+        retry.then_some("Reopened its paired terminal.")
+    );
+    if let Some(partial) = partial {
+        assert_eq!(resumed.session, partial);
+    }
+    wait_until(
+        || root.join("console-ready").is_file(),
+        "the paired CLI did not start",
+    );
+    let reopened = {
+        let state = host.lock().unwrap();
+        let record = &state.chats[&resumed.session];
+        assert_eq!(
+            record.handle.confirmed_session_id().as_deref(),
+            Some(THREAD)
+        );
+        assert!(
+            record
+                .paired_terminal
+                .as_ref()
+                .unwrap()
+                .same_worker(&state.terminals[&resumed.session].handle)
+        );
+        record.current_session()
+    };
+    let model = registry.lock().unwrap();
+    assert_eq!(model.chat_pane_descriptor(source.id).unwrap(), None);
+    assert_eq!(
+        model.chat_pane_descriptor(resumed.session).unwrap(),
+        Some(reopened)
+    );
+    drop(model);
+    assert_eq!(
+        fs::read_to_string(root.join("provider-launches")).unwrap(),
+        "launch\n"
+    );
+    let requests = fs::read_to_string(root.join("provider-requests")).unwrap();
+    assert_eq!(
+        requests
+            .lines()
+            .filter(|method| *method == "thread/resume")
+            .count(),
+        1
+    );
+    assert!(!requests.lines().any(|method| method == "thread/start"));
+
+    super::super::client::process_request(
+        &host,
+        exec,
+        ClientRequest::ChatClose {
+            chat_id: resumed.session,
+        },
+    )
+    .unwrap();
+    close.2 = None;
+}
+
 /// Runs `test` again in a private runtime, data and provider home, in `mode`.
 fn run_isolated(test: &str, mode: &str) {
     use crate::{host::fixture_test, process::CommandSpec};
@@ -2463,7 +2728,13 @@ fn run_isolated(test: &str, mode: &str) {
         fs::create_dir_all(root.join(path)).unwrap();
     }
     let executable = std::env::current_exe().unwrap();
-    let command = fixture_test::retain_env(CommandSpec::new(&executable), &[]);
+    let command = fixture_test::retain_env(
+        CommandSpec::new(&executable),
+        &[
+            fixture_test::MATCHED_HELPER,
+            crate::retained_fixture::OWNER_ENV,
+        ],
+    );
     let command = fixture_test::private_paths(command, root, &root.join("run"));
     let command = fixture_test::exact(command, test)
         .env(MODE, mode)
