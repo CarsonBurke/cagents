@@ -11,12 +11,27 @@ use std::{
     sync::OnceLock,
 };
 
+pub fn cagentsd() -> &'static Path {
+    static DAEMON: OnceLock<PathBuf> = OnceLock::new();
+    DAEMON.get_or_init(|| {
+        option_env!("CARGO_BIN_EXE_cagentsd").map_or_else(
+            || {
+                PathBuf::from(
+                    std::env::var_os("CAGENTS_TEST_RETAINED_ACTOR_HELPER")
+                        .expect("run the host test through the build gate"),
+                )
+            },
+            PathBuf::from,
+        )
+    })
+}
+
 pub fn cagents() -> &'static Path {
     static CLI: OnceLock<PathBuf> = OnceLock::new();
     CLI.get_or_init(|| {
-        let cli = Path::new(env!("CARGO_BIN_EXE_cagentsd")).with_file_name("cagents");
+        let cli = cagentsd().with_file_name("cagents");
         assert!(
-            cli.is_file(),
+            cli.is_absolute() && cli.is_file(),
             "{} is missing: run the host lane through the build gate, which builds it beside cagentsd (mise run test:host)",
             cli.display()
         );

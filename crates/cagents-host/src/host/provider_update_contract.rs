@@ -1,5 +1,8 @@
 //! The matched CLI and the real host loop, using offline provider releases.
-use super::{DaemonAdmission, fixture_test::MATCHED_HELPER, user_fixture};
+use super::{
+    fixture_test::{self, MATCHED_HELPER},
+    user_fixture,
+};
 use cagents::{
     account::{
         cache::Cache,
@@ -34,7 +37,6 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -76,35 +78,8 @@ fn enter_user() -> bool {
 fn enter_daemon_contract() -> bool {
     if let Ok(owner) = std::env::var(DAEMON_OWNER) {
         let owner = owner.parse::<u32>().unwrap();
-        assert_eq!(unsafe { libc::getppid() }.cast_unsigned(), owner);
-        let cli = fs::metadata(matched_cli()).unwrap();
-        let admission = DaemonAdmission {
-            _guard: cagents::instance::DaemonAdmissionGuard::acquire().unwrap(),
-            lease: None,
-            retirement_owned_by_updater: false,
-            standby: None,
-            fixture_provider_scheduler: true,
-            fixture_user: Some(Arc::new(move |peer| {
-                if unsafe { libc::getppid() }.cast_unsigned() != owner {
-                    return false;
-                }
-                if peer.pid == owner {
-                    return true;
-                }
-                let proc_dir = PathBuf::from(format!("/proc/{}", peer.pid));
-                let direct_child =
-                    fs::read_to_string(proc_dir.join("status")).is_ok_and(|status| {
-                        status.lines().any(|line| {
-                            line.strip_prefix("PPid:")
-                                .and_then(|value| value.trim().parse().ok())
-                                == Some(owner)
-                        })
-                    });
-                direct_child
-                    && fs::metadata(proc_dir.join("exe"))
-                        .is_ok_and(|image| (image.dev(), image.ino()) == (cli.dev(), cli.ino()))
-            })),
-        };
+        let mut admission = fixture_test::synthetic_user_admission(owner, &matched_cli());
+        admission.fixture_provider_scheduler = true;
         if let Some(report) = std::env::var_os(CHECK_HOSTED_PEER) {
             // This CLI starts as an ordinary child of the private daemon. Its
             // own socket identifies it as hosted without a session credential.

@@ -91,7 +91,7 @@ impl PrivateEnvironment {
 
 pub fn private_cli(root: &Path) -> CommandSpec {
     DEFAULT_CLI_ENVIRONMENT
-        .spec(root, crate::cli::cagents())
+        .spec(root, super::cli::cagents())
         .arg("--json")
 }
 

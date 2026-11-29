@@ -2067,6 +2067,18 @@ under the fixture root. If you supply a standalone
 `CAGENTS_TEST_RETAINED_ACTOR_HELPER`, set `CAGENTS_TEST_PROVIDER_CLI` to the
 absolute path to its matching CLI.
 
+On Linux, run the 100-chat console capacity contract in the host library
+harness from a login shell or a hosted session.
+
+```sh
+mise run test:lib -- host --prefix host::agent_console_capacity_contract::
+```
+
+The retained-fixture supervisor starts a separate synthetic user worker. Its
+matched CLI runs against the worker's private daemon socket, including for
+closing the accepted chats and stopping the daemon. The supervisor waits for
+all descendants to be reaped before the test returns.
+
 Prefer `test-lib` while iterating on UI library tests.
 `mise run test:ui -- --lib MODULE::` builds both the `cagents-ui` and the shared library's test harnesses on
 every edit, whatever the filter matches, so an edit to the shared library

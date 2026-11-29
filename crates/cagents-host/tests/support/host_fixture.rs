@@ -1,5 +1,5 @@
 //! Shared lifecycle for private daemon integration tests.
-use crate::{
+use super::{
     hosted_agent_cleanup,
     private_cli_capture::{self, PrivateEnvironment},
 };
@@ -112,7 +112,7 @@ impl PrivateHostFixture {
         let mut command = self
             .options
             .daemon_environment
-            .command(self.root.path(), env!("CARGO_BIN_EXE_cagentsd"));
+            .command(self.root.path(), super::cli::cagentsd());
         configure(&mut command);
         self.start_command(command)
             .unwrap_or_else(|error| panic!("{error}"));
@@ -253,10 +253,10 @@ impl PrivateHostFixture {
         }
     }
 
-    fn cli_spec(&self, arguments: &[&str]) -> cagents::process::CommandSpec {
+    pub(super) fn cli_spec(&self, arguments: &[&str]) -> cagents::process::CommandSpec {
         self.options
             .cli_environment
-            .spec(self.root.path(), crate::cli::cagents())
+            .spec(self.root.path(), super::cli::cagents())
             .arg("--json")
             .args(arguments.iter().copied())
     }
