@@ -18,6 +18,7 @@ use std::{
 mod no_start_tests;
 pub mod placement;
 pub mod provision;
+pub mod window_retirement;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -609,6 +610,25 @@ pub fn scoped_window_slot(device: &str, slot: &str) -> String {
     }
     format!("device-{suffix}")
 }
+// Keep the same width as a named device slot so older launchers can reopen
+// the exact name within the same Unix-socket path budget. Named hashes are hex.
+const FRESH_WINDOW_PREFIX: &str = "device-w";
+
+pub fn fresh_window_slot() -> String {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let id = uuid::Uuid::new_v4();
+    format!(
+        "{FRESH_WINDOW_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(&id.as_bytes()[..11])
+    )
+}
+
+fn is_fresh_window_slot(slot: &str) -> bool {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    slot.strip_prefix(FRESH_WINDOW_PREFIX)
+        .is_some_and(|suffix| suffix.len() == 15 && URL_SAFE_NO_PAD.decode(suffix).is_ok())
+}
+
 pub struct Cleanup;
 impl Drop for Cleanup {
     fn drop(&mut self) {
@@ -3168,6 +3188,29 @@ mod tests {
         ))
         .unwrap();
     }
+    #[test]
+    fn fresh_device_slots_fit_legacy_exact_reopen_without_aliasing_named_slots() {
+        let fresh = fresh_window_slot();
+        let named = scoped_window_slot("build-host", "primary");
+        assert!(is_fresh_window_slot(&fresh));
+        assert!(!is_fresh_window_slot(&named));
+        assert!(!is_fresh_window_slot("device-w00000000000000*"));
+        assert_eq!(fresh.len(), named.len());
+        crate::instance::validate_window_slot(&fresh).unwrap();
+        let args = [
+            "--device",
+            "build-host",
+            "--device-window-scoped",
+            "--window",
+            &fresh,
+        ]
+        .map(str::to_owned);
+        let exact = crate::instance::ui_options::parse(&args).unwrap().unwrap();
+        assert_eq!(exact.slot, Some(fresh.as_str()));
+        assert!(exact.device_window_scoped);
+        assert!(!exact.new_window);
+    }
+
     #[test]
     fn ssh_bridge_forwards_before_an_unpublished_master_and_propagates_eof() {
         use std::io::{BufRead, Write};

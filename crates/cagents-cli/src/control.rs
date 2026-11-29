@@ -416,6 +416,9 @@ where
         TopCommand::Mobile { .. } => {
             Some("Mobile notification settings require your own terminal".into())
         }
+        TopCommand::Device {
+            command: cagents::control::grammar::devices::DeviceCommand::RetireWindow { .. },
+        } => Some("Device-window retirement requires your own terminal".into()),
         // An agent must never link a device or grant itself access to one.
         TopCommand::Device { command } if command.changes_access() => {
             Some("Device links, grants and updates require your own terminal".into())
@@ -427,6 +430,9 @@ where
         TopCommand::Mobile { .. }
             | TopCommand::Provider {
                 command: ProviderCommand::Storage { clean: true, .. },
+            }
+            | TopCommand::Device {
+                command: cagents::control::grammar::devices::DeviceCommand::RetireWindow { .. },
             }
     ) && ["CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN"]
         .iter()
@@ -1165,14 +1171,8 @@ fn launch_ui(
     source: Option<&str>,
     caller_reports_startup_failure: bool,
 ) -> Result<CommandOutput, AppError> {
-    let unique_slot = uuid::Uuid::new_v4().to_string();
     let remote_new_window = new_window && cagents::device::is_remote();
     let new_window = new_window && !remote_new_window;
-    let slot = if remote_new_window {
-        Some(unique_slot.as_str())
-    } else {
-        slot
-    };
     // A window switched to a device reopens there, unless this computer was
     // asked for by name, as a switch back to it does. Any window already open
     // comes forward first, as it always has.
@@ -1190,14 +1190,15 @@ fn launch_ui(
     let device = placed
         .clone()
         .or_else(|| cagents::device::selected().map(|device| device.name.clone()));
-    let scoped_slot = match &placed {
-        Some(placed) => Some(cagents::device::scoped_window_slot(
+    let scoped_slot = if remote_new_window {
+        Some(cagents::device::fresh_window_slot())
+    } else if let Some(placed) = &placed {
+        Some(cagents::device::scoped_window_slot(
             placed,
             slot.unwrap_or(instance::PRIMARY_WINDOW),
-        )),
-        None => {
-            cagents::device::window_slot(slot).map_err(|error| AppError::new("device", error))?
-        }
+        ))
+    } else {
+        cagents::device::window_slot(slot).map_err(|error| AppError::new("device", error))?
     };
     let slot = scoped_slot.as_deref();
     let activate = || match slot {

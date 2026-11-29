@@ -492,6 +492,51 @@ conversation:
 Reopening a 60 MB conversation then reads the appended bytes and one page,
 not the whole file. The request and reply shapes do not change.
 
+## Retiring closed device windows
+
+A fresh device window has its own saved layout on the computer showing the
+window. Retire a slot only after you have closed it and no longer need its
+layout, drafts, or saved pane references. This operation archives the entire
+layout beside the data, outside the saved-window inventory.
+
+New fresh slots begin with `device-w`. Older fresh windows and explicitly named
+device windows both have the form `device-<16 hexadecimal digits>`. Keep an
+older slot unless you know it was created as a fresh window. Keep any slot still
+needed for an update, rollback, startup retry, or reconnect.
+
+1. Finish pending updates, rollbacks, and reconnects. Shut down every cagents
+   process that can use this data, including windows, daemons, launchers, and
+   their background holders across all runtimes. For local storage, use a
+   maintenance boot before the ordinary user sessions start. For shared storage,
+   shut down or disconnect every client host and revoke its access at the
+   storage server. Keep access disabled until the procedure finishes. An idle
+   claim lock, a local process list, or a lazy unmount cannot establish this.
+   An older client can already have the claim open and be about to lock it, and
+   an updater can release its locks before reopening a slot.
+2. Make the original [data directory](configuration.md#files-and-directories)
+   available only at an offline maintenance path. Attach it exclusively to the
+   maintenance host or rename it on the same filesystem while the clients are
+   stopped. Keep the original filesystem objects so retained conversations
+   can still verify their account directories. Use a private data directory
+   (mode `0700`) and run the command as its owner.
+3. Preview a selected slot, then apply. For a known fresh legacy slot, add
+   `--legacy-fresh` to both commands.
+
+   ```sh
+   cagents device retire-window "$slot" --offline-data-dir "$offline_data"
+   cagents device retire-window "$slot" --offline-data-dir "$offline_data" --apply-offline
+   ```
+
+   The command moves `windows/$slot` to `retired-device-windows/$slot` and then
+   moves `claims/window.$slot.lock` beside it. If interrupted, keep the data
+   offline and rerun the same command. Existing archived entries are never
+   overwritten. If a conflicting entry is reported, inspect both entries
+   while the data is offline.
+4. Return the data directory to its original path, then re-enable client
+   access. To restore a retired layout later, use the same offline procedure
+   and put the archived entries back at their original paths. If a slot has
+   since been reopened, keep both versions for inspection.
+
 ## Migration
 
 Migration runs once in the daemon on the first start of the version that ships

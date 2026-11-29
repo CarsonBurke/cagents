@@ -22,6 +22,15 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
             cagents::device::provision::Options { yes, interrupt },
         );
     }
+    if let DeviceCommand::RetireWindow {
+        slot,
+        offline_data_dir,
+        apply_offline,
+        legacy_fresh,
+    } = command
+    {
+        return retire_window(&offline_data_dir, &slot, apply_offline, legacy_fresh);
+    }
     // This computer's daemon first: selecting the device routes every later
     // connection there.
     let mut local = control_daemon_client()?;
@@ -57,7 +66,9 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
                 },
             })
         }
-        DeviceCommand::Update { .. } => unreachable!("handled before the local daemon"),
+        DeviceCommand::Update { .. } | DeviceCommand::RetireWindow { .. } => {
+            unreachable!("handled before the local daemon")
+        }
         DeviceCommand::AllowAgents { name } => set_allowed(&mut trust, name, true),
         DeviceCommand::DenyAgents { name } => set_allowed(&mut trust, name, false),
         DeviceCommand::Unlink { name } => {
@@ -92,6 +103,36 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
             })
         }
     }
+}
+
+fn retire_window(
+    data: &Path,
+    slot: &str,
+    apply: bool,
+    legacy_fresh: bool,
+) -> Result<CommandOutput, AppError> {
+    use cagents::device::window_retirement::{self, ARCHIVE_DIRECTORY, Status};
+
+    let status = window_retirement::retire(data, slot, apply, legacy_fresh)
+        .map_err(|error| AppError::new("device.retire-window", error))?;
+    let archive = data.join(ARCHIVE_DIRECTORY);
+    let directory = archive.display();
+    let (state, human) = match status {
+        Status::Pending => (
+            "pending",
+            format!("Would archive window {slot} in {directory}"),
+        ),
+        Status::Archived => ("archived", format!("Archived window {slot} in {directory}")),
+        Status::AlreadyArchived => (
+            "already_archived",
+            format!("Window {slot} is already archived in {directory}"),
+        ),
+    };
+    Ok(CommandOutput {
+        command: "device.retire-window",
+        data: json!({ "slot": slot, "archive": archive, "state": state }),
+        human,
+    })
 }
 
 /// `cagents device update --check`: what an update would do, from the same
