@@ -5,7 +5,7 @@ use std::{
     fs,
     io::Write,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::PathBuf,
+    path::Path,
 };
 
 use serde::{Deserialize, Serialize};
@@ -15,8 +15,16 @@ use crate::{
         holder_registry::{self as registry, Kind, Process, Record},
         owned_children::DetachedWork,
     },
-    model::{HostSessionProof, TerminalId},
+    model::{BootId, HostSessionProof, TerminalId},
 };
+
+mod legacy;
+mod store;
+
+use legacy::Legacy;
+use store::Store;
+
+const MAX_RECEIPT_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct Detached {
@@ -29,7 +37,7 @@ pub struct Detached {
     pub(super) receipt_proof: HostSessionProof,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReceiptKind {
     Exact,
     #[cfg(target_os = "macos")]
@@ -72,6 +80,15 @@ struct Receipt {
 }
 
 impl Receipt {
+    fn names(&self, terminal: TerminalId, holder: &Process) -> bool {
+        matches!(self.record.version, 3 | 4)
+            && self.record.terminal == terminal
+            && self.record.holder == *holder
+            && self.record.kind == Kind::Native
+            && self.record.boot == self.proof.boot_id
+            && self.proof.is_complete()
+    }
+
     fn recognizes(&self, digest: [u8; 32]) -> bool {
         if self.sources.contains(&digest) {
             return true;
@@ -93,18 +110,35 @@ pub(super) fn source_digest(source: &crate::chat::Session) -> Result<[u8; 32], S
     Ok(Sha256::digest(serde_json::to_vec(source).map_err(|error| error.to_string())?).into())
 }
 
-fn path(terminal: TerminalId, holder: &Process, kind: ReceiptKind) -> Result<PathBuf, String> {
-    let extension = match kind {
-        ReceiptKind::Exact => "closed",
+impl ReceiptKind {
+    const ORDINARY: &'static [Self] = &[
+        Self::Exact,
         #[cfg(target_os = "macos")]
-        ReceiptKind::Spared => "spared",
-        #[cfg(target_os = "macos")]
-        ReceiptKind::Update => "update-release",
-    };
-    Ok(registry::directory(Kind::Native)?.join(format!(
-        "{}-{}-{}.{extension}",
-        terminal, holder.pid, holder.start
-    )))
+        Self::Spared,
+    ];
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Exact => "closed",
+            #[cfg(target_os = "macos")]
+            Self::Spared => "spared",
+            #[cfg(target_os = "macos")]
+            Self::Update => "update-release",
+        }
+    }
+
+    fn ordinary(extension: &str) -> Option<Self> {
+        match extension {
+            "closed" => Some(Self::Exact),
+            #[cfg(target_os = "macos")]
+            "spared" => Some(Self::Spared),
+            _ => None,
+        }
+    }
+
+    fn is_ordinary(self) -> bool {
+        Self::ordinary(self.extension()).is_some()
+    }
 }
 
 pub(super) fn publish(
@@ -112,6 +146,7 @@ pub(super) fn publish(
     proof: &HostSessionProof,
     recovery: &super::Recovery,
     kind: ReceiptKind,
+    indexed_receipts: bool,
 ) -> Result<(), String> {
     let receipt = Receipt {
         record: record.clone(),
@@ -126,8 +161,17 @@ pub(super) fn publish(
         paired_closed: recovery.source.terminal.is_none(),
         paired_holder: recovery.paired_holder.clone(),
     };
-    let path = path(record.terminal, &record.holder, kind)?;
-    save(&path, &receipt)
+    let directory = registry::directory(Kind::Native)?;
+    if indexed_receipts
+        && kind.is_ordinary()
+        && Store::writer(&directory)?.publish(&receipt, kind)?
+    {
+        return Ok(());
+    }
+    save(
+        &legacy::path(&directory, record.terminal, &record.holder, kind),
+        &receipt,
+    )
 }
 
 /// Publishes the receipt a holder of `record` writes as it closes `source`.
@@ -145,16 +189,17 @@ pub fn publish_closed_source(
         paired_closed: source.terminal.is_none(),
         paired_holder: None,
     };
-    save(
-        &path(record.terminal, &record.holder, ReceiptKind::Exact)?,
-        &receipt,
-    )
+    Store::writer(&registry::directory(Kind::Native)?)?.insert([(receipt, ReceiptKind::Exact)])
 }
 
-fn save(path: &std::path::Path, receipt: &Receipt) -> Result<(), String> {
+fn save(path: &Path, receipt: &Receipt) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or("Native cleanup receipt has no directory")?;
+    let payload = serde_json::to_vec(receipt).map_err(|error| error.to_string())?;
+    if payload.len() > MAX_RECEIPT_BYTES {
+        return Err("Native cleanup receipt is oversized".into());
+    }
     let temporary = parent.join(format!(".cleanup-{}", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = fs::OpenOptions::new()
@@ -164,7 +209,8 @@ fn save(path: &std::path::Path, receipt: &Receipt) -> Result<(), String> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&temporary)
             .map_err(|error| error.to_string())?;
-        serde_json::to_writer(&mut file, &receipt).map_err(|error| error.to_string())?;
+        file.write_all(&payload)
+            .map_err(|error| error.to_string())?;
         file.flush().map_err(|error| error.to_string())?;
         file.sync_all().map_err(|error| error.to_string())?;
         fs::rename(&temporary, path).map_err(|error| error.to_string())?;
@@ -314,6 +360,7 @@ impl Detached {
     pub(super) fn update_release_receipt(&self) -> Result<bool, String> {
         let digest = source_digest(&self.source)?;
         consume(
+            &self.record.boot,
             self.record.terminal,
             &self.record.holder,
             ReceiptKind::Update,
@@ -329,6 +376,7 @@ impl Detached {
             return Ok(false);
         }
         let exact = consume(
+            &self.record.boot,
             self.record.terminal,
             &self.record.holder,
             ReceiptKind::Exact,
@@ -340,6 +388,7 @@ impl Detached {
         #[cfg(target_os = "macos")]
         if !exact && detached == DetachedWork::Spare && supports_scoped_spare(&self.record) {
             return consume(
+                &self.record.boot,
                 self.record.terminal,
                 &self.record.holder,
                 ReceiptKind::Spared,
@@ -363,6 +412,7 @@ pub(super) struct Startup {
 impl Startup {
     pub fn consume(&self) -> Result<bool, String> {
         consume(
+            &self.proof.boot_id,
             self.terminal,
             &self.holder,
             ReceiptKind::Exact,
@@ -385,19 +435,31 @@ impl Startup {
 }
 
 fn consume(
+    boot: &BootId,
     terminal: TerminalId,
     holder: &Process,
     kind: ReceiptKind,
     retain: bool,
     matches: impl FnOnce(&Receipt) -> bool,
 ) -> Result<bool, String> {
-    let path = path(terminal, holder, kind)?;
-    let file = match crate::secure_file::open_existing_private_file(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.to_string()),
+    let directory = registry::directory(Kind::Native)?;
+    let path = legacy::path(&directory, terminal, holder, kind);
+    let indexed = if kind.is_ordinary() {
+        Store::open(&directory, false)?
+            .map(|store| store.owner(boot, terminal, holder, kind))
+            .transpose()?
+            .flatten()
+    } else {
+        None
     };
-    let receipt = read_receipt(file)?;
+    let in_store = indexed.is_some();
+    let receipt = match indexed {
+        Some(receipt) => receipt,
+        None => match legacy::read(&path)? {
+            Some(receipt) => receipt,
+            None => return Ok(false),
+        },
+    };
     if !matches(&receipt) {
         return Err("Native cleanup receipt belongs to another owner".into());
     }
@@ -407,12 +469,15 @@ fn consume(
         return Ok(false);
     }
     if retain {
-        return Ok(true);
-    }
-    match fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
+        if !in_store && kind.is_ordinary() {
+            Store::writer(&directory)?.insert([(receipt, kind)])?;
+            legacy::remove(&path)?;
+        }
+    } else {
+        legacy::remove(&path)?;
+        if in_store {
+            Store::writer(&directory)?.remove(&receipt.record, kind)?;
+        }
     }
     Ok(true)
 }
@@ -420,10 +485,10 @@ fn consume(
 fn read_receipt(file: fs::File) -> Result<Receipt, String> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    file.take(256 * 1024 + 1)
+    file.take(MAX_RECEIPT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
-    if bytes.len() > 256 * 1024 {
+    if bytes.len() > MAX_RECEIPT_BYTES {
         return Err("Native cleanup receipt is oversized".into());
     }
     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
@@ -455,12 +520,6 @@ fn inspect_closed_source_in(
         return Ok(false);
     }
     let control = registry::socket(directory, source.id);
-    crate::secure_file::reject_symlink_components(directory).map_err(|error| error.to_string())?;
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.to_string()),
-    };
     let has_discovery = || {
         registry::execution_record(&control)
             .map(|record| record.is_some())
@@ -469,45 +528,19 @@ fn inspect_closed_source_in(
     if has_discovery()? {
         return Ok(false);
     }
-    let digest = source_digest(source)?;
-    let prefix = format!("{}-", source.id);
-    let mut candidates = 0;
-    for entry in entries {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let name = entry.file_name();
-        if !name
-            .to_str()
-            .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".closed"))
-        {
-            continue;
-        }
-        candidates += 1;
-        if candidates > 128 {
-            return Err("Too many native cleanup receipts for this identity".into());
-        }
-        let path = entry.path();
-        let file = match crate::secure_file::open_existing_private_file_readonly(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.to_string()),
-        };
-        let receipt = read_receipt(file)?;
-        let holder = &receipt.record.holder;
-        if matches!(receipt.record.version, 3 | 4)
-            && receipt.record.terminal == source.id
-            && receipt.record.kind == Kind::Native
-            && receipt.record.application == crate::instance::APPLICATION_ID
-            && &receipt.record.boot == boot
-            && receipt.proof == *issued
-            && receipt.paired_closed
-            && receipt.recognizes(digest)
-            && name == format!("{prefix}{}-{}.closed", holder.pid, holder.start).as_str()
-        {
-            // The receipt is published before discovery is removed.
-            return has_discovery().map(|present| !present);
-        }
-    }
-    Ok(false)
+    let matched = visit_source(
+        directory,
+        source,
+        boot,
+        None,
+        &[ReceiptKind::Exact],
+        |receipt, _| {
+            receipt.record.application == crate::instance::APPLICATION_ID
+                && receipt.proof == *issued
+                && receipt.paired_closed
+        },
+    )?;
+    Ok(matched.is_some() && !has_discovery()?)
 }
 
 /// An exact issued descriptor can retry a completed close after daemon loss.
@@ -614,13 +647,117 @@ pub fn confirm_pair_closed(
     owner: &Record,
     require_exact: bool,
 ) -> Result<(), String> {
-    let (mut receipt, kind) = find_source(source, proof, require_exact, Some(owner))?
+    let (receipt, kind) = find_source(source, proof, require_exact, Some(owner))?
         .ok_or("The native cleanup receipt is unavailable")?;
-    receipt.paired_closed = true;
-    save(
-        &path(receipt.record.terminal, &receipt.record.holder, kind)?,
-        &receipt,
-    )
+    if receipt.paired_closed {
+        return Ok(());
+    }
+    let directory = registry::directory(Kind::Native)?;
+    let mut store = Store::writer(&directory)?;
+    store.insert([(receipt, kind)])?;
+    store.confirm_pair(owner, kind)?;
+    legacy::remove(&legacy::path(
+        &directory,
+        owner.terminal,
+        &owner.holder,
+        kind,
+    ))
+}
+
+/// Import the previous holder format before servicing requests. Receipts from
+/// this boot remain available even after a successor starts, since a saved
+/// pane can still reference the predecessor.
+pub fn maintain_close_receipts(proof: &HostSessionProof) -> Result<(), String> {
+    require_lease(proof)?;
+    let directory = registry::directory(Kind::Native)?;
+    Legacy::compact(&directory, &proof.boot_id)?;
+    if directory
+        .join(store::FILE_NAME)
+        .try_exists()
+        .map_err(|error| error.to_string())?
+    {
+        let store = Store::writer(&directory)?;
+        store.forget_prior_boots(&proof.boot_id)?;
+        store.use_flat_publication(false)?;
+    }
+    Ok(())
+}
+
+/// The stopped-store maintenance operation restores receipts in the format
+/// understood by the preceding daemon before it can be selected again.
+pub fn export_close_receipts_for_downgrade() -> Result<(), String> {
+    let directory = registry::directory(Kind::Native)?;
+    let boot = crate::daemon::read_boot_id().map_err(|error| error.to_string())?;
+    export_close_receipts(&directory, &boot)
+}
+
+fn export_close_receipts(directory: &Path, boot: &BootId) -> Result<(), String> {
+    if !directory.try_exists().map_err(|error| error.to_string())? {
+        return Ok(());
+    }
+    let store = Store::writer(directory)?;
+    // A holder can exit even with the daemon stopped. Subsequent releases
+    // must publish flat proof so the preceding daemon can discover them.
+    store.use_flat_publication(true)?;
+    let export = (|| {
+        let mut counts = legacy::flat_counts(directory)?;
+        store.visit_boot(boot, |mut receipt, kind| {
+            let record = &receipt.record;
+            let path = legacy::path(directory, record.terminal, &record.holder, kind);
+            let count = counts.entry(record.terminal).or_default();
+            if let Some(existing) = legacy::read(&path)? {
+                if receipt.record != existing.record
+                    || receipt.proof != existing.proof
+                    || receipt.paired_holder != existing.paired_holder
+                    || receipt.archive_head != existing.archive_head
+                {
+                    return Err(
+                        "Cannot replace a different flat native close receipt during downgrade"
+                            .into(),
+                    );
+                }
+                receipt.paired_closed |= existing.paired_closed;
+                // An interrupted export can leave additional indexed digests
+                // inline in its flat copy.
+                for digest in &existing.sources {
+                    if !receipt.sources.contains(digest) {
+                        receipt.sources.push(*digest);
+                    }
+                }
+                if *count <= 128 && receipt == existing {
+                    return Ok(());
+                }
+            } else {
+                *count += 1;
+            }
+            if *count > 128 {
+                return Err(
+                    "The previous daemon cannot read all exact native close receipts for this pane"
+                        .into(),
+                );
+            }
+            save(&path, &receipt)
+        })?;
+        // Once every flat file is durable, the old daemon owns the receipts.
+        // Its later consumption must not resurrect a stale copy on re-upgrade.
+        store.finish_export(boot)
+    })();
+    if export.is_err()
+        && let Err(error) = store.use_flat_publication(false)
+    {
+        tracing::warn!(%error, "could not restore indexed native receipt publication after export failure");
+    }
+    export
+}
+
+fn require_lease(proof: &HostSessionProof) -> Result<(), String> {
+    let paths = crate::daemon::RuntimePaths::discover().map_err(|error| error.to_string())?;
+    if crate::daemon::lease_owner(&paths.lock, proof).map_err(|error| error.to_string())?
+        != std::process::id()
+    {
+        return Err("Native cleanup caller does not own the daemon lease".into());
+    }
+    Ok(())
 }
 
 fn find_source(
@@ -631,97 +768,122 @@ fn find_source(
 ) -> Result<Option<(Receipt, ReceiptKind)>, String> {
     #[cfg(target_os = "linux")]
     let _ = require_exact;
-    let paths = crate::daemon::RuntimePaths::discover().map_err(|error| error.to_string())?;
-    if crate::daemon::lease_owner(&paths.lock, proof).map_err(|error| error.to_string())?
-        != std::process::id()
-    {
-        return Err("Native cleanup caller does not own the daemon lease".into());
-    }
+    require_lease(proof)?;
     let directory = registry::directory(Kind::Native)?;
-    let current =
-        registry::recovery_candidate(&registry::socket(&directory, source.id), Kind::Native)?;
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.to_string()),
-    };
-    let digest = source_digest(source)?;
-    let prefix = format!("{}-", source.id);
-    let mut candidates = 0;
     #[cfg(target_os = "macos")]
     let mut spared = None;
-    for entry in entries {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
-            continue;
-        };
-        let (name, kind) = match name.rsplit_once('.') {
-            Some((name, "closed")) => (name, ReceiptKind::Exact),
-            #[cfg(target_os = "macos")]
-            Some((name, "spared")) => (name, ReceiptKind::Spared),
-            _ => continue,
-        };
-        candidates += 1;
-        if candidates > 128 {
-            return Err("Too many native cleanup receipts for this identity".into());
-        }
-        let Some((pid, start)) = name.split_once('-') else {
-            continue;
-        };
-        let (Ok(pid), Ok(start)) = (pid.parse(), start.parse()) else {
-            continue;
-        };
-        let holder = Process { pid, start };
-        let mut matched = None;
-        let complete = consume(source.id, &holder, kind, true, |receipt| {
-            #[cfg(target_os = "macos")]
-            if matches!(kind, ReceiptKind::Spared) && !supports_scoped_spare(&receipt.record) {
+    let exact = visit_source(
+        &directory,
+        source,
+        &proof.boot_id,
+        owner,
+        ReceiptKind::ORDINARY,
+        |receipt, kind| {
+            if receipt.record.application != crate::instance::APPLICATION_ID
+                && !(source.proof.as_ref().is_some_and(|issued| {
+                    issued.is_complete() && issued.boot_id == receipt.record.boot
+                }) && registry::OriginalRole::authenticated(
+                    &receipt.record,
+                    &receipt.proof,
+                    proof,
+                )
+                .is_ok())
+            {
                 return false;
             }
-            if matches!(receipt.record.version, 3 | 4)
-                && owner.is_none_or(|owner| *owner == receipt.record)
-                && receipt.record.terminal == source.id
-                && receipt.record.holder == holder
-                && receipt.record.kind == Kind::Native
-                && (receipt.record.application == crate::instance::APPLICATION_ID
-                    || (source.proof.as_ref().is_some_and(|issued| {
-                        issued.is_complete() && issued.boot_id == receipt.record.boot
-                    }) && registry::OriginalRole::authenticated(
-                        &receipt.record,
-                        &receipt.proof,
-                        proof,
-                    )
-                    .is_ok()))
-                && receipt.record.boot == proof.boot_id
-                && receipt.proof.boot_id == proof.boot_id
-                && receipt.proof.is_complete()
-                && receipt.recognizes(digest)
-            {
-                matched = Some(receipt.clone());
-            }
-            // Unrelated old receipts are harmless; only a matching digest is authority.
-            true
-        })?;
-        if complete && let Some(receipt) = matched {
-            if current.is_some() {
-                return Err("A replacement native holder exists after this exact close receipt; it was not stopped".into());
-            }
             #[cfg(target_os = "macos")]
-            if matches!(kind, ReceiptKind::Spared) || !supports_scoped_spare(&receipt.record) {
-                spared.get_or_insert((receipt, kind));
-                continue;
+            if kind == ReceiptKind::Spared || !supports_scoped_spare(&receipt.record) {
+                if kind == ReceiptKind::Exact || supports_scoped_spare(&receipt.record) {
+                    spared.get_or_insert_with(|| (receipt.clone(), kind));
+                }
+                return false;
             }
+            #[cfg(target_os = "linux")]
+            let _ = kind;
+            true
+        },
+    )?;
+    #[cfg(target_os = "macos")]
+    let matched = exact.or(spared);
+    #[cfg(target_os = "linux")]
+    let matched = exact;
+    if let Some((receipt, kind)) = &matched {
+        let control = registry::socket(&directory, source.id);
+        if registry::recovery_candidate(&control, Kind::Native)?.is_some() {
+            return Err("A replacement native holder exists after this exact close receipt; it was not stopped".into());
+        }
+        #[cfg(target_os = "macos")]
+        if require_exact
+            && (*kind == ReceiptKind::Spared || !supports_scoped_spare(&receipt.record))
+        {
+            return Err("The native close receipt does not prove detached provider cleanup".into());
+        }
+        #[cfg(target_os = "linux")]
+        let _ = (receipt, kind);
+    }
+    Ok(matched)
+}
+
+fn visit_source(
+    directory: &Path,
+    source: &crate::chat::Session,
+    boot: &BootId,
+    owner: Option<&Record>,
+    kinds: &[ReceiptKind],
+    mut accepts: impl FnMut(&Receipt, ReceiptKind) -> bool,
+) -> Result<Option<(Receipt, ReceiptKind)>, String> {
+    let digest = source_digest(source)?;
+    let mut admits = |receipt: &Receipt, kind| -> Result<bool, String> {
+        if kinds.contains(&kind)
+            && receipt.names(source.id, &receipt.record.holder)
+            && &receipt.record.boot == boot
+            && owner.is_none_or(|owner| *owner == receipt.record)
+            && !registry::retirement_pending_in(directory, &receipt.record)
+                .map_err(|error| error.to_string())?
+        {
+            return Ok(accepts(receipt, kind));
+        }
+        Ok(false)
+    };
+    let read_index = || match Store::open(directory, false)? {
+        Some(store) => store.source(boot, source.id, digest),
+        None => Ok(Vec::new()),
+    };
+    for (receipt, kind) in read_index()? {
+        if admits(&receipt, kind)? {
             return Ok(Some((receipt, kind)));
         }
     }
-    #[cfg(target_os = "macos")]
-    if let Some(receipt) = spared {
-        return if require_exact {
-            Err("The native close receipt does not prove detached provider cleanup".into())
-        } else {
-            Ok(Some(receipt))
-        };
+    let (owners, mut check_import): (Vec<_>, _) = match owner {
+        Some(owner) => (vec![owner.holder.clone()], false),
+        None => {
+            let (legacy, cold) = Legacy::for_directory(directory)?;
+            (legacy.owners(source.id).collect(), cold)
+        }
+    };
+    for holder in owners {
+        for &kind in kinds {
+            let path = legacy::path(directory, source.id, &holder, kind);
+            let Some(receipt) = legacy::read(&path)? else {
+                check_import = true;
+                continue;
+            };
+            if receipt.record.holder == holder
+                && receipt.recognizes(digest)
+                && admits(&receipt, kind)?
+            {
+                return Ok(Some((receipt, kind)));
+            }
+        }
+    }
+    // A read-only inspector can run while the serving daemon imports a
+    // flat receipt. If the file vanished, check the committed replacement.
+    if check_import {
+        for (receipt, kind) in read_index()? {
+            if admits(&receipt, kind)? {
+                return Ok(Some((receipt, kind)));
+            }
+        }
     }
     Ok(None)
 }
@@ -729,6 +891,243 @@ fn find_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn receipt_for(source: &crate::chat::Session, pid: i32) -> Receipt {
+        let proof = source.proof.clone().unwrap();
+        Receipt {
+            record: Record {
+                version: 4,
+                build: None,
+                kind: Kind::Native,
+                application: crate::instance::APPLICATION_ID.into(),
+                boot: proof.boot_id.clone(),
+                terminal: source.id,
+                holder: Process { pid, start: 1 },
+                root: Process {
+                    pid: pid + 1,
+                    start: 2,
+                },
+            },
+            proof,
+            sources: vec![source_digest(source).unwrap()],
+            archive_head: None,
+            paired_closed: false,
+            paired_holder: None,
+        }
+    }
+
+    #[test]
+    fn compaction_preserves_exact_predecessor_and_late_legacy_release() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let directory = directory.path();
+        let original = super::super::tests::recovery().source;
+        let boot = &original.proof.as_ref().unwrap().boot_id;
+        let mut original_receipt = receipt_for(&original, 100);
+        let pair = Record {
+            kind: Kind::Terminal,
+            terminal: TerminalId::new(),
+            holder: Process {
+                pid: 701,
+                start: 123,
+            },
+            ..original_receipt.record.clone()
+        };
+        original_receipt.paired_holder = Some(pair.clone());
+        let holder = &original_receipt.record.holder;
+        let flat = legacy::path(directory, original.id, holder, ReceiptKind::Exact);
+        save(&flat, &original_receipt).unwrap();
+
+        // Other incarnations of the same pane cannot spend the exact lookup's
+        // budget. A successor has its own descriptor while the pane can still
+        // retry from the original issuance.
+        for turn in 1..=130 {
+            let mut switched = original.clone();
+            switched.launch.session_id = Some(format!("switched-{turn}"));
+            let receipt = receipt_for(&switched, 100 + turn);
+            let path = legacy::path(
+                directory,
+                original.id,
+                &receipt.record.holder,
+                ReceiptKind::Exact,
+            );
+            save(&path, &receipt).unwrap();
+        }
+        let successor = super::super::tests::recovery().source;
+        let successor_receipt = receipt_for(&successor, 300);
+        successor_receipt.record.create(directory).unwrap();
+
+        Legacy::compact(directory, boot).unwrap();
+        assert!(!flat.exists());
+        assert!(
+            Legacy::for_directory(directory)
+                .unwrap()
+                .0
+                .owners(original.id)
+                .next()
+                .is_none()
+        );
+        let get = |source: &crate::chat::Session| {
+            visit_source(
+                directory,
+                source,
+                boot,
+                None,
+                ReceiptKind::ORDINARY,
+                |_, _| true,
+            )
+            .unwrap()
+        };
+        assert!(get(&successor).is_none());
+        let (matched, kind) = get(&original).unwrap();
+        assert_eq!(matched.record, original_receipt.record);
+        assert_eq!(matched.paired_holder.as_ref(), Some(&pair));
+        assert!(!matched.paired_closed);
+
+        // A reader with the old scan limit cannot take custody of this
+        // pane's receipts. Keep all indexed proof if export is refused.
+        assert!(export_close_receipts(directory, boot).is_err());
+        assert!(get(&original).is_some());
+
+        // An interrupted export and re-import cannot undo proof from the
+        // matching paired owner, whichever format confirmed it first.
+        let mut confirmed = original_receipt.clone();
+        confirmed.paired_closed = true;
+        save(&flat, &confirmed).unwrap();
+        Legacy::compact(directory, boot).unwrap();
+        assert!(get(&original).unwrap().0.paired_closed);
+        assert!(kind == ReceiptKind::Exact);
+        save(&flat, &original_receipt).unwrap();
+        Legacy::compact(directory, boot).unwrap();
+        assert!(get(&original).unwrap().0.paired_closed);
+        assert!(!flat.exists());
+
+        let late = legacy::path(
+            directory,
+            successor.id,
+            &successor_receipt.record.holder,
+            ReceiptKind::Exact,
+        );
+        save(&late, &successor_receipt).unwrap();
+        assert!(
+            get(&successor).is_none(),
+            "publication alone does not retire discovery"
+        );
+        successor_receipt.record.remove_record(directory).unwrap();
+        assert_eq!(get(&successor).unwrap().0.record, successor_receipt.record);
+        let mut unissued = original.clone();
+        unissued.launch.session_id = Some("never-issued".into());
+        assert!(get(&unissued).is_none());
+    }
+
+    #[test]
+    fn archive_alias_remains_searchable_after_its_lineage_is_reclaimed() {
+        const FIXTURE: &str = "CAGENTS_NATIVE_RECEIPT_ARCHIVE_TEST";
+        let Some(fixture) = std::env::var_os(FIXTURE) else {
+            let directory = crate::test_fixture::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "chat::native_holder::cleanup::tests::archive_alias_remains_searchable_after_its_lineage_is_reclaimed"])
+                .env(FIXTURE, directory.path())
+                .env("XDG_DATA_HOME", directory.path().join("data"))
+                .env("HOME", directory.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        };
+        let fixture = Path::new(&fixture);
+        let directory = fixture.join("receipts");
+        let earlier = super::super::tests::recovery().source;
+        let mut current = earlier.clone();
+        current.launch.session_id = Some("confirmed-thread".into());
+        let mut receipt = receipt_for(&current, 42);
+        let archive = crate::upgrade::handoff::Store::discover().unwrap();
+        receipt.archive_head = Some(archive.append_native_source(None, &earlier).unwrap());
+        let archive_directory = archive.path.parent().unwrap().canonicalize().unwrap();
+        assert!(archive_directory.starts_with(fixture.canonicalize().unwrap()));
+        drop(archive);
+        Store::writer(&directory)
+            .unwrap()
+            .insert([(receipt.clone(), ReceiptKind::Exact)])
+            .unwrap();
+        fs::rename(archive_directory, fixture.join("retired-archive")).unwrap();
+        let result = visit_source(
+            &directory,
+            &earlier,
+            &receipt.record.boot,
+            None,
+            ReceiptKind::ORDINARY,
+            |_, _| true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.0.record, receipt.record);
+        export_close_receipts(&directory, &receipt.record.boot).unwrap();
+        let mut store = Store::writer(&directory).unwrap();
+        assert!(
+            store
+                .owner(
+                    &receipt.record.boot,
+                    earlier.id,
+                    &receipt.record.holder,
+                    ReceiptKind::Exact
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(!store.publish(&receipt, ReceiptKind::Exact).unwrap());
+        let flat = legacy::path(
+            &directory,
+            earlier.id,
+            &receipt.record.holder,
+            ReceiptKind::Exact,
+        );
+        assert!(
+            legacy::read(&flat)
+                .unwrap()
+                .unwrap()
+                .recognizes(source_digest(&earlier).unwrap())
+        );
+    }
+
+    #[test]
+    fn holder_retry_replaces_unsettled_proof_after_adoption() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let original = super::super::tests::recovery().source;
+        let mut adopted = original.clone();
+        adopted.proof.as_mut().unwrap().host_incarnation = "adopted".into();
+        let first = receipt_for(&original, 42);
+        let mut retry = receipt_for(&adopted, 42);
+        retry.sources.push(source_digest(&original).unwrap());
+        assert_eq!(first.record, retry.record);
+
+        let mut store = Store::writer(directory.path()).unwrap();
+        assert!(store.publish(&first, ReceiptKind::Exact).unwrap());
+        assert!(store.publish(&retry, ReceiptKind::Exact).unwrap());
+        let matched = store
+            .owner(
+                &retry.record.boot,
+                retry.record.terminal,
+                &retry.record.holder,
+                ReceiptKind::Exact,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(matched.proof, retry.proof);
+        for source in [&original, &adopted] {
+            let receipts = store
+                .source(
+                    &retry.record.boot,
+                    source.id,
+                    source_digest(source).unwrap(),
+                )
+                .unwrap();
+            assert!(receipts.len() == 1 && receipts[0].0.proof == retry.proof);
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -757,12 +1156,14 @@ mod tests {
             paired_holder: None,
         };
         let boot = receipt.proof.boot_id.clone();
-        let path = directory.path().join(format!("{}-42-1.closed", source.id));
+        let mut store = Store::writer(directory.path()).unwrap();
         let inspect = |source: &crate::chat::Session| {
             inspect_closed_source_in(source, &boot, directory.path()).unwrap()
         };
         assert!(!inspect(&source));
-        save(&path, &receipt).unwrap();
+        store
+            .insert([(receipt.clone(), ReceiptKind::Exact)])
+            .unwrap();
         assert!(inspect(&source));
         let mut different = source.clone();
         different.launch.session_id = Some("different-conversation".into());
@@ -774,9 +1175,36 @@ mod tests {
         receipt.record.create(directory.path()).unwrap();
         assert!(!inspect(&source));
         receipt.record.remove_record(directory.path()).unwrap();
+        store.remove(&receipt.record, ReceiptKind::Exact).unwrap();
         receipt.paired_closed = false;
-        save(&path, &receipt).unwrap();
+        store.insert([(receipt, ReceiptKind::Exact)]).unwrap();
         assert!(!inspect(&source));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn source_inspection_reads_only_exact_legacy_scope() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let directory = directory.path();
+        let source = super::super::tests::recovery().source;
+        let mut receipt = receipt_for(&source, 42);
+        receipt.paired_closed = true;
+        let flat = legacy::path(
+            directory,
+            source.id,
+            &receipt.record.holder,
+            ReceiptKind::Exact,
+        );
+        let unrelated = Process { pid: 11, start: 1 };
+        fs::File::create(legacy::path(
+            directory,
+            source.id,
+            &unrelated,
+            ReceiptKind::Spared,
+        ))
+        .unwrap();
+        save(&flat, &receipt).unwrap();
+        assert!(inspect_closed_source_in(&source, &receipt.record.boot, directory).unwrap());
     }
 
     #[cfg(target_os = "linux")]

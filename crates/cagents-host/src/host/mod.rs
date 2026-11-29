@@ -852,6 +852,7 @@ pub fn downgrade_store(target: u32) -> Result<Option<u32>, String> {
         crate::upgrade::floor::preserve_for_downgrade().map_err(|error| {
             format!("Cannot protect captured chat history before downgrade: {error}")
         })?;
+        crate::chat::native_holder::export_close_receipts_for_downgrade()?;
         model::Registry::downgrade(target)
     })
 }
@@ -1365,6 +1366,16 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(target_os = "macos")]
     if _durable_workspace && let Some(ready) = &ready_admission {
         ready.finish_workspace_initialization()?;
+    }
+    // A Ready candidate must first record its workspace effects. Before
+    // that fence the updater may return to a source that reads flat receipts.
+    let receipt_proof = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .proof()
+        .clone();
+    if let Err(error) = crate::chat::native_holder::maintain_close_receipts(&receipt_proof) {
+        tracing::warn!(%error, "could not compact native close receipts");
     }
     if saved_state_claim.is_some()
         && let Err(error) = model::floor::restore_rollback_history(&host)

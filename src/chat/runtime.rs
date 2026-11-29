@@ -979,6 +979,7 @@ impl LocalHandle {
                     record_observer,
                     stop,
                     detached_work: detached_work.clone(),
+                    retain_cleanup_receipt: retain_cleanup_receipt.clone(),
                     incoming,
                     wake: reader,
                     notify,
@@ -1552,18 +1553,10 @@ impl LocalHandle {
         generation: u64,
         detached: DetachedWork,
     ) -> Result<(), String> {
-        // Publish retention before the actor's close fence: it may begin
-        // teardown immediately after acknowledging that fence.
-        if matches!(
-            self.native_continuity(),
-            super::NativeContinuity::Durable { .. }
-        ) {
-            self.0.retain_cleanup_receipt.store(true, Ordering::Release);
-        }
         if !self.claim_idle_close(generation, IdleClose::AccountSwitch(detached))? {
             return Err("Provider state changed before conditional idle close".into());
         }
-        self.close_for_resume()
+        self.close()
     }
 
     /// Checks readiness on the actor after all previously queued commands.
@@ -3093,6 +3086,7 @@ struct Actor {
     stop: Arc<AtomicBool>,
     /// What teardown leaves running; see [`ActorCommand::CloseIfIdle`].
     detached_work: Arc<DetachedDecision>,
+    retain_cleanup_receipt: Arc<AtomicBool>,
     incoming: crossbeam_channel::Receiver<CommandRequest>,
     wake: UnixStream,
     notify: Arc<dyn Fn(Update) + Send + Sync>,
@@ -4190,6 +4184,14 @@ impl Actor {
                     if unchanged {
                         if let Some(detached) = mode.detached_work() {
                             self.detached_work.decide(detached);
+                        }
+                        if matches!(mode, IdleClose::AccountSwitch(_))
+                            && matches!(
+                                state.native_continuity,
+                                super::NativeContinuity::Durable { .. }
+                            )
+                        {
+                            self.retain_cleanup_receipt.store(true, Ordering::Release);
                         }
                         self.stop.store(true, Ordering::Release);
                     }

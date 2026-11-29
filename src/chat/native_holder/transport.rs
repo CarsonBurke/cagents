@@ -90,6 +90,8 @@ struct Spawn {
     environment: BTreeMap<String, String>,
     recovery: Recovery,
     directory_fd: Option<RawFd>,
+    #[serde(default)]
+    indexed_receipts: bool,
 }
 
 impl Spawn {
@@ -167,6 +169,8 @@ enum Request {
         only_requested_source: bool,
         #[serde(default)]
         archive_reference: bool,
+        #[serde(default)]
+        indexed_receipts: bool,
     },
     PinnedLaunchDirectory,
     /// Stop the provider and every child of the holder.
@@ -662,6 +666,7 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
     let directory_fd = Some(directory.as_raw_fd());
     let request = Spawn {
         directory_fd,
+        indexed_receipts: true,
         program: spec.program,
         arguments: spec.arguments,
         directory: spec.working_directory,
@@ -977,6 +982,7 @@ fn adopt_with_history(
             application: Some(crate::instance::APPLICATION_ID.into()),
             only_requested_source: !import_history,
             archive_reference: true,
+            indexed_receipts: true,
         },
         TIMEOUT,
     )?;
@@ -1059,6 +1065,7 @@ struct Residence {
     _working_directory: Option<std::fs::File>,
     provider_pidfd: crate::pinned_process::PinnedProcess,
     owner_application: String,
+    indexed_receipts: bool,
     #[cfg(target_os = "macos")]
     update_server: Option<Process>,
     #[cfg(target_os = "macos")]
@@ -1153,6 +1160,7 @@ impl Residence {
             scope,
             provider_pidfd,
             owner_application: crate::instance::APPLICATION_ID.into(),
+            indexed_receipts: spawn.indexed_receipts,
             directory,
             listener,
             record,
@@ -1245,6 +1253,7 @@ impl Residence {
                 .ok_or("Native holder has no release proof")?,
             &self.recovery,
             kind,
+            self.indexed_receipts,
         )?;
         #[cfg(target_os = "macos")]
         self.listener.retire()?;
@@ -1585,6 +1594,7 @@ impl Residence {
                     application,
                     only_requested_source,
                     archive_reference,
+                    indexed_receipts,
                 } => {
                     let application =
                         application.unwrap_or_else(|| self.record.application.clone());
@@ -1601,6 +1611,9 @@ impl Residence {
                     match self.recovery.adopt(&source, proof) {
                         Ok(()) => {
                             self.owner_application = application;
+                            // A previous daemon may read only the flat format
+                            // when a staged update rolls back.
+                            self.indexed_receipts = indexed_receipts;
                             let sources =
                                 only_requested_source.then(|| std::slice::from_ref(&source));
                             let report =
@@ -2537,6 +2550,7 @@ exec /bin/sleep 60
                 environment: BTreeMap::new(),
                 recovery: super::super::tests::recovery(),
                 directory_fd: None,
+                indexed_receipts: false,
             };
             let mut child = spawn.command().stdin(Stdio::piped()).spawn().unwrap();
             let mut tool_gate = child.stdin.take().unwrap();
@@ -2690,6 +2704,7 @@ exec /bin/sleep 60
                 environment: BTreeMap::new(),
                 recovery: super::super::tests::recovery(),
                 directory_fd: None,
+                indexed_receipts: false,
             };
             let mut child = spawn.command().stdin(Stdio::piped()).spawn().unwrap();
             let gate = child.stdin.take().unwrap();
