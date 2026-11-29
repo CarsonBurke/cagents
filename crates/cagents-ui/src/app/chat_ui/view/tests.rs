@@ -6801,8 +6801,9 @@ fn composer_keeps_the_microphone_at_the_trailing_edge() {
 
 /// A cancel that also stops background subagents waits for a second
 /// press. Stop and the draft keep their place while it waits, so the
-/// second press lands where the first did, and the line above the draft
-/// says what that press stops.
+/// second press lands where the first did, and the line above the
+/// composer says what that press stops. (A draft takes Stop's place with
+/// Send; Escape still confirms then.)
 #[test]
 fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
     let roles = ["chat-stop", "chat-composer"];
@@ -6823,7 +6824,6 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
             items: Vec::new(),
         });
     }
-    runtime.composer = text_editor::Content::with_text("Run the tests again");
     for width in [470.0_f32, 900.0] {
         let waiting = |runtime: &mut Runtime, armed: bool| {
             runtime.interrupt_armed = armed.then(Instant::now);
@@ -6851,7 +6851,8 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
 
 /// While a message is only on its way, there is no turn in view: the
 /// composer invites a message rather than steering. Stop is offered while
-/// the conversation reports working, whether or not its turn has begun.
+/// the conversation reports working with nothing drafted, whether or not
+/// its turn has begun.
 #[test]
 fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
     let roles = ["chat-submit-0", "chat-stop", "chat-composer"];
@@ -6888,6 +6889,12 @@ fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
         "Queue for the next turn"
     );
     Arc::make_mut(&mut runtime.snapshot).busy = true;
+    let laid = lay_out(&runtime, 900.0, None, &roles);
+    assert!(
+        !laid.controls.contains_key("chat-stop"),
+        "the draft's Send stands in for Stop"
+    );
+    runtime.composer = text_editor::Content::new();
     let laid = lay_out(&runtime, 900.0, None, &roles);
     assert!(laid.controls.contains_key("chat-stop"));
 }
@@ -13314,14 +13321,13 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                         Some(stop.unwrap_or_else(|| panic!("{state}: Stop: {controls:?}")))
                     }
                     (true, false) => {
-                        let stop = stop.unwrap_or_else(|| {
-                            panic!("{state}: Stop stays beside a follow-up: {controls:?}")
-                        });
-                        let send = send.unwrap_or_else(|| {
+                        assert!(
+                            stop.is_none(),
+                            "{state}: the follow-up's send takes Stop's place: {controls:?}"
+                        );
+                        Some(send.unwrap_or_else(|| {
                             panic!("{state}: the follow-up can be sent: {controls:?}")
-                        });
-                        assert!(send.x1 <= stop.x0, "{state}: send precedes Stop");
-                        Some(send)
+                        }))
                     }
                 };
                 // One row: `+` before the draft, the trailing controls
