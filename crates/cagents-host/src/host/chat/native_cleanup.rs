@@ -163,7 +163,7 @@ fn close_retained_inner(
             };
         }
     }
-    let (proof, pending, actor, named) = {
+    let (proof, pending, actor, named, archived_source) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down
             || if let Some(closing) = closing {
@@ -183,6 +183,7 @@ fn close_retained_inner(
         }) {
             return Err("The exact hosted attachment changed before native cleanup".into());
         }
+        let mut archived_source = None;
         let actor = if let Some(record) = state.chats.get(&source.id) {
             // Ordinary close has joined this exact captured attachment and
             // proved its provider teardown. A retained protocol diagnosis must
@@ -202,9 +203,11 @@ fn close_retained_inner(
                     .get(&source.id)
                     .is_some_and(|aliases| aliases.iter().any(|alias| alias.source == *source))
             {
-                return Err(
-                    "The completed native actor does not match this exact descriptor".into(),
-                );
+                let store = state
+                    .upgrade_evidence
+                    .clone()
+                    .ok_or("The completed native actor does not match this exact descriptor")?;
+                archived_source = Some((store, observed));
             }
             Some(record.handle.clone())
         } else {
@@ -231,10 +234,35 @@ fn close_retained_inner(
             state.chat_spawning.insert(source.id, source.clone());
             state.inventory_changed();
         }
-        (state.proof().clone(), pending, actor, named)
+        (
+            state.proof().clone(),
+            pending,
+            actor,
+            named,
+            archived_source,
+        )
     };
     let mut local_startup = None;
     let result = (|| {
+        if let Some((store, observed)) = archived_source {
+            if !store.proves_exact_recovered_source(source, &observed)? {
+                return Err(
+                    "The completed native actor does not match this exact descriptor".into(),
+                );
+            }
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if state.proof() != &proof
+                || state.shutting_down
+                || !state.chats.get(&source.id).is_some_and(|record| {
+                    actor
+                        .as_ref()
+                        .is_some_and(|actor| record.handle.same_attachment(actor))
+                        && record.current_session() == observed
+                })
+            {
+                return Err("The exact hosted attachment changed before native cleanup".into());
+            }
+        }
         local_startup = super::retained_actor::prove_local_startup_closed(host, source, &named)?;
         let socket = registry::socket(&registry::directory(Kind::Native)?, source.id);
         let mut receipt = match &pending {
