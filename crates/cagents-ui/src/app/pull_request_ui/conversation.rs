@@ -1198,40 +1198,41 @@ fn work_row<'a>(
             .align_y(Alignment::Center)
             .into()
     });
-    // A pull request's marks give way to its actions while the pointer is on
-    // its row or a button has focus: reviewing it here, where Projects can,
-    // and opening it on GitHub, which a merged or closed one is mostly
-    // opened for. Pressing the rest of the row still shows its changes here.
+    // A pull request's actions show over the end of its row while the
+    // pointer is on it or a button has focus, hiding its marks: reviewing it
+    // here, where Projects can, and opening it on GitHub, which a merged or
+    // closed one is mostly opened for. Pressing the rest of the row still
+    // shows its changes here. At rest the title runs up to the marks, or to
+    // the row's end without them, keeping no room for the hidden actions.
+    if let Some(idle) = idle {
+        row = row.marks(idle);
+    }
     let opens = work.pull_request().and_then(|row| {
         let browser = Url::parse(&row.url()).ok()?;
         Some((row.number, review.then(|| open(row)).flatten(), browser))
     });
     let region = crate::ui_controls::hover_reveal::Region::new();
-    match (opens, idle) {
-        (Some((number, reviewing, browser)), idle) => {
-            let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(2);
-            if let Some(reviewing) = reviewing {
-                actions.push(
-                    crate::ui_controls::icon_button(Icon::PullRequest, open_label(number, true))
-                        .on_press(reviewing)
-                        .into(),
-                );
-            }
+    if let Some((number, reviewing, browser)) = opens {
+        let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(2);
+        if let Some(reviewing) = reviewing {
             actions.push(
-                crate::ui_controls::icon_button(Icon::PopOut, open_label(number, false))
-                    .on_press(Action::OpenInBrowser(browser))
+                crate::ui_controls::icon_button(Icon::PullRequest, open_label(number, true))
+                    .on_press(reviewing)
                     .into(),
             );
-            row = row.trailing(crate::ui_controls::hover_reveal::reveal(
-                idle.unwrap_or_else(|| iced::widget::Space::new().into()),
-                widget::row::with_children(actions)
-                    .spacing(space::XXS)
-                    .align_y(Alignment::Center),
-                &region,
-            ));
         }
-        (None, Some(idle)) => row = row.trailing(idle),
-        (None, None) => {}
+        actions.push(
+            crate::ui_controls::icon_button(Icon::PopOut, open_label(number, false))
+                .on_press(Action::OpenInBrowser(browser))
+                .into(),
+        );
+        row = row.hover_actions(
+            widget::row::with_children(actions)
+                .spacing(space::XXS)
+                .align_y(Alignment::Center),
+            &region,
+            inspector_ground,
+        );
     }
     // The changes mark comes last on every row, so it lines up down the
     // list, and stays while the pointer is on the row so its tooltip can be
@@ -1263,6 +1264,11 @@ fn work_row<'a>(
         }
         widget::menu::items(&HashMap::new(), entries)
     })
+}
+
+/// The surface the inspector's rows sit on: the panel's own background.
+fn inspector_ground(theme: &cosmic::Theme) -> iced::Color {
+    theme.cosmic().background(false).base.into()
 }
 
 /// What opening a pull request from its row does, said on its button.
@@ -2144,6 +2150,162 @@ mod tests {
             messages.as_slice(),
             [Action::Choose { key: WorkKey::Worktree(path), .. }] if path == Path::new("/cache")
         ));
+    }
+
+    /// A pull request's title runs to its row's end at rest, keeping no
+    /// room for the actions a hover shows over its end; a mark that is
+    /// present ends it instead. Revealing the actions moves nothing, and a
+    /// press on one is the action's, not the row's.
+    #[test]
+    fn a_pull_request_title_runs_under_its_hidden_actions() {
+        use cosmic::iced::{
+            Rectangle, Size,
+            advanced::{
+                Layout, Shell, clipboard, layout,
+                widget::{Operation, Tree, operation},
+            },
+            mouse,
+        };
+
+        #[derive(Default)]
+        struct Parts {
+            texts: Vec<(String, Rectangle)>,
+            focusables: Vec<Rectangle>,
+        }
+        impl Operation for Parts {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _: Option<&widget::Id>, bounds: Rectangle, text: &str) {
+                self.texts.push((text.to_owned(), bounds));
+            }
+            fn focusable(
+                &mut self,
+                _: Option<&widget::Id>,
+                bounds: Rectangle,
+                _: &mut dyn operation::Focusable,
+            ) {
+                self.focusables.push(bounds);
+            }
+        }
+
+        let width = 280.0;
+        let viewport = Rectangle::with_size(Size::new(width, 400.0));
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let card = CardId::new();
+        let choices = Choices::default();
+        let mut checked = row(2, Relation::Created);
+        checked.checks = vec![check("lint", CheckState::Failed)];
+        for (pull_request, marked) in [(row(1, Relation::Created), false), (checked, true)] {
+            let title = pull_request
+                .pull_request
+                .as_ref()
+                .map(|pr| pr.title.clone())
+                .unwrap();
+            let mut state = State::default();
+            let conversation = TerminalId::new();
+            state.retarget(Some(conversation));
+            state.update(with_worktrees(
+                conversation,
+                1,
+                vec![pull_request],
+                Vec::new(),
+            ));
+            let work = state.work(None, &|_| true);
+            let mut element = view(
+                card,
+                &state,
+                &choices,
+                &work,
+                None,
+                false,
+                false,
+                &|_| true,
+                &|_, _| true,
+            );
+            let mut tree = Tree::new(&element);
+            let mut node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            let parts =
+                |element: &mut Element<'_, Action>, tree: &mut Tree, node: &layout::Node| {
+                    let mut parts = Parts::default();
+                    element
+                        .as_widget_mut()
+                        .operate(tree, Layout::new(node), &renderer, &mut parts);
+                    let title = parts
+                        .texts
+                        .iter()
+                        .find(|(text, _)| *text == title)
+                        .expect("the title is laid out")
+                        .1;
+                    (title, parts.focusables)
+                };
+            let (resting, focusables) = parts(&mut element, &mut tree, &node);
+            let [row, .., browser] = focusables[..] else {
+                panic!("the row and its actions: {focusables:?}");
+            };
+            let content_end = row.x + row.width - list::INSET;
+            if marked {
+                assert!(
+                    resting.x + resting.width < content_end - design::COMPACT_ICON_SIZE as f32,
+                    "{title:?} {resting:?} runs under its checks mark"
+                );
+            } else {
+                assert!(
+                    (resting.x + resting.width - content_end).abs() < 0.5,
+                    "{title:?} {resting:?} stops short of the row's end at {content_end}"
+                );
+            }
+            // Over the browser action, which shows where the title ends.
+            let at = browser.center();
+            let send =
+                |element: &mut Element<'_, Action>, tree: &mut Tree, node: &layout::Node, event| {
+                    let mut messages = Vec::new();
+                    element.as_widget_mut().update(
+                        tree,
+                        &iced::Event::Mouse(event),
+                        Layout::new(node),
+                        mouse::Cursor::Available(at),
+                        &renderer,
+                        &mut clipboard::Null,
+                        &mut Shell::new(&mut messages),
+                        &viewport,
+                    );
+                    messages
+                };
+            send(
+                &mut element,
+                &mut tree,
+                &node,
+                mouse::Event::CursorMoved { position: at },
+            );
+            node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            let (hovered, _) = parts(&mut element, &mut tree, &node);
+            assert_eq!(resting, hovered, "revealing the actions moved {title:?}");
+            let mut messages = send(
+                &mut element,
+                &mut tree,
+                &node,
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+            );
+            messages.extend(send(
+                &mut element,
+                &mut tree,
+                &node,
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ));
+            assert!(
+                matches!(messages.as_slice(), [Action::OpenInBrowser(_)]),
+                "{title:?}: {messages:?}"
+            );
+        }
     }
 
     /// The height the list reports is the height it lays out at, so its

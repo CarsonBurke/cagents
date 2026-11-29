@@ -29,6 +29,8 @@ mod qr_code;
 pub use qr_code::{QrMatrix, qr_code};
 mod reserved;
 mod responsive;
+mod row_end;
+pub use row_end::{RowEnd, RowFill, row_end};
 mod shrinkable;
 mod tabs;
 mod trailing;

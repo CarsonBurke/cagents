@@ -103,22 +103,15 @@ const ROW_TEXT_LINE: f32 = 21.0;
 /// spacing, because `row_interaction`'s pointer regions and the rail's
 /// row width are derived from it and neither of those can ask a theme.
 const ROW_GUTTER: f32 = space::XS;
-/// The live-indicator slot, reserved whether or not the row has an indicator
-/// this frame. A spinner, a state's mark, and a one-figure unread or chat
-/// count all fit in it, so a label cannot reflow when an agent starts working
-/// or a chat opens. A count of ten or more, or an unread count beside a more
-/// urgent mark, widens the slot towards the label rather than drawing over it.
+/// The column a live indicator takes at a row's end while it has one. A
+/// spinner, a state's mark, and a one-figure unread or chat count all fit
+/// in it, so indicators line up down the list; a count of ten or more, or
+/// an unread count beside a more urgent mark, widens it towards the title.
+/// A row with no indicator keeps no room for one: its title runs to the
+/// row's end, and an indicator that arrives ends the title's visible text
+/// earlier without moving anything else in the row.
 const ROW_STATUS_WIDTH: f32 = design::ROW_ICON_SIZE as f32;
 const _: () = assert!(ROW_STATUS_WIDTH >= crate::ui_controls::COUNT_BADGE_HEIGHT);
-/// The status slot of a channel row, whose hover reveals a delete control
-/// over its end, where the slot is. The control is laid over the row
-/// without moving anything, so the slot is reserved at rest as wide as the
-/// control reaches past the row's inset and the gutter before the slot: the
-/// control then covers the slot and never the title beside it. The
-/// indicator keeps its own column at the slot's end, in line with every
-/// other row's.
-const ROW_DELETE_STATUS_WIDTH: f32 = ICON_CONTROL_SIZE - 2.0 * ROW_GUTTER;
-const _: () = assert!(ROW_DELETE_STATUS_WIDTH >= ROW_STATUS_WIDTH);
 /// The project header's hover-revealed commands: disclose, new channel, new
 /// worktree. Reserved inside the header row so a long project name fades
 /// instead of running under them, and read by `row_interaction::header_at` so
@@ -7530,9 +7523,6 @@ struct RowGrid {
     /// The rail renders one centred glyph per row, with its status pinned to
     /// the glyph's corners; see [`rail`].
     compact: bool,
-    /// The row's hover reveals a delete control over its end; see
-    /// [`ROW_DELETE_STATUS_WIDTH`].
-    deletable: bool,
 }
 
 /// One row's content while its slots are being filled.
@@ -7543,7 +7533,6 @@ impl RowGrid {
         Self {
             kind: RowKind::Project,
             compact,
-            deletable: false,
         }
     }
 
@@ -7551,15 +7540,6 @@ impl RowGrid {
         Self {
             kind: RowKind::Child,
             compact,
-            deletable: false,
-        }
-    }
-
-    /// The same grid for a row whose end a hover-revealed delete covers.
-    const fn deletable(self) -> Self {
-        Self {
-            deletable: true,
-            ..self
         }
     }
 
@@ -7594,12 +7574,13 @@ impl RowGrid {
         })
     }
 
-    /// Leading icon slot, label slot, and the reserved indicator slot.
+    /// Leading icon slot, then the label across the rest of the row, ended
+    /// by the live indicator while there is one.
     ///
     /// Durable badges - primary, detached, locked, dirty, checks - are pushed
     /// after this and inherit the gutter: they are facts about a worktree
-    /// rather than live activity, so they neither compete for the reserved
-    /// slot nor move when an agent wakes up.
+    /// rather than live activity, so they neither compete with the indicator
+    /// nor move when an agent wakes up.
     fn content<'a>(
         self,
         icon: impl Into<Element<'a, SidebarAction>>,
@@ -7615,15 +7596,26 @@ impl RowGrid {
                     .center_x(Length::Fixed(ROW_ICON_WIDTH))
                     .center_y(Length::Fill),
             );
-        if let Some(label) = label {
-            content = content.push(label);
-        }
-        if matches!(self.kind, RowKind::Child) {
-            let mut status = at_least(slot(status), ROW_STATUS_WIDTH, Alignment::Center);
-            if self.deletable {
-                status = at_least(status, ROW_DELETE_STATUS_WIDTH, Alignment::End);
+        match (label, self.kind) {
+            (Some(label), RowKind::Child) => {
+                // The indicator's column is laid out only while it has
+                // something in it, so an idle row's label reaches its end.
+                let width = if status.is_some() {
+                    ROW_STATUS_WIDTH
+                } else {
+                    0.0
+                };
+                let status = at_least(slot(status), width, Alignment::Center);
+                content = content.push(
+                    widget::container(
+                        crate::ui_controls::row_end(label, Some(status)).gap(self.gutter()),
+                    )
+                    .width(Length::Fill)
+                    .center_y(Length::Fill),
+                );
             }
-            content = content.push(widget::container(status).center_y(Length::Fill));
+            (Some(label), RowKind::Project) => content = content.push(label),
+            (None, _) => {}
         }
         content
     }
@@ -9314,7 +9306,7 @@ fn channel_view(
     selection_count: Option<usize>,
     query: &str,
 ) -> Element<'static, SidebarAction> {
-    let grid = RowGrid::child(compact).deletable();
+    let grid = RowGrid::child(compact);
     let deletion = channel.deletion.as_ref();
     let deleting = deletion == Some(&RowDeletion::Deleting);
     let ink = channel_ink(channel, listing);
@@ -9765,32 +9757,48 @@ fn row_quick_delete(
         .id(id)
         .name(label.to_owned())
         .on_press_maybe(action);
+    let width = quick_delete_width(covers) + QUICK_DELETE_LEAD;
     let ground = widget::container(crate::interaction::tooltip(control, label.to_owned()))
-        .align_right(quick_delete_width(covers))
+        .align_right(width)
         .height(WORKTREE_ROW_HEIGHT)
-        .class(hovered_row_end(selected));
+        .class(hovered_row_end(selected, width, QUICK_DELETE_LEAD));
     let controls = widget::container(ground).align_right(Length::Fill).into();
     RowInteraction::actions(content, controls, 0.0)
 }
 
-/// How far in from a row's end [`row_quick_delete`]'s fill reaches over a
-/// status `covers` wide at the end of the row's content.
+/// How far [`row_quick_delete`]'s fill fades in over the title before the
+/// part of it that covers: as far as a title that runs out of room fades.
+const QUICK_DELETE_LEAD: f32 = crate::interaction::OVERFLOW_FADE;
+
+/// How far in from a row's end [`row_quick_delete`]'s opaque fill reaches
+/// over a status `covers` wide at the end of the row's content.
 fn quick_delete_width(covers: f32) -> f32 {
     ICON_CONTROL_SIZE.max(ROW_GUTTER + covers).ceil()
 }
 
 /// The opaque fill of a hovered row's trailing end: the row's hovered fill
-/// laid over the sidebar's ground, rounded on the right as the row is.
-fn hovered_row_end(selected: bool) -> theme::Container<'static> {
+/// laid over the sidebar's ground, rounded on the right as the row is. Its
+/// first `lead` pixels of `width` fade in over the title beneath, so the
+/// title gives way to the control rather than being cut at its edge.
+fn hovered_row_end(selected: bool, width: f32, lead: f32) -> theme::Container<'static> {
     theme::Container::custom(move |theme| {
         let ground: cosmic::iced::Color = theme.cosmic().primary(false).base.into();
-        let ink: cosmic::iced::Color = theme.current_container().on.into();
-        let alpha = HOVERED_ROW_ALPHA + if selected { SELECTED_ROW_ALPHA } else { 0.0 };
+        let fill = opaque_row_fill(theme, ground, true, selected);
         let radius = theme.cosmic().corner_radii.radius_s;
+        let opaque = (lead / width).clamp(0.0, 1.0);
         cosmic::iced::widget::container::Style {
-            background: Some(cosmic::iced::Background::Color(design::mix(
-                ground, ink, alpha,
-            ))),
+            // iced points 0 rad upwards; a quarter turn runs the fill from
+            // clear at the start towards its opaque end.
+            background: Some(cosmic::iced::Background::Gradient(
+                cosmic::iced::Gradient::Linear(
+                    cosmic::iced::gradient::Linear::new(cosmic::iced::Radians(
+                        std::f32::consts::FRAC_PI_2,
+                    ))
+                    .add_stop(0.0, cosmic::iced::Color { a: 0.0, ..fill })
+                    .add_stop(opaque, fill)
+                    .add_stop(1.0, fill),
+                ),
+            )),
             border: cosmic::iced::Border {
                 radius: [0.0, radius[1], radius[2], 0.0].into(),
                 ..Default::default()
@@ -9798,6 +9806,21 @@ fn hovered_row_end(selected: bool) -> theme::Container<'static> {
             ..Default::default()
         }
     })
+}
+
+/// The fill a row in [`sidebar_button_style`] shows over `ground`, made
+/// opaque: what a control laid over the row's end paints so the row runs
+/// on beneath it unseen.
+pub fn opaque_row_fill(
+    theme: &cosmic::Theme,
+    ground: cosmic::iced::Color,
+    hovered: bool,
+    selected: bool,
+) -> cosmic::iced::Color {
+    let ink: cosmic::iced::Color = theme.current_container().on.into();
+    let alpha = if hovered { HOVERED_ROW_ALPHA } else { 0.0 }
+        + if selected { SELECTED_ROW_ALPHA } else { 0.0 };
+    design::mix(ground, ink, alpha)
 }
 
 /// The commands a channel row offers on right-click.
@@ -9980,9 +10003,8 @@ fn worktree_view(
         && worktree
             .pull_request()
             .is_some_and(|pr| pr.state == Some(WorktreePullRequestState::Merged));
-    // Unlike a channel row's, the grid keeps its usual status slot: a
-    // worktree's badges follow the slot, so the delete covers them rather
-    // than the slot, and widening it would cost the name room for nothing.
+    // A worktree's badges follow its status, so the delete covers them as
+    // well as the end of its name.
     let grid = RowGrid::child(compact);
     let deletion = worktree.deletion.as_ref();
     let deleting = deletion == Some(&RowDeletion::Deleting);
@@ -10033,12 +10055,12 @@ fn worktree_view(
             None => {}
         }
     }
-    // Durable attributes, after the reserved slot: each is a fact about the
+    // Durable attributes, after the live status: each is a fact about the
     // worktree rather than live activity, so none of them moves while an agent
     // starts or stops working. The rail has no room for any of them, and a
     // worktree on its way out has no use for them.
-    // A badge after the slot ends the row instead, and the delete covers it
-    // as it always has.
+    // A badge after the status ends the row instead, and the delete covers
+    // it as it always has.
     if !compact && !deleting {
         let indicators = worktree_indicators(worktree);
         if show_changes_icons && let Some(label) = indicators.dirty {
@@ -10049,32 +10071,21 @@ fn worktree_view(
             ));
             status_width = 0.0;
         }
-        if indicators
-            .pull_request
-            .is_some_and(SidebarPullRequest::review_requested)
-        {
+        if let Some(pr) = indicators.pull_request.filter(|pr| pr.review_requested()) {
+            content = content.push(crate::interaction::tooltip(
+                design::caption(if pr.review_requested_again {
+                    "Review again"
+                } else {
+                    "Review"
+                }),
+                if pr.review_requested_again {
+                    "Your review was requested again"
+                } else {
+                    "Your review is requested"
+                },
+            ));
             status_width = 0.0;
-        } else {
-            // The review slot follows the status even when empty, so the
-            // status ends a gutter further in from the row's end.
-            status_width += ROW_GUTTER;
         }
-        content = content.push(slot(indicators.pull_request.and_then(|pr| {
-            pr.review_requested().then(|| {
-                crate::interaction::tooltip(
-                    design::caption(if pr.review_requested_again {
-                        "Review again"
-                    } else {
-                        "Review"
-                    }),
-                    if pr.review_requested_again {
-                        "Your review was requested again"
-                    } else {
-                        "Your review is requested"
-                    },
-                )
-            })
-        })));
         if let Some(checks) = indicators
             .pull_request
             .and_then(SidebarPullRequest::active_checks)

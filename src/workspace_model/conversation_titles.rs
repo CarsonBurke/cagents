@@ -32,6 +32,7 @@ pub fn channel_title_from_prompt(prompt: &str) -> Option<String> {
     let mut best: Option<(usize, String)> = None;
     for line in prompt[..limit].lines().take(INPUT_LINES) {
         let text = without_image_placeholders(line);
+        let text = without_markdown_links(&text);
         let line = text.trim();
         let quoted = line.starts_with('>');
         let line = line.trim_start_matches(['>', ' ']);
@@ -231,6 +232,57 @@ fn without_image_placeholders(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// A Markdown link, such as the `[$solve-task](/home/me/.codex/skills/…)`
+/// Codex writes for a skill mention, reads as its text. An image reads as
+/// its alternative text. Anything that only resembles a link, such as a
+/// bracket with no target after it, stays as written.
+fn without_markdown_links(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("](") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let Some((label, after)) = link(&rest[open..]) else {
+            out.push_str(&rest[..=open]);
+            rest = &rest[open + 1..];
+            continue;
+        };
+        let lead = &rest[..open];
+        out.push_str(lead.strip_suffix('!').unwrap_or(lead));
+        out.push_str(label);
+        rest = after;
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+/// The text of the `[text](target)` link `text` starts with, and what
+/// follows it. The text and the target may hold balanced brackets and
+/// parentheses, as paths do; a link with no target is not one.
+fn link(text: &str) -> Option<(&str, &str)> {
+    let close = 1 + closing(&text[1..], '[', ']')?;
+    let target = text[close + 1..].strip_prefix('(')?;
+    let end = closing(target, '(', ')')?;
+    (!target[..end].trim().is_empty()).then(|| (&text[1..close], &target[end + 1..]))
+}
+
+/// Where `close` ends what an `open` before `text` began, past nested pairs.
+fn closing(text: &str, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    for (index, c) in text.char_indices() {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            if depth == 0 {
+                return Some(index);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
 #[cfg(feature = "host")]
 pub fn image_placeholder_prompt(text: &str) -> bool {
     // Most prompts have no attachment marker. Bound the detection the same way
@@ -333,6 +385,33 @@ mod tests {
             channel_title_from_prompt(&format!("Compare the screenshots\n{bookkeeping}"))
                 .as_deref(),
             Some("Compare the screenshots")
+        );
+    }
+
+    #[test]
+    fn markdown_links_read_as_their_text() {
+        assert_eq!(
+            channel_title_from_prompt(
+                "investiate [$solve-task](/home/user/.codex/skills/solve-task/SKILL.md)"
+            )
+            .as_deref(),
+            Some("investiate $solve-task")
+        );
+        assert_eq!(
+            channel_title_from_prompt(
+                "Fix the [sidebar rows](https://example.com/issues/(5563)) and ![the shot](a.png)"
+            )
+            .as_deref(),
+            Some("Fix the sidebar rows and the shot")
+        );
+        // Brackets that are not links stay as written.
+        assert_eq!(
+            channel_title_from_prompt("Fix the [draft] label (again)").as_deref(),
+            Some("Fix the [draft] label (again)")
+        );
+        assert_eq!(
+            without_markdown_links("Compare [a](b) with [c]()"),
+            "Compare a with [c]()"
         );
     }
 
