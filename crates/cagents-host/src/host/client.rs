@@ -2624,6 +2624,7 @@ fn process_admitted_request(
             Ok((ServerResponse::WorkspaceModel { model }, Vec::new(), false))
         }
         ClientRequest::Spawn { session, options } => {
+            tracing::debug!(target: "cagents::pane_open", stage = "spawn_received", terminal = %session.id);
             super::agent_execution::terminals::adopt(host, client_id, session.id)?;
             let terminal = spawn_terminal(host, client_id, session, options)?;
             {
@@ -2646,6 +2647,7 @@ fn process_admitted_request(
                 generation: terminal.generation,
                 event_sequence: terminal.event_sequence,
             });
+            tracing::debug!(target: "cagents::pane_open", stage = "spawn_reply_ready", terminal = %terminal.session.id);
             Ok((ServerResponse::Spawned { terminal }, extras, false))
         }
         ClientRequest::RetryPendingTerminalSave { pane, terminal_id } => {
