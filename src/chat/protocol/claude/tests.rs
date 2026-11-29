@@ -6188,7 +6188,7 @@ fn retrying_a_repaired_history_page_keeps_earlier_report_bodies() {
         json!({
             "type": "user", "uuid": "handback", "sessionId": ID, "isMeta": true,
             "origin": {"kind": "peer", "from": "a5434", "senderTaskId": "a5434", "body": format!("{HANDBACK_PREAMBLE}\n  Follow-up findings"), "handback": true},
-            "message": {"role": "user", "content": "unused"}
+            "message": {"role": "user", "content": [{"type": "tool_result"}]}
         }),
         json!({
             "type": "assistant", "uuid": "tool", "sessionId": ID,
@@ -6219,10 +6219,12 @@ fn retrying_a_repaired_history_page_keeps_earlier_report_bodies() {
         items
     };
     let fresh = earlier(&mut open());
-    assert!(fresh.iter().any(|item| matches!(
-        &item.content,
-        ItemContent::Delivery { body, .. } if body == "Findings"
-    )));
+    for expected in ["Findings", "Follow-up findings"] {
+        assert!(fresh.iter().any(|item| matches!(
+            &item.content,
+            ItemContent::Delivery { body, .. } if body == expected
+        )));
+    }
     assert_eq!(earlier(&mut retry), fresh);
 }
 

@@ -2569,6 +2569,54 @@ impl Claude {
         );
         Ok(())
     }
+
+    /// Check the saved fields a page will project before any record changes
+    /// the adapter's correlation state. An opaque carrier still follows the
+    /// same skip and delivery rules as the projection.
+    fn validate_history_record(&self, record: &HistoryRecord) -> Result<(), String> {
+        if record.gap.is_some() {
+            return Ok(());
+        }
+        let frame = &record.frame;
+        let carrier = required(frame, "uuid")?;
+        if self.retracted.contains(carrier) {
+            return Ok(());
+        }
+        // The reader removes supersedes and checks the names of resolved
+        // off-page calls before handing these records to the projection.
+        let validation = frame["message"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .try_for_each(|block| {
+                match string(block, "type") {
+                    "tool_use" | "server_tool_use" => {
+                        required(block, "id")?;
+                        required(block, "name")?;
+                    }
+                    "tool_result" => {
+                        required(block, "tool_use_id")?;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            });
+        if validation.is_ok() {
+            return validation;
+        }
+        let role = if string(frame, "type") == "user" {
+            Role::User
+        } else {
+            Role::Assistant
+        };
+        if hidden_meta(frame, role, frame["isMeta"].as_bool() == Some(true))
+            || (role == Role::User && !model_only(frame) && !delivery(frame).is_empty())
+        {
+            return Ok(());
+        }
+        validation
+    }
+
     fn message_with_tools(
         &mut self,
         frame: &Value,
@@ -2711,7 +2759,7 @@ impl Claude {
         // Code also streams is shown (see `saved_context_shown`), so a chat
         // reads the same live and reopened.
         let meta = delivered.is_empty() && frame["isMeta"].as_bool() == Some(true);
-        if meta && (role != Role::User || !saved_context_shown(frame)) {
+        if hidden_meta(frame, role, meta) {
             self.track_carrier(carrier, Vec::new(), child);
             return Ok(());
         }
@@ -4985,6 +5033,9 @@ impl Adapter for Claude {
                 // ago; which agents are still running is already known.
                 let running = self.background_agents.clone();
                 let replay = history.page().and_then(|frames| {
+                    for frame in &frames {
+                        self.validate_history_record(frame)?;
+                    }
                     let mut step = Step::default();
                     for frame in frames {
                         self.history_message(&frame, &mut step)?;
@@ -6567,6 +6618,10 @@ fn delivery(frame: &Value) -> Vec<ItemContent> {
 /// model-only intent: visible compact summaries carry that flag as well.
 fn model_only(frame: &Value) -> bool {
     frame["isMeta"].as_bool() == Some(true) && string(&frame["origin"], "kind") != "peer"
+}
+
+fn hidden_meta(frame: &Value, role: Role, meta: bool) -> bool {
+    meta && (role != Role::User || !saved_context_shown(frame))
 }
 
 /// Whether a record Claude Code saved as meta shows anything once read. Only
@@ -9574,33 +9629,6 @@ struct HistoryRecord {
     /// Messages that could not be shown at this point, in place of a record.
     gap: Option<Gap>,
 }
-impl HistoryRecord {
-    /// Check the saved block fields the projection requires before any
-    /// record in the page can change the adapter's correlation state.
-    fn validate_for_replay(&self) -> Result<(), String> {
-        if self.gap.is_some() {
-            return Ok(());
-        }
-        required(&self.frame, "uuid")?;
-        // The reader removes supersedes and verifies the names of resolved
-        // off-page calls before handing these records to the projection.
-        if let Some(blocks) = self.frame["message"]["content"].as_array() {
-            for block in blocks {
-                match string(block, "type") {
-                    "tool_use" | "server_tool_use" => {
-                        required(block, "id")?;
-                        required(block, "name")?;
-                    }
-                    "tool_result" => {
-                        required(block, "tool_use_id")?;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Ok(())
-    }
-}
 impl std::ops::Deref for HistoryRecord {
     type Target = Value;
     fn deref(&self) -> &Value {
@@ -11051,11 +11079,6 @@ impl History {
                     }
                 }
             }
-        }
-        for record in &result {
-            record
-                .validate_for_replay()
-                .map_err(super::SetupError::Invalid)?;
         }
         self.offset = start;
         Ok(result)
