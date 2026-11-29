@@ -168,11 +168,7 @@ impl FrozenFamily {
         Self::capture_with(root, deadline, census)
     }
 
-    fn capture_with(
-        root: &RootIdentity,
-        deadline: Instant,
-        mut read_census: impl FnMut(Instant) -> Result<ProcessCensus, String>,
-    ) -> Result<Self, String> {
+    fn freeze_root(root: &RootIdentity, deadline: Instant) -> Result<Self, String> {
         let current = reread_process(&root.process).map_err(|error| error.to_string())?;
         // The root's parent is its holder, and a holder that died left the
         // root reparented; the pidfd and start time already pin the root.
@@ -192,6 +188,15 @@ impl FrozenFamily {
             root.pidfd.try_clone().map_err(|error| error.to_string())?,
             deadline,
         )?;
+        Ok(family)
+    }
+
+    fn capture_with(
+        root: &RootIdentity,
+        deadline: Instant,
+        mut read_census: impl FnMut(Instant) -> Result<ProcessCensus, String>,
+    ) -> Result<Self, String> {
+        let mut family = Self::freeze_root(root, deadline)?;
         #[cfg(target_os = "linux")]
         let mut census_backoff = Duration::from_millis(2);
         let mut changing_family_passes = 0;
@@ -1784,11 +1789,15 @@ mod tests {
         }
     }
 
+    // These fixtures only exercise stops and receipts for one known child.
+    // Discovery and confirmation use separate tests so host-wide process
+    // churn cannot determine whether a local signal assertion runs.
     #[test]
-    fn dropping_census_releases_its_stops_but_preserves_existing_stopped_jobs() {
+    fn dropping_frozen_family_releases_its_stops_but_preserves_existing_stopped_jobs() {
         let running = isolated_child("exec sleep 60");
         let root = RootIdentity::capture(running.0.id() as libc::pid_t, None).unwrap();
-        let family = FrozenFamily::capture(&root, Instant::now() + Duration::from_secs(2)).unwrap();
+        let family =
+            FrozenFamily::freeze_root(&root, Instant::now() + Duration::from_secs(2)).unwrap();
         assert_eq!(read_process(root.process.pid).unwrap().state, b'T');
         drop(family);
         wait_child_state(&running, libc::WCONTINUED | libc::WNOHANG);
@@ -1796,7 +1805,8 @@ mod tests {
         let stopped = isolated_child("kill -STOP $$; exec sleep 60");
         wait_child_state(&stopped, libc::WSTOPPED);
         let root = RootIdentity::capture(stopped.0.id() as libc::pid_t, None).unwrap();
-        let family = FrozenFamily::capture(&root, Instant::now() + Duration::from_secs(2)).unwrap();
+        let family =
+            FrozenFamily::freeze_root(&root, Instant::now() + Duration::from_secs(2)).unwrap();
         drop(family);
         assert_eq!(read_process(root.process.pid).unwrap().state, b'T');
     }
@@ -1815,7 +1825,7 @@ mod tests {
         wait_child_state(&child, libc::WSTOPPED);
         let root = RootIdentity::capture(child.0.id() as libc::pid_t, None).unwrap();
         let mut family =
-            FrozenFamily::capture(&root, Instant::now() + Duration::from_secs(2)).unwrap();
+            FrozenFamily::freeze_root(&root, Instant::now() + Duration::from_secs(2)).unwrap();
         assert!(family.kill(Instant::now()).is_err());
         assert!(!root.intentionally_killed());
         family
@@ -1831,7 +1841,7 @@ mod tests {
         signal(&root.pidfd, libc::SIGKILL).unwrap();
         wait_child_state(&exited, libc::WEXITED | libc::WNOWAIT);
         let mut family =
-            FrozenFamily::capture(&root, Instant::now() + Duration::from_secs(2)).unwrap();
+            FrozenFamily::freeze_root(&root, Instant::now() + Duration::from_secs(2)).unwrap();
         family
             .kill(Instant::now() + Duration::from_secs(2))
             .unwrap();
