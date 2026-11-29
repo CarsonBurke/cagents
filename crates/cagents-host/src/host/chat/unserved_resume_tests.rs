@@ -1,7 +1,7 @@
 //! Reopening a saved Codex thread from Resume conversation. The picker issues
 //! the thread with a bare `unix://` remote, naming the account's shared daemon.
 use super::*;
-use crate::host::agent_execution::tests::{fixture, isolated};
+use crate::host::agent_execution::tests::{fixture, isolated, isolated_with_private_linux_proc};
 use crate::model::LaunchRecipe;
 use serde_json::{Value, json};
 use std::{
@@ -849,7 +849,9 @@ fn a_missing_writer_row_cannot_start_a_private_server_until_kernel_release() {
 }
 
 fn long_stale_shared_endpoint_waits_for_writer(name: &str, missing_row: bool) {
-    if isolated(name).is_some() {
+    // A peer still starting on the host can make the census refuse before
+    // the proof reaches this fixture's writer lock or its release.
+    if isolated_with_private_linux_proc(name).is_some() {
         return;
     }
     use std::os::unix::fs::MetadataExt;

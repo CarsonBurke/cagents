@@ -24,9 +24,10 @@ pub(in crate::host) fn isolated(name: &str) -> Option<tempfile::TempDir> {
     isolated_child(name, false, false)
 }
 
-#[cfg(target_os = "linux")]
-fn isolated_with_process_namespace(name: &str, private_proc: bool) -> Option<tempfile::TempDir> {
-    isolated_child(name, private_proc, false)
+/// Give Linux census fixtures a real procfs containing only their own processes.
+/// Other platforms use the ordinary private fixture environment.
+pub(in crate::host) fn isolated_with_private_linux_proc(name: &str) -> Option<tempfile::TempDir> {
+    isolated_child(name, cfg!(target_os = "linux"), false)
 }
 
 /// Also points the matched console CLI at `console/cagents` in the fixture
@@ -45,7 +46,10 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
             let outer = std::env::var_os(OUTER_PID_NAMESPACE)
                 .expect("process-census fixture requires its outer namespace receipt");
             let namespace = std::fs::read_link("/proc/self/ns/pid").unwrap();
-            assert_eq!(std::process::id(), 1, "fixture must be its namespace init");
+            assert!(
+                std::process::id() > 1,
+                "fixture must have a PID the daemon lease accepts"
+            );
             assert_ne!(namespace, std::path::PathBuf::from(outer));
             assert_eq!(
                 std::fs::read_link("/proc/1/ns/pid").unwrap(),
@@ -85,16 +89,22 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
     install_claude(&root.join("bin/claude"));
     let executable = std::env::current_exe().unwrap();
     let command = if private_proc {
-        // This fixture runs the real upgrade restore's process census. Keep
-        // other host tests and the developer's processes outside its procfs;
-        // an unreadable peer must still block recovery in the product.
+        // Keep other host tests and the developer's processes outside the
+        // fixture's procfs. Its own processes still supply real kernel evidence.
+        // The shell stays at PID 1 because daemon lease validation rejects it.
+        // When unshare is killed, killing that shell tears down the namespace.
         CommandSpec::new("/usr/bin/unshare")
             .args([
                 "--user",
                 "--map-root-user",
                 "--pid",
                 "--fork",
+                "--kill-child",
                 "--mount-proc",
+                "/bin/sh",
+                "-c",
+                r#""$@"; exit "$?""#,
+                "fixture-init",
             ])
             .arg(executable)
             .env(
@@ -3176,11 +3186,8 @@ fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
 #[cfg(target_os = "linux")]
 #[test]
 fn updated_codex_agent_answers_through_its_relaunched_server() {
-    if isolated_with_process_namespace(
-        "updated_codex_agent_answers_through_its_relaunched_server",
-        true,
-    )
-    .is_some()
+    if isolated_with_private_linux_proc("updated_codex_agent_answers_through_its_relaunched_server")
+        .is_some()
     {
         return;
     }
