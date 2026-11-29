@@ -748,12 +748,12 @@ pub(crate) fn running_executable_at(
 /// using a new incarnation as evidence that an old owner has been replaced.
 /// Merely reaching a socket (or receiving a proof mismatch) is not authority.
 pub fn replacement_owner(socket: &Path, proof: &HostSessionProof) -> Result<u32, PlatformError> {
-    let pid = lease_owner(&socket.with_file_name("cagentsd.lock"), proof)?;
-    let stream = crate::descriptor::connect_settled(socket)?;
-    let credential = peer_credentials(&stream)?;
-    if credential.uid != current_uid() || credential.pid != pid {
-        return Err(io::Error::other("daemon socket does not belong to its lease owner").into());
-    }
+    let (pid, owner) = lease_owner_process(&socket.with_file_name("cagentsd.lock"), proof)?;
+    crate::terminal_ipc::client_session::connect_until_with_owner(
+        socket,
+        std::time::Instant::now() + crate::control::io_timeout(),
+        &owner,
+    )?;
     Ok(pid)
 }
 
@@ -1801,6 +1801,52 @@ mod tests {
             lock: directory.join("cagentsd.lock"),
             directory,
         }
+    }
+
+    #[test]
+    fn replacement_owner_times_out_while_its_listener_backlog_is_full() {
+        use std::{sync::mpsc, time::Duration};
+
+        let root = tempdir().unwrap();
+        let paths = paths(root.path().to_owned());
+        let mut proof = proof();
+        proof.boot_id = read_boot_id().unwrap();
+        let pid = std::process::id();
+        fs::write(
+            &paths.lock,
+            serde_json::to_vec(&serde_json::json!({ "pid": pid, "proof": proof })).unwrap(),
+        )
+        .unwrap();
+        let _lease = HostLease::acquire_for_maintenance(&paths).unwrap();
+        let listener = crate::descriptor::bind(&paths.socket).unwrap();
+        // SAFETY: the fixture exclusively owns the listening descriptor.
+        assert_eq!(
+            unsafe { libc::listen(listener.as_raw_fd(), crate::descriptor::ONE_PENDING_BACKLOG) },
+            0
+        );
+        let _pending = std::os::unix::net::UnixStream::connect(&paths.socket).unwrap();
+
+        let socket = paths.socket.clone();
+        let expected = proof.clone();
+        let (finished, result) = mpsc::channel();
+        let dial = std::thread::spawn(move || {
+            let _budget = crate::control::ordinary_budget::quick();
+            let _ = finished.send(replacement_owner(&socket, &expected));
+        });
+        let result = result.recv_timeout(Duration::from_secs(3));
+        if result.is_err() {
+            // Release a regressed blocking dial before reporting the failure.
+            drop(listener);
+            dial.join().unwrap();
+            panic!("replacement owner dial did not finish: {result:?}");
+        }
+        dial.join().unwrap();
+        assert!(matches!(
+            result.unwrap(),
+            Err(PlatformError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+        ));
+        let _accepted = crate::descriptor::accept(&listener).unwrap();
+        assert_eq!(replacement_owner(&paths.socket, &proof).unwrap(), pid);
     }
 
     #[cfg(target_os = "linux")]

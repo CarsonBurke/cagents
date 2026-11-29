@@ -29,10 +29,6 @@ pub(crate) fn connect_until(
 /// An authenticated owner may bind before accepting any clients. Darwin can
 /// refuse a full backlog throughout that recovery, so wait within the same
 /// deadline while the exact process remains alive.
-#[cfg(any(
-    target_os = "macos",
-    all(test, not(any(feature = "host", feature = "ui")))
-))]
 pub(crate) fn connect_until_with_owner(
     path: &Path,
     deadline: Instant,
@@ -47,7 +43,7 @@ pub(crate) fn connect_until_with_owner(
     let peer = crate::daemon::peer_credentials(&stream)?;
     if peer.uid != crate::daemon::current_uid() || peer.pid != owner.pid() || owner.exited()? {
         return Err(io::Error::other(
-            "the selected daemon's listener changed during startup",
+            "the socket does not belong to the selected daemon",
         ));
     }
     Ok(stream)
