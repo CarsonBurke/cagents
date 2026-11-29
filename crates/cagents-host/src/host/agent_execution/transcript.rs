@@ -558,6 +558,7 @@ struct CachedRollout {
 }
 
 const BATCH_BYTES: u64 = 256 * 1024;
+const MAX_EXACT_ID_HINTS: usize = 64 * 1024;
 
 type Items = Arc<Vec<Item>>;
 type BatchCache = Mutex<Option<Items>>;
@@ -602,12 +603,10 @@ impl HintIndex {
         batch: &Batch,
         index: usize,
     ) -> std::io::Result<Arc<IdHints>> {
-        const MAX_HINTS: usize = 64 * 1024;
-
         Ok(match self.batches.entry(index) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let hints = rollout.id_hints(batch, MAX_HINTS - self.count)?;
+                let hints = rollout.id_hints(batch, MAX_EXACT_ID_HINTS - self.count)?;
                 self.count += hints.cached_hint_count();
                 entry.insert(Arc::new(hints)).clone()
             }
@@ -1057,6 +1056,17 @@ mod tests {
         }
         drop(file);
         let whole = Arc::new(Rollout::open(&path).unwrap().read().0);
+        let over_budget = Snapshot::Indexed(Arc::new(Index {
+            batches: Rollout::open(&path)
+                .unwrap()
+                .batches(BATCH_BYTES, true)
+                .unwrap(),
+            hints: Mutex::new(HintIndex {
+                count: MAX_EXACT_ID_HINTS,
+                batches: HashMap::new(),
+            }),
+            replayed: Replayed::default(),
+        }));
         for before in [
             None,
             Some(cursor("line-9")),
@@ -1075,6 +1085,15 @@ mod tests {
             };
             assert_eq!(actual(), expected);
             assert_eq!(actual(), expected);
+
+            let overflow_page = || {
+                let rollout = Rollout::open(&path).unwrap();
+                let revision = FileRevision::of(rollout.metadata()).unwrap();
+                let mut history = over_budget.history(rollout, revision);
+                page(&mut *history, &query, |_| None)
+            };
+            assert_eq!(overflow_page(), expected);
+            assert_eq!(overflow_page(), expected);
         }
     }
 
