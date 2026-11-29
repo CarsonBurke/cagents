@@ -353,7 +353,7 @@ class RetryRehearsal(scenario.Rehearsal):
             if args.ceditor:
                 self.call('ceditor', 'start', args.ceditor, timeout=60)
                 self.wait_windows(['main', 'second', 'ceditor'])
-            self.capture_chats('before')
+            self.capture_chats('before', source_version=args.old_version)
             self.capture_console('before')
             before = self.record('before')
             original_activity = activity(self.root)
@@ -377,7 +377,7 @@ class RetryRehearsal(scenario.Rehearsal):
                 raise RuntimeError('first terminal job differs from its reviewed confirmation')
             self.wait_windows(['main', 'second'], version=args.old_version, timeout=60)
             self.record('after')
-            self.capture_chats('after')
+            self.capture_chats('after', source_version=args.old_version)
             self.capture_console('after')
             restored = self.record('after')
             shutil.copytree(self.root / 'records/after', self.root / 'records/after-first')
