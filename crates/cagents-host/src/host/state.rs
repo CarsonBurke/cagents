@@ -6485,6 +6485,14 @@ fn start_terminal_view_owned_reserved(
                             .map(drop)
                     });
                 drop(store);
+                let reservation_eligible = session.predecessor.is_none()
+                    && session.recovery_origin.is_none()
+                    && session.continuity.live_proof().is_none()
+                    && session.launch.arguments.is_empty()
+                    && execution_environment.is_none()
+                    && execution_recipe.is_none()
+                    && directory.is_none()
+                    && crate::agent_execution::console_agent(&session.launch).is_none();
                 let prepare = || {
                     succeeded.map_err(model_unavailable)?;
                     let effective = execution_recipe.as_ref().unwrap_or(&session.launch);
@@ -6519,9 +6527,7 @@ fn start_terminal_view_owned_reserved(
                     registry
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .fresh_agent_authority(&crate::agent_execution::HostedSession::Terminal(
-                            source,
-                        ))
+                        .fresh_terminal_authority(source, reservation_eligible)
                         .map_err(model_unavailable)
                 };
                 match prepare() {
@@ -6855,6 +6861,7 @@ fn publish_installed_terminal(
         owner: state.proof().clone(),
         instance: expected.execution_instance(),
     };
+    let started = std::time::Instant::now();
     let (permit, edges) = match sql {
         Some(sql) => {
             sql.publish(&canonical, &basis, pane, original)
@@ -6872,6 +6879,7 @@ fn publish_installed_terminal(
         #[cfg(not(test))]
         None => return Err(missing_registry()),
     };
+    tracing::debug!(target: "cagents::pane_open", stage = "terminal_published", terminal = %id, elapsed_us = started.elapsed().as_micros());
     let _permit = permit;
     state
         .published_terminal_workers

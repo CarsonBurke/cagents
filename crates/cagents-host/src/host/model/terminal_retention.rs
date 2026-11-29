@@ -129,35 +129,9 @@ impl Registry {
     /// keeps a committed WAL frame in the OS, and power loss ends the worker
     /// with its pin, so a window or Close need not wait for this commit's sync.
     /// A checkpoint or a WAL restart that lands on one still syncs.
-    fn commit_without_sync(
-        &mut self,
-        write: impl FnOnce(&Transaction<'_>) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let synchronous: i64 = self
-            .db
-            .pragma_query_value(None, "synchronous", |row| row.get(0))
-            .map_err(|error| error.to_string())?;
-        self.db
-            .pragma_update(None, "synchronous", "NORMAL")
-            .map_err(|error| error.to_string())?;
-        let committed = (|| {
-            let tx = self
-                .db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| error.to_string())?;
-            schema::require_current(&tx)?;
-            write(&tx)?;
-            tx.commit().map_err(|error| error.to_string())
-        })();
-        let restored = self
-            .db
-            .pragma_update(None, "synchronous", synchronous)
-            .map_err(|error| error.to_string());
-        committed.and(restored)
-    }
-
     pub(crate) fn pin_window_terminals(&mut self, terminals: &[TerminalId]) -> Result<(), String> {
         self.commit_without_sync(|tx| {
+            schema::require_current(tx)?;
             // Even delete/recreate must differ from a stale close's opaque receipt.
             let generation = uuid::Uuid::new_v4().to_string();
             for terminal in terminals {
@@ -220,6 +194,7 @@ impl Registry {
         generation: &str,
     ) -> Result<(), String> {
         self.commit_without_sync(|tx| {
+            schema::require_current(tx)?;
             tx.execute(
                 "DELETE FROM terminal_retention_pins WHERE terminal=?1 AND generation=?2",
                 params![terminal.to_string(), generation],

@@ -2179,7 +2179,10 @@ static STARTING_DIRECTORY: LazyLock<PathBuf> = LazyLock::new(|| {
 
 /// A terminal that has never run, under a new identity, waiting to launch `launch`.
 pub(super) fn fresh_terminal_session(launch: LaunchRecipe) -> TerminalSession {
-    let id = TerminalId::new();
+    terminal_session_with_id(launch, TerminalId::new())
+}
+
+fn terminal_session_with_id(launch: LaunchRecipe, id: TerminalId) -> TerminalSession {
     TerminalSession {
         owned_codex_listener: None,
         recovery_origin: None,
@@ -5177,6 +5180,7 @@ pub enum Message {
     NewTerminal,
     TerminalFailure(terminal_failure::Action),
     TerminalSave(terminal_save::Action),
+    TerminalIdsReserved(Vec<TerminalId>),
     SavedTerminal(saved_terminal::Action),
     TerminalStarted {
         card: CardId,
@@ -6260,6 +6264,8 @@ pub struct Cagents {
     terminal_starts: std::sync::Mutex<HashMap<CardId, usize>>,
     terminal_failure: terminal_failure::State,
     terminal_save: terminal_save::State,
+    reserved_terminal_ids: VecDeque<TerminalId>,
+    terminal_id_refill_inflight: bool,
     saved_terminals: saved_terminal::State,
     /// Observations held back while a start was outstanding.
     pending_adoptions: Vec<TerminalSession>,
@@ -7302,7 +7308,10 @@ impl Cagents {
         terminal: TerminalId,
         result: Result<StartedTerminal, String>,
     ) -> Task<Message> {
-        self.terminal_started_for_operation(card, terminal, result, true)
+        let started = self.terminal_started_for_operation(card, terminal, result, true);
+        // A refill writes the same WAL. Wait until attachment has settled so
+        // the open that crosses the low watermark cannot queue behind it.
+        Task::batch([started, self.refill_terminal_ids()])
     }
 
     fn terminal_started_for_operation(
@@ -7655,6 +7664,33 @@ impl Cagents {
         self.add_terminal_recipe(launch)
     }
 
+    fn refill_terminal_ids(&mut self) -> Task<Message> {
+        // Start a refill while a couple of opens can still use the last batch.
+        if self.terminal_id_refill_inflight || self.reserved_terminal_ids.len() > 2 {
+            return Task::none();
+        }
+        self.terminal_id_refill_inflight = true;
+        cosmic::task::future(async {
+            let ids = tokio::task::spawn_blocking(|| {
+                let result = crate::terminal::connect_ready_daemon()
+                    .map_err(|error| error.to_string())
+                    .and_then(|mut daemon| {
+                        daemon
+                            .client
+                            .reserve_terminal_ids()
+                            .map_err(|error| error.to_string())
+                    });
+                result.unwrap_or_else(|error| {
+                    tracing::debug!(%error, "Could not preallocate terminal IDs");
+                    Vec::new()
+                })
+            })
+            .await
+            .unwrap_or_default();
+            Message::TerminalIdsReserved(ids)
+        })
+    }
+
     fn add_terminal_recipe(&mut self, launch: LaunchRecipe) -> Task<Message> {
         if self.refuse_in_deleting_worktree(&launch.working_directory) {
             return Task::none();
@@ -7666,9 +7702,10 @@ impl Cagents {
         } else {
             Task::none()
         };
+        let id = self.reserved_terminal_ids.pop_front().unwrap_or_default();
         Task::batch([
             scope,
-            self.insert_terminal_card(fresh_terminal_session(launch), None),
+            self.insert_terminal_card(terminal_session_with_id(launch, id), None),
         ])
     }
 
@@ -17379,6 +17416,8 @@ impl Application for Cagents {
             terminal_starts: std::sync::Mutex::new(HashMap::new()),
             terminal_failure: terminal_failure::State::default(),
             terminal_save: terminal_save::State::default(),
+            reserved_terminal_ids: VecDeque::new(),
+            terminal_id_refill_inflight: false,
             saved_terminals: saved_terminal::State::default(),
             pending_adoptions: Vec::new(),
             restored_agent_attaches: VecDeque::new(),
@@ -17675,6 +17714,7 @@ impl Application for Cagents {
             Self::editor_discovery_task(),
             app.rehydrate_worktree_operations(),
             app.initialize_runtimes(),
+            app.refill_terminal_ids(),
             app.synchronize_appearance(1.0),
             app.update_update_ui(update_ui::Action::Check),
             app.update_update_ui(update_ui::Action::Poll),
@@ -18912,6 +18952,12 @@ impl Cagents {
                 self.update_terminal_failure(action)
             }
             Message::TerminalSave(action) => self.update_terminal_save(action),
+            Message::TerminalIdsReserved(ids) => {
+                self.terminal_id_refill_inflight = false;
+                self.reserved_terminal_ids.extend(ids);
+                projection = Projection::Unchanged;
+                Task::none()
+            }
             Message::SavedTerminal(action) => self.update_saved_terminal(action),
             Message::Device(action) => self.update_device(action),
             Message::DeviceUpdate(action) => self.update_device_update(action),

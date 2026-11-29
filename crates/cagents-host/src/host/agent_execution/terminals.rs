@@ -105,7 +105,8 @@ fn access(request: &ClientRequest) -> Access<'_> {
         R::Agent { authority, .. }
         | R::Automation { authority, .. }
         | R::SignDeviceChallenge { authority, .. } => Access::Scoped(authority),
-        R::CompletePendingTerminal { .. }
+        R::ReserveTerminalIds
+        | R::CompletePendingTerminal { .. }
         | R::RetryPendingTerminalSave { .. }
         | R::DeviceOperation { .. }
         | R::DeviceTrust { .. }
@@ -392,10 +393,12 @@ pub(in crate::host) fn adopt(
     let Some(owner) = acting_for(host, client_id) else {
         return Ok(());
     };
-    registry(host)
-        .map_err(internal)?
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+    let registry = registry(host).map_err(internal)?;
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    // A batch reservation can commit after request authorization. Recheck
+    // under the same writer lock that admits those reservations.
+    require_unused_id(&registry, terminal)?;
+    registry
         .own_terminal(Lineage(terminal), owner)
         .map_err(internal)
 }
@@ -523,15 +526,18 @@ fn fresh(host: &SharedHost, session: &TerminalSession) -> Result<(), ProtocolErr
         ));
     }
     let registry = registry(host).map_err(internal)?;
-    if registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .lineage_recorded(session.id)
-        .map_err(internal)?
-    {
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    require_unused_id(&registry, session.id)
+}
+
+fn require_unused_id(
+    registry: &super::super::model::Registry,
+    terminal: TerminalId,
+) -> Result<(), ProtocolError> {
+    if registry.lineage_recorded(terminal).map_err(internal)? {
         return Err(ProtocolError::new(
             ProtocolErrorCode::TerminalAlreadyExists,
-            format!("terminal {} was already used", session.id),
+            format!("terminal {terminal} was already used"),
             false,
         ));
     }

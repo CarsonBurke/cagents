@@ -1414,6 +1414,91 @@ impl Registry {
         self.register_authority(session, true)
     }
 
+    /// Record the used-ID fence before any window can save a proofless
+    /// recipe. Only this connection remembers which IDs have yet to start.
+    pub(crate) fn reserve_terminal_ids(&mut self) -> Result<Vec<TerminalId>, String> {
+        use crate::terminal_ipc::TERMINAL_ID_BATCH_SIZE;
+        // Closed windows and lost replies can leave unused reservations.
+        // Eviction only drops the optimization. The fence is permanent.
+        const MAX_OUTSTANDING: usize = 32 * TERMINAL_ID_BATCH_SIZE;
+        let started = std::time::Instant::now();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        super::schema::require_current(&tx)?;
+        let mut ids = Vec::with_capacity(TERMINAL_ID_BATCH_SIZE);
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO session_lineages(session_id, lineage)
+                     SELECT ?1, ?1
+                     WHERE NOT EXISTS(SELECT 1 FROM session_lineages WHERE session_id = ?1 OR lineage = ?1)
+                       AND NOT EXISTS(SELECT 1 FROM terminal_owners WHERE lineage = ?1)",
+                )
+                .map_err(|error| error.to_string())?;
+            for _ in 0..TERMINAL_ID_BATCH_SIZE {
+                let id = TerminalId::new();
+                if insert
+                    .execute([id.to_string()])
+                    .map_err(|error| error.to_string())?
+                    != 1
+                {
+                    return Err("Generated terminal ID was already used".into());
+                }
+                ids.push(id);
+            }
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        self.reserved_terminal_ids.extend(&ids);
+        let excess = self
+            .reserved_terminal_ids
+            .len()
+            .saturating_sub(MAX_OUTSTANDING);
+        self.reserved_terminal_ids.drain(..excess);
+        tracing::debug!(target: "cagents::pane_open", stage = "id_batch_saved", elapsed_us = started.elapsed().as_micros());
+        Ok(ids)
+    }
+
+    pub(crate) fn fresh_terminal_authority(
+        &mut self,
+        session: crate::model::TerminalSession,
+        reservation_eligible: bool,
+    ) -> Result<Authority, String> {
+        let reserved = self
+            .reserved_terminal_ids
+            .iter()
+            .position(|id| *id == session.id)
+            .and_then(|index| self.reserved_terminal_ids.remove(index))
+            .is_some()
+            && reservation_eligible;
+        let id = session.id;
+        let started = std::time::Instant::now();
+        let session = HostedSession::Terminal(session);
+        let authority = if reserved {
+            // A daemon crash leaves this WAL commit available to same-boot
+            // holder adoption. Power loss can discard it, but the preissued
+            // self-lineage still bars scoped starts from reusing the ID.
+            self.commit_without_sync(|tx| {
+                let fenced: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM session_lineages WHERE session_id = ?1 AND lineage = ?1)",
+                        [id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if !fenced {
+                    return Err("Terminal ID reservation lost its durable fence".into());
+                }
+                Self::insert_authority(tx, &session, &id.to_string())
+            })
+        } else {
+            self.fresh_agent_authority(&session)
+        };
+        tracing::debug!(target: "cagents::pane_open", stage = "authority_written", terminal = %id, reserved, elapsed_us = started.elapsed().as_micros());
+        authority
+    }
+
     fn register_authority(
         &mut self,
         session: &HostedSession,
@@ -1423,6 +1508,16 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let authority = Self::register_authority_in(&tx, session, fresh)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(authority)
+    }
+
+    fn register_authority_in(
+        tx: &Transaction<'_>,
+        session: &HostedSession,
+        fresh: bool,
+    ) -> Result<Authority, String> {
         let id = session.id().to_string();
         if fresh {
             tx.execute("DELETE FROM agent_authorities WHERE session_id = ?1", [&id])
@@ -1442,12 +1537,7 @@ impl Registry {
             }
             return Ok(Authority::session(token));
         }
-        let token = uuid::Uuid::new_v4().to_string();
-        tx.execute(
-            "INSERT INTO agent_authorities(token, session_id, source) VALUES (?1, ?2, ?3)",
-            params![token, id, encode(session)?],
-        )
-        .map_err(|error| error.to_string())?;
+        let authority = Self::insert_authority(tx, session, &id)?;
         // A session not recorded as a successor starts its own lineage; one
         // that was keeps it, through every later process under its ID.
         tx.execute(
@@ -1455,7 +1545,20 @@ impl Registry {
             [&id],
         )
         .map_err(|error| error.to_string())?;
-        tx.commit().map_err(|error| error.to_string())?;
+        Ok(authority)
+    }
+
+    fn insert_authority(
+        tx: &Transaction<'_>,
+        session: &HostedSession,
+        id: &str,
+    ) -> Result<Authority, String> {
+        let token = uuid::Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO agent_authorities(token, session_id, source) VALUES (?1, ?2, ?3)",
+            params![token, id, encode(session)?],
+        )
+        .map_err(|error| error.to_string())?;
         Ok(Authority::session(token))
     }
 
