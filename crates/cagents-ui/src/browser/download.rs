@@ -13,8 +13,14 @@
 //! recognizable name.
 
 use std::{
+    fs::{self, File, Permissions},
     io,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -40,7 +46,7 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a running fetch reports how far it has got.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Cached fetches older than this are removed when the next one starts.
+/// Inactive cache entries older than this are removed when a fetch starts.
 const CACHE_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The longest file name a fetch writes, in bytes; most file systems allow 255.
@@ -61,52 +67,63 @@ pub enum FetchProgress {
 }
 
 /// A page fetched as a file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Fetched {
     pub path: PathBuf,
     pub bytes: u64,
     /// Whether the file starts like a PDF, whatever its server called it.
     pub is_pdf: bool,
-    /// Whether `path` is the reader's own file, as for a `file:` page, rather
-    /// than a copy the application made and may remove.
-    pub original: bool,
-    /// Keeps the copy's directory from another fetch's pruning while this,
-    /// or a clone of it, is held.
-    lease: CacheLease,
+    cache: Option<Arc<CachedDownload>>,
 }
 
-/// A shared lock on a fetch's cache directory.
-///
-/// Pruning takes the directory's lock exclusively before removing it, so a
-/// document still open past the cache's lifetime, in this process or another
-/// instance's, is passed by. The lock is the directory's own, so nothing is
-/// added to it and an emptied directory can still be removed.
-#[derive(Debug, Clone, Default)]
-struct CacheLease {
-    /// The lock lasts as long as the open directory.
-    _directory: Option<std::sync::Arc<std::fs::File>>,
+/// Owns the files and prevents pruning by another app instance. The directory
+/// is removed while its shared lock is still held.
+#[derive(Debug)]
+struct CacheDirectory {
+    tempdir: tempfile::TempDir,
+    lock: File,
 }
 
-impl CacheLease {
-    fn take(directory: &Path) -> Self {
-        let file = std::fs::File::open(directory).and_then(|file| {
-            file.lock_shared()?;
-            Ok(file)
-        });
-        Self {
-            _directory: file.ok().map(std::sync::Arc::new),
+impl CacheDirectory {
+    fn create(cache: &Path) -> io::Result<Self> {
+        fs::create_dir_all(cache)?;
+        let tempdir = tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(cache)?;
+        let lock = File::open(tempdir.path())?;
+        lock.lock_shared()?;
+        Ok(Self { tempdir, lock })
+    }
+}
+
+/// A completed download is shared by the preview and any outstanding work.
+#[derive(Debug)]
+struct CachedDownload {
+    directory: Option<CacheDirectory>,
+    handed_out: AtomicBool,
+    runtime: tokio::runtime::Handle,
+}
+
+impl Drop for CachedDownload {
+    fn drop(&mut self) {
+        let Some(mut directory) = self.directory.take() else {
+            return;
+        };
+        let handed_out = *self.handed_out.get_mut();
+        if handed_out {
+            directory.tempdir.disable_cleanup(true);
         }
+        // Unlinking a large file can block the UI. Renew a handed-out copy's
+        // expiry while still holding its lock, since the desktop may read
+        // it after every in-process consumer has released it.
+        self.runtime.spawn_blocking(move || {
+            if handed_out {
+                let _ = directory.lock.set_modified(SystemTime::now());
+            }
+            drop(directory);
+        });
     }
 }
-
-/// Every lease is the same as far as a fetch's result is concerned.
-impl PartialEq for CacheLease {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-impl Eq for CacheLease {}
 
 impl Fetched {
     pub fn file_name(&self) -> String {
@@ -115,12 +132,26 @@ impl Fetched {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default()
     }
+
+    /// Keep the cache entry available to the desktop after the preview closes.
+    pub fn retain_for_external_open(&self) {
+        if let Some(cache) = &self.cache {
+            cache.handed_out.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Release this consumer's cache lease after saving when the preview
+    /// can use the user's saved copy.
+    pub fn use_saved_copy(&mut self, path: &Path) {
+        if self.cache.take().is_some() {
+            self.path = path.to_owned();
+        }
+    }
 }
 
 /// Fetches `document` into a new directory under `cache`, reporting progress.
 ///
-/// Dropping the stream stops the fetch; the partial file is left for the
-/// next fetch's cleanup.
+/// Dropping the stream stops the fetch and cleans up the partial file.
 pub fn fetch_document(
     document: UnrenderableDocument,
     cache: PathBuf,
@@ -210,19 +241,23 @@ async fn fetch(
         is_pdf_type(&content_type),
     );
 
-    let directory = cache.join(uuid::Uuid::new_v4().simple().to_string());
-    tokio::fs::create_dir_all(&directory)
-        .await
-        .map_err(|error| write_failure(&error))?;
-    let lease = CacheLease::take(&directory);
-    // A fetch that fails or is stopped leaves nothing behind.
-    let mut unfinished = Unfinished(Some(directory.clone()));
-    let partial = directory.join(".partial");
-    let mut file = tokio::io::BufWriter::new(
-        tokio::fs::File::create(&partial)
-            .await
-            .map_err(|error| write_failure(&error))?,
-    );
+    let cache = cache.to_owned();
+    let (directory, path, file) = tokio::task::spawn_blocking(move || {
+        // The directory owns the file from creation. Once it is open, only
+        // the descriptor is written and the path is published after flush.
+        let directory = CacheDirectory::create(&cache)?;
+        let path = directory.tempdir.path().join(name);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        Ok::<_, io::Error>((directory, path, file))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| write_failure(&error))?;
+    let mut file = tokio::io::BufWriter::new(tokio::fs::File::from_std(file));
     let mut body = response.into_body();
     let mut received = 0u64;
     let mut head = Vec::with_capacity(PDF_SIGNATURE_WINDOW);
@@ -259,17 +294,15 @@ async fn fetch(
     }
     file.flush().await.map_err(|error| write_failure(&error))?;
     drop(file);
-    let path = directory.join(&name);
-    tokio::fs::rename(&partial, &path)
-        .await
-        .map_err(|error| write_failure(&error))?;
-    unfinished.0 = None;
     Ok(Fetched {
         path,
         bytes: received,
         is_pdf: is_pdf(&head),
-        original: false,
-        lease,
+        cache: Some(Arc::new(CachedDownload {
+            directory: Some(directory),
+            handed_out: AtomicBool::new(false),
+            runtime: tokio::runtime::Handle::current(),
+        })),
     })
 }
 
@@ -322,17 +355,6 @@ fn http_client() -> Result<
     )
 }
 
-/// Removes a fetch's directory unless the fetch completed.
-struct Unfinished(Option<PathBuf>);
-
-impl Drop for Unfinished {
-    fn drop(&mut self) {
-        if let Some(directory) = self.0.take() {
-            let _ = std::fs::remove_dir_all(directory);
-        }
-    }
-}
-
 /// A `file:` page is already a file, so it is used where it is.
 async fn local_file(url: &Url) -> Result<Fetched, String> {
     let path = url
@@ -351,62 +373,38 @@ async fn local_file(url: &Url) -> Result<Fetched, String> {
         path,
         bytes: metadata.len(),
         is_pdf: is_pdf(&head),
-        original: true,
-        lease: CacheLease::default(),
+        cache: None,
     })
 }
 
-/// Moves or copies a fetched file into `directory` under its own name, or the
-/// first free variant of it, and returns where it went.
-///
-/// A copy the application made is moved, so that saving a large file does
-/// not need twice its space, unless `keep` says something still reads it
-/// where it is; the reader's own file is always copied.
-pub fn save_into(fetched: &Fetched, directory: &Path, keep: bool) -> io::Result<PathBuf> {
-    std::fs::create_dir_all(directory)?;
+/// Copies a fetched file into `directory` under its own name or the first
+/// free variant. Other readers can keep using the source during and after
+/// the save, even if the saved copy is edited.
+pub fn save_into(fetched: &Fetched, directory: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(directory)?;
     let name = fetched.file_name();
     let (stem, extension) = split_extension(&name);
+    let mut source = File::open(&fetched.path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    if fetched.cache.is_some() {
+        options.mode(0o600);
+    }
     for attempt in 0..1000 {
         let candidate = directory.join(if attempt == 0 {
             name.clone()
         } else {
             format!("{stem} ({attempt}){extension}")
         });
-        if candidate.exists() {
-            continue;
-        }
-        // A hard link never replaces a file that appeared since the check,
-        // which a rename would.
-        if !fetched.original && !keep {
-            match std::fs::hard_link(&fetched.path, &candidate) {
-                Ok(()) => {
-                    remove_cached(&fetched.path);
-                    return Ok(candidate);
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(_) => {}
-            }
-        }
-        // Another file system, or the reader's own file: copy without
-        // replacing anything that appeared meanwhile.
-        let mut source = std::fs::File::open(&fetched.path)?;
-        let mut target = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
+        let mut target = match options.open(&candidate) {
             Ok(target) => target,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         };
         if let Err(error) = io::copy(&mut source, &mut target) {
             drop(target);
-            let _ = std::fs::remove_file(&candidate);
+            let _ = fs::remove_file(&candidate);
             return Err(error);
-        }
-        if !fetched.original && !keep {
-            // A move across file systems: the cache copy is not needed now.
-            remove_cached(&fetched.path);
         }
         return Ok(candidate);
     }
@@ -416,14 +414,6 @@ pub fn save_into(fetched: &Fetched, directory: &Path, keep: bool) -> io::Result<
     ))
 }
 
-/// Removes the application's copy of a file and its emptied directory.
-fn remove_cached(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::remove_dir(parent);
-    }
-}
-
 fn split_extension(name: &str) -> (&str, &str) {
     match name.rfind('.') {
         Some(dot) if dot > 0 => name.split_at(dot),
@@ -431,28 +421,30 @@ fn split_extension(name: &str) -> (&str, &str) {
     }
 }
 
-/// Removes cached fetches older than [`CACHE_LIFETIME`] that nothing holds a
-/// [`CacheLease`] on.
+/// Removes expired cache entries that no reader or writer holds.
 fn prune(cache: &Path, now: SystemTime) {
-    let Ok(entries) = std::fs::read_dir(cache) else {
+    let Ok(entries) = fs::read_dir(cache) else {
         return;
     };
     for entry in entries.flatten() {
-        let old = entry
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(directory) = File::open(entry.path()) else {
+            continue;
+        };
+        if directory.try_lock().is_err() {
+            continue;
+        }
+        // A handoff can renew expiry before releasing the shared lock.
+        let old = directory
             .metadata()
             .and_then(|metadata| metadata.modified())
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > CACHE_LIFETIME);
-        if !old || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            continue;
-        }
-        // Held until the directory is gone, so no lease is taken meanwhile.
-        let unclaimed = std::fs::File::open(entry.path())
-            .ok()
-            .filter(|directory| directory.try_lock().is_ok());
-        if unclaimed.is_some() {
-            let _ = std::fs::remove_dir_all(entry.path());
+        if old {
+            let _ = fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -631,7 +623,7 @@ fn sanitize(name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn url(text: &str) -> Url {
@@ -762,31 +754,71 @@ mod tests {
     }
 
     #[test]
-    fn saving_takes_a_free_name_and_moves_the_application_s_copy() {
+    fn navigating_away_before_the_save_worker_opens_the_source() {
         let root = tempfile::tempdir().unwrap();
-        let cached = root.path().join("cache/abc");
-        std::fs::create_dir_all(&cached).unwrap();
+        let runtime = test_runtime();
+        let (document, preview) =
+            runtime.block_on(fetch_preview_fixture(&root.path().join("cache")));
+        drop(document);
+        let source = preview.path.clone();
         let downloads = root.path().join("Downloads");
-        std::fs::create_dir_all(&downloads).unwrap();
-        std::fs::write(downloads.join("paper.pdf"), b"older").unwrap();
-        let fetched = Fetched {
-            path: cached.join("paper.pdf"),
-            bytes: 5,
-            is_pdf: true,
-            original: false,
-            lease: CacheLease::default(),
-        };
-        std::fs::write(&fetched.path, b"%PDF-").unwrap();
+        fs::create_dir(&downloads).unwrap();
+        fs::write(downloads.join("paper.pdf"), b"older").unwrap();
 
-        let saved = save_into(&fetched, &downloads, false).unwrap();
+        let worker = preview.clone();
+        drop(preview);
+        let saved = runtime
+            .block_on(async move {
+                tokio::task::spawn_blocking(move || save_into(&worker, &downloads))
+                    .await
+                    .unwrap()
+            })
+            .unwrap();
 
-        assert_eq!(saved, downloads.join("paper (1).pdf"));
-        assert_eq!(std::fs::read(&saved).unwrap(), b"%PDF-");
+        assert_eq!(saved.file_name().unwrap(), "paper (1).pdf");
+        assert_eq!(fs::read(&saved).unwrap(), b"%PDF-");
         assert_eq!(
-            std::fs::read(downloads.join("paper.pdf")).unwrap(),
+            fs::read(saved.with_file_name("paper.pdf")).unwrap(),
             b"older"
         );
-        assert!(!cached.exists(), "the emptied cache directory goes too");
+        drop(runtime);
+        assert!(!source.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn an_open_overlapping_save_keeps_the_handed_out_path_until_expiry() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let runtime = test_runtime();
+        let (document, mut preview) = runtime.block_on(fetch_preview_fixture(&cache));
+        drop(document);
+        let worker = preview.clone();
+        let opener = preview.clone();
+        let handed_out = opener.path.clone();
+        let cache_dir = handed_out.parent().unwrap();
+        let now = SystemTime::now();
+        File::open(cache_dir)
+            .unwrap()
+            .set_modified(now - CACHE_LIFETIME * 2)
+            .unwrap();
+
+        opener.retain_for_external_open();
+        let saved = save_into(&worker, &root.path().join("Downloads")).unwrap();
+        preview.use_saved_copy(&saved);
+        assert_eq!(preview.path, saved);
+        drop(preview);
+        drop(worker);
+        prune(&cache, now);
+        fs::write(&saved, b"edited").unwrap();
+        assert_eq!(fs::read(&handed_out).unwrap(), b"%PDF-");
+
+        drop(opener);
+        drop(runtime);
+        prune(&cache, now + CACHE_LIFETIME / 2);
+        assert_eq!(fs::read(&handed_out).unwrap(), b"%PDF-");
+        prune(&cache, now + CACHE_LIFETIME * 2);
+        assert!(!cache_dir.exists());
+        assert_eq!(fs::read(saved).unwrap(), b"edited");
     }
 
     #[test]
@@ -798,12 +830,43 @@ mod tests {
             path: own.clone(),
             bytes: 5,
             is_pdf: true,
-            original: true,
-            lease: CacheLease::default(),
+            cache: None,
         };
-        let saved = save_into(&fetched, &root.path().join("Downloads"), false).unwrap();
+        let saved = save_into(&fetched, &root.path().join("Downloads")).unwrap();
         assert!(own.exists());
         assert_eq!(std::fs::read(saved).unwrap(), b"%PDF-");
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    pub(crate) async fn fetch_preview_fixture(cache: &Path) -> (UnrenderableDocument, Fetched) {
+        let (base, served) = serve(vec![
+            "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 5\r\nConnection: close\r\n\r\n%PDF-".into(),
+        ])
+        .await;
+        let document = document(base.join("paper.pdf").unwrap(), |_| Some("session=1"));
+        let fetched = finish(fetch_document(document.clone(), cache.to_owned()))
+            .await
+            .unwrap();
+        served.await.unwrap();
+        (document, fetched)
+    }
+
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut head = Vec::new();
+        let mut buffer = [0; 1024];
+        while !head.ends_with(b"\r\n\r\n") {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "the client hung up mid-request");
+            head.extend_from_slice(&buffer[..read]);
+        }
+        String::from_utf8(head).unwrap()
     }
 
     /// Serves `responses` in order, one per connection, and returns each
@@ -821,19 +884,11 @@ mod tests {
         listener: tokio::net::TcpListener,
         responses: Vec<String>,
     ) -> tokio::task::JoinHandle<Vec<String>> {
-        use tokio::io::AsyncReadExt;
         tokio::spawn(async move {
             let mut requests = Vec::new();
             for response in responses {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut head = Vec::new();
-                let mut buffer = [0; 1024];
-                while !head.ends_with(b"\r\n\r\n") {
-                    let read = stream.read(&mut buffer).await.unwrap();
-                    assert!(read > 0, "the client hung up mid-request");
-                    head.extend_from_slice(&buffer[..read]);
-                }
-                requests.push(String::from_utf8(head).unwrap());
+                requests.push(read_request(&mut stream).await);
                 stream.write_all(response.as_bytes()).await.unwrap();
                 stream.shutdown().await.unwrap();
             }
@@ -898,8 +953,9 @@ mod tests {
 
         assert_eq!(fetched.file_name(), "a;b.pdf");
         assert!(fetched.is_pdf);
-        assert!(!fetched.original);
+        assert!(fetched.cache.is_some());
         assert!(fetched.path.starts_with(cache.path()));
+        assert_private(&fetched.path, 0o600);
         assert_eq!(std::fs::read_to_string(&fetched.path).unwrap(), body);
         let requests = served.await.unwrap();
         assert_eq!(requests.len(), 2);
@@ -980,6 +1036,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_a_fetch_removes_its_private_partial_file() {
+        use cosmic::iced::futures::StreamExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let page = url(&format!(
+            "http://{}/paper.pdf",
+            listener.local_addr().unwrap()
+        ));
+        let (close, closed) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert!(
+                read_request(&mut stream)
+                    .await
+                    .contains("cookie: session=1")
+            );
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n%PDF-")
+                .await
+                .unwrap();
+            let _ = closed.await;
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let mut stream = Box::pin(fetch_document(
+            document(page, |_| Some("session=1")),
+            cache.path().to_owned(),
+        ));
+
+        assert!(matches!(
+            stream.next().await,
+            Some(FetchProgress::Receiving { .. })
+        ));
+        let directory = fs::read_dir(cache.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_private(&directory, 0o700);
+        assert_private(&directory.join("paper.pdf"), 0o600);
+        drop(stream);
+        assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0);
+        close.send(()).unwrap();
+        server.await.unwrap();
+    }
+
+    fn assert_private(path: &Path, owner_mode: u32) {
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode & !owner_mode,
+            0,
+            "{} has mode {mode:o}",
+            path.display()
+        );
+    }
+
+    #[tokio::test]
     async fn a_refused_fetch_says_what_the_server_answered() {
         let (base, served) = serve(vec![
             "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
@@ -991,7 +1104,7 @@ mod tests {
             cache.path().to_owned(),
         ))
         .await;
-        assert_eq!(result, Err("The server answered 404 Not Found.".to_owned()));
+        assert_eq!(result.unwrap_err(), "The server answered 404 Not Found.");
         let requests = served.await.unwrap();
         assert!(!requests[0].to_ascii_lowercase().contains("cookie:"));
     }
@@ -1009,11 +1122,9 @@ mod tests {
     #[test]
     fn pruning_passes_by_a_fetch_still_in_use() {
         let root = tempfile::tempdir().unwrap();
-        let open = root.path().join("open");
-        std::fs::create_dir(&open).unwrap();
-        std::fs::write(open.join("paper.pdf"), b"%PDF-").unwrap();
-        let lease = CacheLease::take(&open);
-        assert!(lease._directory.is_some());
+        let lease = CacheDirectory::create(root.path()).unwrap();
+        let open = lease.tempdir.path().to_owned();
+        fs::write(open.join("paper.pdf"), b"%PDF-").unwrap();
         let later = SystemTime::now() + CACHE_LIFETIME * 2;
         prune(root.path(), later);
         assert!(
@@ -1021,7 +1132,6 @@ mod tests {
             "an open document keeps its file"
         );
         drop(lease);
-        prune(root.path(), later);
         assert!(!open.exists());
     }
 }
