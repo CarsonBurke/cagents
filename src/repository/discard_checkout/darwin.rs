@@ -269,6 +269,7 @@ impl DiscardCheckout {
                 let locator = AdminLocator {
                     version: GitFileLock::version(&metadata),
                     target,
+                    linked_file: None,
                 };
                 if !locator.matches(&self.common, name, &directory)? {
                     return Err(
