@@ -499,6 +499,13 @@ pub trait Adapter: Send {
         None
     }
     fn command(&mut self, command: Command) -> Result<Step, String>;
+    /// Called after the actor checks the observed parent turn. A provider
+    /// that can start independent turns needs a turn-addressed stop on the
+    /// wire, since it may have advanced before the actor sees that event.
+    fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
+        Ok(Step::default())
+    }
+
     fn tracked_compaction(&mut self) -> Result<Step, String> {
         let mut step = self.command(Command::Compact)?;
         step.compaction = Some(crate::agent_execution::CompactionOutcome::Unconfirmed(

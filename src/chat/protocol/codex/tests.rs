@@ -3368,6 +3368,48 @@ fn child_terminal_outcomes_survive_idle_and_closure_and_new_turn_restarts_work()
     )));
 }
 
+#[test]
+fn delayed_interactive_stop_only_targets_a_named_parent_turn() {
+    let mut adapter = adapter();
+    adapter
+        .command(Command::Prompt {
+            text: "First".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    assert!(
+        adapter
+            .interrupt_interactive_turn()
+            .unwrap()
+            .writes
+            .is_empty()
+    );
+    assert_eq!(adapter.held_stop(), HeldStop::None);
+
+    let started = adapter
+        .receive(json!({
+            "method": "turn/started",
+            "params": {
+                "threadId": "thread-exact",
+                "turn": {"id": "turn-a", "status": "inProgress", "items": []}
+            }
+        }))
+        .unwrap();
+    assert!(
+        started
+            .writes
+            .iter()
+            .all(|frame| frame["method"] != "turn/interrupt")
+    );
+    let stop = adapter.interrupt_interactive_turn().unwrap();
+    assert_eq!(stop.writes[0]["method"], "turn/interrupt");
+    assert_eq!(
+        stop.writes[0]["params"],
+        json!({"threadId":"thread-exact","turnId":"turn-a"})
+    );
+}
+
 /// Codex names a turn only once it has started. A stop given while the
 /// turn's start is unanswered waits for that name, whichever of the start's
 /// answer or its notification brings it first, even once the thread has

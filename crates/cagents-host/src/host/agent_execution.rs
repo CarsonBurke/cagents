@@ -222,7 +222,7 @@ pub(super) fn submit(
     request: Submit,
 ) -> Result<Accepted, crate::agent_execution::AcceptanceError> {
     // An older caller learns of a failed start from the run, as before.
-    accept(host, authority, request).map(|(accepted, _)| accepted)
+    accept(host, authority, request, false).map(|(accepted, _)| accepted)
 }
 
 /// Gives an existing agent `request` as its next run: now, when its provider
@@ -237,10 +237,10 @@ pub(super) fn prompt(
     let Destination::Existing(agent) = request.destination else {
         return Err("Only an existing agent takes a follow-up prompt".into());
     };
-    let (accepted, start) = accept(host, authority, request)?;
-    let start = start.map_err(|error| unstarted(host, &accepted, error))?;
-    if interrupt && let Start::Queued { behind } = start {
-        interrupt_ahead(host, agent, accepted.run.id, behind).map_err(|error| {
+    let (accepted, decision) = accept(host, authority, request, interrupt)?;
+    let (start, target) = decision.map_err(|error| unstarted(host, &accepted, error))?;
+    if let (Start::Queued { behind }, Some(target)) = (&start, target) {
+        interrupt_ahead(host, agent, accepted.run.id, *behind, target).map_err(|error| {
             format!(
                 "Run {} waits behind the agent's current work, which could not be interrupted: {error}",
                 accepted.run.id
@@ -250,13 +250,21 @@ pub(super) fn prompt(
     Ok((accepted, start))
 }
 
+enum FollowUpInterrupt {
+    Run(RunId),
+    Interactive(chat::runtime::InteractiveTurn),
+}
+
+type StartDecision = (Start, Option<FollowUpInterrupt>);
+
 /// Accepts `request` and starts it. A follow-up that could not start is
 /// still accepted, and its run records why; the error says so too.
 fn accept(
     host: &SharedHost,
     authority: &Authority,
     request: Submit,
-) -> Result<(Accepted, Result<Start, String>), crate::agent_execution::AcceptanceError> {
+    interrupt: bool,
+) -> Result<(Accepted, Result<StartDecision, String>), crate::agent_execution::AcceptanceError> {
     request.validate_client()?;
     let origin = origin(host, authority)?;
     if mailbox::defers_for_update(host) {
@@ -268,10 +276,11 @@ fn accept(
         .unwrap_or_else(|p| p.into_inner())
         .previous_agent_acceptance(&origin, &request)?;
     if let Some(previous) = previous {
-        // A retry whose answer was lost: its run may still be waiting.
+        // A retry can start its waiting run, but the original request alone
+        // can grant a stop. Work may have advanced in the meantime.
         let start = match &request.destination {
-            Destination::Existing(_) => start(host, &previous),
-            Destination::New(_) => Ok(Start::Sent { resumed: false }),
+            Destination::Existing(_) => start_with_interrupt(host, &previous, false),
+            Destination::New(_) => Ok((Start::Sent { resumed: false }, None)),
         };
         return Ok((previous, start));
     }
@@ -353,7 +362,9 @@ fn accept(
     };
     announce(host, &registry);
     let start = match &request.destination {
-        Destination::Existing(_) => start(host, &accepted),
+        Destination::Existing(_) => {
+            start_with_interrupt(host, &accepted, interrupt && accepted.created)
+        }
         Destination::New(_) => {
             match directory {
                 Some(directory) => {
@@ -361,7 +372,7 @@ fn accept(
                 }
                 None => dispatch_accepted(host, accepted.clone())?,
             }
-            Ok(Start::Sent { resumed: false })
+            Ok((Start::Sent { resumed: false }, None))
         }
     };
     Ok((accepted, start))
@@ -373,15 +384,28 @@ enum Provider {
     /// ready, which its dispatcher waits for.
     Ready,
     /// It runs a turn or waits on a question; the prompt waits.
-    Busy,
+    Busy(Option<FollowUpInterrupt>),
     /// It has no running process, so its conversation must be reopened first.
     Gone(Box<chat::Session>),
+}
+
+fn live_chat(host: &SharedHost, session: &chat::Session) -> Option<chat::runtime::Handle> {
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chats
+        .get(&session.id)
+        .filter(|record| {
+            record.provider_running()
+                && crate::agent_execution::same_chat_process(&record.session, session)
+        })
+        .map(|record| record.handle.clone())
 }
 
 fn provider(
     host: &SharedHost,
     registry: &SharedRegistry,
     agent: &Agent,
+    interrupt: bool,
 ) -> Result<Option<Provider>, String> {
     let Some(HostedSession::Chat(session)) = &agent.session else {
         // A launch that never bound starts with its run; a terminal agent's
@@ -395,20 +419,14 @@ fn provider(
     {
         return Ok(Some(Provider::Gone(Box::new(session.clone()))));
     }
-    let handle = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .get(&session.id)
-        .filter(|record| {
-            record.provider_running()
-                && crate::agent_execution::same_chat_process(&record.session, session)
-        })
-        .map(|record| record.handle.clone());
-    Ok(Some(match handle {
+    Ok(Some(match live_chat(host, session) {
         Some(handle) => {
+            let target = interrupt
+                .then(|| handle.interactive_turn())
+                .flatten()
+                .map(FollowUpInterrupt::Interactive);
             if handle.is_ready() && !handle.is_idle() {
-                Provider::Busy
+                Provider::Busy(target)
             } else {
                 Provider::Ready
             }
@@ -474,17 +492,31 @@ fn unstarted(host: &SharedHost, accepted: &Accepted, error: String) -> String {
 /// than retried: a reopening that failed, or work ahead whose outcome is
 /// unknown. The next prompt tries again.
 pub(super) fn start(host: &SharedHost, accepted: &Accepted) -> Result<Start, String> {
+    start_with_interrupt(host, accepted, false).map(|(start, _)| start)
+}
+
+fn start_with_interrupt(
+    host: &SharedHost,
+    accepted: &Accepted,
+    interrupt: bool,
+) -> Result<StartDecision, String> {
     let registry = registry(host)?;
     let id = accepted.run.id;
     let gate = start_gate(host, accepted.agent.id);
     let _starting = gate.lock().unwrap_or_else(|p| p.into_inner());
-    let (agent, run, queued, behind) = {
+    let (agent, run, queued, behind, dispatched_head) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let behind = store.run_ahead_of(id)?;
+        let dispatched_head = match behind {
+            Some(head) if interrupt && !store.agent_run_is_queued(head)? => Some(head),
+            _ => None,
+        };
         (
             store.agent(accepted.agent.id)?,
             store.agent_run(id)?,
             store.agent_run_is_queued(id)?,
-            store.run_ahead_of(id)?,
+            behind,
+            dispatched_head,
         )
     };
     if !queued {
@@ -495,19 +527,30 @@ pub(super) fn start(host: &SharedHost, accepted: &Accepted) -> Result<Start, Str
                 .result
                 .diagnostic
                 .unwrap_or_else(|| format!("{RUN_ENDED}{:?}", run.state))),
-            _ => Ok(Start::Sent {
-                resumed: host
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .reopened_runs
-                    .contains(&id),
-            }),
+            _ => Ok((
+                Start::Sent {
+                    resumed: host
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .reopened_runs
+                        .contains(&id),
+                },
+                None,
+            )),
         };
     }
-    if let Some(behind) = behind {
-        return Ok(Start::Queued {
-            behind: Some(behind),
+    if behind.is_some() {
+        let target = dispatched_head.map(FollowUpInterrupt::Run).or_else(|| {
+            // An unsent head keeps its place. It can only be waiting on a
+            // parent turn already running when we make this decision.
+            if interrupt && let Some(HostedSession::Chat(session)) = &agent.session {
+                return live_chat(host, session)?
+                    .interactive_turn()
+                    .map(FollowUpInterrupt::Interactive);
+            }
+            None
         });
+        return Ok((Start::Queued { behind }, target));
     }
     if agent.closed {
         return Err("The agent is closed".into());
@@ -530,11 +573,11 @@ pub(super) fn start(host: &SharedHost, accepted: &Accepted) -> Result<Start, Str
         run: run.clone(),
         created: true,
     };
-    match provider(host, &registry, &agent)? {
-        Some(Provider::Busy) => Ok(Start::Queued { behind: None }),
+    match provider(host, &registry, &agent, interrupt)? {
+        Some(Provider::Busy(target)) => Ok((Start::Queued { behind: None }, target)),
         None | Some(Provider::Ready) => {
             dispatch_accepted(host, current(agent))?;
-            Ok(Start::Sent { resumed: false })
+            Ok((Start::Sent { resumed: false }, None))
         }
         Some(Provider::Gone(source)) => {
             if let Err(error) = resume(host, &registry, &agent, &source) {
@@ -553,7 +596,7 @@ pub(super) fn start(host: &SharedHost, accepted: &Accepted) -> Result<Start, Str
                 state.reopened_runs.pop_front();
             }
             state.reopened_runs.push_back(id);
-            Ok(Start::Sent { resumed: true })
+            Ok((Start::Sent { resumed: true }, None))
         }
     }
 }
@@ -632,50 +675,46 @@ fn interrupt_ahead(
     agent: AgentId,
     follow_up: RunId,
     behind: Option<RunId>,
+    target: FollowUpInterrupt,
 ) -> Result<(), String> {
     let gate = agent_gate(host, agent);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host)?;
-    let (record, running) = {
+    let record = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         // The courier may have dispatched this prompt before we took the
         // gate. The observed predecessor may also have finished on its own.
         if !store.agent_run_is_queued(follow_up)? {
             return Ok(());
         }
-        let running = if let Some(head) = behind {
-            if store.agent_run(head)?.state.is_terminal() {
+        if let Some(head) = behind
+            && store.agent_run(head)?.state.is_terminal()
+        {
+            return Ok(());
+        }
+        store.agent(agent)?
+    };
+    let handle = match &record.session {
+        Some(HostedSession::Chat(session)) => live_chat(host, session),
+        _ => None,
+    };
+    match target {
+        FollowUpInterrupt::Run(run) => {
+            if withdraw_undelivered(host, &mut dispatch, Some(run))? {
                 return Ok(());
             }
-            // A head that is itself waiting unsent stays first. Stop the
-            // interactive turn it waits on.
-            (!store.agent_run_is_queued(head)?).then_some(head)
-        } else {
-            None
-        };
-        (store.agent(agent)?, running)
-    };
-    if let Some(head) = behind
-        && withdraw_undelivered(host, &mut dispatch, Some(head))?
-    {
-        return Ok(());
+            handle
+                .ok_or_else(|| {
+                    "The agent's provider is not running, so there was nothing to interrupt"
+                        .to_owned()
+                })?
+                .interrupt_run(run)
+        }
+        FollowUpInterrupt::Interactive(turn) => match handle {
+            Some(handle) => handle.interrupt_interactive_turn(&turn),
+            None => Ok(()),
+        },
     }
-    let not_running =
-        || "The agent's provider is not running, so there was nothing to interrupt".to_owned();
-    let Some(HostedSession::Chat(session)) = &record.session else {
-        return Err(not_running());
-    };
-    let handle = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .get(&session.id)
-        .filter(|record| !record.handle.is_completed())
-        .map(|record| record.handle.clone());
-    let Some(handle) = handle else {
-        return Err(not_running());
-    };
-    handle.interrupt_owned(running, false)
 }
 
 /// The usage limit that stops `agent`'s live conversation, if one does.

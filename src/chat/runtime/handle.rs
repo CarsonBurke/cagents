@@ -12,6 +12,13 @@ use crate::chat::{
 use std::collections::BTreeMap;
 #[derive(Clone)]
 pub struct Handle(Owner);
+
+/// The observed parent turn on one exact actor, used by delayed interrupts.
+pub struct InteractiveTurn {
+    actor: LocalHandle,
+    generation: u64,
+}
+
 /// Why a read of the conversation or its changed files failed.
 #[derive(Debug)]
 pub struct ReadFailure {
@@ -566,6 +573,27 @@ impl Handle {
             Owner::Remote(remote) => remote.interrupt(run, including_subagents),
         }
     }
+    pub fn interactive_turn(&self) -> Option<InteractiveTurn> {
+        // Retained Claude helpers only expose a session-scoped stop, which
+        // would let a queued turn inherit the stop after reconnecting.
+        let Owner::Local(local) = &self.0 else {
+            return None;
+        };
+        let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        Some(InteractiveTurn {
+            actor: local.clone(),
+            generation: super::active_parent_turn(&state)?,
+        })
+    }
+    /// A superseded turn or actor leaves the follow-up in its queue.
+    pub fn interrupt_interactive_turn(&self, turn: &InteractiveTurn) -> Result<(), String> {
+        if let Owner::Local(local) = &self.0
+            && local.same_actor(&turn.actor)
+        {
+            return local.interrupt_turn(turn.generation);
+        }
+        Ok(())
+    }
     pub fn update_native_source(
         &self,
         source: chat::Session,
@@ -1102,6 +1130,13 @@ pub(super) fn mailbox_command(text: String) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_waiting_retained_actor_offers_no_scoped_parent_stop() {
+        let handle = Handle::fixture_waiting_remote();
+        assert!(!handle.is_idle());
+        assert!(handle.interactive_turn().is_none());
+    }
+
     #[test]
     fn attachment_identity_distinguishes_new_proxy_epochs_of_the_same_actor() {
         let remote = RemoteActor::fixture();

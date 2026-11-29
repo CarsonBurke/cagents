@@ -32,13 +32,7 @@ fn frames(state: &Path) -> Vec<Value> {
         .collect()
 }
 
-#[test]
-fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
-    if isolated("host::agent_execution::tests::acp_mode::delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt").is_some() {
-        return;
-    }
-    let (host, request, path) = fixture();
-    let root = path.parent().unwrap();
+fn install_fixture_scripts(root: &Path) {
     std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
     std::fs::create_dir(root.join("scripts")).unwrap();
     std::fs::write(
@@ -57,7 +51,16 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
         )),
     )
     .unwrap();
+}
 
+#[test]
+fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
+    if isolated("host::agent_execution::tests::acp_mode::delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
     let agy = install_fixture_provider(root, "agy", "agy");
     let muse = install_fixture_provider(root, "muse", "muse");
     std::fs::write(agy.join("initial-mode"), "auto").unwrap();
@@ -194,4 +197,140 @@ fn delegated_acp_provider_confirms_its_mode_before_receiving_a_prompt() {
         std::fs::remove_file(agy.join(marker)).unwrap();
     }
     assert!(close(&host, &person, parent.agent.id).unwrap().closed);
+}
+
+#[test]
+fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
+    if isolated("host::agent_execution::tests::acp_mode::a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let peer = install_fixture_provider(root, "muse", "muse");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Muse;
+    spec.permission_mode = Some("manual".into());
+    let person = Authority::default();
+    let first = submit(&host, &person, request.clone()).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let agent = first.agent.id;
+    let (record, _) = status(&host, &person, agent).unwrap();
+    let Some(HostedSession::Chat(session)) = record.session else {
+        panic!("fixture did not create a conversation");
+    };
+    let handle = live_chat(&host, &session).unwrap();
+    let chat = |request| crate::host::chat::process(&host, 17, request).unwrap();
+    chat(ClientRequest::ChatAttach {
+        session: session.clone(),
+    });
+    let command = |command| {
+        assert!(matches!(
+            chat(ClientRequest::ChatCommand {
+                chat_id: session.id,
+                command
+            }),
+            ServerResponse::Accepted,
+        ));
+    };
+    let ask = |text: &str, mode| {
+        command(Command::Prompt {
+            text: text.into(),
+            mode,
+            attachments: Vec::new(),
+        })
+    };
+    let answer = |request_id| {
+        command(Command::Answer {
+            request_id,
+            action: "proceed_once".into(),
+            answers: Vec::new(),
+        })
+    };
+    let permission = || {
+        let [request]: [chat::Request; 1] = pending_requests(&host, agent).try_into().unwrap();
+        request.id
+    };
+    eventually(|| handle.is_idle(), "the initial managed turn stayed busy");
+
+    ask("permission on turn A", PromptMode::Send);
+    let a = permission();
+    ask("permission on turn B", PromptMode::Queue);
+    let follow_up = Submit {
+        destination: Destination::Existing(agent),
+        prompt: "Managed follow-up".into(),
+        idempotency_key: "interactive-late-interrupt".into(),
+        ..request
+    };
+    let (next, decision) = accept(&host, &person, follow_up.clone(), true).unwrap();
+    let (receipt, target) = decision.unwrap();
+    assert_eq!(receipt, Start::Queued { behind: None });
+    let target = target.expect("turn A was observed when the follow-up queued");
+
+    answer(a.clone());
+    let mut b = None;
+    eventually(
+        || {
+            b = handle
+                .requests()
+                .into_iter()
+                .find(|request| request.id != a);
+            b.is_some()
+        },
+        "the provider queue did not advance to turn B",
+    );
+    interrupt_ahead(&host, agent, next.run.id, None, target).unwrap();
+    let (retried, receipt) = prompt(&host, &person, follow_up.clone(), true).unwrap();
+    assert_eq!((retried.run.id, retried.created), (next.run.id, false));
+    assert_eq!(receipt, Start::Queued { behind: None });
+    assert!(
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_run_is_queued(next.run.id)
+            .unwrap()
+    );
+    answer(b.unwrap().id);
+    eventually(
+        || handle.is_idle(),
+        "turn B did not settle after its approval",
+    );
+
+    // Taking a new grant on the current turn must still stop it. This also
+    // flushes the provider's input before checking how many cancels it saw.
+    ask("permission on turn C", PromptMode::Send);
+    let _ = permission();
+    let (last, receipt) = prompt(
+        &host,
+        &person,
+        Submit {
+            idempotency_key: "interrupt-current-interactive-turn".into(),
+            ..follow_up
+        },
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        receipt,
+        Start::Queued {
+            behind: Some(next.run.id)
+        }
+    );
+    eventually(|| handle.is_idle(), "turn C was not interrupted");
+    assert_eq!(
+        frames(&peer)
+            .iter()
+            .filter(|frame| frame["method"] == "session/cancel")
+            .count(),
+        1,
+        "only the interrupt scoped to the still-current turn should reach the provider",
+    );
+    assert!(matches!(start(&host, &next).unwrap(), Start::Sent { .. }));
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+    assert!(matches!(start(&host, &last).unwrap(), Start::Sent { .. }));
+    assert_eq!(settled(&host, last.run.id).state, State::Succeeded);
+    assert!(close(&host, &person, agent).unwrap().closed);
 }
