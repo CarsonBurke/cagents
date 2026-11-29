@@ -276,7 +276,7 @@ impl Setting {
         match self {
             Self::Model { model, .. } => ("model", model),
             Self::Reasoning(level) => ("reasoning level", level),
-            Self::Mode(mode) => ("permission mode", mode),
+            Self::Mode(mode) => ("mode", mode),
         }
     }
 }
@@ -844,6 +844,11 @@ impl Acp {
         self.configuration_changed(step, options.is_some());
         if !confirmed {
             let (what, value) = setting.choice();
+            let what = if matches!(setting, Setting::Mode(_)) {
+                "permission mode"
+            } else {
+                what
+            };
             self.setting_failed(setting, self.unconfirmed_setting(what, value), step);
         }
     }
