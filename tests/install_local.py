@@ -167,19 +167,15 @@ class InstallLocalHead(unittest.TestCase):
                 os.utime(output, (age, age))
             return version, output
 
-        activated, activated_cache = cached("a", age=older)
-        (versions / activated).mkdir()
-        (versions / activated / ".cagents-local-source-v1").write_text("1.2.2\n")
-        _, pruned_cache = cached("b", age=older)
+        published, published_cache = cached("a", age=older)
+        published_tree = versions / published
+        published_tree.mkdir()
+        publication = published_tree / ".cagents-local-source-v1"
+        publication.write_text("1.2.2\n")
         _, unpublished_cache = cached("c")
         pending, pending_cache = cached("d", age=older)
         (versions / pending).mkdir()
         (versions / pending / ".cagents-local-candidate-v1").write_text("1.2.4\n")
-        restaged, restaged_cache = cached("e")
-        (versions / restaged).mkdir()
-        past_activation = versions / restaged / ".cagents-local-source-v1"
-        past_activation.write_text("1.2.2\n")
-        os.utime(past_activation, (older, older))
         _, other_cache = cached("f", root=cache / ("0" * 64), age=older)
         _, legacy_cache = cached("f", root=cache, age=older)
 
@@ -192,10 +188,14 @@ class InstallLocalHead(unittest.TestCase):
         self.builds.unlink()
 
         self.assert_built(self.run_script("--stage-only"))
-        self.assertFalse(activated_cache.exists())
-        self.assertFalse(pruned_cache.exists())
-        for output in (pending_cache, restaged_cache, unpublished_cache, other_cache, legacy_cache):
+        for output in (published_cache, pending_cache, unpublished_cache, other_cache, legacy_cache):
             self.assertEqual(len(list(output.iterdir())), 2, output)
+
+        publication.unlink()
+        published_tree.rmdir()
+        self.builds.unlink()
+        self.assert_built(self.run_script("--stage-only"))
+        self.assertFalse(published_cache.exists())
 
     def test_stale_detached_head_is_refused_with_the_update_command(self):
         stale = self.short()

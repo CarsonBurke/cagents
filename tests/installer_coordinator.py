@@ -1936,8 +1936,7 @@ esac
         self.assertEqual(sum(e['event'] == 'upgrade' for e in self.events()), 1)
         self.assertEqual(public.resolve(), previous / 'cagents')
 
-        # Model the upgrade committing selection before the next checkout
-        # revision is installed. That prior archive is no longer retry input.
+        # Model a standby publishing its selection before reporting readiness.
         shutil.copyfile(self.payload / 'bin/cagents', candidate / 'bin/cagents')
         self.environment['FIXTURE_SELECT_BEFORE_RETIRING_STAGE'] = '1'
         staged = run('--stage-only')
@@ -1946,25 +1945,22 @@ esac
         self.assertEqual(current.readlink(), Path(f'versions/{version}'))
         self.assertTrue(saved.exists())
         marker.rename(candidate / '.cagents-local-source-v1')
+        # The standby exits, and rollback restores the original installation.
+        current.unlink()
+        current.symlink_to(prior_target)
         git('commit', '-q', '--allow-empty', '-m', 'next fixture build')
         following = f'{VERSION}+local.{git("rev-parse", "--short=9", "HEAD")}'
         self.package(version=following)
-        remove = self.tools / 'rm'
-        self.executable(remove, '''#!/bin/sh
-for path do
-    [ "$path" != "$FIXTURE_REJECT_CLEANUP" ] || exit 1
-done
-exec /usr/bin/rm "$@"
-''')
-        self.environment['FIXTURE_REJECT_CLEANUP'] = str(saved)
+
         next_stage = run('--stage-only')
+
         self.assertEqual(next_stage.returncode, 0, next_stage.stdout + next_stage.stderr)
-        self.assertTrue(saved.exists())
-        remove.unlink()
-        next_stage = run('--stage-only')
-        self.assertEqual(next_stage.returncode, 0, next_stage.stdout + next_stage.stderr)
-        self.assertFalse(output.exists())
-        self.assertEqual(current.readlink(), Path(f'versions/{version}'))
+        self.assertEqual(current.readlink(), prior_target)
+        self.assertTrue((self.prefix / 'versions' / following / marker.name).is_file())
+        self.assertEqual(receipt.read_text(), f'{hashlib.sha256(contents).hexdigest()}\n')
+        self.assertTrue(saved.is_file(), 'rollback lost the cached retry archive')
+        self.assertEqual(saved.read_bytes(), contents)
+        self.assertEqual(saved_manifest.read_bytes(), manifest)
 
     def test_standalone_retry_can_resume_a_verified_prepared_candidate(self):
         candidate = self.prepare_candidate()

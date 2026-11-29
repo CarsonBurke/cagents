@@ -3030,6 +3030,9 @@ original archive digest. If another update changed the source, the installer
 binds the verified stage to the version serving now. For an older interrupted
 stage with neither a receipt nor a source marker, stage a build from a
 different commit to leave the ambiguous tree available for inspection.
+The local cache collector keeps the stage archive while its installed version
+directory exists, including after rollback. It can reclaim entries at least
+two weeks old once the version directory is gone.
 A source daemon whose protocol live updates do
 not start from is refused before anything changes; follow the cold
 installation the refusal describes.

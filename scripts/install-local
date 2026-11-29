@@ -242,32 +242,20 @@ remove_cached_archive() {
 }
 
 collect_stage_archives() {
-    local cached version installed activated reaped=0
+    local cached version installed reaped=0
     # A failed lookup through an inaccessible parent is not a pruned version.
     owned_directory "$PREFIX" && [[ -x $PREFIX ]] &&
         owned_directory "$PREFIX/versions" && [[ -x $PREFIX/versions ]] || return 0
     while IFS= read -r -d '' cached; do
         version=${cached##*/}
         local_version "$version" || continue
+        [[ $version != "$VERSION" ]] || continue
         installed=$PREFIX/versions/$version
-        [[ $version != "$VERSION" || $PREFIX/current -ef $installed ]] || continue
-        if [[ -e $installed || -L $installed ]]; then
-            owned_directory "$installed" || continue
-            # The updater renames the stage marker only after committing
-            # selection. A transient current cannot retire a retry input.
-            [[ ! -e $installed/.cagents-local-candidate-v1 &&
-                ! -L $installed/.cagents-local-candidate-v1 &&
-                ! -e $installed/.cagents-local-first-install-v1 &&
-                ! -L $installed/.cagents-local-first-install-v1 &&
-                ! -e $installed/.cagents-retained-candidate-v1.json &&
-                ! -L $installed/.cagents-retained-candidate-v1.json ]] || continue
-            activated=$installed/.cagents-local-source-v1
-            owned_file "$activated" && [[ ! $cached -nt $activated ]] || continue
-        else
-            # A build interrupted before publishing a tree has no receipt.
-            # Give it the installer's two-week retry retention period.
-            [[ $(find "$cached" -maxdepth 0 -type d -mtime +13 -print) == "$cached" ]] || continue
-        fi
+        # A standby can publish selection before it is ready. After rollback,
+        # its retained tree still needs the exact archive to stage again.
+        [[ ! -e $installed && ! -L $installed ]] || continue
+        # Also give builds interrupted before tree publication time to retry.
+        [[ $(find "$cached" -maxdepth 0 -type d -mtime +13 -print) == "$cached" ]] || continue
         if remove_cached_archive "$cached" "$version"; then
             ((++reaped < 16)) || break
         fi
@@ -366,8 +354,7 @@ EOF
         rm -rf -- "$OUTPUT/cagents-$VERSION"
     fi
     [[ -L $PREFIX/current ]] || FRESH_INSTALL=1
-    # Mark this attempt before handing the input to the guarded installer.
-    # A receipt from an earlier activation cannot retire a newer retry.
+    # Refresh the retry window before handing the input to the guarded installer.
     touch -m -- "$archive_dir"
     CAGENTS_ARCHIVE=$archive_dir/$ARCHIVE CAGENTS_CHECKSUMS=$archive_dir/SHA256SUMS \
         CAGENTS_LOCAL_STAGE_SHA256=$saved_digest \
