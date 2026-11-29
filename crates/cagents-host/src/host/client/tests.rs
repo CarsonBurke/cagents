@@ -4665,6 +4665,10 @@ fn editing_the_model_announces_to_watchers_but_never_to_its_originator() {
     );
 
     let scope = Scope::Channel(channel);
+    assert_eq!(created.effects.views.len(), 1);
+    assert_eq!(created.effects.views[0].scope, scope);
+    assert_eq!(created.effects.views[0].before, None);
+    let empty_revision = created.effects.views[0].after.unwrap();
     let pane = Pane {
         id: CardId::new(),
         title: "Fixture browser".into(),
@@ -4690,7 +4694,7 @@ fn editing_the_model_announces_to_watchers_but_never_to_its_originator() {
     let seeded = editor.apply(seed.clone());
     assert_eq!(seeded.effects.views.len(), 1);
     assert_eq!(seeded.effects.views[0].scope, scope);
-    assert_eq!(seeded.effects.views[0].before, None);
+    assert_eq!(seeded.effects.views[0].before, Some(empty_revision));
     let revision = seeded.effects.views[0].after.unwrap();
     let remove = ModelEdit::ChangeView {
         scope: scope.clone(),

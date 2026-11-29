@@ -3784,7 +3784,7 @@ mod tests {
     }
 
     #[test]
-    fn execution_delta_does_not_close_a_pane_reseeded_before_announcement() {
+    fn execution_retirement_fences_a_delayed_seed_before_announcement() {
         use crate::workspace_model::views::Scope;
 
         let (mut execution, directory, accepted, source, original_scope) = delta_pane_fixture();
@@ -3795,6 +3795,7 @@ mod tests {
             .unwrap()
             .panes
             .remove(0);
+        let retired_pane = saved_pane.id;
         let mut window = execution.execution_connection().unwrap();
         let destination = ChannelId::new();
         window
@@ -3809,29 +3810,31 @@ mod tests {
 
         // Execution commits before announcing, so another WAL connection can
         // deliver an already queued seed from an independent window meanwhile.
-        // This destination never held the card and has no local tombstone.
+        // The retirement must fence the card even in this other scope.
         assert!(execution.retire_agent_process(&source, 3).unwrap());
         let destination = Scope::Channel(destination);
         assert!(
-            window
+            !window
                 .apply(&ModelEdit::SeedView {
                     scope: destination.clone(),
-                    panes: vec![saved_pane.clone()],
+                    panes: vec![saved_pane],
                     closed: vec![],
                 })
                 .unwrap()
                 .changed
         );
-        assert_eq!(
-            window.view_snapshot(&destination).unwrap().0.unwrap().panes,
-            vec![saved_pane]
+        assert!(
+            window
+                .view_snapshot(&destination)
+                .unwrap()
+                .0
+                .unwrap()
+                .panes
+                .is_empty()
         );
 
         let (_, effects) = execution.execution_delta().unwrap();
-        assert!(
-            effects.closed.is_empty(),
-            "a current authoritative owner must not receive a global closed-identity fence"
-        );
+        assert_eq!(effects.closed, vec![retired_pane]);
         assert_eq!(effects.removed_agents, vec![accepted.agent.id]);
         assert_eq!(effects.views.len(), 1);
         assert_eq!(effects.views[0].scope, original_scope);
