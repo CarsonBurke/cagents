@@ -105,6 +105,7 @@ impl MockHost {
                     screen_lost_after_crash: false,
                     upgrade_sources: Vec::new(),
                     upgrade_relaunches: Vec::new(),
+                    lineage: None,
                     title: None,
                 },
             },

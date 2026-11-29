@@ -200,6 +200,8 @@ pub enum ControlError {
     TerminalListTimeout,
     #[error("the daemon returned a terminal list page that does not follow the previous one")]
     StalledListPage,
+    #[error("the daemon returned mismatched terminal lineage")]
+    InvalidTerminalLineage,
     #[error("the daemon returned an invalid page for the retired input queue")]
     InvalidExitedQueuePage,
     #[error("timed out waiting for terminal {terminal_id} to contain {text:?}")]
@@ -786,6 +788,30 @@ impl ControlClient {
     /// sources may only offer the original unguarded listing.
     pub fn list(&mut self) -> Result<Vec<TerminalDescriptor>, ControlError> {
         self.list_until(Instant::now() + TERMINAL_LIST_TIMEOUT)
+    }
+
+    pub fn list_for_terminal_sources(
+        &mut self,
+        sources: impl IntoIterator<Item = impl std::borrow::Borrow<crate::model::TerminalSession>>,
+    ) -> Result<Vec<TerminalDescriptor>, ControlError> {
+        let deadline = Instant::now() + TERMINAL_LIST_TIMEOUT;
+        let mut inventory = self.list_until(deadline)?;
+        self.read_terminal_lineage(&mut inventory, sources, deadline)?;
+        Ok(inventory)
+    }
+
+    pub fn read_terminal_lineage(
+        &mut self,
+        inventory: &mut [TerminalDescriptor],
+        sources: impl IntoIterator<Item = impl std::borrow::Borrow<crate::model::TerminalSession>>,
+        deadline: Instant,
+    ) -> Result<(), ControlError> {
+        TerminalDescriptor::read_lineage(
+            inventory,
+            sources,
+            |request| self.request_until(request, None, RequestDeadline::TerminalList(deadline)),
+            || ControlError::InvalidTerminalLineage,
+        )
     }
 
     fn list_until(&mut self, deadline: Instant) -> Result<Vec<TerminalDescriptor>, ControlError> {
@@ -3402,6 +3428,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::ChatSnapshot { .. } => "chat_snapshot",
         ServerResponse::ChatListed { .. } => "chat_listed",
         ServerResponse::ChatListedPage(_) => "chat_listed_page",
+        ServerResponse::TerminalLineage(_) => "terminal_lineage",
         ServerResponse::ChatCapacity { .. } => "chat_capacity",
         ServerResponse::ChatReleaseInspected { .. } => "chat_release_inspected",
         ServerResponse::ChatLostProcesses { .. } => "chat_lost_processes",

@@ -932,6 +932,33 @@ fn exact_adopted_terminal_proof_ignores_output_but_not_allocation_changes() {
 }
 
 #[test]
+fn compact_terminal_inventory_binds_the_full_recovery_witness() {
+    use crate::terminal_ipc::{TerminalDescriptor, TerminalLineage};
+
+    let root = crate::test_fixture::tempdir().unwrap();
+    let preparation = preparation(root.path());
+    let source = preparation.authority.source;
+    let session = &preparation.authority.census.terminals[0];
+    let mut witness = TerminalDescriptor::relaunchable(session.id, session.launch.clone(), None);
+    witness.session = session.clone();
+    witness.upgrade_sources.push(session.clone());
+    witness.lineage = Some(
+        TerminalLineage::from_history(uuid::Uuid::new_v4(), &witness.upgrade_sources, &[]).unwrap(),
+    );
+
+    let mut current = witness.clone();
+    current.upgrade_sources.clear();
+    assert!(same_adopted_terminal(&witness, &current, &source));
+
+    let mut forged = witness;
+    forged.upgrade_sources[0]
+        .launch
+        .arguments
+        .push("changed".into());
+    assert!(!same_adopted_terminal(&forged, &current, &source));
+}
+
+#[test]
 fn checkpoint_discovery_requires_a_known_string_phase() {
     let root = crate::test_fixture::tempdir().unwrap();
     let preparation = preparation(root.path());

@@ -1447,7 +1447,7 @@ struct UiActivationSource(async_channel::Receiver<instance::UiActivation>);
 
 /// Hosted terminals observed on the daemon, from the inventory observer thread.
 #[derive(Clone)]
-struct HostedTerminalSource(async_channel::Receiver<Vec<crate::terminal::ipc::TerminalDescriptor>>);
+struct HostedTerminalSource(async_channel::Receiver<terminal_adoption::InventoryObservation>);
 
 impl PartialEq for HostedTerminalSource {
     fn eq(&self, _other: &Self) -> bool {
@@ -1655,7 +1655,7 @@ fn hosted_terminal_stream(
     source: &HostedTerminalSource,
 ) -> Pin<
     Box<
-        dyn cosmic::iced::futures::Stream<Item = Vec<crate::terminal::ipc::TerminalDescriptor>>
+        dyn cosmic::iced::futures::Stream<Item = terminal_adoption::InventoryObservation>
             + Send
             + 'static,
     >,
@@ -5200,9 +5200,14 @@ pub enum Message {
     TerminalHandoffsCommitted {
         result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
     },
-    /// Hosted terminals the daemon reports, either as its full inventory on
-    /// connect or as one terminal another client just created.
+    /// A terminal another client just created.
     HostedTerminalsObserved(Vec<crate::terminal::ipc::TerminalDescriptor>),
+    /// The daemon's full inventory after the observer connects.
+    HostedTerminalSnapshot(Vec<crate::terminal::ipc::TerminalDescriptor>),
+    HostedTerminalLineageObserved {
+        query: uuid::Uuid,
+        result: Result<Vec<crate::terminal::ipc::TerminalDescriptor>, String>,
+    },
     TerminalWake {
         card: CardId,
         generation: u64,
@@ -6243,7 +6248,8 @@ pub struct Cagents {
     input_trace: crate::input_trace::InputTrace,
     terminal_wake_tx: async_channel::Sender<TerminalWakeup>,
     terminal_wake_rx: async_channel::Receiver<TerminalWakeup>,
-    hosted_terminals_rx: async_channel::Receiver<Vec<crate::terminal::ipc::TerminalDescriptor>>,
+    hosted_terminals_rx: async_channel::Receiver<terminal_adoption::InventoryObservation>,
+    pending_terminal_lineage: HashMap<TerminalId, uuid::Uuid>,
     /// Terminal starts this window has dispatched and not yet accounted for.
     ///
     /// Adoption must not claim a terminal a start is about to claim, and a
@@ -17369,6 +17375,7 @@ impl Application for Cagents {
             terminal_wake_tx,
             terminal_wake_rx,
             hosted_terminals_rx,
+            pending_terminal_lineage: HashMap::new(),
             terminal_starts: std::sync::Mutex::new(HashMap::new()),
             terminal_failure: terminal_failure::State::default(),
             terminal_save: terminal_save::State::default(),
@@ -17749,7 +17756,14 @@ impl Application for Cagents {
                 HostedTerminalSource(self.hosted_terminals_rx.clone()),
                 hosted_terminal_stream,
             )
-            .map(Message::HostedTerminalsObserved),
+            .map(|observation| match observation {
+                terminal_adoption::InventoryObservation::Snapshot(terminals) => {
+                    Message::HostedTerminalSnapshot(terminals)
+                }
+                terminal_adoption::InventoryObservation::Created(terminals) => {
+                    Message::HostedTerminalsObserved(terminals)
+                }
+            }),
             Subscription::run_with(
                 WorkspaceModelSource(self.workspace_model_rx.clone()),
                 workspace_model_stream,
@@ -18964,6 +18978,12 @@ impl Cagents {
             }
             Message::HostedTerminalsObserved(terminals) => {
                 self.observe_hosted_descriptors(terminals)
+            }
+            Message::HostedTerminalSnapshot(terminals) => {
+                self.observe_hosted_snapshot(terminals)
+            }
+            Message::HostedTerminalLineageObserved { query, result } => {
+                self.observe_hosted_lineage_result(query, result)
             }
             Message::WorkspaceModelObserved(update) => {
                 let (task, model_projection) = self.apply_workspace_model_updates(vec![update]);
@@ -21814,7 +21834,7 @@ fn initial_terminal_from_daemon(
         source,
         &proof,
         client,
-        daemon_recovery::list_terminals,
+        |client| daemon_recovery::list_terminals_for_source(client, source),
         daemon_recovery::ensure_admitted,
     )
 }

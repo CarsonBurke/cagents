@@ -66,6 +66,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ProviderStatus
         | R::List
         | R::ListPage { .. }
+        | R::ReadTerminalLineage { .. }
         | R::ChatList
         | R::ChatListPage { .. }
         | R::VerifyChatTerminalHandoff { .. }
@@ -370,6 +371,7 @@ pub(super) fn admit(host: &SharedHost, request: &ClientRequest) -> Result<(), Pr
                 | ClientRequest::StartupState
                 | ClientRequest::List
                 | ClientRequest::ListPage { .. }
+                | ClientRequest::ReadTerminalLineage { .. }
                 | ClientRequest::ChatList
                 | ClientRequest::ChatListPage { .. }
                 // Bridge presence concerns only this daemon's live connections.

@@ -361,8 +361,12 @@ fn close_retained_inner(
                 pending
             }
             None => {
-                let (recovery, _) = chat::native_holder::inspect(&owner, &proof)?;
-                if &recovery.source != source && !recovery.previous_sources.contains(source) {
+                let (recovery, _) = chat::native_holder::inspect_sources(
+                    &owner,
+                    &proof,
+                    std::slice::from_ref(source),
+                )?;
+                if !recovery.recognizes(source) {
                     return Err(
                         "Native holder does not recognize this exact issued descriptor".into(),
                     );
@@ -374,7 +378,7 @@ fn close_retained_inner(
                     recovery.paired_holder.as_ref(),
                     &proof,
                 )?;
-                let (holder, _) = chat::native_holder::adopt(&owner, source, &proof)?;
+                let holder = chat::native_holder::adopt_for_close(&owner, source, &proof)?;
                 let pending = NativeClose {
                     source: source.clone(),
                     named: named.clone(),
@@ -557,32 +561,32 @@ fn preflight_current_retirements(
     if sources.is_empty() {
         return Ok(());
     }
-    let mut lineage = None;
-    for retained in sources {
-        let crate::agent_execution::HostedSession::Chat(current) = &retained else {
+    let mut requested = vec![caller.clone()];
+    for retained in &sources {
+        let crate::agent_execution::HostedSession::Chat(current) = retained else {
             return Err("Retained execution ownership changed to another surface".into());
         };
         let recognized_receipt =
             chat::native_holder::closed_source_for_owner(current, proof, owner, false)?.is_some();
         if !recognized_receipt {
-            if lineage.is_none() {
-                let (recovery, _) = chat::native_holder::inspect(owner, proof)?;
-                if recovery.source != *caller && !recovery.previous_sources.contains(caller) {
-                    return Err(
-                        "Native holder does not recognize this exact issued descriptor".into(),
-                    );
-                }
-                lineage = Some(recovery);
-            }
-            let recovery = lineage.as_ref().unwrap();
-            if recovery.source != *current && !recovery.previous_sources.contains(current) {
-                return Err("The current execution descriptor is not covered by this exact native holder lineage; no teardown was requested".into());
-            }
+            requested.push(current.clone());
         }
-        store
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .preflight_agent_retirement(&retained)?;
+    }
+    if requested.len() > 1 {
+        let (recovery, _) = chat::native_holder::inspect_sources(owner, proof, &requested)?;
+        if !recovery.recognizes(caller) {
+            return Err("Native holder does not recognize this exact issued descriptor".into());
+        }
+        if requested[1..]
+            .iter()
+            .any(|current| !recovery.recognizes(current))
+        {
+            return Err("The current execution descriptor is not covered by this exact native holder lineage; no teardown was requested".into());
+        }
+    }
+    let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
+    for retained in &sources {
+        store.preflight_agent_retirement(retained)?;
     }
     Ok(())
 }
@@ -706,7 +710,7 @@ fn retained_pair(
             return Err("The paired terminal belongs to a different daemon owner".into());
         }
         let descriptor = state
-            .descriptor(0, holder.terminal)
+            .descriptor_with_lineage(0, holder.terminal)
             .map_err(|error| error.message)?;
         if terminal.is_some_and(|terminal| {
             projected != *terminal

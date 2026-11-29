@@ -2639,8 +2639,22 @@ fn same_adopted_terminal(
     // terminal's issued allocation or authenticated ownership.
     before.continuity = after.continuity.clone();
     before == after
-        && issued.upgrade_sources == actual.upgrade_sources
-        && issued.upgrade_relaunches == actual.upgrade_relaunches
+        && match (issued.lineage, actual.lineage) {
+            (Some(expected), Some(observed)) => {
+                observed == expected
+                    && crate::terminal_ipc::TerminalLineage::from_history(
+                        expected.token,
+                        &issued.upgrade_sources,
+                        &issued.upgrade_relaunches,
+                    )
+                    .is_ok_and(|contents| contents == expected)
+            }
+            (None, None) => {
+                issued.upgrade_sources == actual.upgrade_sources
+                    && issued.upgrade_relaunches == actual.upgrade_relaunches
+            }
+            _ => false,
+        }
 }
 
 fn recovered_terminal(known: &TerminalSession, actual: &TerminalSession) -> bool {

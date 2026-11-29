@@ -288,7 +288,7 @@ fn inspect(request: Request) -> Result<SourceInspection, String> {
             }
         }
         let inventory = reader.list().map_err(InspectionFailure::Unchecked)?;
-        let terminals = reader.terminals().map_err(InspectionFailure::Unchecked)?;
+        let mut terminals = reader.terminals().map_err(InspectionFailure::Unchecked)?;
         if inventory.len() > handoff::MAX_CHATS || terminals.len() > handoff::MAX_TERMINALS {
             return Err(InspectionFailure::InventoryLimit);
         }
@@ -296,6 +296,18 @@ fn inspect(request: Request) -> Result<SourceInspection, String> {
             .proof
             .as_ref()
             .ok_or(InspectionFailure::ServiceUnavailable)?;
+        let saved_sources = saved.iter().filter_map(|(_, kind)| match kind {
+            CardKind::Terminal(source) => Some(source),
+            CardKind::Chat(source) => source.terminal.as_deref(),
+            _ => None,
+        });
+        reader
+            .read_terminal_lineage(
+                &mut terminals,
+                saved_sources
+                    .filter(|source| source.continuity.live_proof().as_ref() != Some(proof)),
+            )
+            .map_err(InspectionFailure::Unchecked)?;
         record_live_panes(
             &mut inspection,
             &inventory,

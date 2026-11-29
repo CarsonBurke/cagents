@@ -359,12 +359,21 @@ impl Census {
             detail,
         })
     }
+    fn terminal_sources(&self) -> impl Iterator<Item = &TerminalSession> {
+        self.terminals.iter().chain(
+            self.chats
+                .iter()
+                .filter_map(|chat| chat.terminal.as_deref()),
+        )
+    }
+
     /// Reads the serving inventory, asking a busy daemon again within `busy`.
     pub fn verify(&self, busy: BusyPatience) -> Result<Receipt, UpdateError> {
-        match observe_with(busy, |proof, terminals, chats, target| {
+        match observe_with(busy, |client, proof, terminals, chats, target| {
             // Evidence failure must not discard the independently observed
             // serving owner or skip the closing readiness/inventory fences.
             let evidence = (|| -> Result<_, UpdateError> {
+                client.read_terminal_lineage(terminals, self.terminal_sources())?;
                 let lineage = crate::upgrade::handoff::Store::existing()
                     .and_then(|store| {
                         store
@@ -718,7 +727,7 @@ fn observe(busy: BusyPatience) -> Result<Observation, UpdateError> {
     let mut client = source::Client::connect(&socket)
         .map_err(|error| invalid(error.to_string()))?
         .with_busy_patience(busy);
-    read_inventory_with(&mut client, |_, _, _, _| Ok(())).map(|(inventory, ())| inventory)
+    read_inventory_with(&mut client, |_, _, _, _, _| Ok(())).map(|(inventory, ())| inventory)
 }
 
 fn inventory_client(socket: &Path, busy: BusyPatience) -> Result<source::Client, UpdateError> {
@@ -730,8 +739,9 @@ fn inventory_client(socket: &Path, busy: BusyPatience) -> Result<source::Client,
 fn observe_with<E>(
     busy: BusyPatience,
     read_evidence: impl FnOnce(
+        &mut source::Client,
         &HostSessionProof,
-        &[TerminalDescriptor],
+        &mut [TerminalDescriptor],
         &[crate::chat::Session],
         &Path,
     ) -> Result<E, UpdateError>,
@@ -746,14 +756,15 @@ fn observe_with<E>(
 
 #[cfg(test)]
 fn read_inventory(client: &mut impl InventorySource) -> Result<Observation, UpdateError> {
-    read_inventory_with(client, |_, _, _, _| Ok(())).map(|(inventory, ())| inventory)
+    read_inventory_with(client, |_, _, _, _, _| Ok(())).map(|(inventory, ())| inventory)
 }
 
-fn read_inventory_with<E>(
-    client: &mut impl InventorySource,
+fn read_inventory_with<E, S: InventorySource>(
+    client: &mut S,
     read_evidence: impl FnOnce(
+        &mut S,
         &HostSessionProof,
-        &[TerminalDescriptor],
+        &mut [TerminalDescriptor],
         &[crate::chat::Session],
         &Path,
     ) -> Result<E, UpdateError>,
@@ -761,12 +772,12 @@ fn read_inventory_with<E>(
     let proof = client.proof().clone();
     let generation = client.inventory_generation()?;
     let readiness = client.startup_state()?;
-    let terminals = client.list_terminals()?;
+    let mut terminals = client.list_terminals()?;
     let chats = client.list_chats()?;
     let executable = client.executable()?;
     // Durable ancestry is read inside the same generation fence as its exact
     // listed replacement. Loading it never resolves, adopts or starts a chat.
-    let evidence = read_evidence(&proof, &terminals, &chats, &executable)?;
+    let evidence = read_evidence(client, &proof, &mut terminals, &chats, &executable)?;
     let after_readiness = client.startup_state()?;
     let after_generation = client.inventory_generation()?;
     // The source increments this generation for terminal/chat topology and
@@ -1236,7 +1247,7 @@ fn serving_prepared(
         Err(error) => return PreparedService::RetainedUnverified(error),
     };
     let mut classified = false;
-    let observed = observe_with(busy, |_, _, _, target| {
+    let observed = observe_with(busy, |_, _, _, _, target| {
         let Some(store) = crate::upgrade::handoff::Store::existing().map_err(invalid)? else {
             return Ok(None);
         };
@@ -1413,7 +1424,7 @@ fn retire_service(
         let generation = client.inventory_generation()?;
         let ((proof, terminals, chats, readiness), retirement) = read_inventory_with(
             &mut client,
-            |proof, terminals, chats, target| {
+            |client, proof, terminals, chats, target| {
                 let canonical_prepared = store
                     .checkpoint_status()
                     .map_err(invalid)?
@@ -1462,6 +1473,7 @@ fn retire_service(
                 }
                 let original =
                     Census::from_recovered(uuid::Uuid::new_v4().to_string(), &recovered)?;
+                client.read_terminal_lineage(terminals, original.terminal_sources())?;
                 let receipt = original.verify(busy)?;
                 let (paused_terminals, paused_chats) =
                     retirement_partition(&receipt, proof, &StartupState::Ready, terminals, chats)?;
@@ -2716,7 +2728,7 @@ mod tests {
             calls: vec![],
         };
         let (_, evidence) =
-            read_inventory_with(&mut source, |_, _, _, _| Ok("read-only evidence")).unwrap();
+            read_inventory_with(&mut source, |_, _, _, _, _| Ok("read-only evidence")).unwrap();
         assert_eq!(evidence, "read-only evidence");
         assert_eq!(
             source.calls,
@@ -2724,7 +2736,7 @@ mod tests {
         );
         source.calls.clear();
         assert!(
-            read_inventory_with(&mut source, |_, _, _, _| Err::<(), _>(invalid(
+            read_inventory_with(&mut source, |_, _, _, _, _| Err::<(), _>(invalid(
                 "unsafe evidence"
             )))
             .is_err()
@@ -2793,7 +2805,7 @@ mod tests {
                 mutate_between_lists,
                 calls: vec![],
             };
-            let observed = read_inventory_with(&mut source, |_, _, _, _| {
+            let observed = read_inventory_with(&mut source, |_, _, _, _, _| {
                 Ok(Err::<(), _>(invalid("unverified cold lineage")))
             });
             assert_eq!(observed.is_ok(), !mutate_between_lists);

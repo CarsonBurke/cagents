@@ -74,7 +74,7 @@ pub use worker::UpgradeSnapshot;
 pub use worker::WeakTerminalHandle;
 #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
 pub use worker::flush_archived_notices;
-#[cfg(feature = "host")]
-pub use worker::holder::inspect as inspect_holder;
 #[cfg(all(feature = "host", target_os = "macos"))]
 pub use worker::holder::protects_replay as holder_protects_replay;
+#[cfg(feature = "host")]
+pub use worker::holder::{inspect as inspect_holder, inspect_current as inspect_current_holder};

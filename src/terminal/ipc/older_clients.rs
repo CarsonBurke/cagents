@@ -60,7 +60,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 245,
+    proven_at: 250,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -265,6 +265,11 @@ pub fn before_history_extents<T>(_: &T) -> bool {
 #[cfg(test)]
 const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
     (
+        "cagents::terminal::ipc::TerminalDescriptor",
+        &["lineage"],
+        super::TERMINAL_LINEAGE_PROTOCOL,
+    ),
+    (
         "cagents::account::info::UsageReading",
         &["resets", "plan_display_name", "rate_limit_tier"],
         PLAN_AND_RESET_READINGS,
@@ -356,6 +361,11 @@ const REQUEST_FIELDS_DECODED_WITHOUT: &[(&str, &str, &[&str], u16)] = &[(
 /// so the frozen lifecycle and older client proofs accept exactly these.
 #[cfg(test)]
 const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
+    (
+        "cagents::terminal::ipc::TerminalDescriptor",
+        &["lineage"],
+        super::TERMINAL_LINEAGE_PROTOCOL,
+    ),
     ("cagents::chat::FileChange", &["lines"], PATCH_LINE_ORIGIN),
     (
         "cagents::chat::FileChangePatch",

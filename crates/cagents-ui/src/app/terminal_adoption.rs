@@ -1,5 +1,6 @@
 use super::*;
-use crate::control::ControlClient;
+use crate::control::{ControlClient, ControlError};
+use crate::terminal::ipc::{ProtocolErrorCode, TERMINAL_INVENTORY_CHANGED, TerminalDescriptor};
 
 /// How long the observer waits before reconnecting.
 ///
@@ -9,15 +10,14 @@ use crate::control::ControlClient;
 /// is an inventory it re-reads in full on the next connection.
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-/// Watches the daemon for terminals this window does not own.
-///
-/// Every message is a complete set of observed sessions: the full inventory on
-/// connect, and one session per creation edge afterwards. The receiver decides
-/// what to do with them, so a reconnection after a missed edge is a resynchronise
-/// rather than a special case.
-pub(super) fn observe_hosted_inventory(
-    sender: async_channel::Sender<Vec<crate::terminal::ipc::TerminalDescriptor>>,
-) {
+pub(super) enum InventoryObservation {
+    Snapshot(Vec<TerminalDescriptor>),
+    Created(Vec<TerminalDescriptor>),
+}
+
+/// Watches the daemon for terminals this window does not own. A reconnection
+/// sends the full inventory before further creation edges.
+pub(super) fn observe_hosted_inventory(sender: async_channel::Sender<InventoryObservation>) {
     let observer = std::thread::Builder::new()
         .name("cagents-terminal-inventory".into())
         .spawn(move || {
@@ -37,9 +37,7 @@ pub(super) fn observe_hosted_inventory(
     }
 }
 
-fn observe_inventory(
-    sender: &async_channel::Sender<Vec<crate::terminal::ipc::TerminalDescriptor>>,
-) -> Result<(), String> {
+fn observe_inventory(sender: &async_channel::Sender<InventoryObservation>) -> Result<(), String> {
     // Never start a daemon merely to watch it: with no daemon there is nothing
     // to adopt, and the window starts one itself as soon as it hosts a terminal.
     let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
@@ -51,16 +49,40 @@ fn observe_inventory(
     // a buffered edge; listing first would lose it.
     let listed = client.list().map_err(|error| error.to_string())?;
     sender
-        .send_blocking(listed)
+        .send_blocking(InventoryObservation::Snapshot(listed))
         .map_err(|error| error.to_string())?;
     loop {
         let created = client
             .next_created_terminal()
             .map_err(|error| error.to_string())?;
         sender
-            .send_blocking(vec![created])
+            .send_blocking(InventoryObservation::Created(vec![created]))
             .map_err(|error| error.to_string())?;
     }
+}
+
+fn read_observed_lineage(
+    queries: impl IntoIterator<Item = (TerminalDescriptor, Vec<TerminalSession>)>,
+    mut read: impl FnMut(&mut TerminalDescriptor, Vec<TerminalSession>) -> Result<(), ControlError>,
+) -> Vec<TerminalDescriptor> {
+    let mut verified = Vec::new();
+    for (mut terminal, sources) in queries {
+        match read(&mut terminal, sources) {
+            Ok(()) => verified.push(terminal),
+            // A retired allocation invalidates its own row. This response
+            // leaves the connection usable for other saved terminals.
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::NotAdmitted,
+                message,
+                retryable: true,
+            }) if message == TERMINAL_INVENTORY_CHANGED => (),
+            Err(error) => {
+                tracing::debug!(%error, "could not confirm observed terminal lineage");
+                break;
+            }
+        }
+    }
+    verified
 }
 
 /// Whether `card` claims `terminal`.
@@ -106,12 +128,140 @@ fn card_claims_terminal(card: &CardState, terminal: &TerminalSession) -> bool {
 }
 
 impl Cagents {
+    pub(super) fn observe_hosted_snapshot(
+        &mut self,
+        terminals: Vec<TerminalDescriptor>,
+    ) -> Task<Message> {
+        self.pending_terminal_lineage.clear();
+        self.observe_hosted_descriptors(terminals)
+    }
+
     pub(super) fn observe_hosted_descriptors(
         &mut self,
-        terminals: Vec<crate::terminal::ipc::TerminalDescriptor>,
+        terminals: Vec<TerminalDescriptor>,
     ) -> Task<Message> {
-        let mut reconnect = Vec::new();
+        let lookup = self.request_observed_terminal_lineage(&terminals);
         for terminal in &terminals {
+            let relaunched = terminal.lineage.map_or_else(
+                || !terminal.upgrade_relaunches.is_empty(),
+                |summary| summary.relaunched,
+            );
+            if relaunched {
+                self.relaunched_terminals.insert(terminal.session.id);
+            } else {
+                self.relaunched_terminals.remove(&terminal.session.id);
+            }
+        }
+        let reconnect = self.reconnect_observed_terminals(&terminals);
+        let adoption = self.observe_hosted_terminals(
+            terminals
+                .iter()
+                .map(|terminal| terminal.session.clone())
+                .collect(),
+        );
+        self.notice_observed_screen_loss(&terminals);
+        Task::batch([lookup, reconnect, adoption])
+    }
+
+    fn request_observed_terminal_lineage(
+        &mut self,
+        terminals: &[TerminalDescriptor],
+    ) -> Task<Message> {
+        let candidates: HashMap<_, _> = terminals
+            .iter()
+            .filter(|terminal| terminal.lineage.is_some())
+            .map(|terminal| (terminal.session.id, terminal))
+            .collect();
+        // A new observation for this ID supersedes any previous read task,
+        // including when the new worker carries no historical lineage.
+        for terminal in terminals {
+            self.pending_terminal_lineage.remove(&terminal.session.id);
+        }
+        if candidates.is_empty() {
+            return Task::none();
+        }
+        let mut queries = BTreeMap::new();
+        let query = uuid::Uuid::new_v4();
+        for card in &self.durable.cards {
+            if !card.existence.is_open() || self.terminal_start_in_flight(card.id) {
+                continue;
+            }
+            let CardKind::Terminal(saved) = &card.kind else {
+                continue;
+            };
+            let Some(terminal) = candidates.get(&saved.id) else {
+                continue;
+            };
+            let Some(proof) = saved.continuity.live_proof() else {
+                continue;
+            };
+            if terminal.session.continuity.live_proof().as_ref() == Some(&proof) {
+                continue;
+            }
+            self.pending_terminal_lineage.insert(saved.id, query);
+            let (_, sources) = queries
+                .entry(saved.id)
+                .or_insert_with(|| ((**terminal).clone(), Vec::new()));
+            sources.push(saved.clone());
+        }
+        if queries.is_empty() {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let socket = crate::terminal::ipc::daemon_socket_path()
+                    .map_err(|error| error.to_string())?;
+                let mut client =
+                    ControlClient::connect(&socket).map_err(|error| error.to_string())?;
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                Ok(read_observed_lineage(
+                    queries.into_values(),
+                    |terminal, sources| {
+                        client.read_terminal_lineage(
+                            std::slice::from_mut(terminal),
+                            sources,
+                            deadline,
+                        )
+                    },
+                ))
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::HostedTerminalLineageObserved { query, result }
+        })
+    }
+
+    pub(super) fn observe_hosted_lineage_result(
+        &mut self,
+        query: uuid::Uuid,
+        result: Result<Vec<TerminalDescriptor>, String>,
+    ) -> Task<Message> {
+        let result = result.map(|mut terminals| {
+            terminals.retain(|terminal| {
+                self.pending_terminal_lineage.get(&terminal.session.id) == Some(&query)
+            });
+            terminals
+        });
+        self.pending_terminal_lineage
+            .retain(|_, pending| *pending != query);
+        match result {
+            Ok(terminals) if !terminals.is_empty() => {
+                let reconnect = self.reconnect_observed_terminals(&terminals);
+                self.notice_observed_screen_loss(&terminals);
+                reconnect
+            }
+            Ok(_) => Task::none(),
+            Err(error) => {
+                tracing::debug!(%error, "could not confirm observed terminal lineage");
+                Task::none()
+            }
+        }
+    }
+
+    fn reconnect_observed_terminals(&mut self, terminals: &[TerminalDescriptor]) -> Task<Message> {
+        let mut reconnect = Vec::new();
+        for terminal in terminals {
             // Existing handles intentionally refuse proof changes. Replace one
             // only after a fresh inventory proves its complete issued lineage;
             // the start path checks the replacement daemon's lease again.
@@ -140,11 +290,6 @@ impl Cagents {
                     ));
                 }
             }
-            if !terminal.upgrade_relaunches.is_empty() {
-                self.relaunched_terminals.insert(terminal.session.id);
-            } else {
-                self.relaunched_terminals.remove(&terminal.session.id);
-            }
         }
         let mut tasks = Vec::new();
         for (card, session, visible) in reconnect {
@@ -168,14 +313,10 @@ impl Cagents {
             self.cards.insert(card, CardRuntime::Loading);
             tasks.push(self.start_terminal(card, session, visible, false));
         }
-        tasks.push(
-            self.observe_hosted_terminals(
-                terminals
-                    .iter()
-                    .map(|terminal| terminal.session.clone())
-                    .collect(),
-            ),
-        );
+        Task::batch(tasks)
+    }
+
+    fn notice_observed_screen_loss(&mut self, terminals: &[TerminalDescriptor]) {
         self.terminal_crash_notices.retain(|card, _| {
             self.durable
                 .cards
@@ -215,7 +356,6 @@ impl Cagents {
                 ));
             }
         }
-        Task::batch(tasks)
     }
     /// Adopts every observed hosted terminal this window has no card for.
     ///
@@ -734,6 +874,80 @@ mod tests {
             1,
             "inventory replay cannot start another attachment"
         );
+    }
+
+    #[test]
+    fn compact_replacement_observation_ignores_superseded_lineage_reads() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        register_worktrees(&mut app, &["/repo"]);
+        let saved = hosted("/repo");
+        drop(app.observe_hosted_terminals(vec![saved.clone()]));
+        let card = cards_for(&app, saved.id)[0].id;
+        app.cards
+            .insert(card, CardRuntime::Failed("connection lost".into()));
+        let mut descriptor = TerminalDescriptor::relaunchable(saved.id, saved.launch.clone(), None);
+        descriptor.session.continuity = TerminalContinuity::DetachedSameBoot {
+            host_session_id: HostSessionId::new("replacement"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("replacement"),
+        };
+        descriptor.lineage = Some(crate::terminal::ipc::TerminalLineage {
+            token: uuid::Uuid::new_v4(),
+            relaunched: true,
+            digest: [0; 32],
+        });
+        drop(app.observe_hosted_descriptors(vec![descriptor.clone()]));
+        assert!(app.relaunched_terminals.contains(&saved.id));
+        assert_eq!(app.terminal_starts_in_flight(), 0);
+        let original = app.pending_terminal_lineage[&saved.id];
+
+        let mut delayed = descriptor.clone();
+        delayed.upgrade_sources.push(saved.clone());
+        descriptor.lineage.as_mut().unwrap().token = uuid::Uuid::new_v4();
+        drop(app.observe_hosted_descriptors(vec![descriptor.clone()]));
+        let next = app.pending_terminal_lineage[&saved.id];
+        drop(app.observe_hosted_lineage_result(original, Ok(vec![delayed])));
+        assert!(matches!(app.cards[&card], CardRuntime::Failed(_)));
+        assert_eq!(app.pending_terminal_lineage[&saved.id], next);
+        assert_eq!(app.terminal_starts_in_flight(), 0);
+
+        drop(app.observe_hosted_snapshot(Vec::new()));
+        let mut missing = descriptor.clone();
+        missing.upgrade_sources.push(saved.clone());
+        drop(app.observe_hosted_lineage_result(next, Ok(vec![missing])));
+        assert!(matches!(app.cards[&card], CardRuntime::Failed(_)));
+        assert!(!app.pending_terminal_lineage.contains_key(&saved.id));
+
+        drop(app.observe_hosted_snapshot(vec![descriptor.clone()]));
+        let current = app.pending_terminal_lineage[&saved.id];
+        descriptor.upgrade_sources.push(saved.clone());
+        drop(app.observe_hosted_lineage_result(current, Ok(vec![descriptor])));
+        assert!(!app.pending_terminal_lineage.contains_key(&saved.id));
+        assert!(matches!(app.cards[&card], CardRuntime::Loading));
+        assert_eq!(app.terminal_starts_in_flight(), 1);
+    }
+
+    #[test]
+    fn one_stale_allocation_leaves_other_observed_lineage_available() {
+        let retired = hosted("/repo");
+        let current = hosted("/repo");
+        let queries = [&retired, &current].map(|source| {
+            let row = TerminalDescriptor::relaunchable(source.id, source.launch.clone(), None);
+            (row, vec![source.clone()])
+        });
+        let verified = read_observed_lineage(queries, |row, sources| {
+            if row.session.id == retired.id {
+                return Err(ControlError::Remote {
+                    code: ProtocolErrorCode::NotAdmitted,
+                    message: TERMINAL_INVENTORY_CHANGED.into(),
+                    retryable: true,
+                });
+            }
+            row.upgrade_sources = sources;
+            Ok(())
+        });
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].upgrade_sources, vec![current]);
     }
 
     #[test]

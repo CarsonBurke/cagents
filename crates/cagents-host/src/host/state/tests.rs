@@ -1426,7 +1426,11 @@ pub(super) fn upgrade_agent_relaunch_requires_opt_in_and_survives_repeated_resto
             None,
         )
         .unwrap();
-        let descriptor = host.lock().unwrap().descriptor(0, source.id).unwrap();
+        let descriptor = host
+            .lock()
+            .unwrap()
+            .descriptor_with_lineage(0, source.id)
+            .unwrap();
         assert!(!descriptor.upgrade_relaunches.is_empty());
     }
     let handle = host.lock().unwrap().terminals[&source.id].handle.clone();
@@ -2467,7 +2471,7 @@ fn carried_terminal_across_upgrade(invalid_successor: bool) {
                     detail: failure.clone()
                 }
             );
-            let descriptor = state.descriptor(0, source.id).unwrap();
+            let descriptor = state.descriptor_with_lineage(0, source.id).unwrap();
             assert_eq!(descriptor.upgrade_sources, vec![carried_source]);
             assert_eq!(descriptor.session.launch, source.launch);
             state.terminals[&source.id].handle.clone()
@@ -2522,7 +2526,7 @@ fn carried_terminal_across_upgrade(invalid_successor: bool) {
     let descriptor = replacement
         .lock()
         .unwrap()
-        .descriptor(0, source.id)
+        .descriptor_with_lineage(0, source.id)
         .unwrap();
     assert_eq!(descriptor.upgrade_sources, vec![carried_source]);
     assert_eq!(descriptor.session.launch, source.launch);
@@ -2587,7 +2591,11 @@ fn a_carried_terminal_whose_holder_is_gone_restarts_from_its_recipe() {
         Some(&directory.path().join("holders")),
     )
     .unwrap();
-    let descriptor = host.lock().unwrap().descriptor(0, source.id).unwrap();
+    let descriptor = host
+        .lock()
+        .unwrap()
+        .descriptor_with_lineage(0, source.id)
+        .unwrap();
     assert_eq!(descriptor.upgrade_sources, vec![source]);
     let handle = host.lock().unwrap().terminals[&descriptor.session.id]
         .handle
@@ -2646,7 +2654,7 @@ pub(super) fn restored_shell_links_exact_old_source_and_does_not_replay_consumed
     let descriptor = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .descriptor(0, source.id)
+        .descriptor_with_lineage(0, source.id)
         .unwrap();
     assert_eq!(descriptor.upgrade_sources, vec![source.clone()]);
     assert_eq!(descriptor.session.continuity.live_proof(), Some(expected));
@@ -2738,7 +2746,7 @@ pub(super) fn restored_shell_links_exact_old_source_and_does_not_replay_consumed
         let third = host
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .descriptor(0, source.id)
+            .descriptor_with_lineage(0, source.id)
             .unwrap();
         assert_eq!(
             third.upgrade_sources,
@@ -4358,4 +4366,127 @@ fn a_terminal_relaunch_uses_its_predecessor_agents_project() {
         std::fs::read_to_string(marker).unwrap().trim(),
         project.to_str().unwrap()
     );
+}
+
+#[test]
+fn terminal_lineage_does_not_fill_an_inventory_frame() {
+    use crate::terminal_ipc::{
+        FrameError, PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse,
+        UpgradeRelaunch, write_frame,
+    };
+
+    let mut host = test_host();
+    host.register_client(1);
+    let launch = crate::model::LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: PathBuf::from("/"),
+        environment: [("SYNTHETIC".into(), "x".repeat(64 * 1024))].into(),
+        unset_environment: Default::default(),
+    };
+    let id = TerminalId::new();
+    let source = |generation: usize| TerminalSession {
+        id,
+        launch: launch.clone(),
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        transcript_path: None,
+        resume_hint: None,
+        continuity: TerminalContinuity::DetachedSameBoot {
+            host_session_id: HostSessionId::new("test-session"),
+            boot_id: BootId::new("test-boot"),
+            host_incarnation: HostIncarnation::new(format!("former-{generation:03}")),
+        },
+    };
+    let current = source(128);
+    let handle = TerminalHandle::spawn_with_missing_exit_report_for_test(current.clone());
+    host.finish_spawn(1, current, handle, false).unwrap();
+
+    let envelope = |version, descriptor| ServerEnvelope {
+        version,
+        request_id: Some(1),
+        proof: host.proof().clone(),
+        message: ServerMessage::Response {
+            response: ServerResponse::ListedPage {
+                terminals: vec![descriptor],
+                complete: true,
+            },
+        },
+    };
+    let mut old = host.descriptor(1, id).unwrap();
+    old.upgrade_sources.extend((0..126).map(source));
+    let measure = |reply: &ServerEnvelope| postcard::experimental::serialized_size(reply).unwrap();
+    let before_126 = envelope(243, old.clone());
+    write_frame(&mut std::io::sink(), &before_126).unwrap();
+    old.upgrade_sources.push(source(126));
+    let before_127 = envelope(243, old);
+    assert!(matches!(
+        write_frame(&mut std::io::sink(), &before_127),
+        Err(FrameError::InvalidLength { .. })
+    ));
+    let (before_126, before_127) = (measure(&before_126), measure(&before_127));
+
+    let oldest = source(0);
+    let previous = (0..126).map(source).collect::<Vec<_>>();
+    let accepted = UpgradeRelaunch {
+        source: oldest.clone(),
+        recipe: launch.clone(),
+    };
+    host.adopt_upgrade_lineage(&source(126), &previous, std::slice::from_ref(&accepted))
+        .unwrap();
+    let (mut page, complete) = host
+        .next_terminal_page(1, None, crate::terminal_ipc::LIST_PAGE_BYTES)
+        .unwrap();
+    assert!(complete);
+    let current = page.pop().unwrap();
+    assert!(page.is_empty());
+    assert!(current.upgrade_sources.is_empty() && current.upgrade_relaunches.is_empty());
+    let lineage = current.lineage.unwrap();
+    assert!(lineage.relaunched);
+    let compact = ServerEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: Some(1),
+        proof: host.proof().clone(),
+        message: ServerMessage::Response {
+            response: ServerResponse::ListedPage {
+                terminals: vec![current.clone()],
+                complete: true,
+            },
+        },
+    };
+    write_frame(&mut std::io::sink(), &compact).unwrap();
+    let after = measure(&compact);
+    assert!(after < 67 * 1024);
+    println!(
+        "Terminal inventory payload bytes: legacy 126={before_126}, legacy 127={before_127}, compact 127={after}"
+    );
+
+    let evidence = host.terminal_lineage(lineage.token, &oldest).unwrap();
+    assert_eq!(evidence.source.as_ref(), Some(&oldest));
+    assert_eq!(evidence.relaunch.as_ref(), Some(&accepted));
+    let mut current = current;
+    assert!(evidence.apply(&mut current, &oldest));
+    assert_eq!(current.upgrade_sources, vec![oldest.clone()]);
+
+    let mut forged = oldest;
+    forged
+        .launch
+        .environment
+        .insert("SYNTHETIC".into(), "changed".into());
+    let evidence = host.terminal_lineage(lineage.token, &forged).unwrap();
+    assert!(evidence.source.is_none() && evidence.relaunch.is_none());
+    let mut changed_acceptance = accepted;
+    changed_acceptance
+        .recipe
+        .arguments
+        .push("different launch".into());
+    host.adopt_upgrade_lineage(&source(126), &previous, &[changed_acceptance])
+        .unwrap();
+    let oldest = source(0);
+    assert!(host.terminal_lineage(lineage.token, &oldest).is_err());
+    let updated = host.descriptor(1, id).unwrap().lineage.unwrap();
+    let evidence = host.terminal_lineage(updated.token, &oldest).unwrap();
+    assert_eq!(evidence.source, Some(oldest));
+    assert!(evidence.relaunch.is_none());
 }

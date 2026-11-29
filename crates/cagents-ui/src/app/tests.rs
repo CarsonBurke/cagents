@@ -12408,6 +12408,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_wake_tx,
         terminal_wake_rx,
         hosted_terminals_rx: async_channel::unbounded().1,
+        pending_terminal_lineage: HashMap::new(),
         terminal_starts: std::sync::Mutex::new(HashMap::new()),
         terminal_failure: terminal_failure::State::default(),
         terminal_save: terminal_save::State::default(),

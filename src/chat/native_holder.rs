@@ -11,7 +11,7 @@ pub use cleanup::{
     Detached, closed_pair_holder, closed_source, closed_source_for_owner, closed_source_for_stop,
     confirm_pair_closed, retire_abandoned,
 };
-pub use transport::{Holder, adopt, inspect, spawn};
+pub use transport::{Holder, adopt, adopt_for_close, inspect, inspect_sources, spawn};
 
 use crate::{
     agent::Provider,
@@ -48,6 +48,40 @@ pub struct Recovery {
 }
 
 impl Recovery {
+    pub fn recognizes(&self, source: &super::Session) -> bool {
+        issued_source_matches(&self.source, source)
+            || self
+                .previous_sources
+                .iter()
+                .any(|issued| issued_source_matches(issued, source))
+    }
+
+    fn select_sources(&self, sources: Option<&[super::Session]>) -> Self {
+        let Some(sources) = sources else {
+            return self.clone();
+        };
+        Self {
+            source: self.source.clone(),
+            execution_console: self.execution_console.clone(),
+            paired_holder: self.paired_holder.clone(),
+            previous_sources: self
+                .previous_sources
+                .iter()
+                .filter(|issued| {
+                    sources
+                        .iter()
+                        .any(|source| issued_source_matches(issued, source))
+                })
+                .cloned()
+                .collect(),
+            confirmed_thread: self.confirmed_thread.clone(),
+            server_version: self.server_version.clone(),
+            server_identity: self.server_identity.clone(),
+            server_process: self.server_process.clone(),
+            execution_environment: self.execution_environment.clone(),
+        }
+    }
+
     fn validate(&self, boot: &BootId) -> Result<(), String> {
         self.validate_pair_role(boot, crate::instance::APPLICATION_ID, false)
     }
@@ -272,8 +306,7 @@ impl Recovery {
     }
 
     fn adopt(&mut self, source: &super::Session, proof: HostSessionProof) -> Result<(), String> {
-        if !self.is_durable() || (&self.source != source && !self.previous_sources.contains(source))
-        {
+        if !self.is_durable() || !self.recognizes(source) {
             return Err("Native holder does not recognize the exact source descriptor".into());
         }
         if !proof.is_complete()
@@ -291,6 +324,12 @@ impl Recovery {
         }
         Ok(())
     }
+}
+
+fn issued_source_matches(issued: &super::Session, source: &super::Session) -> bool {
+    // Most historical aliases differ only in daemon proof. Check that before
+    // comparing the (possibly large) launch and paired terminal recipes.
+    issued.id == source.id && issued.proof == source.proof && issued == source
 }
 
 /// Versions verified with an isolated Responses API fixture while disconnecting

@@ -151,12 +151,18 @@ enum Request {
     },
     Inspect {
         proof: HostSessionProof,
+        /// None retains the original full-history reply. Older holders ignore
+        /// this field, and the caller bounds their reply before returning it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sources: Option<Vec<Session>>,
     },
     Adopt {
         source: Session,
         proof: HostSessionProof,
         #[serde(default)]
         application: Option<String>,
+        #[serde(default)]
+        only_requested_source: bool,
     },
     PinnedLaunchDirectory,
     /// Stop the provider and every child of the holder.
@@ -839,7 +845,18 @@ fn connect(record: &Record) -> Result<UnixStream, String> {
 }
 
 pub fn inspect(record: &Record, proof: &HostSessionProof) -> Result<(Recovery, bool), String> {
-    inspect_with_capabilities(record, proof).map(|(recovery, exited, _)| (recovery, exited))
+    inspect_with_capabilities(record, proof, None).map(|(recovery, exited, _)| (recovery, exited))
+}
+
+/// Return current recovery data and only the exact historical sources named
+/// by the caller. An empty query reads just the current source.
+pub fn inspect_sources(
+    record: &Record,
+    proof: &HostSessionProof,
+    sources: &[Session],
+) -> Result<(Recovery, bool), String> {
+    inspect_with_capabilities(record, proof, Some(sources))
+        .map(|(recovery, exited, _)| (recovery, exited))
 }
 
 /// What a holder reports it supports beyond its protocol version.
@@ -852,12 +869,14 @@ struct Capabilities {
 fn inspect_with_capabilities(
     record: &Record,
     proof: &HostSessionProof,
+    sources: Option<&[Session]>,
 ) -> Result<(Recovery, bool, Capabilities), String> {
     let control = connect(record)?;
     send(
         &control,
         &Request::Inspect {
             proof: proof.clone(),
+            sources: sources.map(<[Session]>::to_vec),
         },
         TIMEOUT,
     )?;
@@ -865,12 +884,13 @@ fn inspect_with_capabilities(
         Some(Report::Inspected {
             protocol,
             record: actual,
-            recovery,
+            mut recovery,
             exited,
             directory_pin,
             sparing_release,
         }) if matches!(protocol, 2 | PROTOCOL) && actual == *record => {
             recovery.validate_original_role(&record.boot, &record.application)?;
+            retain_inspected_sources(&mut recovery, sources);
             Ok((
                 recovery,
                 exited,
@@ -885,16 +905,47 @@ fn inspect_with_capabilities(
     }
 }
 
+fn retain_inspected_sources(recovery: &mut Recovery, sources: Option<&[Session]>) {
+    if let Some(sources) = sources {
+        // Protocol 2 and 3 holders from earlier builds do not project lineage.
+        recovery.previous_sources.retain(|issued| {
+            sources
+                .iter()
+                .any(|source| super::issued_source_matches(issued, source))
+        });
+    }
+}
+
 pub fn adopt(
     record: &Record,
     source: &Session,
     proof: &HostSessionProof,
 ) -> Result<(Holder, Recovery), String> {
+    adopt_with_history(record, source, proof, true)
+}
+
+/// A close needs the caller's ownership but never imports its complete
+/// lineage into a live daemon inventory.
+pub fn adopt_for_close(
+    record: &Record,
+    source: &Session,
+    proof: &HostSessionProof,
+) -> Result<Holder, String> {
+    adopt_with_history(record, source, proof, false).map(|(holder, _)| holder)
+}
+
+fn adopt_with_history(
+    record: &Record,
+    source: &Session,
+    proof: &HostSessionProof,
+    import_history: bool,
+) -> Result<(Holder, Recovery), String> {
     // Inspect is read-only. A candidate role does not authorize Adopt: first
     // authenticate this live holder's complete issued source on its own lease-
     // checked channel, and retain the exact original Record through cleanup.
-    let (original, _, capabilities) = inspect_with_capabilities(record, proof)?;
-    if &original.source != source && !original.previous_sources.contains(source) {
+    let (original, _, capabilities) =
+        inspect_with_capabilities(record, proof, Some(std::slice::from_ref(source)))?;
+    if !original.recognizes(source) {
         return Err("Native role transition does not recognize the exact issued source".into());
     }
     let original_role = registry::OriginalRole::authenticated(
@@ -916,17 +967,21 @@ pub fn adopt(
             source: source.clone(),
             proof: proof.clone(),
             application: Some(crate::instance::APPLICATION_ID.into()),
+            only_requested_source: !import_history,
         },
         TIMEOUT,
     )?;
     match receive(&control, TIMEOUT)? {
-        Some(Report::Adopted(recovery)) => {
+        Some(Report::Adopted(mut recovery)) => {
             recovery.validate_original_role(&record.boot, &record.application)?;
             if recovery.source.id != source.id
                 || recovery.source.proof.as_ref() != Some(proof)
-                || (&recovery.source != source && !recovery.previous_sources.contains(source))
+                || !recovery.recognizes(source)
             {
                 return Err("Native holder did not preserve exact adoption lineage".into());
+            }
+            if !import_history {
+                retain_inspected_sources(&mut recovery, Some(std::slice::from_ref(source)));
             }
             Ok((
                 Holder {
@@ -1483,20 +1538,20 @@ impl Residence {
                 _ => continue,
             };
             let proof = match &request {
-                Request::Inspect { proof } | Request::Adopt { proof, .. } => proof,
+                Request::Inspect { proof, .. } | Request::Adopt { proof, .. } => proof,
                 _ => continue,
             };
             if authorize(&control, proof).is_err() {
                 continue;
             }
             match request {
-                Request::Inspect { .. } => {
+                Request::Inspect { sources, .. } => {
                     let _ = send(
                         &control,
                         &Report::Inspected {
                             protocol: PROTOCOL,
                             record: self.record.clone(),
-                            recovery: self.recovery.clone(),
+                            recovery: self.recovery.select_sources(sources.as_deref()),
                             exited: self.exited(),
                             directory_pin: true,
                             sparing_release: true,
@@ -1508,6 +1563,7 @@ impl Residence {
                     source,
                     proof,
                     application,
+                    only_requested_source,
                 } => {
                     let application =
                         application.unwrap_or_else(|| self.record.application.clone());
@@ -1524,8 +1580,14 @@ impl Residence {
                     match self.recovery.adopt(&source, proof) {
                         Ok(()) => {
                             self.owner_application = application;
-                            if send(&control, &Report::Adopted(self.recovery.clone()), TIMEOUT)
-                                .is_ok()
+                            let sources =
+                                only_requested_source.then(|| std::slice::from_ref(&source));
+                            if send(
+                                &control,
+                                &Report::Adopted(self.recovery.select_sources(sources)),
+                                TIMEOUT,
+                            )
+                            .is_ok()
                             {
                                 return self.attend(control);
                             }
@@ -2112,6 +2174,88 @@ while not pathlib.Path('exit-launcher').exists() and time.monotonic() < deadline
     }
 
     #[test]
+    fn native_holder_inspect_projects_exact_sources_and_accepts_legacy_requests() {
+        #[derive(Serialize, Deserialize)]
+        enum LegacyRequest {
+            Inspect { proof: HostSessionProof },
+        }
+
+        let mut recovery = super::super::tests::recovery();
+        recovery
+            .source
+            .launch
+            .recipe
+            .environment
+            .insert("FIXTURE_LARGE".into(), "x".repeat(64 * 1024));
+        let proof = recovery.source.proof.clone().unwrap();
+        for rotation in 0..40 {
+            let mut former = recovery.source.clone();
+            former.proof.as_mut().unwrap().host_incarnation =
+                crate::model::HostIncarnation::new(format!("former-{rotation:02}"));
+            recovery.previous_sources.push(former);
+        }
+        let first = recovery.previous_sources[0].clone();
+        let mut forged = first.clone();
+        forged.launch.recipe.arguments.push("--not-issued".into());
+        let request = Request::Inspect {
+            proof: proof.clone(),
+            sources: Some(vec![first.clone(), forged.clone()]),
+        };
+        let legacy: LegacyRequest =
+            serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+        assert!(matches!(&legacy, LegacyRequest::Inspect { proof: actual } if actual == &proof));
+        assert!(matches!(
+            serde_json::from_slice::<Request>(&serde_json::to_vec(&legacy).unwrap()).unwrap(),
+            Request::Inspect { sources: None, .. }
+        ));
+
+        let Request::Inspect { sources, .. } = request else {
+            unreachable!();
+        };
+        let selected = recovery.select_sources(sources.as_deref());
+        assert_eq!(selected.source, recovery.source);
+        assert_eq!(selected.previous_sources, vec![first]);
+        assert!(!selected.recognizes(&forged));
+        let mut old_reply = recovery.clone();
+        retain_inspected_sources(&mut old_reply, sources.as_deref());
+        assert_eq!(old_reply.previous_sources, selected.previous_sources);
+
+        let bytes = |recovery: Recovery| {
+            let record = Record {
+                version: PROTOCOL,
+                build: None,
+                kind: Kind::Native,
+                application: crate::instance::APPLICATION_ID.into(),
+                boot: proof.boot_id.clone(),
+                terminal: recovery.source.id,
+                holder: Process { pid: 42, start: 1 },
+                root: Process { pid: 43, start: 2 },
+            };
+            serde_json::to_vec(&Report::Inspected {
+                protocol: PROTOCOL,
+                record,
+                recovery,
+                exited: false,
+                directory_pin: true,
+                sparing_release: true,
+            })
+            .unwrap()
+            .len()
+        };
+        let before = bytes(recovery.select_sources(None));
+        let after = bytes(selected);
+        let current_only = bytes(recovery.select_sources(Some(&[])));
+        recovery.previous_sources.truncate(1);
+        assert_eq!(after, bytes(recovery.select_sources(sources.as_deref())));
+        println!(
+            "Native holder inspection payload: {before} to {after} bytes ({current_only} current-only)"
+        );
+        assert!(before > 2 * 1024 * 1024);
+        assert!(current_only < 70 * 1024);
+        assert!(after < 140 * 1024);
+    }
+
+    #[test]
     fn legacy_adopt_json_keeps_exact_source_and_proof_without_claiming_a_new_role() {
         let source = super::super::tests::recovery().source;
         let proof = source.proof.clone().unwrap();
@@ -2121,28 +2265,33 @@ while not pathlib.Path('exit-launcher').exists() and time.monotonic() < deadline
             source: actual,
             proof: actual_proof,
             application,
+            only_requested_source,
         } = decoded
         else {
             panic!("legacy request changed operation");
         };
         assert_eq!(actual, source);
         assert_eq!(actual_proof, proof);
+        assert!(!only_requested_source);
         assert!(
             application.is_none(),
             "legacy request invented successor-role authority"
         );
         let mut current = legacy.clone();
         current["Adopt"]["application"] = serde_json::json!(crate::instance::APPLICATION_ID);
+        current["Adopt"]["only_requested_source"] = serde_json::json!(true);
         let Request::Adopt {
             source: actual,
             proof: actual_proof,
             application,
+            only_requested_source,
         } = serde_json::from_value::<Request>(current).unwrap()
         else {
             panic!("current request changed operation");
         };
         assert_eq!(actual, source);
         assert_eq!(actual_proof, proof);
+        assert!(only_requested_source);
         assert_eq!(
             application.as_deref(),
             Some(crate::instance::APPLICATION_ID)
@@ -2562,6 +2711,7 @@ exec /bin/sleep 60
                 &peer,
                 &Request::Inspect {
                     proof: proof.clone(),
+                    sources: None,
                 },
                 TIMEOUT,
             )
@@ -2630,7 +2780,7 @@ exec /bin/sleep 60
             } else {
                 reader.unwrap()
             };
-            let Some(Request::Inspect { proof: actual }) = receive(&control, TIMEOUT).unwrap()
+            let Some(Request::Inspect { proof: actual, .. }) = receive(&control, TIMEOUT).unwrap()
             else {
                 panic!("the original framed control request was lost");
             };
@@ -2670,7 +2820,15 @@ exec /bin/sleep 60
             }
             // The next genuine control wake retries ordinary reaping, without
             // replacing any owner or manufacturing a completion receipt.
-            send(&peer, &Request::Inspect { proof }, TIMEOUT).unwrap();
+            send(
+                &peer,
+                &Request::Inspect {
+                    proof,
+                    sources: None,
+                },
+                TIMEOUT,
+            )
+            .unwrap();
             wait_for_control(control.as_raw_fd(), &server, &child_events).unwrap();
             assert!(matches!(
                 receive(&control, TIMEOUT).unwrap(),

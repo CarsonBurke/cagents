@@ -300,7 +300,7 @@ fn current_projection_rebinds_real_paired_native_owner_without_relaunch() {
         let state = fixture.host.lock().unwrap();
         // Attaching the native chat did not attach observer 0 to its PTY.
         // Cleanup must use authenticated ownership, not change that observer.
-        let observer = state.descriptor(0, issued.id).unwrap();
+        let observer = state.descriptor_with_lineage(0, issued.id).unwrap();
         assert!(matches!(
             &observer.session.continuity,
             TerminalContinuity::DetachedSameBoot { .. }
@@ -889,7 +889,7 @@ fn retained_close_uses_exact_completed_receipt_for_an_issued_alias() {
     {
         let state = fixture.host.lock().unwrap();
         assert!(state.native_terminal_projection(terminal.id).is_err());
-        let observer = state.descriptor(0, terminal.id).unwrap();
+        let observer = state.descriptor_with_lineage(0, terminal.id).unwrap();
         assert_ne!(&observer.session, terminal);
         assert!(!observer.upgrade_sources.contains(terminal));
     }
@@ -908,10 +908,15 @@ fn retained_close_uses_exact_completed_receipt_for_an_issued_alias() {
         &acknowledged,
         "The completed native actor does not match this exact descriptor",
     );
-    let (recovery, exited) =
-        crate::chat::native_holder::inspect(&fixture.native, &fixture.proof).unwrap();
+    let (recovery, exited) = crate::chat::native_holder::inspect_sources(
+        &fixture.native,
+        &fixture.proof,
+        &[fixture.source.clone(), unissued.clone()],
+    )
+    .unwrap();
     assert!(!exited);
-    assert!(recovery.previous_sources.contains(&fixture.source));
+    assert_eq!(recovery.previous_sources, vec![fixture.source.clone()]);
+    assert!(!recovery.recognizes(&unissued));
     assert_ne!(fixture.source, acknowledged);
     // The old issued alias is authenticated by that same holder; cleanup uses
     // its current acknowledged pair and the exact original worker receipt.
