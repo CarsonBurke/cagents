@@ -3,7 +3,7 @@ import test from "node:test";
 import { decodeQr } from "./qr-decode.js";
 import { qrSvg } from "../lib/qr.js";
 import { downloadLinks, fetchLatestRelease, PLATFORMS } from "../lib/release.js";
-import { detectPlatform } from "../src/platform.js";
+import { currentPlatform, detectPlatform } from "../src/platform.js";
 
 const tag = "v0.2.5";
 const download = `https://github.com/CarsonBurke/cagents/releases/download/${tag}/`;
@@ -100,7 +100,15 @@ test("the QR code encodes the Android section's address", () => {
 test("each system is offered the build it can run", () => {
   const cases = [
     [{ uaPlatform: "Linux", platform: "Linux x86_64", architecture: "x86" }, "linux"],
+    [{ uaPlatform: "Linux", platform: "Linux x86_64", architecture: "x86", bitness: "64" }, "linux"],
+    [{ uaPlatform: "Linux", platform: "Linux x86_64", architecture: "x86", bitness: "32" }, "other"],
+    [{ uaPlatform: "Linux", platform: "Linux x86_64", architecture: "x86", bitness: "32", maxTouchPoints: 5, coarsePointer: true }, "other"],
+    [{ uaPlatform: "Linux", platform: "Linux x86_64", bitness: "32" }, "other"],
     [{ platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0" }, "linux"],
+    [{ platform: "Linux i686" }, "other"],
+    [{ platform: "Linux i686", maxTouchPoints: 5, coarsePointer: true }, "other"],
+    [{ uaPlatform: "Linux", userAgent: "Mozilla/5.0 (X11; Linux i686; rv:140.0) Gecko/20100101 Firefox/140.0" }, "other"],
+    [{ platform: "Linux i686", architecture: "x86" }, "other"],
     [{ platform: "Linux aarch64" }, "other"],
     [{ uaPlatform: "Linux", architecture: "arm" }, "other"],
     [{ uaPlatform: "macOS", platform: "MacIntel", architecture: "arm" }, "mac"],
@@ -112,10 +120,31 @@ test("each system is offered the build it can run", () => {
     [{ platform: "Linux armv8l", userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8)" }, "android"],
     [{ uaPlatform: "Windows", platform: "Win32", architecture: "x86" }, "other"],
     [{ uaPlatform: "Chrome OS", platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0)" }, "other"],
+    [{ uaPlatform: "Chrome OS", platform: "Linux x86_64", maxTouchPoints: 5, coarsePointer: true }, "other"],
+    [{ platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; CrOS x86_64 14541.0.0)", maxTouchPoints: 5, coarsePointer: true }, "other"],
     [{ platform: "Linux armv8l", userAgent: "Mozilla/5.0 (X11; Linux x86_64)", maxTouchPoints: 5 }, "android"],
     [{ platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)", maxTouchPoints: 5, coarsePointer: true }, "android"],
     [{ platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)", maxTouchPoints: 10 }, "linux"],
     [{}, "other"],
   ];
   for (const [visitor, expected] of cases) assert.equal(detectPlatform(visitor), expected, JSON.stringify(visitor));
+});
+
+test("browser client hints refine the Linux download", async () => {
+  for (const [bitness, expected] of [["32", "other"], ["64", "linux"], ["", "linux"]]) {
+    let requested;
+    const nav = {
+      platform: "Linux x86_64",
+      userAgentData: {
+        platform: "Linux",
+        getHighEntropyValues: async (keys) => {
+          requested = keys;
+          const hints = { architecture: "x86", bitness };
+          return Object.fromEntries(keys.map((key) => [key, hints[key]]));
+        },
+      },
+    };
+    assert.equal(await currentPlatform(nav), expected);
+    assert.deepEqual(requested, ["architecture", "bitness"]);
+  }
 });
