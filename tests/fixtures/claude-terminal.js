@@ -82,6 +82,62 @@ const accent = (text) => `\x1b[38;5;173m${text}\x1b[39m`;
 const columns = () => Math.max(40, process.stdout.columns || 80);
 const clip = (text, width) => (text.length > width ? `${text.slice(0, width - 1)}…` : text);
 
+// Wraps text at word boundaries to WIDTH columns, at most LIMIT lines, the
+// last ending in an ellipsis when text remains.
+function wrap(text, width, limit) {
+    const lines = [];
+    let current = '';
+    for (const word of text.split(/\s+/).filter(Boolean)) {
+        const candidate = current ? `${current} ${word}` : word;
+        if (candidate.length <= width) {
+            current = candidate;
+            continue;
+        }
+        if (current) lines.push(current);
+        current = clip(word, width);
+    }
+    if (current) lines.push(current);
+    if (lines.length <= limit) return lines;
+    const kept = lines.slice(0, limit);
+    // Make room for the ellipsis by dropping whole words where possible.
+    let last = kept[limit - 1];
+    while (last.length > width - 1 && last.includes(' ')) last = last.slice(0, last.lastIndexOf(' '));
+    kept[limit - 1] = `${last.slice(0, width - 1)}…`;
+    return kept;
+}
+
+// The working directory as the banner shows it. Inside a fixture, its root
+// stands in for ~ (a made-up home, not the fixture's HOME), so a capture reads
+// like ~/projects/acme-api. Elsewhere a path under HOME is shown from ~, and
+// any other path by its last component, so the host's home never appears.
+function shownDirectory(directory) {
+    const relative = (root) => {
+        const inside = path.relative(root, directory);
+        return inside ? `~/${inside}` : '~';
+    };
+    for (let current = directory; ; current = path.dirname(current)) {
+        try {
+            if (fs.lstatSync(path.join(current, '.cagents-fixture-root')).isFile()) return relative(current);
+        } catch {
+            // No marker at this level.
+        }
+        if (path.dirname(current) === current) break;
+    }
+    const home = process.env.HOME;
+    if (home && (directory === home || directory.startsWith(`${home}${path.sep}`))) return relative(home);
+    return path.basename(directory) || directory;
+}
+
+// A turn's text as the recap shows it: prose only. A code block is dropped,
+// ending the sentence that introduced it, and inline code loses its backticks
+// as Claude Code renders it.
+function recapText(text) {
+    return text
+        .replace(/:?\s*```[\s\S]*?(?:```|$)\s*/g, (block) => (block.startsWith(':') ? '. ' : ' '))
+        .replace(/`([^`\n]+)`/g, '$1')
+        .trim();
+}
+
 function transcriptPath(id) {
     return requireFixtureHome('CLAUDE_CONFIG_DIR', path.join(projectDirectory, `${id}.jsonl`));
 }
@@ -160,22 +216,24 @@ function exit(status) {
 }
 
 function banner() {
-    out(`${accent('✻')} ${bold('Claude Code')} ${dim('offline fixture')}\n`);
-    out(`${dim(`  ${cwd}`)}\n\n`);
+    out(`${accent('✻')} ${bold('Claude Code')}\n`);
+    out(`${dim(`  ${shownDirectory(cwd)}`)}\n\n`);
 }
 
 function describe() {
     const messages = readTranscript(transcriptPath(session));
     if (messages === null) {
-        out(`${dim('Conversation')} ${session}\n`);
-        out(`${dim('No messages yet; its transcript is written with the first one.')}\n\n`);
+        out(`${dim('New conversation')}\n\n`);
         return;
     }
-    out(`${dim('Resumed conversation')} ${session}\n\n`);
-    const width = columns() - 4;
+    out(`${dim('Resumed conversation')}\n\n`);
+    const width = columns() - 2;
     for (const message of messages.slice(-4)) {
         const mark = message.role === 'user' ? '>' : accent('●');
-        out(`${mark} ${clip(message.text, width)}\n\n`);
+        const prose = recapText(message.text);
+        if (!prose) continue;
+        const [first, ...rest] = wrap(prose, width, 6);
+        out(`${mark} ${first}\n${rest.map((line) => `  ${line}\n`).join('')}\n`);
     }
 }
 
@@ -208,8 +266,7 @@ function submit(text) {
         publish();
         out('\x1b[2J\x1b[H');
         banner();
-        out(`${dim('Cleared. New conversation')} ${session}\n`);
-        out(`${dim('No messages yet; its transcript is written with the first one.')}\n\n`);
+        out(`${dim('Cleared. New conversation')}\n\n`);
         prompt();
         return;
     }
@@ -265,7 +322,7 @@ function drawPicker() {
         const pointer = index === selected ? accent('❯') : ' ';
         const title = index === selected ? bold(clip(choice.title, width)) : clip(choice.title, width);
         out(`${pointer} ${title}\n`);
-        out(`  ${dim(`${choice.count} messages · ${choice.id}`)}\n\n`);
+        out(`  ${dim(`${choice.count} messages`)}\n\n`);
     });
     out(dim('↑/↓ to select · Enter to resume · Esc to start a new conversation'));
 }
@@ -331,9 +388,16 @@ process.stdin.on('keypress', (sequence, key = {}) => {
         out(sequence);
     }
 });
+// Lines are drawn for the terminal's width, so a resize, such as the pane
+// settling after launch, redraws them, unless the user has started typing.
 process.stdout.on('resize', () => {
     if (picker) {
         drawPicker();
+    } else if (!line) {
+        out('\x1b[2J\x1b[H');
+        banner();
+        describe();
+        prompt();
     }
 });
 
