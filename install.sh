@@ -352,6 +352,69 @@ remove_owned_link() {
     fi
 }
 
+# busctl's terse string array quotes spaces and uses C escapes. Translate its
+# quoted strings to POSIX printf %b arguments, keeping each path on one line.
+boot_manager_paths() (
+    suffix=$1
+    verb=$2
+    shift 2
+    query_manager() {
+        busctl --user --no-pager --timeout=2s "$verb" org.freedesktop.systemd1 \
+            /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager "$@" 2>/dev/null 9>&-
+    }
+    # Match systemctl's preference for this runtime directory's manager over
+    # a session bus address inherited from another login.
+    if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] \
+        && [ -S "$XDG_RUNTIME_DIR/bus" ] \
+        && reply=$(unset DBUS_SESSION_BUS_ADDRESS; query_manager "$@"); then
+        :
+    else
+        reply=$(query_manager "$@") || return 1
+    fi
+    printf '%s\n' "$reply" | LC_ALL=C awk -v suffix="$suffix" -v property="$1" '
+            /^as [0-9]+ / {
+                sub(/^as [0-9]+ /, "")
+                while (match($0, /^"([^"\\]|\\.)*"( |$)/)) {
+                    path = substr($0, 2, RLENGTH - 1)
+                    $0 = substr($0, RLENGTH + 1)
+                    sub(/" ?$/, "", path)
+                    if (property == "Environment") {
+                        if (path ~ /^XDG_CONFIG_HOME=\//) name = "XDG_CONFIG_HOME"
+                        else if (path ~ /^HOME=\//) name = "HOME"
+                        else continue
+                        path = substr(path, length(name) + 2)
+                    }
+                    encoded = ""
+                    while (match(path, /\\([0-7][0-7][0-7]|.)/)) {
+                        escape = substr(path, RSTART + 1, RLENGTH - 1)
+                        encoded = encoded substr(path, 1, RSTART - 1)
+                        if (length(escape) == 3)
+                            encoded = encoded "\\0" escape
+                        else if (escape == "\"" || escape == "\047")
+                            encoded = encoded escape
+                        else
+                            encoded = encoded "\\" escape
+                        path = substr(path, RSTART + RLENGTH)
+                    }
+                    if (property == "Environment") directory[name] = encoded path
+                    else print encoded path suffix
+                }
+            }
+            END {
+                if (directory["XDG_CONFIG_HOME"] != "")
+                    print directory["XDG_CONFIG_HOME"] "/systemd/user" suffix
+                else if (directory["HOME"] != "")
+                    print directory["HOME"] "/.config/systemd/user" suffix
+            }'
+)
+
+# A name-only disable can remove unrelated links with the same name.
+# This unit owns only its link from default.target.
+remove_owned_boot_link() {
+    [ -L "$1" ] && [ "$(readlink -f -- "$1" && printf .)" = "$local_fragment" ] || return 1
+    rm -f -- "$1" || fail "cannot remove $1"
+}
+
 # The unit `cagents daemon boot enable` wrote, recognized by its first line;
 # a unit of the same name someone else wrote stays.
 remove_boot_unit() {
@@ -375,12 +438,45 @@ remove_boot_unit() {
                 ;;
         esac
     fi
-    # A name-only disable can remove unrelated links with the same name.
-    # The generated unit owns only its link from default.target.
-    wants=$CONFIG_HOME/systemd/user/default.target.wants/$unit_name
-    if [ -L "$wants" ] && [ "$(readlink -f -- "$wants" && printf .)" = "$local_fragment" ]; then
-        rm -f "$wants"
+    # The managed fragment can be on an extra search path while systemd puts
+    # the link in its own config root. Older systemd versions report system
+    # links from GetUnitFileLinks, so also check the user manager's UnitPath.
+    # If the manager omits its default search paths, its service environment
+    # can still supply a candidate. Every candidate is checked against the unit.
+    manager_paths_available=false
+    if direct=$(boot_manager_paths '' call GetUnitFileLinks sb "$unit_name" false) && [ -n "$direct" ]; then
+        manager_paths_available=true
     fi
+    if searched=$(boot_manager_paths "/default.target.wants/$unit_name" get-property UnitPath); then
+        manager_paths_available=true
+    fi
+    if from_environment=$(boot_manager_paths "/default.target.wants/$unit_name" get-property Environment) \
+        && [ -n "$from_environment" ]; then
+        manager_paths_available=true
+    fi
+    case $fragment in
+        /*)
+            if [ "$manager_paths_available" = false ]; then
+                printf '%s: could not inspect the systemd user manager for boot links outside %s\n' \
+                    "$PROGRAM" "$CONFIG_HOME/systemd/user" >&2
+            fi
+            ;;
+    esac
+    while IFS= read -r encoded; do
+        wants=$(printf '%b' "$encoded")
+        case $wants in
+            /*/default.target.wants/"$unit_name")
+                if remove_owned_boot_link "$wants"; then
+                    reload_user_manager=true
+                fi
+                ;;
+        esac
+    done <<EOF
+$direct
+$searched
+$from_environment
+EOF
+    remove_owned_boot_link "$CONFIG_HOME/systemd/user/default.target.wants/$unit_name" || :
     rm -f "$unit"
     if [ "$reload_user_manager" = true ]; then
         systemctl --user daemon-reload >/dev/null 2>&1 || :

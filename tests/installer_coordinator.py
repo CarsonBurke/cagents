@@ -14,6 +14,7 @@ from pathlib import Path
 import platform
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -289,6 +290,21 @@ class InstallerCoordinator(unittest.TestCase):
             self.tools / "systemctl",
             f'#!/bin/sh\nprintf "%s\\n" "$*" >> \'{self.systemctl_calls}\'\n'
             'if [ "$2" = show ]; then printf "%s\\n" "${FIXTURE_SYSTEMD_FRAGMENT-}"; fi\n',
+        )
+        self.executable(
+            self.tools / "busctl",
+            '#!/bin/sh\n'
+            'case "${DBUS_SESSION_BUS_ADDRESS-}" in\n'
+            '    "unix:path=/fixture/session-bus") ;;\n'
+            '    "") [ "${FIXTURE_BUS_RUNTIME_UNAVAILABLE-0}" = 0 ] || exit 1 ;;\n'
+            '    *) exit 1 ;;\n'
+            'esac\n'
+            'case "$4 $8" in\n'
+            '    "call GetUnitFileLinks") printf "%s\\n" "${FIXTURE_SYSTEMD_LINKS-as 0}" ;;\n'
+            '    "get-property UnitPath") printf "%s\\n" "${FIXTURE_SYSTEMD_PATHS-as 0}" ;;\n'
+            '    "get-property Environment") printf "%s\\n" "${FIXTURE_SYSTEMD_ENVIRONMENT-as 0}" ;;\n'
+            '    *) exit 2 ;;\n'
+            'esac\n',
         )
         self.payload = self.directory / TOP
         self.python(self.payload / "bin/cagents", COORDINATOR)
@@ -2153,11 +2169,81 @@ exec /usr/bin/rm "$@"
 
     def boot_unit(self, header):
         units = self.home / "config/systemd/user"
-        self.write(units / self.BOOT_UNIT, header + "[Service]\nType=oneshot\n")
+        self.write(units / self.BOOT_UNIT, header + "[Service]\nType=oneshot\n"
+                   "ExecStart=/bin/true\n[Install]\nWantedBy=default.target\n")
         (units / "default.target.wants").mkdir(exist_ok=True)
         wants = units / "default.target.wants" / self.BOOT_UNIT
         wants.symlink_to(units / self.BOOT_UNIT)
         return units / self.BOOT_UNIT, wants
+
+    @staticmethod
+    def bus_string_array(*paths):
+        # Match busctl's terse output, including quoting and octal C escapes.
+        def escape(path):
+            return '"' + ''.join(
+                "\\" + chr(byte) if byte in b'"\'\\' else
+                chr(byte) if 32 <= byte < 127 else f"\\{byte:03o}"
+                for byte in os.fsencode(path)
+            ) + '"'
+        return " ".join(("as", str(len(paths)), *(escape(path) for path in paths)))
+
+    def test_uninstall_removes_an_owned_enablement_from_the_managers_config_root(self):
+        systemctl = shutil.which("systemctl", path=os.defpath)
+        if not systemctl:
+            self.skipTest("offline systemctl enable requires systemd")
+        manager_config = self.directory / "manager's \"config\" \\ with café\n"
+        extra_root = self.directory / "foreign config/systemd/user"
+        foreign = extra_root / self.BOOT_UNIT
+        self.write(foreign, "# Foreign\n")
+        foreign_link = extra_root / "default.target.wants" / self.BOOT_UNIT
+        foreign_link.parent.mkdir()
+        foreign_link.symlink_to(foreign)
+        manager_root = manager_config / "systemd/user"
+        manager_link = manager_root / "default.target.wants" / self.BOOT_UNIT
+        runtime_fd = os.open(self.runtime, os.O_DIRECTORY)
+        try:
+            with socket.socket(socket.AF_UNIX) as bus:
+                bus.bind(f"/proc/self/fd/{runtime_fd}/bus")
+        finally:
+            os.close(runtime_fd)
+        for uninstaller in self.UNINSTALLERS:
+            for discovery in ("unit paths", "reported links", "legacy environment"):
+                with self.subTest(uninstaller=uninstaller, discovery=discovery):
+                    self.install_serving()
+                    unit, local_link = self.boot_unit(self.BOOT_UNIT_HEADER)
+                    local_link.unlink()
+                    unit_path = str(unit.parent) + (":" if discovery == "unit paths" else "")
+                    enabled = subprocess.run(
+                        [systemctl, "--user", "--no-reload", "enable", self.BOOT_UNIT],
+                        env=dict(self.environment, SYSTEMD_OFFLINE="1", SYSTEMD_UNIT_PATH=unit_path,
+                                 XDG_CONFIG_HOME=str(manager_config)),
+                        capture_output=True, text=True, timeout=INSTALL_TIMEOUT_SECONDS,
+                    )
+                    self.assertEqual(enabled.returncode, 0, enabled.stderr)
+                    self.assertEqual(manager_link.resolve(strict=True), unit.resolve(strict=True))
+                    paths = [unit.parent, extra_root]
+                    if discovery == "unit paths":
+                        paths.append(manager_root)
+                    result = self.uninstall(uninstaller, environment=dict(
+                        self.environment, FIXTURE_SYSTEMD_FRAGMENT=str(unit),
+                        DBUS_SESSION_BUS_ADDRESS=("unix:path=/fixture/session-bus"
+                                                  if discovery == "legacy environment"
+                                                  else "unix:path=/stale/session-bus"),
+                        FIXTURE_BUS_RUNTIME_UNAVAILABLE=str(int(discovery == "legacy environment")),
+                        FIXTURE_SYSTEMD_PATHS=self.bus_string_array(*paths),
+                        FIXTURE_SYSTEMD_LINKS=self.bus_string_array(
+                            *((manager_link,) if discovery == "reported links" else ())),
+                        FIXTURE_SYSTEMD_ENVIRONMENT=self.bus_string_array(
+                            *((f"XDG_CONFIG_HOME={manager_config}",)
+                              if discovery == "legacy environment" else ())),
+                    ))
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertFalse(unit.exists())
+                    self.assertFalse(manager_link.is_symlink())
+                    self.assertEqual(foreign_link.readlink(), foreign)
+                    self.assertTrue(foreign.is_file())
+                    self.systemctl_calls.unlink()
+                    self.calls.unlink()
 
     def test_uninstall_disables_and_removes_the_boot_unit_cagents_installed(self):
         for uninstaller in self.UNINSTALLERS:
