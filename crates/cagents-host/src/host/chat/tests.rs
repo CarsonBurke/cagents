@@ -1943,7 +1943,7 @@ fn muse_return_during_close(converted: bool) {
         include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
     );
     install("acp/deny-unmatched-on-cancel", "");
-    install("config/muse/auth.json", "{}");
+    std::fs::create_dir_all(root.join("config/muse")).unwrap();
     let provider = install(
         "muse",
         r#"#!/bin/sh
