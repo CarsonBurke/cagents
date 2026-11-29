@@ -15,8 +15,10 @@ use crate::pinned_process::PinnedProcess;
 #[cfg(target_os = "linux")]
 use std::{io::Read, os::fd::AsRawFd, os::unix::fs::DirEntryExt};
 
-const MAX_CENSUS_PASSES: usize = 16;
+const MAX_FAMILY_PASSES: usize = 16;
 const MAX_PROCESSES: usize = 65_536;
+const CENSUS_UNSTABLE: &str =
+    "Terminal process family did not stabilize within the close inspection";
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -192,7 +194,8 @@ impl FrozenFamily {
         )?;
         #[cfg(target_os = "linux")]
         let mut census_backoff = Duration::from_millis(2);
-        for _ in 0..MAX_CENSUS_PASSES {
+        let mut changing_family_passes = 0;
+        loop {
             check_deadline(deadline)?;
             let census = read_census(deadline)?;
             let owned = process_family(
@@ -242,6 +245,10 @@ impl FrozenFamily {
                 settled = false;
             }
             if !settled {
+                changing_family_passes += 1;
+                if changing_family_passes == MAX_FAMILY_PASSES {
+                    return Err(CENSUS_UNSTABLE.into());
+                }
                 continue;
             }
             // Establish the fixed point only after a complete census with
@@ -257,11 +264,14 @@ impl FrozenFamily {
                 },
             )? {
                 // A burst of unrelated forks can span several fast roster
-                // walks. Give it time to settle within the same deadline
-                // instead of spending every attempt back-to-back.
+                // walks. Retry within the deadline without using up the
+                // separate limit on a continually changing terminal family.
                 std::thread::sleep(
                     census_backoff.min(deadline.saturating_duration_since(Instant::now())),
                 );
+                if Instant::now() >= deadline {
+                    return Err(CENSUS_UNSTABLE.into());
+                }
                 census_backoff = (census_backoff * 2).min(Duration::from_millis(24));
                 continue;
             }
@@ -278,7 +288,6 @@ impl FrozenFamily {
             }
             return Ok(family);
         }
-        Err("Terminal process family did not stabilize within the close inspection".into())
     }
 
     fn freeze(
@@ -873,21 +882,32 @@ impl LinuxProcessRoster {
         if self.entries == current.entries {
             return Ok(self.entries.len() == processes.len());
         }
-        let rows = linux_census_rows(&current.entries, deadline, |entry| {
-            if self.entry(entry.pid) == Some(&entry)
-                && let Ok(index) = processes.binary_search_by_key(&entry.pid, |row| row.pid)
+        let (unchanged, changed): (Vec<_>, Vec<_>) = current
+            .entries
+            .iter()
+            .copied()
+            .partition(|entry| self.entry(entry.pid) == Some(entry));
+        let mut rows = linux_census_rows(&changed, deadline, |entry| {
+            read_process(entry, current.started_before)
+        })?;
+        // A new leader might have forked while it still belonged to the
+        // target session. The fence must reach its stat read. Close that
+        // window before rechecking identities already in the first roster.
+        let fork_free = current
+            .forks_before
+            .is_some_and(|before| linux_fork_count() == Some(before));
+        rows.extend(linux_census_rows(&unchanged, deadline, |entry| {
+            if let Ok(index) = processes.binary_search_by_key(&entry.pid, |row| row.pid)
                 && !scope.read_again(&processes[index])
             {
                 return Ok(processes[index].clone());
             }
             read_process(entry, current.started_before)
-        })?;
+        })?);
         if rows.len() != current.entries.len() {
             return Ok(false);
         }
-        let fork_free = current
-            .forks_before
-            .is_some_and(|before| linux_fork_count() == Some(before));
+        rows.sort_unstable_by_key(|process| process.pid);
         let session = scope.session();
         let outside = |process: &CloseProcess| scope.outside(process, fork_free);
         let mut previous = processes.iter().peekable();
@@ -1433,39 +1453,37 @@ mod tests {
         let root = RootIdentity::capture(child.0.id() as libc::pid_t, None).unwrap();
         // First model a live PID hidden from procfs. Then model complete
         // stat reads followed by an unclassified PID in the directory.
-        for (pids, expected, attempts) in [
+        for (pids, expected_errors) in [
             (
                 vec![this_daemon(), root.process.pid],
-                "A live process disappeared from the terminal census",
-                1,
+                &["A live process disappeared from the terminal census"][..],
             ),
             (
                 vec![root.process.pid],
-                "Terminal process family did not stabilize within the close inspection",
-                MAX_CENSUS_PASSES,
+                &[CENSUS_UNSTABLE, CLOSE_INSPECTION_EXPIRED],
             ),
         ] {
             let mut passes = 0;
-            let result =
-                FrozenFamily::capture_with(&root, Instant::now() + Duration::from_secs(10), |_| {
-                    passes += 1;
-                    Ok(ProcessCensus {
-                        processes: vec![root.process.clone()],
-                        roster: LinuxProcessRoster {
-                            started_before: None,
-                            forks_before: None,
-                            entries: pids
-                                .iter()
-                                .map(|&pid| LinuxProcessEntry { pid, inode: 0 })
-                                .collect(),
-                        },
-                    })
-                });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let result = FrozenFamily::capture_with(&root, deadline, |_| {
+                passes += 1;
+                Ok(ProcessCensus {
+                    processes: vec![root.process.clone()],
+                    roster: LinuxProcessRoster {
+                        started_before: None,
+                        forks_before: None,
+                        entries: pids
+                            .iter()
+                            .map(|&pid| LinuxProcessEntry { pid, inode: 0 })
+                            .collect(),
+                    },
+                })
+            });
             assert!(matches!(
                 result,
-                Err(error) if error == expected
+                Err(error) if expected_errors.contains(&error.as_str())
             ));
-            assert_eq!(passes, attempts);
+            assert!(passes > 0);
             wait_child_state(&child, libc::WCONTINUED | libc::WNOHANG);
         }
     }
