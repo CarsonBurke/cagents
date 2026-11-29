@@ -173,7 +173,7 @@ case $command in
         [[ -z $feed ]] || ls "$feed/latest/download" | sed "s|^|feed $feed latest |" >> "$FIXTURE/rehearse-feed.log"
         mkdir -p "$root/home/.local/share/cagents-install/.update"
         outcome=$(cat "$FIXTURE/rehearse-outcome" 2>/dev/null || echo PASS)
-        printf 'Total duration: 61.2s\nOutcome: %s\n' "$outcome" > "$root/report.txt"
+        printf 'Total duration: 61.2s\nNative desktop admission: 1.2s\nDuration excluding native desktop admission: 60.0s\nOutcome: %s\n' "$outcome" > "$root/report.txt"
         [[ $outcome == PASS ]] || printf 'Regressions / evidence gaps:\nthe shell terminal is gone\n\nSteps\n' >> "$root/report.txt"
         cat "$FIXTURE/rehearse-status" 2>/dev/null > "$root/home/.local/share/cagents-install/.update/status.json" \
             || echo '{"phase": "Complete"}' > "$root/home/.local/share/cagents-install/.update/status.json"
@@ -643,6 +643,8 @@ class ReleaseCut(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Rehearsing the in-app update from 0.2.3 to 0.2.4", result.stdout)
         self.assertIn("Outcome: PASS", result.stdout)
+        self.assertIn("Native desktop admission: 1.2s", result.stdout)
+        self.assertIn("Duration excluding native desktop admission: 60.0s", result.stdout)
         self.assertIn("Update status: Complete", result.stdout)
         self.assertRegex(result.stdout, r"Rehearsed 0\.2\.3 to 0\.2\.4 in \d+ min \d+ s")
         harness = self.host / "repo/.worktrees/.rehearse-release"
