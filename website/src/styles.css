@@ -463,10 +463,6 @@ kbd + kbd {
   width: 100%;
 }
 
-.stage-pair {
-  gap: 1rem;
-}
-
 .feature:nth-child(even) .stage {
   padding: clamp(1rem, 3vw, 2.25rem);
 }
@@ -775,7 +771,7 @@ main > .section:has(+ .closing) {
 }
 
 .feature-page .shot.portrait {
-  max-width: 30rem;
+  max-width: 36rem;
 }
 
 .feature-details {
@@ -817,7 +813,7 @@ main > .section:has(+ .closing) {
 
 /* The accounts capture is one tall pane; keep it at its natural reading size. */
 .feature:first-child .shot {
-  max-width: 24rem;
+  max-width: 36rem;
 }
 
 /* The tall accounts capture sits beside its copy as soon as both fit. */
@@ -840,7 +836,7 @@ main > .section:has(+ .closing) {
 
   .feature:first-child .stage {
     justify-self: end;
-    width: min(100%, calc(24rem + 2 * clamp(1.25rem, 4vw, 3rem) + 2px));
+    width: min(100%, calc(36rem + 2 * clamp(1.25rem, 4vw, 3rem) + 2px));
   }
 }
 

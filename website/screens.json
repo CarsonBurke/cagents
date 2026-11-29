@@ -1,6 +1,6 @@
 {
   "workspace": {
-    "alt": "The cagents project sidebar beside two chats: one fixing a token refresh race, the other adding its regression test.",
+    "alt": "The cagents project sidebar beside a chat about a token refresh fix.",
     "mobile": "workspace-mobile"
   },
   "accounts": {
@@ -8,9 +8,6 @@
   },
   "agents": {
     "alt": "A Claude Code chat with its cargo test command expanded to show that 14 tests passed."
-  },
-  "agents-terminal": {
-    "alt": "The same conversation resumed in a Claude Code terminal."
   },
   "worktrees": {
     "alt": "The Work board, with active branches from several projects in one column and lanes for work in progress and in review."

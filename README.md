@@ -17,7 +17,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="website/src/screens/workspace-light.webp">
-  <img src="website/src/screens/workspace-dark.webp" width="1600" alt="Project navigation and native conversations in a cagents workspace.">
+  <img src="website/src/screens/workspace-dark.webp" width="1600" alt="The cagents project sidebar beside chats about a token refresh fix and its regression test.">
 </picture>
 
 Sign in to as many Claude Code and Codex accounts as you have and run them side
