@@ -760,8 +760,17 @@ fi";
 fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fails() {
     match std::env::var(MODE).as_deref() {
         Ok("provider") => return provider(),
-        Ok("fixture") => {}
-        _ => return run_isolated(TEST, "fixture"),
+        Ok("fixture") => assert_eq!(
+            std::env::var(crate::retained_fixture::OWNER_ENV).as_deref(),
+            Ok(format!("worker:{TEST}").as_str()),
+            "the native upgrade fixture must run under its retained supervisor"
+        ),
+        _ => {
+            if crate::retained_fixture::run_isolated() {
+                return;
+            }
+            return run_isolated(TEST, "fixture");
+        }
     }
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_UPGRADE_ROOT").unwrap());
     let program = install_provider(&root);
@@ -772,7 +781,6 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
     };
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let mut lease = Some(crate::daemon::HostLease::acquire(&paths, &proof).unwrap());
-    let cleanup_proof = Arc::new(Mutex::new(proof.clone()));
     for fail_final_save in [false, true] {
         let ownership_path = root.join(format!("ownership-{fail_final_save}.sqlite3"));
         let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
@@ -788,30 +796,6 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
         )
         .unwrap();
         let handle = host.lock().unwrap().chats[&id].handle.clone();
-        // Always reclaim on a failed assertion; preservation is deliberately
-        // exercised below, so merely dropping the handle is not cleanup.
-        struct Cleanup {
-            handle: Option<crate::chat::runtime::Handle>,
-            source: Session,
-            proof: Arc<Mutex<HostSessionProof>>,
-        }
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                if let Some(handle) = &self.handle
-                    && handle.close().is_err()
-                {
-                    let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
-                        self.proof.lock().unwrap().clone(),
-                    )));
-                    let _ = super::super::chat::close_retained_native(&host, &self.source);
-                }
-            }
-        }
-        let mut cleanup = Cleanup {
-            handle: Some(handle.clone()),
-            source: host.lock().unwrap().chats[&id].session.clone(),
-            proof: cleanup_proof.clone(),
-        };
         wait_durable(&handle);
         // A committed upgrade transfers delegated capability ownership; the
         // normal-shutdown retirement hook must not erase this live source.
@@ -918,7 +902,6 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
                 ..proof.clone()
             };
             lease = Some(crate::daemon::HostLease::acquire(&paths, &next).unwrap());
-            *cleanup_proof.lock().unwrap() = next.clone();
             let mut state = HostState::new(next);
             state.install_model(crate::host::model::Registry::at(&ownership_path).unwrap());
             state.register_client(0);
@@ -1097,7 +1080,6 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
                 ..proof.clone()
             };
             lease = Some(crate::daemon::HostLease::acquire(&paths, &retry_proof).unwrap());
-            *cleanup_proof.lock().unwrap() = retry_proof.clone();
             let mut state = HostState::new(retry_proof);
             state.install_model(crate::host::model::Registry::at(&ownership_path).unwrap());
             let successor = Arc::new(crate::host::state::HostLock::new(state));
@@ -1123,7 +1105,6 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
             fault
                 .execute_batch("DROP TRIGGER refuse_native_retirement;")
                 .unwrap();
-            cleanup.handle.take(); // The authoritative receipt now owns cleanup proof.
             drop(successor);
             drop(lease.take());
             let last = HostSessionProof {
@@ -1131,7 +1112,6 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
                 ..proof.clone()
             };
             lease = Some(crate::daemon::HostLease::acquire(&paths, &last).unwrap());
-            *cleanup_proof.lock().unwrap() = last.clone();
             let mut state = HostState::new(last);
             state.install_model(crate::host::model::Registry::at(&ownership_path).unwrap());
             let restarted = Arc::new(crate::host::state::HostLock::new(state));
@@ -2743,7 +2723,12 @@ fn run_isolated(test: &str, mode: &str) {
         .env("CODEX_HOME", root.join("home/.codex"))
         .env("PATH", "/usr/bin:/bin")
         .timeout(Duration::from_secs(180));
-    fixture_test::run(&command);
+    if crate::retained_fixture::owner_env().is_some() {
+        fixture_test::run_logged(&command, root, "fixture.stdout", "fixture.stderr")
+            .assert_passed(&command);
+    } else {
+        fixture_test::run(&command);
+    }
 }
 
 /// Installs the fixture Codex executable, whose server is [`provider`].
