@@ -3133,13 +3133,8 @@ else:sys.exit(2)
         (desktop/'home').mkdir(parents=True)
         (desktop/'pid').write_text(str(os.getpid()))
         (desktop/'ready').touch()
-        (desktop/'env').write_text('WAYLAND_DISPLAY=fixture-wayland\n'
-                                  'DBUS_SESSION_BUS_ADDRESS=unix:path=/fixture\n'
-                                  f'XDG_RUNTIME_DIR={desktop}/rt\n')
-        tools=self.root/'caller-tools';tools.mkdir()
-        harness=tools/'niri-harness'
-        harness.write_text('#!/bin/sh\nprintf "%s\\n" "export WAYLAND_DISPLAY=fixture-wayland"\n')
-        harness.chmod(0o755)
+        (desktop/'app-env').write_text('WAYLAND_DISPLAY=fixture-wayland\n'
+                                      f'NIRI_SOCKET={desktop}/rt/niri.sock\n')
         prefix=self.root/'home/.local/share/cagents-install'
         binary=prefix/'versions/new/bin/cagents-ui'
         binary.parent.mkdir(parents=True)
@@ -3151,10 +3146,13 @@ else:sys.exit(2)
         cli=self.root/'home/.local/bin/cagents'
         cli.write_text('#!/bin/sh\nexit 91\n');cli.chmod(0o755)
         result=self.call('launch','--restore-existing-only','second',
-            env={**os.environ,'PATH':str(tools)+':'+os.environ['PATH'],'PRIVATE_SECRET':'must-not-pass'})
+            env={**os.environ,'PRIVATE_SECRET':'must-not-pass'})
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         deadline=time.monotonic()+HANG_GUARD
+        log=self.root/'logs/ui-second.log'
         while not output.exists():
+            if log.is_file():
+                self.assertEqual(log.read_text(),'')
             self.assertLess(time.monotonic(),deadline)
             time.sleep(.01)
         value=json.loads(output.read_text())
