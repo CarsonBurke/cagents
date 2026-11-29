@@ -3603,6 +3603,8 @@ fn malformed(format: &'static str, record: usize, reason: impl Into<String>) -> 
     }
 }
 
+pub(crate) const REMOVED_WORKTREE_HEADS: &str = "refs/cagents/removed-worktree-heads/";
+
 fn is_hex_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -4383,6 +4385,37 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 if count == 1 { "it" } else { "them" },
             )),
         }
+    }
+
+    /// The last branch or tag can disappear after the removal preflight.
+    /// Keep the approved detached tip outside the checkout's administration.
+    pub fn preserve_detached_removal_head(
+        &self,
+        repository: &Path,
+        head: &str,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<(), String> {
+        if !is_hex_oid(head) {
+            return Err("Git reported an invalid detached worktree HEAD.".into());
+        }
+        let reference = format!("{REMOVED_WORKTREE_HEADS}{head}");
+        let command = self
+            .git_mutation(
+                repository,
+                [
+                    "update-ref",
+                    "--no-deref",
+                    "-m",
+                    "cagents: retain detached worktree HEAD before removal",
+                    &reference,
+                    head,
+                ],
+            )
+            .timeout(timeout);
+        self.run_checked(&command, cancellation)
+            .map(|_| ())
+            .map_err(|error| error.reported_detail())
     }
 
     /// Line counts for one uncommitted area. The staged form compares HEAD to

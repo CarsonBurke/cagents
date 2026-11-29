@@ -3110,10 +3110,21 @@ fn remove_project_from_cagents(
 /// Returns what was removed, by which its creation is released, or `None`
 /// when Git could not say where the worktree's administrative files were.
 fn delete_worktree(target: &Target) -> Result<Option<RemovedWorktree>, String> {
+    delete_worktree_with(
+        target,
+        &RepositoryService::system("git"),
+        close_worktree_sessions,
+    )
+}
+
+fn delete_worktree_with(
+    target: &Target,
+    service: &RepositoryService<impl ProcessExecutor>,
+    close_sessions: impl FnOnce(&Target) -> Result<(), String>,
+) -> Result<Option<RemovedWorktree>, String> {
     let id = target
         .worktree
         .ok_or("The primary repository cannot be deleted.")?;
-    let service = RepositoryService::system("git");
     let cancellation = CancellationToken::default();
     let records = service
         .list_worktrees(&target.repository, &cancellation)
@@ -3149,9 +3160,9 @@ fn delete_worktree(target: &Target) -> Result<Option<RemovedWorktree>, String> {
             );
         })
         .ok();
-    close_worktree_sessions(target)?;
-    // An agent in the worktree may have committed between the first check
-    // and its session closing; nothing can commit there now.
+    close_sessions(target)?;
+    // An agent in the worktree may have committed before its session closed.
+    // Preserve the detached tip approved by the final reachability check.
     if let Some(record) = service
         .list_worktrees(&target.repository, &cancellation)
         .map_err(|error| error.to_string())?
@@ -3159,6 +3170,16 @@ fn delete_worktree(target: &Target) -> Result<Option<RemovedWorktree>, String> {
         .find(|record| record.id == id)
     {
         service.refuse_losing_detached_commits(&target.repository, record, &cancellation)?;
+        if record.detached
+            && let Some(head) = record.head_oid.as_deref()
+        {
+            service.preserve_detached_removal_head(
+                &target.repository,
+                head,
+                Duration::from_secs(30),
+                &cancellation,
+            )?;
+        }
     }
     // Confirmation authorizes discarding this worktree's changes. Git owns
     // directory removal and still refuses locked worktrees with one --force.
@@ -6258,6 +6279,84 @@ pub(in crate::app) mod tests {
             original_head.unwrap()
         );
         assert!(repository.join("tracked.txt").exists());
+    }
+
+    #[test]
+    fn local_removal_preserves_a_detached_tip_when_its_last_branch_disappears() {
+        use crate::process::{ProcessFailure, ProcessOutput};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DeleteRetainingBranch {
+            repository: PathBuf,
+            reachability_checks: AtomicUsize,
+        }
+
+        impl ProcessExecutor for DeleteRetainingBranch {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                token: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                let output = SystemProcessExecutor.execute(command, token)?;
+                if command
+                    .arguments
+                    .iter()
+                    .any(|argument| argument == "rev-list")
+                    && self.reachability_checks.fetch_add(1, Ordering::Relaxed) == 1
+                {
+                    assert_eq!(output.stdout, b"0\n");
+                    git(&self.repository, &["branch", "-D", "retaining-branch"]);
+                }
+                Ok(output)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repository = root.join("checkout");
+        let detached = root.join("detached");
+        git(&root, &["init", "-b", "main", "checkout"]);
+        git(&repository, &["commit", "--allow-empty", "-m", "initial"]);
+        git(
+            &repository,
+            &["worktree", "add", "--detach", detached.to_str().unwrap()],
+        );
+        git(&detached, &["commit", "--allow-empty", "-m", "detached"]);
+        let cancellation = CancellationToken::default();
+        let executor = Arc::new(DeleteRetainingBranch {
+            repository: repository.clone(),
+            reachability_checks: AtomicUsize::new(0),
+        });
+        let service = RepositoryService::new("git", Arc::clone(&executor));
+        let record = service
+            .list_worktrees(&repository, &cancellation)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.path == detached)
+            .unwrap();
+        let head = record.head_oid.as_deref().unwrap();
+        git(&repository, &["branch", "retaining-branch", head]);
+        let target = Target {
+            project: ProjectId::new(),
+            worktree: Some(record.id),
+            repository: repository.clone(),
+            path: detached.clone(),
+            label: "detached".into(),
+        };
+
+        delete_worktree_with(&target, &service, |_| Ok(())).unwrap();
+
+        assert!(!detached.exists());
+        assert_eq!(executor.reachability_checks.load(Ordering::Relaxed), 2);
+        let reference = format!("refs/cagents/removed-worktree-heads/{head}");
+        let retained = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repository)
+            .args(["rev-parse", "--verify", &reference])
+            .output()
+            .unwrap();
+        assert!(retained.status.success());
+        assert_eq!(String::from_utf8(retained.stdout).unwrap().trim(), head);
     }
 
     /// Removing a detached worktree drops its HEAD. When nothing else holds

@@ -930,9 +930,6 @@ fn create_worktree_command(
 const DEVICE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(feature = "host")]
-const REMOVED_WORKTREE_HEADS: &str = "refs/cagents/removed-worktree-heads/";
-
-#[cfg(feature = "host")]
 fn git_command(root: &std::path::Path) -> crate::process::CommandSpec {
     crate::process::CommandSpec::new("git")
         .cwd(root)
@@ -1162,20 +1159,12 @@ impl PreparedWorktreeRemoval {
             if budget.is_zero() {
                 return Err(too_late.into());
             }
-            // The HEAD lock protects the tip, but the branch or tag that
-            // retains it can disappear at any point. Keep one recovery ref
-            // per tip outside the worktree's own administrative directory.
-            let reference = format!("{REMOVED_WORKTREE_HEADS}{oid}");
-            run(git_command(&self.root)
-                .args([
-                    "update-ref",
-                    "--no-deref",
-                    "-m",
-                    "cagents: retain detached worktree HEAD before removal",
-                    &reference,
-                    &oid,
-                ])
-                .timeout(budget.min(DEVICE_GIT_TIMEOUT)))?;
+            crate::repository::RepositoryService::system("git").preserve_detached_removal_head(
+                &self.root,
+                &oid,
+                budget.min(DEVICE_GIT_TIMEOUT),
+                &cancellation,
+            )?;
         }
         check_occupancy()?;
         self.ensure_current()?;
@@ -2302,7 +2291,10 @@ mod tests {
             assert_eq!(
                 git_output(
                     root,
-                    &["rev-parse", &format!("{REMOVED_WORKTREE_HEADS}{oid}")]
+                    &[
+                        "rev-parse",
+                        &format!("{}{oid}", crate::repository::REMOVED_WORKTREE_HEADS)
+                    ]
                 ),
                 tip,
                 "{format}: detached tip must be reachable from a shared ref"
