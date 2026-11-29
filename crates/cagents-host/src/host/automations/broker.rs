@@ -659,7 +659,7 @@ impl Handle {
             let Some(revision) = revision else {
                 continue;
             };
-            self.retire_precheck(id, revision)?;
+            self.maintain_precheck_retirement(id, revision);
         }
         checking |= self.sweep_prechecks()?;
         for firing in active {
@@ -1060,6 +1060,14 @@ impl Handle {
         Ok(false)
     }
 
+    fn maintain_precheck_retirement(&self, id: Uuid, revision: u64) {
+        if let Err(error) = self.retire_precheck(id, revision) {
+            // Keep custody when verification is unavailable. Other firings
+            // can proceed without relying on this receipt or issuing an ACK.
+            tracing::warn!(%id, %error, "precheck retirement could not be verified");
+        }
+    }
+
     fn retire_precheck(&self, id: Uuid, revision: u64) -> Result<(), String> {
         // Neither an absent active-census entry nor a missing proof directory
         // authorizes retirement. Distinguish the exact durable model states.
@@ -1198,7 +1206,7 @@ impl Handle {
             } else {
                 continue;
             };
-            self.retire_precheck(id, revision)?;
+            self.maintain_precheck_retirement(id, revision);
         }
         Ok(more)
     }
@@ -1673,7 +1681,16 @@ mod tests {
 
     #[test]
     fn an_unremovable_retired_precheck_receipt_does_not_block_due_work() {
-        use std::os::unix::fs::PermissionsExt;
+        retired_precheck_receipt_does_not_block_due_work(true);
+    }
+
+    #[test]
+    fn an_unverifiable_retired_precheck_receipt_does_not_block_due_work() {
+        retired_precheck_receipt_does_not_block_due_work(false);
+    }
+
+    fn retired_precheck_receipt_does_not_block_due_work(block_unlink: bool) {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
         let (_directory, host, handle, automation) = manual_precheck_fixture();
         let now = service::now().unwrap();
@@ -1705,7 +1722,7 @@ mod tests {
         // The firing row has already been pruned after its durable cleanup
         // ACK. Its exact on-disk retirement receipt is all that remains.
         let root = &handle.0.root;
-        std::fs::create_dir(root).unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(root).unwrap();
         let firing = Uuid::new_v4();
         let receipt = root.join(format!("{firing}.retired"));
         let bytes = serde_json::to_vec(&serde_json::json!({
@@ -1713,8 +1730,13 @@ mod tests {
         }))
         .unwrap();
         std::fs::write(&receipt, &bytes).unwrap();
-        std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if block_unlink {
+            std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        } else {
+            // The receipt is present, but opening it as a private proof must fail.
+            std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         handle
             .0
             .workers
@@ -1723,6 +1745,7 @@ mod tests {
             .insert(firing, Worker::recover(root, firing, 1));
         let tick = handle.tick(&host);
         std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&receipt, std::fs::Permissions::from_mode(0o600)).unwrap();
         tick.expect("receipt collection must not block other automations");
         assert_eq!(std::fs::read(&receipt).unwrap(), bytes);
         let next = handle
