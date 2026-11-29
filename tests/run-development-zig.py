@@ -6,7 +6,7 @@ import fcntl
 import importlib.util
 import os
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 import shutil
 import signal
@@ -1334,6 +1334,19 @@ def process_start(pid):
     return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
 
 
+def process_stopped(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return True
+    return stat.rsplit(") ", 1)[1][0] == "Z"
+
+
+def kill_watcher(pid):
+    with suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+
+
 class InstanceLifetime(unittest.TestCase):
     """An instance stops once the session that started it has been gone for its
     grace period, or its --ttl passes, unless it is kept; and what dead
@@ -1544,13 +1557,19 @@ exit 1
         self.assertIn("lifetime=kept\n", text)
         self.assertIn("ttl=600\n", text)
         watcher = int(text.split("watcher=", 1)[1].split()[0])
-        self.addCleanup(lambda: os.kill(watcher, signal.SIGKILL) if Path(f"/proc/{watcher}").exists() else None)
+        self.addCleanup(kill_watcher, watcher)
         # The watcher outlives the launch, and ends with its session.
-        self.assertTrue(Path(f"/proc/{watcher}").exists())
+        self.assertFalse(process_stopped(watcher))
         (self.sessions / "cagents-kept").unlink()
-        wait_until(lambda: not Path(f"/proc/{watcher}").exists()
-                   or Path(f"/proc/{watcher}/stat").read_text().rsplit(") ", 1)[1][0] == "Z",
-                   "the watcher outlived its session")
+        wait_until(lambda: process_stopped(watcher), "the watcher outlived its session")
+
+    def test_watcher_has_stopped_when_its_stat_disappears(self):
+        with patch.object(Path, "read_text", side_effect=FileNotFoundError):
+            self.assertTrue(process_stopped(123))
+        with patch.object(Path, "read_text", return_value="123 (watcher) Z 1"):
+            self.assertTrue(process_stopped(123))
+        with patch.object(Path, "read_text", return_value="123 (watcher) S 1"):
+            self.assertFalse(process_stopped(123))
 
     def test_a_kept_launch_without_a_ttl_leaves_no_watcher(self):
         result = self.run_runner("--browserless", "--instance", "forever", "--keep")
@@ -1634,7 +1653,7 @@ exit 1
         record = self.sessions / "cagents-inner.runtime/cagents-run-development.owner"
         wait_until(lambda: "watcher=" in record.read_text(), "no watcher recorded itself")
         watcher = int(record.read_text().split("watcher=", 1)[1].split()[0])
-        self.addCleanup(lambda: os.kill(watcher, signal.SIGKILL) if Path(f"/proc/{watcher}").exists() else None)
+        self.addCleanup(kill_watcher, watcher)
         environment = Path(f"/proc/{watcher}/environ").read_bytes().split(b"\0")
         self.assertIn(f"XDG_RUNTIME_DIR={self.runtime_root}".encode(), environment)
         (self.sessions / "cagents-inner").unlink()
