@@ -52,6 +52,8 @@ pub struct PollResult {
     pub due: u64,
     /// A durable incarnation distinguishes a recreated cache from its old one.
     pub observation: (String, u64),
+    /// Observations before or at this revision lost authority on a read error.
+    pub observation_floor: u64,
     /// Each follower consumes the bounded pages it has not yet observed.
     pub observed: Vec<Observation>,
     pub census: Option<Census>,
@@ -64,6 +66,8 @@ struct Stored {
     revision: u64,
     scan: Scan,
     error: Option<String>,
+    #[serde(default)]
+    observation_floor: Option<u64>,
     due: u64,
     failures: u32,
     #[serde(default)]
@@ -95,6 +99,7 @@ impl Default for Stored {
             revision: 0,
             scan: Scan::default(),
             error: None,
+            observation_floor: None,
             due: 0,
             failures: 0,
             page_due: 0,
@@ -110,6 +115,11 @@ impl Default for Stored {
 }
 
 impl Stored {
+    fn record_error(&mut self, error: String) {
+        self.error = Some(error);
+        self.observation_floor = Some(self.revision);
+    }
+
     fn schedule(&mut self, completed: u64) {
         self.due = self
             .scan
@@ -119,14 +129,17 @@ impl Stored {
     }
 
     fn result(self, repository: &GitHubRepoKey, now: u64) -> PollResult {
-        let observed = if self.error.is_none() {
-            self.observed
-                .into_iter()
-                .filter(|page| now.saturating_sub(page.at) < OBSERVATION_AGE)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let observation_floor = self
+            .error
+            .as_ref()
+            .map_or(0, |_| self.observation_floor.unwrap_or(self.revision));
+        let observed = self
+            .observed
+            .into_iter()
+            .filter(|page| {
+                page.revision > observation_floor && now.saturating_sub(page.at) < OBSERVATION_AGE
+            })
+            .collect();
         let census = self
             .attention_completed
             .filter(|(at, _)| now.saturating_sub(*at) < OBSERVATION_AGE)
@@ -161,6 +174,7 @@ impl Stored {
             error: self.error,
             due: self.due,
             observation: (self.incarnation, self.revision),
+            observation_floor,
             observed,
             census,
         }
@@ -313,6 +327,11 @@ fn poll_with(
         .map_err(|error| error.to_string())?
         .filter(|stored| stored.version == 1)
         .unwrap_or_default();
+    // An older reader may have written a failure without the observation
+    // floor. Establish it before accepting any newer positive responses.
+    if stored.error.is_some() && stored.observation_floor.is_none() {
+        stored.observation_floor = Some(stored.revision);
+    }
     let now = clock();
     if stored.due > now {
         return Ok(stored.result(repository, now));
@@ -324,7 +343,7 @@ fn poll_with(
         "graphql",
         cancellation,
     )? {
-        stored.error = Some(limit.to_string());
+        stored.record_error(limit.to_string());
         stored.due = limit.retry_at;
         stored.observed.clear();
         return Ok(stored.result(repository, now));
@@ -462,13 +481,14 @@ fn poll_with(
         applied
     });
     if matches!(work, Work::Page { .. }) {
-        stored.error = applied.err();
-        if stored.error.is_some() {
+        if let Err(error) = applied {
+            stored.record_error(error);
             stored.attention_scan_start = None;
             observed.clear();
             stored.failures = stored.failures.saturating_add(1);
             stored.page_due = completed.saturating_add(backoff(stored.failures));
         } else {
+            stored.error = None;
             stored.failures = 0;
             if finished_census && let Some((validator, at)) = stored.pending.take() {
                 stored.validator = validator;
@@ -485,7 +505,7 @@ fn poll_with(
             observed.clear();
             stored.scan.failed_history(&work, completed);
             if rate_limit.is_some() {
-                stored.error = Some(error);
+                stored.record_error(error);
             } else {
                 tracing::debug!(?work, %error, "review timeline unavailable");
             }
@@ -1390,6 +1410,81 @@ pub(crate) mod tests {
         assert_eq!(attempts, [1006, 1066]);
         assert_eq!(result.scan.requested[&1].history, History::Unknown);
         assert_eq!(result.census.unwrap().current.len(), 13);
+    }
+
+    #[test]
+    fn a_timeline_can_report_a_new_request_while_discovery_is_backing_off() {
+        use crate::github::review_requests::Reviewer;
+
+        let root = private_root();
+        let cancel = CancellationToken::new();
+        let run = |now, expected: &Work, reply| {
+            poll_with(
+                root.path(),
+                "account",
+                &repository(),
+                &cancel,
+                || now,
+                |actual, _| {
+                    assert_eq!(actual, expected);
+                    reply
+                },
+                || Ok(()),
+                unprobed,
+            )
+            .unwrap()
+        };
+        let Reply::Page(mut first) = page("viewer", &[1], Some("next")) else {
+            unreachable!()
+        };
+        let current = first.entries[0]
+            .viewer_latest_review_request
+            .as_mut()
+            .unwrap();
+        current.requested_reviewer = Some(Reviewer {
+            kind: "User".into(),
+            id: Some("viewer".into()),
+        });
+        let request = current.clone();
+        let viewer = first.viewer.clone();
+        let timeline = Work::History {
+            number: 1,
+            request: request.clone(),
+            before: None,
+        };
+        let discovery = Work::Page {
+            cursor: Some("next".into()),
+        };
+        run(1000, &Work::Page { cursor: None }, Ok(Reply::Page(first)));
+        run(
+            1006,
+            &timeline,
+            Err(GitHubError::Inspection("timeline unavailable".into())),
+        );
+        let failed = run(
+            1012,
+            &discovery,
+            Err(GitHubError::Inspection("discovery unavailable".into())),
+        );
+        assert!(failed.observed.is_empty());
+        let recovered = run(
+            1066,
+            &timeline,
+            Ok(Reply::History(HistoryPage {
+                viewer,
+                current: Some(super::super::Current {
+                    id: "new request".into(),
+                    ..request
+                }),
+                events: Vec::new(),
+                previous_cursor: None,
+            })),
+        );
+        assert_eq!(recovered.error.as_deref(), Some("discovery unavailable"));
+        assert!(recovered.census.is_none());
+        assert_eq!(recovered.due, 1072);
+        assert_eq!(recovered.observed.len(), 1);
+        assert_eq!(recovered.observed[0].requests, [(1, "new request".into())]);
     }
 
     #[test]

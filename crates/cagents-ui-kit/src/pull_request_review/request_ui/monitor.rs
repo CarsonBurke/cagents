@@ -51,6 +51,7 @@ struct Entry {
     cancellation: CancellationToken,
     due: Instant,
     last_shared_observation: Option<(String, u64)>,
+    observation_floor: Option<u64>,
 }
 
 impl Drop for Entry {
@@ -232,6 +233,7 @@ impl Monitor {
                         cancellation: CancellationToken::new(),
                         due: Instant::now(),
                         last_shared_observation: None,
+                        observation_floor: None,
                     },
                 );
             }
@@ -257,6 +259,7 @@ impl Monitor {
                     let error = match result {
                         Ok(result) => {
                             entry.scan = result.scan;
+                            entry.observation_floor = Some(result.observation_floor);
                             // The shared state carries server pacing. Recheck
                             // its credential key within one minute, including
                             // during an old account's transient backoff.
@@ -333,6 +336,7 @@ impl Monitor {
                         }
                         Err(error) => {
                             entry.due = Instant::now() + RETRY;
+                            entry.observation_floor = None;
                             Some(error)
                         }
                     };
@@ -354,15 +358,22 @@ impl Monitor {
         // A new viewer, closed request or removed repository revokes queued
         // authority before delivery. Unchanged cached pages are never replayed.
         let observed_at = crate::github::polling::now();
-        state.pending_observed.retain(|entry| {
-            let request = &entry.request;
-            observed_at.saturating_sub(entry.point.at) < 5 * 60
+        state.pending_observed.retain(|observation| {
+            let request = &observation.request;
+            let point = &observation.point;
+            observed_at.saturating_sub(point.at) < 5 * 60
                 && state.entries.iter().any(|(repository, entry)| {
                     repository.host == request.host
                         && repository.port == request.port
                         && repository.owner == request.owner
                         && repository.name == request.repository
-                        && entry.snapshot.error.is_none()
+                        && entry
+                            .observation_floor
+                            .is_some_and(|floor| point.revision > floor)
+                        && entry
+                            .last_shared_observation
+                            .as_ref()
+                            .is_some_and(|(incarnation, _)| incarnation == &point.incarnation)
                         && entry
                             .scan
                             .viewer
@@ -478,6 +489,7 @@ mod tests {
             error: None,
             due: crate::github::polling::now() + 60,
             observation: ("a28fe031-f782-4ea4-850f-016d4207b69c".into(), revision),
+            observation_floor: 0,
             census: None,
             observed: vec![shared::Observation {
                 revision,
@@ -509,6 +521,27 @@ mod tests {
             },
             [repository()],
         ));
+    }
+
+    #[test]
+    fn a_positive_observation_survives_an_independent_discovery_error() {
+        let mut monitor = Monitor::default();
+        let mut next = result("viewer", &[51, 52], 2);
+        next.observation_floor = 1;
+        next.error = Some("discovery unavailable".into());
+        next.observed[0].requests.remove(0);
+        next.observed.extend(result("viewer", &[51], 1).observed);
+        load(&mut monitor, Ok(next.clone()));
+        let observed = monitor.take_observed();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].request.number, 52);
+        assert_eq!(
+            monitor.entries[&repository()].snapshot.error.as_deref(),
+            Some("discovery unavailable")
+        );
+
+        load(&mut monitor, Ok(next));
+        assert!(monitor.take_observed().is_empty());
     }
 
     #[test]

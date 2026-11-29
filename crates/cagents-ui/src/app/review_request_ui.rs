@@ -243,6 +243,7 @@ impl Cagents {
                     error: None,
                     due: crate::github::polling::now() + 60,
                     observation: (uuid::Uuid::new_v4().to_string(), 1),
+                    observation_floor: 0,
                     census: None,
                     observed: vec![crate::github::review_requests::shared::Observation {
                         revision: 1,
