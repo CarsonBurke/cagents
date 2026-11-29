@@ -64,6 +64,8 @@ COMMIT = re.compile(r"^[0-9a-f]{40}$")
 NAME = re.compile(r"^[-A-Za-z0-9_.]+$")
 # The newest release notes an installed build shows; GitHub's own page keeps more.
 NOTES_LIMIT = 64 * 1024
+# The installed updater bounds the complete document before decoding it (src/update.rs).
+METADATA_LIMIT = 4 * 1024 * 1024
 MAX_VERSION_COMPONENT = (1 << 64) - 1
 
 
@@ -208,6 +210,18 @@ def encode(metadata: dict) -> bytes:
     return (json.dumps(metadata, indent=2, sort_keys=True) + "\n").encode()
 
 
+def require_metadata_size(raw: bytes, path: Path) -> None:
+    if len(raw) > METADATA_LIMIT:
+        raise Refused(f"{path.name} exceeds {METADATA_LIMIT} bytes")
+
+
+def read_metadata_bytes(path: Path) -> bytes:
+    with path.open("rb") as file:
+        raw = file.read(METADATA_LIMIT + 1)
+    require_metadata_size(raw, path)
+    return raw
+
+
 def unique_json_object(fields: list[tuple[str, object]]) -> dict[str, object]:
     result = {}
     for name, value in fields:
@@ -217,9 +231,8 @@ def unique_json_object(fields: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def check(directory: Path, version: str | None, source_commit: str | None) -> str:
-    path = directory / METADATA
-    raw = path.read_bytes()
+def check(directory: Path, version: str | None, source_commit: str | None) -> tuple[str, str]:
+    raw = read_metadata_bytes(directory / METADATA)
     try:
         metadata = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object)
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -242,7 +255,7 @@ def check(directory: Path, version: str | None, source_commit: str | None) -> st
         if listed != present:
             raise Refused(f"{METADATA} lists {sorted(listed ^ present)} differently from the release files")
         raise Refused(f"{METADATA} does not match the release files it lists")
-    return hashlib.sha256(raw).hexdigest()
+    return expected["version"], hashlib.sha256(raw).hexdigest()
 
 
 def git(repository: Path, *args: str) -> str:
@@ -343,11 +356,9 @@ def select_latest(latest: Path, target: Path) -> None:
 
 
 def feed(directory: Path, destination: Path, generation: int, bridge: Path | None) -> None:
-    metadata = json.loads((directory / METADATA).read_bytes())
-    check(directory, None, None)
+    version, _ = check(directory, None, None)
     if not (directory / SIGNATURE).is_file():
         raise Refused(f"{SIGNATURE} is missing; sign the metadata first")
-    version = metadata["version"]
     release_key = version_key(version)
     if release_key is None:
         raise Refused("version must be a stable semantic version without a leading v")
@@ -362,7 +373,7 @@ def feed(directory: Path, destination: Path, generation: int, bridge: Path | Non
         if older < generation and bridge is not None and (bridge / name).is_file():
             if not (bridge / f"{name}.sig").is_file():
                 raise Refused(f"the bridge has no {name}.sig")
-            bridged = json.loads((bridge / name).read_bytes())["version"]
+            bridged = json.loads(read_metadata_bytes(bridge / name))["version"]
             bridge_key = version_key(bridged)
             if bridge_key is None:
                 raise Refused(f"the bridge release {bridged!r} is not a supported stable version")
@@ -438,10 +449,13 @@ def main() -> int:
             target = arguments.dir / METADATA
             if target.exists():
                 raise Refused(f"{target} already exists")
-            target.write_bytes(encode(metadata))
-            print(hashlib.sha256(target.read_bytes()).hexdigest())
+            raw = encode(metadata)
+            require_metadata_size(raw, target)
+            target.write_bytes(raw)
+            print(hashlib.sha256(raw).hexdigest())
         elif arguments.command == "check":
-            print(check(arguments.dir, arguments.version, arguments.source_commit))
+            _, metadata_hash = check(arguments.dir, arguments.version, arguments.source_commit)
+            print(metadata_hash)
         elif arguments.command == "notes":
             if arguments.tags_from_stdin and arguments.version is None:
                 notes_parser.error("--tags-from-stdin requires --version")
