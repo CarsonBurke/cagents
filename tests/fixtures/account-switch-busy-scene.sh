@@ -105,12 +105,14 @@ release() {
 }
 trap release EXIT
 refresh() { # Ask the app to check the system Codex account again now.
-    local at
+    local at x y
     "$ne" cli account info --account codex/system --refresh | rg 'Limited'
     at=$(locate '\+1')
     [ -n "$at" ] || { echo 'Could not locate the Codex account status.' >&2; return 1; }
-    "$ne" drive click "$at" >/dev/null
-    "$ne" drive wait 'Linked account' --timeout 10 >/dev/null
+    IFS=, read -r x y <<< "$at"
+    # Aim inside the chip so a shorter countdown or count cannot move it.
+    "$ne" drive click "$((x - 55)),$y" >/dev/null
+    "$ne" drive wait 'System default' --timeout 10 >/dev/null
     step refresh-open
     # The check button sits just right of the account's plan chip.
     at=$("$ne" drive observe 2>/dev/null |
@@ -197,7 +199,7 @@ if [[ ${VARIANT:-} == late || ${VARIANT:-} == late-stopped ]]; then
     fi
     "$ne" drive key Return >/dev/null
     if [ "$VARIANT" = late-stopped ]; then
-        "$ne" drive wait 'Try again' --timeout 30 >/dev/null
+        "$ne" drive wait 'did not start' --timeout 30 >/dev/null
         "$ne" env sh -c 'test -s "$HOME/.codex/fixture-refuse-thread-resume"'
     elif [ "${SIDE:-after}" = before ]; then
         sleep 8
