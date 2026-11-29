@@ -156,6 +156,22 @@ pub fn await_history_release(directory: &std::path::Path) {
 /// read as turning the request down, or whose request is no longer pending.
 pub const NOT_A_DECLINE: &str = "A settled run may only decline a current pending request";
 
+#[derive(Clone, Copy)]
+enum IdleClose {
+    Default,
+    Capacity(DetachedWork),
+    AccountSwitch(DetachedWork),
+}
+
+impl IdleClose {
+    fn detached_work(self) -> Option<DetachedWork> {
+        match self {
+            Self::Default => None,
+            Self::Capacity(detached) | Self::AccountSwitch(detached) => Some(detached),
+        }
+    }
+}
+
 enum ActorCommand {
     RetainedProvider {
         run: Option<crate::model::RunId>,
@@ -179,10 +195,7 @@ enum ActorCommand {
     IdleCompact(Option<uuid::Uuid>),
     CloseIfIdle {
         generation: u64,
-        /// What a granted close leaves running, decided as it is granted.
-        /// A close that decides it also refuses while the provider reports
-        /// live background tasks, which it would end.
-        detached: Option<DetachedWork>,
+        mode: IdleClose,
         closed: crossbeam_channel::Sender<bool>,
     },
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
@@ -1485,15 +1498,11 @@ impl LocalHandle {
             .map_err(String::from)
     }
 
-    fn claim_idle_close(
-        &self,
-        generation: u64,
-        detached: Option<DetachedWork>,
-    ) -> Result<bool, String> {
+    fn claim_idle_close(&self, generation: u64, mode: IdleClose) -> Result<bool, String> {
         let (closed, response) = crossbeam_channel::bounded(1);
         self.ownership_command(ActorCommand::CloseIfIdle {
             generation,
-            detached,
+            mode,
             closed,
         })?;
         response
@@ -1505,7 +1514,7 @@ impl LocalHandle {
     /// occurred; the caller may take a new snapshot and retry its exact owner.
     /// Nonidle state and uncertain acknowledgement remain errors.
     pub(crate) fn try_close_if_idle(&self, generation: u64) -> Result<bool, String> {
-        if !self.claim_idle_close(generation, None)? {
+        if !self.claim_idle_close(generation, IdleClose::Default)? {
             return Ok(false);
         }
         self.close()?;
@@ -1522,14 +1531,18 @@ impl LocalHandle {
         generation: u64,
         detached: DetachedWork,
     ) -> Result<bool, String> {
-        if !self.claim_idle_close(generation, Some(detached))? {
+        if !self.claim_idle_close(generation, IdleClose::Capacity(detached))? {
             return Ok(false);
         }
         self.close()?;
         Ok(true)
     }
 
-    pub(crate) fn close_if_idle_for_resume(&self, generation: u64) -> Result<(), String> {
+    pub(crate) fn close_if_idle_for_resume(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+    ) -> Result<(), String> {
         // Publish retention before the actor's close fence: it may begin
         // teardown immediately after acknowledging that fence.
         if matches!(
@@ -1538,7 +1551,7 @@ impl LocalHandle {
         ) {
             self.0.retain_cleanup_receipt.store(true, Ordering::Release);
         }
-        if !self.claim_idle_close(generation, None)? {
+        if !self.claim_idle_close(generation, IdleClose::AccountSwitch(detached))? {
             return Err("Provider state changed before conditional idle close".into());
         }
         self.close_for_resume()
@@ -4146,7 +4159,7 @@ impl Actor {
                 }
                 ActorCommand::CloseIfIdle {
                     generation,
-                    detached,
+                    mode,
                     closed,
                 } => {
                     let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -4158,7 +4171,7 @@ impl Actor {
                         let _ = refuse(idle_close_refusal(readiness, &state));
                         continue;
                     }
-                    if detached.is_some() && state.background_tasks != 0 {
+                    if matches!(mode, IdleClose::Capacity(_)) && state.background_tasks != 0 {
                         let _ = refuse(
                             "The provider reports background tasks that closing would end".into(),
                         );
@@ -4166,7 +4179,7 @@ impl Actor {
                     }
                     let unchanged = state.generation == generation;
                     if unchanged {
-                        if let Some(detached) = detached {
+                        if let Some(detached) = mode.detached_work() {
                             self.detached_work.decide(detached);
                         }
                         self.stop.store(true, Ordering::Release);

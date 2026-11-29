@@ -111,6 +111,9 @@ impl Owners {
         closing: &capacity::Reservation,
     ) -> Result<(), ProtocolError> {
         self.require_current(host, closing)?;
+        let detached =
+            super::super::agent_execution::detached_work_on_close(host, self.target.source.id);
+        self.target.handle.decide_detached_work(detached);
         if let Err(error) = self.target.handle.close() {
             // As for an unpaired close: a helper that died while its provider
             // runs on is what holds it, not the dead channel's I/O error.

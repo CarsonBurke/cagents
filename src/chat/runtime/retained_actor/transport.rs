@@ -1,5 +1,5 @@
 //! Authenticated retained Claude helper and bounded attachment transport.
-use super::super::{LocalHandle, QueueRefusal, Rejection, RetainedObserver, Update};
+use super::super::{IdleClose, LocalHandle, QueueRefusal, Rejection, RetainedObserver, Update};
 pub use super::final_snapshot::{RetirementInspection, VerifiedRetirement};
 use super::journal::Journal;
 use super::journal::{ContinuityLoss, InputIdentity, InputReceipt, InputState, OutboxEntry};
@@ -2818,8 +2818,7 @@ impl RemoteActor {
         self.0.wake.notify();
         Ok(())
     }
-    pub fn close_method(&self, method: &str, args: Value) -> Result<(), String> {
-        let require_exact = method != "close" || args.get(0).and_then(Value::as_bool) != Some(true);
+    fn close_method(&self, method: &str, args: Value, require_exact: bool) -> Result<(), String> {
         self.publish_close_result(
             self.call(method, self.close_args(args, require_exact)),
             require_exact,
@@ -2846,6 +2845,29 @@ impl RemoteActor {
             args
         };
         args
+    }
+
+    pub fn close_if_idle_for_resume(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+    ) -> Result<(), String> {
+        if detached == DetachedWork::Stop {
+            return self.close_method("close_if_idle", json!([generation]), true);
+        }
+        let args = self.close_args(json!([generation, true]), false);
+        match self.call("close_if_idle_for_resume", args) {
+            // An older helper can spare work through its existing idle close.
+            // It may refuse a switch while it reports live background tasks.
+            Err(error) if error == UNKNOWN_METHOD => {
+                if self.try_stop_if_idle(generation, detached)? {
+                    Ok(())
+                } else {
+                    Err("Provider state changed before conditional idle close".into())
+                }
+            }
+            result => self.publish_close_result(result, false),
+        }
     }
 
     pub fn try_close_if_idle(&self, generation: u64) -> Result<bool, String> {
@@ -2930,7 +2952,7 @@ impl RemoteActor {
     /// A helper from before sparing ignores the decision and stops it all.
     pub fn close(&self) -> Result<(), String> {
         let spare = self.0.spare_detached.load(Ordering::Acquire);
-        self.close_method("close", json!([spare]))
+        self.close_method("close", json!([spare]), !spare)
     }
 }
 impl chat::protocol::LaunchCleanup for RemoteActor {
@@ -2938,7 +2960,7 @@ impl chat::protocol::LaunchCleanup for RemoteActor {
         #[cfg(target_os = "linux")]
         self.close()?;
         #[cfg(target_os = "macos")]
-        self.close_method("close", json!([false]))?;
+        self.close_method("close", json!([false]), true)?;
         self.finish_close()?;
         Ok(chat::protocol::LaunchOutcome::TeardownProved)
     }
@@ -3066,6 +3088,7 @@ fn close_only_method(method: &str) -> bool {
             | "ack_inputs"
             | "update_source"
             | "close_if_idle"
+            | "close_if_idle_for_resume"
             | "try_close_if_idle"
             | "close"
             | "retire"
@@ -3840,6 +3863,7 @@ impl Server {
                     | "close_until"
                     | "close_if_revision"
                     | "close_if_idle"
+                    | "close_if_idle_for_resume"
                     | "try_close_if_idle"
                     | "relocate_directory"
                     | "update_source"
@@ -4352,18 +4376,12 @@ impl Server {
             }
             "close_if_idle" => {
                 let (generation,) = decode!((u64,));
-                match self.try_close_if_idle(generation, None)? {
-                    ConditionalClosePublication::Changed => {
-                        Err("Provider state changed before conditional idle close".into())
-                    }
-                    ConditionalClosePublication::Closed(publication) => value!(publication),
-                }
+                value!(self.close_if_idle_for_resume(generation, IdleClose::Default)?)
             }
-            "try_close_if_idle" => {
+            "close_if_idle_for_resume" | "try_close_if_idle" => {
                 // `[generation, spare]` decides what the provider leaves
                 // running, as `close` does. A daemon that sends only the
-                // generation stops everything, as before; a helper from
-                // before this refuses the second argument, closing nothing.
+                // generation keeps the original disposal policy.
                 let (generation, detached) = match request.args.as_array().map(Vec::as_slice) {
                     Some([generation]) => (generation.as_u64(), None),
                     #[cfg(target_os = "macos")]
@@ -4389,8 +4407,16 @@ impl Server {
                     _ => (None, None),
                 };
                 let generation = generation
-                    .ok_or("try_close_if_idle takes a generation and an optional spare")?;
-                value!(self.try_close_if_idle(generation, detached)?)
+                    .ok_or("Conditional close takes a generation and an optional spare")?;
+                if request.method == "close_if_idle_for_resume" {
+                    let mode = IdleClose::AccountSwitch(
+                        detached.ok_or("Account switching requires a detached work decision")?,
+                    );
+                    value!(self.close_if_idle_for_resume(generation, mode)?)
+                } else {
+                    let mode = detached.map_or(IdleClose::Default, IdleClose::Capacity);
+                    value!(self.try_close_if_idle(generation, mode)?)
+                }
             }
             "close" => {
                 // `[true]` leaves what the provider leaves running when it
@@ -4507,19 +4533,37 @@ impl Server {
         }
         Ok(())
     }
-    /// `detached` decides what the provider leaves running, as `close`
-    /// does; without one, everything it started stops.
+    fn close_if_idle_for_resume(
+        &mut self,
+        generation: u64,
+        mode: IdleClose,
+    ) -> Result<Box<ClosePublication>, String> {
+        match self.try_close_if_idle(generation, mode)? {
+            ConditionalClosePublication::Changed => {
+                Err("Provider state changed before conditional idle close".into())
+            }
+            ConditionalClosePublication::Closed(publication) => Ok(publication),
+        }
+    }
+
     fn try_close_if_idle(
         &mut self,
         generation: u64,
-        detached: Option<DetachedWork>,
+        mode: IdleClose,
     ) -> Result<ConditionalClosePublication, String> {
+        let detached = mode.detached_work();
         #[cfg(target_os = "macos")]
         self.ensure_close_scope(detached.unwrap_or(DetachedWork::Stop))?;
         if self.closed_snapshot.is_none() {
-            let closed = match detached {
-                Some(detached) => self.actor.try_stop_if_idle(generation, detached)?,
-                None => self.actor.try_close_if_idle(generation)?,
+            let closed = match mode {
+                IdleClose::Default => self.actor.try_close_if_idle(generation)?,
+                IdleClose::Capacity(detached) => {
+                    self.actor.try_stop_if_idle(generation, detached)?
+                }
+                IdleClose::AccountSwitch(detached) => {
+                    self.actor.close_if_idle_for_resume(generation, detached)?;
+                    true
+                }
             };
             if !closed {
                 return Ok(ConditionalClosePublication::Changed);

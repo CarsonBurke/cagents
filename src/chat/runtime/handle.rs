@@ -547,12 +547,14 @@ impl Handle {
             Owner::Remote(remote) => remote.submit(Some(run), command),
         }
     }
-    pub fn close_if_idle_for_resume(&self, generation: u64) -> Result<(), String> {
+    pub fn close_if_idle_for_resume(
+        &self,
+        generation: u64,
+        detached: crate::daemon::owned_children::DetachedWork,
+    ) -> Result<(), String> {
         match &self.0 {
-            Owner::Local(local) => local.close_if_idle_for_resume(generation),
-            Owner::Remote(remote) => {
-                remote.close_method("close_if_idle", serde_json::json!([generation]))
-            }
+            Owner::Local(local) => local.close_if_idle_for_resume(generation, detached),
+            Owner::Remote(remote) => remote.close_if_idle_for_resume(generation, detached),
         }
     }
     pub fn check_update_readiness(&self) -> Result<UpdateReadiness, String> {

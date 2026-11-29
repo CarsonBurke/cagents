@@ -4630,9 +4630,10 @@ fn recover_account(
         reservation = Some(held);
         // The actor checks this generation after every previously admitted
         // command. A UI snapshot alone cannot prove a timed-out turn is idle.
+        let detached = super::agent_execution::detached_work_on_close(host, source.id);
         original
             .handle
-            .close_if_idle_for_resume(generation)
+            .close_if_idle_for_resume(generation, detached)
             .map_err(unavailable)?;
         // Publish what the conversation wrote between staging and its close.
         // A failed publication leaves the source's exact close and its

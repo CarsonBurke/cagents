@@ -12,6 +12,35 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 const MODE: &str = "CAGENTS_CLAUDE_HOLDER_TEST";
 
+#[cfg(target_os = "linux")]
+struct DetachedFixtureWork(crate::daemon::PinnedProcess);
+
+#[cfg(target_os = "linux")]
+impl DetachedFixtureWork {
+    fn pin(root: &Path) -> Self {
+        let pid: u32 = fs::read_to_string(root.join("detached-work-pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(unsafe { libc::getsid(pid as i32) }, pid as i32);
+        Self(crate::daemon::PinnedProcess::open(pid).unwrap())
+    }
+
+    fn assert_running(&self) {
+        assert!(
+            !self.0.exited().unwrap(),
+            "provider's detached work was stopped"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DetachedFixtureWork {
+    fn drop(&mut self) {
+        let _ = self.0.signal(libc::SIGKILL);
+    }
+}
+
 pub(super) fn retained_helper_executable() -> std::path::PathBuf {
     let executable = std::path::PathBuf::from(
         std::env::var_os("CAGENTS_TEST_RETAINED_ACTOR_HELPER")
@@ -565,6 +594,10 @@ fn retained_turn_final_action(action: &str) {
     }
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
     install_provider(&root.join("bin/claude"));
+    #[cfg(target_os = "linux")]
+    if action == "handoff" {
+        fs::write(root.join("leave-detached-work"), "").unwrap();
+    }
     // Only this lease-rotation fixture opts into the third-frame barrier.
     fs::write(root.join("lease-third-frame-gate"), b"hold").unwrap();
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
@@ -1082,6 +1115,8 @@ fn retained_turn_final_action(action: &str) {
         )
         .unwrap();
     } else if action == "handoff" {
+        #[cfg(target_os = "linux")]
+        let detached = DetachedFixtureWork::pin(&root);
         process_inner(
             &successor,
             0,
@@ -1118,6 +1153,8 @@ fn retained_turn_final_action(action: &str) {
         else {
             panic!("expected exact terminal handoff");
         };
+        #[cfg(target_os = "linux")]
+        detached.assert_running();
         assert_eq!(snapshot.session_id, expected_retirement.launch.session_id);
         assert_eq!(
             session.launch,
@@ -1587,6 +1624,12 @@ for line in sys.stdin:
         send({'type':'control_response','response':{'subtype':'success','request_id':frame['request_id'],'response':{}}})
     elif frame.get('type')=='user':
         with (root/'prompts').open('a') as log: log.write('prompt\n')
+        if (root/'leave-detached-work').exists():
+            import subprocess
+            (root/'leave-detached-work').unlink()
+            work=subprocess.Popen(['/bin/sleep','90'],start_new_session=True,
+                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            (root/'detached-work-pid').write_text(str(work.pid))
         if (root/'leave-survivor').exists():
             import subprocess
             survivor=subprocess.Popen(['/bin/sleep','120'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL)
@@ -5321,6 +5364,7 @@ fn resume_exited_claude(late_switch: bool) {
     .unwrap();
     let original_home = root.join("home/.claude");
     if late_switch {
+        fs::write(root.join("leave-detached-work"), "").unwrap();
         launch.launch.recipe.environment.extend([
             (crate::account::routing::AUTOMATIC_MARKER.into(), "1".into()),
             (
@@ -5372,6 +5416,7 @@ fn resume_exited_claude(late_switch: bool) {
     .unwrap();
 
     let original_sends = if late_switch {
+        let detached = DetachedFixtureWork::pin(&root);
         let alternate_home = root.join("home/alternate-claude");
         fs::create_dir(&alternate_home).unwrap();
         let mut replacement = card.clone();
@@ -5415,6 +5460,7 @@ fn resume_exited_claude(late_switch: bool) {
             crate::terminal_ipc::ProtocolErrorCode::AccountSwitchSourceClosed,
             "{refusal:?}"
         );
+        detached.assert_running();
         assert!(!host.lock().unwrap().chats.contains_key(&replacement.id));
         let path = crate::agent::claude_transcript(
             &original_home,
