@@ -1727,9 +1727,6 @@ mod tests {
             protocol: PROTOCOL_VERSION,
             ..client
         };
-        let encode = |protocol, message: &ServerMessage| {
-            encoding_for(protocol, || postcard::to_allocvec(message)).unwrap()
-        };
         for provider in Provider::ALL {
             let known = !matches!(provider, Provider::Antigravity | Provider::Muse);
             let activity = Some(Activity {
@@ -1755,18 +1752,22 @@ mod tests {
             };
             assert!(client.admits_message(&listed), "{provider:?}");
             assert!(current.admits_message(&listed), "{provider:?}");
-            let read = |bytes: Vec<u8>| match postcard::from_bytes(&bytes).unwrap() {
-                ServerMessage::Response {
-                    response: ServerResponse::Listed { mut terminals },
-                } => terminals.remove(0).agent_activity,
-                other => panic!("{other:?}"),
+            let read_activity = |protocol| {
+                let bytes = encoding_for(protocol, || postcard::to_allocvec(&listed)).unwrap();
+                let message = decoding_from(protocol, || postcard::from_bytes(&bytes)).unwrap();
+                match message {
+                    ServerMessage::Response {
+                        response: ServerResponse::Listed { mut terminals },
+                    } => terminals.remove(0).agent_activity,
+                    other => panic!("{other:?}"),
+                }
             };
             assert_eq!(
-                read(encode(client.protocol, &listed)),
+                read_activity(client.protocol),
                 activity.filter(|_| known),
                 "{provider:?}"
             );
-            assert_eq!(read(encode(PROTOCOL_VERSION, &listed)), activity);
+            assert_eq!(read_activity(PROTOCOL_VERSION), activity);
             // Nothing stands in for a chat's provider.
             let capacity = ServerMessage::Response {
                 response: ServerResponse::ChatCapacity {
