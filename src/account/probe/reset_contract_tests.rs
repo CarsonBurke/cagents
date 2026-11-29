@@ -103,13 +103,17 @@ for line in sys.stdin:
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(marker.is_file(), "fake Claude HTTP server did not start");
+        // The private Claude home is an explicit system selection even
+        // when the test runs inside a hosted conversation.
+        let claude_home = root.join("home/.claude");
         let output = StdCommand::new(std::env::current_exe().unwrap())
             .args(["--exact","account::probe::reset_contract_tests::reads_consumes_refreshes_and_reuses_keys_against_fake_providers","--nocapture"])
             .env(CHILD, root).env("HOME",root.join("home"))
             .env("XDG_DATA_HOME",root.join("data")).env("XDG_CONFIG_HOME",root.join("config"))
             .env("XDG_CACHE_HOME",root.join("cache")).env("XDG_STATE_HOME",root.join("state"))
             .env("SHELL","/bin/sh").env("PATH",format!("{}:/usr/bin:/bin",bin.display()))
-            .env("CLAUDE_CONFIG_DIR",root.join("home/.claude")).env("CODEX_HOME",root.join("home/.codex"))
+            .env("CLAUDE_CONFIG_DIR", &claude_home).env("CODEX_HOME",root.join("home/.codex"))
+            .env(super::super::SYSTEM_HOME_MARKER, format!("CLAUDE_CONFIG_DIR={}", claude_home.display()))
             .env("CAGENTS_USAGE_RESETS_FIXTURE_ROOT",root)
             .output().unwrap();
         assert!(
@@ -498,6 +502,7 @@ for line in sys.stdin:
         expires_at: None,
         usable: true,
         unused_limit_hold: None,
+        claude_usage: None,
     });
     previous.resets.push(super::super::UsageReset {
         id: "held-for-unused-limits".into(),
