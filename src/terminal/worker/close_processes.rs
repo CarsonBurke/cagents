@@ -12,8 +12,13 @@ use std::{
 
 use crate::pinned_process::PinnedProcess;
 
-const MAX_CENSUS_PASSES: usize = 16;
+#[cfg(target_os = "linux")]
+use std::{io::Read, os::fd::AsRawFd, os::unix::fs::DirEntryExt};
+
+const MAX_FAMILY_PASSES: usize = 16;
 const MAX_PROCESSES: usize = 65_536;
+const CENSUS_UNSTABLE: &str =
+    "Terminal process family did not stabilize within the close inspection";
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -187,7 +192,10 @@ impl FrozenFamily {
             root.pidfd.try_clone().map_err(|error| error.to_string())?,
             deadline,
         )?;
-        for _ in 0..MAX_CENSUS_PASSES {
+        #[cfg(target_os = "linux")]
+        let mut census_backoff = Duration::from_millis(2);
+        let mut changing_family_passes = 0;
+        loop {
             check_deadline(deadline)?;
             let census = read_census(deadline)?;
             let owned = process_family(
@@ -237,16 +245,34 @@ impl FrozenFamily {
                 settled = false;
             }
             if !settled {
+                changing_family_passes += 1;
+                if changing_family_passes == MAX_FAMILY_PASSES {
+                    return Err(CENSUS_UNSTABLE.into());
+                }
                 continue;
             }
             // Establish the fixed point only after a complete census with
             // every discovered member already stopped or exited.
             #[cfg(target_os = "linux")]
-            if !census.confirms(root.process.session, deadline, |current| {
-                // The session check alone cannot classify detached descendants.
-                process_family(&root.process, current, &family.targets, this_daemon()).len()
-                    == family.targets.len()
-            })? {
+            if !census.confirms(
+                LinuxCensusScope::Family(&root.process),
+                deadline,
+                |current| {
+                    // The session check alone cannot classify detached descendants.
+                    process_family(&root.process, current, &family.targets, this_daemon()).len()
+                        == family.targets.len()
+                },
+            )? {
+                // A burst of unrelated forks can span several fast roster
+                // walks. Retry within the deadline without using up the
+                // separate limit on a continually changing terminal family.
+                std::thread::sleep(
+                    census_backoff.min(deadline.saturating_duration_since(Instant::now())),
+                );
+                if Instant::now() >= deadline {
+                    return Err(CENSUS_UNSTABLE.into());
+                }
+                census_backoff = (census_backoff * 2).min(Duration::from_millis(24));
                 continue;
             }
             for target in &mut family.targets {
@@ -262,7 +288,6 @@ impl FrozenFamily {
             }
             return Ok(family);
         }
-        Err("Terminal process family did not stabilize within the close inspection".into())
     }
 
     fn freeze(
@@ -606,22 +631,42 @@ struct ProcessCensus {
 impl ProcessCensus {
     fn confirms(
         &self,
-        session: libc::pid_t,
+        scope: LinuxCensusScope<'_>,
         deadline: Instant,
         accept_changes: impl FnOnce(&[CloseProcess]) -> bool,
     ) -> Result<bool, String> {
-        // A row that vanished before classification could have forked a
-        // successor after enumeration. It cannot establish absence.
-        if self.processes.len() != self.roster.pids.len() {
-            return Ok(false);
-        }
-        let current = LinuxProcessRoster::read(deadline)?;
+        let current = if self.processes.len() == self.roster.entries.len() {
+            LinuxProcessRoster::read(deadline, linux_fork_count())?
+        } else {
+            let mut rows = self.processes.iter().peekable();
+            for entry in &self.roster.entries {
+                if rows.next_if(|row| row.pid == entry.pid).is_some() {
+                    continue;
+                }
+                check_deadline(deadline)?;
+                // SAFETY: the PID came from a numeric /proc directory;
+                // signal 0 checks existence without delivering a signal.
+                let status = unsafe { libc::kill(entry.pid, 0) };
+                if status == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                    // A procfs visibility change can hide a live process.
+                    return Err("A live process disappeared from the terminal census".into());
+                }
+            }
+            // A vanished, unclassified PID could have left a successor.
+            // Start a fresh enumeration after observing its disappearance.
+            // With no new forks during that walk, another handoff cannot
+            // hide a surviving successor behind the /proc cursor.
+            let Some(current) = LinuxProcessRoster::read_without_forks(deadline)? else {
+                return Ok(false);
+            };
+            current
+        };
         self.roster.confirms(
             &current,
-            session,
+            scope,
             &self.processes,
             deadline,
-            read_process,
+            LinuxProcessEntry::read_at,
             accept_changes,
         )
     }
@@ -640,6 +685,8 @@ fn census(deadline: Instant) -> Result<ProcessCensus, String> {
         return Err("injected terminal process census failure".into());
     }
     check_deadline(deadline)?;
+    #[cfg(target_os = "linux")]
+    let read_process = LinuxProcessEntry::read_at;
     census_with(deadline, read_process)
 }
 
@@ -688,7 +735,7 @@ pub(super) fn session_status(
         }
     }
     #[cfg(target_os = "linux")]
-    if !census.confirms(session, deadline, |_| true)? {
+    if !census.confirms(LinuxCensusScope::Session(session), deadline, |_| true)? {
         return Ok(SessionStatus::Changing);
     }
     check_deadline(deadline)?;
@@ -696,82 +743,206 @@ pub(super) fn session_status(
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinuxProcessEntry {
+    pid: libc::pid_t,
+    inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxProcessEntry {
+    fn read_at(self, started_before: Option<u64>) -> io::Result<CloseProcess> {
+        let process = read_process(self.pid)?;
+        // A process born before enumeration already occupied this PID.
+        // Verify the proc directory only when the clock cannot establish that.
+        if started_before.is_some_and(|before| process.start < before) {
+            return Ok(process);
+        }
+        self.read()
+    }
+
+    fn read(self) -> io::Result<CloseProcess> {
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+            .open(format!("/proc/{}", self.pid))?;
+        if directory.metadata()?.ino() != self.inode {
+            // A proc directory can be recreated, including after PID reuse.
+            // Its replacement cannot classify the enumerated PID.
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        let mut stat = Vec::new();
+        File::from(crate::descriptor::openat(
+            directory.as_raw_fd(),
+            c"stat",
+            libc::O_RDONLY | libc::O_CLOEXEC,
+            0,
+        )?)
+        .read_to_end(&mut stat)?;
+        parse_process(self.pid, &stat).ok_or_else(changed)
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct LinuxProcessRoster {
     started_before: Option<u64>,
-    pids: Vec<libc::pid_t>,
+    forks_before: Option<u64>,
+    entries: Vec<LinuxProcessEntry>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum LinuxCensusScope<'a> {
+    Session(libc::pid_t),
+    Family(&'a CloseProcess),
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxCensusScope<'_> {
+    fn session(self) -> libc::pid_t {
+        match self {
+            Self::Session(session) => session,
+            Self::Family(root) => root.session,
+        }
+    }
+
+    fn read_again(self, process: &CloseProcess) -> bool {
+        let session = self.session();
+        if process.session == session || process.pid == session {
+            return true;
+        }
+        // A process cannot join an existing foreign session. For the
+        // broader family scan, a younger outsider can still be a detached
+        // descendant and needs its current ancestry checked.
+        matches!(self, Self::Family(root) if process.start >= root.start)
+    }
+
+    fn outside(self, process: &CloseProcess, fork_free: bool) -> bool {
+        let session = self.session();
+        if process.pid == session || process.session == session {
+            return false;
+        }
+        // A foreign leader may have left the original session with setsid.
+        // A leader older than the root could never have been its job.
+        // Otherwise require a complete roster with no intervening fork
+        // through the stat reads, so the leader could not leave a successor
+        // behind the cursor before its foreign session was observed.
+        process.session != process.pid
+            || matches!(self, Self::Family(root) if process.start < root.start)
+            || fork_free
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxProcessRoster {
-    fn read(deadline: Instant) -> Result<Self, String> {
-        let started_before = crate::process::clock::start_ticks_now().ok();
-        let pids = linux_process_ids(deadline)?;
+    fn read(deadline: Instant, forks_before: Option<u64>) -> Result<Self, String> {
         Ok(Self {
-            started_before,
-            pids,
+            started_before: crate::process::clock::start_ticks_now().ok(),
+            forks_before,
+            entries: linux_process_entries(deadline)?,
         })
+    }
+
+    fn read_without_forks(deadline: Instant) -> Result<Option<Self>, String> {
+        let Some(mut before) = linux_fork_count() else {
+            return Ok(None);
+        };
+        // Retry only the directory walk. Reading every stat again would
+        // give unrelated short-lived processes another full scan to vanish.
+        for _ in 0..3 {
+            let roster = Self::read(deadline, Some(before))?;
+            let Some(after) = linux_fork_count() else {
+                return Ok(None);
+            };
+            if before == after {
+                return Ok(Some(roster));
+            }
+            before = after;
+        }
+        Ok(None)
+    }
+
+    fn entry(&self, pid: libc::pid_t) -> Option<&LinuxProcessEntry> {
+        self.entries
+            .binary_search_by_key(&pid, |entry| entry.pid)
+            .ok()
+            .map(|index| &self.entries[index])
     }
 
     fn confirms(
         &self,
         current: &Self,
-        session: libc::pid_t,
+        scope: LinuxCensusScope<'_>,
         processes: &[CloseProcess],
         deadline: Instant,
-        read_process: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+        mut read_process: impl FnMut(LinuxProcessEntry, Option<u64>) -> io::Result<CloseProcess>,
         accept_changes: impl FnOnce(&[CloseProcess]) -> bool,
     ) -> Result<bool, String> {
-        if self.pids == current.pids {
-            return Ok(true);
+        if self.entries == current.entries {
+            return Ok(self.entries.len() == processes.len());
         }
-        let (Some(before), Some(after)) = (self.started_before, current.started_before) else {
+        let (unchanged, changed): (Vec<_>, Vec<_>) = current
+            .entries
+            .iter()
+            .copied()
+            .partition(|entry| self.entry(entry.pid) == Some(entry));
+        let mut rows = linux_census_rows(&changed, deadline, |entry| {
+            read_process(entry, current.started_before)
+        })?;
+        // A new leader might have forked while it still belonged to the
+        // target session. The fence must reach its stat read. Close that
+        // window before rechecking identities already in the first roster.
+        let fork_free = current
+            .forks_before
+            .is_some_and(|before| linux_fork_count() == Some(before));
+        rows.extend(linux_census_rows(&unchanged, deadline, |entry| {
+            if let Ok(index) = processes.binary_search_by_key(&entry.pid, |row| row.pid)
+                && !scope.read_again(&processes[index])
+            {
+                return Ok(processes[index].clone());
+            }
+            read_process(entry, current.started_before)
+        })?);
+        if rows.len() != current.entries.len() {
             return Ok(false);
-        };
-        let rows = linux_census_rows(&current.pids, deadline, read_process)?;
-        Ok(rows.len() == current.pids.len()
-            && linux_census_changes_are_unrelated(session, (before, processes), (after, &rows))
-            && accept_changes(&rows))
+        }
+        rows.sort_unstable_by_key(|process| process.pid);
+        let session = scope.session();
+        let outside = |process: &CloseProcess| scope.outside(process, fork_free);
+        let mut previous = processes.iter().peekable();
+        for (process, entry) in rows.iter().zip(&current.entries) {
+            while let Some(departed) = previous.next_if(|other| other.pid < process.pid) {
+                if !outside(departed) {
+                    return Ok(false);
+                }
+            }
+            if let Some(other) = previous.next_if(|other| other.pid == process.pid) {
+                let touches_session = other.session == session || process.session == session;
+                if self.entry(process.pid) != Some(entry)
+                    || other.start != process.start
+                    || (touches_session && !same_identity(other, process))
+                {
+                    return Ok(false);
+                }
+            } else if self.entry(process.pid).is_some() || !outside(process) {
+                // A previously unreadable PID must stay absent. Even if it
+                // can now be read, its original identity is still unknown.
+                return Ok(false);
+            }
+        }
+        Ok(previous.all(outside) && accept_changes(&rows))
     }
 }
 
-/// Compare the rows in PID order. A process born before its enumeration was
-/// already the occupant of that PID, even if its stat was read much later.
-/// A process outside the target session could have left it with `setsid`, in
-/// which case it would be its own session leader. Only a non-leader with a
-/// different session can account for a changed entry as an unrelated job.
 #[cfg(target_os = "linux")]
-fn linux_census_changes_are_unrelated(
-    session: libc::pid_t,
-    (before, previous): (u64, &[CloseProcess]),
-    (after, current): (u64, &[CloseProcess]),
-) -> bool {
-    let outside = |process: &CloseProcess, bound| {
-        process.start < bound
-            && process.pid != session
-            && process.session != session
-            && process.session != process.pid
-    };
-    let mut previous = previous.iter().peekable();
-    for process in current {
-        while let Some(departed) = previous.next_if(|other| other.pid < process.pid) {
-            if !outside(departed, before) {
-                return false;
-            }
-        }
-        if let Some(other) = previous.next_if(|other| other.pid == process.pid) {
-            let touches_session = other.session == session || process.session == session;
-            if other.start >= before
-                || other.start != process.start
-                || (touches_session && !same_identity(other, process))
-            {
-                return false;
-            }
-        } else if !outside(process, after) {
-            return false;
-        }
-    }
-    previous.all(|other| outside(other, before))
+fn linux_fork_count() -> Option<u64> {
+    fs::read_to_string("/proc/stat")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("processes "))?
+        .parse()
+        .ok()
 }
 
 fn census_identity_changed(error: &io::Error) -> bool {
@@ -865,8 +1036,8 @@ fn daemon_subtree(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_process_ids(deadline: Instant) -> Result<Vec<libc::pid_t>, String> {
-    let mut pids = Vec::new();
+fn linux_process_entries(deadline: Instant) -> Result<Vec<LinuxProcessEntry>, String> {
+    let mut entries = Vec::new();
     for entry in fs::read_dir("/proc").map_err(|error| error.to_string())? {
         check_deadline(deadline)?;
         let entry = entry.map_err(|error| error.to_string())?;
@@ -877,35 +1048,42 @@ fn linux_process_ids(deadline: Instant) -> Result<Vec<libc::pid_t>, String> {
         else {
             continue;
         };
-        pids.push(pid);
-        if pids.len() >= MAX_PROCESSES {
+        entries.push(LinuxProcessEntry {
+            pid,
+            inode: entry.ino(),
+        });
+        if entries.len() >= MAX_PROCESSES {
             return Err("Process census exceeded its safety bound".into());
         }
     }
-    pids.sort_unstable();
-    Ok(pids)
+    entries.sort_unstable_by_key(|entry| entry.pid);
+    Ok(entries)
 }
 
 #[cfg(target_os = "linux")]
 fn census_with(
     deadline: Instant,
-    read_process: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+    mut read_process: impl FnMut(LinuxProcessEntry, Option<u64>) -> io::Result<CloseProcess>,
 ) -> Result<ProcessCensus, String> {
-    let roster = LinuxProcessRoster::read(deadline)?;
-    let processes = linux_census_rows(&roster.pids, deadline, read_process)?;
+    let roster = LinuxProcessRoster::read(deadline, None)?;
+    let processes = linux_census_rows(&roster.entries, deadline, |entry| {
+        read_process(entry, roster.started_before)
+    })?;
     Ok(ProcessCensus { processes, roster })
 }
 
 #[cfg(target_os = "linux")]
 fn linux_census_rows(
-    pids: &[libc::pid_t],
+    entries: &[LinuxProcessEntry],
     deadline: Instant,
-    mut read_process: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+    mut read_process: impl FnMut(LinuxProcessEntry) -> io::Result<CloseProcess>,
 ) -> Result<Vec<CloseProcess>, String> {
-    let mut processes = Vec::with_capacity(pids.len());
-    for &pid in pids {
+    let mut processes = Vec::with_capacity(entries.len());
+    // Read the normally youngest (and most likely to exit) processes
+    // before walking the older ones. Keep rows in PID order for comparison.
+    for &entry in entries.iter().rev() {
         check_deadline(deadline)?;
-        match read_process(pid) {
+        match read_process(entry) {
             Ok(process) => processes.push(process),
             // A proc entry can disappear before open (ENOENT), or its task
             // can be reaped after open but before reading stat (ESRCH).
@@ -913,6 +1091,7 @@ fn linux_census_rows(
             Err(error) => return Err(format!("Cannot inspect terminal jobs: {error}")),
         }
     }
+    processes.reverse();
     Ok(processes)
 }
 
@@ -1031,27 +1210,84 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn test_roster(
+        started_before: u64,
+        pids: impl IntoIterator<Item = libc::pid_t>,
+    ) -> LinuxProcessRoster {
+        LinuxProcessRoster {
+            started_before: Some(started_before),
+            forks_before: None,
+            entries: pids
+                .into_iter()
+                .map(|pid| LinuxProcessEntry {
+                    pid,
+                    inode: pid as u64,
+                })
+                .collect(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn foreign_leaders_require_a_fork_fence_unless_older_than_the_terminal() {
+        let root = roster_row(10, 10, 100);
+        let older = roster_row(20, 20, 99);
+        let younger = roster_row(21, 21, 100);
+        let job = roster_row(22, 10, 101);
+        let family = LinuxCensusScope::Family(&root);
+        let session = LinuxCensusScope::Session(10);
+
+        assert!(family.outside(&older, false));
+        assert!(!session.outside(&older, false));
+        for scope in [family, session] {
+            assert!(!scope.outside(&younger, false));
+            assert!(scope.outside(&younger, true));
+            assert!(!scope.outside(&job, true));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn matching_roster(
         past: &[CloseProcess],
         later_pids: &[libc::pid_t],
-        read: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
+        mut read: impl FnMut(libc::pid_t) -> io::Result<CloseProcess>,
     ) -> Result<bool, String> {
-        let before = LinuxProcessRoster {
-            started_before: Some(100),
-            pids: past.iter().map(|row| row.pid).collect(),
-        };
-        let later = LinuxProcessRoster {
-            started_before: Some(200),
-            pids: later_pids.to_vec(),
-        };
+        let before = test_roster(100, past.iter().map(|row| row.pid));
+        let later = test_roster(200, later_pids.iter().copied());
         before.confirms(
             &later,
-            10,
+            LinuxCensusScope::Family(&roster_row(10, 10, 0)),
             past,
             Instant::now() + Duration::from_secs(2),
-            read,
+            |entry, _| read(entry.pid),
             |_| true,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fresh_roster_must_resolve_a_prior_gap_and_its_possible_successor() {
+        let before = test_roster(100, [19, 20]);
+        let previous = [roster_row(20, 2, 80)];
+        let check = |pids: &[libc::pid_t]| {
+            before
+                .confirms(
+                    &test_roster(200, pids.iter().copied()),
+                    LinuxCensusScope::Session(10),
+                    &previous,
+                    Instant::now() + Duration::from_secs(2),
+                    |entry, _| match entry.pid {
+                        19 => Ok(roster_row(19, 2, 123)),
+                        21 => Ok(roster_row(21, 10, 123)),
+                        _ => panic!("unchanged foreign PID should use its earlier row"),
+                    },
+                    |_| true,
+                )
+                .unwrap()
+        };
+        assert!(check(&[20]));
+        assert!(!check(&[19, 20]));
+        assert!(!check(&[20, 21]));
     }
 
     #[cfg(target_os = "linux")]
@@ -1061,10 +1297,16 @@ mod tests {
             state: b'Z',
             ..roster_row(11, 10, 32)
         };
-        let previous = [target.clone(), roster_row(20, 2, 80)];
-        let next = [target, roster_row(21, 2, 123)];
+        // A new outsider can be born in the same clock tick as enumeration.
+        let young_outsider = roster_row(19, 2, 100);
+        let previous = [
+            target.clone(),
+            young_outsider.clone(),
+            roster_row(20, 2, 80),
+        ];
+        let next = [target, young_outsider, roster_row(21, 2, 200)];
         assert!(
-            matching_roster(&previous, &[11, 21], |pid| {
+            matching_roster(&previous, &[11, 19, 21], |pid| {
                 Ok(next.iter().find(|row| row.pid == pid).unwrap().clone())
             })
             .unwrap()
@@ -1078,18 +1320,15 @@ mod tests {
         for ambiguous in [
             roster_row(21, 10, 123), // The original session gained a member.
             roster_row(21, 21, 123), // A new session leader may have left the target.
-            roster_row(21, 2, 200),  // The occupant may have replaced an enumerated PID.
         ] {
             assert!(!matching_roster(&prior, &[21], |_| Ok(ambiguous.clone())).unwrap());
         }
-        for uncertain_departure in [roster_row(20, 20, 80), roster_row(20, 2, 100)] {
-            assert!(
-                !matching_roster(&[uncertain_departure], &[21], |_| {
-                    Ok(roster_row(21, 2, 123))
-                })
-                .unwrap()
-            );
-        }
+        assert!(
+            !matching_roster(&[roster_row(20, 20, 80)], &[21], |_| {
+                Ok(roster_row(21, 2, 123))
+            })
+            .unwrap()
+        );
         for errno in [libc::ENOENT, libc::ESRCH] {
             assert!(
                 !matching_roster(&prior, &[21], |_| {
@@ -1128,6 +1367,27 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_census_does_not_read_a_different_proc_directory() {
+        let own_pid = this_daemon();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let entry = linux_process_entries(deadline)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.pid == own_pid)
+            .unwrap();
+        assert_eq!(entry.read().unwrap().pid, own_pid);
+        let replaced = LinuxProcessEntry {
+            inode: entry.inode + 1,
+            ..entry
+        };
+        assert_eq!(
+            replaced.read().unwrap_err().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+
     /// A pin of a process that is gone, which no signal reaches.
     fn reaped_pin() -> PinnedProcess {
         let mut child = std::process::Command::new("true").spawn().unwrap();
@@ -1141,15 +1401,17 @@ mod tests {
         let own_pid = std::process::id() as libc::pid_t;
         for errno in [libc::ENOENT, libc::ESRCH] {
             let mut injected = false;
-            let census = census_with(Instant::now() + Duration::from_secs(2), |pid| {
+            let mut read = |pid| {
                 if pid == own_pid {
                     injected = true;
                     Err(io::Error::from_raw_os_error(errno))
                 } else {
                     read_process(pid)
                 }
-            })
-            .unwrap();
+            };
+            #[cfg(target_os = "linux")]
+            let read = |entry: LinuxProcessEntry, _| read(entry.pid);
+            let census = census_with(Instant::now() + Duration::from_secs(2), read).unwrap();
             assert!(injected, "the census must inspect its own process");
             assert!(
                 census
@@ -1164,14 +1426,16 @@ mod tests {
     fn census_preserves_other_candidate_read_failures() {
         let own_pid = std::process::id() as libc::pid_t;
         for errno in [libc::EACCES, libc::EIO] {
-            let error = census_with(Instant::now() + Duration::from_secs(2), |pid| {
+            let read = |pid| {
                 if pid == own_pid {
                     Err(io::Error::from_raw_os_error(errno))
                 } else {
                     read_process(pid)
                 }
-            })
-            .unwrap_err();
+            };
+            #[cfg(target_os = "linux")]
+            let read = |entry: LinuxProcessEntry, _| read(entry.pid);
+            let error = census_with(Instant::now() + Duration::from_secs(2), read).unwrap_err();
             assert_eq!(
                 error,
                 format!(
@@ -1187,30 +1451,39 @@ mod tests {
     fn frozen_family_requires_a_stable_census_even_without_new_targets() {
         let child = isolated_child("exec sleep 60");
         let root = RootIdentity::capture(child.0.id() as libc::pid_t, None).unwrap();
-        // First model a PID that vanished before its stat read. Then model
-        // complete stat reads followed by a new PID in the directory.
-        for pids in [
-            vec![this_daemon(), root.process.pid],
-            vec![root.process.pid],
+        // First model a live PID hidden from procfs. Then model complete
+        // stat reads followed by an unclassified PID in the directory.
+        for (pids, expected_errors) in [
+            (
+                vec![this_daemon(), root.process.pid],
+                &["A live process disappeared from the terminal census"][..],
+            ),
+            (
+                vec![root.process.pid],
+                &[CENSUS_UNSTABLE, CLOSE_INSPECTION_EXPIRED],
+            ),
         ] {
             let mut passes = 0;
-            let result =
-                FrozenFamily::capture_with(&root, Instant::now() + Duration::from_secs(10), |_| {
-                    passes += 1;
-                    Ok(ProcessCensus {
-                        processes: vec![root.process.clone()],
-                        roster: LinuxProcessRoster {
-                            started_before: None,
-                            pids: pids.clone(),
-                        },
-                    })
-                });
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let result = FrozenFamily::capture_with(&root, deadline, |_| {
+                passes += 1;
+                Ok(ProcessCensus {
+                    processes: vec![root.process.clone()],
+                    roster: LinuxProcessRoster {
+                        started_before: None,
+                        forks_before: None,
+                        entries: pids
+                            .iter()
+                            .map(|&pid| LinuxProcessEntry { pid, inode: 0 })
+                            .collect(),
+                    },
+                })
+            });
             assert!(matches!(
                 result,
-                Err(error)
-                    if error == "Terminal process family did not stabilize within the close inspection"
+                Err(error) if expected_errors.contains(&error.as_str())
             ));
-            assert_eq!(passes, MAX_CENSUS_PASSES);
+            assert!(passes > 0);
             wait_child_state(&child, libc::WCONTINUED | libc::WNOHANG);
         }
     }
