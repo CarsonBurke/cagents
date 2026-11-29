@@ -779,8 +779,7 @@ fn the_first_prompt_rechecks_effort_that_the_destination_initially_omitted() {
                 attachments: Vec::new(),
                 mode: PromptMode::Send,
             })
-            .err()
-            .expect("the provider has yet to confirm the requested effort");
+            .expect_err("the provider has yet to confirm the requested effort");
         assert!(error.contains("did not confirm reasoning level"), "{error}");
 
         options[1]["currentValue"] = json!("high");
