@@ -1103,9 +1103,9 @@ exec /usr/bin/git "$@"
         result = self.release("cut", "--commit", macos, "--macos-host", "mac", stdin="y\n")
         self.assertIn("does not match its checksums", result.stderr)
         self.assertEqual(json.loads((bundle / "release-metadata.json").read_text()), metadata)
-        # Actions builds no macOS release, so it is not silently left out.
+        # Actions uses its own macOS runner.
         refused = self.release("cut", "--actions", "--macos-host", "mac")
-        self.assertIn("builds no macOS release", refused.stderr)
+        self.assertIn("GitHub Actions builds macOS on its runner", refused.stderr)
 
     def test_dry_run_checks_both_platforms_without_touching_tags_or_an_existing_cut(self):
         self.tool(self.repo / "scripts/package-macos", PACKAGE_MACOS)
@@ -1408,6 +1408,41 @@ printf '%s\n' '{pinned / "zig"}'
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("published already", result.stdout)
         self.assertIn("land-pr 77 -R CarsonBurke/cagents", self.log("calls.log"))
+
+    def test_actions_release_refuses_a_new_version_from_before_the_combined_workflow(self):
+        self.set_version("0.2.5")
+        before = self.commit("chore(release): start 0.2.5")
+        self.git("push", "-q", "origin", "main")
+        refused = self.release("cut", "--actions", "--commit", before)
+        self.assertIn("predates the combined desktop Release workflow", refused.stderr)
+        self.assertEqual(self.git("tag", "--list", "v0.2.5"), "")
+
+        self.git("tag", "-a", "v0.2.5", "-m", "old source", before)
+        (self.root / "release-draft").write_text("null\n")
+        refused = self.release("publish", "0.2.5", "--actions", "--yes")
+        self.assertIn("predates the combined desktop Release workflow", refused.stderr)
+        self.assertEqual(self.git("tag", "--list", "v0.2.5", cwd=self.origin), "")
+
+        self.git("push", "-q", "origin", "v0.2.5")
+        (self.root / "release-draft").write_text("true\n")
+        refused = self.release("publish", "0.2.5", "--actions", "--yes")
+        self.assertIn("predates the combined desktop Release workflow", refused.stderr)
+        self.assertFalse(any(line.startswith("publish-release") for line in self.log("calls.log")))
+        self.assertFalse(any(line.startswith("run list") for line in self.log("gh.log")))
+        self.git("push", "-q", "origin", ":refs/tags/v0.2.5")
+
+        workflow = self.repo / ".github/workflows/release.yml"
+        workflow.parent.mkdir(parents=True)
+        shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
+        complete = self.commit("feat(release): build both desktop packages")
+        self.git("push", "-q", "origin", "main")
+        self.verdict(complete)
+        result = self.release("cut", "--actions", "--commit", complete)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.5^{commit}"), complete)
+        result = self.release("publish", "0.2.5", "--actions", "--yes")
+        self.assertIn("no rehearsal of v0.2.5's draft has passed", result.stderr)
+        self.assertTrue(any(line.startswith("run list") for line in self.log("gh.log")))
 
     def drafted(self, *, bundled_editor=False):
         """Tags a commit of trust generation 2 for Actions, pushes the tag as
