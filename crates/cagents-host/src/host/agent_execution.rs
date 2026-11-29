@@ -1628,7 +1628,7 @@ struct WorkState {
 pub(super) struct ChatWork(Arc<Mutex<WorkState>>);
 
 impl ChatWork {
-    fn is_idle(&self) -> bool {
+    pub(super) fn is_idle(&self) -> bool {
         let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         // A close may beat the dispatcher's receipt. Until the attempt
         // reports a refusal, the actor might already have taken the work.

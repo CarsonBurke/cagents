@@ -156,7 +156,7 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
         )
     };
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));
-    assert!(host.lock().unwrap().idle_adoptions.contains_key(&chat));
+    assert!(host.lock().unwrap().idle_adoptions[&chat].is_idle());
 
     {
         let mut state = host.lock().unwrap();
@@ -164,7 +164,7 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
         state.execution_registry = None;
     }
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));
-    assert!(host.lock().unwrap().idle_adoptions.contains_key(&chat));
+    assert!(host.lock().unwrap().idle_adoptions[&chat].is_idle());
     handle.close().unwrap();
 }
 
