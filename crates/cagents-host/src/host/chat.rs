@@ -3736,7 +3736,11 @@ fn start_publishing(
                 &aliases,
                 None,
                 None,
-                retained_actor::Publication::Install,
+                if upgrade_restart.is_some() {
+                    retained_actor::Publication::UpgradeRestart
+                } else {
+                    retained_actor::Publication::Install
+                },
             )
             .map_err(setup_error)?;
         }
@@ -3781,9 +3785,10 @@ fn start_publishing(
         let proof = state.proof().clone();
         drop(state);
         let expected_saved = if remote
-            && source.is_none()
-            && requested_source.terminal.is_none()
-            && !requested_source.native_continuity.retains_provider()
+            && (upgrade_restart.is_some()
+                || (source.is_none()
+                    && requested_source.terminal.is_none()
+                    && !requested_source.native_continuity.retains_provider()))
         {
             requested_source.launch.session_id.as_deref()
         } else {
@@ -3915,6 +3920,7 @@ fn start_publishing(
                         .clone()
                         .expect("retained startup has its execution context"),
                     admission: admission.take(),
+                    upgrade_restart: upgrade_restart.is_some(),
                 })));
             }
             if let Some(context) = &execution {
@@ -4925,6 +4931,7 @@ pub(super) struct RetainedStart {
     instance: uuid::Uuid,
     context: Arc<chat::protocol::ExecutionContext>,
     admission: Option<capacity::Reservation>,
+    upgrade_restart: bool,
 }
 
 impl RetainedStart {
@@ -5020,11 +5027,13 @@ impl RetainedStart {
         confirmation: Result<T, String>,
     ) -> Result<T, ProtocolError> {
         let message = match confirmation {
-            Ok(confirmed) => {
+            Err(message) if !self.upgrade_restart => message,
+            result => {
+                // Restore owns cleanup of a rejected replacement. The exact
+                // hosted attachment owns the helper once this guard is gone.
                 retained_actor::forget_startup(host, &self.source, &self.context);
-                return Ok(confirmed);
+                return result.map_err(retryable_unavailable);
             }
-            Err(message) => message,
         };
         let id = self.source.id;
         #[cfg(test)]
@@ -7342,6 +7351,7 @@ pub(super) fn restore_upgrade_with_queue_budget(
 pub(super) fn stop_failed_upgrade_restore(
     host: &SharedHost,
     saved: &crate::upgrade::handoff::Chat,
+    preserve_notices: bool,
 ) -> Result<(), String> {
     let id = saved.source.id;
     let (handle, terminal, session) = {
@@ -7388,6 +7398,17 @@ pub(super) fn stop_failed_upgrade_restore(
         if !handle.is_completed() {
             return Err("The failed restart's provider teardown did not complete".into());
         }
+        if handle.actor_identity().is_some() {
+            // The previous agent binding still belongs to the checkpoint.
+            retained_actor::finish_failed_upgrade_restart(host, handle, &session)?;
+            super::agent_execution::registry(host)?
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retire_agent_process_authority(
+                    &crate::agent_execution::HostedSession::Chat(session.clone()),
+                    true,
+                )?;
+        }
     }
     let require_current = |state: &HostState| -> Result<(), String> {
         // A start that failed before publishing its record has nothing here,
@@ -7432,7 +7453,7 @@ pub(super) fn stop_failed_upgrade_restore(
         let record = state.remove_chat(id);
         if record.is_some() {
             state.inventory_changed();
-            if let Some(notifications) = &state.notifications {
+            if !preserve_notices && let Some(notifications) = &state.notifications {
                 notifications.retire(id);
             }
         }

@@ -1841,6 +1841,7 @@ fn enroll_pending_for_start(
 #[derive(Clone, Copy)]
 pub(super) enum Publication<'a> {
     Install,
+    UpgradeRestart,
     Console(&'a crate::host::model::console_relaunch::ConsoleRelaunch),
     Close,
 }
@@ -1954,6 +1955,9 @@ pub(super) fn publish_authenticated_source_for_start(
         let adopted = {
             let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             match publication {
+                // The checkpoint owns agent lineage. Bind it only once the
+                // replacement confirms its thread and restore keeps the actor.
+                Publication::UpgradeRestart => false,
                 Publication::Console(intent) => registry
                     .adopt_authenticated_console_session(retained, &successor, intent)
                     .map_err(SetupError::Unavailable)?,
@@ -1962,8 +1966,7 @@ pub(super) fn publish_authenticated_source_for_start(
                     .map_err(SetupError::Unavailable)?,
             }
         };
-        // Promotion follows the exact helper ACK and Registry transaction and
-        // precedes any ordinary HOST input record becoming visible.
+        // Census promotion follows the exact helper ACK and precedes input.
         register_ownership(host, handle, &source).map_err(SetupError::Unavailable)?;
         // The agent's record, and possibly its pane, now name the registered
         // successor; watching windows learn it from the edge.
@@ -4001,6 +4004,25 @@ pub(in crate::host) fn finish_close(
     handle: &Handle,
     requested: &Session,
 ) -> Result<(), String> {
+    finish_close_inner(host, handle, requested, false)
+}
+
+/// A failed upgrade restart never acquired the saved agent's binding. Settle
+/// the replacement's own final journal under its authenticated source.
+pub(super) fn finish_failed_upgrade_restart(
+    host: &SharedHost,
+    handle: &Handle,
+    source: &Session,
+) -> Result<(), String> {
+    finish_close_inner(host, handle, source, true)
+}
+
+fn finish_close_inner(
+    host: &SharedHost,
+    handle: &Handle,
+    requested: &Session,
+    failed_upgrade_restart: bool,
+) -> Result<(), String> {
     let Some(identity) = handle.actor_identity() else {
         return Ok(());
     };
@@ -4019,7 +4041,9 @@ pub(in crate::host) fn finish_close(
     }
     let registry = super::super::agent_execution::registry(host)?;
     let mut execution_owner = None;
-    let source = {
+    let source = if failed_upgrade_restart {
+        requested.clone()
+    } else {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         match registry
             .agent_for_session(requested.id)?
@@ -4054,10 +4078,22 @@ pub(in crate::host) fn finish_close(
     // Shutdown may already have stopped the background broker, and the
     // provider can confirm its conversation while Close is in progress.
     // Flush that final identity before acknowledging outcomes or retirement.
-    persist_confirmed_identity(host, &target, &registry)?;
+    if !failed_upgrade_restart {
+        persist_confirmed_identity(host, &target, &registry)?;
+    }
+    let check_execution = |execution| {
+        if failed_upgrade_restart && execution {
+            Err(
+                "The failed upgrade restart has unexpected run outcomes; its evidence remains retained",
+            )
+        } else {
+            Ok(())
+        }
+    };
     let loss = handle.continuity_loss();
     if let Some(loss) = &loss {
         let execution = !loss.affected_runs.is_empty();
+        check_execution(execution)?;
         let owner = capture_execution_owner(
             &registry,
             handle,
@@ -4120,6 +4156,7 @@ pub(in crate::host) fn finish_close(
                 }
             };
             let execution = matches!(event, NativeActorEvent::Execution { .. });
+            check_execution(execution)?;
             let required = target.required_identity(execution, followed.as_deref());
             // The page was read before the identity it follows was refreshed.
             target.publish_required(host, &registry, required.as_deref(), &mut execution_owner)?;
@@ -4192,7 +4229,9 @@ pub(in crate::host) fn finish_close(
         }
     }
     // An outcome that followed a conversation since reset republished it.
-    persist_confirmed_identity(host, &target, &registry)?;
+    if !failed_upgrade_restart {
+        persist_confirmed_identity(host, &target, &registry)?;
+    }
     // A confirmed turn can be interrupted without ever adding an attention
     // outcome. Its marker must survive retirement even with an empty outbox.
     acknowledge_retained_turn(host, &target, None, deadline)?;
