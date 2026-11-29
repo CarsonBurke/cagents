@@ -261,6 +261,7 @@ pub enum Rejection {
 }
 
 /// Retained actors carry admission refusals as strings in their input receipts.
+const RUN_BUSY: &str = "The provider is no longer idle for the accepted run";
 const COURIER_BUSY: &str = "The conversation is no longer idle for courier delivery, or the person's queued message goes first";
 const COMPACT_UNSUPPORTED: &str = "This conversation does not support compaction";
 const COMPACTION_PENDING: &str = "A compaction request is still waiting for the provider";
@@ -273,6 +274,14 @@ pub enum IdleCompaction {
     /// without emitting an idle edge.
     Retry,
     Unsupported,
+}
+
+impl Rejection {
+    /// The actor declined an exact run at its prompt admission check, before
+    /// any provider write or possible effect.
+    pub fn run_busy(&self) -> bool {
+        matches!(self, Self::Refused(reason) if reason == RUN_BUSY)
+    }
 }
 
 impl From<Rejection> for String {
@@ -4275,7 +4284,7 @@ impl Actor {
                 if matches!(&command, Command::Prompt { .. })
                     && (!accepts_prompt(&state) || self.adapter.compaction_pending())
                 {
-                    let _ = refuse("The provider is no longer idle for the accepted run".into());
+                    let _ = refuse(RUN_BUSY.into());
                     continue;
                 }
             }

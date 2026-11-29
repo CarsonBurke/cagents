@@ -1043,6 +1043,27 @@ fn provider_launch_snapshot(
         "The exact provider could not confirm startup; its ownership was preserved and the prompt was not resent".into()))
 }
 
+/// A definitive busy refusal leaves the run queued with its original ID and
+/// position. Automation firings keep their own dispatch outcome.
+fn requeue_busy(registry: &SharedRegistry, accepted: &Accepted) -> Result<bool, String> {
+    if matches!(accepted.agent.origin, Origin::Automation { .. }) {
+        return Ok(false);
+    }
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .release_agent_dispatch(accepted.run.id)
+}
+
+/// If cached idle already covers the turn's end, its wake may have arrived
+/// before the queue entry became visible. A retained cache can also lag the
+/// actor's busy refusal, so cap retries while the two disagree.
+fn wake_if_idle_after_requeue(host: &SharedHost, handle: &chat::runtime::Handle) {
+    if handle.is_idle() {
+        mailbox::retry_queued_dispatch(host);
+    }
+}
+
 fn dispatch(
     host: &SharedHost,
     accepted: &Accepted,
@@ -1306,17 +1327,11 @@ fn dispatch(
     // that turn to end; an automation's run keeps its own refusal.
     if let Err((_, error)) = &ready
         && error == NOT_IDLE
-        && !matches!(accepted.agent.origin, Origin::Automation { .. })
         && claim.is_some_and(|claim| !claim.withdrawn)
-        && registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .release_agent_dispatch(accepted.run.id)
-            .map_err(before)?
+        && requeue_busy(&registry, accepted).map_err(before)?
     {
-        // The courier's next pass starts it. Waking it now could repeat this
-        // at once while the provider and its retained state disagree.
         drop(dispatch);
+        wake_if_idle_after_requeue(host, &handle);
         return Ok(());
     }
     ready?;
@@ -1371,6 +1386,8 @@ fn dispatch(
     }
     // Once command submission begins an absent acknowledgement is ambiguous.
     // Only the adapter's exact correlated result may declare success.
+    #[cfg(test)]
+    tests::before_dispatch_input();
     let run = accepted.run.id;
     let submission = if request
         .idempotency_key
@@ -1389,6 +1406,15 @@ fn dispatch(
             )
         })
     };
+    if submission
+        .as_ref()
+        .is_err_and(|rejection| rejection.run_busy())
+        && requeue_busy(&registry, accepted).map_err(before)?
+    {
+        drop(dispatch);
+        wake_if_idle_after_requeue(host, &handle);
+        return Ok(());
+    }
     submission.map_err(|rejection| match rejection {
         chat::runtime::Rejection::Refused(error) => before(error),
         chat::runtime::Rejection::Unacknowledged(error) => (State::Interrupted, error),
@@ -1590,6 +1616,20 @@ pub(super) fn status(
     let run = registry.standing_agent_run(id)?;
     Ok((agent, run))
 }
+
+/// A live parent turn can be working ahead of the standing run. Preserve
+/// a blocking interruption so an owner can still resolve it.
+fn agent_state(host: &SharedHost, agent: &Agent, recorded: State) -> State {
+    if !agent.closed
+        && recorded != State::Interrupted
+        && let Some(HostedSession::Chat(session)) = &agent.session
+        && let Some(state) = live_chat(host, session).and_then(|handle| handle.parent_activity())
+    {
+        return state;
+    }
+    recorded
+}
+
 fn now() -> u64 {
     chat::now_ms().unwrap_or(0)
 }
@@ -2453,19 +2493,20 @@ pub(super) fn process(
         Operation::List => {
             let origin = origin(host, &authority)?;
             let registry = registry(host)?;
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let summaries = registry
-                .agents(Some(&origin))?
-                .into_iter()
-                .map(|agent| {
-                    let run = registry.standing_agent_run(agent.id)?;
-                    Ok(Summary {
-                        agent,
-                        run: run.id,
-                        state: run.state,
+            let mut summaries = {
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                registry
+                    .agents(Some(&origin))?
+                    .into_iter()
+                    .map(|agent| {
+                        let (run, state) = registry.standing_agent_run_state(agent.id)?;
+                        Ok(Summary { agent, run, state })
                     })
-                })
-                .collect::<Result<_, String>>()?;
+                    .collect::<Result<Vec<_>, String>>()?
+            };
+            for summary in &mut summaries {
+                summary.state = agent_state(host, &summary.agent, summary.state);
+            }
             Ok(Reply::Listed(summaries))
         }
         Operation::Close(id) => close(host, &authority, id).map(Reply::Closed),

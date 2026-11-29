@@ -882,6 +882,37 @@ impl Handle {
             Owner::Remote(remote) => remote.owns_work(),
         }
     }
+    /// The parent turn's activity, sampled without hydrating a transcript.
+    /// A background child can keep working while the parent takes a prompt.
+    pub fn parent_activity(&self) -> Option<crate::agent_execution::State> {
+        use crate::agent_execution::State;
+        let (busy, waiting, exited) = match &self.0 {
+            Owner::Local(local) => {
+                let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                (
+                    state.busy,
+                    state.waiting || !state.requests.is_empty(),
+                    state.exited,
+                )
+            }
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                (
+                    state.busy,
+                    state.waiting || !state.requests.is_empty(),
+                    state.close.exited,
+                )
+            }
+        };
+        if exited {
+            None
+        } else if waiting {
+            Some(State::Waiting)
+        } else {
+            busy.then_some(State::Running)
+        }
+    }
+
     pub fn activity(&self) -> crate::agent::ActivityState {
         match &self.0 {
             Owner::Local(local) => local.activity(),

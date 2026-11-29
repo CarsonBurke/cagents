@@ -750,8 +750,8 @@ pub enum Operation {
 /// What became of a prompt accepted for an existing agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Start {
-    /// It went to the agent's provider now. `resumed` when the agent's
-    /// process had ended, so its conversation was reopened to take it.
+    /// Dispatch began immediately. `resumed` when the agent's process had
+    /// ended, so its conversation was reopened to take the prompt.
     Sent { resumed: bool },
     /// It waits, unsent, until the agent's current work ends: the named run,
     /// or a turn no run started, such as one a background task woke.
@@ -802,6 +802,8 @@ pub struct ConsoleView {
 pub struct Summary {
     pub agent: Agent,
     pub run: RunId,
+    /// The live parent turn's state while it works or waits. Otherwise this
+    /// is the standing run's state. A blocking interruption takes precedence.
     pub state: State,
 }
 
