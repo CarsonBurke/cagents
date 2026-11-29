@@ -39,7 +39,38 @@ if [ -n "$control" ]; then
     exit 0
 fi
 [ "$#" -gt 0 ] || { echo "ssh: the fixture device takes a command" >&2; exit 255; }
-require_fixture_home HOME "$device/home"
+
+require_fixture_path_in() {
+    require_fixture_home "$1" "$2"
+    case $fixture_home_resolved in
+        "$3"/*) ;;
+        *)
+            printf 'fixture-ssh: refusing %s=%s: outside this fixture\n' "$1" "$fixture_home_resolved" >&2
+            exit 1 ;;
+    esac
+}
+
+# Check the entire login before creating directories or running the command.
+require_fixture_path_in "device root" "$device" "$fixture/devices"
+device=$fixture_home_resolved
+require_fixture_path_in HOME "$device/home" "$device"
+home=$fixture_home_resolved
+require_fixture_path_in XDG_DATA_HOME "$device/data" "$device"
+data=$fixture_home_resolved
+require_fixture_path_in XDG_CONFIG_HOME "$device/config" "$device"
+config=$fixture_home_resolved
+require_fixture_path_in XDG_CACHE_HOME "$device/cache" "$device"
+cache=$fixture_home_resolved
+require_fixture_path_in XDG_STATE_HOME "$device/state" "$device"
+state=$fixture_home_resolved
+require_fixture_path_in CLAUDE_CONFIG_DIR "$home/.claude" "$home"
+claude=$fixture_home_resolved
+require_fixture_path_in CODEX_HOME "$home/.codex" "$home"
+codex=$fixture_home_resolved
+require_fixture_path_in XDG_RUNTIME_DIR "${XDG_RUNTIME_DIR:?}" "${fixture%/*}"
+session_runtime=$fixture_home_resolved
+require_fixture_path_in XDG_RUNTIME_DIR "$session_runtime/dev-$host" "$session_runtime"
+runtime=$fixture_home_resolved
 
 # The window or command that runs ssh has the matched cagents beside it.
 caller=$(readlink "/proc/$PPID/exe" 2>/dev/null || true)
@@ -50,8 +81,7 @@ if [ -z "$caller" ] || [ ! -x "$products/cagents" ]; then
 fi
 # Short, private and inside the task's runtime directory, which the
 # evidence tool's cleanup owns, as does the marker below.
-runtime=${XDG_RUNTIME_DIR:?}/dev-$host
-mkdir -p "$device/home" "$device/data" "$device/config" "$device/cache" "$device/state"
+mkdir -p "$home" "$data" "$config" "$cache" "$state"
 mkdir -p -m 700 "$runtime"
 chmod 700 "$runtime"
 
@@ -67,18 +97,18 @@ fi
 
 login() {
     exec env -i \
-        HOME="$device/home" \
+        HOME="$home" \
         USER="${USER:-fixture}" LOGNAME="${LOGNAME:-fixture}" \
         SHELL=/bin/sh \
         LANG="${LANG:-C.UTF-8}" \
         PATH="$products:$fixture/bin:/usr/local/bin:/usr/bin:/bin" \
-        XDG_DATA_HOME="$device/data" \
-        XDG_CONFIG_HOME="$device/config" \
-        XDG_CACHE_HOME="$device/cache" \
-        XDG_STATE_HOME="$device/state" \
+        XDG_DATA_HOME="$data" \
+        XDG_CONFIG_HOME="$config" \
+        XDG_CACHE_HOME="$cache" \
+        XDG_STATE_HOME="$state" \
         XDG_RUNTIME_DIR="$runtime" \
-        CLAUDE_CONFIG_DIR="$device/home/.claude" \
-        CODEX_HOME="$device/home/.codex" \
+        CLAUDE_CONFIG_DIR="$claude" \
+        CODEX_HOME="$codex" \
         CAGENTS_FIXTURE_DEVICE_OF="$fixture" \
         "$@"
 }

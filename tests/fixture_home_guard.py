@@ -487,6 +487,47 @@ class FixtureDevice(Home):
         self.assertIn("matched cagents", result.stderr)
         self.assertFalse((self.device / "data").exists())
 
+    def test_redirected_login_paths_are_refused_before_creating_device_state(self):
+        # A different fixture can be marked without belonging to this task.
+        (self.account / MARKER).touch(mode=0o600)
+        caller = self.matched_caller()
+        for variable, path in (
+            ("XDG_DATA_HOME", self.device / "data"),
+            ("XDG_CONFIG_HOME", self.device / "config"),
+            ("XDG_CACHE_HOME", self.device / "cache"),
+            ("XDG_STATE_HOME", self.device / "state"),
+            ("XDG_RUNTIME_DIR", self.home / "runtime/dev-fixture-device"),
+            ("CLAUDE_CONFIG_DIR", self.device / "home/.claude"),
+            ("CODEX_HOME", self.device / "home/.codex"),
+        ):
+            with self.subTest(variable=variable):
+                path.symlink_to(self.account, target_is_directory=True)
+                before = snapshot(self.base)
+                result = self.ssh_command("--", "fixture-device", "printf 'command ran'",
+                                          caller=caller)
+                self.assert_refusal(result, variable, self.account)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(snapshot(self.base), before)
+                path.unlink()
+
+    def test_device_uses_the_validated_path_with_a_trailing_newline(self):
+        data = self.device / "configured\n"
+        data.mkdir()
+        (self.device / "configured").symlink_to(self.account, target_is_directory=True)
+        (self.device / "data").symlink_to(data, target_is_directory=True)
+        result = self.ssh_command("--", "fixture-device", 'printf "%s." "$XDG_DATA_HOME"')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, f"{data}.")
+
+    def test_device_runtime_must_stay_under_the_session_runtime(self):
+        data = self.home / "data"
+        runtime = self.home / "runtime/dev-fixture-device"
+        runtime.symlink_to(data, target_is_directory=True)
+        before = snapshot(self.home)
+        result = self.ssh_command("--", "fixture-device", "true")
+        self.assert_refusal(result, "XDG_RUNTIME_DIR", data)
+        self.assertEqual(snapshot(self.home), before)
+
     def test_any_other_host_does_not_resolve(self):
         for host in ("build-host", "../devices/fixture-device", "user@fixture-device"):
             with self.subTest(host=host):
@@ -947,6 +988,31 @@ class StateWriterContracts(Home):
         self.assert_refusal(result, "CODEX_HOME", destination)
         self.assertEqual(snapshot(self.base), before)
 
+    def test_workspace_index_refuses_to_truncate_a_shared_inode(self):
+        self.marked()
+        index = Path(self.env["CODEX_HOME"]) / "session_index.jsonl"
+        os.link(self.account / "credentials.json", index)
+        script = ("import sys;sys.path.insert(0,sys.argv[1]);"
+                  "from fixture_workspace import codex;codex.write_index(sys.argv[2],[],1)")
+        before = snapshot(self.base)
+        result = self.run_command([sys.executable, "-I", "-B", "-c", script,
+                                   str(ROOT / "scripts"), self.env["CODEX_HOME"]])
+        self.assert_refusal(result, "CODEX_HOME", index)
+        self.assertEqual(snapshot(self.base), before)
+
+    def test_workspace_lock_batch_checks_for_shared_inodes_before_opening(self):
+        self.marked()
+        (self.home / "plan.json").write_text(json.dumps({"home": self.env["HOME"]}))
+        command = [str(ROOT / "scripts/fixture-workspace"), "hold-writer-locks", "--root", str(self.home),
+                   "--thread", "first", "--thread", "second"]
+        directory = Path(self.env["CODEX_HOME"]) / "thread-writer-locks"
+        directory.mkdir()
+        lock = directory / "second.lock"
+        os.link(self.account / "credentials.json", lock)
+        before = snapshot(self.base)
+        self.assert_refusal(self.run_command(command), "CODEX_HOME", lock)
+        self.assertEqual(snapshot(self.base), before)
+
 
 class ResolvedProviderWrites(Home):
     @contextmanager
@@ -1049,6 +1115,48 @@ class ResolvedProviderWrites(Home):
             self.assert_refusal(subprocess.CompletedProcess(command, agent.returncode, stdout, stderr),
                                 "FAKE_ACP_LOG", destination)
             self.assertEqual(snapshot(self.account), before)
+
+    def test_running_acp_refuses_to_append_to_a_shared_inode(self):
+        self.marked()
+        command = self.prepare_case(Case("fixture-acp.sh", "HOME", "acp", "agy"))
+        log = Path(self.env["FAKE_ACP_STATE"]) / "frames.log"
+        with self.running_acp(command) as (agent, session):
+            log.unlink()
+            os.link(self.account / "credentials.json", log)
+            before = snapshot(self.account)
+            request = json.dumps({"id": 2, "method": "session/close", "params": {"sessionId": session}}) + "\n"
+            stdout, stderr = agent.communicate(input=request, timeout=15)
+            self.assert_refusal(subprocess.CompletedProcess(command, agent.returncode, stdout, stderr),
+                                "FAKE_ACP_LOG", log)
+            self.assertEqual(snapshot(self.account), before)
+
+    def test_muse_login_checks_the_marker_after_the_sign_in_wait(self):
+        self.marked()
+        self.env["FAKE_ACP_SHAPE"] = "muse"
+        state = Path(self.env["FAKE_ACP_STATE"])
+        marker = self.account / "signed-out"
+        marker.write_text("keep this marker\n")
+        script = """\
+import runpy
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+fixture, state, other = sys.argv[1:]
+state = Path(state)
+def reconfigure_state(seconds):
+    state.rename(state.with_name("previous"))
+    state.symlink_to(other, target_is_directory=True)
+
+sys.argv = [fixture, "login"]
+with patch("time.sleep", reconfigure_state):
+    runpy.run_path(fixture, run_name="__main__")
+"""
+        before = snapshot(self.account)
+        result = self.run_command([sys.executable, "-I", "-B", "-c", script,
+                                   str(FIXTURES / "fake-acp-agent.py"), str(state), str(self.account)])
+        self.assert_refusal(result, "FAKE_ACP_STATE", marker)
+        self.assertEqual(snapshot(self.account), before)
 
 
 class NewWriterContracts(Home):
