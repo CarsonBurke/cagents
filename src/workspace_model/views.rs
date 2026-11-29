@@ -563,6 +563,19 @@ impl Change {
     }
 }
 
+/// A locally committed Close awaiting its shared workspace receipt.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingPaneClose {
+    pub registry: uuid::Uuid,
+    pub scope: Scope,
+    pub revision: u64,
+    pub operation: crate::model::OperationId,
+    pub change: Change,
+    /// The descriptor shown by the registry when it held an explicit fenced
+    /// terminal placement. Its worker could not be verified by the window.
+    pub placement: Option<Box<Pane>>,
+}
+
 impl View {
     /// Stable conversation identity: utilities never displace the first chat.
     pub fn primary_chat(&self) -> Option<CardId> {

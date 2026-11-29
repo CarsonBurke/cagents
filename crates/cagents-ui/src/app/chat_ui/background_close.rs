@@ -508,7 +508,7 @@ impl Cagents {
         let mut reopens = closing.reopens;
         reopens.sort_by_key(|card| *card != closing.card);
         // A closed pane its view fences never attaches, so a refused stop
-        // does not bring it back on what still runs: it goes by identity
+        // does not bring it back on what still runs: it goes
         // after any reopen of the conversation has gone back to that, taking
         // what the closed pane had not sent while it is still out of sight.
         // Without one, the refusal's notice stays to reopen it.
@@ -592,26 +592,6 @@ impl Cagents {
             tasks.push(self.take_away_returned_close(closing.card, &closing.session));
         }
         Task::batch(tasks)
-    }
-
-    /// Removes the closed pane `card` a shared view put back from the strip,
-    /// asking the daemon nothing. One its view fences leaves the view by
-    /// identity, as a fenced pane's close does.
-    fn remove_returned_pane(&mut self, card: CardId) -> Option<Task<Message>> {
-        let fenced = self.shared_views.quarantined.contains(&card);
-        // Recorded first: committing the removal publishes it.
-        if fenced {
-            self.shared_views.fenced_closes.insert(card);
-        }
-        let task = self.remove_chat_card(card, None);
-        if fenced
-            && self
-                .card_state(card)
-                .is_none_or(|state| state.existence.is_open())
-        {
-            self.shared_views.fenced_closes.remove(&card);
-        }
-        task
     }
 
     /// Whether a shared view put the pane `closing` closed back, still
@@ -908,7 +888,7 @@ impl Cagents {
     }
 
     /// Removes a returned pane after its view projection finishes. A fenced
-    /// pane can also close by identity from outside the strip.
+    /// pane can also close from outside the strip.
     fn take_away_returned_close(&mut self, card: CardId, session: &chat::Session) -> Task<Message> {
         if !self.shared_views.applying
             && (self.workspace.order().any(|placed| placed == card)
@@ -932,25 +912,21 @@ impl Cagents {
         // Another window put a different conversation in the pane since: it
         // stays, and so does what runs it.
         let holds_return = self.chat_return_session(card).is_some_and(|current| {
-            let recorded = self.pending_pane_removal(card, &current);
-            if recorded {
-                return self
-                    .workspace_model
-                    .views
-                    .iter()
-                    .flat_map(|view| &view.panes)
-                    .find(|pane| pane.id == card)
-                    .is_none_or(|pane| {
-                        matches!(&pane.kind, CardKind::Chat(session)
-                        if self.pending_pane_removal(card, session))
-                    });
+            let saved = self.durable.pending_chat_pane_removals.get(&card);
+            let stopped = self.chat_ui.stopped_closes.get(&card);
+            if saved.is_some() || self.shared_views.quarantined.contains(&card) {
+                return saved.or(stopped).is_some_and(|source| {
+                    returned_pane_source_matches(source, &current)
+                        && self
+                            .workspace_model
+                            .views
+                            .iter()
+                            .flat_map(|view| &view.panes)
+                            .filter(|pane| pane.id == card)
+                            .all(|pane| self.fenced_close_matches_return(card, &pane.kind))
+                });
             }
-            recorded
-                || self
-                    .chat_ui
-                    .stopped_closes
-                    .get(&card)
-                    .is_some_and(|stopped| shares_conversation(stopped, &current))
+            stopped.is_some_and(|stopped| shares_conversation(stopped, &current))
         });
         if open(self) && !holds_return {
             return self.keep_reused_return(card);
@@ -982,14 +958,9 @@ impl Cagents {
         let task = if !open(self) {
             None
         } else if placed {
-            self.remove_returned_pane(card)
+            self.remove_chat_card(card, None)
         } else if self.shared_views.quarantined.contains(&card) {
-            self.shared_views.fenced_closes.insert(card);
-            let task = self.retire_offstrip_card(card);
-            if open(self) {
-                self.shared_views.fenced_closes.remove(&card);
-            }
-            Some(task)
+            Some(self.retire_offstrip_card(card))
         } else {
             None
         };
@@ -1132,6 +1103,20 @@ impl Cagents {
             .is_some_and(|source| returned_pane_source_matches(source, session))
     }
 
+    pub(in crate::app) fn fenced_close_matches_return(
+        &self,
+        card: CardId,
+        kind: &CardKind,
+    ) -> bool {
+        self.durable
+            .pending_chat_pane_removals
+            .get(&card)
+            .or_else(|| self.chat_ui.stopped_closes.get(&card))
+            .is_none_or(|source| {
+                matches!(kind, CardKind::Chat(session) if returned_pane_source_matches(source, session))
+            })
+    }
+
     /// The saved stop of the pane while it still holds the same conversation.
     fn stopping_close_of(&self, card: CardId) -> Option<&StoppingChat> {
         let current = self.chat_return_session(card)?;
@@ -1143,8 +1128,7 @@ impl Cagents {
     }
 
     /// Whether the closed pane `card` waits for its view to admit it before
-    /// its removal can reach the view. A fenced pane's removal reaches it by
-    /// identity, so that one does not wait.
+    /// its removal can reach the view. A fenced pane can close without attaching.
     fn awaits_admission_to_go(&self, card: CardId) -> bool {
         self.chat_awaiting_admission(card) && !self.shared_views.quarantined.contains(&card)
     }

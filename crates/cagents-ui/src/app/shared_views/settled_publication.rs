@@ -112,7 +112,7 @@ impl Inputs {
 impl Cagents {
     pub(super) fn publication_has_no_outstanding_default_or_close(&self) -> bool {
         let shared = &self.shared_views;
-        shared.fenced_closes.is_empty()
+        shared.detached_closes.is_empty()
             && shared
                 .defaults
                 .keys()

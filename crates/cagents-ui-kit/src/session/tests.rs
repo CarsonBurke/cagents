@@ -234,6 +234,7 @@ fn workspace() -> WorkspaceState {
         returned_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
         pending_chat_pane_removals: Default::default(),
+        pending_pane_closes: Default::default(),
         agent_updates: BTreeMap::new(),
         workspace_history: Vec::new(),
         repository_navigation: HashMap::new(),

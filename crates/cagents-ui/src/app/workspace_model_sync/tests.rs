@@ -1404,7 +1404,7 @@ fn a_source_conflict_drains_the_stale_request_without_an_applied_receipt() {
     let mut client = ControlClient::from_stream(client_stream).unwrap();
     let (tx, rx) = async_channel::unbounded();
     let mut mirror = Mirror::default();
-    send_with_mirror(&mut client, first_edit, None, &tx, &mut mirror).unwrap();
+    send_with_mirror(&mut client, first_edit, None, &tx, &mut mirror, None).unwrap();
     assert!(
         matches!(rx.try_recv().unwrap(), ModelUpdate::ScopeConflicted {
         operation, change: actual, views, ..
@@ -1414,7 +1414,7 @@ fn a_source_conflict_drains_the_stale_request_without_an_applied_receipt() {
         rx.try_recv().is_err(),
         "a refused source edit has no commit receipt"
     );
-    send_with_mirror(&mut client, next_edit, None, &tx, &mut mirror).unwrap();
+    send_with_mirror(&mut client, next_edit, None, &tx, &mut mirror, None).unwrap();
     assert!(matches!(rx.try_recv().unwrap(), ModelUpdate::Committed {
         edit: ModelEdit::ChangeView { operation, .. }, ..
     } if operation == next));
@@ -8942,51 +8942,169 @@ fn a_later_move_read_during_a_move_in_flight_is_shown_once_it_is_answered() {
     assert_eq!(sidebar_names(&app), ["beta", "gamma", "alpha"]);
 }
 
-/// A retried identity Remove of a terminal whose start was pending is
-/// refused once a peer has started it, and retried otherwise (#4400).
 #[test]
-fn an_identity_remove_is_refused_once_its_pending_terminal_starts() {
-    use crate::workspace_model::views::{Pane, Scope, View};
-    let card = crate::model::CardId::new();
-    let view = |pending: Option<bool>| View {
-        scope: Scope::Channel(crate::model::ChannelId::new()),
-        revision: 1,
-        panes: pending
-            .map(|pending| Pane {
-                id: card,
-                title: "terminal".into(),
-                user_title: None,
-                pending_terminal_start: pending,
-                width_fraction: 0.5,
-                scope: None,
-                kind: crate::model::CardKind::Terminal(crate::app::fresh_terminal_session(
-                    crate::model::LaunchRecipe::shell(std::path::PathBuf::from("/repo")).unwrap(),
-                )),
-            })
-            .into_iter()
-            .collect(),
-        retired: vec![],
+fn source_bound_closes_settle_on_replacement_or_retry_exhaustion() {
+    use crate::{
+        model::{CardId, CardKind, LaunchRecipe},
+        workspace_model::views::{Change, Pane, Scope, View},
     };
-    assert!(started_meanwhile(
-        Some(&view(Some(true))),
-        Some(&view(Some(false))),
-        card
-    ));
-    // Still pending, already gone, or never pending: the Remove is retried.
-    assert!(!started_meanwhile(
-        Some(&view(Some(true))),
-        Some(&view(Some(true))),
-        card
-    ));
-    assert!(!started_meanwhile(
-        Some(&view(Some(true))),
-        Some(&view(None)),
-        card
-    ));
-    assert!(!started_meanwhile(
-        Some(&view(Some(false))),
-        Some(&view(Some(false))),
-        card
-    ));
-    assert!(!started_meanwhile(None, Some(&view(Some(false))), card));
+    for (pending, replaced, placement_only) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, false),
+        (false, true, true),
+    ] {
+        let scope = Scope::Channel(ChannelId::new());
+        let operation = uuid::Uuid::new_v4();
+        let before = Pane {
+            id: CardId::new(),
+            title: "Pane".into(),
+            user_title: None,
+            pending_terminal_start: pending,
+            width_fraction: 0.5,
+            scope: None,
+            kind: if pending || placement_only {
+                CardKind::Terminal(crate::app::fresh_terminal_session(
+                    LaunchRecipe::shell("/repo".into()).unwrap(),
+                ))
+            } else {
+                let (_, _, pane, _) = unloaded_chat_label_fixture();
+                pane.kind
+            },
+        };
+        let placement = placement_only.then(|| before.clone());
+        let change = if placement_only {
+            Change::Remove { id: before.id }
+        } else {
+            Change::RemoveSource {
+                registry: uuid::Uuid::new_v4(),
+                repository: "/repo".into(),
+                before: before.clone(),
+                terminal: None,
+                capture: None,
+            }
+        };
+        let mut replacement = before;
+        if pending {
+            replacement.pending_terminal_start = false;
+        } else if replaced {
+            let id = crate::model::TerminalId::new();
+            match &mut replacement.kind {
+                CardKind::Chat(session) => session.id = id,
+                CardKind::Terminal(session) => session.id = id,
+                _ => unreachable!(),
+            }
+        }
+        let mut current = View::empty(scope.clone());
+        current.revision = 2;
+        current.panes.push(replacement);
+        let edit = ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: if placement_only { current.revision } else { 1 },
+            operation,
+            change: change.clone(),
+        };
+        let attempts = if placement_only {
+            0
+        } else if replaced {
+            1
+        } else {
+            VIEW_CONFLICT_RETRIES + 1
+        };
+        let mut expected = edit.clone();
+        let mut authoritative = current.clone();
+        let (mut client, server) = publisher_connection(move |peer, proof| {
+            if placement_only {
+                // A cold registry conversion reused the original revision
+                // for a different pane source. No write may go out.
+                let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+                assert_eq!(
+                    request.request,
+                    ClientRequest::ReadWorkspaceView {
+                        scope: authoritative.scope.clone(),
+                    }
+                );
+                publisher_reply(
+                    peer,
+                    proof,
+                    request.request_id,
+                    ServerMessage::Response {
+                        response: ServerResponse::WorkspaceView {
+                            view: Some(authoritative.clone()),
+                            sequence: 2,
+                        },
+                    },
+                );
+            }
+            for attempt in 0..attempts {
+                let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+                assert_eq!(
+                    request.request,
+                    ClientRequest::ApplyWorkspaceEdit {
+                        edit: expected.clone()
+                    }
+                );
+                publisher_reply(
+                    peer,
+                    proof,
+                    request.request_id,
+                    ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::ViewConflict,
+                        "Changed view",
+                        true,
+                    )),
+                );
+                let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+                assert_eq!(
+                    request.request,
+                    ClientRequest::ReadWorkspaceView {
+                        scope: authoritative.scope.clone()
+                    }
+                );
+                authoritative.revision = attempt + 2;
+                publisher_reply(
+                    peer,
+                    proof,
+                    request.request_id,
+                    ServerMessage::Response {
+                        response: ServerResponse::WorkspaceView {
+                            view: Some(authoritative.clone()),
+                            sequence: authoritative.revision,
+                        },
+                    },
+                );
+                let ModelEdit::ChangeView {
+                    expected_revision, ..
+                } = &mut expected
+                else {
+                    unreachable!()
+                };
+                *expected_revision = authoritative.revision;
+            }
+            assert!(read_frame::<ClientEnvelope>(peer).unwrap().is_none());
+        });
+        // The publisher reconnected before it received this queued Close.
+        let mut mirror = Mirror::default();
+        mirror.install_at(scope, Some(current.clone()), 2);
+        let (updates, received) = async_channel::unbounded();
+        send_with_mirror(
+            &mut client,
+            edit,
+            None,
+            &updates,
+            &mut mirror,
+            placement.as_ref(),
+        )
+        .unwrap();
+        drop(client);
+        server.join().unwrap();
+        if !placement_only {
+            current.revision = attempts + 1;
+        }
+        assert!(matches!(
+            received.try_recv().unwrap(),
+            ModelUpdate::ScopeConflicted { operation: refused, change: actual, views, .. }
+                if refused == operation && actual == change && views.views == [current]
+        ));
+    }
 }

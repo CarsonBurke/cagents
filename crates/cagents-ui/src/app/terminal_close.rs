@@ -215,15 +215,7 @@ impl Cagents {
     /// and can be closed again.
     pub(super) fn abandon_removal(&mut self, card: CardId) {
         self.shared_views.removals.remove(&card);
-        // A failed new terminal's Close that didn't go through removes
-        // nothing later; a fenced pane's stays until its view drops it.
-        if !self.shared_views.quarantined.contains(&card)
-            && self
-                .card_state(card)
-                .is_some_and(|card| matches!(card.kind, CardKind::Terminal(_)))
-        {
-            self.shared_views.fenced_closes.remove(&card);
-        }
+        self.shared_views.detached_closes.remove(&card);
         if self
             .workspace
             .pending_close()
@@ -656,6 +648,7 @@ impl Cagents {
     pub(super) fn reset_shared_removal_for_new_close(&mut self, card: CardId) {
         if !self.pane_close_owned(card) {
             self.shared_views.removals.remove(&card);
+            self.shared_views.detached_closes.remove(&card);
         }
     }
 
@@ -696,10 +689,11 @@ impl Cagents {
         self.cards.remove(&card);
         self.lifecycle.remove(card);
         Arc::make_mut(&mut self.durable).card_scopes.remove(&card);
+        let operation_id = self.record_detached_close(card);
         if let Some(state) = self.card_state_mut(card) {
             state.existence = Existence::Closed {
                 tombstone: crate::model::Tombstone {
-                    operation_id: None,
+                    operation_id,
                     closed_at_unix_ms: unix_millis(),
                     reason: Some("closed by user".into()),
                 },
@@ -1188,10 +1182,11 @@ impl Cagents {
         }
         // A closed card is never reopened, so its filing is spent.
         Arc::make_mut(&mut self.durable).card_scopes.remove(&id);
+        let operation_id = self.record_detached_close(id);
         if let Some(card) = self.card_state_mut(id) {
             card.existence = Existence::Closed {
                 tombstone: crate::model::Tombstone {
-                    operation_id: None,
+                    operation_id,
                     closed_at_unix_ms: unix_millis(),
                     reason: Some("closed by user".into()),
                 },

@@ -773,6 +773,88 @@ fn a_refused_close_keeps_the_pane_closed_and_says_other_windows_may_show_it() {
 }
 
 #[test]
+fn a_stopped_returned_chat_that_becomes_fenced_settles_its_removal_once() {
+    use super::super::workspace_model_sync::ModelUpdate;
+    use crate::app::chat_ui::Action;
+
+    for offstrip in [false, true] {
+        let (mut app, pane, stopping) = closed_chat_its_view_kept();
+        let scope = app
+            .workspace_model
+            .views
+            .iter()
+            .find(|view| view.panes.contains(&pane))
+            .unwrap()
+            .scope
+            .clone();
+        let (tx, requests) = test_model_channel();
+        app.workspace_model_tx = tx;
+        app.shared_views.quarantined.insert(pane.id);
+        if offstrip {
+            let CardKind::Chat(session) = &pane.kind else {
+                unreachable!()
+            };
+            Arc::make_mut(&mut app.durable)
+                .pending_chat_pane_removals
+                .insert(pane.id, session.clone());
+            app.workspace = Cagents::rebuild_workspace(&Default::default());
+            app.shared_views.seeding.insert(scope.clone());
+        }
+        drop(app.update(Message::ChatUi(Action::Retired(stopping, Ok(())))));
+        assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+        assert!(notices(&app).is_empty());
+        let saved = app.durable.pending_pane_closes[&pane.id].clone();
+        if offstrip {
+            assert!(
+                requests.try_recv().is_err(),
+                "the seed still holds publication"
+            );
+            // Restart while the close is waiting. It has to resume with the
+            // same operation and source that were saved with the tombstone.
+            app.shared_views = State::for_workspace(&app.durable);
+            app.shared_views.initialized.insert(scope.clone());
+            app.publish_view_changes();
+        }
+        let (operation, change) = std::iter::from_fn(|| requests.try_recv().ok())
+            .find_map(|edit| match edit {
+                ModelEdit::ChangeView {
+                    operation, change, ..
+                } if change.pane_id() == pane.id => Some((operation, change)),
+                _ => None,
+            })
+            .expect("the fenced return is removed from its original scope");
+        assert!(matches!(&change, Change::RemoveSource { before, .. } if before == &pane));
+        assert_eq!(operation, saved.operation.as_uuid());
+        assert_eq!(change, saved.change);
+
+        let held = view_holding(&app, &scope);
+        registry_refuses(&mut app, operation, change, held);
+        assert!(app.durable.pending_pane_closes.is_empty());
+        // A duplicate refusal, later publications and a new seed must not
+        // turn the local tombstone back into a shared removal.
+        drop(app.apply_workspace_model_update(ModelUpdate::ViewRefused {
+            scope: scope.clone(),
+            operation,
+            error: "duplicate refusal".into(),
+        }));
+        app.shared_views = State::for_workspace(&app.durable);
+        for _ in 0..2 {
+            drop(app.reconcile_shared_views());
+        }
+        assert!(
+            std::iter::from_fn(|| requests.try_recv().ok()).all(|edit| match edit {
+                ModelEdit::ChangeView { change, .. } => change.pane_id() != pane.id,
+                ModelEdit::SeedView { closed, .. } => !closed.contains(&pane.id),
+                _ => true,
+            })
+        );
+        assert_eq!(notices(&app), [closed_here_notice(&app, pane.id)]);
+        assert!(!app.card_state(pane.id).unwrap().existence.is_open());
+        assert!(view_holding(&app, &scope).panes.contains(&pane));
+    }
+}
+
+#[test]
 fn a_stopped_shared_chat_retries_removal_once_and_reports_only_the_final_refusal() {
     use super::super::workspace_model_sync::ModelUpdate;
     use crate::app::chat_ui::Action;

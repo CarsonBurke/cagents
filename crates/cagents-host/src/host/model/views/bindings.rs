@@ -155,6 +155,22 @@ pub(in crate::host::model) fn captured(
     capture: &CapturedTerminalSource,
     expected: Option<u64>,
 ) -> Result<Binding, EditError> {
+    captured_binding(db, capture, expected, false)
+}
+
+pub(super) fn captured_for_removal(
+    db: &Connection,
+    capture: &CapturedTerminalSource,
+) -> Result<Binding, EditError> {
+    captured_binding(db, capture, None, capture.before.pending_terminal_start)
+}
+
+fn captured_binding(
+    db: &Connection,
+    capture: &CapturedTerminalSource,
+    expected: Option<u64>,
+    pending: bool,
+) -> Result<Binding, EditError> {
     let identity: String = db
         .query_row("SELECT identity FROM metadata WHERE key=0", [], |r| {
             r.get(0)
@@ -173,7 +189,7 @@ pub(in crate::host::model) fn captured(
         .find(|p| p.id == capture.before.id)
         .ok_or(EditError::RemovalConflict)?;
     if !crate::workspace_model::views::same_removal_source(&capture.before, current)
-        || current.pending_terminal_start
+        || current.pending_terminal_start != pending
     {
         return Err(EditError::RemovalConflict);
     }
@@ -181,6 +197,7 @@ pub(in crate::host::model) fn captured(
     if binding.birth_sequence > capture.model_sequence
         || binding.birth_revision > capture.view_revision
         || expected.is_some_and(|token| token != binding.birth_sequence)
+        || (pending && binding.basis.is_some())
     {
         return Err(EditError::RemovalConflict);
     }

@@ -863,6 +863,8 @@ fn fenced_managed_chat_keeps_its_text_and_closes_without_stopping_a_session() {
     }
     let text = "Unsent text beside a stale session";
     let (daemon, mut app, hidden, pane, mut model) = fenced_managed_chat(text);
+    let (publisher, _requests) = super::test_model_channel();
+    app.workspace_model_tx = publisher;
     assert!(app.chat_awaiting_admission(pane.id));
     let visible = visible_text(&app, pane.id);
     assert!(
@@ -887,7 +889,8 @@ fn fenced_managed_chat_keeps_its_text_and_closes_without_stopping_a_session() {
             .any(|(card, _)| card.id == pane.id)
     );
     assert!(app.shared_views.pending.iter().any(|(_, scope, change)| {
-        *scope == Scope::Channel(hidden) && *change == Change::Remove { id: pane.id }
+        *scope == Scope::Channel(hidden)
+            && matches!(change, Change::RemoveSource { before, .. } if before == &pane)
     }));
     // Snapshots that still hold it before the removal is acknowledged leave
     // it closed.

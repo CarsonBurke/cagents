@@ -1909,6 +1909,9 @@ pub struct WorkspaceState {
     /// conversation they held. The conversation may already have reopened.
     #[serde(default)]
     pub pending_chat_pane_removals: HashMap<CardId, crate::chat::Session>,
+    /// Committed local closes with an exact shared removal still outstanding.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub pending_pane_closes: HashMap<CardId, crate::workspace_model::views::PendingPaneClose>,
     /// Unseen semantic agent updates, including their last known worktree owner.
     #[serde(default)]
     pub agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
@@ -1963,6 +1966,7 @@ impl Default for WorkspaceState {
             returned_chat_queues: BTreeMap::new(),
             stopping_chats: Vec::new(),
             pending_chat_pane_removals: Default::default(),
+            pending_pane_closes: Default::default(),
             agent_updates: BTreeMap::new(),
             workspace_history: Vec::new(),
             repository_navigation: HashMap::new(),

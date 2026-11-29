@@ -105,6 +105,99 @@ fn assert_refused(host: &SharedHost, removal: &ModelEdit) {
 }
 
 #[test]
+fn pending_close_can_retire_its_reservation_but_not_a_started_or_replaced_one() {
+    use crate::workspace_model::views::CapturedTerminalSource;
+
+    let (directory, host, _) = fixture();
+    let root = directory.path().canonicalize().unwrap();
+    edit(&host, 1, open_project(&root)).unwrap();
+    let launch = LaunchRecipe::shell(root.clone()).unwrap();
+    let terminal = TerminalSession {
+        id: TerminalId::new(),
+        launch: launch.clone(),
+        transcript_path: None,
+        resume_hint: None,
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe: launch,
+            last_exit: None,
+        },
+    };
+    let scope = Scope::Worktree {
+        repository: root.clone(),
+        path: root.clone(),
+    };
+    let pending = Pane {
+        id: CardId::new(),
+        title: "Pending terminal".into(),
+        user_title: None,
+        pending_terminal_start: true,
+        width_fraction: 0.5,
+        scope: None,
+        kind: CardKind::Terminal(terminal.clone()),
+    };
+    let original = edit(
+        &host,
+        1,
+        ModelEdit::SeedView {
+            scope: scope.clone(),
+            panes: vec![pending.clone()],
+            closed: vec![],
+        },
+    )
+    .unwrap();
+    let removal = |basis: &WorkspaceModel, revision| ModelEdit::ChangeView {
+        scope: scope.clone(),
+        expected_revision: revision,
+        operation: uuid::Uuid::new_v4(),
+        change: Change::RemoveSource {
+            registry: basis.identity,
+            repository: root.clone(),
+            before: pending.clone(),
+            terminal: None,
+            capture: Some(CapturedTerminalSource {
+                registry: basis.identity,
+                repository: root.clone(),
+                scope: scope.clone(),
+                view_revision: basis.views[0].revision,
+                model_sequence: basis.sequence,
+                before: Box::new(pending.clone()),
+            }),
+        },
+    };
+    host.lock().unwrap().reserve_spawn(terminal.id).unwrap();
+    assert_refused(&host, &removal(&original, original.views[0].revision));
+    host.lock().unwrap().cancel_spawn(terminal.id);
+
+    let update = |model: &WorkspaceModel, before, pane| {
+        edit(
+            &host,
+            1,
+            ModelEdit::ChangeView {
+                scope: scope.clone(),
+                expected_revision: model.views[0].revision,
+                operation: uuid::Uuid::new_v4(),
+                change: Change::Update { before, pane },
+            },
+        )
+        .unwrap()
+    };
+    let mut started = pending.clone();
+    started.pending_terminal_start = false;
+    let published = update(&original, pending.clone(), started.clone());
+    assert_refused(&host, &removal(&original, published.views[0].revision));
+    let replacement = update(&published, started, pending.clone());
+    assert_refused(&host, &removal(&original, replacement.views[0].revision));
+    let current = removal(&replacement, replacement.views[0].revision);
+    let retired = edit(&host, 1, current.clone()).unwrap();
+    assert!(retired.views[0].panes.is_empty());
+    assert_eq!(retired.views[0].retired, [pending.id]);
+    assert_eq!(edit(&host, 1, current).unwrap(), retired);
+}
+
+#[test]
 fn shared_close_fences_same_id_worker_replacement_even_after_retirement() {
     let (_directory, host, _original, pane, removal) = prepared();
     let replacement = RenderStreamFixture::new(|_| {});
