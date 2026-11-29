@@ -1377,17 +1377,25 @@ pub(super) fn upgrade_agent_relaunch_requires_opt_in_and_survives_repeated_resto
             assert!(Instant::now() < deadline, "agent never became foreground");
             thread::sleep(Duration::from_millis(10));
         }
+        // Settle the worker's hint and its inventory event before taking the
+        // capability. Discovering the process alone does not publish the hint.
+        let _ = handle.observe_agent().unwrap();
+        crate::terminal::flush_archived_notices();
         let capability = host
             .lock()
             .unwrap()
             .shutdown_preflight(Instant::now())
             .unwrap()
             .capability;
+        let refusal = prepare_upgrade_with_policy(&host, capability, false, None, || {
+            Store::open(directory.path())
+        })
+        .unwrap_err();
         assert!(
-            prepare_upgrade_with_policy(&host, capability, false, None, || Store::open(
-                directory.path()
-            ))
-            .is_err()
+            refusal
+                .message
+                .contains("These active terminals cannot be checkpointed automatically"),
+            "{refusal:?}"
         );
         assert!(!handle.is_completed(), "refusal must preserve the agent");
         let capability = host

@@ -1252,7 +1252,7 @@ id=${initialize#*'"request_id":"'}
 id=${id%%'"'*}
 printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$session"
 printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
-exec /bin/cat >/dev/null
+while IFS= read -r frame; do :; done
 "#).unwrap();
 
     let (send, result) = mpsc::channel();
