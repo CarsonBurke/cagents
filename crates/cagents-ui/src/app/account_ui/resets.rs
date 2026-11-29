@@ -4027,6 +4027,7 @@ pub(in crate::app) mod tests {
     fn a_complete_read_keeps_explicit_permission_when_a_newer_partial_window_omits_it() {
         let now = now_ms();
         let id = Account::system(Provider::Codex).id();
+        let identity = reset_identity();
         for (partial_allowed, full_allowed, expected) in [
             (None, false, false),
             (Some(false), true, false),
@@ -4034,6 +4035,7 @@ pub(in crate::app) mod tests {
         ] {
             let mut app = context_inspector_test_app(false);
             let state = app.account_ui.account_mut(&id).unwrap();
+            state.identity = Some(identity.clone());
             let mut partial = UsageSnapshot::state(UsageStatus::Ok, "newer partial", now + 2);
             partial.ordinary_usage_allowed = partial_allowed;
             partial.windows = vec![window(account::WindowKind::Session, "codex:primary", 0.0)];
@@ -4049,7 +4051,7 @@ pub(in crate::app) mod tests {
                 owner,
                 ticket,
                 Outcome::Answered {
-                    identity: None,
+                    identity: Some(identity.clone()),
                     snapshot: Box::new(full),
                     catalog: None,
                 },
