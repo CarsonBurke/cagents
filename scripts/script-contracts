@@ -8,11 +8,17 @@ older-head applicability case to tolerate.
 
   verify            refuse missing, symlinked or unlisted suites and bad shell
                     syntax; every problem is reported at once
-  plan              print the CI matrix, one entry per job shard
+  plan [--event EVENT] [--base REV]
+                    print the CI matrix, one entry per job shard. A pull
+                    request whose change is only Rust sources gets just the
+                    suites that test or read a changed one; any other change,
+                    event or unknown diff gets every suite. --base previews
+                    the selection for HEAD's commits since it left REV
   protocol-base     print the commit the protocol contract compares with
-  run [--verbose] [JOB [SHARD]]
-                    run one job's suites; SHARD (I/N) runs every Nth test of a
-                    sharded job's single suite, so the shards cover it exactly.
+  run [--verbose] [--suites JSON] [JOB [SHARD]]
+                    run one job's suites, or those of them --suites lists;
+                    SHARD (I/N) runs every Nth test of a sharded job's single
+                    suite, so the shards cover it exactly.
                     Without JOB, run every job unsharded, one after another,
                     then the source job's suites. Each suite that passes gets
                     one line, and one that fails or is interrupted its whole
@@ -47,6 +53,10 @@ class Suite:
     syntax: tuple[tuple[str, str], ...] = ()
     isolated: bool = True
     env: tuple[tuple[str, str], ...] = ()
+    # Globs over the checkout's Rust sources the suite reads beyond its
+    # `sources`, such as a scan of every module. A pull request that changes
+    # only Rust sources runs just the suites that read a changed one.
+    reads: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -157,7 +167,7 @@ JOBS = (
         Suite("validation checkout", "tests/prepare_validation_checkout.py",
               sources=("scripts/prepare-validation-checkout",)),
         Suite("fixture workspace generator", "tests/fixture_workspace.py",
-              sources=("scripts/fixture-workspace",
+              sources=("scripts/fixture-workspace", "src/fixture_workspace.rs",
                        *(f"scripts/fixture_workspace/{module}.py" for module in (
                            "__init__", "apply", "claude", "cli", "codex", "codex_check", "content",
                            "determinism", "generate", "profiles", "repositories", "workspace")))),
@@ -233,10 +243,11 @@ JOBS = (
               sources=("scripts/package-android", "mobile/androidApp/build.gradle.kts")),
         # Reads the whole checkout's source text; compiles nothing.
         Suite("provider credential guard", "tests/check_credential_guard.py",
-              sources=("scripts/check-credential-guard", "src/account.rs")),
+              sources=("scripts/check-credential-guard", "src/account.rs"),
+              reads=("src/**.rs", "crates/**.rs", "tests/**.rs")),
         # Reads the library's module tree; compiles nothing.
         Suite("cli-only library tests", "tests/check_cli_only_tests.py",
-              sources=("scripts/check-cli-only-tests",)),
+              sources=("scripts/check-cli-only-tests",), reads=("src/**.rs",)),
     )),
     # The rehearsal's pure contracts: records, comparison, staging and retry.
     # The desktop, installed archives and a real update run only on fw16 (see
@@ -427,15 +438,117 @@ def verify(root, jobs=JOBS, unscheduled=UNSCHEDULED, source_fixtures=SOURCE_JOB_
         if path not in known:
             problems.append(f"{path}: unlisted unittest suite; add it to a job in scripts/script-contracts, or to UNSCHEDULED")
     suites = [suite for job in jobs for suite in job.suites]
+    problems += [f"{suite.name}: reads {glob}, which matches no file" for suite in suites
+                 for glob in suite.reads if not any(glob_matches(root, glob))]
     return problems + files_and_syntax(root, suites, source_fixtures, shell_syntax)
+
+
+def glob_matches(root, glob):
+    """The files under ROOT that GLOB matches, found below its literal leading directories."""
+    literal = re.split(r"[*?]", glob, maxsplit=1)[0]
+    if literal == glob:
+        if (root / glob).is_file():
+            yield glob
+        return
+    top = root / literal.rpartition("/")[0]
+    pattern = glob_pattern(glob)
+    for directory, _, names in os.walk(top):
+        for name in names:
+            relative = (Path(directory) / name).relative_to(root).as_posix()
+            if pattern.fullmatch(relative):
+                yield relative
 
 
 def plan(jobs=JOBS):
     return [
         {"job": job.name, "shard": f"{index}/{job.shards}",
-         "label": job.name if job.shards == 1 else f"{job.name} {index}/{job.shards}"}
+         "label": job.name if job.shards == 1 else f"{job.name} {index}/{job.shards}",
+         "suites": [suite.name for suite in job.suites]}
         for job in jobs for index in range(1, job.shards + 1)
     ]
+
+
+# The paths a pull request may change without running every suite: Rust
+# sources, which GitHub CI never compiles. Recorded fixtures are data that
+# suites read, so they are not among them. Any other changed path runs every
+# suite, so a new kind of dependency fails safe.
+RUST_SOURCES = ("src/**.rs", "crates/**.rs", "tests/**.rs", "vendor/**.rs")
+NOT_RUST_SOURCES = ("tests/fixtures/**",)
+
+
+def glob_pattern(glob):
+    """GLOB as a regular expression: `**` spans directories, `*` and `?` do not."""
+    parts = re.split(r"(\*\*/?|\*|\?)", glob)
+    translated = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*", "?": "[^/]"}
+    return re.compile("".join(translated.get(part, re.escape(part)) for part in parts))
+
+
+def matches(path, globs):
+    return any(glob_pattern(glob).fullmatch(path) for glob in globs)
+
+
+def rust_source(path):
+    return matches(path, RUST_SOURCES) and not matches(path, NOT_RUST_SOURCES)
+
+
+def affects(suite, path):
+    return path == suite.fixture or path in suite.sources or matches(path, suite.reads)
+
+
+def changed_paths(root, base, merge_base=False):
+    """The paths that differ between BASE, or its merge base with HEAD, and
+    HEAD; None when Git cannot say."""
+    def git(*arguments):
+        return subprocess.run(["git", "-C", str(root), *arguments], capture_output=True)
+
+    if merge_base:
+        found = git("merge-base", base, "HEAD")
+        if found.returncode:
+            return None
+        base = found.stdout.decode().strip()
+    # Without rename detection a moved file is both of its paths.
+    result = git("diff", "--no-renames", "--no-ext-diff", "--name-only", "-z", base, "HEAD", "--")
+    if result.returncode:
+        return None
+    return sorted({os.fsdecode(path) for path in result.stdout.split(b"\0") if path})
+
+
+def select(jobs, changed):
+    """The jobs and suites a change affects, and why.
+
+    Every suite runs unless CHANGED is known, nonempty and only Rust sources;
+    then only the suites that test or read a changed path run, and a job
+    left with none is dropped.
+    """
+    if changed is None:
+        return tuple(jobs), "no pull request change to narrow by, so every suite runs"
+    if not changed:
+        return tuple(jobs), "no path changed, so every suite runs"
+    other = [path for path in changed if not rust_source(path)]
+    if other:
+        return tuple(jobs), f"{other[0]} is not a Rust source, so every suite runs"
+    selected = []
+    for job in jobs:
+        suites = tuple(suite for suite in job.suites if any(affects(suite, path) for path in changed))
+        if suites:
+            selected.append(Job(job.name, suites, job.shards))
+    count = sum(len(job.suites) for job in selected)
+    return tuple(selected), (f"only Rust sources changed ({len(changed)} paths), so {count} of "
+                             f"{sum(len(job.suites) for job in jobs)} suites read one")
+
+
+def changes(root, event=None, base=None):
+    """The paths whose suites CI must run: those a pull request's merge result
+    changes against its base parent, or HEAD against its merge base with BASE.
+    None, so every suite runs, for any other event or when Git cannot say."""
+    if base is not None:
+        return changed_paths(root, base, merge_base=True)
+    if event != "pull_request":
+        return None
+    try:
+        return changed_paths(root, protocol_base(root, event))
+    except ContractError:
+        return None
 
 
 def parse_shard(text, shards):
@@ -518,10 +631,17 @@ def run_suite(root, suite, shard, verbose):
     return returncode
 
 
-def run(root, job_name, shard_text=None, jobs=JOBS, verbose=None):
+def run(root, job_name, shard_text=None, jobs=JOBS, verbose=None, suite_names=None):
     job = next((job for job in jobs if job.name == job_name), None)
     if job is None:
         raise ContractError(f"Unknown job {job_name!r}; choose one of: {', '.join(j.name for j in jobs)}")
+    if suite_names is not None:
+        # The suites the plan selected; a name it could not have produced is refused.
+        unknown = sorted(set(suite_names) - {suite.name for suite in job.suites})
+        if unknown or not suite_names:
+            raise ContractError(f"Job {job.name} has no suite named {', '.join(map(repr, unknown))}" if unknown
+                                else f"No suites of job {job.name} were selected")
+        job = Job(job.name, tuple(suite for suite in job.suites if suite.name in suite_names), job.shards)
     # Without a shard, a sharded job's suite runs whole, as it does locally.
     shard = parse_shard(shard_text, job.shards) if shard_text else None
     if job.shards == 1:
@@ -581,18 +701,32 @@ def protocol_base(root, event, before=None, fetch=True):
     return before
 
 
+def suite_list(text):
+    """--suites' JSON list of suite names."""
+    try:
+        names = json.loads(text)
+    except json.JSONDecodeError:
+        names = None
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise argparse.ArgumentTypeError(f"not a JSON list of suite names: {text!r}")
+    return names
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=ROOT, help=argparse.SUPPRESS)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("verify")
-    commands.add_parser("plan")
+    plan_parser = commands.add_parser("plan")
+    plan_parser.add_argument("--event", help="the GitHub event; a pull_request runs only the suites its change affects")
+    plan_parser.add_argument("--base", help="preview the plan for HEAD's committed changes since its merge base with BASE")
     base_parser = commands.add_parser("protocol-base")
     base_parser.add_argument("--event", required=True)
     base_parser.add_argument("--before")
     run_parser = commands.add_parser("run")
     run_parser.add_argument("--verbose", action="store_true", default=None,
                             help="print every test and each tested file's digest (default on GitHub Actions)")
+    run_parser.add_argument("--suites", type=suite_list, help="a JSON list of the job's suites to run, as the plan selects")
     run_parser.add_argument("job", nargs="?")
     run_parser.add_argument("shard", nargs="?")
     args = parser.parse_args()
@@ -611,11 +745,15 @@ def main():
             print(protocol_base(root, args.event, args.before))
             return 0
         if args.command == "plan":
-            print(json.dumps(plan(), separators=(",", ":")))
+            jobs, reason = select(JOBS, changes(root, args.event, args.base))
+            print(f"Selected {sum(len(job.suites) for job in jobs)} suites: {reason}", file=sys.stderr)
+            print(json.dumps(plan(jobs), separators=(",", ":")))
             return 0
         if args.job is None:
+            if args.suites is not None:
+                raise ContractError("--suites selects within one JOB")
             return run_all(root, verbose=args.verbose)
-        return run(root, args.job, args.shard, verbose=args.verbose)
+        return run(root, args.job, args.shard, verbose=args.verbose, suite_names=args.suites)
     except ContractError as error:
         print(f"Script contracts refused: {error}", file=sys.stderr)
         return 2
