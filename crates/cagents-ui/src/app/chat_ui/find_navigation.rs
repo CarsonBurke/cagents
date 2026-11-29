@@ -714,6 +714,9 @@ struct RawInput {
     groups: Vec<(String, Vec<RawItem>)>,
     provider: Provider,
     labels: Arc<pull_request_links::Labels>,
+    // A command's caption names its directory relative to this one. It changes
+    // only with the session, whose handle the stamp already holds.
+    directory: std::path::PathBuf,
     // Captured on the UI thread; the scan charges it from a worker.
     metadata: MetadataCapacity,
 }
@@ -1216,7 +1219,7 @@ fn raw_scan_inner(
                 Some(read) => matches_checked(&read, &pattern, current),
                 None => Some(false),
             };
-            let matched = contains_checked(&item.content, &pattern, current)?
+            let matched = contains_checked(&item.content, &input.directory, &pattern, current)?
                 || match &item.content {
                     ItemContent::Text { text, .. } => labelled(text)?,
                     // A notice's body is drawn verbatim; other deliveries
@@ -1359,9 +1362,13 @@ fn matches_checked(
 }
 fn contains_checked(
     content: &ItemContent,
+    directory: &std::path::Path,
     pattern: &find::Pattern,
     current: &impl Fn() -> bool,
 ) -> Option<bool> {
+    // A command's directory is matched as its caption reads, and not at all
+    // when the caption leaves it out.
+    let directory_shown;
     let mut texts: Vec<&str> = Vec::new();
     match content {
         ItemContent::Text { text, .. } => texts.push(text),
@@ -1371,12 +1378,11 @@ fn contains_checked(
             label,
             working_directory,
             ..
-        } => texts.extend([
-            command.as_str(),
-            output.as_str(),
-            label.as_str(),
-            working_directory.as_str(),
-        ]),
+        } => {
+            directory_shown = super::turn::command_directory(working_directory, directory);
+            texts.extend([command.as_str(), output.as_str(), label.as_str()]);
+            texts.extend(directory_shown.as_deref());
+        }
         ItemContent::Tool {
             name,
             input,
@@ -1904,6 +1910,7 @@ fn capture_raw(runtime: &Runtime) -> RawInput {
         groups,
         provider: runtime.session.launch.provider,
         labels: runtime.pull_request_labels.clone(),
+        directory: runtime.session.launch.recipe.working_directory.clone(),
         metadata: metadata_capacity(),
     }
 }
@@ -2103,7 +2110,7 @@ mod tests {
         };
         let found = |query: &str| {
             let pattern = find::Pattern::prepare(query, &|| true).unwrap();
-            contains_checked(&tool, &pattern, &|| true).unwrap()
+            contains_checked(&tool, std::path::Path::new("/"), &pattern, &|| true).unwrap()
         };
         assert!(found(r#"67218a1b "lead"#));
         assert!(!found(r#"\"lead"#));
@@ -2652,6 +2659,7 @@ mod tests {
             query: "NEEDLE".into(),
             provider: Provider::Claude,
             labels: Arc::default(),
+            directory: std::path::PathBuf::new(),
             metadata: metadata_capacity(),
             groups: vec![(
                 "group".into(),
@@ -2687,6 +2695,7 @@ mod tests {
                 query: query.into(),
                 provider: Provider::Claude,
                 labels: Arc::default(),
+                directory: std::path::PathBuf::new(),
                 metadata: metadata_capacity(),
                 groups: vec![(
                     "group".into(),
@@ -2735,6 +2744,7 @@ mod tests {
                 query: query.into(),
                 provider: Provider::Claude,
                 labels,
+                directory: std::path::PathBuf::new(),
                 metadata: metadata_capacity(),
                 groups: vec![(
                     "group".into(),
@@ -2786,6 +2796,7 @@ mod tests {
                 query: "NEEDLE".into(),
                 provider: Provider::Claude,
                 labels: Arc::default(),
+                directory: std::path::PathBuf::new(),
                 metadata: metadata_capacity(),
                 groups: vec![(
                     "group".into(),

@@ -1021,20 +1021,26 @@ pub(super) fn shown_path<'a>(path: &'a str, working_directory: &std::path::Path)
     }
 }
 
+/// Where a command ran, as its caption shows it, or `None` when it ran in the
+/// conversation's own directory, where commands run unless they say
+/// otherwise. Naming that directory on every command would repeat one long
+/// path down the whole conversation.
+pub(super) fn command_directory<'a>(
+    working_directory: &'a str,
+    conversation_directory: &std::path::Path,
+) -> Option<Cow<'a, str>> {
+    (!working_directory.is_empty()
+        && lexical(std::path::Path::new(working_directory)) != lexical(conversation_directory))
+    .then(|| shown_path(working_directory, conversation_directory))
+}
+
 /// The caption over an expanded command: where it ran, when that is
-/// somewhere other than the conversation's own directory, where commands run
-/// unless they say otherwise. There it would only repeat a path the
-/// conversation already names, so it says what the surface holds instead.
+/// somewhere else (see [`command_directory`]), and otherwise what it is.
 pub(super) fn command_caption<'a>(
     working_directory: &'a str,
     conversation_directory: &std::path::Path,
 ) -> Cow<'a, str> {
-    if working_directory.is_empty()
-        || lexical(std::path::Path::new(working_directory)) == lexical(conversation_directory)
-    {
-        return Cow::Borrowed("Command");
-    }
-    shown_path(working_directory, conversation_directory)
+    command_directory(working_directory, conversation_directory).unwrap_or(Cow::Borrowed("Command"))
 }
 
 /// `path` with `.`, `..` and repeated separators taken out, as written.
