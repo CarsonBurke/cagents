@@ -2150,9 +2150,10 @@ class Rehearsal:
                                                          'Provider ends after this turn'], 'alpha')
         if args.untitled:
             gate = self.root/'home/.claude/fixture-hold-start-in'
-            with gate.open('x') as marker:
-                marker.write(str(Path(beta).resolve())+'\n')
+            marker = gate.open('x')
             try:
+                with marker:
+                    marker.write(str(Path(beta).resolve())+'\n')
                 for index in range(args.untitled):
                     # Start in an empty channel and observe it before the prompt names it.
                     channel = seed(f'untitled-channel-{index+1}', ['channel','spawn','--repository',beta])
