@@ -383,26 +383,6 @@ fn typing_into(
     })
 }
 
-/// Records that the agent session a connection acts for starts `terminal`,
-/// before it exists, so the agent controls it from its first output.
-pub(in crate::host) fn adopt(
-    host: &SharedHost,
-    client_id: ClientId,
-    terminal: TerminalId,
-) -> Result<(), ProtocolError> {
-    let Some(owner) = acting_for(host, client_id) else {
-        return Ok(());
-    };
-    let registry = registry(host).map_err(internal)?;
-    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    // A batch reservation can commit after request authorization. Recheck
-    // under the same writer lock that admits those reservations.
-    require_unused_id(&registry, terminal)?;
-    registry
-        .own_terminal(Lineage(terminal), owner)
-        .map_err(internal)
-}
-
 /// What an agent's request to move a pane is about.
 pub(in crate::host) enum Mover {
     /// A person's connection, which may move any pane.
@@ -506,7 +486,7 @@ fn carries_foreign_peer_capability(
         && !own_peer_request(host, client_id, request)
 }
 
-fn acting_for(host: &SharedHost, client_id: ClientId) -> Option<Lineage> {
+pub(in crate::host) fn acting_for(host: &SharedHost, client_id: ClientId) -> Option<Lineage> {
     host.lock()
         .unwrap_or_else(|p| p.into_inner())
         .agent_clients
@@ -535,13 +515,17 @@ fn require_unused_id(
     terminal: TerminalId,
 ) -> Result<(), ProtocolError> {
     if registry.lineage_recorded(terminal).map_err(internal)? {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::TerminalAlreadyExists,
-            format!("terminal {terminal} was already used"),
-            false,
-        ));
+        return Err(used_terminal_id(terminal));
     }
     Ok(())
+}
+
+pub(in crate::host) fn used_terminal_id(terminal: TerminalId) -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::TerminalAlreadyExists,
+        format!("terminal {terminal} was already used"),
+        false,
+    )
 }
 
 /// Why a lineage may change a terminal.

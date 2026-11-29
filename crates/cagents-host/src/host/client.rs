@@ -2652,7 +2652,6 @@ fn process_admitted_request(
         }
         ClientRequest::Spawn { session, options } => {
             tracing::debug!(target: "cagents::pane_open", stage = "spawn_received", terminal = %session.id);
-            super::agent_execution::terminals::adopt(host, client_id, session.id)?;
             let terminal = spawn_terminal(host, client_id, session, options)?;
             {
                 let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
