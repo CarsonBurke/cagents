@@ -6583,8 +6583,10 @@ fn save_prior_terminal_outputs(
 
 fn backfill_prior_terminal_output(transaction: &Transaction<'_>) -> Result<()> {
     let repairable = {
+        // The claim only depends on the payload. A raw SQLite row ID lets us
+        // repair it even if its synthetic card ID is unreadable.
         let mut statement = transaction.prepare(&format!(
-            "SELECT card_id, content_json FROM cards
+            "SELECT rowid, content_json FROM cards
              WHERE workspace_id = ?1 AND {COMPACT_TERMINAL_ARCHIVE}"
         ))?;
         let mut rows = statement.query([TRANSCRIPT_ARCHIVE_WORKSPACE])?;
@@ -6596,7 +6598,7 @@ fn backfill_prior_terminal_output(transaction: &Transaction<'_>) -> Result<()> {
             )
             .is_ok()
             {
-                cards.push(row.get::<_, String>(0)?);
+                cards.push(row.get::<_, i64>(0)?);
             }
         }
         cards
@@ -6604,7 +6606,7 @@ fn backfill_prior_terminal_output(transaction: &Transaction<'_>) -> Result<()> {
     if !repairable.is_empty() {
         let fields = archived_terminal_compatibility_fields()?;
         let mut update = transaction.prepare_cached(
-            "UPDATE cards SET content_json = json_patch(content_json, ?1) WHERE card_id = ?2",
+            "UPDATE cards SET content_json = json_patch(content_json, ?1) WHERE rowid = ?2",
         )?;
         for card in repairable {
             update.execute(params![fields, card])?;
@@ -16749,7 +16751,8 @@ mod tests {
                 save_prior_terminal_output(&transaction, None, terminal_id, Some(&path)).unwrap();
                 transaction
                     .execute(
-                        "UPDATE cards SET content_json = json_remove(content_json, '$.launch', '$.continuity')
+                        "UPDATE cards SET card_id = CAST(x'ff' AS TEXT),
+                            content_json = json_remove(content_json, '$.launch', '$.continuity')
                          WHERE workspace_id = ?1",
                         [TRANSCRIPT_ARCHIVE_WORKSPACE],
                     )
