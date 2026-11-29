@@ -1386,6 +1386,8 @@ pub enum GitHubError {
         checks: Vec<PullRequestCheck>,
         process: ProcessOutput,
     },
+    #[error("Several pull requests match this checkout's branch and commit")]
+    AmbiguousBranchHead,
     #[error("{0}")]
     Inspection(String),
 }
@@ -2009,9 +2011,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let mut exact = matching.iter().filter(|pr| pr.head_ref_oid == head_oid);
         let first = exact.next();
         if exact.next().is_some() {
-            return Err(GitHubError::Inspection(
-                "Several pull requests match this checkout's branch and commit".into(),
-            ));
+            return Err(GitHubError::AmbiguousBranchHead);
         }
         if let Some(first) = first {
             return Ok(Some(first.clone()));

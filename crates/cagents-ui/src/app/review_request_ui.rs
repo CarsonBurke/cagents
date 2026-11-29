@@ -350,7 +350,7 @@ mod tests {
                 generation: 1,
                 result: Ok(git_ui::RemoteRead {
                     availability,
-                    archived: Vec::new(),
+                    archived: Default::default(),
                     binding: Some(Box::new(RepositoryBinding {
                         local: Some(original.clone()),
                         resolved: None,
@@ -378,7 +378,7 @@ mod tests {
                     pull_requests: Vec::new(),
                     refreshed_at: 2,
                 },
-                archived: Vec::new(),
+                archived: Default::default(),
                 binding: Some(Box::new(RepositoryBinding {
                     local: Some(replacement.clone()),
                     resolved: Some(replacement.clone()),
@@ -401,7 +401,7 @@ mod tests {
                 availability: GitHubAvailability::Failed {
                     detail: "could not resolve the new remote".into(),
                 },
-                archived: Vec::new(),
+                archived: Default::default(),
                 binding: Some(Box::new(RepositoryBinding {
                     local: Some(original.clone()),
                     resolved: None,

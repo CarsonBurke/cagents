@@ -1699,7 +1699,7 @@ mod tests {
             generation: 1,
             result: Ok(git_ui::RemoteRead {
                 availability: availability(),
-                archived: Vec::new(),
+                archived: Default::default(),
                 binding: None,
             }),
         })));

@@ -459,11 +459,12 @@ impl Cagents {
 
     /// Sidebar discovery may notify about a merged checkout. Automatic checks
     /// retain all files and never authorize a physical removal.
-    pub(super) fn cleanup_merged_worktree_task(
+    pub(super) fn cleanup_merged_worktree_task<'a>(
         &mut self,
         project_id: ProjectId,
-        records: &[(WorktreeRecord, Option<StatusSnapshot>)],
-        pull_requests: &[crate::github::PullRequest],
+        records: Option<&[(WorktreeRecord, Option<StatusSnapshot>)]>,
+        recent: impl IntoIterator<Item = &'a crate::github::PullRequest>,
+        archived: &'a [ArchivedWorktreePr],
     ) -> Task<Message> {
         if !self.settings.auto_delete_merged_worktrees
             || crate::device::selected().is_some()
@@ -475,6 +476,18 @@ impl Cagents {
         let Some(repository) = self.review_repositories.get(&project_id).cloned() else {
             return Task::none();
         };
+        let records = records.or_else(|| self.refresh_ui.git.worktrees(project_id));
+        let Some(records) = records else {
+            return Task::none();
+        };
+        // Distinct checkouts can prove the same PR. Prefer the recent page
+        // when the PR is also there.
+        let pull_requests = archived
+            .iter()
+            .map(|association| &association.pull_request)
+            .chain(recent)
+            .map(|pr| (pr.number, pr))
+            .collect::<HashMap<_, _>>();
         let current_ids = records
             .iter()
             .map(|(record, _)| record.id)
@@ -493,7 +506,7 @@ impl Cagents {
                     .find(|row| row.id == record.id && row.path == record.path)?
                     .head_repository
                     .as_ref()?;
-                let pr = matching_attached_pr(record, source, pull_requests)?;
+                let pr = matching_attached_pr(record, source, pull_requests.values().copied())?;
                 // Nothing is removed, so open chats, terminals and editors in the
                 // worktree need no protection from this notice.
                 if pr.state.0 != "MERGED"
@@ -1848,11 +1861,22 @@ impl Cagents {
                             source.same_repository(&request.source_repository)
                         })
                 });
+                let current_head =
+                    self.refresh_ui
+                        .git
+                        .worktrees(target.project)
+                        .is_none_or(|records| {
+                            records.iter().any(|(record, _)| {
+                                record.id == id
+                                    && record.head_oid.as_deref() == Some(request.head_oid.as_str())
+                            })
+                        });
                 if attempt.generation != generation
                     || attempt.project != target.project
                     || attempt.request != request
                     || attempt.retained
                     || !current_row
+                    || !current_head
                     || self.project_ui.deletions.contains_key(&id)
                     || target.path != request.path
                     || project.repository != request.repository
@@ -4326,6 +4350,19 @@ pub(in crate::app) mod tests {
         (app, directory, project)
     }
 
+    pub(in crate::app) fn pending_merged_notice(app: &Cagents, id: WorktreeId) -> Option<Action> {
+        let attempt = app.project_ui.automatic_attempts.get(&id)?;
+        (!attempt.retained).then_some(Action::MergedWorktreeKept {
+            target: app.project_target(attempt.project, Some(id))?,
+            generation: attempt.generation,
+            request: attempt.request.clone(),
+            contents: Some(MergedWorktreeContents {
+                uncommitted: false,
+                ignored: Vec::new(),
+            }),
+        })
+    }
+
     fn row(app: &Cagents, id: WorktreeId) -> Option<&SidebarWorktree> {
         app.sidebar_model
             .projects
@@ -4387,7 +4424,12 @@ pub(in crate::app) mod tests {
         // worktree being the active workspace must not suppress a notice that
         // removes nothing.
         app.active_workspace = Some(linked.path.clone());
-        drop(app.cleanup_merged_worktree_task(project, &[(record.clone(), None)], &[pr.clone()]));
+        drop(app.cleanup_merged_worktree_task(
+            project,
+            Some(&[(record.clone(), None)]),
+            [&pr],
+            &[],
+        ));
         assert!(app.project_ui.automatic_attempts.contains_key(&linked.id));
         assert!(app.project_ui.deletions.is_empty());
         assert_eq!(row(&app, linked.id).unwrap().deletion, None);
@@ -4467,8 +4509,9 @@ pub(in crate::app) mod tests {
         for _ in 0..2 {
             drop(app.cleanup_merged_worktree_task(
                 project,
-                &[(record.clone(), None)],
-                &[pr.clone()],
+                Some(&[(record.clone(), None)]),
+                [&pr],
+                &[],
             ));
             assert!(app.project_ui.deletions.is_empty());
             assert_eq!(
@@ -4496,8 +4539,9 @@ pub(in crate::app) mod tests {
         other_pr.head_ref_name = "other".into();
         drop(app.cleanup_merged_worktree_task(
             project,
-            &[(record.clone(), None), (other_record, None)],
-            &[pr.clone(), other_pr],
+            Some(&[(record.clone(), None), (other_record, None)]),
+            [&pr, &other_pr],
+            &[],
         ));
         assert!(!app.project_ui.deletions.contains_key(&linked.id));
         assert!(app.project_ui.deletions.is_empty());
@@ -4541,7 +4585,12 @@ pub(in crate::app) mod tests {
             .at = Instant::now();
         record.head_oid = Some("b".repeat(40));
         pr.head_ref_oid = "b".repeat(40);
-        drop(app.cleanup_merged_worktree_task(project, &[(record.clone(), None)], &[pr.clone()]));
+        drop(app.cleanup_merged_worktree_task(
+            project,
+            Some(&[(record.clone(), None)]),
+            [&pr],
+            &[],
+        ));
         assert!(app.project_ui.deletions.is_empty());
         assert_eq!(row(&app, linked.id).unwrap().deletion, None);
         let fresh = &app.project_ui.automatic_attempts[&linked.id];
@@ -4593,7 +4642,7 @@ pub(in crate::app) mod tests {
         }));
         record.head_oid = Some("c".repeat(40));
         pr.head_ref_oid = "c".repeat(40);
-        drop(app.cleanup_merged_worktree_task(project, &[(record, None)], &[pr]));
+        drop(app.cleanup_merged_worktree_task(project, Some(&[(record, None)]), [&pr], &[]));
         let queued = app.project_ui.automatic_attempts[&linked.id].clone();
         drop(app.handle_project_action(Action::ConfirmDelete));
         assert!(!app.project_ui.automatic_attempts.contains_key(&linked.id));

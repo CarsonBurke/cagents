@@ -154,7 +154,7 @@ use crate::{
     account::{self, Account},
     design::{self, InspectorLayout, space},
     github::{
-        CreatePullRequestRequest, GitHubAvailability, GitHubRepoKey, GitHubService,
+        CreatePullRequestRequest, GitHubAvailability, GitHubError, GitHubRepoKey, GitHubService,
         PullRequestCreationOutcome,
     },
     inspector::{self, InspectorAction},
@@ -2537,7 +2537,7 @@ pub struct ArchivedWorktreePr {
 }
 
 impl ArchivedWorktreePr {
-    /// Orders associations by PR so cleanup can take each PR once.
+    /// Keeps association selection deterministic across resolver workers.
     fn sort_key(&self) -> (u64, crate::model::WorktreeId, &str) {
         (
             self.pull_request.number,
@@ -2559,6 +2559,13 @@ impl ArchivedWorktreePr {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ArchivedPrRefresh {
+    associations: Vec<ArchivedWorktreePr>,
+    /// The source and branch of each lookup that returned no usable answer.
+    unanswered: HashMap<crate::model::WorktreeId, (GitHubRepoKey, String)>,
+}
+
 /// Resolve branches missing from the recent PR page within their source
 /// repository. Historical results must name this head or an ancestor of it;
 /// branch names alone are shared by forks and can be reused after closure.
@@ -2569,14 +2576,14 @@ fn attached_worktree_pull_requests(
     recent: &[crate::github::PullRequest],
     head_repositories: &HashMap<crate::model::WorktreeId, GitHubRepoKey>,
     cancellation: &CancellationToken,
-) -> Vec<ArchivedWorktreePr> {
+) -> ArchivedPrRefresh {
     // One repository lookup wave at a time keeps a global refresh from
     // multiplying the eight gh subprocesses by the number of projects.
     let _lookup_guard = WORKTREE_PR_LOOKUP_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     if cancellation.is_cancelled() {
-        return Vec::new();
+        return ArchivedPrRefresh::default();
     }
     // Checkouts sharing a branch and HEAD share one lookup; each still
     // receives its own proof.
@@ -2623,7 +2630,7 @@ fn attached_worktree_pull_requests(
         missing[index].4.push(record.id);
     }
     if missing.is_empty() {
-        return Vec::new();
+        return ArchivedPrRefresh::default();
     }
     WORKTREE_PR_CACHE
         .lock()
@@ -2636,11 +2643,11 @@ fn attached_worktree_pull_requests(
                     Duration::from_secs(5 * 60)
                 }
         });
-    let found = Mutex::new(Vec::new());
+    let refresh = Mutex::new(ArchivedPrRefresh::default());
     std::thread::scope(|scope| {
         for shard in 0..8 {
             let missing = &missing;
-            let found = &found;
+            let refresh = &refresh;
             scope.spawn(move || {
                 for (branch, oid, path, head_repository, ids) in
                     missing.iter().skip(shard).step_by(8)
@@ -2687,13 +2694,24 @@ fn attached_worktree_pull_requests(
                                     .insert(cache_key, (Instant::now(), result.clone()));
                                 result
                             }
-                            Err(_) => continue,
+                            Err(GitHubError::AmbiguousBranchHead) => None,
+                            Err(_) => {
+                                refresh
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .unanswered
+                                    .extend(ids.iter().map(|&id| {
+                                        (id, (head_repository.clone(), branch.clone()))
+                                    }));
+                                continue;
+                            }
                         },
                     };
                     if let Some(pr) = resolved {
-                        found
+                        refresh
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
+                            .associations
                             .extend(ids.iter().map(|&worktree| ArchivedWorktreePr {
                                 pull_request: pr.clone(),
                                 worktree,
@@ -2704,22 +2722,24 @@ fn attached_worktree_pull_requests(
             });
         }
     });
-    let mut result = found.into_inner().unwrap_or_else(|p| p.into_inner());
-    result.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    let mut result = refresh.into_inner().unwrap_or_else(|p| p.into_inner());
+    result
+        .associations
+        .sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
     result
 }
 
 fn matching_attached_pr<'a>(
     record: &WorktreeRecord,
     head_repository: &GitHubRepoKey,
-    pull_requests: &'a [crate::github::PullRequest],
+    pull_requests: impl IntoIterator<Item = &'a crate::github::PullRequest>,
 ) -> Option<&'a crate::github::PullRequest> {
     if record.detached || record.bare {
         return None;
     }
     let branch = record.branch.as_deref()?.strip_prefix("refs/heads/")?;
     let oid = record.head_oid.as_deref()?;
-    let mut exact = pull_requests.iter().filter(|pr| {
+    let mut exact = pull_requests.into_iter().filter(|pr| {
         pr.head_ref_name == branch && pr.head_ref_oid == oid && pr.belongs_to_head(head_repository)
     });
     let first = exact.next()?;
@@ -19175,19 +19195,10 @@ impl Cagents {
                         })
                         .collect::<Vec<_>>();
                     apply_attached_worktree_prs(project, &worktrees, &archived);
-                    // Separate local HEADs can prove the same PR. Cleanup
-                    // continues to receive each historical PR only once.
-                    let mut archived_prs = archived
-                        .into_iter()
-                        .map(|association| association.pull_request)
-                        .collect::<Vec<_>>();
-                    archived_prs.dedup_by_key(|pr| pr.number);
-                    let merged = recent
-                        .into_iter()
-                        .chain(archived_prs)
-                        .collect::<Vec<_>>();
                     return Task::batch([
-                        self.cleanup_merged_worktree_task(project_id, &worktrees, &merged),
+                        self.cleanup_merged_worktree_task(
+                            project_id, Some(&worktrees), &recent, &archived,
+                        ),
                         self.start_git_reads(),
                     ]);
                 }
