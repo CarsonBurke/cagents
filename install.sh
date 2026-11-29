@@ -68,7 +68,7 @@ if [ "${CAGENTS_DAEMON_LEASE_FD:-}" = 3 ] \
     # Preserve command -v detection for optional and missing tools. Aliases
     # apply inside functions and command substitutions too.
     for installer_utility in awk cat chmod cp curl find flock getconf gh \
-        gtk-update-icon-cache id ln mkdir mktemp mv readlink rm rmdir sed \
+        gtk-update-icon-cache id ln mkdir mktemp mv od readlink rm rmdir sed \
         sha256sum shasum sleep sync tar uname update-desktop-database; do
         if command -v "$installer_utility" >/dev/null 2>&1; then
             alias "$installer_utility=installer_tool $installer_utility"
@@ -1808,75 +1808,87 @@ fi
 if [ -e "$PREFIX" ] && [ ! -d "$PREFIX" ]; then
     fail "installation root is not a directory: $PREFIX"
 fi
-INSTALL_ROOT_MARKER=$PREFIX/.cagents-install-root
-INSTALL_ROOT_TEXT='cagents install root'
+install_root_marker_bytes() {
+    # Read one bounded snapshot that preserves every byte, including the
+    # newline. A concurrent write can extend a prefix while we read it.
+    od -An -v -tx1 -w"$marker_limit" -N "$marker_limit" "$@"
+}
 
-# An interrupted marker write leaves a private file containing at most
-# the expected bytes. Recover it only before publishing any install files.
+install_root_marker_published() {
+    [ -f "$marker" ] && [ ! -L "$marker" ] || return 1
+    published_bytes=$(install_root_marker_bytes "$marker") || return 1
+    [ "$published_bytes" = "$marker_expected" ]
+}
+
+private_install_root() {
+    [ "$(find "$PREFIX" -maxdepth 0 -type d -uid "$marker_uid" ! -perm /022 -print)" = "$PREFIX" ]
+}
+
 recoverable_install_root_marker() {
-    install_marker_bytes=$(find "$1" -maxdepth 0 -type f -uid "$(id -u)" -links 1 -perm 0600 -printf '%s') \
+    [ "$(find "$1" -maxdepth 0 -type f -uid "$marker_uid" -links 1 -perm 0600 -print)" = "$1" ] \
         || return 1
-    [ -n "$install_marker_bytes" ] && [ "$install_marker_bytes" -le "$((${#INSTALL_ROOT_TEXT} + 1))" ] \
-        || return 1
-    # Keep any trailing newline and reject bytes the shell could not retain.
-    install_marker_partial=$(cat "$1" && printf .) || return 1
-    install_marker_partial=${install_marker_partial%.}
-    [ "${#install_marker_partial}" -eq "$install_marker_bytes" ] || return 1
-    case "$INSTALL_ROOT_TEXT
-" in "$install_marker_partial"*) return 0 ;; esac
+    partial_bytes=$(install_root_marker_bytes "$1" 2>/dev/null) || return 1
+    case "$marker_expected" in "$partial_bytes"*) return 0 ;; esac
     return 1
 }
 
-root_owned=0
-if [ -e "$INSTALL_ROOT_MARKER" ] || [ -L "$INSTALL_ROOT_MARKER" ]; then
-    [ -f "$INSTALL_ROOT_MARKER" ] && [ ! -L "$INSTALL_ROOT_MARKER" ] \
-        || fail "unsafe installation marker at $PREFIX"
-    if [ "$(cat "$INSTALL_ROOT_MARKER")" = "$INSTALL_ROOT_TEXT" ]; then
-        root_owned=1
-    else
-        recoverable_install_root_marker "$INSTALL_ROOT_MARKER" \
-            || fail "unrecognized installation marker at $PREFIX"
+publish_install_root_marker() {
+    if [ -e "$marker" ] || [ -L "$marker" ]; then
+        [ -f "$marker" ] && [ ! -L "$marker" ] || fail "unsafe installation marker at $PREFIX"
+        if install_root_marker_published; then return 0; fi
+        recoverable_install_root_marker "$marker" || fail "unrecognized installation marker at $PREFIX"
     fi
-fi
-if [ "$root_owned" -eq 0 ]; then
-    if [ -d "$PREFIX" ]; then
-        entries=$(find "$PREFIX" -mindepth 1 -maxdepth 1 \
-            ! -name "${INSTALL_ROOT_MARKER##*/}" ! -name "${INSTALL_ROOT_MARKER##*/}.pending.??????" -print -quit) \
-            || fail "cannot inspect $PREFIX"
-        [ -z "$entries" ] || fail "refusing to use non-empty unowned directory $PREFIX"
+    mkdir -p "$PREFIX" || fail "cannot create the installation directory at $PREFIX"
+    private_install_root || fail 'refusing to initialize an installation marker in a directory you do not privately own'
+    entries=$(find "$PREFIX" -mindepth 1 -maxdepth 1 \
+        ! -name "${marker##*/}" ! -name "${marker##*/}.pending.$marker_suffix" -print -quit) \
+        || fail "cannot inspect $PREFIX"
+    if [ -n "$entries" ]; then
+        # Another installer may have published the marker and begun staging.
+        install_root_marker_published || fail "refusing to use non-empty unowned directory $PREFIX"
+        return 0
     fi
-    mkdir -p "$PREFIX"
-    [ "$(find "$PREFIX" -maxdepth 0 -type d -uid "$(id -u)" ! -perm /022 -print)" = "$PREFIX" ] \
-        || fail "refusing to initialize an installation marker in a directory you do not privately own"
-    for pending_marker in "$INSTALL_ROOT_MARKER".pending.??????; do
-        [ -e "$pending_marker" ] || [ -L "$pending_marker" ] || continue
-        if ! recoverable_install_root_marker "$pending_marker"; then
-            [ ! -e "$pending_marker" ] && [ ! -L "$pending_marker" ] \
+    for pending in "$marker".pending.$marker_suffix; do
+        [ -e "$pending" ] || [ -L "$pending" ] || continue
+        if ! recoverable_install_root_marker "$pending"; then
+            [ ! -e "$pending" ] && [ ! -L "$pending" ] \
                 || fail "unsafe pending installation marker at $PREFIX"
         fi
     done
-    # Separate installer runtimes can share a prefix. Write and rename a
-    # private path so one can never publish another installer's partial write.
-    install_marker_temp=$(mktemp "$INSTALL_ROOT_MARKER.pending.XXXXXX") \
-        || fail "cannot stage the installation marker at $PREFIX"
-    printf '%s\n' "$INSTALL_ROOT_TEXT" > "$install_marker_temp" \
-        || fail "cannot write the installation marker at $PREFIX"
-    if ! mv -Tf "$install_marker_temp" "$INSTALL_ROOT_MARKER"; then
-        [ ! -e "$install_marker_temp" ] && [ ! -L "$install_marker_temp" ] \
-            && [ -f "$INSTALL_ROOT_MARKER" ] && [ ! -L "$INSTALL_ROOT_MARKER" ] \
-            && [ "$(cat "$INSTALL_ROOT_MARKER")" = "$INSTALL_ROOT_TEXT" ] \
-            || fail "cannot publish the installation marker at $PREFIX"
+    # Each installer writes its own temporary file on the prefix's volume.
+    marker_temp=$(mktemp "$marker.pending.XXXXXX") || fail "cannot stage the installation marker at $PREFIX"
+    printf '%s' "$marker_text" > "$marker_temp" || fail "cannot write the installation marker at $PREFIX"
+    if ! move_error=$(mv -Tf "$marker_temp" "$marker" 2>&1); then
+        # A concurrent installer can collect this path after publishing.
+        if [ -e "$marker_temp" ] || [ -L "$marker_temp" ] || ! install_root_marker_published; then
+            [ -z "$move_error" ] || printf '%s\n' "$move_error" >&2
+            fail "cannot publish the installation marker at $PREFIX"
+        fi
     fi
-fi
-# A retry can find the canonical marker already published. Collect only
-# the installer's own temporary marker bytes in a private prefix.
-for pending_marker in "$INSTALL_ROOT_MARKER".pending.??????; do
-    [ -e "$pending_marker" ] || continue
-    [ "$(find "$PREFIX" -maxdepth 0 -type d -uid "$(id -u)" ! -perm /022 -print)" = "$PREFIX" ] || break
-    if recoverable_install_root_marker "$pending_marker"; then
-        rm -f "$pending_marker" || :
-    fi
-done
+}
+
+prepare_install_root_marker() (
+    marker=$PREFIX/.cagents-install-root
+    marker_text='cagents install root
+'
+    marker_limit=$((${#marker_text} + 1))
+    marker_expected=$(printf '%s' "$marker_text" | install_root_marker_bytes) \
+        || fail 'cannot prepare installation marker bytes'
+    marker_uid=$(id -u) || fail 'cannot determine the installer user'
+    alphanumeric='[0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]'
+    marker_suffix=$alphanumeric$alphanumeric$alphanumeric$alphanumeric$alphanumeric$alphanumeric
+    install_root_marker_published || publish_install_root_marker
+
+    # Once the canonical marker exists, remove only known staging residue.
+    for pending in "$marker".pending.$marker_suffix; do
+        [ -e "$pending" ] || continue
+        private_install_root || break
+        if recoverable_install_root_marker "$pending"; then
+            rm -f "$pending" || :
+        fi
+    done
+)
+prepare_install_root_marker || exit 1
 if [ -L "$PREFIX/versions" ] || { [ -e "$PREFIX/versions" ] && [ ! -d "$PREFIX/versions" ]; }; then
     fail "unsafe versions path at $PREFIX"
 fi
