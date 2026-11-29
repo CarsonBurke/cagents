@@ -259,7 +259,9 @@ fn inspect(request: Request) -> Result<SourceInspection, String> {
                 if missing
                     && matches!(
                         evidence.classify_for_resume(source),
-                        SavedExecution::Ended | SavedExecution::Unrecorded
+                        SavedExecution::Ended
+                            | SavedExecution::Unrecorded
+                            | SavedExecution::ConflictingRetirements
                     )
                 {
                     continue;
@@ -648,6 +650,9 @@ enum SavedExecution {
     /// conversation to reopen: the destination keeps the pane and refuses to
     /// resume or replace it. The update keeps it stopped for explicit recovery.
     Unrecorded,
+    /// Every actor ended, but its installed retirements name more than one
+    /// confirmed conversation for the same unnamed pane.
+    ConflictingRetirements,
 }
 
 /// The source daemon's own ownership evidence, read without its lease and
@@ -680,6 +685,7 @@ type Census = Vec<(
 struct RetirementEvidence {
     owner: crate::daemon::holder_registry::Record,
     installed: bool,
+    confirmed_session: Option<String>,
 }
 
 impl RetirementEvidence {
@@ -1004,16 +1010,25 @@ impl ExecutionEvidence {
 
     fn classify_retirements<'a>(
         &self,
-        mut owners: impl Iterator<Item = &'a crate::daemon::holder_registry::Record>,
+        owners: impl Iterator<Item = &'a crate::daemon::holder_registry::Record>,
     ) -> SavedExecution {
         let Ok(retired) = &self.retired else {
             return SavedExecution::Unchecked;
         };
-        if owners.any(|owner| !retired.iter().any(|item| item.allows_resume(owner))) {
-            SavedExecution::Unrecorded
-        } else {
-            SavedExecution::Ended
+        let mut conversation = None;
+        for owner in owners {
+            let Some(retirement) = retired.iter().find(|item| item.allows_resume(owner)) else {
+                return SavedExecution::Unrecorded;
+            };
+            if let Some(confirmed) = retirement.confirmed_session.as_deref()
+                && conversation
+                    .replace(confirmed)
+                    .is_some_and(|earlier| earlier != confirmed)
+            {
+                return SavedExecution::ConflictingRetirements;
+            }
         }
+        SavedExecution::Ended
     }
 
     /// A pane with no issued proof names no daemon that owns it. If it once
@@ -1380,6 +1395,7 @@ pub(super) fn execution_end(
                 retired.then_some(RetirementEvidence {
                     owner,
                     installed: false,
+                    confirmed_session: None,
                 })
             })
             .collect()
@@ -1400,7 +1416,9 @@ pub(super) fn execution_end(
         evidence.classify(source)
     };
     match saved {
-        SavedExecution::Ended | SavedExecution::Unrecorded => ExecutionEnd::Ended,
+        SavedExecution::Ended
+        | SavedExecution::Unrecorded
+        | SavedExecution::ConflictingRetirements => ExecutionEnd::Ended,
         SavedExecution::Running => ExecutionEnd::Running,
         SavedExecution::Unproved | SavedExecution::Unchecked => ExecutionEnd::Unproved,
     }
@@ -2248,22 +2266,20 @@ fn read_retired_owners(path: &Path) -> Result<Vec<RetirementEvidence>, String> {
         let ownership: String = row.get(1).map_err(|error| error.to_string())?;
         let ownership: crate::host::model::NativeActorOwnership =
             serde_json::from_str(&ownership).map_err(|error| error.to_string())?;
-        let installed = !ownership.is_pending()
-            && actor == ownership.actor().to_string()
-            && row
-                .get_ref(2)
-                .ok()
-                .and_then(|receipt| receipt.as_str().ok())
-                .and_then(|receipt| {
-                    crate::host::model::NativeActorRetirement::decode(ownership.actor(), receipt)
-                        .ok()
-                })
-                .is_some_and(|receipt| {
-                    !receipt.is_pending() && receipt.owner() == ownership.owner()
-                });
+        let receipt = row
+            .get_ref(2)
+            .ok()
+            .filter(|_| !ownership.is_pending() && actor == ownership.actor().to_string())
+            .and_then(|receipt| receipt.as_str().ok())
+            .and_then(|receipt| {
+                crate::host::model::NativeActorRetirement::decode(ownership.actor(), receipt).ok()
+            })
+            .filter(|receipt| !receipt.is_pending() && receipt.owner() == ownership.owner());
         retired.push(RetirementEvidence {
             owner: ownership.owner().clone(),
-            installed,
+            installed: receipt.is_some(),
+            confirmed_session: receipt
+                .and_then(|receipt| receipt.confirmed_session().map(str::to_owned)),
         });
     }
     Ok(retired)
@@ -2363,9 +2379,16 @@ fn saved_chat_problem(
     if execution == Some(SavedExecution::Ended) {
         return None;
     }
-    if execution == Some(SavedExecution::Unrecorded) {
+    let stopped_reason = match execution {
+        Some(SavedExecution::Unrecorded) => Some("ended before it recorded its conversation"),
+        Some(SavedExecution::ConflictingRetirements) => {
+            Some("its retired Claude actors confirmed different conversations")
+        }
+        _ => None,
+    };
+    if let Some(reason) = stopped_reason {
         return Some((
-            "ended before it recorded its conversation".into(),
+            reason.into(),
             "Choose Resume conversation in the new tab (+) menu to find a saved conversation, or start a new conversation",
         ));
     }
@@ -3119,6 +3142,7 @@ mod tests {
         RetirementEvidence {
             owner,
             installed: true,
+            confirmed_session: None,
         }
     }
 
@@ -3193,6 +3217,48 @@ mod tests {
     }
 
     #[test]
+    fn earlier_boot_retirements_with_conflicting_conversations_stop_update_resume() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let path = directory.path().join("registry.sqlite3");
+        let mut registry = crate::host::model::Registry::at(&path).unwrap();
+        let boot = BootId::new("earlier-boot");
+        let mut unnamed = retained_card(boot.clone());
+        unnamed.launch.session_id = None;
+        for _ in 0..2 {
+            let mut confirmed = unnamed.clone();
+            confirmed.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+            let mut retired = owner(&confirmed, ended_process(), ended_process());
+            retired.boot = boot.clone();
+            let actor = uuid::Uuid::new_v4();
+            registry
+                .register_native_actor_ownership(actor, &retired, &unnamed, Err("no account scope"))
+                .unwrap();
+            registry
+                .commit_native_actor_retirement(
+                    actor,
+                    &retired,
+                    &confirmed,
+                    Err("no account scope"),
+                    confirmed.launch.session_id.as_deref(),
+                )
+                .unwrap();
+        }
+        let holders = tempfile::tempdir_in("/var/tmp").unwrap();
+        let mut evidence = evidence(holders.path(), read_census(&path).unwrap());
+        evidence.retired = read_retired_owners(&path);
+
+        let (reason, recovery) = saved_chat_problem(&unnamed, &[], &evidence, || {
+            panic!("the confirmed retirement conflict should be reported directly")
+        })
+        .expect("the update must disclose that this pane cannot resume automatically");
+        assert_eq!(
+            reason,
+            "its retired Claude actors confirmed different conversations"
+        );
+        assert!(recovery.contains("Resume conversation"));
+    }
+
+    #[test]
     fn verified_retired_pane_read_from_the_real_census_has_nothing_to_preserve() {
         use crate::account::scope::LaunchAccountScope;
         use std::os::unix::fs::MetadataExt;
@@ -3246,7 +3312,10 @@ mod tests {
         evidence.retired = read_retired_owners(&path);
         assert_eq!(
             evidence.retired,
-            Ok(vec![installed_retirement(retired.clone())])
+            Ok(vec![RetirementEvidence {
+                confirmed_session: card.launch.session_id.clone(),
+                ..installed_retirement(retired.clone())
+            }])
         );
         assert_eq!(
             evidence.classify_for_resume(&issued),
@@ -3273,6 +3342,7 @@ mod tests {
         let cleanup_only = Ok(vec![RetirementEvidence {
             owner: retired,
             installed: false,
+            confirmed_session: None,
         }]);
         assert_eq!(read_retired_owners(&path), cleanup_only);
         let mut invalid = receipt;
@@ -4885,6 +4955,7 @@ mod tests {
         evidence.retired = Ok(vec![RetirementEvidence {
             owner: actor.clone(),
             installed: false,
+            confirmed_session: None,
         }]);
         assert_eq!(
             evidence.classify_for_resume(&pane),
