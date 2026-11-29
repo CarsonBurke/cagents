@@ -87,7 +87,7 @@ const clip = (text, width) => (text.length > width ? `${text.slice(0, width - 1)
 function wrap(text, width, limit) {
     const lines = [];
     let current = '';
-    for (const word of text.split(' ')) {
+    for (const word of text.split(/\s+/).filter(Boolean)) {
         const candidate = current ? `${current} ${word}` : word;
         if (candidate.length <= width) {
             current = candidate;
@@ -208,7 +208,9 @@ function describe() {
     const width = columns() - 2;
     for (const message of messages.slice(-4)) {
         const mark = message.role === 'user' ? '>' : accent('●');
-        const [first, ...rest] = wrap(message.text, width, 6);
+        // The recap is prose; a fenced block flattened into it reads as noise.
+        const prose = message.text.replace(/```[\s\S]*?(?:```|$)/g, ' ');
+        const [first, ...rest] = wrap(prose, width, 6);
         out(`${mark} ${first}\n${rest.map((line) => `  ${line}\n`).join('')}\n`);
     }
 }
