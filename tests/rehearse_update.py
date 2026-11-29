@@ -1145,6 +1145,50 @@ class ChatViews(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'no unique sidebar reference'):
             scenario.sidebar_channel_ref(observation,'Codex rehearsal')
 
+    def test_channel_navigation_reobserves_after_a_row_moves_under_the_click(self):
+        scenario = self.module()
+        with tempfile.TemporaryDirectory(prefix='ru-sidebar-',dir='/var/tmp') as directory:
+            root = Path(directory)
+            database = scenario.window_store(root,'main')
+            database.parent.mkdir(parents=True)
+            key = 'workspace:workspace:navigation:active_thread'
+            with closing(sqlite3.connect(database)) as db, db:
+                db.executescript('CREATE TABLE workspaces(workspace_id TEXT,focused_card_id TEXT);'
+                                 'CREATE TABLE cards(card_id TEXT,workspace_id TEXT,existence_json TEXT);'
+                                 'CREATE TABLE metadata(key TEXT,value TEXT);')
+                db.execute('INSERT INTO workspaces VALUES (?,?)', ('workspace','console-card'))
+                db.execute('INSERT INTO cards VALUES (?,?,?)', ('claude-card','workspace','"open"'))
+                db.execute('INSERT INTO metadata VALUES (?,?)', (key,'"console-channel"'))
+            rehearsal = scenario.Rehearsal(root,SCRIPT)
+            window = {'id':2,'focused':True}
+            title = 'Release Details: rollout'
+            observations = iter([{'window':window,'runs':[{'ref':ref,'text':title,'x':33,'y':y}]}
+                                 for ref,y in [('before-shift',198),('after-shift',230)]])
+            clicks = []
+            def call(*arguments, **_kwargs):
+                if arguments==('drive','--json','observe'):
+                    return 0,json.dumps(next(observations))
+                if arguments[:2]==('drive','click'):
+                    reference = arguments[3]
+                    clicks.append(reference)
+                    # The first stale coordinate selects the console. Only
+                    # the ref from the new frame selects the target row.
+                    if reference=='after-shift':
+                        with closing(sqlite3.connect(database)) as db, db:
+                            db.execute('UPDATE workspaces SET focused_card_id=?', ('claude-card',))
+                            db.execute('UPDATE metadata SET value=? WHERE key=?', ('"claude-channel"',key))
+                return 0,''
+            now = 0
+            def sleep(seconds):
+                nonlocal now
+                now += seconds
+            with patch.object(rehearsal,'call',side_effect=call), \
+                    patch.object(scenario.time,'monotonic',side_effect=lambda:now), \
+                    patch.object(scenario.time,'sleep',side_effect=sleep):
+                self.assertTrue(rehearsal.focus_seeded_card('main',window,title,'claude-card','claude-channel'))
+            self.assertEqual(clicks,['before-shift','after-shift'])
+            self.assertFalse(scenario.focused_card_in_channel(root,'main','claude-card','console-channel'))
+
     def test_paused_capture_requires_connected_history_and_only_clicks_reconnect(self):
         scenario = self.module()
         with tempfile.TemporaryDirectory(prefix='ru-history-', dir="/var/tmp") as directory:
@@ -1358,7 +1402,7 @@ class ChatViews(unittest.TestCase):
                 # The seeded agent is read by its ID, never found by its name.
                 self.assertEqual(args,('--no-start','agent','status','seed-agent'))
                 return 0, {'data':{'agent':current,'run':{'id':'seed-run','state':'Succeeded'}}}
-            window = {'id':42}
+            window = {'id':42,'focused':True}
             def call(*args,**kwargs):
                 calls.append(args)
                 return 0, json.dumps({'window':window,'painted':True,'frame':'/private/frame.png','runs':[
@@ -1366,6 +1410,7 @@ class ChatViews(unittest.TestCase):
             with patch.object(rehearsal,'cli',side_effect=cli), \
                     patch.object(rehearsal,'call',side_effect=call), \
                     patch.object(rehearsal,'mapped',return_value={'main':window,'second':window}), \
+                    patch.object(scenario,'focused_card_in_channel',return_value=True), \
                     patch.object(scenario,'selected_chat',return_value={'session':chat}) as selected:
                 evidence = rehearsal.capture_chats('before')
             self.assertEqual(len(evidence),2)
@@ -1381,6 +1426,7 @@ class ChatViews(unittest.TestCase):
             with patch.object(rehearsal,'cli',side_effect=cli), \
                     patch.object(rehearsal,'call',side_effect=call), \
                     patch.object(rehearsal,'mapped',return_value={'main':window,'second':window}), \
+                    patch.object(scenario,'focused_card_in_channel',return_value=True), \
                     patch.object(scenario,'selected_chat',side_effect=conflicting_view):
                 with self.assertRaisesRegex(RuntimeError,'two windows disagree'):
                     rehearsal.capture_chats('before')

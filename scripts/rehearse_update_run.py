@@ -732,10 +732,24 @@ def visible_phrase(text, phrase):
     return False
 
 
+def window_store(root, slot):
+    data = Path(root)/'home/.local/share/cagents'
+    return data/'sessions.sqlite3' if slot == 'main' else data/'windows'/slot/'sessions.sqlite3'
+
+
+def focused_card_in_channel(root, slot, card_id, channel_id):
+    with closing(sqlite3.connect(window_store(root, slot).as_uri()+'?mode=ro', uri=True, timeout=1)) as db:
+        active = db.execute(
+            'SELECT m.value FROM cards c JOIN workspaces w ON c.workspace_id=w.workspace_id '
+            "JOIN metadata m ON m.key='workspace:'||w.workspace_id||':navigation:active_thread' "
+            'WHERE c.card_id=? AND c.card_id=w.focused_card_id AND c.existence_json=?',
+            (card_id, '"open"')).fetchone()
+    return active is not None and json.loads(active[0])==channel_id
+
+
 def selected_chat(root, slot, card_id, channel_id, expected, required_thread=None):
     """Read the exact saved selection; visible labels grant no identity."""
-    data = Path(root)/'home/.local/share/cagents'
-    database = data/'sessions.sqlite3' if slot == 'main' else data/'windows'/slot/'sessions.sqlite3'
+    database = window_store(root, slot)
     with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=1)) as connection:
         connection.execute('PRAGMA query_only=ON')
         connection.execute('BEGIN')
@@ -1614,6 +1628,28 @@ class Rehearsal:
                            'output':json.dumps({'phases':phases,'failed':failed,'updated':updated,
                                                 'daemon':[owner,successor],'windows':closed})})
 
+    def focus_seeded_card(self, slot, window, title, card_id, channel_id):
+        self.call('wm','action','focus-window','--id',window['id'])
+        # The published app debounces navigation saves for one second.
+        for persistence_wait in (3,3,15):
+            observation = self.observe_focused_window(window)
+            if observation is None:
+                raise RuntimeError(f'channel navigation selected the wrong window for {slot}')
+            reference = sidebar_channel_ref(observation,title)
+            self.call('drive','click','--stale-ok',reference,'--settle','0',timeout=30)
+            self.park_pointer()
+            # A row can move between OCR and the click. Give persistence time
+            # to record the selected card before locating the row again.
+            settle = time.monotonic()+persistence_wait
+            while time.monotonic()<settle:
+                try:
+                    if focused_card_in_channel(self.root,slot,card_id,channel_id):
+                        return True
+                except (sqlite3.Error, OSError):
+                    pass
+                time.sleep(.1)
+        return False
+
     def capture_chats(self, side, *, baseline='before'):
         """Exercise the seeded chats themselves, preserving UUID-bound evidence."""
         seeds = json.loads((self.root/'seeds.json').read_text())['items']
@@ -1648,15 +1684,9 @@ class Rehearsal:
             for slot, window in sorted(windows.items()):
                 if slot not in ('main','second'):
                     continue
-                self.call('wm','action','focus-window','--id',window['id'])
-                _, navigation = self.call('drive','--json','observe',timeout=30)
-                navigation = json.loads(navigation)
-                if navigation['window']['id'] != window['id']:
-                    raise RuntimeError(f'chat navigation selected the wrong window for {slot}')
-                reference = sidebar_channel_ref(navigation,title)
-                self.call('drive','click','--stale-ok',reference,'--settle','0',timeout=30)
-                # Keep hover labels away from subsequent navigation and shots.
-                self.park_pointer()
+                if not self.focus_seeded_card(slot,window,title,original['id'],channel_id):
+                    self.call('shot',f'{side}-{provider}-{slot}-selection-failed',timeout=45,check=False)
+                    raise RuntimeError(f'{slot} did not focus exact seeded {provider} card {original["id"]}')
                 required_thread = None
                 if side != 'before':
                     previous = next(view for view in originals
@@ -1759,15 +1789,9 @@ class Rehearsal:
         for slot, window in sorted(self.mapped().items()):
             if slot not in ('main','second'):
                 continue
-            self.call('wm','action','focus-window','--id',window['id'])
-            _, text = self.call('drive','--json','observe',timeout=30)
-            observation = json.loads(text)
-            if observation['window']['id'] != window['id']:
-                raise RuntimeError('console navigation selected another window')
-            self.call('drive','click','--stale-ok',sidebar_channel_ref(observation,title),'--settle','0',timeout=30)
-            self.park_pointer()
-            data = self.root/'home/.local/share/cagents'
-            database = data/'sessions.sqlite3' if slot=='main' else data/'windows'/slot/'sessions.sqlite3'
+            if not self.focus_seeded_card(slot,window,title,agent['id'],channel_id):
+                raise RuntimeError(f'{slot} did not select the original console pane')
+            database = window_store(self.root, slot)
             deadline = time.monotonic()+15
             selected = None
             while time.monotonic()<deadline:
