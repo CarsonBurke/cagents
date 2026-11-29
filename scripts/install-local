@@ -208,6 +208,7 @@ build_commit() {
 CANDIDATE=$PREFIX/versions/$VERSION
 STAGED_MARKER=$CANDIDATE/.cagents-local-candidate-v1
 ARCHIVE_RECEIPT=$CANDIDATE/.cagents-local-stage-archive-v1
+FIRST_INSTALL_RECEIPT=$CANDIDATE/.cagents-local-first-install-v1
 owned_directory() {
     [[ $(find "$1" -maxdepth 0 -type d -uid "$EUID" ! -perm /022 -print 2>/dev/null) == "$1" ]]
 }
@@ -230,7 +231,11 @@ if [[ $selected_version =~ ^[0-9][-0-9A-Za-z.+~]*[+]local[.][0-9a-f]{9,64}$ ]] &
 fi
 
 FRESH_INSTALL=0
-if [[ $PREFIX/current -ef $CANDIDATE ]]; then
+if [[ -e $FIRST_INSTALL_RECEIPT || -L $FIRST_INSTALL_RECEIPT ]]; then
+    ARCHIVE_RECEIPT=$FIRST_INSTALL_RECEIPT
+    FRESH_INSTALL=1
+fi
+if [[ $PREFIX/current -ef $CANDIDATE ]] && ((FRESH_INSTALL == 0)); then
     printf '%s is already current; skipping the build.\n' "$VERSION"
 else
     saved_digest=
