@@ -1401,7 +1401,7 @@ mod tests {
         let own_pid = std::process::id() as libc::pid_t;
         for errno in [libc::ENOENT, libc::ESRCH] {
             let mut injected = false;
-            let mut read = |pid| {
+            let read = |pid| {
                 if pid == own_pid {
                     injected = true;
                     Err(io::Error::from_raw_os_error(errno))
@@ -1410,7 +1410,10 @@ mod tests {
                 }
             };
             #[cfg(target_os = "linux")]
-            let read = |entry: LinuxProcessEntry, _| read(entry.pid);
+            let read = {
+                let mut read = read;
+                move |entry: LinuxProcessEntry, _| read(entry.pid)
+            };
             let census = census_with(Instant::now() + Duration::from_secs(2), read).unwrap();
             assert!(injected, "the census must inspect its own process");
             assert!(

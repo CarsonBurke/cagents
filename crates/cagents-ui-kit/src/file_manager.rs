@@ -54,9 +54,12 @@ async fn show_item(uri: Url) -> Result<(), String> {
     let mut open = tokio::process::Command::new(MACOS_OPEN);
     // `--` keeps a name starting with a dash from reading as an option.
     open.args(["-R", "--"]).arg(path);
-    run_opener(open)
-        .await
-        .map_err(|status| format!("Finder could not reveal the item: {status}"))
+    run_opener(open).await.map_err(|failure| {
+        format!(
+            "Finder could not reveal the item: open {}",
+            failure.into_message()
+        )
+    })
 }
 
 /// macOS's opener, by absolute path so a `PATH` entry cannot stand in for it.
