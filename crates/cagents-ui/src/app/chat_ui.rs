@@ -518,6 +518,9 @@ pub enum Action {
         attachment_draft::Ticket,
         Result<Vec<Attachment>, clipboard_image::StagingError>,
     ),
+    /// How much of an attachment being sent to a device window's device has
+    /// arrived there: bytes received, of how many.
+    AttachmentProgress(Target, uuid::Uuid, u64, u64),
     Submit(Target, PromptMode),
     /// A press of one of the composer's send controls. It submits like
     /// [`Action::Submit`], then returns the keyboard to the draft: the control
@@ -1114,6 +1117,7 @@ impl Action {
             Self::PasteRefused(..) => "PasteRefused",
             Self::ImageSaved(..) => "ImageSaved",
             Self::AttachmentsPrepared(..) => "AttachmentsPrepared",
+            Self::AttachmentProgress(..) => "AttachmentProgress",
             Self::Submit(..) => "Submit",
             Self::SubmitControl(..) => "SubmitControl",
             Self::HistoryOlder(..) => "HistoryOlder",
@@ -4037,6 +4041,8 @@ pub(super) struct Runtime {
     /// Clipboard reads and image writes still destined for this draft.
     pastes_pending: usize,
     attachment_bookmarks: HashMap<uuid::Uuid, attachment_draft::Bookmark>,
+    /// In a device window, how far the loading attachments have reached it.
+    attachment_transfers: AttachmentTransfers,
     attachment_jobs: HashMap<uuid::Uuid, attachment_draft::Lease>,
     attachment_order: Vec<uuid::Uuid>,
     image_pastes_saving: usize,
@@ -4274,6 +4280,123 @@ fn slash_invocation(draft: &str, snapshot: &Snapshot) -> Option<SlashInvocation>
 }
 
 /// What the composer sends for `text`, or why it will not.
+/// What an attachment's staging worker reports: bytes the device holds of
+/// what it is sent, of how many. Called from the worker's own thread.
+type StagingProgress = Box<dyn Fn(u64, u64) + Send + Sync>;
+
+/// Runs the staging `stage` builds around a progress report. Each report
+/// reaches the composer as an [`Action::AttachmentProgress`], dropping any it
+/// can't keep up with, and the staging's own message follows the last one.
+/// How far a device window's loading attachments have reached the device,
+/// shown as one share of their bytes.
+#[derive(Default)]
+struct AttachmentTransfers {
+    /// Bytes the device holds of each, of how many.
+    sent: HashMap<uuid::Uuid, (u64, u64)>,
+    /// The share last shown. A transfer that starts while others still run
+    /// adds bytes to send; the caption holds its share rather than fall
+    /// back, until the bytes sent catch up. A cancelled one leaves it.
+    shown: u64,
+}
+
+impl AttachmentTransfers {
+    fn report(&mut self, id: uuid::Uuid, received: u64, total: u64) {
+        // An image that starts after the others arrived begins a new share,
+        // rather than add to one already shown whole.
+        if !self.sent.contains_key(&id) && self.sent.values().all(|(r, t)| r >= t) {
+            self.clear();
+        }
+        self.sent.insert(id, (received, total));
+        self.show();
+    }
+
+    /// A sent image counts as whole until every image loading beside it
+    /// settles.
+    fn settle(&mut self, id: uuid::Uuid, pending: usize) {
+        if let Some((received, total)) = self.sent.get_mut(&id) {
+            *received = *total;
+        }
+        self.show();
+        self.end_unless(pending);
+    }
+
+    /// A cancelled image no longer belongs to what is being sent.
+    fn forget(&mut self, id: uuid::Uuid, pending: usize) {
+        self.sent.remove(&id);
+        self.shown = 0;
+        self.show();
+        self.end_unless(pending);
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.sent.is_empty()
+    }
+
+    fn end_unless(&mut self, pending: usize) {
+        if pending == 0 || self.sent.is_empty() {
+            self.clear();
+        }
+    }
+
+    fn show(&mut self) {
+        let (received, total) =
+            self.sent
+                .values()
+                .fold((0u64, 0u64), |(r, t), (received, total)| {
+                    (
+                        r.saturating_add(*received.min(total)),
+                        t.saturating_add(*total),
+                    )
+                });
+        let percent = (received.saturating_mul(100))
+            .checked_div(total)
+            .unwrap_or(0);
+        self.shown = self.shown.max(percent);
+    }
+
+    fn percent(&self) -> Option<u64> {
+        (!self.sent.is_empty()).then_some(self.shown)
+    }
+}
+
+fn staging_task<F>(
+    target: Target,
+    id: uuid::Uuid,
+    stage: impl FnOnce(StagingProgress) -> F + Send + 'static,
+) -> Task<Message>
+where
+    F: std::future::Future<Output = Message> + Send + 'static,
+{
+    use cosmic::iced::futures::SinkExt;
+    cosmic::task::stream(cosmic::iced::stream::channel(
+        4,
+        async move |mut output: cosmic::iced::futures::channel::mpsc::Sender<Message>| {
+            let (sender, receiver) = async_channel::bounded(2);
+            let work = stage(Box::new(move |received, total| {
+                let _ = sender.try_send((received, total));
+            }));
+            let mut reports = output.clone();
+            // The worker's report ends with the worker, which ends this.
+            let forward = async move {
+                while let Ok((received, total)) = receiver.recv().await {
+                    let _ = reports
+                        .send(Message::ChatUi(Action::AttachmentProgress(
+                            target, id, received, total,
+                        )))
+                        .await;
+                }
+            };
+            let (message, ()) = cosmic::iced::futures::future::join(work, forward).await;
+            let _ = output.send(message).await;
+        },
+    ))
+}
+
 fn submission(
     text: &str,
     snapshot: &Snapshot,
@@ -4794,9 +4917,11 @@ impl Runtime {
         self.attachment_order.retain(|other| *other != id);
         self.attachment_jobs.remove(&id);
         let Some(bookmark) = self.attachment_bookmarks.remove(&id) else {
+            self.attachment_transfers.forget(id, self.pastes_pending);
             return false;
         };
         self.pastes_pending = self.pastes_pending.saturating_sub(1);
+        self.attachment_transfers.settle(id, self.pastes_pending);
         if !bookmark.valid {
             self.composer_note = Some("The image insertion point changed while loading. Attach the image again at the new caret.".into());
             self.submit_after_paste = None;
@@ -4882,11 +5007,29 @@ impl Runtime {
         true
     }
 
+    /// What the composer says while attachments load: in a device window,
+    /// how much of the images being sent has reached the device.
+    fn attachment_loading_caption(&self) -> Option<String> {
+        if self.pastes_pending == 0 {
+            return None;
+        }
+        let Some(percent) = self.attachment_transfers.percent() else {
+            return Some("Pasting…".into());
+        };
+        let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
+        Some(if self.submit_after_paste.is_some() {
+            format!("Sending to {device}… {percent}%. Your message sends when it's done.")
+        } else {
+            format!("Sending to {device}… {percent}%")
+        })
+    }
+
     fn cancel_attachment_insert(&mut self, id: uuid::Uuid, notice: Option<String>) {
         self.attachment_order.retain(|other| *other != id);
         self.attachment_jobs.remove(&id);
         if self.attachment_bookmarks.remove(&id).is_some() {
             self.pastes_pending = self.pastes_pending.saturating_sub(1);
+            self.attachment_transfers.forget(id, self.pastes_pending);
             self.submit_after_paste = None;
             if let Some(notice) = notice {
                 self.composer_note = Some(notice);
@@ -5764,6 +5907,7 @@ impl Runtime {
     fn cancel_attachment_jobs(&mut self) {
         self.attachment_jobs.clear();
         self.attachment_bookmarks.clear();
+        self.attachment_transfers.clear();
         self.attachment_order.clear();
         self.pastes_pending = 0;
         self.image_pastes_saving = 0;
@@ -5901,6 +6045,7 @@ impl Runtime {
             thumbnails: thumbnails::Cache::default(),
             pastes_pending: 0,
             attachment_bookmarks: HashMap::new(),
+            attachment_transfers: AttachmentTransfers::default(),
             attachment_jobs: HashMap::new(),
             attachment_order: Vec::new(),
             image_pastes_saving: 0,
@@ -15415,14 +15560,16 @@ impl Cagents {
             runtime.cancel_attachment_insert(id.id, Some("The image insertion point changed while loading. Attach the image again at the new caret.".into()));
             return Task::none();
         }
-        if crate::device::is_remote() {
-            runtime.cancel_attachment_insert(
-                id.id,
-                Some("Local files need transfer to the selected device before attachment.".into()),
-            );
+        // A device can't read this computer's files: only images go to it.
+        if crate::device::is_remote()
+            && let Some(file) = paths.iter().find(|path| !chat::is_image_path(path))
+        {
+            let refusal = clipboard_image::remote_file_refusal(file);
+            runtime.cancel_attachment_insert(id.id, Some(refusal));
             return Task::none();
         }
-        let rules = chat::AttachmentRules::for_provider(runtime.session.launch.provider);
+        let provider = runtime.session.launch.provider;
+        let rules = chat::AttachmentRules::for_provider(provider);
         if rules
             .max_count
             .is_some_and(|limit| runtime.attachments.len() + paths.len() > limit)
@@ -15433,42 +15580,47 @@ impl Cagents {
             );
             return Task::none();
         }
-        cosmic::task::future(async move {
+        staging_task(target, id.id, move |progress| {
             let worker_ticket = id.clone();
-            let result = images::run_worker(move || {
-                worker_ticket
-                    .check()
-                    .map_err(clipboard_image::StagingError::Refused)?;
-                paths
-                    .into_iter()
-                    .map(|path| {
-                        clipboard_image::stage_file_active(
+            async move {
+                let result = images::run_staging(move || {
+                    worker_ticket
+                        .check()
+                        .map_err(clipboard_image::StagingError::Refused)?;
+                    // Each file reports its own transfer; together they read
+                    // as one, over the files' sizes as they were chosen.
+                    let chosen = paths
+                        .iter()
+                        .filter_map(|path| std::fs::metadata(path).ok())
+                        .map(|metadata| metadata.len())
+                        .sum::<u64>();
+                    let mut done = 0;
+                    let mut staged = Vec::new();
+                    for path in paths {
+                        let mut file_total = 0;
+                        staged.push(clipboard_image::stage_file_active(
                             path,
                             rules.max_image_bytes,
+                            provider,
+                            &mut |received, total| {
+                                file_total = total;
+                                progress(done + received, chosen.max(done + total));
+                            },
                             &worker_ticket,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .await
-            .map_err(clipboard_image::StagingError::Failed)
-            .and_then(|r| r);
-            Message::ChatUi(Action::AttachmentsPrepared(target, id, result))
+                        )?);
+                        done += file_total;
+                    }
+                    Ok(staged)
+                })
+                .await
+                .map_err(clipboard_image::StagingError::Failed)
+                .and_then(|r| r);
+                Message::ChatUi(Action::AttachmentsPrepared(target, id, result))
+            }
         })
     }
 
     fn handle_chat_ui_inner(&mut self, action: Action) -> Task<Message> {
-        if crate::device::is_remote()
-            && let Action::PastedImage(target, id, Some(_)) = &action
-        {
-            if let Some(runtime) = self.chat_runtime_mut(*target) {
-                runtime.cancel_attachment_insert(
-                    id.id,
-                    Some("Images need transfer to the selected device before attachment.".into()),
-                );
-            }
-            return Task::none();
-        }
         let focus = if let Action::Switch(card) = &action {
             self.workspace
                 .focus(*card)
@@ -17591,15 +17743,24 @@ impl Cagents {
                     });
                 }
                 runtime.image_pastes_saving += 1;
-                return cosmic::task::future(async move {
+                let provider = runtime.session.launch.provider;
+                return staging_task(target, id.id, move |progress| {
                     let worker_ticket = id.clone();
-                    let result = images::run_worker(move || {
-                        clipboard_image::save_active(image, rules.max_image_bytes, &worker_ticket)
-                    })
-                    .await
-                    .map_err(clipboard_image::StagingError::Failed)
-                    .and_then(|r| r);
-                    Message::ChatUi(Action::ImageSaved(target, id, result))
+                    async move {
+                        let result = images::run_staging(move || {
+                            clipboard_image::save_active(
+                                image,
+                                rules.max_image_bytes,
+                                provider,
+                                &mut |received, total| progress(received, total),
+                                &worker_ticket,
+                            )
+                        })
+                        .await
+                        .map_err(clipboard_image::StagingError::Failed)
+                        .and_then(|r| r);
+                        Message::ChatUi(Action::ImageSaved(target, id, result))
+                    }
                 });
             }
             Action::PastedImage(target, id, None) => {
@@ -17695,6 +17856,13 @@ impl Cagents {
                 // No direct unlink: a late/cancelled draft may be referenced
                 // by another view. The hard quota and explicit scoped cleanup
                 // bound storage without guessing persisted-draft liveness.
+            }
+            Action::AttachmentProgress(target, id, received, total) => {
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && runtime.attachment_bookmarks.contains_key(&id)
+                {
+                    runtime.attachment_transfers.report(id, received, total);
+                }
             }
             Action::AttachmentsPrepared(target, id, result) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -19507,14 +19675,25 @@ impl Cagents {
                 // nothing left to offer while it is open.
                 runtime.composer_actions = false;
                 runtime.branch_picker = false;
-                let directory = runtime.session.launch.recipe.working_directory.clone();
-                return cosmic::task::future(async move {
-                    let result = match file_chooser::open::Dialog::new()
+                // A device window's conversation works in a folder on the
+                // device; the chooser shows this computer, whose images are
+                // what it can send there.
+                let dialog = if crate::device::is_remote() {
+                    let images = ["image/png", "image/jpeg", "image/gif", "image/webp"]
+                        .into_iter()
+                        .fold(file_chooser::FileFilter::new("Images"), |filter, mime| {
+                            filter.mimetype(mime)
+                        });
+                    file_chooser::open::Dialog::new()
+                        .title("Attach images from this computer")
+                        .filter(images)
+                } else {
+                    file_chooser::open::Dialog::new()
                         .title("Attach files to chat")
-                        .directory(directory)
-                        .open_files()
-                        .await
-                    {
+                        .directory(runtime.session.launch.recipe.working_directory.clone())
+                };
+                return cosmic::task::future(async move {
+                    let result = match dialog.open_files().await {
                         Ok(response) => Ok(Some(
                             response
                                 .urls()

@@ -128,7 +128,7 @@ fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = Message> 
             }
             if crate::device::is_remote() {
                 return images::Loaded::Failed(
-                    "Image belongs to another device; local transfer is unavailable.".into(),
+                    "This image is on another computer, so it can't be shown here.".into(),
                 );
             }
             if let Err(error) = chat::attachment_assets::validate(&attachment) {

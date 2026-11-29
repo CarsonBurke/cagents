@@ -318,6 +318,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         | O::AccountDefault { .. }
         | O::ReadImage { .. }
         | O::ReadImageAsset { .. }
+        | O::StageImagePart(_)
         | O::AccountReset { .. }
         // Source control reads and changes the index, as Git's Stage and
         // Commit above do, and removes nothing a recovery holds.

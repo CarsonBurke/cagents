@@ -8767,6 +8767,87 @@ fn same_caret_image_pastes_follow_initiation_order_in_both_completion_orders() {
 }
 
 #[test]
+fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
+    let _admission = attachment_draft::test_admission();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.attachment_loading_caption(), None);
+    let ticket = runtime.begin_attachment_insert();
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Pasting…")
+    );
+    let _ = app.handle_chat_ui(Action::AttachmentProgress(
+        target,
+        ticket.id,
+        1 << 20,
+        4 << 20,
+    ));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Sending to the device… 25%")
+    );
+    // A second image starting adds bytes to send; the share holds rather
+    // than fall back, then rises as the first finishing catches it up.
+    let second = runtime.begin_attachment_insert();
+    let _ = app.handle_chat_ui(Action::AttachmentProgress(target, second.id, 0, 4 << 20));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Sending to the device… 25%")
+    );
+    assert!(runtime.finish_attachment_insert(second.id, "", Vec::new()));
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Sending to the device… 62%")
+    );
+    // Send pressed while it loads says the message waits for the image.
+    runtime.submit_after_paste = Some(PromptMode::Send);
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Sending to the device… 62%. Your message sends when it's done.")
+    );
+    runtime.submit_after_paste = None;
+    // A third image that starts after the others arrived starts its own share.
+    let third = uuid::Uuid::new_v4();
+    runtime
+        .attachment_transfers
+        .report(ticket.id, 4 << 20, 4 << 20);
+    runtime.attachment_transfers.report(third, 0, 4 << 20);
+    assert_eq!(
+        runtime.attachment_loading_caption().as_deref(),
+        Some("Sending to the device… 0%")
+    );
+    // Cancelling it leaves only the share of what is still being sent.
+    runtime
+        .attachment_transfers
+        .report(ticket.id, 1 << 20, 4 << 20);
+    runtime.attachment_transfers.report(third, 3 << 20, 4 << 20);
+    assert_eq!(runtime.attachment_transfers.percent(), Some(50));
+    runtime.attachment_transfers.forget(third, 1);
+    assert_eq!(runtime.attachment_transfers.percent(), Some(25));
+    runtime.cancel_attachment_insert(ticket.id, None);
+    assert_eq!(runtime.attachment_loading_caption(), None);
+    assert!(runtime.attachment_transfers.is_empty());
+    // A report that arrives after its attachment settled is not kept.
+    let _ = app.handle_chat_ui(Action::AttachmentProgress(
+        target,
+        ticket.id,
+        4 << 20,
+        4 << 20,
+    ));
+    assert!(
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .attachment_transfers
+            .is_empty()
+    );
+}
+
+#[test]
 fn completing_an_image_selection_cancels_an_overlapping_jobs_lease_before_its_io() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|first| {
@@ -8795,6 +8876,8 @@ fn completing_an_image_selection_cancels_an_overlapping_jobs_lease_before_its_io
             clipboard_image::stage_file_active(
                 PathBuf::from("/must-not-read-after-overlapping-paste.png"),
                 u64::MAX,
+                crate::agent::Provider::Codex,
+                &mut |_, _| {},
                 &b
             )
             .unwrap_err()

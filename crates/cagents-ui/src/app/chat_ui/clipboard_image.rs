@@ -83,20 +83,35 @@ fn storage_error(message: String) -> StagingError {
     }
 }
 
+/// What a staging worker reports while it works: in a device window, how
+/// many of the image's bytes have reached the device, of how many.
+pub(super) type Progress<'a> = &'a mut dyn FnMut(u64, u64);
+
 #[cfg(test)]
 pub(super) fn save(image: Image, max_bytes: u64) -> Result<crate::chat::Attachment, String> {
-    save_checked(image, max_bytes, || Ok(())).map_err(|error| error.to_string())
+    save_checked(
+        image,
+        max_bytes,
+        crate::agent::Provider::Codex,
+        &mut |_, _| {},
+        || Ok(()),
+    )
+    .map_err(|error| error.to_string())
 }
 pub(super) fn save_active(
     image: Image,
     max_bytes: u64,
+    provider: crate::agent::Provider,
+    progress: Progress<'_>,
     ticket: &super::attachment_draft::Ticket,
 ) -> Result<crate::chat::Attachment, StagingError> {
-    save_checked(image, max_bytes, || ticket.check())
+    save_checked(image, max_bytes, provider, progress, || ticket.check())
 }
 fn save_checked(
     image: Image,
     max_bytes: u64,
+    provider: crate::agent::Provider,
+    progress: Progress<'_>,
     active: impl Fn() -> Result<(), String>,
 ) -> Result<crate::chat::Attachment, StagingError> {
     active().map_err(StagingError::Refused)?;
@@ -126,13 +141,49 @@ fn save_checked(
     }
     let extension = extension(actual).map_err(StagingError::Refused)?;
     active().map_err(StagingError::Refused)?;
-    crate::chat::attachment_assets::stage_validated(
+    publish(
         &image.bytes,
         "Pasted image",
         extension,
         max_bytes,
+        provider,
+        progress,
+        &active,
     )
-    .map_err(storage_error)
+}
+
+/// Keeps a validated image where its conversation runs: in this computer's
+/// image store, or, in a device window, in the device's, sent there over the
+/// window's connection.
+fn publish(
+    bytes: &[u8],
+    name: &str,
+    extension: &str,
+    max_bytes: u64,
+    provider: crate::agent::Provider,
+    progress: Progress<'_>,
+    active: &dyn Fn() -> Result<(), String>,
+) -> Result<crate::chat::Attachment, StagingError> {
+    if !crate::device::is_remote() {
+        return crate::chat::attachment_assets::stage_validated(bytes, name, extension, max_bytes)
+            .map_err(storage_error);
+    }
+    let total = bytes.len() as u64;
+    progress(0, total);
+    crate::device_service::image_upload::send(bytes, name, provider, |received| {
+        progress(received, total);
+        active()
+    })
+    .map_err(|error| match error {
+        // The device words its refusals for the composer, storage it can't
+        // write included: the window has nothing more to show of it.
+        crate::device_service::image_upload::SendError::Refused(message) => {
+            StagingError::Refused(message)
+        }
+        crate::device_service::image_upload::SendError::Failed(message) => {
+            StagingError::Failed(message)
+        }
+    })
 }
 
 fn extension(format: image::ImageFormat) -> Result<&'static str, String> {
@@ -150,16 +201,15 @@ fn extension(format: image::ImageFormat) -> Result<&'static str, String> {
 pub(super) fn stage_file_active(
     path: PathBuf,
     max_bytes: u64,
+    provider: crate::agent::Provider,
+    progress: Progress<'_>,
     ticket: &super::attachment_draft::Ticket,
 ) -> Result<crate::chat::Attachment, StagingError> {
     ticket.check().map_err(StagingError::Refused)?;
-    if crate::device::is_remote() {
-        return Err(StagingError::Refused(
-            "Attach the image on the conversation's device; local image transfer is unavailable."
-                .into(),
-        ));
-    }
     if !crate::chat::is_image_path(&path) {
+        if crate::device::is_remote() {
+            return Err(StagingError::Refused(remote_file_refusal(&path)));
+        }
         return Ok(crate::chat::Attachment::file(path));
     }
     use std::os::unix::fs::OpenOptionsExt;
@@ -186,13 +236,28 @@ pub(super) fn stage_file_active(
         .unwrap_or(path.as_os_str())
         .to_string_lossy();
     ticket.check().map_err(StagingError::Refused)?;
-    crate::chat::attachment_assets::stage_validated(
+    publish(
         &bytes,
         &name,
         extension(actual).map_err(StagingError::Refused)?,
         max_bytes,
+        provider,
+        progress,
+        &|| ticket.check(),
     )
-    .map_err(storage_error)
+}
+
+/// A device can't read a file on the computer displaying its window; only
+/// images are sent to it.
+pub(super) fn remote_file_refusal(path: &Path) -> String {
+    let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy();
+    format!(
+        "Only images can be sent from this computer to {device}. To use {name}, copy it to {device} and mention its path in your message."
+    )
 }
 
 /// Resolved once: the attachment row asks for every attachment on each redraw.
@@ -271,6 +336,8 @@ mod tests {
         let error = stage_file_active(
             PathBuf::from("/must-not-read-after-cancellation.png"),
             u64::MAX,
+            crate::agent::Provider::Codex,
+            &mut |_, _| {},
             &ticket,
         )
         .unwrap_err();
@@ -283,14 +350,20 @@ mod tests {
             let bytes = std::fs::read(&existing.path).unwrap();
             let image = Image::try_from((bytes, "image/png".into())).unwrap();
             let checks = std::cell::Cell::new(0);
-            let error = save_checked(image, u64::MAX, || {
-                checks.set(checks.get() + 1);
-                if checks.get() == 1 {
-                    Ok(())
-                } else {
-                    Err("cancelled before publication".into())
-                }
-            })
+            let error = save_checked(
+                image,
+                u64::MAX,
+                crate::agent::Provider::Codex,
+                &mut |_, _| {},
+                || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 1 {
+                        Ok(())
+                    } else {
+                        Err("cancelled before publication".into())
+                    }
+                },
+            )
             .unwrap_err();
             assert!(error.to_string().contains("cancelled before publication"));
             assert_eq!(checks.get(), 2);
@@ -314,7 +387,14 @@ mod tests {
         let _admission = super::super::attachment_draft::test_admission();
         let (ticket, _lease) = super::super::attachment_draft::admit().unwrap();
         let image = Image::try_from((b"plain text".to_vec(), "image/png".into())).unwrap();
-        let error = save_active(image, u64::MAX, &ticket).unwrap_err();
+        let error = save_active(
+            image,
+            u64::MAX,
+            crate::agent::Provider::Codex,
+            &mut |_, _| {},
+            &ticket,
+        )
+        .unwrap_err();
         assert!(matches!(&error, StagingError::Refused(_)), "{error}");
         assert_eq!(error.message(), "The file is not a supported image.");
     }
@@ -327,7 +407,14 @@ mod tests {
             "/var/tmp/cagents-missing-image-{}.png",
             uuid::Uuid::new_v4()
         ));
-        let error = stage_file_active(path.clone(), u64::MAX, &ticket).unwrap_err();
+        let error = stage_file_active(
+            path.clone(),
+            u64::MAX,
+            crate::agent::Provider::Codex,
+            &mut |_, _| {},
+            &ticket,
+        )
+        .unwrap_err();
         assert!(matches!(&error, StagingError::Failed(_)), "{error}");
         assert!(
             error

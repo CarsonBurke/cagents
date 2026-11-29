@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -58,6 +59,7 @@ CASES = (
     Case("fixture-omp.sh", "HOME", "stdio", "omp"),
     Case("fixture-gh.sh", "HOME", "forge", "gh"),
     Case("fixture-xdg-open.sh", "HOME", "open", "xdg-open"),
+    Case("fixture-ssh.sh", "HOME", "ssh", "ssh"),
     Case("linear-curl.sh", "HOME", "linear", "curl"),
     Case("claude-unknown-frames.py", "CLAUDE_CONFIG_DIR", "version"),
     Case("claude-upgrade-continuity.py", "CLAUDE_CONFIG_DIR", "continuity"),
@@ -277,6 +279,19 @@ class Home(unittest.TestCase):
         (self.home / "read").write_text('{"data":{}}\n')
         return target
 
+    def matched_caller(self):
+        """A shell standing for a window, with its matched cagents beside it.
+
+        The trailing exit keeps the shell from replacing itself with the
+        script, which must see it as its parent."""
+        products = self.base / "products"
+        if not products.exists():
+            products.mkdir(mode=0o700)
+            shutil.copy2("/bin/sh", products / "sh")
+            (products / "cagents").write_text("#!/bin/sh\n")
+            (products / "cagents").chmod(0o700)
+        return [str(products / "sh"), "-c", 'sh "$@"; exit $?', "caller"]
+
     def prepare_case(self, case):
         script = self.install(case) if case.installed else FIXTURES / case.filename
         command = (["sh", str(script)] if script.suffix == ".sh" or case.installed
@@ -296,6 +311,10 @@ class Home(unittest.TestCase):
             command.extend(("auth", "status", "--json", "hosts"))
         elif mode == "open":
             command.append("https://example.invalid/fixture")
+        elif mode == "ssh":
+            (self.home / "devices/fixture-device/home").mkdir(parents=True)
+            command = [*self.matched_caller(), str(script),
+                       "-T", "-o", "BatchMode=yes", "--", "fixture-device", "true"]
         elif mode == "long-history":
             command.extend((str(self.home / "project"), "--turns", "129"))
         elif mode == "damaged-history":
@@ -397,6 +416,73 @@ runpy.run_path(target,run_name='__main__')
 
 class FixtureEntryContracts(Home):
     pass
+
+
+class FixtureDevice(Home):
+    """The fixture's ssh reaches only its own devices, as a fresh login."""
+
+    def setUp(self):
+        super().setUp()
+        self.marked()
+        self.ssh = self.install(Case("fixture-ssh.sh", "HOME", installed="ssh"))
+        self.device = self.home / "devices/fixture-device"
+        (self.device / "home").mkdir(parents=True)
+        self.env["CAGENTS_AGENT_AUTHORITY"] = "invented-authority"
+
+    def ssh_command(self, *arguments, caller=None):
+        caller = self.matched_caller() if caller is None else caller
+        return self.run_command([*caller, str(self.ssh), "-T", "-o", "BatchMode=yes", *arguments])
+
+    def test_a_device_runs_the_command_in_its_own_login(self):
+        result = self.ssh_command("--", "fixture-device", "env")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+        self.assertEqual(seen["HOME"], str(self.device / "home"))
+        self.assertEqual(seen["XDG_DATA_HOME"], str(self.device / "data"))
+        self.assertEqual(seen["XDG_RUNTIME_DIR"], str(self.home / "runtime/dev-fixture-device"))
+        self.assertEqual(seen["CAGENTS_FIXTURE_DEVICE_OF"], str(self.home))
+        self.assertEqual(seen["PATH"].split(":")[:2],
+                         [str((self.base / "products").resolve()), str(self.home / "bin")])
+        # Nothing of the window's session reaches the device, its authority least of all.
+        for name in ("CAGENTS_AGENT_AUTHORITY", "CAGENTS_EVIDENCE_TASK", "CLAUDE_ESTABLISHMENT_FIXTURE_ROOT"):
+            self.assertNotIn(name, seen)
+        self.assertEqual((self.home / "runtime/dev-fixture-device").stat().st_mode & 0o777, 0o700)
+
+    def test_the_command_reads_as_one_remote_shell_line(self):
+        result = self.ssh_command("fixture-device", "printf '%s|' a 'b c'")
+        self.assertEqual((result.returncode, result.stdout), (0, "a|b c|"), result.stderr)
+
+    def test_a_slow_link_paces_what_reaches_the_device(self):
+        (self.device / "link-bytes-per-second").write_text("2000")
+        sent = "x" * 1000
+        started = time.monotonic()
+        result = subprocess.run([*self.matched_caller(), str(self.ssh), "--", "fixture-device", "wc -c"],
+                                input=sent, text=True, capture_output=True, env=self.env,
+                                cwd=self.home, timeout=15)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "1000"), result.stderr)
+        self.assertGreaterEqual(time.monotonic() - started, 0.4)
+
+    def test_multiplexing_controls_succeed_without_running_anything(self):
+        result = self.ssh_command("-O", "exit", "fixture-device")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.device / "data").exists())
+
+    def test_a_caller_without_a_matched_cagents_reaches_no_device(self):
+        bare = self.base / "bare"
+        bare.mkdir(mode=0o700)
+        shutil.copy2("/bin/sh", bare / "sh")
+        result = self.ssh_command("--", "fixture-device", "true",
+                                  caller=[str(bare / "sh"), "-c", 'sh "$@"; exit $?', "caller"])
+        self.assertEqual(result.returncode, 255)
+        self.assertIn("matched cagents", result.stderr)
+        self.assertFalse((self.device / "data").exists())
+
+    def test_any_other_host_does_not_resolve(self):
+        for host in ("build-host", "../devices/fixture-device", "user@fixture-device"):
+            with self.subTest(host=host):
+                result = self.ssh_command("--", host, "true")
+                self.assertEqual(result.returncode, 255)
+                self.assertIn("Could not resolve hostname", result.stderr)
 
 
 for _case in CASES:

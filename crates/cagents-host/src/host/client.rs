@@ -735,6 +735,7 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
         (state.work.clone(), state.device_stats.clone())
     };
     device_stats.unwatch(client_id);
+    crate::device_service::image_upload::forget_connection(client_id);
     if let Some(work) = work {
         work.unwatch(client_id);
         work.unwatch_conversation(client_id);
@@ -1844,6 +1845,13 @@ fn process_admitted_request(
                     registry,
                 } => crate::device_service::update_accounts(expected_revision, registry)
                     .map_err(lifecycle_refusal)?,
+                crate::device_service::Operation::StageImagePart(part) => {
+                    crate::device_service::image_upload::receive(client_id, part).map_err(
+                        |message| {
+                            ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                        },
+                    )?
+                }
                 operation => crate::device_service::execute(operation).map_err(|message| {
                     ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
                 })?,
