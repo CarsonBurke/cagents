@@ -440,14 +440,19 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
             self.assertRegex(report, r"(?m)^build_seconds=[0-9]+$")
             self.assertRegex(report, r"(?m)^editor_build_seconds=[0-9]+$")
 
-    def test_release_rejects_an_evex_instruction_in_the_linked_ghostty_archive(self):
-        result = self.package_release(
-            MOCK_GHOSTTY_INSTRUCTION="   0:\t62 f1 7d 29 ef c0\t vpxord %ymm0,%ymm0,%ymm0{%k1}\n")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("contains a non-baseline x86-64 instruction", result.stderr)
-        self.assertIn("vpxord", result.stderr)
-        self.assert_build_prefix(2)
-        self.assertFalse(self.dist.exists())
+    def test_release_rejects_non_baseline_instructions_in_the_linked_ghostty_archive(self):
+        for mnemonic, instruction in (
+            ("vpxord", "   0:\t62 f1 7d 29 ef c0\t vpxord %ymm0,%ymm0,%ymm0{%k1}\n"),
+            ("shlx", "   0:\tc4 e2 f1 f7 c0\t shlx %rcx,%rax,%rax\n"),
+        ):
+            with self.subTest(mnemonic=mnemonic):
+                self.reset_outputs()
+                result = self.package_release(MOCK_GHOSTTY_INSTRUCTION=instruction)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("contains a non-baseline x86-64 instruction", result.stderr)
+                self.assertIn(mnemonic, result.stderr)
+                self.assert_build_prefix(2)
+                self.assertFalse(self.dist.exists())
 
     def test_release_requires_a_disassembled_ghostty_archive(self):
         for overrides, error in (

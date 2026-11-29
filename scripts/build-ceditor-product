@@ -18,7 +18,10 @@ def check_ghostty_baseline(search_paths):
     archive = next(iter(archives))
     # In x86-64, 0x62 at the start of an instruction is EVEX. Checking
     # the prefix also covers AVX-512 instructions with xmm or ymm operands.
-    instruction = re.compile(r"^\s*[0-9a-f]+:\s+([0-9a-f]{2})\s")
+    instruction = re.compile(r"^\s*[0-9a-f]+:\s+([0-9a-f]{2})(?: [0-9a-f]{2})*\s+(\S+)")
+    # These BMI2 shifts also appeared in the native release archive and
+    # can leak from hosts without AVX-512.
+    bmi2_shift = re.compile(r"^(shlx|sarx|shrx)[lq]?$")
     decoded = False
     with subprocess.Popen(
         ["objdump", "-d", "--insn-width=16", str(archive)],
@@ -28,7 +31,7 @@ def check_ghostty_baseline(search_paths):
             match = instruction.match(line)
             if match:
                 decoded = True
-                if match[1] == "62":
+                if match[1] == "62" or bmi2_shift.fullmatch(match[2]):
                     child.terminate()
                     raise CargoArtifactError(
                         f"{archive} contains a non-baseline x86-64 instruction: {line.strip()}"
