@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shlex
 import signal
 import shutil
@@ -1654,8 +1655,7 @@ class Evidence(unittest.TestCase):
 
     def test_terminating_the_supervisor_ends_the_whole_session(self) -> None:
         self.killed_supervisor_processes(15)
-        # Settling sends its KILL without waiting for the processes to go.
-        self.wait_for(lambda: self.fixture_process_count() == 0, 'self.fixture_process_count() == 0')
+        self.assertEqual(self.fixture_process_count(), 0)
         self.assertIn("none", self.run_tool("status").stdout)
 
     def test_a_killed_supervisor_takes_the_session_with_it_without_stop(self) -> None:
@@ -1677,6 +1677,86 @@ class Evidence(unittest.TestCase):
         self.assertIn("lost", self.run_tool("status").stdout)
         self.assertIn("lost session", self.run_tool("stop").stdout)
         self.assertEqual(self.fixture_process_count(), 0)
+
+    def test_stop_waits_for_the_detached_actor_and_provider_without_a_build_record(self) -> None:
+        self.run_tool("status")
+        fixture = self.task / "fixture"
+        (fixture / "home" / ".claude").mkdir(parents=True)
+        receipt = self.logs / "provider-pid"
+        actor = subprocess.Popen(
+            ["/usr/bin/python3", "-I", "-c", textwrap.dedent("""
+                import signal, subprocess, sys
+                from pathlib import Path
+
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                provider = subprocess.Popen(
+                    ["/usr/bin/sleep", "infinity"],
+                    env={"CLAUDE_CONFIG_DIR": sys.argv[1]},
+                    start_new_session=True,
+                )
+                receipt = Path(sys.argv[2])
+                temporary = receipt.with_suffix(".new")
+                temporary.write_text(str(provider.pid))
+                temporary.replace(receipt)
+                provider.wait()
+                signal.pause()
+            """), str(fixture / "home" / ".claude"), str(receipt)],
+            env={"XDG_RUNTIME_DIR": str(self.task / "rt" / "dev-fixture-device")},
+            start_new_session=True,
+        )
+        self.addCleanup(actor.wait)
+        self.addCleanup(lambda: actor.poll() is not None or actor.kill())
+        self.wait_for(receipt.exists, "detached provider to start")
+        actor_fd = os.pidfd_open(actor.pid)
+        self.addCleanup(os.close, actor_fd)
+        provider_fd = os.pidfd_open(int(receipt.read_text()))
+        self.addCleanup(os.close, provider_fd)
+
+        def kill_provider():
+            try:
+                signal.pidfd_send_signal(provider_fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        self.addCleanup(kill_provider)
+        self.assertIn("session: lost", self.run_tool("status").stdout)
+        refused = self.run_tool("save-seed", check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("processes of a lost session still use the fixture", refused.stderr)
+        self.assertIn("lost session", self.run_tool("stop").stdout)
+        poller = select.poll()
+        for fd in (actor_fd, provider_fd):
+            poller.register(fd, select.POLLIN)
+        self.assertEqual({fd for fd, _ in poller.poll(0)}, {actor_fd, provider_fd})
+        self.assertIn("session: none", self.run_tool("status").stdout)
+
+    def test_start_waits_for_stop_to_settle_the_old_fixture(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        ready = self.logs / "old-process-ready"
+        leftover = subprocess.Popen(
+            ["/bin/bash", "-c", 'trap "" TERM; touch "$1"; exec /usr/bin/sleep infinity',
+             "old-fixture", str(ready)],
+            env={"XDG_RUNTIME_DIR": str(self.task / "rt")},
+            start_new_session=True,
+        )
+        self.addCleanup(leftover.wait)
+        self.addCleanup(lambda: leftover.poll() is not None or leftover.kill())
+        self.wait_for(ready.exists, "the old fixture process to ignore TERM")
+        stop = subprocess.Popen(
+            [str(SCRIPT), "stop"], env=self.env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        self.addCleanup(stop.stdout.close)
+        self.addCleanup(stop.wait)
+        self.addCleanup(lambda: stop.poll() is not None or stop.kill())
+        self.wait_for((self.task / "session" / "stop").exists, "stop to request teardown")
+        self.assertFalse(self.lock_is_free(self.task / "session" / "fixture-lifecycle.lock"))
+        self.run_tool("start", "after")
+        output, _ = stop.communicate(timeout=HANG_GUARD)
+        self.assertEqual(stop.returncode, 0, output)
+        self.assertEqual(leftover.poll(), -signal.SIGKILL)
+        self.assertIn("ready", self.run_tool("status").stdout)
 
     def test_a_portal_runs_inside_the_session_only_when_asked(self) -> None:
         self.built()

@@ -551,6 +551,13 @@ live_session() {
     grep -qxF -- "$task" <<<"$arguments" && grep -qxF -- __session <<<"$arguments"
 }
 
+lock_fixture_lifecycle() {
+    # Serialize publication, teardown and replacement of this fixture.
+    # The detached supervisor starts without this lock, so stop can cancel it.
+    exec 5>"$state/fixture-lifecycle.lock"
+    flock 5
+}
+
 current_side() {
     if ! live_session; then
         [ ! -e "$state/over-limit" ] || die "$(cat "$state/over-limit")"
@@ -856,29 +863,118 @@ install_omp() {
     install -m 755 "$tool_root/tests/fixtures/fixture-omp.sh" "$fixture/bin/omp"
 }
 
-# The fixture's runtime directory and HOME are the proof of ownership: nothing else
-# on the host carries either. Providers rebuild their environment, so check both.
+# Retained actors may already have moved into their own session and scope.
+# Use the fixture paths their environments carry as proof of ownership.
 session_processes() {
-    grep -lFxz -e "XDG_RUNTIME_DIR=$runtime" -e "HOME=$fixture/home" \
-        -e "CAGENTS_FIXTURE_DEVICE_OF=$fixture" /proc/[0-9]*/environ 2>/dev/null |
-        sed -E 's#^/proc/([0-9]+)/environ$#\1#' | grep -vxF -e "$$" -e "$BASHPID" || true
-}
+    /usr/bin/python3 -I - "$1" "$task" "$$" "$BASHPID" <<'PYTHON'
+import os
+from pathlib import Path
+import select
+import signal
+import sys
+import time
 
-settle_session_processes() {
-    local remaining attempt
-    remaining=$(session_processes)
-    [ -n "$remaining" ] || return 0
-    printf 'ending leftover fixture processes: %s\n' "$(tr '\n' ' ' <<<"$remaining")"
-    # shellcheck disable=SC2086
-    kill -TERM $remaining 2>/dev/null || true
-    for attempt in 1 2 3 4 5 6 7 8 9 10; do
-        remaining=$(session_processes)
-        [ -n "$remaining" ] || return 0
-        sleep 0.5
-    done
-    remaining=$(session_processes)
-    # shellcheck disable=SC2086
-    [ -z "$remaining" ] || kill -KILL $remaining 2>/dev/null || true
+
+def private_path(value, root):
+    if value == root:
+        return True
+    return value.startswith(root + b"/") and b".." not in value.split(b"/")
+
+
+def fixture_processes(task, excluded, owned=None):
+    task = os.fsencode(task)
+    fixture = task + b"/fixture"
+    home = fixture + b"/home"
+    paths = {
+        b"XDG_RUNTIME_DIR": task + b"/rt",
+        b"HOME": home,
+        b"CLAUDE_CONFIG_DIR": home,
+        b"CODEX_HOME": home,
+        b"XDG_DATA_HOME": fixture + b"/data",
+        b"XDG_STATE_HOME": fixture + b"/state",
+    }
+    device = b"CAGENTS_FIXTURE_DEVICE_OF=" + fixture
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal() or (pid := int(entry.name)) in excluded:
+            continue
+        if owned is not None and pid in owned:
+            continue
+        fd = None
+        try:
+            # Pin before reading environ. If the PID is reused during the scan,
+            # the descriptor can only signal the original process.
+            if owned is not None:
+                fd = os.pidfd_open(pid)
+            try:
+                environment = (entry / "environ").read_bytes().split(b"\0")
+            except PermissionError:
+                continue
+            for variable in environment:
+                key, _, value = variable.partition(b"=")
+                root = paths.get(key)
+                if variable == device or (root is not None and private_path(value, root)):
+                    if fd is not None:
+                        owned[pid], fd = fd, None
+                    found.append(pid)
+                    break
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        finally:
+            if fd is not None:
+                os.close(fd)
+    return sorted(found)
+
+
+def settle(task, excluded):
+    owned = {}
+    poller = select.poll()
+    try:
+        for signum in (signal.SIGTERM, signal.SIGKILL):
+            deadline = time.monotonic() + 5
+            pending = sorted(owned)
+            while True:
+                # A process can clear its environment or begin to exit after
+                # the first signal. Keep its identity until the kernel reports
+                # exit, and rescan for any children it launched meanwhile.
+                found = fixture_processes(task, excluded, owned)
+                if found:
+                    print("ending leftover fixture processes:", *found, flush=True)
+                for pid in found:
+                    poller.register(owned[pid], select.POLLIN)
+                for pid in [*pending, *found]:
+                    try:
+                        signal.pidfd_send_signal(owned[pid], signum)
+                    except ProcessLookupError:
+                        pass
+                pending = []
+                if not owned:
+                    return
+                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                exited = {fd for fd, _ in poller.poll(min(200, remaining_ms))}
+                for pid, fd in tuple(owned.items()):
+                    if fd in exited:
+                        poller.unregister(fd)
+                        os.close(owned.pop(pid))
+                if owned and remaining_ms == 0:
+                    break
+        raise RuntimeError(f"fixture processes survived cleanup: {', '.join(map(str, sorted(owned)))}")
+    finally:
+        for fd in owned.values():
+            os.close(fd)
+
+
+action, task, *shells = sys.argv[1:]
+excluded = {os.getpid(), *map(int, shells)}
+try:
+    if action == "list":
+        for pid in fixture_processes(task, excluded):
+            print(pid)
+    else:
+        settle(task, excluded)
+except (OSError, RuntimeError) as error:
+    sys.exit(f"native-evidence: {error}")
+PYTHON
 }
 
 stop_fixture_daemon() {
@@ -899,12 +995,18 @@ end_compositor() {
     wait "$compositor" 2>/dev/null || true
 }
 
-end_session() {
+finish_session() {
+    local status=$1
+    trap ':' TERM INT HUP
     {
         end_compositor
         stop_fixture_daemon
-        settle_session_processes
+        if ! session_processes settle; then
+            status=1
+        fi
     } 9>&-
+    mark_used
+    exit "$status"
 }
 
 # A mise shim looks for its target on PATH. Under a private XDG_DATA_HOME it no
@@ -1025,11 +1127,16 @@ run_session() {
     compositor=
     lock_waiter=
     # A waiter left in the queue would take the lock for a moment later on.
-    trap '[ -z "$lock_waiter" ] || kill -KILL "$lock_waiter" 2>/dev/null; end_session; mark_used; exit 143' TERM INT HUP
+    trap '[ -z "$lock_waiter" ] || kill -KILL "$lock_waiter" 2>/dev/null; exit 143' TERM INT HUP
     wait_for_native_lock "$wait_lock" "$starter" || return 1
+    trap 'exit 143' TERM INT HUP
     # The limit runs from taking the slot, so preparing the session counts.
     local deadline=$((SECONDS + limit)) stop_deadline=
-    settle_session_processes 9>&-
+    if ! session_processes settle 9>&-; then
+        printf 'could not settle the previous fixture processes; see %s\n' "$logs/session-$side.log" >"$state/failed"
+        return 1
+    fi
+    trap 'finish_session "$?"' EXIT
     # A document portal can leave a FUSE mount in the runtime directory.
     if [ -d "$runtime" ]; then
         {
@@ -1109,13 +1216,9 @@ RULES
         fi
         sleep 1
     done
-    trap - TERM INT HUP
     report_over_limit "$side"
     [ -e "$state/ready" ] || [ -e "$state/failed" ] ||
         printf 'the compositor exited before the session was ready; see %s\n' "$logs/kwin-$side.log" >"$state/failed"
-    end_session
-    # Unused from now on, as far as the pruner can tell.
-    mark_used
 }
 
 run_inner() {
@@ -1524,6 +1627,7 @@ cmd_start() {
     [[ $self =~ ^/[A-Za-z0-9._/-]+$ ]] || die "the tool's path has unsupported characters: $self" 2
     [[ -z $instance_name || $instance_name =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,23}$ ]] ||
         die 'instance names must be 1-24 ASCII letters, digits or hyphens, starting with a letter or digit' 2
+    lock_fixture_lifecycle
     if [ -f "$state/instance" ] && [ "$(cat "$state/instance")" != "$instance_name" ]; then
         die 'this task already selected another instance; use a new task to change it' 2
     fi
@@ -1568,9 +1672,12 @@ cmd_start() {
     printf 'waiting for the native session (lock wait up to %ss)\n' "$wait_lock"
     # The session outlives this command, so it starts in its own process session.
     setsid nohup "$self" --task "$task" __session "$side" "$width" "$keep_state" "$wait_lock" "$limit" "$$" "$height" "$startup_timeout" \
-        >>"$logs/session-$side.log" 2>&1 </dev/null &
+        >>"$logs/session-$side.log" 2>&1 </dev/null 5>&- &
     local pid=$!
     printf '%s\n' "$pid" >"$state/pid"
+    # The background child briefly has this starter's command line after fork.
+    while kill -0 "$pid" 2>/dev/null && ! live_session; do sleep 0.05; done
+    exec 5>&-
     while [ ! -e "$state/ready" ] && [ ! -e "$state/failed" ]; do
         if ! kill -0 "$pid" 2>/dev/null; then
             [ -e "$state/failed" ] && break
@@ -1594,6 +1701,14 @@ cmd_start() {
     fi
 }
 
+require_stopped_fixture() {
+    local remaining
+    lock_fixture_lifecycle
+    live_session && die 'stop the session before changing its fixture'
+    remaining=$(session_processes list) || return
+    [ -z "$remaining" ] || die 'processes of a lost session still use the fixture; run: stop'
+}
+
 cmd_seed() {
     local side=after profile= number=1
     while [ "$#" -gt 0 ]; do
@@ -1607,11 +1722,7 @@ cmd_seed() {
     [ -n "$profile" ] || die 'seed needs --profile NAME; scripts/fixture-workspace generate --help lists them' 2
     [[ $number =~ ^[0-9]+$ ]] || die '--seed must be a whole number' 2
     require_side "$side"
-    live_session && die 'stop the session before seeding its fixture'
-    # A lost session's daemon or window may still have the fixture's stores
-    # open; replacing them underneath it would hand it another workspace.
-    [ -z "$(session_processes)" ] ||
-        die 'processes of a lost session still use the fixture; run: stop'
+    require_stopped_fixture
     mark_used
     load_side "$side"
     source_is_current || die "$checkout changed since its build; run: build $side $checkout"
@@ -1621,13 +1732,13 @@ cmd_seed() {
     # The fixture's own directories hold every store, and nothing from this
     # shell reaches the generator or the executables beyond fixture_env's.
     rm -rf -- "$fixture"
-    fixture_env "$generator" generate --profile "$profile" --seed "$number" --root "$fixture" ||
+    fixture_env "$generator" generate --profile "$profile" --seed "$number" --root "$fixture" 5>&- ||
         die "generating the $profile workspace failed; the fixture is incomplete, so seed again"
     # A task that selected a named instance starts that instance's stores, so
     # the seed must write them; fixture_env keeps them inside the fixture.
     local seed_instance=()
     [ -z "$instance_name" ] || seed_instance=(--instance "$instance_name")
-    fixture_env "$generator" apply --root "$fixture" --bin-dir "$target/dev-runtime" "${seed_instance[@]}" ||
+    fixture_env "$generator" apply --root "$fixture" --bin-dir "$target/dev-runtime" "${seed_instance[@]}" 5>&- ||
         die "loading the $profile workspace through $side's executables failed; the fixture is incomplete, so seed again"
     save_seed
     printf 'seeded %s with the %s workspace (seed %s) through %s at %s\n' \
@@ -1737,40 +1848,48 @@ if w > width + 2 or h > height + 2:
 }
 
 cmd_stop() {
-    if ! live_session; then
-        if [ -n "$(session_processes)" ] && [ -f "$state/source" ]; then
-            load_side "$(cat "$state/side")" "$state/source"
-            stop_fixture_daemon
-            settle_session_processes
-            printf 'ended what remained of a lost session\n'
-        else
-            printf 'no session is running\n'
-        fi
-        return 0
+    local pid attempt remaining
+    lock_fixture_lifecycle
+    if live_session; then
+        pid=$(cat "$state/pid")
+        touch "$state/stop"
+        for attempt in $(seq 1 120); do
+            live_session || break
+            sleep 1
+        done
+        live_session && die "session $pid has not stopped after 120 seconds; see $logs"
     fi
-    local pid
-    pid=$(cat "$state/pid")
-    touch "$state/stop"
-    local attempt
-    for attempt in $(seq 1 120); do
-        live_session || {
-            printf 'stopped\n'
-            return 0
-        }
-        sleep 1
-    done
-    die "session $pid has not stopped after 120 seconds; see $logs"
+    remaining=$(session_processes list) || return
+    if [ -n "$remaining" ]; then
+        if [ -f "$state/source" ] && [ -f "$state/side" ]; then
+            (
+                instance_name=$(cat "$state/instance" 2>/dev/null) || instance_name=
+                load_side "$(cat "$state/side")" "$state/source"
+                stop_fixture_daemon
+            ) 5>&- || :
+        fi
+        session_processes settle || return
+        printf 'ended what remained of a lost session\n'
+    elif [ -n "${pid:-}" ]; then
+        printf 'stopped\n'
+    else
+        printf 'no session is running\n'
+    fi
 }
 
 cmd_status() {
+    local remaining
     if live_session; then
         printf 'session: %s, pid %s, %s\n' "$(cat "$state/side")" "$(cat "$state/pid")" \
             "$([ -e "$state/ready" ] && echo ready || echo starting)"
-    elif [ -n "$(session_processes)" ]; then
-        printf 'session: lost, its supervisor is gone but processes remain; run: stop\n'
     else
-        printf 'session: none\n'
-        [ ! -e "$state/over-limit" ] || printf 'last session: %s\n' "$(cat "$state/over-limit")"
+        remaining=$(session_processes list) || return
+        if [ -n "$remaining" ]; then
+            printf 'session: lost, its supervisor is gone but processes remain; run: stop\n'
+        else
+            printf 'session: none\n'
+            [ ! -e "$state/over-limit" ] || printf 'last session: %s\n' "$(cat "$state/over-limit")"
+        fi
     fi
     local paths busy count
     paths=$(native_slot_paths) || die 'could not list the native slots'
@@ -1841,7 +1960,7 @@ case $command in
     shot) cmd_shot "$@" ;;
     stop) cmd_stop ;;
     save-seed)
-        live_session && die 'stop the session before saving its fixture'
+        require_stopped_fixture
         [ -d "$fixture" ] || die 'there is no fixture to save yet'
         save_seed
         printf 'saved %s\n' "$seed"

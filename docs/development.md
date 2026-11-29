@@ -2805,9 +2805,12 @@ harness, it provides:
 - **Who holds the slots.** `scripts/lock-holders`, given the slot paths that
   `status` names, shows each holder and whether it is doing anything, when
   `start` seems stuck.
-- **Cleanup.** `stop` stops the fixture daemon, then ends any process that
-  inherited the task's private runtime directory. That path is the proof of
-  ownership, so nothing else on the host is touched.
+- **Cleanup.** `stop` gives the fixture daemon a chance to shut down, then
+  waits for remaining fixture processes to exit, including retained actors
+  and their providers. It identifies them by the task's private runtime and
+  provider paths or device marker. Cleanup also works after the session
+  supervisor or build receipt is gone. A failed cleanup returns an error
+  and leaves the fixture available for another stop.
 - **Reclaimed builds.** `scripts/prune-build-dirs` removes a task's
   `target-before` and `target-after` once the task has gone unused for 12
   hours, or 1 hour while the disk is low. `build`, `start` and the end of a
