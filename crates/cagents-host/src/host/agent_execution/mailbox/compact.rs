@@ -344,10 +344,12 @@ impl Handle {
         if held && let Some(until) = self.yields(session, super::super::now()) {
             return (Ok(Queued), Some(until));
         }
+        let work = super::super::begin_work(host, session, conversation);
         let result = match conversation.try_tracked_compaction(request) {
             Ok(IdleCompaction::Submitted) => Ok(Submitted),
             Ok(IdleCompaction::Busy) => Ok(Queued),
             Ok(IdleCompaction::Retry) => {
+                work.finish(false);
                 return (
                     Ok(Queued),
                     Some(super::super::now().saturating_add(super::RETRY.as_millis() as u64)),
@@ -357,9 +359,7 @@ impl Handle {
             Err(Rejection::Refused(reason)) => Err(reason),
             Err(Rejection::Unacknowledged(reason)) => Ok(Unconfirmed(reason)),
         };
-        if matches!(result, Ok(Submitted | Unconfirmed(_))) {
-            super::super::given_work(host, session);
-        }
+        work.finish(matches!(result, Ok(Submitted | Unconfirmed(_))));
         (result, None)
     }
 }

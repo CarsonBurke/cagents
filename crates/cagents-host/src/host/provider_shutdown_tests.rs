@@ -218,6 +218,10 @@ fn quiet_chat_transport(root: &Path, transport: TransportSpec) -> Handle {
             Ok(Step::default())
         }
     }
+    fixture_chat(root, transport, Quiet)
+}
+
+fn fixture_chat(root: &Path, transport: TransportSpec, adapter: impl Adapter + 'static) -> Handle {
     let spec = ProcessSpec {
         stdout_noise: None,
         followed: false,
@@ -232,7 +236,7 @@ fn quiet_chat_transport(root: &Path, transport: TransportSpec) -> Handle {
     };
     let mut initial = Step::default();
     let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
-    Handle::start(spec, Box::new(Quiet), initial, store, None, |_| {}).unwrap()
+    Handle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap()
 }
 
 fn record(session: chat::Session, handle: Handle) -> super::chat::Record {
@@ -1224,7 +1228,8 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
     assert!(agent_execution::follow_restart(&host, &again));
 
     // Once given work, ending it ends the agent's process and the agent.
-    agent_execution::given_work(&host, again.id);
+    let handle = host.lock().unwrap().chats[&again.id].handle.clone();
+    agent_execution::begin_work(&host, again.id, &handle).finish(true);
     let actor = host.lock().unwrap().remove_chat(again.id).unwrap();
     actor.handle.close().unwrap();
     agent_execution::retired(&host, &again).unwrap();
@@ -1729,7 +1734,12 @@ fn a_send_to_a_restarted_chat_lets_its_agent_follow() {
     );
     send_from_window(&host, reopened.id).unwrap();
     let registry = agent_execution::registry(&host).unwrap();
-    assert!(host.lock().unwrap().idle_adoptions.contains(&reopened.id));
+    assert!(
+        host.lock()
+            .unwrap()
+            .idle_adoptions
+            .contains_key(&reopened.id)
+    );
     assert_eq!(
         registry.lock().unwrap().agent(agent.id).unwrap().session,
         Some(HostedSession::Chat(reopened))
@@ -1792,7 +1802,13 @@ fn a_restart_closed_before_adoption_keeps_the_previous_binding() {
         Some(HostedSession::Chat(previous))
     );
     assert!(!registry.agent_process_ended(agent.id).unwrap());
-    assert!(!host.lock().unwrap().idle_adoptions.contains(&reopened.id));
+    assert!(
+        !host
+            .lock()
+            .unwrap()
+            .idle_adoptions
+            .contains_key(&reopened.id)
+    );
 }
 
 #[test]
@@ -1874,6 +1890,111 @@ fn a_stopped_chat_with_resident_history_can_adopt_a_running_successor() {
     let running = host.lock().unwrap().remove_chat(successor.id).unwrap();
     running.handle.close().unwrap();
     reader.close().unwrap();
+}
+
+#[test]
+fn work_delivered_before_restart_adoption_retires_the_agent_on_close() {
+    for keyed in [false, true] {
+        assert_close_after_work_before_adoption(true, keyed);
+    }
+}
+
+#[test]
+fn work_refused_before_restart_adoption_leaves_the_agent_stopped_on_close() {
+    for keyed in [false, true] {
+        assert_close_after_work_before_adoption(false, keyed);
+    }
+}
+
+fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
+    use crate::{
+        agent_execution::HostedSession,
+        terminal_ipc::{ClientRequest, ServerResponse},
+    };
+
+    struct PromptFixture(bool);
+    impl Adapter for PromptFixture {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, command: chat::Command) -> Result<Step, String> {
+            assert!(matches!(command, chat::Command::Prompt { .. }));
+            self.0.then(Step::default).ok_or("Prompt refused".into())
+        }
+        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let (mut registry, agent, previous, _) = reopenable_codex_agent(directory.path());
+    let proof = previous.proof.clone().unwrap();
+    let successor = chat::Session {
+        id: TerminalId::new(),
+        ..previous.clone()
+    };
+    registry
+        .stop_agent_process(&HostedSession::Chat(previous.clone()), 4)
+        .unwrap();
+    registry
+        .succeed(successor.id, previous.id, None, |_| false)
+        .unwrap();
+
+    let handle = fixture_chat(
+        directory.path(),
+        TransportSpec::JsonLines,
+        PromptFixture(accepted),
+    );
+    let mut running = record(successor.clone(), handle);
+    let client = 17;
+    running.subscribers.insert(client, false);
+    let mut state = HostState::new(proof);
+    state.install_model(registry);
+    state.chat_deliveries = Some(Arc::new(chat::runtime::Deliveries::in_memory().unwrap()));
+    state.chats.insert(successor.id, running);
+    let host = Arc::new(state::HostLock::new(state));
+    let request = |request| super::chat::process(&host, client, request);
+
+    let command = chat::Command::Prompt {
+        text: "Carry on".into(),
+        mode: chat::PromptMode::Send,
+        attachments: Vec::new(),
+    };
+    let outcome = request(if keyed {
+        ClientRequest::ChatDeliver {
+            chat_id: successor.id,
+            command,
+            delivery: Uuid::new_v4(),
+        }
+    } else {
+        ClientRequest::ChatCommand {
+            chat_id: successor.id,
+            command,
+        }
+    });
+    if accepted {
+        assert!(matches!(outcome.unwrap(), ServerResponse::Accepted));
+    } else {
+        assert_eq!(outcome.unwrap_err().message, "Prompt refused");
+    }
+    let registry = agent_execution::registry(&host).unwrap();
+    assert_eq!(
+        registry.lock().unwrap().agent(agent.id).unwrap().session,
+        Some(HostedSession::Chat(previous))
+    );
+    assert!(agent_execution::follow_restart(&host, &successor));
+    assert!(matches!(
+        request(ClientRequest::ChatClose {
+            chat_id: successor.id,
+        })
+        .unwrap(),
+        ServerResponse::ChatClosed { .. }
+    ));
+    let store = registry.lock().unwrap();
+    assert_eq!(store.agent(agent.id).unwrap().closed, accepted);
+    if !accepted {
+        assert!(store.agent_process_ended(agent.id).unwrap());
+    }
 }
 
 /// A window that is not attached to the restarted chat neither moves its

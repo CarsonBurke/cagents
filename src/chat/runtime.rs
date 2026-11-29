@@ -1416,26 +1416,27 @@ impl LocalHandle {
         })
     }
 
-    fn deliver(
+    fn deliver<F: FnOnce(bool)>(
         &self,
         deliveries: &Deliveries,
         chat: crate::model::TerminalId,
         command: Command,
         key: DeliveryKey,
-        given_work: impl FnOnce(),
+        begin_work: impl FnOnce() -> F,
     ) -> Result<(), Rejection> {
-        deliveries.deliver(
+        deliveries.deliver_observed(
             chat,
             key,
             COMMAND_ACKNOWLEDGEMENT,
             unacknowledged_command,
             || {
-                given_work();
-                self.enqueue_actor_command(ActorCommand::Provider {
+                let settled = begin_work();
+                let reply = self.enqueue_actor_command(ActorCommand::Provider {
                     run: None,
                     command,
                     decline_only: false,
-                })
+                });
+                (reply, settled)
             },
         )
     }

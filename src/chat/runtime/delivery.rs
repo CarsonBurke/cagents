@@ -97,13 +97,27 @@ impl Deliveries {
 
     /// Reuse a pending or settled delivery for this chat. Only a refusal
     /// proves the original attempt could safely be admitted again.
-    pub(crate) fn deliver(
+    #[cfg(test)]
+    fn deliver(
         &self,
         chat: TerminalId,
         key: DeliveryKey,
         wait: Duration,
         unknown: fn() -> Rejection,
         admit: impl FnOnce() -> Result<Reply, Rejection>,
+    ) -> Outcome {
+        self.deliver_observed(chat, key, wait, unknown, || (admit(), |_| {}))
+    }
+
+    /// Observe this call's fresh submission before saving its outcome can
+    /// replace the actor's reply with a ledger error.
+    pub(crate) fn deliver_observed<F: FnOnce(bool)>(
+        &self,
+        chat: TerminalId,
+        key: DeliveryKey,
+        wait: Duration,
+        unknown: fn() -> Rejection,
+        admit: impl FnOnce() -> (Result<Reply, Rejection>, F),
     ) -> Outcome {
         let key = Key(chat, key);
         self.collect_replies();
@@ -140,10 +154,13 @@ impl Deliveries {
                 if let Some(result) = self.reserve(key, retry) {
                     return result;
                 }
-                match admit() {
+                let (reply, settled) = admit();
+                let outcome = match reply {
                     Ok(reply) => await_reply(reply),
                     Err(refusal) => Ok(Err(refusal)),
-                }
+                };
+                settled(!matches!(outcome, Ok(Err(Rejection::Refused(_)))));
+                outcome
             }
             Some(outcome) => outcome,
         };
