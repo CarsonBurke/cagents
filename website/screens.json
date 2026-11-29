@@ -1,6 +1,6 @@
 {
   "workspace": {
-    "alt": "The cagents project sidebar beside a chat about a token refresh fix.",
+    "alt": "The project sidebar beside a channel where Claude Code fixes a token refresh race.",
     "mobile": "workspace-mobile"
   },
   "accounts": {
@@ -13,10 +13,10 @@
     "alt": "The same conversation resumed in a Claude Code terminal, ending with the fix and 14 passing auth tests."
   },
   "worktrees": {
-    "alt": "The Work board, with active branches from several projects in one column and lanes for work in progress and in review."
+    "alt": "The Work board, with branches from several projects in Active, In progress, In review and Stale lanes, and pull request numbers and checks on the cards in review."
   },
   "review": {
-    "alt": "A diff of src/api.rs beside source control for the feat-webhook-retries worktree, with one modified and one untracked file."
+    "alt": "Source control for the feat-webhook-retries worktree, with one modified and one untracked file, beside the diff of src/api.rs."
   },
   "editor": {
     "alt": "src/api.rs open in the editor with syntax highlighting, beside a Claude Code chat reviewing its empty-cart case."
