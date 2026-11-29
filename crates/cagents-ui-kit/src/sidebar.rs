@@ -2062,13 +2062,6 @@ impl ChangeRow {
             .conflict
             .map(conflict_label)
             .unwrap_or_else(|| change_kind_label(entry.kind));
-        // Which end of the label the row may let fade, decided once.
-        //
-        // A repository path fades at its front, because its tail is the
-        // file and `src/lib.rs` still names one; so is a rename, whose tail
-        // is the name the file now has. A file in the worktree root is nothing
-        // but its name and has no head to spare.
-        let fade_start = entry.old_path.is_some() || label.contains('/');
         let chrome = ChangeRowChrome {
             accessible_name: if counts.is_empty() {
                 format!("{status} {label}")
@@ -2089,7 +2082,6 @@ impl ChangeRow {
             status: status.into_boxed_str(),
             counts_split: counts.find(' '),
             counts: counts.into_boxed_str(),
-            fade_start,
             stage_id: stable_id(format!("panel.change.stage.{key}")),
             unstage_id: stable_id(format!("panel.change.unstage.{key}")),
             discard_id: stable_id(format!("panel.change.discard.{key}")),
@@ -2120,9 +2112,6 @@ struct ChangeRowChrome {
     status: Box<str>,
     counts: Box<str>,
     counts_split: Option<usize>,
-    /// True when the label's tail is what identifies it; see
-    /// [`ChangeRow::new`].
-    fade_start: bool,
     stage_id: Id,
     unstage_id: Id,
     discard_id: Id,
@@ -11819,7 +11808,7 @@ fn files_section<'a>(
                 widget::container(file_icon)
                     .center_x(Length::Fixed(ROW_ICON_WIDTH))
                     .into(),
-                crate::ui_controls::fade_text(if flat || page > 0 {
+                crate::ui_controls::file_label(if flat || page > 0 {
                     row.path.display()
                 } else {
                     Cow::Borrowed(&*chrome.label)
@@ -12456,7 +12445,9 @@ fn branch_changes_section<'a>(
                     file.depth,
                     widget::row::with_children(vec![
                         crate::file_icon::folder(!folded).into(),
-                        design::body(&*file.chrome.label).into(),
+                        crate::ui_controls::file_label(&*file.chrome.label)
+                            .width(Length::Fill)
+                            .into(),
                     ])
                     .spacing(space::XS)
                     .align_y(Alignment::Center),
@@ -12491,12 +12482,11 @@ fn branch_changes_section<'a>(
                 if flat { 0 } else { file.depth },
                 widget::row::with_children(vec![
                     crate::file_icon::icon(row.entry.path.as_path()).into(),
-                    crate::ui_controls::fade_text(if !flat && row.entry.old_path.is_none() {
+                    crate::ui_controls::file_label(if !flat && row.entry.old_path.is_none() {
                         row.entry.path.file_name()
                     } else {
                         Cow::Borrowed(&*row.label)
                     })
-                    .edge(crate::ui_controls::FadeEdge::Start)
                     .width(Length::Fill)
                     .into(),
                     semantic_caption(&*row.status, tone),
@@ -12561,7 +12551,9 @@ fn change_group_view<'a>(
                     file.depth,
                     widget::row::with_children(vec![
                         crate::file_icon::folder(!folded).into(),
-                        design::body(&*file.chrome.label).into(),
+                        crate::ui_controls::file_label(&*file.chrome.label)
+                            .width(Length::Fill)
+                            .into(),
                     ])
                     .spacing(space::XS)
                     .align_y(Alignment::Center),
@@ -12670,15 +12662,10 @@ fn change_row_view<'a>(
             widget::container(crate::file_icon::icon(row.entry.path.as_path()))
                 .center_x(Length::Fixed(ROW_ICON_WIDTH))
                 .into(),
-            crate::ui_controls::fade_text(if tree && row.entry.old_path.is_none() {
+            crate::ui_controls::file_label(if tree && row.entry.old_path.is_none() {
                 row.entry.path.file_name()
             } else {
                 Cow::Borrowed(&*chrome.label)
-            })
-            .edge(if chrome.fade_start {
-                crate::ui_controls::FadeEdge::Start
-            } else {
-                crate::ui_controls::FadeEdge::End
             })
             .width(Length::Fill)
             .into(),
@@ -13503,9 +13490,7 @@ fn commit_changes_section<'a>(
                     0,
                     widget::row::with_children(vec![
                         crate::file_icon::icon(entry.path.as_path()).into(),
-                        crate::ui_controls::fade_text(label)
-                            .edge(crate::ui_controls::FadeEdge::Start)
-                            .width(Length::Fill)
+                        crate::ui_controls::file_label(label).width(Length::Fill)
                             .into(),
                         semantic_caption(change_kind_label(entry.kind), tone),
                         design::caption(crate::repository::line_change_counts(
