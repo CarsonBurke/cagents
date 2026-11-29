@@ -585,7 +585,7 @@ fn current_roster(
             session
         })
         .collect();
-    (state.list(0), chats)
+    (state.list_with_lineage(0), chats)
 }
 
 fn start_ordinary_terminal(
