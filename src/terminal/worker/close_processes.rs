@@ -715,6 +715,14 @@ pub(super) fn session_status(
     let Some(census) = session_members(session, deadline)? else {
         return Ok(SessionStatus::Changing);
     };
+    session_status_from_census(session, deadline, &census)
+}
+
+fn session_status_from_census(
+    session: libc::pid_t,
+    deadline: Instant,
+    census: &ProcessCensus,
+) -> Result<SessionStatus, String> {
     let daemon = daemon_subtree(this_daemon(), &census.processes);
     for process in &census.processes {
         if process.session != session || daemon.contains(&process.pid) {
@@ -952,8 +960,11 @@ fn linux_fork_count() -> Option<u64> {
 }
 
 fn census_identity_changed(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::InvalidData
-        || matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
+    // PinnedProcess normalizes a reaped PID's ESRCH to a bare NotFound.
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+    ) || error.raw_os_error() == Some(libc::ESRCH)
 }
 
 #[cfg(target_os = "macos")]
@@ -1761,6 +1772,30 @@ mod tests {
             0
         );
         assert_eq!(unsafe { info.si_pid() }, child.0.id() as libc::pid_t);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_census_retries_when_a_zombie_is_reaped_before_pinning() {
+        let mut child = isolated_child("exit 0");
+        let pid = child.0.id() as libc::pid_t;
+        wait_child_state(&child, libc::WEXITED | libc::WNOWAIT);
+        let process = read_process(pid).unwrap();
+        assert_eq!(process.state, b'Z');
+        assert_eq!(process.session, pid);
+        let census = ProcessCensus {
+            processes: vec![process],
+            roster: test_roster(0, [pid]),
+        };
+        assert!(child.0.wait().unwrap().success());
+
+        let error = open_target(&census.processes[0]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(error.raw_os_error(), None);
+        assert!(matches!(
+            session_status_from_census(pid, Instant::now() + Duration::from_secs(2), &census),
+            Ok(SessionStatus::Changing)
+        ));
     }
 
     #[cfg_attr(
