@@ -669,6 +669,27 @@ impl AuthorizedKeys {
         Ok(directory.join("cagents-notify").join(name))
     }
 
+    fn topic_is_absent(&self, key: &PublicKey) -> bool {
+        let Ok(path) = self.topic_path(key) else {
+            return false;
+        };
+        let directory = path.parent().expect("topic directory");
+        if crate::secure_file::reject_symlink_components(directory).is_err() {
+            return false;
+        }
+        match fs::symlink_metadata(directory) {
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+            Ok(metadata) if metadata.uid() == effective_uid() && metadata.mode() & 0o022 == 0 => {
+                // A regular file at the sidecar directory cannot contain an old topic.
+                metadata.is_file()
+                    || (metadata.is_dir()
+                        && fs::symlink_metadata(path)
+                            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound))
+            }
+            Ok(_) => false,
+        }
+    }
+
     fn read_topic(&self, key: &PublicKey) -> io::Result<String> {
         let path = self.topic_path(key)?;
         crate::secure_file::reject_symlink_components(&path)?;
@@ -1094,7 +1115,14 @@ impl Pairing {
                     );
                 }
             }
-            self.keys.ensure_topic(&request.key, true)?;
+            if let Err(error) = self.keys.ensure_topic(&request.key, true) {
+                // An unavailable optional topic must not block SSH pairing.
+                // Only proceed if a topic from a previous pairing cannot survive.
+                if !self.keys.topic_is_absent(&request.key) {
+                    return Err(error);
+                }
+                tracing::warn!("Could not prepare the paired phone's notification topic");
+            }
             let next = appended(&without, &phone_line(&request.key, &request.name, command));
             Ok((Some(next), Added::Added))
         })?;

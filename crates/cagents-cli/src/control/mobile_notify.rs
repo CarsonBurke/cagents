@@ -68,18 +68,25 @@ fn execute_on(
                     let phones = keys
                         .phones()
                         .map_err(|_| "Could not read your phone pairings")?;
-                    let mut matches = phones.iter().filter(|candidate| {
-                        candidate.restricted
-                            && (candidate.key.fingerprint() == phone || candidate.name == phone)
-                    });
-                    let selected = matches
-                        .next()
-                        .ok_or("No paired phone matches that name or fingerprint")?;
-                    if matches.any(|candidate| candidate.key != selected.key) {
-                        return Err(
-                            "More than one phone has that name. Use its SSH fingerprint.".into(),
-                        );
-                    }
+                    let restricted = phones.iter().filter(|candidate| candidate.restricted);
+                    let selected = if let Some(exact) = restricted
+                        .clone()
+                        .find(|candidate| candidate.key.fingerprint() == phone)
+                    {
+                        exact
+                    } else {
+                        let mut matches = restricted.filter(|candidate| candidate.name == phone);
+                        let selected = matches
+                            .next()
+                            .ok_or("No paired phone matches that name or fingerprint")?;
+                        if matches.any(|candidate| candidate.key != selected.key) {
+                            return Err(
+                                "More than one phone has that name. Use its SSH fingerprint."
+                                    .into(),
+                            );
+                        }
+                        selected
+                    };
                     keys.prepare_notification_phone(&selected.key)?;
                     settings.phone = Some(selected.key.fingerprint());
                 }
@@ -179,24 +186,26 @@ mod tests {
         mobile::pairing::PublicKey,
     };
 
+    fn cli(args: &[&str], path: &Path, keys: &AuthorizedKeys) -> Result<CommandOutput, AppError> {
+        let command = Cli::try_parse_from(
+            ["cagents", "--json", "mobile", "notify"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .unwrap()
+        .command;
+        let TopCommand::Mobile { command } = command else {
+            panic!("mobile command")
+        };
+        execute_on(command, path, || Ok(keys.clone()), true)
+    }
+
     #[test]
     fn settings_and_status_keep_pairing_secrets_out_of_cli_output() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("mobile-notify.json");
         let keys = AuthorizedKeys::in_home(root.path());
-        let cli = |args: &[&str]| {
-            let command = Cli::try_parse_from(
-                ["cagents", "--json", "mobile", "notify"]
-                    .into_iter()
-                    .chain(args.iter().copied()),
-            )
-            .unwrap()
-            .command;
-            let TopCommand::Mobile { command } = command else {
-                panic!("mobile command")
-            };
-            execute_on(command, &path, || Ok(keys.clone()), true)
-        };
+        let cli = |args: &[&str]| cli(args, &path, &keys);
         let status = cli(&["status"]).unwrap();
         assert_eq!(status.data["enabled"], false);
         assert_eq!(status.data["detail"], "generic");
@@ -245,5 +254,33 @@ mod tests {
             cli(&["set", "--enabled", "false"]).unwrap().data["enabled"],
             false
         );
+    }
+
+    #[test]
+    fn an_exact_phone_fingerprint_takes_precedence_over_a_display_name() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mobile-notify.json");
+        let keys = AuthorizedKeys::in_home(root.path());
+        let first = PublicKey::ed25519(&[3; 32]);
+        let second = PublicKey::ed25519(&[4; 32]);
+        let fingerprint = first.fingerprint();
+        let command = "/fixture/cagents daemon bridge --mobile";
+        keys.add_phone(&first, "Shared name", command).unwrap();
+        keys.add_phone(&second, "Shared name", command).unwrap();
+        assert!(cli(&["set", "--phone", "Shared name"], &path, &keys).is_err());
+
+        // An existing authorized_keys entry can use an arbitrary comment.
+        let contents = keys.read().unwrap();
+        std::fs::write(
+            keys.path(),
+            format!(
+                "{contents}command=\"{command}\",restrict {} {fingerprint}\n",
+                second.openssh()
+            ),
+        )
+        .unwrap();
+
+        cli(&["set", "--phone", &fingerprint], &path, &keys).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().phone, Some(fingerprint));
     }
 }

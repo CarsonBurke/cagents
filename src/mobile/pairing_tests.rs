@@ -753,6 +753,63 @@ fn pairing_topics_stay_private_and_rotate_after_revocation() {
 }
 
 #[test]
+fn ssh_pairing_succeeds_when_optional_topic_storage_is_unavailable() {
+    let scene = scene();
+    let request = Request {
+        key: phone_key(),
+        name: "Fixture phone".into(),
+    };
+    let topic = scene.keys.topic_path(&request.key).unwrap();
+    fs::write(topic.parent().unwrap(), "blocks the optional directory").unwrap();
+    record_request(&scene.pairing.directory, &request.key, &request.name).unwrap();
+
+    assert_eq!(
+        scene
+            .pairing
+            .allow(&request, "/x/cagents daemon bridge --mobile"),
+        Ok(Added::Added)
+    );
+    let phones = scene.keys.phones().unwrap();
+    assert_eq!(phones.len(), 1);
+    assert!(phones[0].restricted);
+    assert_eq!(phones[0].key, request.key);
+    assert_eq!(
+        fs::read_to_string(scene.pairing.directory.join(DECISION)).unwrap(),
+        Outcome::Allowed.word()
+    );
+}
+
+#[test]
+fn ssh_repairing_requires_rotation_when_old_topic_absence_is_unproven() {
+    let scene = scene();
+    let request = Request {
+        key: phone_key(),
+        name: "Fixture phone".into(),
+    };
+    let command = "/x/cagents daemon bridge --mobile";
+    assert_eq!(scene.pairing.allow(&request, command), Ok(Added::Added));
+
+    // An external removal leaves the former phone's topic behind.
+    fs::write(scene.keys.path(), "").unwrap();
+    let topic = scene.keys.topic_path(&request.key).unwrap();
+    let directory = topic.parent().unwrap();
+    let old_directory = directory.with_extension("old");
+    fs::rename(directory, &old_directory).unwrap();
+    symlink(&old_directory, directory).unwrap();
+    let pairing = Pairing::start(
+        scene.keys.clone(),
+        Path::new("/x/cagents"),
+        scene.runtime.path(),
+        scene.now,
+    )
+    .unwrap();
+
+    assert!(pairing.allow(&request, command).is_err());
+    assert!(scene.keys.phones().unwrap().is_empty());
+    assert!(old_directory.join(topic.file_name().unwrap()).is_file());
+}
+
+#[test]
 fn private_topic_refuses_a_symlink_or_world_readable_file() {
     let scene = scene();
     let key = phone_key();
