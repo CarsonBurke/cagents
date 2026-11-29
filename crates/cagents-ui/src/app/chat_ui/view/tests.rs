@@ -6743,7 +6743,7 @@ fn fixture_accounts() -> ChatAccounts<'static> {
 }
 
 #[test]
-fn composer_offers_send_only_for_a_draft_and_keeps_stop_last() {
+fn composer_offers_one_submit_for_a_draft_and_stop_only_without_one() {
     let send = Trailing::Submit {
         mode: PromptMode::Send,
         slot: 0,
@@ -6763,24 +6763,17 @@ fn composer_offers_send_only_for_a_draft_and_keeps_stop_last() {
     );
     assert_eq!(
         composer_trailing(&working, true, true, false),
-        [
-            Trailing::Submit {
-                mode: PromptMode::Steer,
-                slot: 0
-            },
-            Trailing::Submit {
-                mode: PromptMode::Queue,
-                slot: 1
-            },
-            Trailing::Stop,
-        ]
+        [Trailing::Submit {
+            mode: PromptMode::Steer,
+            slot: 0
+        }]
     );
 }
 
 /// Dictation writes into the draft while it listens, so Send can appear
-/// mid-session. The microphone stays at the trailing edge, and Stop just
-/// before it, whatever the draft and the turn, so neither moves under a
-/// pointer about to press it.
+/// mid-session. The microphone stays at the trailing edge whatever the draft
+/// and the turn, so it never moves under a pointer about to press it; Stop,
+/// shown only for an empty draft, sits just before it.
 #[test]
 fn composer_keeps_the_microphone_at_the_trailing_edge() {
     for modes in [
@@ -6796,8 +6789,8 @@ fn composer_keeps_the_microphone_at_the_trailing_edge() {
                     .rposition(|control| *control == Trailing::Stop);
                 assert_eq!(
                     stop,
-                    busy.then(|| controls.len() - 2),
-                    "Stop keeps its place beside the microphone: {controls:?}"
+                    (busy && !has_draft).then(|| controls.len() - 2),
+                    "Stop sits beside the microphone: {controls:?}"
                 );
                 let without = composer_trailing(modes, busy, has_draft, false);
                 assert_eq!(controls[..controls.len() - 1], without[..]);
@@ -6900,7 +6893,7 @@ fn a_message_on_its_way_offers_no_turn_to_steer_and_stop_only_while_working() {
 }
 
 #[test]
-fn send_appears_with_a_draft_left_of_a_stop_that_stays_put() {
+fn a_draft_shows_one_send_in_place_of_stop() {
     let roles = [
         "chat-submit-0",
         "chat-submit-1",
@@ -6922,17 +6915,14 @@ fn send_appears_with_a_draft_left_of_a_stop_that_stays_put() {
             let send = typed.controls["chat-submit-0"];
             let editor = typed.controls["chat-composer"];
             assert!(send.x >= editor.x + editor.width, "Send follows the draft");
-            if busy {
-                let stop = typed.controls["chat-stop"];
-                let queue = typed.controls["chat-submit-1"];
-                assert!(send.x < queue.x && queue.x < stop.x, "Send leads the group");
-                assert_eq!(
-                    stop, empty.controls["chat-stop"],
-                    "Stop keeps its place as a draft appears at {width}"
-                );
-            } else {
-                assert!(!typed.controls.contains_key("chat-stop"));
-            }
+            assert!(
+                !typed.controls.contains_key("chat-submit-1"),
+                "a draft has one submit control at {width} (busy {busy})"
+            );
+            assert!(
+                !typed.controls.contains_key("chat-stop"),
+                "Stop gives way to Send once something is written at {width}"
+            );
         }
     }
     // Attachments are something to send without any text.

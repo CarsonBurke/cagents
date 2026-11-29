@@ -731,12 +731,15 @@ enum Trailing {
 
 /// The composer's trailing controls, leading edge first.
 ///
-/// The submit controls appear only while there is something to send, and
-/// lead the group: whatever follows them - Stop while the agent works, then
-/// the microphone where this copy can dictate - keeps its place as a draft
-/// is typed or cleared, so a pointer resting on Stop is never moved onto
-/// Send. A disabled Send beside an empty draft said nothing a reader could
-/// act on, and while the agent works it sat where Stop belonged.
+/// A draft gets one submit control, for the first mode on offer: what Enter
+/// does. The other mode stays on its chord; a second button beside the first,
+/// with its own icon, asked the reader to tell two ways of sending apart
+/// before sending anything. With nothing to send there is no submit control,
+/// since a disabled Send said nothing a reader could act on.
+///
+/// Stop shows while the agent works and the draft is empty. Once something is
+/// written the draft's own control takes its place: what the reader is about
+/// to do is send, and Escape still cancels the turn.
 ///
 /// The microphone holds the very edge because dictation writes into the
 /// draft while it listens: Send appears mid-session, and a microphone ahead
@@ -748,12 +751,11 @@ fn composer_trailing(
     has_draft: bool,
     dictation: bool,
 ) -> Vec<Trailing> {
-    let offered = if has_draft { modes } else { &[] };
+    let offered = if has_draft { modes.first() } else { None };
     offered
-        .iter()
-        .enumerate()
-        .map(|(slot, &mode)| Trailing::Submit { mode, slot })
-        .chain(busy.then_some(Trailing::Stop))
+        .map(|&mode| Trailing::Submit { mode, slot: 0 })
+        .into_iter()
+        .chain((busy && !has_draft).then_some(Trailing::Stop))
         .chain(dictation.then_some(Trailing::Dictate))
         .collect()
 }
@@ -819,8 +821,8 @@ fn submit_control(
         (PromptMode::Send, _) => (Icon::Send, "Send message", primary),
         (PromptMode::Steer, 0) => (Icon::Send, "Steer the active turn", primary),
         (PromptMode::Steer, _) => (Icon::Send, "Steer the active turn", alternate),
-        (PromptMode::Queue, 0) => (Icon::Alarm, "Queue for the next turn", primary),
-        (PromptMode::Queue, _) => (Icon::Alarm, "Queue for the next turn", alternate),
+        (PromptMode::Queue, 0) => (Icon::Send, "Queue for the next turn", primary),
+        (PromptMode::Queue, _) => (Icon::Send, "Queue for the next turn", alternate),
     };
     let tip = crate::interaction::RichTip::new(verb);
     let tip = match unsendable {

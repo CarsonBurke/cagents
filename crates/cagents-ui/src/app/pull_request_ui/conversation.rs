@@ -1198,28 +1198,35 @@ fn work_row<'a>(
             .align_y(Alignment::Center)
             .into()
     });
-    // A pull request's marks give way to opening it while the pointer is on
-    // its row or the button has focus, where Projects would open it: in the
-    // review pane, or else on GitHub. Pressing the rest of the row still
-    // shows its changes here.
-    let opens = work
-        .pull_request()
-        .and_then(|row| Some((row.number, open(row)?)));
+    // A pull request's marks give way to its actions while the pointer is on
+    // its row or a button has focus: reviewing it here, where Projects can,
+    // and opening it on GitHub, which a merged or closed one is mostly
+    // opened for. Pressing the rest of the row still shows its changes here.
+    let opens = work.pull_request().and_then(|row| {
+        let browser = Url::parse(&row.url()).ok()?;
+        Some((row.number, review.then(|| open(row)).flatten(), browser))
+    });
     let region = crate::ui_controls::hover_reveal::Region::new();
     match (opens, idle) {
-        (Some((number, opening)), idle) => {
-            let open = crate::ui_controls::icon_button(
-                if review {
-                    Icon::PullRequest
-                } else {
-                    Icon::PopOut
-                },
-                open_label(number, review),
-            )
-            .on_press(opening);
+        (Some((number, reviewing, browser)), idle) => {
+            let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(2);
+            if let Some(reviewing) = reviewing {
+                actions.push(
+                    crate::ui_controls::icon_button(Icon::PullRequest, open_label(number, true))
+                        .on_press(reviewing)
+                        .into(),
+                );
+            }
+            actions.push(
+                crate::ui_controls::icon_button(Icon::PopOut, open_label(number, false))
+                    .on_press(Action::OpenInBrowser(browser))
+                    .into(),
+            );
             row = row.trailing(crate::ui_controls::hover_reveal::reveal(
                 idle.unwrap_or_else(|| iced::widget::Space::new().into()),
-                open,
+                widget::row::with_children(actions)
+                    .spacing(space::XXS)
+                    .align_y(Alignment::Center),
                 &region,
             ));
         }
