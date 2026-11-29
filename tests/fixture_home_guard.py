@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -449,6 +450,16 @@ class FixtureDevice(Home):
     def test_the_command_reads_as_one_remote_shell_line(self):
         result = self.ssh_command("fixture-device", "printf '%s|' a 'b c'")
         self.assertEqual((result.returncode, result.stdout), (0, "a|b c|"), result.stderr)
+
+    def test_a_slow_link_paces_what_reaches_the_device(self):
+        (self.device / "link-bytes-per-second").write_text("2000")
+        sent = "x" * 1000
+        started = time.monotonic()
+        result = subprocess.run([*self.matched_caller(), str(self.ssh), "--", "fixture-device", "wc -c"],
+                                input=sent, text=True, capture_output=True, env=self.env,
+                                cwd=self.home, timeout=15)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "1000"), result.stderr)
+        self.assertGreaterEqual(time.monotonic() - started, 0.4)
 
     def test_multiplexing_controls_succeed_without_running_anything(self):
         result = self.ssh_command("-O", "exit", "fixture-device")

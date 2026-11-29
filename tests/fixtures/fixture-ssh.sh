@@ -55,18 +55,46 @@ mkdir -p "$device/home" "$device/data" "$device/config" "$device/cache" "$device
 mkdir -p -m 700 "$runtime"
 chmod 700 "$runtime"
 
-exec env -i \
-    HOME="$device/home" \
-    USER="${USER:-fixture}" LOGNAME="${LOGNAME:-fixture}" \
-    SHELL=/bin/sh \
-    LANG="${LANG:-C.UTF-8}" \
-    PATH="$products:$fixture/bin:/usr/local/bin:/usr/bin:/bin" \
-    XDG_DATA_HOME="$device/data" \
-    XDG_CONFIG_HOME="$device/config" \
-    XDG_CACHE_HOME="$device/cache" \
-    XDG_STATE_HOME="$device/state" \
-    XDG_RUNTIME_DIR="$runtime" \
-    CLAUDE_CONFIG_DIR="$device/home/.claude" \
-    CODEX_HOME="$device/home/.codex" \
-    CAGENTS_FIXTURE_DEVICE_OF="$fixture" \
-    /bin/sh -c "$*"
+# A slow link: `link-bytes-per-second` beside the device's home paces what
+# this computer sends it, so a transfer's progress can be seen.
+rate=
+if [ -f "$device/link-bytes-per-second" ]; then
+    rate=$(cat "$device/link-bytes-per-second")
+    case $rate in
+        '' | *[!0-9]* | 0*) echo "ssh: link-bytes-per-second must be a positive whole number" >&2; exit 255 ;;
+    esac
+fi
+
+login() {
+    exec env -i \
+        HOME="$device/home" \
+        USER="${USER:-fixture}" LOGNAME="${LOGNAME:-fixture}" \
+        SHELL=/bin/sh \
+        LANG="${LANG:-C.UTF-8}" \
+        PATH="$products:$fixture/bin:/usr/local/bin:/usr/bin:/bin" \
+        XDG_DATA_HOME="$device/data" \
+        XDG_CONFIG_HOME="$device/config" \
+        XDG_CACHE_HOME="$device/cache" \
+        XDG_STATE_HOME="$device/state" \
+        XDG_RUNTIME_DIR="$runtime" \
+        CLAUDE_CONFIG_DIR="$device/home/.claude" \
+        CODEX_HOME="$device/home/.codex" \
+        CAGENTS_FIXTURE_DEVICE_OF="$fixture" \
+        "$@"
+}
+
+if [ -z "$rate" ]; then
+    login /bin/sh -c "$*"
+fi
+# The pacer ends when this computer closes the stream, as ssh's would.
+CAGENTS_FIXTURE_DEVICE_OF=$fixture /usr/bin/python3 -I -c '
+import os, sys, time
+rate = int(sys.argv[1])
+step = max(1, min(rate // 10, 65536))
+try:
+    while chunk := os.read(0, step):
+        os.write(1, chunk)
+        time.sleep(len(chunk) / rate)
+except BrokenPipeError:
+    pass
+' "$rate" | login /bin/sh -c "$*"

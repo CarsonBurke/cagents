@@ -305,6 +305,11 @@ evidence env sh -c 'printf %s "{\"devices\":[{\"name\":\"fixture-device\",\"host
     >"$CAGENTS_EVIDENCE_FIXTURE/config/cagents-development/devices.json"'
 ```
 
+To see a transfer's progress, slow the link: a positive whole number in
+`devices/fixture-device/link-bytes-per-second` paces what this computer sends
+the device from the next connection on, so `400000` takes about eight seconds
+over a 3 MiB image. Remove the file for full speed.
+
 Processes the device starts carry `CAGENTS_FIXTURE_DEVICE_OF`, so `stop`
 reaps its daemon with the session's.
 
