@@ -1611,7 +1611,7 @@ def finish_history_on_close():
     destination.write_text('{"fixture_conflict":true}\n')
     return True
 def on_shutdown(_signal, _frame):
-    if finish_history_on_close():
+    if finish_history_on_close() or (root/'detached-work-pid').exists():
         sys.exit(0)
     signal.signal(signal.SIGTERM, signal.SIG_DFL)
     os.kill(os.getpid(), signal.SIGTERM)
@@ -1627,7 +1627,7 @@ for line in sys.stdin:
         if (root/'leave-detached-work').exists():
             import subprocess
             (root/'leave-detached-work').unlink()
-            work=subprocess.Popen(['/bin/sleep','90'],start_new_session=True,
+            work=subprocess.Popen(['/bin/sleep','1000'],start_new_session=True,
                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             (root/'detached-work-pid').write_text(str(work.pid))
         if (root/'leave-survivor').exists():
@@ -5415,8 +5415,8 @@ fn resume_exited_claude(late_switch: bool) {
     )
     .unwrap();
 
+    let detached = late_switch.then(|| DetachedFixtureWork::pin(&root));
     let original_sends = if late_switch {
-        let detached = DetachedFixtureWork::pin(&root);
         let alternate_home = root.join("home/alternate-claude");
         fs::create_dir(&alternate_home).unwrap();
         let mut replacement = card.clone();
@@ -5460,7 +5460,7 @@ fn resume_exited_claude(late_switch: bool) {
             crate::terminal_ipc::ProtocolErrorCode::AccountSwitchSourceClosed,
             "{refusal:?}"
         );
-        detached.assert_running();
+        detached.as_ref().unwrap().assert_running();
         assert!(!host.lock().unwrap().chats.contains_key(&replacement.id));
         let path = crate::agent::claude_transcript(
             &original_home,
@@ -5595,6 +5595,9 @@ fn resume_exited_claude(late_switch: bool) {
         || resumed.attachment_snapshot().ready,
         "the successor never initialized",
     );
+    if let Some(detached) = &detached {
+        detached.assert_running();
+    }
     assert!(snapshot.session_id.is_none() || snapshot.session_id == conversation);
     assert_eq!(
         lines("launches"),

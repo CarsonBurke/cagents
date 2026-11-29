@@ -6184,7 +6184,8 @@ fn process_inner(
             }
             // Closing interrupts active work and waits for confirmed teardown.
             // Never start a second writer before teardown has been proved.
-            owners.close(host, &closing)?;
+            let detached = super::agent_execution::detached_work_on_close(host, chat_id);
+            owners.close(host, &closing, Some(detached))?;
             let snapshot = handle.snapshot(None).ok_or_else(|| {
                 unavailable(
                     "Exact native final snapshot is unavailable; retirement remains unconfirmed",
@@ -7518,7 +7519,7 @@ pub(super) fn close_terminal_actor(
     };
     super::agent_execution::preflight_retirement(host, &owners.target.source)
         .map_err(unavailable)?;
-    owners.close(host, &closing)?;
+    owners.close(host, &closing, None)?;
     owners.require_current(host, &closing)?;
     // A holder that died before its Release left the allocation behind.
     let _ = return_listener_allocation(&owners.target.source);
