@@ -401,6 +401,12 @@ installer.
 
 ## Updating
 
+A manual downgrade to v0.2.4 is unsupported after an archive on v0.2.5 starts
+signing out a managed account. Pending and completed sign-outs require an
+account registry format that v0.2.4 refuses for managed launches and account
+edits. Automatic update rollback can restore the prior installation before the
+replacement admits sign-outs.
+
 ### In-app updates
 
 Full self-managed (`install.sh`) installations, including packages built

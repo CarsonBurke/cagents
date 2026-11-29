@@ -68,6 +68,9 @@ pub(super) fn archive(
     id: &AccountId,
     move_to: Option<&AccountId>,
 ) -> Result<serde_json::Value, LifecycleError> {
+    // A replacement daemon can answer requests before its update commits.
+    // Keep the registry readable if the installer must restore an older daemon.
+    let _launch = crate::instance::try_shared_launch_fence()?;
     let registry = reservation.patiently(|| store.try_load())?;
     reservation.verify_registry(&registry)?;
     let source = source(&registry, homes, id)?;

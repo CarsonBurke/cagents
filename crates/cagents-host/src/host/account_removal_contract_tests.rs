@@ -249,6 +249,14 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
         id: source_id.clone(),
         move_to: Some(target_id.clone()),
     };
+    {
+        let _update = crate::instance::UiUpdateGuard::acquire().unwrap();
+        let error = client.lifecycle(move_and_archive.clone()).unwrap_err();
+        assert!(error.message.contains("update"), "{error:?}");
+        assert_eq!(store.load().unwrap().archive_state(source_key), None);
+        assert!(!target_transcript.exists());
+        assert!(!source_home.join("logged-out").exists());
+    }
     let command = |program: &str| LaunchRecipe {
         program: program.into(),
         arguments: Vec::new(),
