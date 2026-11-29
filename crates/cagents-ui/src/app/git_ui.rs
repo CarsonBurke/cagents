@@ -215,17 +215,22 @@ impl Entry {
             return;
         }
         let mut lookups = refresh.unanswered.clone();
-        if let Some(previous) = pending.gaps {
-            // Once a periodic refresh answered a checkout, an even later
-            // failure cannot make the older initial lookup authoritative.
-            lookups.retain(|id, query| {
+        lookups.retain(|id, query| {
+            // A newer answer stays authoritative even if a subsequent
+            // refresh fails. An exact match in the recent listing answers
+            // this checkout, including when multiple matches make it ambiguous.
+            pending.gaps.as_ref().is_none_or(|previous| {
                 previous.get(id).is_some_and(|old| {
                     old.source.same_repository(&query.source)
                         && old.branch == query.branch
                         && old.head == query.head
                 })
-            });
-        }
+            }) && !recent.iter().any(|(pr, _)| {
+                pr.head_ref_name == query.branch
+                    && pr.head_ref_oid == query.head
+                    && pr.belongs_to_head(&query.source)
+            })
+        });
         if lookups.is_empty() {
             return;
         }
@@ -4227,7 +4232,7 @@ printf '[]\n'
 
     #[test]
     fn a_late_archive_preserves_other_merge_notices_and_respects_ambiguity() {
-        for ambiguous in [false, true] {
+        for (ambiguous, lose_listing) in [(false, false), (true, false), (true, true)] {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path().join("repo");
             let (snapshot, key, mut merged) = archived_fixture(&root);
@@ -4325,6 +4330,13 @@ printf '[]\n'
                 }),
             );
             assert!(project_ui::tests::pending_merged_notice(&app, merged.worktree).is_some());
+            if lose_listing {
+                drop(app.update_git(Action::Remote {
+                    project: project.id,
+                    generation: 1,
+                    result: Err("fixture remote unavailable".into()),
+                }));
+            }
             let late_id = late.worktree;
             drop(app.update(Message::AttachedWorktreePrsResolved {
                 project_id: project.id,
