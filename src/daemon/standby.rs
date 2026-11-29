@@ -39,7 +39,6 @@ pub const ARGUMENT: &str = "--await-update-handoff";
 const LOCAL_PREVIOUS_CURRENT: &str = "CAGENTS_UPDATE_PREVIOUS_CURRENT";
 const FRAME_LIMIT: usize = 4096;
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(target_os = "macos")]
 const STARTUP_EXIT_SETTLEMENT: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
 const DESCRIPTOR_LIMIT: usize = 1 + RECEIPT_DESCRIPTORS.len();
@@ -469,6 +468,17 @@ impl Parked {
                 .unwrap()
                 .try_wait()
                 .is_ok_and(|status| status.is_some())
+    }
+
+    /// The failed daemon may close its status channel while it is still
+    /// unwinding. Give its exact child a bounded chance to release custody.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn settle_failed_activation(&mut self) {
+        if self.may_own_runtime()
+            && let Ok(process) = crate::pinned_process::PinnedProcess::open(self.pid())
+        {
+            let _ = process.wait_for_exit(STARTUP_EXIT_SETTLEMENT);
+        }
     }
 
     pub(crate) fn activate(

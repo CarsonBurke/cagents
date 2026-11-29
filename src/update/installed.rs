@@ -711,16 +711,22 @@ pub(super) fn perform(
         // its authenticated readiness or exact process exit resolves custody.
         if confirm_daemon_ready(&daemon, Some(candidate.pid()), timeout).is_ok() {
             result = Ok(());
-        } else if candidate.may_own_runtime() {
-            #[cfg(target_os = "macos")]
-            guard.defer_reopening_to_recovery();
+        } else {
             #[cfg(target_os = "linux")]
-            guard.set_fallback_executable(root.join("bin/cagents-ui"));
-            guard.set_recovery_restore_only();
-            if selection.previous_link.is_some() {
-                guard.leave_launch_fence_with_successor();
+            candidate.settle_failed_activation();
+            if candidate.may_own_runtime()
+                && let Err(error) = result
+            {
+                #[cfg(target_os = "macos")]
+                guard.defer_reopening_to_recovery();
+                #[cfg(target_os = "linux")]
+                guard.set_fallback_executable(root.join("bin/cagents-ui"));
+                guard.set_recovery_restore_only();
+                if selection.previous_link.is_some() {
+                    guard.leave_launch_fence_with_successor();
+                }
+                return Err(error);
             }
-            return Err(result.unwrap_err());
         }
     }
     #[cfg(target_os = "macos")]
@@ -883,7 +889,20 @@ fn rollback_stopped_candidate(
     if crate::daemon::daemon_process_alive_at(&paths).map_err(|error| invalid(error.to_string()))? {
         return Ok(false);
     }
-    selected_candidate(&candidate.prefix, &selection.current)?;
+    let current = candidate.prefix.join("current");
+    let selected = current.canonicalize()?;
+    let link = fs::read_link(current)?;
+    let expected = if let Some(previous) = &selection.previous_link {
+        (selected == selection.current && link == *previous)
+            || (selected == candidate.version_root
+                && link == Path::new("versions").join(&candidate.version))
+    } else {
+        selected == selection.current
+    };
+    if !expected {
+        return Err(invalid("The selected installation changed during recovery"));
+    }
+    selected_candidate(&candidate.prefix, &selected)?;
     if handoff.is_none() {
         *handoff = crate::daemon::lease_handoff::LeaseHandoff::try_acquire(&paths)
             .map_err(|error| invalid(error.to_string()))?;
@@ -910,8 +929,8 @@ fn rollback_stopped_candidate(
             lease,
         )?;
     }
-    if selection.current != previous {
-        restore_current(&candidate.prefix, &selection.current, previous)?;
+    if selected != previous {
+        restore_current(&candidate.prefix, &selected, previous)?;
     }
     Ok(true)
 }
@@ -2202,6 +2221,24 @@ else: raise AssertionError(sys.argv)
         );
         assert_eq!(root.join("current").canonicalize().unwrap(), old);
         assert_eq!(fs::read_to_string(root.join("converted")).unwrap(), "23");
+
+        // Standby can publish the staged candidate before failing to bind
+        // its serving socket. Restore only that exact selected candidate.
+        fs::remove_file(root.join("current")).unwrap();
+        symlink("versions/candidate", root.join("current")).unwrap();
+        assert!(
+            rollback_stopped_candidate(
+                &layout,
+                &private,
+                &old,
+                Some(schema),
+                true,
+                &guard,
+                &mut lease,
+            )
+            .unwrap()
+        );
+        assert_eq!(root.join("current").canonicalize().unwrap(), old);
     }
 
     #[derive(Clone, Copy)]
