@@ -809,7 +809,7 @@ where
             }
             Err(error) if cagents::device::daemon_transitioning(&error) => {
                 eprintln!("cagents daemon bridge: {error}");
-                cagents::device::report_transitioning_bridge();
+                cagents::device::report_transitioning_bridge(&error);
                 ExitCode::from(cagents::device::BRIDGE_TRANSITION_EXIT)
             }
             Err(error) => {
@@ -837,8 +837,8 @@ where
         if reading_daemon_status {
             use cagents::device::RemoteStatusRefusal;
             match cagents::device::remote_status_refusal() {
-                Some(RemoteStatusRefusal::Transitioning) => {
-                    emit_success(cli.global.json, remote_daemon_not_serving(true));
+                Some(RemoteStatusRefusal::LeaseHeld { daemon_present }) => {
+                    emit_success(cli.global.json, remote_daemon_not_serving(daemon_present));
                     return ExitCode::SUCCESS;
                 }
                 Some(RemoteStatusRefusal::OldCli) => {

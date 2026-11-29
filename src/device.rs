@@ -113,6 +113,7 @@ pub const BRIDGE_ABSENT_EXIT: u8 = 69;
 const BRIDGE_ABSENT_MARKER: &str = "cagents daemon bridge: daemon_not_running";
 pub const BRIDGE_TRANSITION_EXIT: u8 = 75;
 const BRIDGE_TRANSITION_MARKER: &str = "cagents daemon bridge: daemon_transitioning";
+const BRIDGE_RESERVATION_MARKER: &str = "cagents daemon bridge: reservation_only";
 /// What a device bridge writes to stderr as it starts, before it looks for
 /// its daemon: SSH logged in and ran cagents there, so a device that then
 /// says nothing is slow rather than unreachable. An older bridge never says
@@ -132,11 +133,13 @@ pub fn daemon_absent(error: &io::Error) -> bool {
         .is_some_and(|error| error.is::<DaemonNotRunning>())
 }
 #[derive(Debug)]
-struct DaemonTransitioning;
+struct DaemonTransitioning {
+    reservation_only: bool,
+}
 
 impl std::fmt::Display for DaemonTransitioning {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The daemon still owns its inventory lease but is not accepting connections")
+        f.write_str("The inventory lease is held but the daemon is not accepting connections")
     }
 }
 
@@ -315,17 +318,16 @@ pub(crate) fn existing_daemon_missing() -> bool {
         .and_then(|transport| transport.newest_stream())
         .is_some_and(|stream| stream.failure().daemon_missing)
 }
-/// A failed read-only bridge can distinguish a held daemon lease from a CLI
-/// that refused the read-only flag before it could look for a daemon.
+/// What a failed read-only bridge established about the device.
 pub enum RemoteStatusRefusal {
-    Transitioning,
+    LeaseHeld { daemon_present: bool },
     OldCli,
 }
 
 pub fn remote_status_refusal() -> Option<RemoteStatusRefusal> {
     let failure = selected_transport(true)?.newest_stream()?.failure();
-    if failure.daemon_transitioning {
-        Some(RemoteStatusRefusal::Transitioning)
+    if let Some(daemon_present) = failure.held_lease_daemon_present {
+        Some(RemoteStatusRefusal::LeaseHeld { daemon_present })
     } else if failure.old_cli {
         Some(RemoteStatusRefusal::OldCli)
     } else {
@@ -339,9 +341,18 @@ pub fn report_absent_bridge() {
     use io::Write as _;
     let _ = writeln!(io::stderr().lock(), "{BRIDGE_ABSENT_MARKER}");
 }
-pub fn report_transitioning_bridge() {
+pub fn report_transitioning_bridge(error: &io::Error) {
     use io::Write as _;
-    let _ = writeln!(io::stderr().lock(), "{BRIDGE_TRANSITION_MARKER}");
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(stderr, "{BRIDGE_TRANSITION_MARKER}");
+    // Older clients and other bridge consumers still see the held lease.
+    if error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<DaemonTransitioning>())
+        .is_some_and(|transition| transition.reservation_only)
+    {
+        let _ = writeln!(stderr, "{BRIDGE_RESERVATION_MARKER}");
+    }
 }
 
 pub fn report_bridge_started() {
@@ -383,7 +394,9 @@ struct StreamFailure {
     unreachable: Option<String>,
     /// The remote bridge explicitly reported that its daemon was absent.
     daemon_missing: bool,
-    daemon_transitioning: bool,
+    /// Daemon presence reported by a bridge that found a held lease.
+    /// Older bridges reported only the lease, which counts as presence.
+    held_lease_daemon_present: Option<bool>,
     old_cli: bool,
     /// SSH's diagnostic for any other failure of this stream.
     diagnostic: Option<String>,
@@ -1367,8 +1380,10 @@ impl Forwarding {
                 unreachable,
                 daemon_missing: status.code() == Some(i32::from(BRIDGE_ABSENT_EXIT))
                     && detail.daemon_absent,
-                daemon_transitioning: status.code() == Some(i32::from(BRIDGE_TRANSITION_EXIT))
-                    && detail.daemon_transitioning,
+                held_lease_daemon_present: (status.code()
+                    == Some(i32::from(BRIDGE_TRANSITION_EXIT))
+                    && detail.daemon_transitioning)
+                    .then_some(!detail.reservation_only),
                 old_cli: transport.no_start
                     && status.code() == Some(2)
                     && self.status.reached() != Some(Reached::BridgeStarted)
@@ -1531,6 +1546,7 @@ struct ForwardingDiagnostics {
     tail: String,
     daemon_absent: bool,
     daemon_transitioning: bool,
+    reservation_only: bool,
 }
 
 /// Matches a complete receipt line independently of captured stderr length.
@@ -1578,6 +1594,7 @@ fn capture_diagnostics(
     let mut chunk = [0u8; 1024];
     let mut absent = Receipt::new(BRIDGE_ABSENT_MARKER);
     let mut transitioning = Receipt::new(BRIDGE_TRANSITION_MARKER);
+    let mut reservation = Receipt::new(BRIDGE_RESERVATION_MARKER);
     let mut started = Receipt::new(BRIDGE_STARTED_MARKER);
     let mut observed_start = false;
     let mut cancelled_bytes = 0usize;
@@ -1596,6 +1613,7 @@ fn capture_diagnostics(
                 for &byte in &chunk[..count] {
                     absent.push(byte);
                     transitioning.push(byte);
+                    reservation.push(byte);
                     started.push(byte);
                     if !observed_start && started.seen {
                         status.reach(Reached::BridgeStarted);
@@ -1630,13 +1648,13 @@ fn capture_diagnostics(
     if started.complete() {
         status.reach(Reached::BridgeStarted);
     }
-    // The start receipt is for this computer, not part of what went wrong.
+    // These receipts are for this computer, not part of what went wrong.
     let without_receipt = |text: std::borrow::Cow<'_, str>| {
         text.lines()
             .filter(|line| {
                 !matches!(
                     line.trim(),
-                    BRIDGE_STARTED_MARKER | BRIDGE_TRANSITION_MARKER
+                    BRIDGE_STARTED_MARKER | BRIDGE_TRANSITION_MARKER | BRIDGE_RESERVATION_MARKER
                 )
             })
             .collect::<Vec<_>>()
@@ -1649,6 +1667,7 @@ fn capture_diagnostics(
         tail: without_receipt(String::from_utf8_lossy(tail.make_contiguous())),
         daemon_absent: absent.complete(),
         daemon_transitioning: transitioning.complete(),
+        reservation_only: reservation.complete(),
     }
 }
 
@@ -1731,9 +1750,14 @@ pub fn serve_stdio() -> io::Result<()> {
                 ) =>
         {
             if crate::daemon::HostLease::is_held_at(&path).map_err(io::Error::other)? {
+                // Only a definitive answer can refine the legacy receipt.
+                // A daemon starting up may not have published its PID yet.
+                let reservation_only = crate::daemon::RuntimePaths::discover()
+                    .and_then(|paths| crate::daemon::daemon_process_alive_at(&paths))
+                    .is_ok_and(|present| !present);
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    DaemonTransitioning,
+                    DaemonTransitioning { reservation_only },
                 ));
             }
             return Err(io::Error::new(
