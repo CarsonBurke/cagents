@@ -394,7 +394,10 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::ReadImage { root, path } => {
             read_image_file(&root, &path, MAX_DEVICE_IMAGE_BYTES).map(Reply::Image)
         }
-        Operation::StageImagePart(part) => image_upload::receive(part),
+        // A transfer is its connection's; the daemon passes it the connection.
+        Operation::StageImagePart(_) => {
+            Err("An image part needs the connection sending it.".into())
+        }
         Operation::ReadImageAsset { reference } => {
             crate::chat::attachment_assets::read(&reference, MAX_DEVICE_IMAGE_BYTES)
                 .map(Reply::Image)
@@ -2802,6 +2805,26 @@ fn request_described<E: From<String>>(
     ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
     mut describe: impl FnMut(crate::control::ControlError) -> E,
 ) -> Result<Reply, E> {
+    connect_described(
+        authority,
+        no_start,
+        selected_socket,
+        ready_client,
+        &mut describe,
+    )?
+    .device_operation(operation)
+    .map_err(describe)
+}
+
+/// An authenticated connection to the selected daemon, for a caller that
+/// sends it several device operations in turn.
+fn connect_described<E: From<String>>(
+    authority: crate::agent_execution::Authority,
+    no_start: bool,
+    selected_socket: impl FnOnce() -> Result<PathBuf, String>,
+    ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
+    mut describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<crate::control::ControlClient, E> {
     // A session's capability proves its lineage to the device as the
     // connection authenticates (`ControlClient::for_device`); the device then
     // admits only the path lookups a session needs, and refuses the rest.
@@ -2820,10 +2843,8 @@ fn request_described<E: From<String>>(
             ReadyError::Other(message) => E::from(message),
         })?
     };
-    client
-        .authenticate(authority)
-        .and_then(|()| client.device_operation(operation))
-        .map_err(describe)
+    client.authenticate(authority).map_err(describe)?;
+    Ok(client)
 }
 
 /// Why a device operation failed: refused to the caller, or not carried out.

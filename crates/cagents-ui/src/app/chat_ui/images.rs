@@ -687,7 +687,29 @@ pub(super) async fn run_worker<T: Send + 'static>(
     load: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     static WORKERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-    let workers = WORKERS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)));
+    run_admitted(&WORKERS, load).await
+}
+
+/// Staging an image: in a device window that includes sending it, which
+/// can take minutes on a slow link, so those transfers take turns among
+/// themselves rather than holding the slots previews and thumbnails share.
+/// Decoding keeps its memory admission either way.
+pub(super) async fn run_staging<T: Send + 'static>(
+    load: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    static TRANSFERS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    if crate::device::is_remote() {
+        run_admitted(&TRANSFERS, load).await
+    } else {
+        run_worker(load).await
+    }
+}
+
+async fn run_admitted<T: Send + 'static>(
+    workers: &std::sync::OnceLock<Arc<tokio::sync::Semaphore>>,
+    load: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let workers = workers.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)));
     let permit = workers
         .clone()
         .acquire_owned()

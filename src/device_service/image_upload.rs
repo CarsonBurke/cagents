@@ -3,16 +3,30 @@
 //! The device's daemon reads a client frame of at most
 //! [`MAX_CLIENT_FRAME_BYTES`](crate::terminal::ipc::MAX_CLIENT_FRAME_BYTES),
 //! so an image travels as parts of at most [`PART_BYTES`], each its own
-//! device operation. The device keeps the parts received so far in memory,
-//! bounded in count, bytes and idle time, and stages the whole image in its
-//! own image store, as a local window stages a pasted image, once the last
-//! part arrives and its digest matches. The window has already decoded the
+//! device operation on one connection. The device keeps the parts received
+//! so far in memory, bounded in count, bytes and idle time, drops them when
+//! that connection ends, and stages the whole image in its own image store,
+//! as a local window stages a pasted image, once the last part arrives and
+//! its digest matches. The window has already decoded the
 //! image within its pixel budget; the device checks what it stores: the
 //! provider's size rule, the image type and the bytes the window meant.
 use serde::{Deserialize, Serialize};
 
 /// The most image bytes one part carries, within the device's client frame.
 pub const PART_BYTES: usize = crate::terminal::ipc::MAX_INPUT_BYTES;
+
+/// The longest name the device keeps for an image, in bytes.
+pub const MAX_NAME_BYTES: usize = 255;
+
+/// `name`, cut at a character boundary to at most `limit` bytes.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+fn within(name: &str, limit: usize) -> &str {
+    let mut end = name.len().min(limit);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
 
 /// One part of an image on its way to the device.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -32,7 +46,7 @@ pub struct ImagePart {
 }
 
 #[cfg(feature = "host")]
-pub(crate) use receive::receive;
+pub use receive::{forget_connection, receive};
 
 #[cfg(feature = "host")]
 mod receive {
@@ -48,9 +62,10 @@ mod receive {
     const MAX_UPLOADS: usize = 4;
     /// What those uploads may hold in memory together.
     const MAX_BUFFERED_BYTES: u64 = 2 * MAX_IMAGE_BYTES;
-    /// An upload whose next part has not come by then was abandoned: its
-    /// window was closed, lost its connection or cancelled the paste.
-    const IDLE: Duration = Duration::from_secs(60);
+    /// An upload whose next part has not come by then was abandoned, though
+    /// its connection stayed open. Longer than a part may take to arrive,
+    /// the client's whole deadline for one request.
+    const IDLE: Duration = crate::control::DEVICE_OPERATION_DEADLINE;
 
     const INTERRUPTED: &str = "The image transfer was interrupted. Attach the image again.";
 
@@ -63,8 +78,12 @@ mod receive {
         touched: Instant,
     }
 
+    /// A transfer is its connection's: another connection can't continue it,
+    /// and it ends with that connection.
+    type Key = (u64, uuid::Uuid);
+
     #[derive(Default)]
-    pub(super) struct Uploads(HashMap<uuid::Uuid, Upload>);
+    pub(super) struct Uploads(HashMap<Key, Upload>);
 
     /// What one part completed.
     #[derive(Debug, PartialEq)]
@@ -81,13 +100,19 @@ mod receive {
 
     static UPLOADS: Mutex<Option<Uploads>> = Mutex::new(None);
 
-    /// Takes one part, and stages the image once it is whole.
-    pub(crate) fn receive(part: ImagePart) -> Result<crate::device_service::Reply, String> {
+    /// Takes one part sent on `connection`, and stages the image once it is
+    /// whole.
+    pub fn receive(
+        connection: u64,
+        part: ImagePart,
+    ) -> Result<crate::device_service::Reply, String> {
         let received = {
             let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
-            uploads
-                .get_or_insert_with(Uploads::default)
-                .receive(part, Instant::now())?
+            uploads.get_or_insert_with(Uploads::default).receive(
+                connection,
+                part,
+                Instant::now(),
+            )?
         };
         Ok(match received {
             Received::Part(received) => crate::device_service::Reply::ImageStaging {
@@ -103,6 +128,18 @@ mod receive {
                 attachment: Some(stage(&bytes, &name, max_bytes)?),
             },
         })
+    }
+
+    /// Drops what an ended connection was sending: its window closed, lost
+    /// the device or cancelled the paste.
+    pub fn forget_connection(connection: u64) {
+        if let Some(uploads) = UPLOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            uploads.forget(connection);
+        }
     }
 
     /// Stages a whole image in this device's own store.
@@ -126,18 +163,24 @@ mod receive {
     }
 
     impl Uploads {
+        pub(super) fn forget(&mut self, connection: u64) {
+            self.0.retain(|(owner, _), _| *owner != connection);
+        }
+
         pub(super) fn receive(
             &mut self,
+            connection: u64,
             part: ImagePart,
             now: Instant,
         ) -> Result<Received, String> {
             self.0
                 .retain(|_, upload| now.saturating_duration_since(upload.touched) < IDLE);
+            let key = (connection, part.upload);
             let max_bytes = crate::chat::AttachmentRules::for_provider(part.provider)
                 .max_image_bytes
                 .min(MAX_IMAGE_BYTES);
             if part.total == 0 || part.total > max_bytes {
-                self.0.remove(&part.upload);
+                self.0.remove(&key);
                 return Err(format!(
                     "The image is larger than this conversation takes ({} MiB at most).",
                     max_bytes / (1024 * 1024)
@@ -147,14 +190,14 @@ mod receive {
             if part.bytes.is_empty()
                 || part.bytes.len() > PART_BYTES
                 || end.is_none_or(|end| end > part.total)
-                || part.name.len() > 256
+                || part.name.len() > super::MAX_NAME_BYTES
                 || part.sha256.len() != 64
                 || !part
                     .sha256
                     .bytes()
                     .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
             {
-                self.0.remove(&part.upload);
+                self.0.remove(&key);
                 return Err(
                     "The device couldn't read the image it was sent. Attach the image again."
                         .into(),
@@ -163,13 +206,13 @@ mod receive {
             if part.offset == 0 {
                 // A whole image in one part needs nothing held between parts.
                 if part.bytes.len() as u64 == part.total {
-                    self.0.remove(&part.upload);
+                    self.0.remove(&key);
                     return whole(part.bytes, &part.sha256, part.name, max_bytes);
                 }
                 let buffered = self
                     .0
                     .iter()
-                    .filter(|(id, _)| **id != part.upload)
+                    .filter(|(id, _)| **id != key)
                     .map(|(_, upload)| upload.total)
                     .sum::<u64>();
                 if self.0.len() >= MAX_UPLOADS
@@ -177,10 +220,12 @@ mod receive {
                 {
                     return Err("The device is already receiving other images. Wait for them to finish, then attach this one again.".into());
                 }
-                let mut bytes = Vec::with_capacity(part.total as usize);
-                bytes.extend_from_slice(&part.bytes);
+                // The budget reserves the whole image; memory grows only as
+                // its parts arrive.
+                let bytes = part.bytes;
+                let received = bytes.len() as u64;
                 self.0.insert(
-                    part.upload,
+                    key,
                     Upload {
                         provider: part.provider,
                         name: part.name,
@@ -190,9 +235,9 @@ mod receive {
                         touched: now,
                     },
                 );
-                return Ok(Received::Part(part.bytes.len() as u64));
+                return Ok(Received::Part(received));
             }
-            let Some(upload) = self.0.get_mut(&part.upload) else {
+            let Some(upload) = self.0.get_mut(&key) else {
                 return Err(INTERRUPTED.into());
             };
             if upload.provider != part.provider
@@ -201,24 +246,32 @@ mod receive {
                 || upload.sha256 != part.sha256
                 || upload.bytes.len() as u64 != part.offset
             {
-                self.0.remove(&part.upload);
+                self.0.remove(&key);
                 return Err(INTERRUPTED.into());
+            }
+            // Grow as a vector would, by doubling, but never past the image.
+            let needed = upload.bytes.len() + part.bytes.len();
+            if upload.bytes.capacity() < needed {
+                let wanted = (upload.bytes.capacity() * 2).clamp(needed, upload.total as usize);
+                upload.bytes.reserve_exact(wanted - upload.bytes.len());
             }
             upload.bytes.extend_from_slice(&part.bytes);
             upload.touched = now;
             if (upload.bytes.len() as u64) < upload.total {
                 return Ok(Received::Part(upload.bytes.len() as u64));
             }
-            let upload = self
-                .0
-                .remove(&part.upload)
-                .expect("the upload was just found");
+            let upload = self.0.remove(&key).expect("the upload was just found");
             whole(upload.bytes, &upload.sha256, upload.name, max_bytes)
         }
 
         #[cfg(test)]
         pub(super) fn held(&self) -> usize {
             self.0.len()
+        }
+
+        #[cfg(test)]
+        pub(super) fn capacity(&self) -> usize {
+            self.0.values().map(|upload| upload.bytes.capacity()).sum()
         }
     }
 
@@ -263,28 +316,34 @@ pub fn send(
     sent: impl FnMut(u64) -> Result<(), String>,
 ) -> Result<crate::chat::Attachment, SendError> {
     let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
+    // Every part goes over one connection, so the device knows the transfer
+    // ended, and drops what it holds of it, once that connection closes.
+    let mut client = crate::device_service::connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        crate::device_service::ready_client,
+        failure,
+    )
+    .map_err(|error| failure_message(error, device))?;
     send_with(bytes, name, provider, device, sent, |operation| {
-        crate::device_service::request_described(
-            operation,
-            crate::agent_execution::Authority::from_environment(),
-            crate::control::daemon_autostart_disabled(),
-            || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-            crate::device_service::ready_client,
-            failure,
-        )
+        client.device_operation(operation).map_err(failure)
     })
 }
 
-/// The device words its own refusals for the person sending; only a failure
-/// to reach it keeps the client's framing.
-#[cfg(feature = "ui")]
+/// The device words its own refusals for the person sending; a failure to
+/// reach it or to carry the request out keeps the client's framing.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
 fn failure(error: crate::control::ControlError) -> crate::device_service::Failure {
-    use crate::{control::ControlError, device_service::Failure};
+    use crate::{control::ControlError, device_service::Failure, terminal_ipc::ProtocolErrorCode};
     match error {
         ControlError::UnsupportedVersion { actual } => Failure::Incompatible(actual),
-        ControlError::DeviceAccess(message) | ControlError::Remote { message, .. } => {
-            Failure::Refused(message)
-        }
+        ControlError::DeviceAccess(message)
+        | ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest | ProtocolErrorCode::PermissionDenied,
+            message,
+            ..
+        } => Failure::Refused(message),
         error => Failure::Failed(error.to_string()),
     }
 }
@@ -301,6 +360,7 @@ pub(super) fn send_with(
     ) -> Result<crate::device_service::Reply, crate::device_service::Failure>,
 ) -> Result<crate::chat::Attachment, SendError> {
     use sha2::Digest;
+    let name = within(name, MAX_NAME_BYTES);
     let upload = uuid::Uuid::new_v4();
     let sha256 = format!("{:x}", sha2::Sha256::digest(bytes));
     let total = bytes.len() as u64;
@@ -412,7 +472,7 @@ mod tests {
         let now = Instant::now();
         let mut answers = Vec::new();
         for part in parts(&bytes, Provider::Codex) {
-            answers.push(uploads.receive(part, now).unwrap());
+            answers.push(uploads.receive(1, part, now).unwrap());
         }
         let last = answers.pop().unwrap();
         assert_eq!(
@@ -436,17 +496,17 @@ mod tests {
         let mut uploads = Uploads::default();
         let now = Instant::now();
         let mut sent = parts(&bytes, Provider::Codex).into_iter();
-        uploads.receive(sent.next().unwrap(), now).unwrap();
+        uploads.receive(1, sent.next().unwrap(), now).unwrap();
         let skipped = sent.nth(1).unwrap();
-        let error = uploads.receive(skipped, now).unwrap_err();
+        let error = uploads.receive(1, skipped, now).unwrap_err();
         assert!(error.contains("interrupted"), "{error}");
         assert_eq!(uploads.held(), 0);
 
         let mut sent = parts(&bytes, Provider::Codex).into_iter();
-        uploads.receive(sent.next().unwrap(), now).unwrap();
+        uploads.receive(1, sent.next().unwrap(), now).unwrap();
         let mut renamed = sent.next().unwrap();
         renamed.name = "other.png".into();
-        assert!(uploads.receive(renamed, now).is_err());
+        assert!(uploads.receive(1, renamed, now).is_err());
         assert_eq!(uploads.held(), 0);
     }
 
@@ -456,12 +516,56 @@ mod tests {
         let mut uploads = Uploads::default();
         let start = Instant::now();
         let mut sent = parts(&bytes, Provider::Codex).into_iter();
-        uploads.receive(sent.next().unwrap(), start).unwrap();
+        uploads.receive(1, sent.next().unwrap(), start).unwrap();
         let error = uploads
-            .receive(sent.next().unwrap(), start + Duration::from_secs(61))
+            .receive(
+                1,
+                sent.next().unwrap(),
+                start + crate::control::DEVICE_OPERATION_DEADLINE + Duration::from_secs(1),
+            )
             .unwrap_err();
         assert!(error.contains("interrupted"), "{error}");
         assert_eq!(uploads.held(), 0);
+    }
+
+    #[test]
+    fn a_transfer_belongs_to_its_connection_and_ends_with_it() {
+        let bytes = large_png();
+        let mut uploads = Uploads::default();
+        let now = Instant::now();
+        let mut sent = parts(&bytes, Provider::Codex).into_iter();
+        uploads.receive(1, sent.next().unwrap(), now).unwrap();
+        // Another connection can't continue it, and doesn't end it.
+        let error = uploads.receive(2, sent.next().unwrap(), now).unwrap_err();
+        assert!(error.contains("interrupted"), "{error}");
+        assert_eq!(uploads.held(), 1);
+
+        // A cancelled paste's connection closes; its budget is free at once.
+        for _ in 0..3 {
+            uploads
+                .receive(1, parts(&bytes, Provider::Codex).remove(0), now)
+                .unwrap();
+        }
+        uploads.forget(2);
+        assert_eq!(uploads.held(), 4);
+        uploads.forget(1);
+        assert_eq!(uploads.held(), 0);
+        uploads
+            .receive(3, parts(&bytes, Provider::Codex).remove(0), now)
+            .unwrap();
+    }
+
+    #[test]
+    fn the_buffer_grows_with_its_parts_and_never_past_its_image() {
+        let bytes = large_png();
+        let mut uploads = Uploads::default();
+        let now = Instant::now();
+        let mut sent = parts(&bytes, Provider::Codex).into_iter();
+        uploads.receive(1, sent.next().unwrap(), now).unwrap();
+        assert!(uploads.capacity() <= PART_BYTES);
+        uploads.receive(1, sent.next().unwrap(), now).unwrap();
+        uploads.receive(1, sent.next().unwrap(), now).unwrap();
+        assert!(uploads.capacity() <= bytes.len(), "{}", uploads.capacity());
     }
 
     #[test]
@@ -472,20 +576,20 @@ mod tests {
         // Claude takes images of at most 5 MiB.
         let mut oversized = parts(&bytes, Provider::Claude).remove(0);
         oversized.total = 6 * 1024 * 1024;
-        let error = uploads.receive(oversized, now).unwrap_err();
+        let error = uploads.receive(1, oversized, now).unwrap_err();
         assert!(error.contains("5 MiB"), "{error}");
         assert_eq!(uploads.held(), 0);
 
         let mut past_end = parts(&bytes, Provider::Codex).remove(0);
         past_end.offset = past_end.total;
-        assert!(uploads.receive(past_end, now).is_err());
+        assert!(uploads.receive(1, past_end, now).is_err());
 
         for _ in 0..4 {
             let first = parts(&bytes, Provider::Codex).remove(0);
-            uploads.receive(first, now).unwrap();
+            uploads.receive(1, first, now).unwrap();
         }
         let error = uploads
-            .receive(parts(&bytes, Provider::Codex).remove(0), now)
+            .receive(1, parts(&bytes, Provider::Codex).remove(0), now)
             .unwrap_err();
         assert!(error.contains("already receiving"), "{error}");
         assert_eq!(uploads.held(), 4);
@@ -500,7 +604,7 @@ mod tests {
         sent.last_mut().unwrap().bytes[0] ^= 1;
         let mut result = Ok(Received::Part(0));
         for part in sent {
-            result = uploads.receive(part, now);
+            result = uploads.receive(1, part, now);
         }
         assert!(result.unwrap_err().contains("changed on its way"));
         assert_eq!(uploads.held(), 0);
@@ -546,7 +650,7 @@ mod tests {
                         panic!("only image parts are sent");
                     };
                     assert!(part.bytes.len() <= PART_BYTES);
-                    Ok(match uploads.receive(part, Instant::now()).unwrap() {
+                    Ok(match uploads.receive(1, part, Instant::now()).unwrap() {
                         Received::Part(received) => crate::device_service::Reply::ImageStaging {
                             received,
                             attachment: None,
@@ -570,6 +674,55 @@ mod tests {
             assert_eq!(std::fs::read(&attachment.path).unwrap(), bytes);
             assert_eq!(attachment.reference.unwrap().name, "screenshot.png");
         });
+    }
+
+    #[test]
+    fn only_the_devices_own_refusals_reach_the_composer_as_its_words() {
+        use crate::{
+            control::ControlError, device_service::Failure, terminal_ipc::ProtocolErrorCode,
+        };
+        let remote = |code| ControlError::Remote {
+            code,
+            message: "The image is larger than this conversation takes (5 MiB at most).".into(),
+            retryable: false,
+        };
+        for code in [
+            ProtocolErrorCode::InvalidRequest,
+            ProtocolErrorCode::PermissionDenied,
+        ] {
+            assert!(
+                matches!(failure(remote(code)), Failure::Refused(message) if message.contains("5 MiB"))
+            );
+        }
+        // A daemon that is busy or failed did not turn the image down.
+        for code in [ProtocolErrorCode::Internal, ProtocolErrorCode::StoreBusy] {
+            assert!(matches!(failure(remote(code)), Failure::Failed(_)));
+        }
+    }
+
+    #[test]
+    fn a_long_name_is_cut_where_a_character_ends() {
+        let name = format!("{}é.png", "a".repeat(MAX_NAME_BYTES - 1));
+        let cut = within(&name, MAX_NAME_BYTES);
+        assert_eq!(cut, "a".repeat(MAX_NAME_BYTES - 1));
+        assert_eq!(within("short.png", MAX_NAME_BYTES), "short.png");
+
+        let mut sent = None;
+        let _ = send_with(
+            b"\x89PNG",
+            &name,
+            Provider::Codex,
+            "build-host",
+            |_| Ok(()),
+            |operation| {
+                let crate::device_service::Operation::StageImagePart(part) = operation else {
+                    panic!("only image parts are sent");
+                };
+                sent = Some(part.name);
+                Err(crate::device_service::Failure::Failed("stop".into()))
+            },
+        );
+        assert_eq!(sent.unwrap().len(), MAX_NAME_BYTES - 1);
     }
 
     #[test]

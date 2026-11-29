@@ -4839,11 +4839,12 @@ impl Runtime {
             .collect::<HashSet<_>>();
         self.attachment_order.retain(|other| *other != id);
         self.attachment_jobs.remove(&id);
-        self.attachment_transfers.remove(&id);
         let Some(bookmark) = self.attachment_bookmarks.remove(&id) else {
+            self.attachment_transfers.remove(&id);
             return false;
         };
         self.pastes_pending = self.pastes_pending.saturating_sub(1);
+        self.settle_attachment_transfer(id);
         if !bookmark.valid {
             self.composer_note = Some("The image insertion point changed while loading. Attach the image again at the new caret.".into());
             self.submit_after_paste = None;
@@ -4935,15 +4936,12 @@ impl Runtime {
         if self.pastes_pending == 0 {
             return None;
         }
-        let transfers = self
-            .attachment_transfers
-            .iter()
-            .filter(|(id, _)| self.attachment_bookmarks.contains_key(id))
-            .map(|(_, transfer)| *transfer);
-        let (count, received, total) =
-            transfers.fold((0, 0u64, 0u64), |(n, r, t), (received, total)| {
+        let (count, received, total) = self.attachment_transfers.values().copied().fold(
+            (0, 0u64, 0u64),
+            |(n, r, t), (received, total)| {
                 (n + 1, r.saturating_add(received), t.saturating_add(total))
-            });
+            },
+        );
         if count == 0 {
             return Some("Pasting…".into());
         }
@@ -4952,12 +4950,26 @@ impl Runtime {
         Some(format!("Sending to {device}… {percent}%"))
     }
 
+    /// A sent image counts as whole toward the caption until every paste
+    /// still loading beside it settles, so the percentage never falls back.
+    fn settle_attachment_transfer(&mut self, id: uuid::Uuid) {
+        if self.pastes_pending == 0 {
+            self.attachment_transfers.clear();
+        } else if let Some((received, total)) = self.attachment_transfers.get_mut(&id) {
+            *received = *total;
+        }
+    }
+
     fn cancel_attachment_insert(&mut self, id: uuid::Uuid, notice: Option<String>) {
         self.attachment_order.retain(|other| *other != id);
         self.attachment_jobs.remove(&id);
+        // A cancelled image no longer belongs to what is being sent.
         self.attachment_transfers.remove(&id);
         if self.attachment_bookmarks.remove(&id).is_some() {
             self.pastes_pending = self.pastes_pending.saturating_sub(1);
+            if self.pastes_pending == 0 {
+                self.attachment_transfers.clear();
+            }
             self.submit_after_paste = None;
             if let Some(notice) = notice {
                 self.composer_note = Some(notice);
@@ -15495,7 +15507,7 @@ impl Cagents {
         staging_task(target, id.id, move |progress| {
             let worker_ticket = id.clone();
             async move {
-                let result = images::run_worker(move || {
+                let result = images::run_staging(move || {
                     worker_ticket
                         .check()
                         .map_err(clipboard_image::StagingError::Refused)?;
@@ -17659,7 +17671,7 @@ impl Cagents {
                 return staging_task(target, id.id, move |progress| {
                     let worker_ticket = id.clone();
                     async move {
-                        let result = images::run_worker(move || {
+                        let result = images::run_staging(move || {
                             clipboard_image::save_active(
                                 image,
                                 rules.max_image_bytes,
