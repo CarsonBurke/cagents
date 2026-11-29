@@ -749,6 +749,7 @@ fn ensure_no_ambiguous_adoption(host: &SharedHost) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::client::serve_fixture_user;
     use super::*;
     use crate::{
         chat::{self, Session},
@@ -1319,8 +1320,7 @@ mod tests {
             assert!(crate::upgrade::floor::snapshot(&history_source).is_err());
             let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
             let server_host = host.clone();
-            let server =
-                std::thread::spawn(move || super::super::client::serve(server, 1, server_host));
+            let server = std::thread::spawn(move || serve_fixture_user(server, 1, server_host));
             let failure = match chat::client::ClientHandle::fixture_restore(client, requested) {
                 Err(failure) => failure,
                 Ok(_) => panic!("a missing adopted owner cannot manufacture a paused page"),
@@ -1359,8 +1359,7 @@ mod tests {
         );
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let server_host = host.clone();
-        let server =
-            std::thread::spawn(move || super::super::client::serve(server, 2, server_host));
+        let server = std::thread::spawn(move || serve_fixture_user(server, 2, server_host));
         let expected = if provider_kind == crate::agent::Provider::Codex {
             assert!(matches!(
                 wrong_thread.native_continuity,
@@ -1392,8 +1391,7 @@ mod tests {
         let release_reader = crate::chat::runtime::hold_history_reader(&root.join("project"));
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let server_host = host.clone();
-        let server =
-            std::thread::spawn(move || super::super::client::serve(server, 1, server_host));
+        let server = std::thread::spawn(move || serve_fixture_user(server, 1, server_host));
         let client =
             chat::client::ClientHandle::fixture_restore(client, requested.clone()).unwrap();
         assert_eq!(
@@ -1753,9 +1751,7 @@ mod tests {
         let host = Arc::new(state::HostLock::new(initial));
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         let server_host = host.clone();
-        let server = std::thread::spawn(move || {
-            super::super::client::serve(server, 1, server_host);
-        });
+        let server = std::thread::spawn(move || serve_fixture_user(server, 1, server_host));
         let client = match chat::client::ClientHandle::fixture_restore(client, alias.clone()) {
             Ok(client) => client,
             Err(failure) => {
