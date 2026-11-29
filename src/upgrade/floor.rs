@@ -109,6 +109,40 @@ impl Record {
         self.save_with_page_fallbacks(&[])
     }
 
+    /// A frozen source can precede the provider's identity notification.
+    /// Only its exact captured page may supply the missing identity.
+    pub fn confirm_captured_identities(&mut self) -> Result<(), String> {
+        for saved in &mut self.snapshots {
+            let Some(identity) = saved
+                .snapshot
+                .session_id
+                .as_ref()
+                .filter(|_| saved.source.launch.session_id.is_none())
+            else {
+                continue;
+            };
+            let Some(source) = self
+                .chats
+                .iter_mut()
+                .find(|source| **source == saved.source)
+            else {
+                continue;
+            };
+            if identity.is_empty() || identity.len() > 1024 {
+                return Err("The captured conversation identity is invalid".into());
+            }
+            if !self.aliases.contains(source) {
+                self.aliases.push(source.clone());
+            }
+            source.launch.session_id = Some(identity.clone());
+            saved.source = source.clone();
+            if let Some(reason) = &mut saved.limitation {
+                *reason = reason.replace(START_NEW_CONVERSATION, CHECK_CONTINUATION);
+            }
+        }
+        Ok(())
+    }
+
     /// Save recovery placeholders only when the ledger has no page for the
     /// same exact source conversation.
     pub fn save_with_page_fallbacks(&self, fallback_pages: &[TerminalId]) -> Result<(), String> {
@@ -136,6 +170,9 @@ impl Record {
     /// recovery placeholder and the earlier page has the same exact source.
     fn absorb(&mut self, previous: Record, fallback_pages: &[TerminalId]) {
         self.service_stopped |= previous.service_stopped;
+        if self.protocol == 0 {
+            self.protocol = previous.protocol;
+        }
         for alias in previous.aliases {
             if !self.aliases.contains(&alias) {
                 self.aliases.push(alias);
@@ -193,13 +230,21 @@ impl Record {
         record.identity_size()
     }
 
-    /// The encoded size with every page emptied, plus one byte per page: an
-    /// unshortened page may say `false` where the emptied one says `true`.
+    /// The encoded size with every page emptied. A page with entries reserves
+    /// an extra byte because it may keep them all and still say `false` where
+    /// the emptied one says `true`.
     fn identity_size(&self) -> Result<usize, String> {
         let mut minimal = self.clone();
-        minimal.snapshots.iter_mut().for_each(empty_page);
+        let mut nonempty = 0;
+        for saved in &mut minimal.snapshots {
+            retain_reader_fields(&mut saved.snapshot);
+            if !saved.snapshot.items.is_empty() {
+                empty_page(saved);
+                nonempty += 1;
+            }
+        }
         serde_json::to_vec(&minimal)
-            .map(|bytes| bytes.len() + minimal.snapshots.len())
+            .map(|bytes| bytes.len() + nonempty)
             .map_err(|error| error.to_string())
     }
 
@@ -1188,6 +1233,19 @@ fn encode_record(record: &mut Record, limit: u64) -> Result<Vec<u8>, String> {
 pub(crate) const OLDER_HISTORY_OMITTED: &str =
     " Earlier messages were left out of this saved page to fit the update's size limit.";
 
+const START_NEW_CONVERSATION: &str =
+    "No conversation identity was recorded; start a new conversation explicitly to continue.";
+const CHECK_CONTINUATION: &str =
+    "Resume explicitly to inspect whether the recorded conversation can continue.";
+
+pub(crate) fn paused_continuation(source: &Session) -> &'static str {
+    if source.launch.session_id.is_some() {
+        CHECK_CONTINUATION
+    } else {
+        START_NEW_CONVERSATION
+    }
+}
+
 /// A paused page is read through `floor_history`, which shows its entries,
 /// title and conversation identity. Interaction state of a provider which no
 /// longer exists (commands, skills, models, open requests, queued messages,
@@ -1264,6 +1322,9 @@ pub(crate) fn keep_fair_shares(
 
 /// The least a page can keep: no entries, saying older ones were omitted.
 pub(crate) fn empty_page(saved: &mut StoppedSnapshot) {
+    if saved.snapshot.items.is_empty() {
+        return;
+    }
     saved.snapshot.items.clear();
     saved.snapshot.has_earlier = true;
     mark_omitted(saved);
@@ -1326,6 +1387,22 @@ fn fair_shares(pages: &[Page], budget: usize) -> Vec<usize> {
 #[cfg(test)]
 mod compact_tests {
     use super::*;
+
+    #[test]
+    fn an_empty_page_needs_no_truncation_budget() {
+        let chat = tests::chat();
+        let mut record = Record::new(chat.proof.clone().unwrap(), vec![chat.clone()], Vec::new());
+        record.snapshots.push(StoppedSnapshot {
+            source: chat,
+            snapshot: crate::chat::Snapshot::default(),
+            limitation: Some("No transcript page was captured.".into()),
+        });
+        assert_eq!(
+            record.identity_size().unwrap(),
+            serde_json::to_vec(&record).unwrap().len()
+        );
+    }
+
     #[test]
     fn large_previews_keep_the_newest_tail_without_shrinking_identity_evidence() {
         let source = Session {

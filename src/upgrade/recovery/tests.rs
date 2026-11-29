@@ -1712,9 +1712,9 @@ fn fit_long_transcripts(chats: usize, page: fn(usize) -> (usize, usize)) -> usiz
     let source = preparation.authority.source.clone();
     let reviewed = preparation.authority.reviewed.clone().unwrap();
     census.fit_pages(&source, &reviewed, &[]).unwrap();
-    census.validate_capture(&source, &[]).unwrap();
+    census.validate_capture(&source).unwrap();
     preparation.authority.census = census.clone().into();
-    preflight_preparation_size(&preparation.authority).unwrap();
+    preflight_preparation_size(&preparation.authority, None).unwrap();
     // Recovery saves these pages without shortening them any further.
     let mut record = census.record(&source);
     serde_json::from_slice::<super::super::floor::Record>(&record.encode_capture().unwrap())
@@ -1873,7 +1873,7 @@ fn pages_retained_by_ending_chats_leave_the_census_fit() {
         retained + encoded_size(&census, usize::MAX).unwrap() > SNAPSHOT_LIMIT,
         "the retained pages and the census exceed one budget together"
     );
-    census.validate_capture(&source, &[]).unwrap();
+    census.validate_capture(&source).unwrap();
     let fitted = census.clone();
     census.fit_pages(&source, &reviewed, &[]).unwrap();
     assert_eq!(
@@ -1928,7 +1928,7 @@ fn one_huge_entry_does_not_starve_other_pages() {
     let source = preparation.authority.source.clone();
     let reviewed = preparation.authority.reviewed.clone().unwrap();
     census.fit_pages(&source, &reviewed, &[]).unwrap();
-    census.validate_capture(&source, &[]).unwrap();
+    census.validate_capture(&source).unwrap();
     assert!(census.snapshots[0].snapshot.items.is_empty());
     assert!(census.snapshots[0].snapshot.has_earlier);
     assert!(
@@ -2861,10 +2861,10 @@ fn issued_chat_aliases_bind_the_original_allocation_and_each_serving_proof() {
 fn reviewed_payload_budget_is_rejected_before_source_preparation() {
     let root = crate::test_fixture::tempdir().unwrap();
     let mut preparation = preparation(root.path());
-    preflight_preparation_size(&preparation.authority).unwrap();
+    preflight_preparation_size(&preparation.authority, None).unwrap();
     preparation.authority.reviewed.as_mut().unwrap().sessions[0].reason =
         "x".repeat(LIMIT as usize).into();
-    let error = preflight_preparation_size(&preparation.authority).unwrap_err();
+    let error = preflight_preparation_size(&preparation.authority, None).unwrap_err();
     assert!(error.contains("byte limit"), "{error}");
     assert!(!preparation.authority.checkpoint_path.exists());
     assert!(preparation.authority.checkpoint_hash.is_empty());
@@ -2885,7 +2885,7 @@ fn preparation_budget_includes_future_adopted_descriptor_copies_and_checkpoint_l
     // allocation and checkpoint-issued sources, so preflight must reserve
     // those copies before any source shutdown can be requested.
     encoded_size(&preparation.authority, LIMIT as usize).unwrap();
-    assert!(preflight_preparation_size(&preparation.authority).is_err());
+    assert!(preflight_preparation_size(&preparation.authority, None).is_err());
     assert!(!preparation.authority.checkpoint_path.exists());
 }
 
@@ -3383,20 +3383,49 @@ fn settled_files_with_daemon(boot_id: BootId, install_daemon: impl FnOnce(&Path)
 
 #[test]
 fn historical_prepared_missing_page_keeps_exact_manual_census() {
+    if rerun_with_private_data() {
+        return;
+    }
     let mut files = settled_files();
+    // Recovery has no eligible holder to adopt, so the receipt needs no
+    // terminal lineage reserve.
+    let mut checkpoint: serde_json::Value =
+        serde_json::from_slice(&files.checkpoint_bytes).unwrap();
+    checkpoint["carried"] = serde_json::json!([]);
+    files.checkpoint_bytes = serde_json::to_vec(&checkpoint).unwrap();
+    save(&files.checkpoint, &files.checkpoint_bytes);
+    files.record.checkpoint_hash = digest(&files.checkpoint_bytes);
+    files.record.census.terminals.clear();
+    files.record.paused_terminals.clear();
+
     let chat_root = crate::test_fixture::tempdir().unwrap();
     let preparation = preparation(chat_root.path());
-    let (chat, _, _, _) = scale_chat(&preparation, 0, 0, 0);
-    let (captured_chat, snapshot, _, _) = scale_chat(&preparation, 1, 1, 8);
+    let (mut chat, _, _, _) = scale_chat(&preparation, 0, 0, 0);
+    chat.launch.session_id = None;
+    let (captured_chat, snapshot, _, _) = scale_chat(&preparation, 1, 2, 8);
     let mut pages = SnapshotCapture::default();
     pages.push(captured_chat.clone(), snapshot).unwrap();
     files.record.census.snapshots = pages.finish();
-    let captured_page = files.record.census.snapshots[0].clone();
     files
         .record
         .census
         .chats
         .extend([chat.clone(), captured_chat.clone()]);
+    let captured_size = encoded_size(&*files.record.census, usize::MAX).unwrap();
+    let floor_size = encoded_size(
+        &files.record.census.record(&files.record.source),
+        usize::MAX,
+    )
+    .unwrap();
+    let page = &mut files.record.census.snapshots[0];
+    let crate::chat::ItemContent::Text { text, .. } =
+        &mut std::sync::Arc::make_mut(&mut page.snapshot.items[0]).content
+    else {
+        panic!("the captured page starts with text");
+    };
+    text.push_str(&"x".repeat(SNAPSHOT_LIMIT - captured_size.max(floor_size) - 64));
+    let captured_page = page.clone();
+
     let original = serde_json::to_string(&files.record.census).unwrap();
     let raw = format!(r#"{{"future_field": {{"counter": 1}}, {}"#, &original[1..]);
     files.record.census = serde_json::from_str(&raw).unwrap();
@@ -3420,6 +3449,25 @@ fn historical_prepared_missing_page_keeps_exact_manual_census() {
     assert!(pending.original_census_complete);
     assert_eq!(pending.census.snapshots, [captured_page.clone()]);
     pending.bind_manual_census().unwrap();
+    let authority = pending.authority();
+    assert!(preparation_size(&authority).unwrap() > PREPARATION_LIMIT);
+    preflight_preparation_size(&authority, Some(&files.checkpoint_bytes)).unwrap();
+    // Even a checkpointed chat with no paired terminal could recover a
+    // console from a retained holder. Its lineage still needs the reserve.
+    let mut retained_chat = captured_chat.clone();
+    retained_chat.native_continuity =
+        crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    checkpoint["version"] = serde_json::json!(5);
+    checkpoint["chats"] = serde_json::json!([{
+        "source": &retained_chat,
+        "launch": &retained_chat.launch,
+    }]);
+    let retained = serde_json::to_vec(&checkpoint).unwrap();
+    assert_eq!(
+        validate_checkpoint(&authority, &retained).unwrap(),
+        Phase::Prepared
+    );
+    assert!(preflight_preparation_size(&authority, Some(&retained)).is_err());
     assert_eq!(fs::read(&capture_path).unwrap(), capture_before);
     assert_eq!(pending.census.hash().unwrap(), digest(raw.as_bytes()));
 
@@ -3477,6 +3525,24 @@ fn historical_prepared_missing_page_keeps_exact_manual_census() {
             .unwrap()
             .contains("No transcript page was captured")
     );
+    assert!(page.limitation.as_deref().unwrap().ends_with(
+        "No conversation identity was recorded; start a new conversation explicitly to continue."
+    ));
+    assert!(encoded_size(paused_view.as_ref(), SNAPSHOT_LIMIT).is_err());
+    let paused = paused_view.record(&files.record.source);
+    assert!(encoded_size(&paused, SNAPSHOT_LIMIT).is_err());
+    paused.save_with_page_fallbacks(&fallback_pages).unwrap();
+    let saved = super::super::floor::record_for_source(&files.record.source)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.chats, files.record.census.chats);
+    assert_eq!(saved.snapshots[1], page);
+    assert_eq!(saved.snapshots[0].source, captured_chat);
+    assert_eq!(
+        saved.snapshots[0].snapshot.items,
+        captured_page.snapshot.items[1..]
+    );
+    assert!(saved.snapshots[0].snapshot.has_earlier);
     drop(paused_view);
     assert_eq!(files.record.census.snapshots, [captured_page]);
     assert_eq!(files.record.census.hash().unwrap(), digest(raw.as_bytes()));
@@ -3509,6 +3575,7 @@ fn historical_recovery_keeps_the_exact_page_already_on_disk() {
         vec![missing.clone(), different.clone(), current.clone()],
         Vec::new(),
     );
+    previous.protocol = 123;
     let mut pages = SnapshotCapture::default();
     pages.push(missing.clone(), saved_page.clone()).unwrap();
     pages
@@ -3539,7 +3606,7 @@ fn historical_recovery_keeps_the_exact_page_already_on_disk() {
         snapshots: captured.finish(),
         ..Default::default()
     };
-    let (census, fallback_pages) = stored.with_historical_pages();
+    let (census, fallback_pages) = stored.historical_recovery_census(&proof).unwrap();
     assert_eq!(fallback_pages, [missing.id, other.id]);
     let paused = census.record(&proof);
     assert!(
@@ -3560,8 +3627,68 @@ fn historical_recovery_keeps_the_exact_page_already_on_disk() {
             .unwrap()
     };
     assert_eq!(page(&missing), &previous.snapshots[0]);
+    assert_eq!(saved.protocol, previous.protocol);
     assert!(page(&other).snapshot.items.is_empty());
+    assert!(
+        page(&other).limitation.as_deref().unwrap().ends_with(
+            "Resume explicitly to inspect whether the recorded conversation can continue."
+        )
+    );
     assert_eq!(page(&current), &stored.snapshots[0]);
+}
+
+#[test]
+fn historical_floor_budget_counts_identity_confirmed_by_its_captured_page() {
+    if rerun_with_private_data() {
+        return;
+    }
+    let root = crate::test_fixture::tempdir().unwrap();
+    let preparation = preparation(root.path());
+    let proof = &preparation.authority.source;
+    let (missing, _, _, _) = scale_chat(&preparation, 0, 0, 0);
+    let (mut captured, snapshot, _, _) = scale_chat(&preparation, 1, 1, 8);
+    captured.launch.session_id = None;
+    let mut pages = SnapshotCapture::default();
+    pages.push(captured.clone(), snapshot).unwrap();
+    let stored = Census {
+        chats: vec![missing, captured],
+        snapshots: pages.finish(),
+        ..Default::default()
+    };
+    let (census, fallbacks) = stored.historical_recovery_census(proof).unwrap();
+    let (older, snapshot, _, _) = scale_chat(&preparation, 2, 0, 0);
+    let mut previous = super::super::floor::Record::new(proof.clone(), vec![older.clone()], vec![]);
+    previous.protocol = 123;
+    previous
+        .snapshots
+        .push(super::super::floor::StoppedSnapshot {
+            source: older,
+            snapshot,
+            limitation: None,
+        });
+    previous.save().unwrap();
+
+    let unconfirmed = census.record(proof);
+    let room = super::super::floor::LIMIT as usize
+        - unconfirmed.retained_identity_size(&fallbacks).unwrap();
+    previous.snapshots[0]
+        .snapshot
+        .title
+        .as_mut()
+        .unwrap()
+        .push_str(&"x".repeat(room));
+    previous.save().unwrap();
+
+    assert_eq!(
+        unconfirmed.retained_identity_size(&fallbacks).unwrap(),
+        super::super::floor::LIMIT as usize
+    );
+    assert!(
+        census
+            .validate_floor_identity(proof, &fallbacks)
+            .unwrap_err()
+            .contains("identities exceed their durable limit")
+    );
 }
 
 fn complete_files(files: &SettledFiles) {
