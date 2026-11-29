@@ -3050,11 +3050,14 @@ pub enum SideOutcome {
 }
 
 impl SideAnswer {
+    const MAX_TEXT_BYTES: usize = 256 * 1024;
+
     pub fn answered(id: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             id: id.into(),
             outcome: SideOutcome::Answered(text.into()),
         }
+        .bounded()
     }
 
     pub fn failed(id: impl Into<String>, reason: impl Into<String>) -> Self {
@@ -3062,6 +3065,20 @@ impl SideAnswer {
             id: id.into(),
             outcome: SideOutcome::Failed(reason.into()),
         }
+        .bounded()
+    }
+
+    fn bounded(mut self) -> Self {
+        self.outcome = match self.outcome {
+            SideOutcome::Answered(text) if text.len() > Self::MAX_TEXT_BYTES => {
+                SideOutcome::Failed("This side answer exceeds the size limit.".into())
+            }
+            SideOutcome::Failed(reason) if reason.len() > Self::MAX_TEXT_BYTES => {
+                SideOutcome::Failed("The provider's explanation exceeds the size limit.".into())
+            }
+            outcome => outcome,
+        };
+        self
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4871,6 +4888,29 @@ mod retained_native_pair_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_side_answer_is_bounded_before_publication() {
+        use super::{SideAnswer, SideOutcome};
+        let text = "é".repeat(SideAnswer::MAX_TEXT_BYTES / 2);
+        assert_eq!(
+            SideAnswer::answered("at-limit", &text).outcome,
+            SideOutcome::Answered(text.clone())
+        );
+        let oversized = format!("{text}a");
+        for reply in [
+            SideAnswer::answered("oversized", &oversized),
+            SideAnswer::failed("oversized", &oversized),
+            SideAnswer {
+                id: "oversized".into(),
+                outcome: SideOutcome::Answered(oversized.clone()),
+            }
+            .bounded(),
+        ] {
+            assert_eq!(reply.id, "oversized");
+            assert!(matches!(reply.outcome, SideOutcome::Failed(reason) if reason.len() < 100));
+        }
+    }
+
     /// A refusal is one sentence in the provider's words: names keep their
     /// capitals, and a long reason is cut at its first sentence.
     #[test]

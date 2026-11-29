@@ -541,7 +541,7 @@ fn create_inner(
             prediction_turn: None,
             predictions_unsupported: false,
             latest_turn: None,
-            latest_turn_live: false,
+            latest_turn_evidence: 0,
             samples_unsupported: false,
             subagent_status: None,
             subagent_waiting: false,
@@ -699,6 +699,7 @@ enum Pending {
     Attach {
         /// A verified connection may set or clear the name before resume answers.
         renamed: Option<Option<String>>,
+        source_order: u64,
     },
     ReadThread {
         name_revision: u64,
@@ -707,6 +708,7 @@ enum Pending {
     Skills,
     History {
         earlier: bool,
+        source_order: u64,
         initial_notification_binding: Option<(u64, u64)>,
         adoption_binding: Option<(u64, u64)>,
     },
@@ -725,8 +727,15 @@ enum Pending {
     /// history/context refresh. The provider reports the turn separately.
     Compact,
     Other,
-    /// A side question, by its [`chat::SideQuestion::id`].
-    SideQuestion(String),
+    SideQuestion {
+        id: String,
+        turn: String,
+    },
+    /// A metadata-only lookup for a later side question after a stale sample.
+    SideSource {
+        source_order: u64,
+        stale_evidence: u64,
+    },
     FastMode {
         enabled: bool,
         revision: u64,
@@ -926,9 +935,9 @@ struct Codex {
     /// The thread's newest turn, finished or not, which `thread/sample`
     /// requires its caller to name.
     latest_turn: Option<String>,
-    /// A live `turn/started` named `latest_turn` after the latest page was
-    /// last requested, so that page, when it arrives, is older than it.
-    latest_turn_live: bool,
+    /// Request order of the last accepted page, or the latest request already
+    /// sent when live start evidence arrived. Older replies cannot replace it.
+    latest_turn_evidence: u64,
     /// The server answered `thread/sample` as an unknown method.
     samples_unsupported: bool,
     subagent_status: Option<ToolStatus>,
@@ -1994,8 +2003,38 @@ impl Codex {
                 "prompt": side_prompt(&question),
                 "allowInProgressTurn": true,
             }),
-            Pending::SideQuestion(id),
+            Pending::SideQuestion { id, turn },
         )
+    }
+
+    fn reread_side_source(&mut self, turn: &str, step: &mut Step) -> Result<(), String> {
+        if self.latest_turn.as_deref() != Some(turn)
+            || self.pending.values().any(|pending| {
+                matches!(pending, Pending::SideSource { stale_evidence, .. }
+                    if *stale_evidence == self.latest_turn_evidence)
+            })
+        {
+            return Ok(());
+        }
+        self.call(
+            step,
+            "thread/turns/list",
+            json!({"threadId": self.thread, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"}),
+            Pending::SideSource {
+                source_order: self.next_id.saturating_add(1),
+                stale_evidence: self.latest_turn_evidence,
+            },
+        )
+    }
+
+    fn observe_latest_turn_page(&mut self, page: &Value, source_order: u64) {
+        if source_order > self.latest_turn_evidence
+            && let Some(id) = page["data"].get(0).and_then(|turn| turn["id"].as_str())
+            && !id.is_empty()
+        {
+            self.latest_turn = Some(id.into());
+            self.latest_turn_evidence = source_order;
+        }
     }
     /// Ask the account's server which skills apply to this conversation's
     /// directory.
@@ -2095,10 +2134,7 @@ impl Codex {
         .then_some((self.lifecycle_revision, self.notification_revision));
         let adoption_binding =
             (!earlier).then_some((self.lifecycle_revision, self.notification_revision));
-        if !earlier {
-            self.latest_turn_live = false;
-        }
-        self.call(step, "thread/turns/list", json!({"threadId":self.thread,"cursor":cursor,"limit":20,"sortDirection":"desc","itemsView":"full"}), Pending::History { earlier, initial_notification_binding, adoption_binding })?;
+        self.call(step, "thread/turns/list", json!({"threadId":self.thread,"cursor":cursor,"limit":20,"sortDirection":"desc","itemsView":"full"}), Pending::History { earlier, source_order: self.next_id.saturating_add(1), initial_notification_binding, adoption_binding })?;
         self.history_loading = true;
         step.events.push(if earlier {
             Event::HistoryLoading(true)
@@ -2212,16 +2248,6 @@ impl Codex {
     ) -> Result<Option<String>, String> {
         let mut items = Vec::new();
         let turns = array(page, "data")?;
-        // The page lists newest first; a latest page names the thread's
-        // newest turn, unless a live start since it was requested named a
-        // newer one. Turns may have run elsewhere since the last page, so
-        // an older name never stands against it.
-        if !earlier
-            && !self.latest_turn_live
-            && let Some(newest) = turns.first()
-        {
-            self.latest_turn = Some(string(newest, "id")?.to_owned());
-        }
         // Children whose nickname this page set. The page is read oldest
         // first, so a later call on it may advance that name. A name known
         // before the page stands: it came from a listing, a live
@@ -3170,7 +3196,7 @@ impl Codex {
                     self.child_read_failed(id, message, &mut step)?;
                     return Ok(step);
                 }
-                if let Pending::SideQuestion(id) = &pending {
+                if let Pending::SideQuestion { id, turn } = &pending {
                     let reason = if error["code"].as_i64() == Some(-32601) {
                         self.samples_unsupported = true;
                         step.events.push(Event::Capabilities(self.capabilities()));
@@ -3190,12 +3216,15 @@ impl Codex {
                     // question needs the thread's own newest turn. Reading it
                     // is a courtesy to that question: one that can't be read
                     // now leaves this answer and the conversation as they are.
-                    if moved && let Err(error) = self.reread(&mut step) {
+                    if moved && let Err(error) = self.reread_side_source(turn, &mut step) {
                         tracing::debug!(
                             error,
                             "Codex thread reread after a stale side question failed"
                         );
                     }
+                    return Ok(step);
+                }
+                if matches!(pending, Pending::SideSource { .. }) {
                     return Ok(step);
                 }
                 if matches!(pending, Pending::Prediction) {
@@ -3348,9 +3377,11 @@ impl Codex {
                     self.server_identity = identity;
                     step.writes
                         .push(json!({"method":"initialized","params":{}}));
-                    let pending = Pending::Attach { renamed: None };
+                    let pending = Pending::Attach {
+                        renamed: None,
+                        source_order: self.next_id.saturating_add(1),
+                    };
                     if self.thread.is_some() {
-                        self.latest_turn_live = false;
                         self.call(&mut step, "thread/resume", json!({"threadId":self.thread,"excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}}), pending)?;
                     } else {
                         self.call(&mut step, "thread/start", self.start.clone(), pending)?;
@@ -3371,7 +3402,10 @@ impl Codex {
                     )?;
                     self.skills(&mut step)?;
                 }
-                Pending::Attach { renamed } => {
+                Pending::Attach {
+                    renamed,
+                    source_order,
+                } => {
                     let thread = &result["thread"];
                     let id = string(thread, "id")?;
                     if self.thread.as_ref().is_some_and(|expected| expected != id) {
@@ -3433,6 +3467,7 @@ impl Codex {
                     self.list_children(&mut step, None, 0, Vec::new())?;
                     if result["initialTurnsPage"].is_object() {
                         let turn = self.page(&result["initialTurnsPage"], &mut step, false)?;
+                        self.observe_latest_turn_page(&result["initialTurnsPage"], source_order);
                         if self.busy && self.turn.is_none() {
                             self.turn = turn;
                         }
@@ -3691,10 +3726,14 @@ impl Codex {
                 }
                 Pending::History {
                     earlier,
+                    source_order,
                     initial_notification_binding,
                     adoption_binding,
                 } => {
                     let turn = self.page(result, &mut step, earlier)?;
+                    if !earlier {
+                        self.observe_latest_turn_page(result, source_order);
+                    }
                     if !earlier
                         && !self.starting_turn()
                         && adoption_binding
@@ -3805,6 +3844,10 @@ impl Codex {
                         self.notification_turn = Some(id.to_owned());
                         self.observe_turn_start(id, &mut step)
                     };
+                    if announced_start {
+                        self.latest_turn = Some(id.into());
+                        self.latest_turn_evidence = self.next_id;
+                    }
                     if revision == self.lifecycle_revision {
                         self.turn = Some(id.into());
                         self.busy = true;
@@ -4101,7 +4144,7 @@ impl Codex {
                 Pending::ChildRpc { .. } => unreachable!("child responses routed above"),
                 // The child's own turn completion reports how it ended.
                 Pending::StopChild | Pending::Prediction => {}
-                Pending::SideQuestion(id) => {
+                Pending::SideQuestion { id, .. } => {
                     let answer = match result["text"].as_str().map(str::trim) {
                         Some(text) if !text.is_empty() => chat::SideAnswer::answered(id, text),
                         // Codex gives no text when the model reached for a
@@ -4112,6 +4155,9 @@ impl Codex {
                         ),
                     };
                     step.events.push(Event::SideAnswer(answer));
+                }
+                Pending::SideSource { source_order, .. } => {
+                    self.observe_latest_turn_page(result, source_order)
                 }
                 Pending::ReadThread { name_revision } => {
                     if result["thread"].is_object() {
@@ -4292,7 +4338,7 @@ impl Codex {
                             }
                         });
                     } else if changed
-                        && let Some(Pending::Attach { renamed }) = self
+                        && let Some(Pending::Attach { renamed, .. }) = self
                             .pending
                             .values_mut()
                             .find(|pending| matches!(pending, Pending::Attach { .. }))
@@ -4460,7 +4506,7 @@ impl Codex {
                     self.remember_turn_pricing(turn_id, model, tier);
                     self.prediction_turn = Some(turn_id.into());
                     self.latest_turn = Some(turn_id.into());
-                    self.latest_turn_live = true;
+                    self.latest_turn_evidence = self.next_id;
                 }
                 let prediction_turn =
                     method == "turn/completed" && self.prediction_turn.as_deref() == Some(turn_id);

@@ -1086,7 +1086,10 @@ fn supported_thread_names_follow_only_the_exact_codex_conversation() {
 fn codex_live_rename_wins_over_an_in_flight_resume_or_metadata_read() {
     let mut adapter = adapter();
     adapter.attached = false;
-    let attach = Pending::Attach { renamed: None };
+    let attach = Pending::Attach {
+        renamed: None,
+        source_order: 1,
+    };
     adapter.pending.insert(json!("attach").to_string(), attach);
     let rename = |name| json!({"method":"thread/name/updated","params":{"threadId":"thread-exact","threadName":name}});
     let metadata = |id, name| json!({"id":id,"result":{"thread":{"id":"thread-exact","name":name,"status":{"type":"idle"}},"initialTurnsPage":{"data":[],"nextCursor":null}}});
@@ -1137,7 +1140,10 @@ fn codex_explicit_name_removal_falls_back_and_fences_stale_metadata() {
     adapter.attached = false;
     adapter.pending.insert(
         json!("attach").to_string(),
-        Pending::Attach { renamed: None },
+        Pending::Attach {
+            renamed: None,
+            source_order: 1,
+        },
     );
     let clear =
         |id| json!({"method":"thread/name/updated","params":{"threadId":id,"threadName":null}});
@@ -1221,7 +1227,10 @@ fn codex_paginated_resume_reads_the_first_meaningful_prompt_from_exact_rollout()
         adapter.thread = Some(id.clone());
         adapter.pending.insert(
             json!("attach").to_string(),
-            Pending::Attach { renamed: None },
+            Pending::Attach {
+                renamed: None,
+                source_order: 1,
+            },
         );
         adapter
             .receive(json!({"id":"attach","result":{"thread":{"id":id,"status":{"type":"idle"}},"initialTurnsPage":{"data":[],"nextCursor":"earlier"}}}))
@@ -1625,7 +1634,10 @@ fn attach_still_names_its_active_turn() {
     let mut adapter = adapter();
     adapter.pending.insert(
         json!("attach").to_string(),
-        Pending::Attach { renamed: None },
+        Pending::Attach {
+            renamed: None,
+            source_order: 1,
+        },
     );
     adapter.receive(json!({"id":"attach","result":{"thread":{"id":"thread-exact","status":{"type":"active"}},"initialTurnsPage":{"data":[{"id":"newer","status":"inProgress","items":[]}],"nextCursor":null}}})).unwrap();
     assert_eq!(adapter.turn.as_deref(), Some("newer"));
@@ -2363,7 +2375,7 @@ fn adapter() -> Codex {
         prediction_turn: None,
         predictions_unsupported: false,
         latest_turn: None,
-        latest_turn_live: false,
+        latest_turn_evidence: 0,
         samples_unsupported: false,
         subagent_status: None,
         subagent_waiting: false,
@@ -3187,7 +3199,10 @@ fn reattachment_requests_subagent_sources_explicitly() {
     let mut parent = adapter();
     parent.pending.insert(
         json!("attach").to_string(),
-        Pending::Attach { renamed: None },
+        Pending::Attach {
+            renamed: None,
+            source_order: 1,
+        },
     );
     let attached = parent.receive(json!({"id":"attach","result":{"thread":{"id":"thread-exact","status":{"type":"idle"}},"initialTurnsPage":{"data":[],"nextCursor":null}}})).unwrap();
     let list = attached
@@ -8307,6 +8322,28 @@ fn a_side_question_samples_the_running_turn_without_joining_it() {
 }
 
 #[test]
+fn a_side_question_can_sample_the_acknowledged_turn_before_its_notification() {
+    let mut current = adapter();
+    let start = current
+        .command(Command::Prompt {
+            text: "start a turn".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let request = start
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "turn/start")
+        .unwrap();
+    current.receive(json!({"id":request["id"],"result":{"turn":{"id":"acknowledged","status":"inProgress","items":[]}}})).unwrap();
+    let sample = current
+        .command(Command::SideQuestion(side_question("early", "why?")))
+        .unwrap();
+    assert_eq!(sample.writes[0]["params"]["expectedTurnId"], "acknowledged");
+}
+
+#[test]
 fn a_sample_that_reached_for_a_tool_or_failed_says_so_to_its_asker() {
     let mut current = adapter();
     current
@@ -8392,28 +8429,33 @@ fn a_side_question_names_the_newest_turn_after_a_reattach() {
     let page =
         |id: &str| json!({"data":[{"id":id,"status":"completed","items":[]}],"nextCursor":null});
     let mut current = adapter();
+    let request = |current: &mut Codex, cursor| {
+        let mut step = Step::default();
+        current.history(&mut step, cursor).unwrap();
+        step.writes[0]["id"].clone()
+    };
+    let id = request(&mut current, None);
     current
-        .page(&page("turn-1"), &mut Step::default(), false)
+        .receive(json!({"id":id,"result":page("turn-1")}))
         .unwrap();
     assert_eq!(current.latest_turn.as_deref(), Some("turn-1"));
     // Reattached after another client ran a turn.
-    current.latest_turn_live = false;
+    let id = request(&mut current, None);
     current
-        .page(&page("turn-2"), &mut Step::default(), false)
+        .receive(json!({"id":id,"result":page("turn-2")}))
         .unwrap();
     assert_eq!(current.latest_turn.as_deref(), Some("turn-2"));
     // A page requested before a live start arrives after it.
+    let id = request(&mut current, None);
+    current.receive(json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"turn-3","status":"inProgress","items":[]}}})).unwrap();
     current
-        .receive(json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"turn-3","status":"inProgress","items":[]}}}))
-        .unwrap();
-    current
-        .page(&page("turn-2"), &mut Step::default(), false)
+        .receive(json!({"id":id,"result":page("turn-2")}))
         .unwrap();
     assert_eq!(current.latest_turn.as_deref(), Some("turn-3"));
     // An earlier page never names the newest turn.
-    current.latest_turn_live = false;
+    let id = request(&mut current, Some("earlier".into()));
     current
-        .page(&page("turn-0"), &mut Step::default(), true)
+        .receive(json!({"id":id,"result":page("turn-0")}))
         .unwrap();
     assert_eq!(current.latest_turn.as_deref(), Some("turn-3"));
 }
@@ -8430,23 +8472,82 @@ fn a_sample_refused_for_a_stale_turn_says_so_and_rereads_the_thread() {
     current
         .receive(json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"turn-old","status":"inProgress","items":[]}}}))
         .unwrap();
-    let request = current
-        .command(Command::SideQuestion(side_question("stale", "why?")))
-        .unwrap()
-        .writes
-        .remove(0);
-    let step = current
-        .receive(json!({"id":request["id"],"error":{"code":-32600,"message":"sample source turn must be the latest turn"}}))
+    let ask = |current: &mut Codex| {
+        current
+            .command(Command::SideQuestion(side_question("stale", "why?")))
+            .unwrap()
+            .writes
+            .remove(0)
+    };
+    let reread = |current: &mut Codex| {
+        let sample = ask(current);
+        let step = current
+            .receive(json!({"id":sample["id"],"error":{"code":-32600,"message":"sample source turn must be the latest turn"}}))
+            .unwrap();
+        assert_eq!(step.events.len(), 1, "{:?}", step.events);
+        assert_eq!(
+            side_answers(&step),
+            vec![&chat::SideAnswer::failed("stale", SIDE_TURN_MOVED)]
+        );
+        assert_eq!(step.writes.len(), 1);
+        let read = &step.writes[0];
+        assert_eq!(read["method"], "thread/turns/list");
+        assert_eq!(read["params"]["limit"], 1);
+        assert_eq!(read["params"]["itemsView"], "notLoaded");
+        read["id"].clone()
+    };
+    let id = reread(&mut current);
+    let failed = current
+        .receive(json!({"id":id,"error":{"code":-32000,"message":"offline"}}))
         .unwrap();
+    assert!(failed.events.is_empty());
+    assert!(!current.history_loading);
+
+    let id = reread(&mut current);
+    let updated = current
+        .receive(json!({"id":id,"result":{"data":[{"id":"turn-new"}]}}))
+        .unwrap();
+    assert!(updated.events.is_empty());
+    assert_eq!(ask(&mut current)["params"]["expectedTurnId"], "turn-new");
+
+    let history = |current: &mut Codex| {
+        let mut step = Step::default();
+        current.history(&mut step, None).unwrap();
+        step.writes[0]["id"].clone()
+    };
+    let page = |id: Value, turn: &str| json!({"id":id,"result":{"data":[{"id":turn,"status":"completed","items":[]}],"nextCursor":null}});
+    // A full page already in flight can predate the stale-turn refusal.
+    let older = history(&mut current);
+    let repaired = reread(&mut current);
+    current.receive(page(repaired, "turn-repaired")).unwrap();
+    current.receive(page(older, "turn-new")).unwrap();
     assert_eq!(
-        side_answers(&step),
-        vec![&chat::SideAnswer::failed("stale", SIDE_TURN_MOVED)]
+        ask(&mut current)["params"]["expectedTurnId"],
+        "turn-repaired"
     );
-    assert!(
-        step.writes
-            .iter()
-            .any(|write| write["method"] == "thread/turns/list"),
-        "{:?}",
-        step.writes
+
+    // A later full page can still advance the sample source.
+    let repaired = reread(&mut current);
+    let newer = history(&mut current);
+    current
+        .receive(page(repaired, "turn-repaired-again"))
+        .unwrap();
+    current.receive(page(newer, "turn-from-history")).unwrap();
+    assert_eq!(
+        ask(&mut current)["params"]["expectedTurnId"],
+        "turn-from-history"
+    );
+
+    let id = reread(&mut current);
+    current.receive(json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"live","status":"inProgress","items":[]}}})).unwrap();
+    let for_live = reread(&mut current);
+    current
+        .receive(json!({"id":id,"result":{"data":[{"id":"turn-older"}]}}))
+        .unwrap();
+    assert_eq!(ask(&mut current)["params"]["expectedTurnId"], "live");
+    current.receive(page(for_live, "turn-after-live")).unwrap();
+    assert_eq!(
+        ask(&mut current)["params"]["expectedTurnId"],
+        "turn-after-live"
     );
 }

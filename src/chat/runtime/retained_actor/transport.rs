@@ -1861,6 +1861,13 @@ impl RemoteActor {
                     .filter(|report| !state.account_reports.contains(report))
                     .cloned(),
             );
+            // A helper retained from an older daemon can still supply an
+            // answer larger than the window IPC can carry.
+            resident.side_answers = resident
+                .side_answers
+                .into_iter()
+                .map(chat::SideAnswer::bounded)
+                .collect();
             updates.extend(
                 resident
                     .side_answers
