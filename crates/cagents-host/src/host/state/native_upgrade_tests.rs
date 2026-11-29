@@ -461,14 +461,31 @@ fn paired_codex_close_prepares_floor_resume_with_exact_receipts() {
             .contains("console's end could not be proved")
     );
 
-    let native_receipt = native_directory.join(format!(
-        "{}-{}-{}.closed",
-        chat_id, native_owner.holder.pid, native_owner.holder.start
-    ));
-    let scoped_receipt = native_receipt.with_extension("spared");
-    fs::rename(&native_receipt, &scoped_receipt).unwrap();
+    let set_close_scope = |scope: &str| {
+        let ledger = native_directory.join("close-receipts.sqlite");
+        let connection = rusqlite::Connection::open_with_flags(
+            crate::secure_file::sqlite_path(&ledger),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE receipts SET scope = ?1 WHERE terminal = ?2 AND pid = ?3 AND start = ?4",
+                    rusqlite::params![
+                        scope,
+                        chat_id.to_string(),
+                        native_owner.holder.pid,
+                        native_owner.holder.start.to_be_bytes()
+                    ],
+                )
+                .unwrap(),
+            1
+        );
+    };
+    set_close_scope("spared");
     let rejected = resume();
-    fs::rename(scoped_receipt, native_receipt).unwrap();
+    set_close_scope("closed");
     assert!(
         rejected
             .unwrap_err()
@@ -503,6 +520,12 @@ fn paired_codex_close_prepares_floor_resume_with_exact_receipts() {
     assert!(matches!(resumed, ServerResponse::ChatAttached { .. }));
     let resumed_handle = host.lock().unwrap().chats[&resumed_id].handle.clone();
     wait_durable(&resumed_handle);
+    let current_proof = host.lock().unwrap().proof().clone();
+    assert_eq!(
+        crate::chat::native_holder::closed_source(&issued, &current_proof).unwrap(),
+        Some((native_owner, true)),
+        "a saved predecessor can still retry after the successor starts"
+    );
     let resumed_control = registry::socket(&native_directory, resumed_id);
     let resumed_owner = registry::evidence(&resumed_control, Kind::Native)
         .unwrap()

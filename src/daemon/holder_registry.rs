@@ -507,7 +507,15 @@ fn read_checked(
 /// It never grants adoption authority or turns unsafe evidence into absence.
 #[cfg(feature = "host")]
 pub fn retirement_pending(expected: &Record) -> io::Result<bool> {
-    let path = expected.path(&directory(expected.kind).map_err(io::Error::other)?);
+    retirement_pending_in(
+        &directory(expected.kind).map_err(io::Error::other)?,
+        expected,
+    )
+}
+
+#[cfg(feature = "host")]
+pub(crate) fn retirement_pending_in(directory: &Path, expected: &Record) -> io::Result<bool> {
+    let path = expected.path(directory);
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)

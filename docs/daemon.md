@@ -531,6 +531,9 @@ that prune history for closed conversations. It saves the pages before
 converting the store. A newer daemon restores them on startup so a closed
 conversation can still show its captured history after you upgrade again.
 
+It also restores this boot's native close receipts in the flat format older
+daemons use to verify an exact predecessor before resuming its saved pane.
+
 The installer only asks through the replacement's command line, and only when
 its `--help` shows these commands. It never gives a daemon an option it may
 not know: released daemons through v0.1.3 ignore their arguments and would start
