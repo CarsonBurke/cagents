@@ -167,7 +167,8 @@ fn main() -> std::process::ExitCode {
     // on /dev/null, so without a durable sink a panic in the process that owns
     // every user PTY leaves nothing to diagnose, and `RUST_LOG` is inert.
     cagents::instance::install_panic_hook("cagentsd");
-    cagents::instance::install_tracing("cagentsd", "cagentsd=info,cagents=info,warn");
+    let _trace_writer =
+        cagents::diagnostics::install_daemon_tracing("cagentsd=info,cagents=info,warn");
     tracing::info!(version = cagents::version(), "starting cagentsd");
     match cagents_host::host::run(admission) {
         Ok(()) => {

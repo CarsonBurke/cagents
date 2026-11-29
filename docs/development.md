@@ -374,6 +374,22 @@ supports both backends, and pinned iced/winit dependencies also select their own
 platform features. It does not qualify Windows or macOS application builds;
 process ownership, IPC and integrated browser portability remain separate work.
 
+## Private daemon diagnostics
+
+The daemon retains warning and error callsites in
+`~/.local/state/cagents/diagnostics/daemon-events/cagentsd.0.jsonl`, or under
+`$XDG_STATE_HOME` when set. Development builds use their own storage directory.
+The log rotates through five private files of at most 2 MiB each. Records
+contain the level, source location, build version and any name declared at
+the callsite. A fixed warning such as a restarted conversation failing to
+take over its agent is available directly when the callsite names it.
+Records omit formatted messages and field values, which can contain prompts
+or other private data. Look up the source location at the recorded build
+version for the full diagnostic text.
+
+The adjacent `diagnostics/cagentsd.0.jsonl` lifecycle log includes recovered
+panic locations. Run `cagents diagnostics` to summarize those lifecycle records.
+
 ## Development runner
 
 Launch the native UI with `mise run dev`, which runs `scripts/run-development`,

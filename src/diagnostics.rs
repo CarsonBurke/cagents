@@ -18,6 +18,11 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(feature = "host")]
+mod daemon_trace;
+#[cfg(feature = "host")]
+pub use daemon_trace::install as install_daemon_tracing;
+
 pub const SCHEMA_VERSION: u16 = 1;
 const GENERATIONS: usize = 5;
 const FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -270,6 +275,13 @@ impl From<SourceText> for String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceLevel {
+    Warn,
+    Error,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
@@ -287,6 +299,12 @@ pub enum Event {
         /// Its message, only when the source wrote it as a literal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<SourceText>,
+    },
+    DaemonTrace {
+        level: TraceLevel,
+        at: SourceText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<SourceText>,
     },
     PersistenceStarted,
     PersistenceFailed {
@@ -1105,6 +1123,20 @@ fn event_label(value: &Event) -> String {
                 label.push_str(&format!(": {}", message.as_str()));
             }
             label
+        }
+        Event::DaemonTrace {
+            level,
+            ref at,
+            ref name,
+        } => {
+            let level = match level {
+                TraceLevel::Warn => "warning",
+                TraceLevel::Error => "error",
+            };
+            match name {
+                Some(name) => format!("{level} at {} ({})", at.as_str(), name.as_str()),
+                None => format!("{level} at {}", at.as_str()),
+            }
         }
         Event::PersistenceStarted => "persistence started".into(),
         Event::PersistenceFailed {
