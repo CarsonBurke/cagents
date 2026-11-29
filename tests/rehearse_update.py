@@ -973,7 +973,7 @@ class SeedEvidence(unittest.TestCase):
                     self.assertEqual(evidence['after'],rows[0] if rows else None)
                     self.assertEqual(evidence['killed_identities'],[(200,20),(300,30)])
 
-    def test_seed_records_untitled_chat_before_it_is_renamed_and_accepts_succeeded_codex(self):
+    def test_seed_accepts_the_prompt_derived_title_and_preserves_the_exact_chat(self):
         import argparse
         import rehearse_update_run as scenario
 
@@ -985,10 +985,9 @@ class SeedEvidence(unittest.TestCase):
             rehearsal = scenario.Rehearsal(root,SCRIPT)
             agents = {'chat-alpha':'claude','codex-alpha':'codex','codex-ended':'ended',
                       'Untitled conversation 1':'untitled'}
-            gate = root/'home/.claude/fixture-hold-start-in'
-            gate.parent.mkdir(parents=True)
-            initial = {'id':'untitled-chat','agent':'untitled','channel':'channel','title':''}
-            renamed = {**initial,'title':'Untitled conversation 1','state':'working','run_state':'running'}
+            initial = {'id':'untitled-chat','agent':'untitled','channel':'channel',
+                       'title':'Untitled conversation 1','state':'working','run_state':'running'}
+            renamed = {**initial,'title':'Provider title'}
             sessions = [renamed, *({'id':f'{name}-chat','agent':name} for name in ('claude','codex','ended'))]
             listed = [{'id':agent,'name':name,'state':'succeeded'} for name,agent in agents.items()]
             untitled_observations = []
@@ -999,13 +998,9 @@ class SeedEvidence(unittest.TestCase):
                 if argv[:2]==('channel','spawn'):
                     return 0, {'data':{'channel':{'id':'channel'}}}
                 if argv==('--no-start','sessions','--all'):
-                    row = initial if gate.exists() else renamed
-                    if gate.exists():
-                        self.assertEqual(gate.read_text(),str(root/'home/src/beta')+'\n')
-                    untitled_observations.append(row)
-                    return 0, {'data':{'sessions':[row]}}
+                    untitled_observations.append(initial)
+                    return 0, {'data':{'sessions':[initial]}}
                 if argv==('sessions','--all'):
-                    self.assertFalse(gate.exists())
                     return 0, {'data':{'sessions':sessions}}
                 return 0, {'data':{argv[0]+'s':[]}}
             def agent_record(agent_id, **_kwargs):
@@ -1023,7 +1018,7 @@ class SeedEvidence(unittest.TestCase):
                 self.assertFalse(rehearsal.seed(args))
             seeds = json.loads((root/'seeds.json').read_text())
             evidence = next(row for row in seeds['items'] if row['state']=='untitled-chat-1')
-            self.assertEqual(evidence['untitled_chat'],initial)
+            self.assertEqual(evidence['seeded_chat'],initial)
             self.assertEqual(evidence['verified_chats'],[renamed])
 
 
@@ -1163,30 +1158,36 @@ class ChatViews(unittest.TestCase):
             window = {'id':2,'focused':True}
             title = 'Release Details: rollout'
             observations = iter([{'window':window,'runs':[{'ref':ref,'text':title,'x':33,'y':y}]}
-                                 for ref,y in [('before-shift',198),('after-shift',230)]])
+                                 for ref,y in [('expired',198),('before-shift',198),('after-shift',230)]])
             clicks = []
+            now = 0
             def call(*arguments, **_kwargs):
+                nonlocal now
                 if arguments==('drive','--json','observe'):
                     return 0,json.dumps(next(observations))
-                if arguments[:2]==('drive','click'):
-                    reference = arguments[3]
-                    clicks.append(reference)
-                    # The first stale coordinate selects the console. Only
-                    # the ref from the new frame selects the target row.
-                    if reference=='after-shift':
+                if arguments==('drive','--json','observe','--no-text'):
+                    if clicks[-1]=='after-shift':
+                        # This observation finishes after the deadline, but
+                        # the final read still sees the correct saved card.
+                        now += 20
                         with closing(sqlite3.connect(database)) as db, db:
                             db.execute('UPDATE workspaces SET focused_card_id=?', ('claude-card',))
                             db.execute('UPDATE metadata SET value=? WHERE key=?', ('"claude-channel"',key))
+                    else:
+                        now += 1
+                    return 0,json.dumps({'window':window})
+                if arguments[:2]==('drive','click'):
+                    reference = arguments[3]
+                    clicks.append(reference)
+                    if reference=='expired':
+                        return 1,"no such reference 'expired'; re-run observe"
+                    # The before-shift click leaves the console selected.
                 return 0,''
-            now = 0
-            def sleep(seconds):
-                nonlocal now
-                now += seconds
             with patch.object(rehearsal,'call',side_effect=call), \
                     patch.object(scenario.time,'monotonic',side_effect=lambda:now), \
-                    patch.object(scenario.time,'sleep',side_effect=sleep):
+                    patch.object(scenario.time,'sleep',side_effect=AssertionError('navigation slept')):
                 self.assertTrue(rehearsal.focus_seeded_card('main',window,title,'claude-card','claude-channel'))
-            self.assertEqual(clicks,['before-shift','after-shift'])
+            self.assertEqual(clicks,['expired','before-shift','after-shift'])
             self.assertFalse(scenario.focused_card_in_channel(root,'main','claude-card','console-channel'))
 
     def test_paused_capture_requires_connected_history_and_only_clicks_reconnect(self):
@@ -1381,6 +1382,42 @@ class ChatViews(unittest.TestCase):
                 db.execute('UPDATE workspaces SET focused_card_id=?',['foreign-card'])
                 db.commit()
                 self.assertIsNone(scenario.selected_chat(root,'main','exact-card','exact-channel',descriptor))
+
+    def test_codex_projection_can_use_the_exact_thread_from_the_shared_pane(self):
+        scenario = self.module()
+        with tempfile.TemporaryDirectory(prefix='ru-shared-thread-',dir='/var/tmp') as directory:
+            root = Path(directory)
+            local = scenario.window_store(root,'main')
+            local.parent.mkdir(parents=True)
+            expected = {'id':'chat','proof':{'host_session_id':'source','boot_id':'boot','host_incarnation':'host'},
+                        'launch':{'provider':'Codex','session_id':'known-thread','recipe':{'program':'codex'}}}
+            local_chat = {**expected,'launch':{**expected['launch'],'session_id':None}}
+            with closing(sqlite3.connect(local)) as db, db:
+                db.executescript('CREATE TABLE workspaces(workspace_id TEXT,focused_card_id TEXT);'
+                                 'CREATE TABLE cards(card_id TEXT,workspace_id TEXT,kind_tag TEXT,content_json TEXT,existence_json TEXT);'
+                                 'CREATE TABLE metadata(key TEXT,value TEXT);')
+                db.execute('INSERT INTO workspaces VALUES (?,?)', ('workspace','agent'))
+                db.execute('INSERT INTO cards VALUES (?,?,?,?,?)',
+                           ('agent','workspace','chat',json.dumps(local_chat),'"open"'))
+                db.execute('INSERT INTO metadata VALUES (?,?)',
+                           ('workspace:workspace:navigation:active_thread','"channel"'))
+            def selected(required_thread=None):
+                return scenario.selected_chat(root,'main','agent','channel',expected,required_thread)
+            self.assertIsNone(selected())
+            shared = local.with_name('workspace-model.sqlite3')
+            with closing(sqlite3.connect(shared)) as db, db:
+                db.executescript('CREATE TABLE view_scopes(id INTEGER,channel TEXT);'
+                                 'CREATE TABLE panes(id TEXT,scope INTEGER,kind TEXT,descriptor_format INTEGER,descriptor TEXT);')
+                db.execute('INSERT INTO view_scopes VALUES (?,?)', (1,'channel'))
+                db.execute('INSERT INTO panes VALUES (?,?,?,?,?)',
+                           ('agent',1,'chat',1,json.dumps({'kind':'chat',**expected})))
+            self.assertEqual(selected('known-thread')['session'],expected)
+            self.assertEqual(selected()['thread_source'],'workspace-model.sqlite3')
+            self.assertIsNone(selected('different-thread'))
+            with closing(sqlite3.connect(shared)) as db, db:
+                db.execute('UPDATE panes SET descriptor=?',
+                           (json.dumps({'kind':'chat',**expected,'proof':{**expected['proof'],'boot_id':'other'}}),))
+            self.assertIsNone(selected())
 
     def test_capture_uses_seed_ids_and_labels_only_to_navigate(self):
         scenario = self.module()

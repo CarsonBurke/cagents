@@ -1538,11 +1538,14 @@ printf '%s\n' '{pinned / "zig"}'
 
     def test_harness_override_requires_a_full_descendant_commit_and_a_draft(self):
         self.drafted()
+        (self.repo / "unmerged-harness").write_text("not on main\n")
+        unmerged = self.commit("fix(rehearsal): unmerged harness")
         ssh_calls = self.log("ssh.log")
         for options, error in (
             (("--from-draft", "--harness-commit", self.fix[:7]), "requires a full commit SHA"),
             (("--from-draft", "--harness-commit", "f" * 40), "does not name a local commit"),
             (("--from-draft", "--harness-commit", self.fix), "must descend from v0.2.4"),
+            (("--from-draft", "--harness-commit", unmerged), "must be on origin/main"),
             (("--staged", "--harness-commit", self.fix), "requires rehearse --from-draft"),
         ):
             with self.subTest(options=options):
