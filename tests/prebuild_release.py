@@ -509,6 +509,36 @@ class Prebuild(unittest.TestCase):
         self.assertFalse(stale.exists())
         self.assertTrue(unrelated.is_dir())
 
+    def test_historical_builder_recovers_pending_cache_identities(self):
+        # This checkout has the earlier build-cache helper. Its builder and
+        # smoke preparation require a published identity for a nonempty cache.
+        (self.repository / "scripts/release-build-cache").write_text("# Historical helper\n")
+        require_published = """\
+[[ -s $CAGENTS_RELEASE_CACHE/.cagents-release-cache ]]
+[[ ! -e $CAGENTS_RELEASE_CACHE/.cagents-release-cache.pending ]]
+[[ -s $CAGENTS_RELEASE_SMOKE_CACHE/.cagents-release-smoke-cache ]]
+[[ ! -e $CAGENTS_RELEASE_SMOKE_CACHE/.cagents-release-smoke-cache.pending ]]
+"""
+        (self.repository / "scripts/build-release-linux").write_text(
+            BUILDER.replace("set -euo pipefail\n", "set -euo pipefail\n" + require_published, 1))
+        historical = self.commit("historical builder and smoke preparation")
+
+        self.cache = Path(f"cache-{historical[:12]}")
+        checkout = prebuild.prepare_checkout(self.repository, historical)
+        build_marker = checkout / self.cache / ".cagents-release-cache"
+        smoke_marker = prebuild.SMOKE_CACHE / ".cagents-release-smoke-cache"
+        for marker, prefix in ((build_marker, "cagents-local-release-v1"),
+                               (smoke_marker, "cagents-release-smoke-v5")):
+            marker.parent.mkdir(mode=0o700)
+            (marker.parent / ".lock").touch(mode=0o600)
+            pending = marker.with_name(f"{marker.name}.pending")
+            pending.touch(mode=0o600)
+            pending.write_text(prefix)
+
+        self.compiled(historical)
+        self.assertEqual(self.run_once(), 0)
+        self.assertTrue(self.store.built(historical))
+
     def test_it_does_not_start_while_memory_is_short_or_under_pressure_or_a_build_waits(self):
         self.compiled(self.first)
         for prepare in (lambda: self.memory(prebuild.START_GIB - 1),

@@ -618,10 +618,13 @@ def build(repository, store, sentinel, cache, sha, priority, first_tried_at=None
         checkout = prepare_checkout(repository, sha)
     except subprocess.CalledProcessError as error:
         raise Stopped(f"could not check out {sha}: {error.stderr.strip()}")
-    # Current builders sweep while holding their build lock. A historical
-    # checkout keeps its own builder, so use our cache owner for that path.
-    if not (checkout / "scripts/release-build-cache").is_file():
-        subprocess.run([str(Path(__file__).resolve().with_name("release-build-cache")), str(cache)])
+    # Builders predating the shared identity helper can refuse an interrupted
+    # publication. Let the current cache owners recover before invoking them.
+    if not (checkout / "scripts/release-cache-identity").is_file():
+        scripts = Path(__file__).resolve().parent
+        subprocess.run([str(scripts / "release-build-cache"), str(cache)], cwd=checkout)
+        subprocess.run([str(scripts / "prepare-release-smoke-rootfs"),
+                        "--cache", str(SMOKE_CACHE), "--recover-cache-identity"], cwd=checkout)
     partial = store.bundles / f".{sha}.partial"
     shutil.rmtree(partial, ignore_errors=True)
     partial.mkdir(mode=0o700)

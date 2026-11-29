@@ -119,7 +119,7 @@ JOBS = (
               sources=("scripts/main-build-sentinel", "scripts/cargo_warnings.py")),
         Suite("release prebuild", "tests/prebuild_release.py",
               sources=("scripts/prebuild-release", "scripts/release-build-cache",
-                       "scripts/release-cache-identity")),
+                       "scripts/release-cache-identity", "scripts/prepare-release-smoke-rootfs")),
     )),
     Job("tooling", suites=(
         Suite("fixture home guard", "tests/fixture_home_guard.py",
