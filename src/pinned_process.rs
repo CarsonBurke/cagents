@@ -373,7 +373,10 @@ impl PinnedProcess {
     ///
     /// Returns the underlying error when the pin cannot be waited on.
     pub(crate) fn wait_for_exit(&self, timeout: Duration) -> io::Result<bool> {
-        let deadline = std::time::Instant::now() + timeout;
+        self.wait_for_exit_until(std::time::Instant::now() + timeout)
+    }
+
+    pub(crate) fn wait_for_exit_until(&self, deadline: std::time::Instant) -> io::Result<bool> {
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             match ready(self.exit_readiness(), remaining) {

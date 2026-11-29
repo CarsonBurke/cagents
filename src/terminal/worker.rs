@@ -2150,6 +2150,28 @@ impl TerminalHandle {
         source: &TerminalSession,
         proof: &crate::model::HostSessionProof,
     ) -> TerminalRetirement {
+        self.completed_retirement_observing(source, proof, PinnedProcess::exited)
+    }
+
+    /// An explicit Close can wait for the exact holder to finish publishing
+    /// its receipt within the request's existing deadline.
+    pub fn completed_retirement_until(
+        &self,
+        source: &TerminalSession,
+        proof: &crate::model::HostSessionProof,
+        deadline: Instant,
+    ) -> TerminalRetirement {
+        self.completed_retirement_observing(source, proof, |original| {
+            original.wait_for_exit_until(deadline)
+        })
+    }
+
+    fn completed_retirement_observing(
+        &self,
+        source: &TerminalSession,
+        proof: &crate::model::HostSessionProof,
+        observe_exit: impl FnOnce(&PinnedProcess) -> std::io::Result<bool>,
+    ) -> TerminalRetirement {
         match self.inner.worker.retirement_ready() {
             Err(error) => return TerminalRetirement::Retained(error.into()),
             Ok(false) => return TerminalRetirement::Pending,
@@ -2167,7 +2189,7 @@ impl TerminalHandle {
         };
         // The held pin cannot observe a reused numeric PID. Keep it alive
         // through the daemon's wait when an adopted or fsyncing holder remains.
-        match original.exited() {
+        match observe_exit(original) {
             Ok(false) => TerminalRetirement::WaitingForHolder(Arc::clone(original)),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
                 TerminalRetirement::WaitingForHolder(Arc::clone(original))

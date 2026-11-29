@@ -415,20 +415,29 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
         }
         _ => panic!("join/release transfer falsely certified original holder exit"),
     }
-    drop(obstruction);
-    fs::remove_file(fault_marker).unwrap();
-    wait_for_retirement_fact(|| {
-        let mut event = libc::pollfd {
-            fd: original.exit_readiness().as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        (unsafe { libc::poll(&mut event, 1, 0) }) > 0 && event.revents & libc::POLLIN != 0
+    let (started, waiting) = crossbeam_channel::bounded(1);
+    thread::scope(|scope| {
+        let terminal = &handle;
+        let source = &source;
+        let proof = &proof;
+        let retired = scope.spawn(move || {
+            terminal.completed_retirement_observing(source, proof, |process| {
+                assert!(std::ptr::eq(process, original.as_ref()));
+                assert!(!process.exited().unwrap());
+                started.send(()).unwrap();
+                process.wait_for_exit_until(Instant::now() + crate::test_timing::EVENTUALLY)
+            })
+        });
+        waiting
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .unwrap();
+        drop(obstruction);
+        fs::remove_file(fault_marker).unwrap();
+        assert!(matches!(
+            retired.join().unwrap(),
+            TerminalRetirement::Released
+        ));
     });
-    assert!(matches!(
-        handle.completed_retirement(&source, &proof),
-        TerminalRetirement::Released
-    ));
     wait_for_retirement_fact(|| {
         !record.holder.is_current() && !crate::daemon::child_reaper::has_outstanding_ownership()
     });
