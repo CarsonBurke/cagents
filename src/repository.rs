@@ -3603,6 +3603,8 @@ fn malformed(format: &'static str, record: usize, reason: impl Into<String>) -> 
     }
 }
 
+pub(crate) const REMOVED_WORKTREE_HEADS: &str = "refs/cagents/removed-worktree-heads/";
+
 fn is_hex_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -4383,6 +4385,59 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 if count == 1 { "it" } else { "them" },
             )),
         }
+    }
+
+    /// Hold the checkout's HEAD writer lock through the final removal check.
+    pub fn lock_worktree_head(
+        &self,
+        worktree: &Path,
+        admin: &fs_safety::Root,
+        cancellation: &CancellationToken,
+    ) -> Result<WorktreeHeadLock, String> {
+        let lock = if self
+            .uses_files_ref_storage(worktree, cancellation)
+            .map_err(|error| error.to_string())?
+        {
+            GitFileLock::acquire_beneath(admin, OsStr::new("HEAD"))?
+        } else {
+            // The linked worktree's reftable stack owns its HEAD. Git locks
+            // the stack list, while the HEAD file is only a placeholder.
+            let stack = fs_safety::open_directory_beneath(admin, Path::new("reftable"))
+                .map_err(|error| error.to_string())?;
+            GitFileLock::acquire_beneath(&stack, OsStr::new("tables.list"))?
+        };
+        Ok(WorktreeHeadLock(lock))
+    }
+
+    /// The last branch or tag can disappear after the removal preflight.
+    /// Keep the approved detached tip outside the checkout's administration.
+    pub fn preserve_detached_removal_head(
+        &self,
+        repository: &Path,
+        head: &str,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<(), String> {
+        if !is_hex_oid(head) {
+            return Err("Git reported an invalid detached worktree HEAD.".into());
+        }
+        let reference = format!("{REMOVED_WORKTREE_HEADS}{head}");
+        let command = self
+            .git_mutation(
+                repository,
+                [
+                    "update-ref",
+                    "--no-deref",
+                    "-m",
+                    "cagents: retain detached worktree HEAD before removal",
+                    &reference,
+                    head,
+                ],
+            )
+            .timeout(timeout);
+        self.run_checked(&command, cancellation)
+            .map(|_| ())
+            .map_err(|error| error.reported_detail())
     }
 
     /// Line counts for one uncommitted area. The staged form compares HEAD to
@@ -8312,6 +8367,20 @@ fn pathspec_arguments<'a>(
     arguments
 }
 
+/// A cooperative lock for the linked checkout's HEAD.
+pub struct WorktreeHeadLock(GitFileLock);
+
+impl WorktreeHeadLock {
+    pub fn check(&self) -> Result<(), String> {
+        self.0.check()
+    }
+
+    /// Successful removal already took the containing directory.
+    pub fn retired_with_directory(&mut self) {
+        self.0.retired_with_directory();
+    }
+}
+
 /// A cooperative Git index guard. Git writers respect `index.lock`; clients
 /// that deliberately replace another writer's lock violate that protocol.
 /// Never publish index bytes or remove a foreign/stale lock. A crash leaves
@@ -8326,7 +8395,6 @@ pub(crate) struct GitFileLock {
 
 impl GitFileLock {
     /// Git removed the containing administrative directory itself.
-    #[cfg(feature = "host")]
     pub(crate) fn retired_with_directory(&mut self) {
         self.active = false;
     }
