@@ -1061,8 +1061,14 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("manager.sock");
         assert!(HostedScope::for_manager(&path).unwrap().is_none());
-        // A manager that left a socket behind is an operational error.
-        drop(crate::descriptor::bind(&path).unwrap());
+        let listener = crate::descriptor::bind(&path).unwrap();
+        // Leave the socket inode behind but disable listening even if a
+        // concurrent fork still holds a copy of the close-on-exec descriptor.
+        // SAFETY: the listener owns this live socket throughout shutdown.
+        assert_eq!(
+            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) },
+            0
+        );
         let Err(error) = HostedScope::for_manager(&path) else {
             panic!("an unreachable manager must not allow an unscoped launch");
         };
