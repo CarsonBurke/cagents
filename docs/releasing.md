@@ -709,7 +709,7 @@ because the workflow only admits commits in main's history.
    release it updated from, and the harness commit.
 
    For a rehearsal fix made after cutting the draft, append
-   `--harness-commit SHA`, using the full SHA of a commit on `origin/main`
+   `--harness SHA`, using the full SHA of a commit on `origin/main`
    descended from the draft's tag. The test serves
    the signed files from the original draft and validates their source
    against its tag.
