@@ -73,7 +73,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 35;
+const SCHEMA_VERSION: u32 = 36;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -1428,6 +1428,11 @@ fn migrate_through(
     if version < 35 && target >= 35 {
         views::migrate_chat_pane_successions(tx)?;
         schema::migration_checkpoint(35)?;
+    }
+    if version < 36 && target >= 36 {
+        tx.execute_batch(views::store::RETIRED_PANES_BY_ID)
+            .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(36)?;
     }
     Ok(())
 }

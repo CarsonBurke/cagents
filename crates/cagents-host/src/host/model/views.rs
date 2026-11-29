@@ -665,10 +665,15 @@ pub(super) fn apply_with_resumed_chat(
                 }
             }
             for pane in panes {
-                if view.panes.iter().any(|existing| {
-                    existing.id != pane.id
-                        && crate::workspace_model::views::same_resource(&existing.kind, &pane.kind)
-                }) || resource_owner(transaction, pane)?.is_some()
+                if store::is_retired(transaction, pane.id)?
+                    || view.panes.iter().any(|existing| {
+                        existing.id != pane.id
+                            && crate::workspace_model::views::same_resource(
+                                &existing.kind,
+                                &pane.kind,
+                            )
+                    })
+                    || resource_owner(transaction, pane)?.is_some()
                     || owner(transaction, pane.id)?.is_some_and(|owner| &owner != scope)
                 {
                     continue;
@@ -776,7 +781,9 @@ pub(super) fn apply_with_resumed_chat(
                     if let Some(reason) = refusal(transaction, scope, change)? {
                         return Err(EditError::ChangeRefused(reason));
                     }
-                    if resource_owner(transaction, pane)?.is_some() {
+                    if store::is_retired(transaction, pane.id)?
+                        || resource_owner(transaction, pane)?.is_some()
+                    {
                         false
                     } else {
                         if owner(transaction, pane.id)?.is_some_and(|owner| &owner != scope) {
@@ -2855,6 +2862,52 @@ mod tests {
         r.apply(&removal).unwrap();
         seed(&mut r, a, vec![p]);
         assert!(read(&r.db, &Scope::Channel(a)).unwrap().panes.is_empty());
+    }
+    #[test]
+    fn retirement_fences_seeds_and_inserts_in_another_scope_after_restart() {
+        let (mut registry, directory, source, destination) = setup();
+        let closed = pane();
+        seed(&mut registry, source, vec![closed.clone()]);
+        let remove = edit(&mut registry, source, Change::Remove { id: closed.id });
+        registry.apply(&remove).unwrap();
+        drop(registry);
+
+        // The predecessor schema already holds the tombstone. Upgrading
+        // indexes it without changing its scope or losing the retirement.
+        let path = directory.path().join("model.sqlite3");
+        assert_eq!(schema::downgrade(&path, 35).unwrap(), Some(SCHEMA_VERSION));
+        let mut registry = Registry::at(&path).unwrap();
+        assert_eq!(registry.subscriber_snapshot().unwrap().1, vec![closed.id]);
+        seed(&mut registry, destination, vec![closed.clone()]);
+        let scope = Scope::Channel(destination);
+        let baseline = read(&registry.db, &scope).unwrap();
+        assert!(baseline.panes.is_empty());
+        for change in [
+            Change::Insert {
+                pane: closed.clone(),
+                before: None,
+            },
+            Change::InsertIfEmpty {
+                pane: closed.clone(),
+            },
+        ] {
+            let insert = edit(&mut registry, destination, change);
+            let applied = registry.apply(&insert).unwrap();
+            assert!(!applied.changed);
+            assert!(applied.effects.is_empty());
+            assert_eq!(read(&registry.db, &scope).unwrap(), baseline);
+        }
+        // Opening the same resource in a newly allocated pane is allowed.
+        let reopened = pane_with_kind(&closed);
+        let insert = edit(
+            &mut registry,
+            destination,
+            Change::InsertIfEmpty {
+                pane: reopened.clone(),
+            },
+        );
+        assert!(registry.apply(&insert).unwrap().changed);
+        assert_eq!(read(&registry.db, &scope).unwrap().panes, vec![reopened]);
     }
     #[test]
     fn transfer_is_atomic_unique_and_reversible() {

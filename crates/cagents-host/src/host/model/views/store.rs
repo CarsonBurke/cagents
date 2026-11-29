@@ -82,6 +82,8 @@ pub(in crate::host::model) const RETIRED_PANES: &str = "CREATE TABLE retired_pan
     retired_at_unix_ms INTEGER NOT NULL,
     PRIMARY KEY(scope, pane)
 ) STRICT, WITHOUT ROWID";
+pub(in crate::host::model) const RETIRED_PANES_BY_ID: &str =
+    "CREATE INDEX retired_panes_by_id ON retired_panes(pane)";
 pub(in crate::host::model) const VIEW_OPERATIONS: &str = "CREATE TABLE view_operations(
     operation TEXT PRIMARY KEY,
     scope INTEGER NOT NULL REFERENCES view_scopes(id) ON DELETE CASCADE,
@@ -328,6 +330,17 @@ impl Derived {
             _ => return Err("utility panes belong to the client window".into()),
         })
     }
+}
+
+/// A scope tombstone means the pane is closed only if it has no live owner.
+/// Transfers leave tombstones in the scopes they leave.
+pub(in crate::host::model) fn is_retired(db: &Connection, id: CardId) -> Result<bool, String> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM retired_panes WHERE pane = ?1)
+           AND NOT EXISTS(SELECT 1 FROM panes WHERE id = ?1)",
+    )
+    .and_then(|mut statement| statement.query_row([id.to_string()], |row| row.get(0)))
+    .map_err(sql)
 }
 
 fn retired_of(db: &Connection, scope: i64) -> Result<Vec<CardId>, String> {
