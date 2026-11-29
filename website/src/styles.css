@@ -762,7 +762,8 @@ main > .section:has(+ .closing) {
   padding-bottom: var(--section-space);
 }
 
-.feature-page > .shot:not(.portrait) {
+.feature-shot {
+  margin: 0;
   max-width: 58rem;
 }
 
@@ -771,12 +772,21 @@ main > .section:has(+ .closing) {
   margin-top: 0.75rem;
 }
 
-.feature-page .shot + .shot {
-  margin-top: 1.5rem;
+.feature-shots {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+  align-items: start;
+  gap: 1.5rem;
 }
 
 .feature-page .shot.portrait {
   max-width: 36rem;
+}
+
+.feature-page figcaption {
+  margin-top: 0.625rem;
+  color: var(--muted);
+  font-size: 0.9375rem;
 }
 
 .feature-details {

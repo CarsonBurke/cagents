@@ -2,7 +2,8 @@ import { escapeHtml } from "./html.js";
 import { renderPage } from "./screens.js";
 import { pageMetadata } from "./seo.js";
 
-// Each page shows its screenshots, named as in screens.json, in order.
+// Each page shows its screenshots, named as in screens.json, in order, side by
+// side where there is room. `captions` labels them when there are several.
 export const features = {
   accounts: {
     path: "accounts/",
@@ -34,12 +35,15 @@ export function renderFeature(html, name, screens) {
   const figures = feature.screenshots.map((key, index) => {
     if (!screens[key]) throw new Error(`the ${name} page lists screenshot ${key}, which screens.json does not list`);
     const portrait = screens[key].height > screens[key].width ? " portrait" : "";
-    return `<figure class="shot pane${portrait}"><!--screenshot:${key}${index === 0 ? ":eager" : ""}--></figure>`;
+    const shot = `<div class="shot pane${portrait}"><!--screenshot:${key}${index === 0 ? ":eager" : ""}--></div>`;
+    const caption = feature.captions?.[key];
+    return `<figure class="feature-shot">${shot}${caption ? `<figcaption>${escapeHtml(caption)}</figcaption>` : ""}</figure>`;
   });
   const related = Object.entries(features).filter(([key]) => key !== name).map(([, page]) =>
     `<li><a href="../${page.path}">${escapeHtml(page.label)}</a></li>`,
   );
-  return renderPage(html.replace("<!--feature-screenshots-->", () => figures.join("\n      ")), { screens: displayed })
+  const shots = figures.length > 1 ? `<div class="feature-shots">${figures.join("")}</div>` : figures[0];
+  return renderPage(html.replace("<!--feature-screenshots-->", () => shots), { screens: displayed })
     .replace("<!--page-metadata-->", () => pageMetadata(feature))
     .replace("<!--related-features-->", () => related.join("\n          "));
 }
