@@ -843,6 +843,38 @@ class PublisherSignatures(unittest.TestCase):
         self.assertNotIn("installer was invoked", result.stdout)
         self.assertEqual(result.returncode, 1, result.stderr)
 
+    def test_terminal_install_notes_stop_after_the_first_failed_transfer(self):
+        self.drafted(macos=True)
+        path = self.directory / "github/releases/v0.2.5/release.json"
+        linux, macos = json.loads(path.read_text())["body"].split("## macOS\n", 1)
+        for notes, manifest, installer in (
+            (linux, "SHA256SUMS", "install.sh"),
+            (macos, "SHA256SUMS-macos", "install-macos.sh"),
+        ):
+            with self.subTest(installer=installer):
+                work = self.directory / installer
+                downloads = work / "downloads"
+                downloads.mkdir(parents=True)
+                # The first URL (the archive) is absent. Real curl can still
+                # fetch the remaining URLs successfully using local files.
+                (downloads / manifest).write_text("fixture checksums\n")
+                (downloads / installer).write_text("#!/bin/sh\nexit 0\n")
+                snippet = notes.split("```sh\n", 1)[1].split("\n```", 1)[0]
+                _, _, commands = snippet.partition("\n")
+                result = subprocess.run(
+                    ["/bin/sh", "-c", f"base={downloads.as_uri()}\n{commands}"],
+                    cwd=work,
+                    env={"PATH": os.defpath},
+                    text=True,
+                    capture_output=True,
+                    timeout=HANG_GUARD,
+                )
+                self.assertEqual(result.returncode, 37, result.stderr)
+                destination = work / "cagents-0.2.5"
+                self.assertTrue(destination.is_dir())
+                self.assertFalse((destination / manifest).exists(), result.stderr)
+                self.assertFalse((destination / installer).exists(), result.stderr)
+
     def test_macos_terminal_notes_stop_at_the_first_failed_step(self):
         self.drafted(macos=True)
         path = self.directory / "github/releases/v0.2.5/release.json"
