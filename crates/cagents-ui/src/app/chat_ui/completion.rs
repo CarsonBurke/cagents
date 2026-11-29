@@ -53,11 +53,16 @@ impl Token {
         // that is not means the draft changed under it, and there is nothing
         // sensible to complete.
         let before = line.get(..caret.column)?;
-        let start = before
-            .char_indices()
-            .rev()
-            .find(|(_, character)| character.is_whitespace())
-            .map_or(0, |(index, character)| index + character.len_utf8());
+        let mut start = 0;
+        for (index, character) in before.char_indices().rev() {
+            if character.is_whitespace() {
+                start = index + character.len_utf8();
+                break;
+            }
+            if !is_name_character(character) && character != '/' && !sigils.contains(&character) {
+                return None;
+            }
+        }
         let word = &before[start..];
         let sigil = word.chars().next().filter(|sigil| sigils.contains(sigil))?;
         let query = &word[sigil.len_utf8()..];

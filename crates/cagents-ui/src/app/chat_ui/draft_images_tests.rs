@@ -106,6 +106,36 @@ fn deleting_a_reference_removes_its_image_and_undo_brings_both_back() {
 }
 
 #[test]
+fn a_duplicate_reference_on_a_long_line_keeps_its_image_until_the_last_deletion() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, &"key:value,".repeat(22_000), &[image.clone()]);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let reference = token(&image);
+        edit(
+            runtime,
+            text_editor::Edit::Paste(Arc::new(reference.clone())),
+        );
+        let two_occurrences = runtime.composer.text();
+
+        caret_after(runtime, &reference);
+        edit(runtime, text_editor::Edit::Backspace);
+        assert_eq!(runtime.composer.text().matches(&reference).count(), 1);
+        assert_eq!(runtime.attachments, [image.clone()]);
+        caret_after(runtime, &reference);
+        edit(runtime, text_editor::Edit::Backspace);
+        assert!(!runtime.composer.text().contains(&reference));
+        assert!(runtime.attachments.is_empty());
+
+        assert!(runtime.undo_composer(false));
+        assert!(runtime.undo_composer(false));
+        assert_eq!(runtime.composer.text(), two_occurrences);
+        assert_eq!(runtime.attachments, [image]);
+    });
+}
+
+#[test]
 fn removing_a_tile_removes_every_reference_to_it_and_undo_restores_both() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|first| {

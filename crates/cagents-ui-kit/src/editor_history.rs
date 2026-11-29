@@ -76,6 +76,26 @@ impl TextChange {
         }
     }
 
+    /// Drops the unchanged tail of a native replacement, keeping the
+    /// edit's start fixed. This keeps a paste over mostly identical text
+    /// from consuming undo capacity or moving anchors in that tail.
+    pub fn trim_unchanged_suffix(self) -> Option<Self> {
+        if self.removed == self.inserted && self.removed_breaks == self.inserted_breaks {
+            return None;
+        }
+        if self.removed.is_empty() || self.inserted.is_empty() {
+            return Some(self);
+        }
+
+        let start = self.start;
+        let before = Excerpt::from_native_text(self.removed, &self.removed_breaks);
+        let after = Excerpt::from_native_text(self.inserted, &self.inserted_breaks);
+        replacement(&before, &after, 0).map(|mut change| {
+            change.start = start;
+            change
+        })
+    }
+
     fn bytes(&self) -> usize {
         self.removed.capacity()
             + self.inserted.capacity()
@@ -646,6 +666,27 @@ impl Excerpt {
         excerpt.lines.push((start, text.len()));
         excerpt.text = text.to_owned();
         excerpt
+    }
+
+    fn from_native_text(text: String, endings: &[usize]) -> Self {
+        let mut lines = Vec::with_capacity(endings.len() + 1);
+        let mut start = 0;
+        for &end in endings {
+            let ending = &text.as_bytes()[start..end];
+            let length = if ending.ends_with(b"\r\n") || ending.ends_with(b"\n\r") {
+                2
+            } else {
+                1
+            };
+            lines.push((start, end - length));
+            start = end;
+        }
+        lines.push((start, text.len()));
+        Self {
+            first_line: 0,
+            text,
+            lines,
+        }
     }
 
     /// The byte offset of a buffer position inside this excerpt, when the
