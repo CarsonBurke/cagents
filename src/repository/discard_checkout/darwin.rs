@@ -45,7 +45,7 @@ impl DiscardCheckout {
         };
         fs::create_dir(&common).map_err(discard_io)?;
         let snapshot = Snapshot { cancellation };
-        snapshot.file(&self.admin, "HEAD".as_ref(), &admin)?;
+        snapshot.head(&self.admin, &admin)?;
         snapshot.file(&self.admin, "info/sparse-checkout".as_ref(), &admin)?;
         fs::create_dir(common.join("refs")).map_err(discard_io)?;
         fs::create_dir(common.join("objects")).map_err(discard_io)?;
@@ -73,8 +73,8 @@ impl DiscardCheckout {
                 snapshot.copy_file(file, &common.join("info/attributes"))?;
             }
             snapshot.file(&self.common, "packed-refs".as_ref(), &common)?;
-            snapshot.directory(&self.common, "refs", &common)?;
-            snapshot.directory(&self.common, "reftable", &common)?;
+            snapshot.directory(&self.common, "refs", &common, SymlinkPolicy::GitRef)?;
+            snapshot.directory(&self.common, "reftable", &common, SymlinkPolicy::Refuse)?;
             if lfs {
                 self.retain_lfs_objects(&config, &common, &snapshot)?;
             }
@@ -157,7 +157,11 @@ impl DiscardCheckout {
                 Err(error) => return Err(discard_io(error)),
             }
         };
-        snapshot.copy_tree(&directory, &common.join("lfs/objects"))
+        snapshot.copy_tree(
+            &directory,
+            &common.join("lfs/objects"),
+            SymlinkPolicy::Refuse,
+        )
     }
 
     fn named_git(&self, git: CommandSpec) -> CommandSpec {
@@ -300,7 +304,7 @@ impl DiscardCheckout {
                 if lfs {
                     let parent =
                         fs_safety::retained_parent_directory(&alternate).map_err(discard_io)?;
-                    snapshot.directory(&parent, "lfs/objects", &private)?;
+                    snapshot.directory(&parent, "lfs/objects", &private, SymlinkPolicy::Refuse)?;
                 }
                 paths.push(private_objects);
             }
@@ -382,6 +386,12 @@ struct Snapshot<'a> {
     cancellation: &'a CancellationToken,
 }
 
+#[derive(Clone, Copy)]
+enum SymlinkPolicy {
+    GitRef,
+    Refuse,
+}
+
 impl Snapshot<'_> {
     fn check_cancelled(&self) -> Result<(), ValidationError> {
         if self.cancellation.is_cancelled() {
@@ -419,6 +429,38 @@ impl Snapshot<'_> {
             overlap = end.min(HEADER.len() - 1);
             buffer.copy_within(end - overlap..end, 0);
         }
+    }
+
+    fn head(&self, source: &fs_safety::Root, dest: &Path) -> Result<(), ValidationError> {
+        let name = Path::new("HEAD");
+        match fs_safety::metadata_beneath(source, name) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                self.symbolic_ref(source, name, dest)
+            }
+            Ok(_) => self.file(source, name, dest),
+            Err(error) if error.is_not_found() => Ok(()),
+            Err(error) => Err(discard_io(error)),
+        }
+    }
+
+    // Git recognizes a symlink to a qualified ref as a symbolic ref. Capture
+    // the target name as text, using the private ref store to resolve it.
+    fn symbolic_ref(
+        &self,
+        source: &fs_safety::Root,
+        name: &Path,
+        dest: &Path,
+    ) -> Result<(), ValidationError> {
+        self.check_cancelled()?;
+        let target = fs_safety::read_link_beneath(source, name).map_err(discard_io)?;
+        let target = target.as_os_str().as_bytes();
+        if !valid_symbolic_ref_target(target) {
+            return Err(discard_io("invalid Git symbolic ref target"));
+        }
+        let mut file = fs::File::create_new(dest.join(name)).map_err(discard_io)?;
+        file.write_all(b"ref: ").map_err(discard_io)?;
+        file.write_all(target).map_err(discard_io)?;
+        file.write_all(b"\n").map_err(discard_io)
     }
 
     fn file(
@@ -483,16 +525,22 @@ impl Snapshot<'_> {
         source: &fs_safety::Root,
         name: &str,
         dest: &Path,
+        symlinks: SymlinkPolicy,
     ) -> Result<(), ValidationError> {
         let directory = match fs_safety::open_directory_beneath(source, Path::new(name)) {
             Ok(directory) => directory,
             Err(error) if error.is_not_found() => return Ok(()),
             Err(error) => return Err(discard_io(error)),
         };
-        self.copy_tree(&directory, &dest.join(name))
+        self.copy_tree(&directory, &dest.join(name), symlinks)
     }
 
-    fn copy_tree(&self, source: &fs_safety::Root, dest: &Path) -> Result<(), ValidationError> {
+    fn copy_tree(
+        &self,
+        source: &fs_safety::Root,
+        dest: &Path,
+        symlinks: SymlinkPolicy,
+    ) -> Result<(), ValidationError> {
         self.check_cancelled()?;
         fs::create_dir_all(dest).map_err(discard_io)?;
         let names = fs_safety::first_entries_within(source, usize::MAX)
@@ -511,7 +559,10 @@ impl Snapshot<'_> {
                     Err(error) if error.is_not_found() => continue,
                     Err(error) => return Err(discard_io(error)),
                 };
-                self.copy_tree(&child, &dest.join(path))?;
+                self.copy_tree(&child, &dest.join(path), symlinks)?;
+            } else if matches!(symlinks, SymlinkPolicy::GitRef) && metadata.file_type().is_symlink()
+            {
+                self.symbolic_ref(source, path, dest)?;
             } else {
                 self.file(source, path, dest)?;
             }
@@ -556,6 +607,21 @@ impl Snapshot<'_> {
         }
         Ok(())
     }
+}
+
+fn valid_symbolic_ref_target(target: &[u8]) -> bool {
+    // Git accepts ref names as bytes. Match the files backend's qualified
+    // ref name rules without normalizing separators or trimming the target.
+    target.starts_with(b"refs/")
+        && !target.ends_with(b".")
+        && !target.windows(2).any(|pair| matches!(pair, b".." | b"@{"))
+        && !target.iter().any(|byte| {
+            byte.is_ascii_control()
+                || matches!(byte, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
+        && target
+            .split(|byte| *byte == b'/')
+            .all(|part| !part.is_empty() && !part.starts_with(b".") && !part.ends_with(b".lock"))
 }
 
 fn unquote_git_path(path: &[u8]) -> Result<PathBuf, ValidationError> {

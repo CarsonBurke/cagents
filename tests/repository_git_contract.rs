@@ -4889,6 +4889,76 @@ exec /usr/bin/git "$@"
 
 #[cfg(target_os = "macos")]
 #[test]
+fn discard_preserves_symbolic_git_refs() {
+    let Some(fixture) = Fixture::new() else {
+        return;
+    };
+    fixture.write("tracked", b"committed data\n");
+    fixture.git_in_work(&["add", "tracked"]);
+    fixture.commit("base");
+
+    let git_dir = fixture.work().join(".git");
+    let head = git_dir.join("HEAD");
+    let remote_head = git_dir.join("refs/remotes/origin/HEAD");
+    fs::remove_file(&head).unwrap();
+    fs::create_dir_all(remote_head.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("refs/heads/main", &head).unwrap();
+    std::os::unix::fs::symlink("refs/heads/main", &remote_head).unwrap();
+    assert_eq!(
+        fixture.git_in_work(&["symbolic-ref", "HEAD"]),
+        b"refs/heads/main\n"
+    );
+    assert_eq!(
+        fixture.git_in_work(&["symbolic-ref", "refs/remotes/origin/HEAD"]),
+        b"refs/heads/main\n"
+    );
+
+    fixture.write("tracked", b"staged data\n");
+    fixture.git_in_work(&["add", "tracked"]);
+    fixture.write("tracked", b"working edit\n");
+    fixture.write("untracked", b"scratch data\n");
+    let service = fixture.service();
+    for (tracked, untracked, expected) in [
+        (Vec::new(), vec![path("untracked")], path("untracked")),
+        (
+            vec![PathSelection::new(path("tracked"))],
+            Vec::new(),
+            path("tracked"),
+        ),
+    ] {
+        let outcome = service
+            .discard(
+                &DiscardRequest {
+                    worktree: fixture.work(),
+                    tracked,
+                    untracked,
+                    confirmed: true,
+                },
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            MutationOutcome::Applied {
+                paths: vec![expected]
+            }
+        );
+    }
+    assert!(!fixture.work().join("untracked").exists());
+    assert_eq!(
+        fs::read(fixture.work().join("tracked")).unwrap(),
+        b"staged data\n"
+    );
+    for reference in [head, remote_head] {
+        assert_eq!(
+            fs::read_link(reference).unwrap(),
+            Path::new("refs/heads/main")
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn discard_reads_sparse_index_trees_even_after_the_patterns_are_removed() {
     let Some(fixture) = Fixture::new() else {
         return;
