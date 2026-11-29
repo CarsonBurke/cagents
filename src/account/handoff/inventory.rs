@@ -1,7 +1,7 @@
 mod codex;
 
-use super::{Staged, Staging, stage_transcript, verify_existing_transcript};
-use crate::agent::Provider;
+use super::{Staged, Staging, open_directory, stage_transcript, verify_existing_transcript};
+use crate::{agent::Provider, fs_safety::Root};
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fs, io,
@@ -13,7 +13,7 @@ const ENTRY_LIMIT: usize = 262_144;
 
 pub(crate) struct Inventory {
     provider: Provider,
-    home: PathBuf,
+    home: Root,
     transcripts: BTreeMap<(Option<PathBuf>, Uuid), Transcript>,
 }
 
@@ -42,6 +42,7 @@ impl Inventory {
     pub(crate) fn read(provider: Provider, home: &Path) -> Result<Self, String> {
         let home = home.canonicalize().map_err(|error| error.to_string())?;
         crate::secure_file::validate_owned_directory(&home).map_err(|error| error.to_string())?;
+        let home = open_directory(&home).map_err(|error| error.to_string())?;
         let mut inventory = Self {
             provider,
             home,
@@ -74,7 +75,7 @@ impl Inventory {
         files_here: bool,
         budget: &mut usize,
     ) -> Result<(), String> {
-        let path = self.home.join(directory);
+        let path = self.home.path().join(directory);
         crate::secure_file::reject_symlink_components(&path).map_err(|error| error.to_string())?;
         let entries = match fs::read_dir(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -161,14 +162,18 @@ impl Inventory {
         self.transcripts.len()
     }
 
+    pub(crate) fn home(&self) -> &Root {
+        &self.home
+    }
+
     pub(crate) fn stage_to(
         &self,
         target: &Self,
         accept_extension: bool,
     ) -> Result<Vec<Staged>, String> {
         if self.provider != target.provider
-            || self.home.starts_with(&target.home)
-            || target.home.starts_with(&self.home)
+            || self.home.path().starts_with(target.home.path())
+            || target.home.path().starts_with(self.home.path())
         {
             return Err("Choose a distinct account home for the same provider".into());
         }
@@ -181,8 +186,8 @@ impl Inventory {
             .map(|(key, transcript)| {
                 let relative = transcript.path(key.1)?;
                 let target_relative = target.destination(key, relative, accept_extension)?;
-                let source = self.home.join(relative);
-                let destination = target.home.join(target_relative);
+                let source = self.home.path().join(relative);
+                let destination = target.home.path().join(target_relative);
                 let clean = destination
                     .parent()
                     .is_some_and(|parent| cleaned.insert(parent.to_owned()));
@@ -237,17 +242,19 @@ impl Inventory {
     }
 
     fn validate_codex_transfer(&self, target: &Self, accept_extension: bool) -> Result<(), String> {
-        let source_index = codex::index(&self.home)?;
-        let target_index = codex::index(&target.home)?;
+        let source_home = self.home.path();
+        let target_home = target.home.path();
+        let source_index = codex::index(source_home)?;
+        let target_index = codex::index(target_home)?;
         for (key, transcript) in &self.transcripts {
             let id = key.1;
             let relative = transcript.path(id)?;
             let target_relative = target.destination(key, relative, accept_extension)?;
-            codex::check_metadata(&self.home.join(relative), id).map_err(|error| {
+            codex::check_metadata(&source_home.join(relative), id).map_err(|error| {
                 format!("Codex thread {id} cannot be transferred safely. {error}")
             })?;
-            codex::check_pointer(source_index.as_ref(), &self.home, id, relative)?;
-            codex::check_pointer(target_index.as_ref(), &target.home, id, target_relative)?;
+            codex::check_pointer(source_index.as_ref(), source_home, id, relative)?;
+            codex::check_pointer(target_index.as_ref(), target_home, id, target_relative)?;
         }
         Ok(())
     }
@@ -263,8 +270,8 @@ impl Inventory {
         // Codex started outside cagents can archive, compress or revert a
         // thread while copies are being published. Recheck before signing out.
         const CHANGED: &str = "The Codex rollout selection changed during transfer";
-        let source = Self::read(self.provider, &self.home)?;
-        let published = Self::read(target.provider, &target.home)?;
+        let source = Self::read(self.provider, self.home.path())?;
+        let published = Self::read(target.provider, target.home.path())?;
         if source.transcripts != self.transcripts {
             return Err(CHANGED.into());
         }
@@ -348,19 +355,16 @@ mod tests {
 
         let inventory = Inventory::read(Provider::Claude, &source).unwrap();
         assert_eq!(inventory.count(), 1);
-        for copy in inventory
-            .stage_to(&Inventory::read(Provider::Claude, &target).unwrap(), false)
-            .unwrap()
-        {
-            copy.commit().unwrap();
+        let destination = Inventory::read(Provider::Claude, &target).unwrap();
+        for copy in inventory.stage_to(&destination, false).unwrap() {
+            copy.commit(destination.home()).unwrap();
         }
-        let identical = inventory
-            .stage_to(&Inventory::read(Provider::Claude, &target).unwrap(), false)
-            .unwrap();
+        let destination = Inventory::read(Provider::Claude, &target).unwrap();
+        let identical = inventory.stage_to(&destination, false).unwrap();
         assert_eq!(identical.len(), 1);
         assert!(identical[0].temporary.is_none());
         for copy in identical {
-            copy.commit().unwrap();
+            copy.commit(destination.home()).unwrap();
         }
         assert_eq!(fs::read(target.join(&relative)).unwrap(), b"conversation");
         assert_eq!(fs::read(source.join(&relative)).unwrap(), b"conversation");
@@ -455,15 +459,17 @@ mod tests {
         assert_eq!(inventory.count(), 3);
         let collision = target.join(archive).join(active_path.file_name().unwrap());
         fs::write(&collision, b"existing").unwrap();
-        let stage =
-            || inventory.stage_to(&Inventory::read(Provider::Codex, &target).unwrap(), false);
-        assert!(matches!(stage(), Err(error) if error.contains("different path")));
+        let destination = Inventory::read(Provider::Codex, &target).unwrap();
+        assert!(
+            matches!(inventory.stage_to(&destination, false), Err(error) if error.contains("different path"))
+        );
         assert!(!target.join(&archived_path).exists());
         assert_eq!(fs::read(&collision).unwrap(), b"existing");
         fs::remove_file(&collision).unwrap();
 
-        for copy in stage().unwrap() {
-            copy.commit().unwrap();
+        let destination = Inventory::read(Provider::Codex, &target).unwrap();
+        for copy in inventory.stage_to(&destination, false).unwrap() {
+            copy.commit(destination.home()).unwrap();
         }
         inventory
             .verify_published(&Inventory::read(Provider::Codex, &target).unwrap(), false)
@@ -480,9 +486,10 @@ mod tests {
         assert!(!target.join(&active_plain).exists());
         assert!(!target.join("state_5.sqlite").exists());
 
-        for retry in stage().unwrap() {
+        let destination = Inventory::read(Provider::Codex, &target).unwrap();
+        for retry in inventory.stage_to(&destination, false).unwrap() {
             assert!(retry.temporary.is_none());
-            retry.commit().unwrap();
+            retry.commit(destination.home()).unwrap();
         }
 
         fs::write(target.join(&active_plain), b"new shadow").unwrap();
@@ -522,7 +529,9 @@ mod tests {
             fs::write(target.join(&active_path), &recompressed).unwrap();
             fs::remove_file(target.join(&active_plain)).unwrap();
             assert!(matches!(
-                staged.into_iter().try_for_each(Staged::commit),
+                staged
+                    .into_iter()
+                    .try_for_each(|transcript| transcript.commit(destination.home())),
                 Err(error) if error.contains("changed before it could be verified")
             ));
             assert!(!target.join(&active_plain).exists());
