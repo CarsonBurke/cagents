@@ -92,7 +92,7 @@ pub enum Content {
 /// Hexadecimal digits of a [`cursor`]: unlike a prefix of the provider's
 /// IDs, which share long stems such as `msg_011Ch5`, they tell apart the
 /// entries of any conversation a person could page through.
-const CURSOR_DIGITS: usize = 10;
+pub(crate) const CURSOR_DIGITS: usize = 10;
 
 /// A short, stable name for the entry `id`, accepted as `before` like the ID
 /// itself: the first [`CURSOR_DIGITS`] hexadecimal digits of its SHA-256.
@@ -100,7 +100,7 @@ pub fn cursor(id: &str) -> String {
     cursor_digits(id).into_iter().map(char::from).collect()
 }
 
-fn cursor_digits(id: &str) -> [u8; CURSOR_DIGITS] {
+pub(crate) fn cursor_digits(id: &str) -> [u8; CURSOR_DIGITS] {
     use sha2::{Digest, Sha256};
     const HEX: &[u8; 16] = b"0123456789abcdef";
 

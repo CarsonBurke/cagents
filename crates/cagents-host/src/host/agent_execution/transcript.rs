@@ -16,7 +16,7 @@ use crate::{
     },
     chat::{
         self, Item, ItemContent, Launch,
-        protocol::codex::rollout::{Batch, Rollout},
+        protocol::codex::rollout::{Batch, CursorHints, IdHint, Rollout},
     },
     model::TerminalId,
 };
@@ -112,6 +112,9 @@ fn page(
                 history.earlier()?
             };
             for item in items.iter().rev() {
+                if builder.found_cursor() {
+                    history.account_for_skipped(&item.id, &mut seen)?;
+                }
                 // The newest occurrence of each provider ID wins.
                 if !seen.insert(item.id.clone()) {
                     continue;
@@ -355,7 +358,7 @@ impl Source {
         }
         let rollout = Rollout::open(&self.path()?)?;
         let at = modified(rollout.metadata());
-        match rollouts.open(rollout) {
+        match rollouts.open(rollout, query.before.as_deref()) {
             Ok(mut history) => {
                 let result = page(&mut *history, query, &recognize);
                 if history.still_current() {
@@ -412,6 +415,8 @@ impl Snapshot {
             Self::Whole(items) => Box::new(Whole(items.clone())),
             Self::Indexed(index) => Box::new(Codex {
                 remaining: index.batches.len(),
+                skipped: Vec::new(),
+                cursor_hints: None,
                 index: index.clone(),
                 rollout,
                 revision,
@@ -422,6 +427,33 @@ impl Snapshot {
 
 struct Index {
     batches: Vec<Batch>,
+    indexed_ids: bool,
+    replayed: Arc<Replayed>,
+}
+
+impl Index {
+    fn needs_id_index(&self, before: &str) -> bool {
+        !self.indexed_ids
+            && !self.replayed.recent.iter().any(|slot| {
+                let items = slot.lock().unwrap_or_else(|p| p.into_inner());
+                items
+                    .as_ref()
+                    .is_some_and(|items| items.iter().any(|item| matches_cursor(before, &item.id)))
+            })
+            && !self
+                .replayed
+                .visited
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .ids
+                .values()
+                .flat_map(|ids| ids.iter())
+                .any(|id| matches_cursor(before, id))
+    }
+}
+
+#[derive(Default)]
+struct Replayed {
     /// Recent payloads have a separate bound from the size of the file.
     recent: [BatchCache; 2],
     /// Earlier batches already visited for a cursor need only their IDs
@@ -455,7 +487,7 @@ impl Visited {
 }
 
 impl Rollouts {
-    fn open(&self, rollout: Rollout) -> std::io::Result<Box<dyn History>> {
+    fn open(&self, rollout: Rollout, before: Option<&str>) -> std::io::Result<Box<dyn History>> {
         const MAX_ENTRIES: usize = 4;
 
         let Some(revision) =
@@ -480,9 +512,15 @@ impl Rollouts {
             entry
         };
         let mut cached = entry.snapshot.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(snapshot) = cached.as_ref() {
-            return Ok(snapshot.history(rollout, revision));
-        }
+        let replayed = match cached.as_ref() {
+            // The latest page only needs turn bounds. Keep that cheaper
+            // index for adjacent pages whose cursor is still in cache.
+            Some(Snapshot::Indexed(index)) if before.is_some_and(|id| index.needs_id_index(id)) => {
+                index.replayed.clone()
+            }
+            Some(snapshot) => return Ok(snapshot.history(rollout, revision)),
+            None => Arc::default(),
+        };
         if revision.len <= BATCH_BYTES {
             let (items, closing) = rollout.read();
             let items = Arc::new(items);
@@ -491,10 +529,11 @@ impl Rollouts {
             }
             return Ok(Box::new(Whole(items)));
         }
+        let indexed_ids = before.is_some();
         let snapshot = Snapshot::Indexed(Arc::new(Index {
-            batches: rollout.batches(BATCH_BYTES)?,
-            recent: Default::default(),
-            visited: Default::default(),
+            batches: rollout.batches(BATCH_BYTES, indexed_ids)?,
+            indexed_ids,
+            replayed,
         }));
         let history = snapshot.history(rollout, revision);
         if !history.still_current() {
@@ -513,36 +552,32 @@ struct Codex {
     revision: FileRevision,
     index: Arc<Index>,
     remaining: usize,
+    cursor_hints: Option<CursorHints>,
+    // Batches skipped on a candidate index alone still need to be
+    // consulted if an older item could share one of their IDs.
+    skipped: Vec<usize>,
 }
 
 impl Codex {
     fn remember(&self, index: usize, items: &[Item]) {
         self.index
+            .replayed
             .visited
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remember(index, items);
     }
-}
 
-impl History for Codex {
-    fn newest(&mut self) -> Result<HistoryPage, String> {
-        self.earlier()
-    }
-
-    fn earlier(&mut self) -> Result<HistoryPage, String> {
-        let Some(index) = self.remaining.checked_sub(1) else {
-            return Ok(HistoryPage::default());
-        };
-        let batch = self.index.batches[index];
+    fn load(&self, index: usize) -> Result<Items, String> {
+        let batch = &self.index.batches[index];
         let replay = || {
             self.rollout
                 .replay(batch)
                 .map(Arc::new)
                 .map_err(|err| err.to_string())
         };
-        let distance = self.index.batches.len() - self.remaining;
-        let items = if let Some(slot) = self.index.recent.get(distance) {
+        let distance = self.index.batches.len() - 1 - index;
+        let items = if let Some(slot) = self.index.replayed.recent.get(distance) {
             let mut slot = slot.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(items) = slot.as_ref() {
                 items.clone()
@@ -564,21 +599,83 @@ impl History for Codex {
             }
             items
         };
+        Ok(items)
+    }
+}
+
+impl History for Codex {
+    fn newest(&mut self) -> Result<HistoryPage, String> {
+        self.earlier()
+    }
+
+    fn earlier(&mut self) -> Result<HistoryPage, String> {
+        let Some(index) = self.remaining.checked_sub(1) else {
+            return Ok(HistoryPage::default());
+        };
+        let items = self.load(index)?;
         self.remaining = index;
         Ok((items, index != 0))
     }
 
     fn skip_before(&mut self, before: &str, seen: &mut HashSet<String>) -> Option<bool> {
         let index = self.remaining.checked_sub(1)?;
-        let visited = self.index.visited.lock().unwrap_or_else(|p| p.into_inner());
-        let ids = visited.ids.get(&index)?;
-        if ids.iter().any(|id| matches_cursor(before, id)) {
-            return None;
+        let visited = self
+            .index
+            .replayed
+            .visited
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(ids) = visited.ids.get(&index) {
+            if ids.iter().any(|id| matches_cursor(before, id)) {
+                return None;
+            }
+            seen.extend(ids.iter().cloned());
+        } else {
+            if !self.index.indexed_ids {
+                return None;
+            }
+            let hints = *self
+                .cursor_hints
+                .get_or_insert_with(|| CursorHints::new(before));
+            if self.index.batches[index].may_match_cursor(hints) {
+                return None;
+            }
+            self.skipped.push(index);
         }
-        // Preserve deduplication against items in the skipped newer batch.
-        seen.extend(ids.iter().cloned());
         self.remaining = index;
         Some(index != 0)
+    }
+
+    fn account_for_skipped(&mut self, id: &str, seen: &mut HashSet<String>) -> Result<(), String> {
+        if self.skipped.is_empty() || seen.contains(id) {
+            return Ok(());
+        }
+        let hint = IdHint::new(id);
+        while let Some(slot) = self
+            .skipped
+            .iter()
+            .position(|&index| self.index.batches[index].may_have_id(hint))
+        {
+            // Confirm suspected duplicates with the normal projection.
+            // Matching a hint alone could hide a real entry.
+            let index = self.skipped.swap_remove(slot);
+            let visited = self
+                .index
+                .replayed
+                .visited
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(ids) = visited.ids.get(&index) {
+                seen.extend(ids.iter().cloned());
+            } else {
+                drop(visited);
+                seen.extend(self.load(index)?.iter().map(|item| item.id.clone()));
+            }
+            if seen.contains(id) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn still_current(&self) -> bool {
@@ -625,6 +722,14 @@ trait History {
 
     fn skip_before(&mut self, _before: &str, _seen: &mut HashSet<String>) -> Option<bool> {
         None
+    }
+
+    fn account_for_skipped(
+        &mut self,
+        _id: &str,
+        _seen: &mut HashSet<String>,
+    ) -> Result<(), String> {
+        Ok(())
     }
 
     fn still_current(&self) -> bool {
@@ -744,7 +849,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_batched_pages_match_whole_history_and_warm_cursor_lookup() {
+    fn codex_batched_pages_match_whole_history_for_cold_and_warm_cursors() {
         use crate::agent_execution::transcript::cursor;
         use std::io::Write as _;
 
@@ -755,24 +860,31 @@ mod tests {
         for turn in 0..24 {
             file.write_all(TURN.as_bytes()).unwrap();
             // The newer copy of this ID excludes the old one even when its
-            // batch is skipped during a warm lookup.
-            let id = if turn == 3 || turn == 12 {
-                "duplicate".into()
-            } else {
-                format!("turn-{turn}")
+            // batch is skipped. An unprojected newer ID must leave the
+            // older entry visible.
+            let (id, text) = match turn {
+                2 => ("hidden-duplicate".into(), format!("{turn} {payload}")),
+                3 | 12 => ("duplicate".into(), format!("{turn} {payload}")),
+                4 => (String::new(), format!("{turn} {payload}")),
+                16 => ("hidden-duplicate".into(), String::new()),
+                // This exact ID also names turn 5 as a short cursor.
+                18 => (cursor("turn-5"), format!("{turn} {payload}")),
+                _ => (format!("turn-{turn}"), format!("{turn} {payload}")),
             };
-            file.write_all(saved_message(&id, &format!("{turn} {payload}")).as_bytes())
+            file.write_all(saved_message(&id, &text).as_bytes())
                 .unwrap();
         }
         drop(file);
-        let rollouts = Rollouts::default();
         let whole = Arc::new(Rollout::open(&path).unwrap().read().0);
         for before in [
             None,
-            Some(cursor("turn-4")),
-            Some("turn-4".into()),
+            Some(cursor("line-9")),
+            Some("line-9".into()),
+            Some("turn-5".into()),
+            Some(cursor("turn-5")),
             Some("missing".into()),
         ] {
+            let rollouts = Rollouts::default();
             let query = query(before);
             let expected = page(&mut Whole(whole.clone()), &query, |_| None);
             let actual = || {
@@ -783,6 +895,103 @@ mod tests {
             assert_eq!(actual(), expected);
             assert_eq!(actual(), expected);
         }
+    }
+
+    #[test]
+    fn codex_cold_cursor_leaves_unrelated_newer_batches_unread() {
+        use std::{fs, io::Write as _};
+
+        let root = tempfile::tempdir().unwrap();
+        let (source, path) = codex_source(root.path());
+        let mut file = fs::File::create(path).unwrap();
+        let padding = "x".repeat(BATCH_BYTES as usize / 2);
+        for turn in 0..8 {
+            let id = if turn == 1 || turn == 5 {
+                "duplicate".into()
+            } else {
+                format!("turn-{turn}")
+            };
+            write!(
+                file,
+                "{TURN}{}{}",
+                saved_message("padding", &padding),
+                saved_message(&id, &padding)
+            )
+            .unwrap();
+        }
+        drop(file);
+
+        let rollouts = Rollouts::default();
+        let (_, (entries, _)) = source
+            .page(&rollouts, &query(Some("turn-2".into())), |_| None)
+            .unwrap();
+        assert!(entries.iter().all(|entry| entry.id != "duplicate"));
+        let cache = rollouts.0.lock().unwrap();
+        let snapshot = cache[0].snapshot.lock().unwrap();
+        let Some(Snapshot::Indexed(index)) = snapshot.as_ref() else {
+            panic!("expected batched history");
+        };
+        assert_eq!(index.batches.len(), 8);
+        // The newest batch is needed to settle the repeated padding ID.
+        // Neither its neighbor nor other intervening batches contain IDs
+        // that can affect this page.
+        assert!(index.replayed.recent[0].lock().unwrap().is_some());
+        assert!(index.replayed.recent[1].lock().unwrap().is_none());
+        let visited = index.replayed.visited.lock().unwrap();
+        assert_eq!(visited.ids.len(), 4);
+        for batch in [0, 1, 2, 5] {
+            assert!(visited.ids.contains_key(&batch), "batch {batch}");
+        }
+    }
+
+    #[test]
+    fn codex_reuses_turn_index_until_a_cursor_needs_older_batches() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let (source, path) = codex_source(root.path());
+        let padding = "x".repeat(BATCH_BYTES as usize / 2);
+        let records: String = (0..9)
+            .map(|turn| {
+                let reply = saved_message(&format!("reply-{turn}"), &padding);
+                format!("{TURN}{reply}{reply}")
+            })
+            .collect();
+        fs::write(&path, &records).unwrap();
+        let rollouts = Rollouts::default();
+        let read = |before: Option<&str>| {
+            source
+                .page(&rollouts, &query(before.map(str::to_owned)), |_| None)
+                .map(|(_, page)| page)
+        };
+        let index = || {
+            let cache = rollouts.0.lock().unwrap();
+            let snapshot = cache[0].snapshot.lock().unwrap();
+            let Some(Snapshot::Indexed(index)) = snapshot.as_ref() else {
+                panic!("expected batched history");
+            };
+            index.clone()
+        };
+        let earlier = read(None).unwrap().1.unwrap();
+        let turns = index();
+        assert_eq!(earlier, "reply-6");
+        read(Some("reply-8")).unwrap();
+        assert!(Arc::ptr_eq(&turns, &index()));
+        read(Some(&earlier)).unwrap();
+        assert!(Arc::ptr_eq(&turns, &index()));
+        let expected = read(Some("reply-1")).unwrap();
+        let indexed = index();
+        assert!(indexed.indexed_ids);
+        assert!(Arc::ptr_eq(&turns.replayed, &indexed.replayed));
+
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, records.replace("reply-1", "updated")).unwrap();
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(read(Some("updated")).unwrap(), expected);
+        assert!(read(Some("reply-1")).is_err());
     }
 
     #[test]
@@ -882,7 +1091,7 @@ mod tests {
         let rollouts = Rollouts::default();
         let read = || {
             rollouts
-                .open(Rollout::open(&path).unwrap())
+                .open(Rollout::open(&path).unwrap(), None)
                 .unwrap()
                 .newest()
                 .unwrap()
@@ -897,7 +1106,7 @@ mod tests {
         let rollout = Rollout::open(&source.path().unwrap()).unwrap();
         (
             modified(rollout.metadata()),
-            rollouts.open(rollout).unwrap(),
+            rollouts.open(rollout, None).unwrap(),
         )
     }
 
@@ -1148,7 +1357,7 @@ mod tests {
         let rollouts = Rollouts::default();
         let read = || {
             rollouts
-                .open(Rollout::open(&path).unwrap())
+                .open(Rollout::open(&path).unwrap(), None)
                 .unwrap()
                 .newest()
                 .unwrap()

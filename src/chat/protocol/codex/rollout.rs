@@ -12,6 +12,7 @@
 //! thread replays its parent's turns with their raw calls alone.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs::{File, Metadata},
     io::{BufRead, BufReader, Read},
@@ -19,8 +20,10 @@ use std::{
     path::Path,
 };
 
+use serde::Deserialize;
 use serde_json::Value;
 
+use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits};
 use crate::chat::{
     ChangeKind, CommandAction, DeliveryKind, FileChange, Item, ItemContent, Phase, Role, ToolStatus,
 };
@@ -90,56 +93,67 @@ impl Rollout {
         (items, finished)
     }
 
-    /// Index batches of whole turns without decoding their contents. The
-    /// opening stretch can be replayed history without any turn markers.
-    pub fn batches(&self, target_bytes: u64) -> std::io::Result<Vec<Batch>> {
+    /// Index whole turns, optionally recording the IDs each batch could emit.
+    /// The opening stretch can be replayed history without any turn markers.
+    pub fn batches(&self, target_bytes: u64, index_ids: bool) -> std::io::Result<Vec<Batch>> {
+        const TURN_MARKER_BYTES: u64 = 4096;
+        let record_bytes = if index_ids {
+            256 * 1024
+        } else {
+            TURN_MARKER_BYTES
+        };
         let mut reader = BufReader::with_capacity(64 * 1024, self.span(0, self.metadata.len()));
         let mut batches = Vec::new();
-        let mut start = Position::default();
+        let mut start = Boundary::default();
         let mut turn = start;
         let mut next = start;
+        let mut hints = index_ids.then(Vec::new);
         let mut head = Vec::new();
-        while next.byte < self.metadata.len() {
+        while next.position.byte < self.metadata.len() {
             head.clear();
-            // Long records can be skipped in the reader without making a
-            // copy of their payload. Missing an unusually large turn marker
-            // only makes the enclosing batch larger.
-            let prefix = (&mut reader).take(4096).read_until(b'\n', &mut head)? as u64;
+            let prefix = (&mut reader)
+                .take(record_bytes)
+                .read_until(b'\n', &mut head)? as u64;
             if prefix == 0 {
                 return Err(short_read());
             }
-            let rest = if head.ends_with(b"\n") || prefix < 4096 {
+            let rest = if head.ends_with(b"\n") || prefix < record_bytes {
                 0
             } else {
                 reader.skip_until(b'\n')? as u64
             };
-            if rest == 0 && starts_turn(&head) {
-                if next.byte - start.byte > target_bytes && start != turn {
-                    batches.push(Batch { start, end: turn });
+            // Use the same boundaries with or without ID hints so the
+            // daemon can reuse replayed batches when it upgrades the index.
+            if rest == 0 && prefix <= TURN_MARKER_BYTES && starts_turn(&head) {
+                if next.position.byte - start.position.byte > target_bytes && start != turn {
+                    batches.push(Batch::new(start, turn, hints.as_deref()));
                     start = turn;
                 }
-                if next.byte - start.byte >= target_bytes {
-                    batches.push(Batch { start, end: next });
+                if next.position.byte - start.position.byte >= target_bytes {
+                    batches.push(Batch::new(start, next, hints.as_deref()));
                     start = next;
                 }
                 turn = next;
             }
-            next.byte += prefix + rest;
-            next.line += 1;
+            if let Some(hints) = hints.as_mut() {
+                next.record((rest == 0).then_some(head.as_slice()), hints);
+            }
+            next.position.byte += prefix + rest;
+            next.position.line += 1;
         }
         if next != start {
             // The last turn can itself push the last group over budget.
-            if next.byte - start.byte > target_bytes && start != turn {
-                batches.push(Batch { start, end: turn });
+            if next.position.byte - start.position.byte > target_bytes && start != turn {
+                batches.push(Batch::new(start, turn, hints.as_deref()));
                 start = turn;
             }
-            batches.push(Batch { start, end: next });
+            batches.push(Batch::new(start, next, hints.as_deref()));
         }
         Ok(batches)
     }
 
     /// The descriptor and the batch table must have the same revision.
-    pub fn replay(&self, batch: Batch) -> std::io::Result<Vec<Item>> {
+    pub fn replay(&self, batch: &Batch) -> std::io::Result<Vec<Item>> {
         let mut reader = self.span(batch.start.byte, batch.bytes());
         let items = parse_from(&mut reader, batch.start.line);
         if reader.limit() != 0 {
@@ -182,16 +196,130 @@ struct Position {
 }
 
 /// A range beginning at the file's start or a confirmed turn boundary.
-#[derive(Clone, Copy)]
 pub struct Batch {
     start: Position,
     end: Position,
+    hints: Option<Box<[IdHint]>>,
 }
 
 impl Batch {
-    pub fn bytes(self) -> u64 {
+    fn new(start: Boundary, end: Boundary, hints: Option<&[IdHint]>) -> Self {
+        let hints = hints
+            .filter(|_| start.unindexed == end.unindexed)
+            .map(|hints| {
+                let mut hints = hints[start.hints..end.hints].to_vec();
+                hints.sort_unstable();
+                hints.dedup();
+                hints.into_boxed_slice()
+            });
+        Self {
+            start: start.position,
+            end: end.position,
+            hints,
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
         self.end.byte - self.start.byte
     }
+
+    pub fn may_have_id(&self, hint: IdHint) -> bool {
+        self.hints
+            .as_ref()
+            .is_none_or(|hints| hints.binary_search(&hint).is_ok())
+    }
+
+    pub fn may_match_cursor(&self, hints: CursorHints) -> bool {
+        self.may_have_id(hints.exact) || hints.short.is_some_and(|hint| self.may_have_id(hint))
+    }
+}
+
+/// A cursor can name an exact ID or the digest of an ID.
+#[derive(Clone, Copy)]
+pub struct CursorHints {
+    exact: IdHint,
+    short: Option<IdHint>,
+}
+
+impl CursorHints {
+    pub fn new(before: &str) -> Self {
+        Self {
+            exact: IdHint::new(before),
+            short: before.as_bytes().try_into().ok().map(IdHint),
+        }
+    }
+}
+
+/// The short wire cursor also serves as a membership hint for an exact ID.
+/// Replay confirms both matches, including collisions and hidden records.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IdHint([u8; CURSOR_DIGITS]);
+
+impl IdHint {
+    pub fn new(id: &str) -> Self {
+        Self(cursor_digits(id))
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Boundary {
+    position: Position,
+    hints: usize,
+    unindexed: usize,
+}
+
+impl Boundary {
+    fn record(&mut self, bytes: Option<&[u8]>, hints: &mut Vec<IdHint>) {
+        const MAX_HINTS: usize = 64 * 1024;
+        let Some(record) = bytes
+            .filter(|_| hints.len() < MAX_HINTS)
+            .and_then(|bytes| serde_json::from_slice::<IdentityRecord<'_>>(bytes).ok())
+        else {
+            // This batch must be replayed if any record could not be
+            // indexed, including oversized records or unusual JSON shapes.
+            self.unindexed += 1;
+            return;
+        };
+        let payload = record.payload.unwrap_or_default();
+        let explicit = match RecordKind::of(Some(&record.kind), Some(&payload.kind)) {
+            RecordKind::Message | RecordKind::AgentMessage => payload.id,
+            RecordKind::Item => payload.item.and_then(|item| item.id),
+            RecordKind::RawCall
+            | RecordKind::Aborted
+            | RecordKind::Error
+            | RecordKind::Compacted => None,
+            RecordKind::TurnStart | RecordKind::RawOutput | RecordKind::Other => return,
+        };
+        let hint = match explicit.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => IdHint::new(id),
+            None => IdHint::new(&line_id(self.position.line)),
+        };
+        hints.push(hint);
+        self.hints = hints.len();
+    }
+}
+
+// Serde skips content, arguments and output while reading only the fields
+// that can supply an ID. Unfamiliar shapes leave the batch unindexed.
+#[derive(Deserialize)]
+struct IdentityRecord<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    payload: Option<IdentityPayload<'a>>,
+}
+
+#[derive(Default, Deserialize)]
+struct IdentityPayload<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: Cow<'a, str>,
+    id: Option<String>,
+    item: Option<IdentityItem>,
+}
+
+#[derive(Deserialize)]
+struct IdentityItem {
+    id: Option<String>,
 }
 
 fn starts_turn(line: &[u8]) -> bool {
@@ -208,6 +336,42 @@ fn short_read() -> std::io::Error {
         std::io::ErrorKind::UnexpectedEof,
         "The Codex rollout changed during a read",
     )
+}
+
+enum RecordKind {
+    Message,
+    AgentMessage,
+    TurnStart,
+    RawCall,
+    RawOutput,
+    Item,
+    Aborted,
+    Error,
+    Compacted,
+    Other,
+}
+
+impl RecordKind {
+    fn of(kind: Option<&str>, payload: Option<&str>) -> Self {
+        match (kind, payload) {
+            (Some("response_item"), Some("message")) => Self::Message,
+            (Some("response_item"), Some("agent_message")) => Self::AgentMessage,
+            (Some("event_msg"), Some("task_started")) => Self::TurnStart,
+            (Some("response_item"), Some("function_call" | "custom_tool_call")) => Self::RawCall,
+            (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
+                Self::RawOutput
+            }
+            (Some("event_msg"), Some("item_completed")) => Self::Item,
+            (Some("event_msg"), Some("turn_aborted")) => Self::Aborted,
+            (Some("event_msg"), Some("error")) => Self::Error,
+            (Some("compacted"), _) => Self::Compacted,
+            _ => Self::Other,
+        }
+    }
+}
+
+fn line_id(line: usize) -> String {
+    format!("line-{line}")
 }
 
 fn open(path: &Path) -> Result<(File, Metadata), String> {
@@ -330,7 +494,7 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                 .and_then(|time| u64::try_from(time.as_millisecond()).ok())
         };
         let payload = &record["payload"];
-        let line_id = || format!("line-{line}");
+        let line_id = || line_id(line);
         let item = |id: String, (role, content): (Role, ItemContent)| Item {
             id,
             role,
@@ -338,8 +502,8 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
             started_at: None,
             at: at(),
         };
-        match (record["type"].as_str(), payload["type"].as_str()) {
-            (Some("response_item"), Some("message")) => {
+        match RecordKind::of(record["type"].as_str(), payload["type"].as_str()) {
+            RecordKind::Message => {
                 if let Some(entry) = message(payload) {
                     let id = payload["id"]
                         .as_str()
@@ -348,7 +512,7 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                     items.push(item(id, entry));
                 }
             }
-            (Some("response_item"), Some("agent_message")) => {
+            RecordKind::AgentMessage => {
                 if let Some(entry) = agent_message(payload) {
                     let id = payload["id"]
                         .as_str()
@@ -357,8 +521,8 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                     items.push(item(id, entry));
                 }
             }
-            (Some("event_msg"), Some("task_started")) => turn.finish(&mut raw_tools),
-            (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
+            RecordKind::TurnStart => turn.finish(&mut raw_tools),
+            RecordKind::RawCall => {
                 let call = (
                     Role::Assistant,
                     ItemContent::Tool {
@@ -383,10 +547,8 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                     opaque_exec: payload["type"] == "custom_tool_call" && payload["name"] == "exec",
                 });
             }
-            (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
-                turn.output(payload)
-            }
-            (Some("event_msg"), Some("item_completed")) => {
+            RecordKind::RawOutput => turn.output(payload),
+            RecordKind::Item => {
                 turn.record(&payload["item"]);
                 if let Some(entry) = turn_item(&payload["item"]) {
                     let id = payload["item"]["id"]
@@ -398,15 +560,13 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
             }
             // The person stopped the turn: the same quiet marker a live stop
             // leaves. Any other reason is news, and names itself.
-            (Some("event_msg"), Some("turn_aborted"))
-                if payload["reason"].as_str() == Some("interrupted") =>
-            {
+            RecordKind::Aborted if payload["reason"].as_str() == Some("interrupted") => {
                 items.push(Item {
                     at: at(),
                     ..crate::chat::stopped_notice(line_id())
                 })
             }
-            (Some("event_msg"), Some("turn_aborted")) => items.push(item(
+            RecordKind::Aborted => items.push(item(
                 line_id(),
                 (
                     Role::System,
@@ -416,7 +576,7 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                     ),
                 ),
             )),
-            (Some("event_msg"), Some("error")) => items.push(item(
+            RecordKind::Error => items.push(item(
                 line_id(),
                 (
                     Role::System,
@@ -427,7 +587,7 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                 ),
             )),
             // Modern summaries are encrypted for the model; older ones are text.
-            (Some("compacted"), _) => items.push(item(
+            RecordKind::Compacted => items.push(item(
                 line_id(),
                 (
                     Role::System,
@@ -437,7 +597,7 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                     ),
                 ),
             )),
-            _ => {}
+            RecordKind::Other => {}
         }
     }
     turn.finish(&mut raw_tools);
@@ -887,11 +1047,20 @@ mod tests {
         let records = format!("\n{{broken\n{records}\n{{\"type\":");
         std::fs::write(&path, &records).unwrap();
         let rollout = Rollout::open(&path).unwrap();
-        let batches = rollout.batches(128).unwrap();
+        let batches = rollout.batches(128, true).unwrap();
         assert_eq!(batches.len(), 3);
         let indexed = batches
-            .into_iter()
-            .flat_map(|batch| rollout.replay(batch).unwrap())
+            .iter()
+            .flat_map(|batch| {
+                let items = rollout.replay(batch).unwrap();
+                for item in &items {
+                    assert!(batch.may_match_cursor(CursorHints::new(&item.id)));
+                    assert!(batch.may_match_cursor(CursorHints::new(
+                        &crate::agent_execution::transcript::cursor(&item.id)
+                    )));
+                }
+                items
+            })
             .collect::<Vec<_>>();
         assert_eq!(indexed, rollout.read().0);
         assert_eq!(
@@ -904,6 +1073,33 @@ mod tests {
         assert!(
             matches!(&indexed[2].content, ItemContent::Tool {output, ..} if output == "last result")
         );
+    }
+
+    #[test]
+    fn id_hints_cover_escaped_and_unindexable_records() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        let turn = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let escaped = r#"{"type":"response_item","payload":{"type":"mess\u0061ge","\u0069d":"esca\u0070ed","role":"assistant","content":"text"}}"#;
+        // The full JSON decoder accepts a repeated key and keeps its last
+        // value. The lightweight decoder rejects it and defers to replay.
+        let duplicate_key = r#"{"type":"response_item","payload":{"type":"message","id":"first","id":"last","role":"assistant","content":"text"}}"#;
+        let large = message("assistant", &"x".repeat(256 * 1024));
+        std::fs::write(
+            &path,
+            format!("{turn}\n{escaped}\n{turn}\n{duplicate_key}\n{turn}\n{large}"),
+        )
+        .unwrap();
+
+        let rollout = Rollout::open(&path).unwrap();
+        let batches = rollout.batches(1, true).unwrap();
+        assert_eq!(batches.len(), 3);
+        assert!(batches[0].may_match_cursor(CursorHints::new("escaped")));
+        assert!(!batches[0].may_match_cursor(CursorHints::new("unrelated")));
+        for (batch, id) in [(&batches[1], "last"), (&batches[2], "line-5")] {
+            assert!(batch.hints.is_none());
+            assert_eq!(rollout.replay(batch).unwrap()[0].id, id);
+        }
     }
 
     fn lines(records: &[Value]) -> String {
