@@ -1664,9 +1664,14 @@ print(json.dumps({"type": "ready"}), flush=True)
 for line in sys.stdin:
     request = json.loads(line)
     command = request["type"]
-    if command not in ("negotiate_protocol", "get_state", "get_available_models", "get_available_commands", "get_session_stats", "get_messages_page", "get_subagents", "set_subagent_subscription"):
+    if command == "branch":
+        assert request["entryId"] == "fixture-entry"
+        identity = "87654321-1234-4234-8234-123456789abc"
+        data = {"text": "Selected prompt"}
+    elif command in ("negotiate_protocol", "get_state", "get_available_models", "get_available_commands", "get_session_stats", "get_messages_page", "get_subagents", "set_subagent_subscription"):
+        data = {"sessionId": os.environ.get("REPORTED_SESSION", identity), "messages": []}
+    else:
         sys.exit(7)
-    data = {"sessionId": os.environ.get("REPORTED_SESSION", identity), "messages": []}
     print(json.dumps({"type": "response", "id": request["id"], "command": command, "success": True, "data": data}), flush=True)
 "#).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2653,6 +2658,91 @@ fn native_upgrade_restores_exact_provider_session_and_only_resolves_proven_sourc
     let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&saved.source.id]
         .handle
         .clone();
+    handle.close().unwrap();
+}
+
+#[test]
+fn a_restored_omp_actor_can_branch_and_upgrade_again() {
+    use crate::upgrade::handoff::{Chat, Checkpoint, RecoveredChat, Store, restored_chat};
+
+    let (directory, host, saved) = upgrade_fixture();
+    let store = Store::open(directory.path()).unwrap();
+    restore_upgrade(&host, &saved).unwrap();
+    let first = resolve_upgrade(&host, &saved.source).unwrap();
+    store
+        .record_recovered(&[RecoveredChat {
+            evidence: saved.clone(),
+            replacement: first.clone(),
+            aliases: Vec::new(),
+        }])
+        .unwrap();
+
+    let handle = host.lock().unwrap().chats[&first.id].handle.clone();
+    handle
+        .command(chat::Command::Branch {
+            id: Some("fixture-entry".into()),
+        })
+        .unwrap();
+    let branch_id = "87654321-1234-4234-8234-123456789abc";
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.confirmed_session_id().as_deref() != Some(branch_id) {
+        assert!(Instant::now() < deadline, "OMP did not confirm the branch");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(resolve_upgrade(&host, &saved.source).is_err());
+    let mut branch = {
+        let state = host.lock().unwrap();
+        let record = &state.chats[&first.id];
+        Chat {
+            source: record.session.clone(),
+            launch: record.current_session().launch,
+            previous_sources: state.upgrade_chats[&first.id].clone(),
+        }
+    };
+    assert_eq!(branch.source, first);
+    assert_eq!(branch.launch.session_id.as_deref(), Some(branch_id));
+    store
+        .preflight_recovered(std::slice::from_mut(&mut branch))
+        .unwrap();
+    assert_eq!(branch.source, first);
+    let proof = first.proof.clone().unwrap();
+    store
+        .save(&Checkpoint::new(
+            proof.clone(),
+            vec![],
+            vec![],
+            vec![branch.clone()],
+        ))
+        .unwrap();
+    handle.close().unwrap();
+
+    let mut next_proof = proof;
+    next_proof.host_incarnation = HostIncarnation::new("branch-successor");
+    let next = Arc::new(crate::host::state::HostLock::new(HostState::new(
+        next_proof.clone(),
+    )));
+    restore_upgrade(&next, &branch).unwrap();
+    let confirmed = restored_chat(&branch.source, &branch.launch).unwrap();
+    let replacement = resolve_upgrade(&next, &confirmed).unwrap();
+    assert_eq!(replacement.launch.session_id.as_deref(), Some(branch_id));
+    assert_eq!(replacement.proof.as_ref(), Some(&next_proof));
+    assert!(resolve_upgrade(&next, &first).is_err());
+    assert!(resolve_upgrade(&next, &saved.source).is_err());
+
+    store
+        .record_recovered(&[RecoveredChat {
+            evidence: branch,
+            replacement: replacement.clone(),
+            aliases: Vec::new(),
+        }])
+        .unwrap();
+    let recovered = store.recovered_chats().unwrap();
+    assert!(recovered.proves(&confirmed, &replacement, &next_proof));
+    assert!(!recovered.proves(&first, &replacement, &next_proof));
+    let mut unrelated = confirmed;
+    unrelated.launch.recipe.working_directory = "/another-project".into();
+    assert!(!recovered.proves(&unrelated, &replacement, &next_proof));
+    let handle = next.lock().unwrap().chats[&first.id].handle.clone();
     handle.close().unwrap();
 }
 

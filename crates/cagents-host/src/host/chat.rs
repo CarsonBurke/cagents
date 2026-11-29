@@ -6760,9 +6760,14 @@ pub(super) fn resolve_upgrade(
         )
     };
     if sources.as_ref().is_some_and(|sources| {
-        sources
-            .iter()
-            .any(|previous| crate::upgrade::handoff::issued_chat_source_matches(previous, source))
+        sources.iter().any(|previous| {
+            previous
+                .launch
+                .session_id
+                .as_ref()
+                .is_none_or(|id| session.launch.session_id.as_ref() == Some(id))
+                && crate::upgrade::handoff::issued_chat_source_matches(previous, source)
+        })
     }) {
         return Ok(session);
     }
@@ -7221,10 +7226,12 @@ pub(super) fn restore_upgrade_with_queue_budget(
     };
     record.subscribers.remove(&0);
     record.observations.remove(&0);
-    let mut sources = saved.previous_sources.clone();
+    let mut recovered = saved.clone();
+    recovered.restrict_recovery_lineage_to_confirmed_thread();
+    let mut sources = recovered.previous_sources;
     sources.push(crate::upgrade::handoff::ChatSource {
-        source: saved.source.clone(),
-        launch: saved.launch.clone(),
+        source: recovered.source,
+        launch: recovered.launch,
     });
     state.upgrade_chats.insert(saved.source.id, sources);
     Ok(())
