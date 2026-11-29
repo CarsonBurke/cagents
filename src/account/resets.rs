@@ -216,7 +216,8 @@ impl UsageReset {
     pub(super) fn update_claude_usage<'a>(
         &mut self,
         observations: impl Iterator<Item = (&'a str, u64, bool)>,
-        other_usage: bool,
+        other_used: &[&str],
+        latest_plausible: u64,
     ) {
         let usage = self.claude_usage.get_or_insert_with(|| {
             let mut usage = ClaudeResetUsage::default();
@@ -232,8 +233,20 @@ impl UsageReset {
             }
             usage
         });
+        let mut previous_release = match &self.unused_limit_hold {
+            Some(UnusedLimitHold::Released {
+                window_key,
+                observed_at,
+            }) if *observed_at <= latest_plausible => {
+                Some((claude::stable_window_key(window_key), *observed_at))
+            }
+            _ => None,
+        };
         let mut release = None;
         for (key, at, used) in observations {
+            if previous_release.is_some_and(|(previous, _)| previous == key) {
+                previous_release = None;
+            }
             usage.observed_at.insert(key.to_owned(), at);
             if let Some(windows) = &mut usage.used_windows {
                 if used {
@@ -247,7 +260,7 @@ impl UsageReset {
             }
         }
         self.usable = usage.used_windows.as_ref().map_or(
-            release.is_some() || (self.usable && other_usage),
+            release.is_some() || (self.usable && !other_used.is_empty()),
             |windows| !windows.is_empty(),
         );
         // Keep the existing hold projection readable by older cache and
@@ -255,6 +268,15 @@ impl UsageReset {
         if !self.usable {
             self.unused_limit_hold = Some(UnusedLimitHold::Held);
         } else if let Some((key, at)) = release {
+            let (key, at) = previous_release
+                .filter(|(previous, observed_at)| {
+                    *observed_at > at
+                        && usage.used_windows.as_ref().map_or_else(
+                            || other_used.contains(previous),
+                            |windows| windows.contains(*previous),
+                        )
+                })
+                .unwrap_or((key, at));
             self.unused_limit_hold = Some(UnusedLimitHold::Released {
                 window_key: key.to_owned(),
                 observed_at: at,
@@ -506,7 +528,12 @@ impl UsageSnapshot {
             |window| window.kind == WindowKind::Scoped && retain_window(window),
         );
         let changed = !retained.is_empty();
-        for (key, window) in retained {
+        let account_clock_implausible =
+            self.observed_at > now.saturating_add(super::schedule::CLOCK_SLACK);
+        let mut warning_is_current = false;
+        for (key, (window, observed_at)) in retained {
+            warning_is_current |= window.used > super::WARNING_FRACTION
+                && (account_clock_implausible || observed_at >= self.observed_at);
             if let Some(probed) = self
                 .windows
                 .iter_mut()
@@ -518,7 +545,7 @@ impl UsageSnapshot {
                 self.windows.push(window.clone());
             }
         }
-        if changed
+        if warning_is_current
             && self.status == super::UsageStatus::Ok
             && super::status_for(&self.windows, false, false) == super::UsageStatus::Warning
         {
@@ -534,8 +561,8 @@ impl UsageSnapshot {
         read_at: u64,
         now: u64,
         retain_window: impl Fn(&UsageWindow) -> bool,
-    ) -> BTreeMap<&str, &UsageWindow> {
-        let mut retained = BTreeMap::new();
+    ) -> BTreeMap<&str, (&UsageWindow, u64)> {
+        let mut retained = BTreeMap::<_, (_, u64)>::new();
         let latest_plausible = now.saturating_add(super::schedule::CLOCK_SLACK);
         for previous in &self.resets {
             if !previous.tracks_unused_limits() {
@@ -565,20 +592,27 @@ impl UsageSnapshot {
             }
             // Older cache entries and inventory without a usage breakdown
             // can only use the account windows for unobserved scopes.
-            let other_usage = full_windows.iter().any(|window| {
-                window.used > 0.0
-                    && claude::reset_clears_window(&reset.scopes, window)
-                    && !newer
-                        .iter()
-                        .any(|(key, _, _)| *key == claude::stable_window_key(&window.key))
-            });
+            let other_used: Vec<_> = full_windows
+                .iter()
+                .filter(|window| {
+                    window.used > 0.0 && claude::reset_clears_window(&reset.scopes, window)
+                })
+                .map(|window| claude::stable_window_key(&window.key))
+                .filter(|key| !newer.iter().any(|(reported, _, _)| reported == key))
+                .collect();
             reset.update_claude_usage(
                 newer
                     .iter()
                     .map(|(key, at, window)| (*key, *at, window.used > 0.0)),
-                other_usage,
+                &other_used,
+                latest_plausible,
             );
-            retained.extend(newer.into_iter().map(|(key, _, window)| (key, window)));
+            for (key, at, window) in newer {
+                retained
+                    .entry(key)
+                    .and_modify(|(_, latest)| *latest = (*latest).max(at))
+                    .or_insert((window, at));
+            }
         }
         retained
     }
@@ -672,7 +706,7 @@ mod tests {
             ..offered.clone()
         };
         let mut observed = held.clone();
-        observed.update_claude_usage([("weekly_scoped:Fable", 10, false)].into_iter(), false);
+        observed.update_claude_usage([("weekly_scoped:Fable", 10, false)].into_iter(), &[], 10);
         #[derive(Deserialize)]
         struct LegacyJsonReset {
             usable: bool,

@@ -1020,6 +1020,67 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_fable_warning_respects_the_account_reading_in_both_write_orders() {
+        use crate::account::{LiveReport, claude};
+        use serde_json::json;
+
+        let inventory = Entry {
+            snapshot: claude::parse_usage(
+                &json!({"rate_limits":{
+                    "limits":[{"kind":"weekly_scoped",
+                        "scope":{"model":{"display_name":"Fable"}},"percent":0}],
+                    "cedar_ember":{"eligible":true,"grants":[
+                        {"id":"fable","resets_left":1,"clears":["seven_day_overage_included"],
+                         "usable_now":true,"use_requires_limit":false,
+                         "percent_used":{"seven_day_overage_included":0}}
+                    ]}
+                }}),
+                10,
+            ),
+            ..entry(10, "")
+        };
+        let report =
+            |payload| LiveReport::Claude(claude::parse_rate_limit_event(&payload).unwrap());
+        let mut weekly = inventory.clone();
+        assert!(
+            report(json!({
+                "rateLimitType":"seven_day","status":"allowed","utilization":0.2
+            }))
+            .apply(&mut weekly.snapshot, 40, 50)
+        );
+
+        let key = "claude:/fixture";
+        for (scope_at, expected) in [(30, UsageStatus::Ok), (50, UsageStatus::Warning)] {
+            let mut scoped = inventory.clone();
+            assert!(
+                report(json!({
+                    "rateLimitType":"seven_day_overage_included","utilization":1.0
+                }))
+                .apply(&mut scoped.snapshot, scope_at, 50)
+            );
+            for (first, second) in [(&weekly, &scoped), (&scoped, &weekly)] {
+                let mut document = Document::default();
+                assert!(document.record_entry(key, first.clone(), None, 50));
+                assert!(document.record_entry(key, second.clone(), None, 50));
+                let snapshot = &document.entries[key].snapshot;
+                assert_eq!(snapshot.observed_at, 40);
+                assert_eq!(snapshot.status, expected);
+                let fable = snapshot
+                    .windows
+                    .iter()
+                    .find(|window| window.kind == crate::account::WindowKind::Scoped)
+                    .unwrap();
+                assert_eq!(fable.used, 1.0);
+                assert_eq!(
+                    snapshot.resets[0].window_observed_at(claude::stable_window_key(&fable.key)),
+                    Some(scope_at),
+                );
+                assert!(snapshot.resets[0].usable);
+            }
+        }
+    }
+
+    #[test]
     fn cache_orders_codex_plan_and_quota_independently_within_one_login() {
         let entry = |plan, plan_at, usage_at, organization: &str| Entry {
             identity: Some(Identity {
