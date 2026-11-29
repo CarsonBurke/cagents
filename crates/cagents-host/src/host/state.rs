@@ -4157,7 +4157,7 @@ fn restore_relaunched_execution_authority(
     };
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let adopted = (|| {
-        if let Some(recovered) = recovered.filter(|_| successor.terminal.is_none()) {
+        if let Some(recovered) = recovered {
             use crate::agent_execution::HostedSession;
             let mut saved = registry.retained_agent_sources(id)?;
             if !saved.is_empty()

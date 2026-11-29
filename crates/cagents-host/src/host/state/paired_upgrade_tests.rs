@@ -607,10 +607,11 @@ fn run_pair(mode: &str) {
                 Store::open(&store_path)
             })
             .unwrap();
+            let prepared = Store::open(&store_path).unwrap().load().unwrap().unwrap();
+            assert!(prepared.chats[0].previous_sources.is_empty());
             finish_upgrade(&replacement).unwrap();
             assert!(current_terminal.is_completed());
             assert!(current_actor.is_completed());
-            source = resolved;
         } else {
             super::super::client::process_request(
                 &replacement,
@@ -622,12 +623,27 @@ fn run_pair(mode: &str) {
                 },
             )
             .unwrap();
-            super::super::client::process_request(
-                &replacement,
-                1,
-                ClientRequest::ShutdownTerminal { terminal_id: id },
-            )
-            .unwrap();
+            let close_deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match super::super::client::process_request(
+                    &replacement,
+                    1,
+                    ClientRequest::ShutdownTerminal { terminal_id: id },
+                ) {
+                    Err(error)
+                        if error.retryable
+                            && error.message
+                                == "Terminal process family did not stabilize within the close inspection"
+                            && Instant::now() < close_deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    result => {
+                        result.unwrap();
+                        break;
+                    }
+                }
+            }
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 if current_terminal.is_completed()

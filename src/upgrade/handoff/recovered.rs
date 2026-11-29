@@ -164,30 +164,22 @@ impl RecoveredChat {
 
     #[cfg(any(feature = "host", test))]
     fn follows(&self, replacement: &chat::Session) -> bool {
-        let source = &self.evidence.source;
-        if self
-            .issued()
-            .any(|(source, launch)| same_issued_source(source, launch, replacement))
-        {
-            return true;
-        }
-        // The serving host can pair or unpair a reconnect-only Codex chat
-        // before preparing its next checkpoint. The exact daemon proof and
-        // every field outside that independently issued view must still match.
-        if source.proof != replacement.proof
-            || !source
-                .proof
-                .as_ref()
-                .is_some_and(HostSessionProof::is_complete)
-            || source.launch.provider != crate::agent::Provider::Codex
-            || source.native_continuity != chat::NativeContinuity::ReconnectOnly
-            || source.terminal == replacement.terminal
-        {
-            return false;
-        }
-        let mut presentation = source.clone();
-        presentation.terminal.clone_from(&replacement.terminal);
-        same_issued_source(&presentation, &self.evidence.launch, replacement)
+        follows_published_chat(&self.evidence, replacement)
+            || self
+                .issued()
+                .any(|(source, launch)| same_issued_source(source, launch, replacement))
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn continues_launch(&self, previous: &Self) -> bool {
+        same_recovery_launch(&self.evidence.launch, &previous.evidence.launch)
+            || (previous.replacement.has_unnamed_retained_claude_actor()
+                && self.evidence.source.native_continuity.retains_provider()
+                && self.evidence.previous_sources.iter().any(|alias| {
+                    alias.source == previous.replacement
+                        && alias.launch == self.evidence.launch
+                        && validate_chat_source(&alias.source, &alias.launch).is_ok()
+                }))
     }
 
     #[cfg(any(feature = "host", test, target_os = "macos"))]
@@ -197,6 +189,48 @@ impl RecoveredChat {
             launch: launch.clone(),
         })
     }
+}
+
+#[cfg(any(feature = "host", test))]
+fn same_recovery_launch(left: &chat::Launch, right: &chat::Launch) -> bool {
+    left == right
+        || (left.provider == right.provider
+            && left.session_id == right.session_id
+            && left.draft_model == right.draft_model
+            && left
+                .terminal_recipe()
+                .is_some_and(|recipe| Some(recipe) == right.terminal_recipe()))
+}
+
+#[cfg(any(feature = "host", test))]
+fn follows_published_chat(evidence: &Chat, replacement: &chat::Session) -> bool {
+    let source = &evidence.source;
+    same_issued_source(source, &evidence.launch, replacement)
+        || changes_codex_presentation(source, &evidence.launch, replacement)
+}
+
+#[cfg(any(feature = "host", test))]
+fn changes_codex_presentation(
+    source: &chat::Session,
+    launch: &chat::Launch,
+    replacement: &chat::Session,
+) -> bool {
+    // The host can change the terminal presentation of a reconnect-only Codex
+    // conversation. It must still be the same issued chat and daemon proof.
+    if source.proof != replacement.proof
+        || !source
+            .proof
+            .as_ref()
+            .is_some_and(HostSessionProof::is_complete)
+        || source.launch.provider != crate::agent::Provider::Codex
+        || source.native_continuity != chat::NativeContinuity::ReconnectOnly
+        || source.terminal == replacement.terminal
+    {
+        return false;
+    }
+    let mut presentation = source.clone();
+    presentation.terminal.clone_from(&replacement.terminal);
+    same_issued_source(&presentation, launch, replacement)
 }
 
 fn same_issued_source(
@@ -253,13 +287,24 @@ impl StoredChat {
     }
 
     fn proves(&self, root: Option<&fs_safety::Root>, source: &chat::Session) -> bool {
+        self.has_source(root, source, |issued, launch| {
+            same_issued_source(issued, launch, source)
+        })
+    }
+
+    fn has_source(
+        &self,
+        root: Option<&fs_safety::Root>,
+        source: &chat::Session,
+        matches: impl Fn(&chat::Session, &chat::Launch) -> bool,
+    ) -> bool {
         self.entry
             .issued()
-            .any(|(issued, launch)| same_issued_source(issued, launch, source))
+            .any(|(issued, launch)| matches(issued, launch))
             || self.archived_sources(root, source).is_ok_and(|archived| {
                 archived
                     .iter()
-                    .any(|(issued, launch)| same_issued_source(issued, launch, source))
+                    .any(|(issued, launch)| matches(issued, launch))
             })
     }
 }
@@ -373,7 +418,9 @@ impl RecoveredChats {
         let published = &saved.entry.replacement;
         if published.launch != replacement.launch
             || published.owned_codex_listener != replacement.owned_codex_listener
-            || !(published == replacement || chat::is_upgrade_recovery(published, replacement))
+            || !(published == replacement
+                || changes_codex_presentation(published, &published.launch, replacement)
+                || chat::is_upgrade_recovery(published, replacement))
         {
             return Ok(None);
         }
@@ -582,7 +629,7 @@ impl Store {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let publication = self.plan_recovered_with_head(&entries, head)?;
+        let publication = self.plan_recovered_with_head(&entries, head, true)?;
         // Check storage before stopping source owners. No preflight data
         // becomes visible as replay or lookup evidence.
         let (mut file, temporary) =
@@ -615,46 +662,67 @@ impl Store {
         head: &BTreeMap<crate::model::TerminalId, StoredChat>,
     ) -> Result<(), String> {
         for chat in chats {
-            // Native holders and pairs still use inline lineage for adoption.
-            if chat.source.native_continuity.retains_provider()
-                || chat.source.terminal.is_some()
-                || chat.previous_sources.is_empty()
-            {
+            if chat.previous_sources.is_empty() {
                 continue;
             }
-            let Some(saved) = head.get(&chat.source.id).filter(|saved| {
-                same_issued_source(&chat.source, &chat.launch, &saved.entry.replacement)
-            }) else {
+            let Some(saved) = head
+                .get(&chat.source.id)
+                .filter(|saved| same_recovery_launch(&chat.launch, &saved.entry.evidence.launch))
+            else {
                 continue;
             };
-            // A checkpoint validates an ordered chain. Move only a proven
-            // prefix, so any remaining edge still leads to the same successor.
+            // Retained lineage consists of independent holder-issued aliases.
+            // A restarted chat instead validates an ordered chain, so elide
+            // only its proven prefix and retain any unrecorded edge.
+            let retained = chat.source.native_continuity.retains_provider();
+            let bridge = if follows_published_chat(chat, &saved.entry.replacement) {
+                None
+            } else if retained {
+                let Some(bridge) = chat.previous_sources.iter().position(|previous| {
+                    previous.source == saved.entry.replacement && previous.launch == chat.launch
+                }) else {
+                    continue;
+                };
+                // A retained holder can issue a changed presentation under
+                // one proof. Keep its exact prior publication as the edge
+                // that binds the next recovered head to this archive.
+                Some(bridge)
+            } else {
+                continue;
+            };
+            let mut sources = Vec::new();
             let mut recorded = 0;
-            for previous in &chat.previous_sources {
-                if previous.source.terminal.is_some() {
-                    break;
-                }
+            for (index, previous) in chat.previous_sources.iter().enumerate() {
                 let exact = |(source, launch): (&chat::Session, &chat::Launch)| {
                     *source == previous.source && *launch == previous.launch
                 };
-                if !(saved.entry.issued().any(exact)
+                let proved = saved.entry.issued().any(exact)
                     || saved
                         .archived_sources(Some(&self.root), &previous.source)?
                         .iter()
-                        .any(exact))
-                {
+                        .any(exact);
+                if retained {
+                    if !proved || bridge == Some(index) {
+                        sources.push(previous.clone());
+                    }
+                } else if !proved {
                     break;
+                } else {
+                    recorded += 1;
                 }
-                recorded += 1;
             }
-            chat.previous_sources.drain(..recorded);
+            if retained {
+                chat.previous_sources = sources;
+            } else {
+                chat.previous_sources.drain(..recorded);
+            }
         }
         Ok(())
     }
 
     #[cfg(any(feature = "host", test))]
     fn plan_recovered(&self, entries: &[RecoveredChat]) -> Result<RecoveredPublication, String> {
-        self.plan_recovered_with_head(entries, self.read_recovered()?)
+        self.plan_recovered_with_head(entries, self.read_recovered()?, false)
     }
 
     #[cfg(any(feature = "host", test))]
@@ -662,6 +730,7 @@ impl Store {
         &self,
         entries: &[RecoveredChat],
         mut head: BTreeMap<crate::model::TerminalId, StoredChat>,
+        preparing: bool,
     ) -> Result<RecoveredPublication, String> {
         let mut archive = Vec::new();
         let mut bindings = head
@@ -682,6 +751,28 @@ impl Store {
                 return Err("Recovered conversation evidence changed its exact identity".into());
             }
             let mut entry = entry.clone();
+            if !preparing
+                && entry.evidence.source.launch.session_id.is_some()
+                && entry.evidence.source.launch.session_id != entry.evidence.launch.session_id
+            {
+                // Older checkpoints could pair frozen argv and a former thread
+                // ID with a newly confirmed effective launch. Record the
+                // confirmed descriptor, including on retries of the same bytes.
+                let confirmed = &entry.evidence.launch;
+                entry
+                    .evidence
+                    .source
+                    .launch
+                    .session_id
+                    .clone_from(&confirmed.session_id);
+                entry.evidence.previous_sources.retain(|alias| {
+                    alias.source.launch.session_id == confirmed.session_id
+                        && same_recovery_launch(&alias.launch, confirmed)
+                });
+                entry
+                    .aliases
+                    .retain(|alias| alias.launch.session_id == confirmed.session_id);
+            }
             entry.aliases.retain(|alias| {
                 *alias != entry.evidence.source
                     && *alias != entry.replacement
@@ -699,7 +790,13 @@ impl Store {
                 // an archive from an unrelated provider or relaunch.
                 let retries_same_checkpoint = old.entry.evidence.source == entry.evidence.source
                     && old.entry.evidence.launch == entry.evidence.launch;
-                if retries_same_checkpoint || entry.follows(&old.entry.replacement) {
+                let follows = retries_same_checkpoint || entry.follows(&old.entry.replacement);
+                if follows && !entry.continues_launch(&old.entry) {
+                    return Err(
+                        "Recovered conversation lineage changed its effective launch".into(),
+                    );
+                }
+                if follows {
                     let next = match old.archive {
                         Some(previous) => ArchiveStamp {
                             lineage: previous.lineage,
@@ -854,6 +951,34 @@ impl Store {
             .sources_for_live(source, replacement)
     }
 
+    /// Cleanup requires an exact former descriptor of the exact published
+    /// replacement. Live attachment may also accept a learned identity.
+    #[cfg(feature = "host")]
+    pub fn proves_exact_recovered_source(
+        &self,
+        source: &chat::Session,
+        replacement: &chat::Session,
+    ) -> Result<bool, String> {
+        if !source
+            .proof
+            .as_ref()
+            .is_some_and(HostSessionProof::is_complete)
+            || !replacement
+                .proof
+                .as_ref()
+                .is_some_and(HostSessionProof::is_complete)
+        {
+            return Ok(false);
+        }
+        let recovered = self.recovered_chats()?;
+        Ok(recovered.entries.get(&replacement.id).is_some_and(|saved| {
+            saved.entry.replacement == *replacement
+                && saved.has_source(recovered.root.as_ref(), source, |issued, _| {
+                    issued == source
+                })
+        }))
+    }
+
     #[cfg(feature = "host")]
     pub fn retire_recovered(&self, id: crate::model::TerminalId) -> Result<(), String> {
         let _update = self.unattached.lock().unwrap_or_else(|p| p.into_inner());
@@ -917,20 +1042,39 @@ mod tests {
 
     #[test]
     fn fixed_chat_roster_keeps_handoffs_bounded_and_proves_the_oldest_pane() {
+        use crate::agent::Provider;
+
         let directory = tempfile::tempdir().unwrap();
         let store = Store::open(directory.path()).unwrap();
+        let legacy_store = Store::open(&directory.path().join("inline-history")).unwrap();
         let mut roster = (0..150)
-            .map(|_| {
-                let mut entry = recovered_fixture(crate::agent::Provider::Claude);
-                entry
-                    .evidence
-                    .source
+            .map(|index| {
+                let provider = if index % 2 == 0 {
+                    Provider::Claude
+                } else {
+                    Provider::Codex
+                };
+                let mut chat = recovered_fixture(provider).evidence;
+                chat.source
                     .launch
                     .recipe
                     .environment
                     .insert("SYNTHETIC_ENVIRONMENT".into(), "x".repeat(4096));
-                entry.evidence.launch = entry.evidence.source.launch.clone();
-                entry.evidence
+                chat.launch = chat.source.launch.clone();
+                if provider == Provider::Claude {
+                    chat.source.native_continuity =
+                        chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+                } else {
+                    chat.source.terminal = Some(Box::new(
+                        crate::terminal_ipc::TerminalDescriptor::relaunchable(
+                            chat.source.id,
+                            chat.launch.recipe.clone(),
+                            None,
+                        )
+                        .session,
+                    ));
+                }
+                chat
             })
             .collect::<Vec<_>>();
         let oldest = roster
@@ -939,6 +1083,9 @@ mod tests {
             .collect::<Vec<_>>();
         let mut legacy = roster.clone();
         let mut first_legacy_refusal = None;
+        let mut last_legacy_bytes = 0;
+        let mut legacy_journal_refusal = None;
+        let mut last_legacy_journal_bytes = 0;
         let mut bytes = Vec::new();
         for generation in 1..=12 {
             let source_proof = roster[0].source.proof.clone().unwrap();
@@ -952,7 +1099,7 @@ mod tests {
                 let legacy_checkpoint =
                     Checkpoint::new(source_proof, vec![], vec![], legacy.clone());
                 match encode_checkpoint(&legacy_checkpoint) {
-                    Ok(previous) => assert!(previous.len() <= MAX_BYTES as usize),
+                    Ok(previous) => last_legacy_bytes = previous.len(),
                     Err(error) => {
                         assert!(error.contains("8 MiB"), "{error}");
                         first_legacy_refusal = Some(generation);
@@ -973,6 +1120,29 @@ mod tests {
                     }
                 })
                 .collect::<Vec<_>>();
+            if legacy_journal_refusal.is_none() {
+                let inline = legacy
+                    .iter()
+                    .zip(&entries)
+                    .map(|(legacy, entry)| RecoveredChat {
+                        evidence: legacy.clone(),
+                        replacement: entry.replacement.clone(),
+                        aliases: Vec::new(),
+                    })
+                    .collect::<Vec<_>>();
+                match legacy_store.record_recovered(&inline) {
+                    Ok(()) => {
+                        last_legacy_journal_bytes =
+                            std::fs::metadata(legacy_store.path.with_file_name(RECOVERED_FILE))
+                                .unwrap()
+                                .len()
+                    }
+                    Err(error) => {
+                        assert!(error.contains("8 MiB"), "{error}");
+                        legacy_journal_refusal = Some(generation);
+                    }
+                }
+            }
             store.record_recovered(&entries).unwrap();
             bytes.push((
                 std::fs::metadata(&store.path).unwrap().len(),
@@ -989,7 +1159,7 @@ mod tests {
             let recovered = store.recovered_chats().unwrap();
             // Exercise the complete roster at the final generation and retain
             // an exact oldest-pane check at each intermediate generation.
-            let count = if generation == 12 { entries.len() } else { 1 };
+            let count = if generation == 12 { entries.len() } else { 2 };
             for (oldest, entry) in oldest.iter().zip(&entries).take(count) {
                 let current = &entry.replacement;
                 let serving = current.proof.as_ref().unwrap();
@@ -1003,21 +1173,31 @@ mod tests {
                 assert!(!recovered.proves(&forged, current, serving));
             }
             #[cfg(feature = "host")]
-            {
-                let current = &entries[0].replacement;
+            for (original, entry) in oldest.iter().zip(&entries).take(2) {
+                let current = &entry.replacement;
                 assert!(
                     store
-                        .recovered_sources(&oldest[0], current)
+                        .recovered_sources(original, current)
                         .unwrap()
                         .is_some()
                 );
-                let mut forged = oldest[0].clone();
+                let mut forged = original.clone();
                 forged
                     .launch
                     .recipe
                     .environment
                     .insert("ACCOUNT".into(), "different".into());
                 assert!(store.recovered_sources(&forged, current).unwrap().is_none());
+                assert!(
+                    store
+                        .proves_exact_recovered_source(original, current)
+                        .unwrap()
+                );
+                assert!(
+                    !store
+                        .proves_exact_recovered_source(&forged, current)
+                        .unwrap()
+                );
             }
             for ((chat, legacy), entry) in roster.iter_mut().zip(&mut legacy).zip(entries) {
                 let source = ChatSource {
@@ -1025,6 +1205,11 @@ mod tests {
                     launch: chat.launch.clone(),
                 };
                 chat.source = entry.replacement.clone();
+                if chat.source.native_continuity.retains_provider() {
+                    // The authenticated holder reports previously issued aliases
+                    // again, even when the previous checkpoint omitted them.
+                    chat.previous_sources.clone_from(&legacy.previous_sources);
+                }
                 chat.previous_sources.push(source.clone());
                 legacy.source = entry.replacement;
                 legacy.previous_sources.push(source);
@@ -1036,10 +1221,14 @@ mod tests {
         assert_eq!(bytes[2].0, final_bytes.0);
         // The revision counter adds one JSON digit per conversation.
         assert_eq!(bytes[2].1 + 150, final_bytes.1);
-        assert!(final_bytes.0 < 2 * 1024 * 1024);
-        assert!(final_bytes.1 < 3 * 1024 * 1024);
+        assert!(final_bytes.0 < 3 * 1024 * 1024);
+        assert!(final_bytes.1 < 4 * 1024 * 1024);
         eprintln!(
-            "Legacy checkpoint refusal at generation {first_refusal}. Generation 12 checkpoint and journal: {final_bytes:?} bytes"
+            "Legacy checkpoint refusal at generation {first_refusal} after a {last_legacy_bytes}-byte checkpoint. Generation 12 checkpoint and journal: {final_bytes:?} bytes"
+        );
+        eprintln!(
+            "Legacy journal refusal at generation {} after a {last_legacy_journal_bytes}-byte journal",
+            legacy_journal_refusal.unwrap()
         );
     }
 
@@ -1181,16 +1370,190 @@ mod tests {
         )
         .session;
         paired.evidence.source.terminal = Some(Box::new(terminal.clone()));
+        paired.evidence.previous_sources.push(ChatSource {
+            source: first.evidence.source.clone(),
+            launch: first.evidence.launch.clone(),
+        });
         paired.replacement.terminal = Some(Box::new(terminal));
         paired.replacement.proof.as_mut().unwrap().host_incarnation = "paired".into();
+        store
+            .compact_checkpoint_sources(
+                std::slice::from_mut(&mut paired.evidence),
+                &store.read_recovered().unwrap(),
+            )
+            .unwrap();
+        assert!(paired.evidence.previous_sources.is_empty());
         store
             .record_recovered(std::slice::from_ref(&paired))
             .unwrap();
         let recovered = store.recovered_chats().unwrap();
         let proof = paired.replacement.proof.as_ref().unwrap();
         assert!(recovered.proves(&first.evidence.source, &paired.replacement, proof));
-        let mut forged = first.evidence.source;
+        let mut forged = first.evidence.source.clone();
         forged.terminal = paired.replacement.terminal.clone();
         assert!(!recovered.proves(&forged, &paired.replacement, proof));
+
+        let mut unpaired = paired.replacement.clone();
+        unpaired.terminal = None;
+        assert!(!recovered.proves(&second.evidence.source, &unpaired, proof));
+        #[cfg(feature = "host")]
+        assert!(
+            store
+                .recovered_sources(&second.evidence.source, &unpaired)
+                .unwrap()
+                .is_some()
+        );
+
+        let mut reset = paired.clone();
+        reset.evidence.source = paired.replacement;
+        reset.evidence.previous_sources.push(ChatSource {
+            source: second.evidence.source,
+            launch: second.evidence.launch,
+        });
+        let changed_thread = Some(uuid::Uuid::new_v4().to_string());
+        reset.evidence.launch.session_id.clone_from(&changed_thread);
+        reset.replacement.launch.session_id = changed_thread;
+        reset.replacement.proof.as_mut().unwrap().host_incarnation = "reset".into();
+        store
+            .compact_checkpoint_sources(
+                std::slice::from_mut(&mut reset.evidence),
+                &store.read_recovered().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(reset.evidence.previous_sources.len(), 1);
+        let before_reset = store.read_named(RECOVERED_FILE).unwrap();
+        assert_eq!(
+            store
+                .plan_recovered_with_head(
+                    std::slice::from_ref(&reset),
+                    store.read_recovered().unwrap(),
+                    true,
+                )
+                .err()
+                .unwrap(),
+            "Recovered conversation lineage changed its effective launch",
+        );
+        assert_eq!(store.read_named(RECOVERED_FILE).unwrap(), before_reset);
+
+        // An earlier writer could already have saved these Ready bytes.
+        store
+            .record_recovered(std::slice::from_ref(&reset))
+            .unwrap();
+        let published_bytes = store.read_named(RECOVERED_FILE).unwrap();
+        store
+            .record_recovered(std::slice::from_ref(&reset))
+            .unwrap();
+        assert_eq!(store.read_named(RECOVERED_FILE).unwrap(), published_bytes);
+        let published = store.recovered_chats().unwrap();
+        let serving = reset.replacement.proof.as_ref().unwrap();
+        assert!(!published.proves(&reset.evidence.source, &reset.replacement, serving));
+        let mut confirmed = reset.evidence.source.clone();
+        confirmed
+            .launch
+            .session_id
+            .clone_from(&reset.evidence.launch.session_id);
+        assert!(published.proves(&confirmed, &reset.replacement, serving));
+        assert!(!store.recovered_chats().unwrap().proves(
+            &first.evidence.source,
+            &reset.replacement,
+            reset.replacement.proof.as_ref().unwrap(),
+        ));
+    }
+
+    #[test]
+    fn retained_checkpoint_preserves_new_effective_thread_and_unpublished_aliases() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let mut first = recovered_fixture(crate::agent::Provider::Claude);
+        first.evidence.source.native_continuity =
+            chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+        first.evidence.source.launch.session_id = None;
+        first.evidence.launch = first.evidence.source.launch.clone();
+        first.replacement = first.evidence.source.clone();
+        first.replacement.proof.as_mut().unwrap().host_incarnation = "replacement".into();
+        store
+            .record_recovered(std::slice::from_ref(&first))
+            .unwrap();
+
+        let mut current = first.replacement.clone();
+        current.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        let changed_launch = ChatSource {
+            source: first.evidence.source.clone(),
+            launch: current.launch.clone(),
+        };
+        let learned_after_publish = ChatSource {
+            source: first.replacement.clone(),
+            launch: current.launch.clone(),
+        };
+        let mut checkpoint = Chat {
+            source: current.clone(),
+            launch: current.launch.clone(),
+            previous_sources: vec![changed_launch.clone(), learned_after_publish.clone()],
+        };
+        store
+            .compact_checkpoint_sources(
+                std::slice::from_mut(&mut checkpoint),
+                &store.read_recovered().unwrap(),
+            )
+            .unwrap();
+        // Confirmation changes the issued head. Preserve both its old alias
+        // and the newly authenticated thread projection through this handoff.
+        assert_eq!(
+            checkpoint.previous_sources,
+            vec![changed_launch, learned_after_publish]
+        );
+        store
+            .save(&Checkpoint::new(
+                current.proof.clone().unwrap(),
+                vec![],
+                vec![],
+                vec![checkpoint.clone()],
+            ))
+            .unwrap();
+
+        let mut replacement = current.clone();
+        replacement.proof.as_mut().unwrap().host_incarnation = "next".into();
+        store
+            .record_recovered(&[RecoveredChat {
+                evidence: checkpoint.clone(),
+                replacement: replacement.clone(),
+                aliases: Vec::new(),
+            }])
+            .unwrap();
+        let bridge = ChatSource {
+            source: replacement.clone(),
+            launch: checkpoint.launch.clone(),
+        };
+        checkpoint.source = replacement;
+        checkpoint.source.terminal = Some(Box::new(
+            crate::terminal_ipc::TerminalDescriptor::relaunchable(
+                checkpoint.source.id,
+                checkpoint.launch.recipe.clone(),
+                None,
+            )
+            .session,
+        ));
+        current.proof.as_mut().unwrap().host_incarnation = "unpublished".into();
+        let unrecorded = ChatSource {
+            source: current,
+            launch: checkpoint.launch.clone(),
+        };
+        checkpoint.previous_sources.insert(1, unrecorded.clone());
+        checkpoint.previous_sources.push(bridge.clone());
+        store
+            .compact_checkpoint_sources(
+                std::slice::from_mut(&mut checkpoint),
+                &store.read_recovered().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(checkpoint.previous_sources, vec![unrecorded, bridge]);
+        store
+            .save(&Checkpoint::new(
+                checkpoint.source.proof.clone().unwrap(),
+                vec![],
+                vec![],
+                vec![checkpoint],
+            ))
+            .unwrap();
     }
 }
