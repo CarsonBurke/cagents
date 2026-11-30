@@ -214,7 +214,9 @@ Editing the daemon recompiles only that package. The daemon's native chat
 `crates/cagents-chat-host`, between the shared library and the daemon; it uses
 the same re-exports, so `crate::chat::protocol` still names it. Editing a
 provider adapter recompiles that package and the daemon, not the shared
-library. The UI's widgets and views (sessions, sidebar, editor,
+library. The terminal worker (`terminal::worker`, its reactor and service
+setup) is likewise the `cagents-terminal-host` package in `crates/cagents-terminal-host`,
+and the only package that resolves libghostty-vt. The UI's widgets and views (sessions, sidebar, editor,
 settings, diff and document rendering, and the rest outside `app`) are the
 `cagents-ui-kit` package in `crates/cagents-ui-kit`, which depends on the shared
 library's `ui` feature. The chat pane's rendering leaves, the modules of
@@ -305,8 +307,8 @@ gated like that fixture.
 Each task runs one `scripts/cargo-gate clippy --locked` command with its lane's
 features. `mise.toml` defines the lanes once. The CLI lane selects
 `--package cagents --package cagents-cli`. The `host` lane selects the
-shared library, the daemon's native chat, the daemon and the libghostty-vt wrapper,
-`--package cagents --package cagents-chat-host --package cagents-host --package ghostty-vt --features cagents/host`. The `ui` lane selects both packages,
+shared library, the daemon's native chat and terminal worker, the daemon and the libghostty-vt wrapper,
+`--package cagents --package cagents-chat-host --package cagents-terminal-host --package cagents-host --package ghostty-vt --features cagents/host`. The `ui` lane selects both packages,
 `--package cagents --package cagents-ui --package cagents-ui-kit --package cagents-ui-transcript --features cagents/ui`,
 and `browser` selects `--package cagents-ui --package cagents-ui-kit --package cagents-ui-transcript --features cagents-ui/browser-protocol-fixture`: the
 integrated browser with the Wayland registry test server its tests use, as main's
@@ -804,7 +806,7 @@ a single global lock:
 
 ```sh
 mise run check:ui -- --bin cagents-ui  # scripts/cargo-gate check --locked ... -p cagents-ui
-mise run test:host                     # scripts/cargo-gate test --locked ... -p cagents -p cagents-chat-host -p cagents-host --features cagents/host
+mise run test:host                     # scripts/cargo-gate test --locked ... -p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host
 ```
 
 On the host that compiles, `scripts/build-host` runs each build. Memory, not
@@ -972,9 +974,9 @@ so a bisection that cannot finish, such as on a dirty checkout or a comment
 GitHub keeps refusing, holds the sentinel until it is fixed. Each tip it checks
 gets separate
 `scripts/cargo-gate clippy --locked --no-default-features --all-targets` commands:
-CLI, `-p cagents -p cagents-chat-host -p cagents-host --features cagents/host` (on a commit from
+CLI, `-p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host` (on a commit from
 before the daemon's package, the shared library alone with that feature, and
-before the native chat's, without it),
+before the native chat's or the terminal worker's, without them),
 `--features ui`, `-p cagents-ui -p cagents-ui-kit -p cagents-ui-transcript`,
 the same three packages with `--features cagents-ui/browser-protocol-fixture`, the integrated-browser
 graph with its Wayland registry test server, the dictation helper with its
@@ -2002,12 +2004,12 @@ displays the supplied reason. The verifier owns the operation and its lifetime.
 A bare `cargo test` runs only the shared CLI lane: under the default `full`
 feature, the `ui` and `host` unit tests are compiled out, and so are the
 contracts in the shared library's integration binary that belong to those
-lanes. The host-only terminal workload example is skipped outside its lane.
+lanes.
 Cover the boundaries a change touches:
 
 ```sh
 mise run test:cli     # scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-cli --all-targets
-mise run test:host    # ... -p cagents -p cagents-chat-host -p cagents-host --features cagents/host --all-targets
+mise run test:host    # ... -p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host --all-targets
 mise run test:ui      # ... --features cagents/ui, with both packages, --all-targets
 mise run test         # all three, in order
 ```
@@ -2017,7 +2019,7 @@ together with the widgets and views. The lane already names the packages, so
 arguments narrow targets, not packages; for the application's tests alone, run
 `scripts/cargo-gate test --locked -p cagents-ui --all-targets`, for the kit's,
 `-p cagents-ui-kit`, and for the transcript crate's, `-p cagents-ui-transcript`. `test:host` likewise tests the shared library with `host`,
-the daemon's native chat and the daemon's package; for the daemon's tests alone, run
+the daemon's native chat and terminal worker, and the daemon's package; for the daemon's tests alone, run
 `scripts/cargo-gate test --locked --no-default-features -p cagents-host --all-targets`.
 
 The cli, host and ui lanes each build the shared library's tests with their
@@ -2065,7 +2067,7 @@ the bundled-skill tests below refuse to install.
 The ordinary HOST command needs no environment setup:
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-chat-host -p cagents-host --features cagents/host --all-targets
+scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host --all-targets
 ```
 
 For a local HOST run, with `CAGENTS_BUILD_REMOTE=local`, select an existing
@@ -2094,7 +2096,7 @@ mkdir -p -m 700 /var/tmp/ct
     TMPDIR=$(mktemp -d /var/tmp/ct/tXXXXXX) || exit
     export TMPDIR
     printf 'Fixture root (retain until children settle): %s\n' "$TMPDIR"
-    scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-chat-host -p cagents-host --features cagents/host --all-targets
+    scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-chat-host -p cagents-terminal-host -p cagents-host --features cagents/host --all-targets
 )
 ```
 
@@ -2123,7 +2125,7 @@ Prefer the narrow target that covers the changed contract, for example:
 
 ```sh
 mise run test:host -- --lib terminal::
-mise run test:host -- --test shared_contracts terminal_load_contract::
+mise run test:host -- --test host_contracts terminal_load_contract::
 mise run test:ui -- --test ui_contracts session_restore_contract::
 ```
 
@@ -2132,7 +2134,8 @@ harness and runs exactly the tests you name, through one `scripts/cargo-gate tes
 command. The `cli` lane runs the execution tests (`-p cagents-cli`) and
 `shared-cli` runs the shared library's tests without host or UI features.
 The `host` lane runs the daemon's tests (`-p cagents-host`), `chat-host` the
-native chat's (`-p cagents-chat-host`), and
+native chat's (`-p cagents-chat-host`), `terminal-host` the terminal worker's
+(`-p cagents-terminal-host`), and
 `shared-host` the shared library's tests under `--features host`. The `ui` lane
 runs the application's tests (`-p cagents-ui`), `ui-kit`
 the widgets' and views' tests (`-p cagents-ui-kit`), `ui-transcript` the chat
@@ -2147,6 +2150,7 @@ scripts/test-lib cli --prefix control::completions::
 scripts/test-lib shared-cli search_match::tests::overlapping_occurrences_keep_the_best_boundary_rank
 scripts/test-lib host --prefix host::agent_execution:: --test-threads 1
 scripts/test-lib chat-host --prefix chat::protocol::claude::
+scripts/test-lib terminal-host --prefix terminal::worker::search::
 scripts/test-lib shared-host --prefix terminal::
 scripts/test-lib ui --profile dev-runtime --prefix app::chat_ui::
 scripts/test-lib ui-kit --prefix editor::

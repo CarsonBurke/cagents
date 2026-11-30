@@ -26,7 +26,8 @@ SERVO = {"servo": "Servo"}
 UI = {"libcosmic": "libcosmic"}
 SQLITE = {"rusqlite": "SQLite"}
 APPLICATION = {"cagents-ui": "the application"}
-DAEMON = {"cagents-host": "the daemon", "cagents-chat-host": "the daemon's native chat"}
+DAEMON = {"cagents-host": "the daemon", "cagents-chat-host": "the daemon's native chat",
+          "cagents-terminal-host": "the daemon's terminal worker"}
 CLI = {"cagents-cli": "CLI execution"}
 # Chromium's runtime links only into the CEF browser host; the application
 # talks to that host over a socket through the same crate without it.

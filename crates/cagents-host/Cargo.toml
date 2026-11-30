@@ -17,10 +17,10 @@ workspace = true
 [features]
 default = ["full"]
 # Product identity, as the shared library's `full` feature.
-full = ["cagents/full", "cagents-chat-host/full"]
+full = ["cagents/full", "cagents-chat-host/full", "cagents-terminal-host/full"]
 # Builds the opt-in Codex continuity qualification (docs/daemon.md).
 qualification = []
-development = ["cagents/development", "cagents-chat-host/development"]
+development = ["cagents/development", "cagents-chat-host/development", "cagents-terminal-host/development"]
 
 [lib]
 bench = false
@@ -40,6 +40,7 @@ required-features = ["qualification"]
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["host"] }
 cagents-chat-host = { path = "../cagents-chat-host", default-features = false }
+cagents-terminal-host = { path = "../cagents-terminal-host", default-features = false }
 clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = "0.5"
 directories = "6.0"
@@ -71,6 +72,7 @@ ashpd = { version = "0.12.3", default-features = false, features = ["tokio", "wa
 # The shared library's test fixtures, which the daemon's tests also use.
 cagents = { path = "../..", default-features = false, features = ["host", "test-support"] }
 cagents-chat-host = { path = "../cagents-chat-host", default-features = false, features = ["test-support"] }
+cagents-terminal-host = { path = "../cagents-terminal-host", default-features = false, features = ["test-support"] }
 tokio = { version = "1.47", features = ["test-util"] }
 zstd = { version = "0.13", default-features = false }
 

@@ -512,7 +512,7 @@ colors, and `q` exits.
 ## Terminal search
 
 ```sh
-cargo test --release --locked --no-default-features -p cagents --features host --lib \
+cargo test --release --locked --no-default-features -p cagents-terminal-host --lib \
   benchmark_ -- --ignored --nocapture --test-threads=1
 ```
 

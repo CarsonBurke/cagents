@@ -1354,7 +1354,7 @@ impl HeldChild {
 /// It runs as an initializer (`.init_array`, Mach-O's `__mod_init_func`),
 /// before `main`, so every image that can start a
 /// holder can also be one: the daemon, and any test harness that links the
-/// host library. None of them needs a hook in its own `main`, and a holder
+/// terminal host. None of them needs a hook in its own `main`, and a holder
 /// never initializes anything it does not use. Any other invocation costs one
 /// read of its own command line.
 #[used]

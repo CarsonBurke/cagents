@@ -295,9 +295,7 @@ pub struct ClaudeAttributionOverlay {
 /// Resolve the managed preference at the spawn boundary and keep it out of
 /// the recipe used for the next restore. Explicit attribution wins.
 #[cfg(feature = "host")]
-pub(crate) fn claude_attribution_overlay(
-    launch: &LaunchRecipe,
-) -> Option<ClaudeAttributionOverlay> {
+pub fn claude_attribution_overlay(launch: &LaunchRecipe) -> Option<ClaudeAttributionOverlay> {
     claude_attribution_overlay_with(
         launch,
         crate::agent::claude::attribution::managed_attribution,
@@ -1747,10 +1745,7 @@ pub struct ForegroundObservation {
 /// `environ` and lists its children, so the second descent doubled the cost of
 /// an observation without being able to see anything the first could not.
 #[cfg(feature = "host")]
-pub(crate) fn foreground_observation(
-    pid: libc::pid_t,
-    base: &LaunchRecipe,
-) -> ForegroundObservation {
+pub fn foreground_observation(pid: libc::pid_t, base: &LaunchRecipe) -> ForegroundObservation {
     let Some(group) = foreground_group(pid) else {
         return ForegroundObservation::default();
     };

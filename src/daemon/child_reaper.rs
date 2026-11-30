@@ -247,11 +247,7 @@ impl Reservation {
     /// Only a registered terminal holder retained after unconfirmed ordinary
     /// shutdown may outlive this daemon without blocking its exit. Its recovery
     /// record remains authoritative; the reaper still owns the exact child.
-    pub(crate) fn retain_recoverable(
-        self,
-        child: Child,
-        pin: PinnedChild,
-    ) -> Result<(), RetainError> {
+    pub fn retain_recoverable(self, child: Child, pin: PinnedChild) -> Result<(), RetainError> {
         self.retain_with_recovery(child, pin, true)
     }
 

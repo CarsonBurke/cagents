@@ -2,11 +2,7 @@
 pub mod holder;
 mod hosted;
 pub mod ipc;
-#[cfg(feature = "host")]
-mod reactor;
 mod search;
-#[cfg(feature = "host")]
-mod service_init;
 mod snapshot;
 pub use search::SearchMatch;
 #[cfg(feature = "ui")]
@@ -20,8 +16,6 @@ mod widget;
 pub use widget::SnapshotPreview;
 #[cfg(feature = "ui")]
 pub use widget::{drop_faces_without_advances, monospace_font};
-#[cfg(feature = "host")]
-mod worker;
 
 /// Raw PTY bytes retained per terminal transcript. Full-screen apps repaint
 /// constantly, so an unbounded log turns one animated pane into endless writes.
@@ -59,23 +53,3 @@ pub use types::{
 pub use widget::ReviewInputBarrier;
 #[cfg(feature = "ui")]
 pub use widget::{CellMetrics, TerminalWidget};
-#[cfg(feature = "host")]
-pub use worker::ParkedTerminalPromotion;
-#[cfg(all(any(test, feature = "test-support"), feature = "host"))]
-pub use worker::RenderStreamFixture;
-#[cfg(feature = "host")]
-pub use worker::TerminalHandle;
-#[cfg(feature = "host")]
-pub use worker::TerminalRetirement;
-#[cfg(feature = "host")]
-pub use worker::TerminalStartError;
-#[cfg(feature = "host")]
-pub use worker::UpgradeSnapshot;
-#[cfg(feature = "host")]
-pub use worker::WeakTerminalHandle;
-#[cfg(all(any(test, feature = "test-support"), feature = "host"))]
-pub use worker::flush_archived_notices;
-#[cfg(all(feature = "host", target_os = "macos"))]
-pub use worker::holder::protects_replay as holder_protects_replay;
-#[cfg(feature = "host")]
-pub use worker::holder::{inspect as inspect_holder, inspect_current as inspect_current_holder};
