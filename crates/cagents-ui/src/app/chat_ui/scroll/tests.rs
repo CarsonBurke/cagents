@@ -1,4 +1,55 @@
 use super::*;
+use crate::app::chat_ui::test_support::operated;
+
+/// A [`transcript_observed`] call that follows the end, with no anchors, and
+/// nothing observed, remembered, pending, preparing, found or unloaded
+/// unless a field says otherwise.
+struct Observed<'a> {
+    target: Target,
+    subagent: Option<&'a str>,
+    follow_end: bool,
+    items: Vec<(Id, &'a str)>,
+    observations: Observations,
+    memory: Memory,
+    pending: bool,
+    preparing: HashSet<&'a str>,
+    find: Option<find_navigation::Intent>,
+    history: History<'a>,
+}
+
+impl<'a> Observed<'a> {
+    fn new(target: Target) -> Self {
+        Self {
+            target,
+            subagent: None,
+            follow_end: true,
+            items: vec![],
+            observations: Observations::default(),
+            memory: Memory::default(),
+            pending: false,
+            preparing: HashSet::new(),
+            find: None,
+            history: History::default(),
+        }
+    }
+
+    fn view(self, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+        transcript_observed(
+            content,
+            self.target,
+            self.subagent,
+            vec![],
+            self.follow_end,
+            self.items,
+            self.observations,
+            self.memory,
+            self.pending,
+            self.preparing,
+            self.find,
+            self.history,
+        )
+    }
+}
 
 const BOTH: Pages = Pages {
     earlier: true,
@@ -51,23 +102,15 @@ fn a_pane_inspector_keeps_modifier_releases_without_scrolling_covered_history() 
     let limits = layout::Limits::new(Size::ZERO, bounds.size());
     let make = |covered: bool| {
         crate::interaction::exclusive_layer(
-            transcript_observed(
-                item(
-                    "body",
-                    widget::Space::new().height(2_000).width(Length::Fill),
-                ),
-                target,
-                None,
-                vec![],
-                true,
-                vec![(item_id("body"), "body")],
-                Observations::default(),
-                memory.clone(),
-                false,
-                HashSet::new(),
-                None,
-                History::default(),
-            ),
+            Observed {
+                items: vec![(item_id("body"), "body")],
+                memory: memory.clone(),
+                ..Observed::new(target)
+            }
+            .view(item(
+                "body",
+                widget::Space::new().height(2_000).width(Length::Fill),
+            )),
             covered.then(|| {
                 widget::container(widget::Space::new())
                     .width(Length::Fill)
@@ -90,10 +133,7 @@ fn a_pane_inspector_keeps_modifier_releases_without_scrolling_covered_history() 
             );
         };
     let read = |element: &mut Element<'_, Message>, tree: &mut Tree, node: &layout::Node| {
-        let mut position = position();
-        element
-            .as_widget_mut()
-            .operate(tree, Layout::new(node), &renderer, &mut position);
+        let position = operated(element, tree, node, &renderer, position());
         position.top.expect("native transcript scroll position")
     };
     let modifiers = |value| Event::Keyboard(keyboard::Event::ModifiersChanged(value));
@@ -288,23 +328,11 @@ fn a_reader_at_the_end_follows_growth_whose_estimate_is_corrected_by_measurement
                 .collect(),
             Default::default(),
         );
-        transcript_observed(
-            column,
-            Target {
-                card: CardId::new(),
-                generation: 0,
-            },
-            None,
-            vec![],
-            true,
-            vec![],
-            Observations::default(),
-            Memory::default(),
-            false,
-            HashSet::new(),
-            None,
-            History::default(),
-        )
+        Observed::new(Target {
+            card: CardId::new(),
+            generation: 0,
+        })
+        .view(column)
     }
     let renderer = crate::app::tests::headless_renderer();
     let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
@@ -312,10 +340,7 @@ fn a_reader_at_the_end_follows_growth_whose_estimate_is_corrected_by_measurement
     let mut tree = Tree::new(&element);
     let end_distance = |element: &mut Element<'static, Message>, tree: &mut Tree| {
         let node = element.as_widget_mut().layout(tree, &renderer, &limits);
-        let mut top = ReadTop::default();
-        element
-            .as_widget_mut()
-            .operate(tree, Layout::new(&node), &renderer, &mut top);
+        let top = operated(element, tree, &node, &renderer, ReadTop::default());
         let travel = node.children()[0].size().height - node.size().height;
         travel - top.0.expect("a transcript scrollable")
     };
@@ -367,20 +392,11 @@ fn cold_reader_draw_waits_for_more_than_four_actual_virtual_viewport_passes() {
     memory.request_edge(None, Edge::Start);
     let draws = Rc::new(std::cell::RefCell::new(Vec::new()));
     let clicks = Rc::new(Cell::new(0));
-    let mut element = transcript_observed(
-        nested(10, draws.clone(), clicks.clone()),
-        target,
-        None,
-        vec![],
-        true,
-        vec![],
-        Observations::default(),
+    let mut element = Observed {
         memory,
-        false,
-        HashSet::new(),
-        None,
-        History::default(),
-    );
+        ..Observed::new(target)
+    }
+    .view(nested(10, draws.clone(), clicks.clone()));
     let mut tree = Tree::new(&element);
     let viewport = Rectangle::with_size(Size::new(720.0, 400.0));
     let limits = layout::Limits::new(Size::ZERO, viewport.size());
@@ -480,10 +496,13 @@ fn cold_reader_draw_waits_for_more_than_four_actual_virtual_viewport_passes() {
         "actual nested windows must eventually converge"
     );
     assert!(!tree.state.downcast_ref::<ReaderState>().needs_layout);
-    let mut top = ReadTop::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut top);
+    let top = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(top.0, Some(0.0));
     element.as_widget().draw(
         &tree,
@@ -561,20 +580,17 @@ fn cold_pending_reader_is_unpainted_without_spinning_but_find_and_empty_settle()
     let navigation = find_navigation::State::default();
     let guard = navigation.guard();
     let make = |pending, height| {
-        transcript_observed(
-            item("body", presentation_probe("body", height, &draws, &clicks)),
-            target,
-            None,
-            vec![],
-            true,
-            vec![(item_id("body"), "body")],
-            Observations::default(),
-            memory.clone(),
+        Observed {
+            items: vec![(item_id("body"), "body")],
+            memory: memory.clone(),
             pending,
-            HashSet::new(),
-            Some(guard.clone()),
-            History::default(),
-        )
+            find: Some(guard.clone()),
+            ..Observed::new(target)
+        }
+        .view(item(
+            "body",
+            presentation_probe("body", height, &draws, &clicks),
+        ))
     };
     let viewport = Rectangle::with_size(Size::new(720.0, 400.0));
     let limits = layout::Limits::new(Size::ZERO, viewport.size());
@@ -582,12 +598,7 @@ fn cold_pending_reader_is_unpainted_without_spinning_but_find_and_empty_settle()
         let mut ready = make(false, 2_000.0);
         let mut tree = Tree::new(&ready);
         let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        ready.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut SetBottom(500.0),
-        );
+        operated(&mut ready, &mut tree, &node, &renderer, SetBottom(500.0));
     }
     let mut pending = make(true, 2_000.0);
     let mut tree = Tree::new(&pending);
@@ -624,23 +635,26 @@ fn cold_pending_reader_is_unpainted_without_spinning_but_find_and_empty_settle()
         "source-pending alone cannot spin native layouts"
     );
     assert_eq!(shell.redraw_request(), iced::window::RedrawRequest::Wait);
-    let mut find = ApplyFind {
-        target,
-        scope: TranscriptScope::default(),
-        scroll: card_control_id(target.card, "chat-transcript"),
-        location: LogicalLocation {
-            offset: 800.0,
-            exact: true,
-            stage: 3,
-            shape_pending: None,
-            horizontal: vec![],
+    operated(
+        &mut pending,
+        &mut tree,
+        &node,
+        &renderer,
+        ApplyFind {
+            target,
+            scope: TranscriptScope::default(),
+            scroll: card_control_id(target.card, "chat-transcript"),
+            location: LogicalLocation {
+                offset: 800.0,
+                exact: true,
+                stage: 3,
+                shape_pending: None,
+                horizontal: vec![],
+            },
+            intent: guard.clone(),
+            document: Some(navigation.document_epoch()),
         },
-        intent: guard.clone(),
-        document: Some(navigation.document_epoch()),
-    };
-    pending
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut find);
+    );
     assert!(guard.current());
     assert!(
         !tree.state.downcast_ref::<ReaderState>().restore,
@@ -697,10 +711,7 @@ fn cold_pending_reader_is_unpainted_without_spinning_but_find_and_empty_settle()
     tree.diff(ready.as_widget_mut());
     let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
     assert!(!tree.state.downcast_ref::<ReaderState>().revealing);
-    let mut top = ReadTop::default();
-    ready
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut top);
+    let top = operated(&mut ready, &mut tree, &node, &renderer, ReadTop::default());
     assert_eq!(top.0, Some(800.0));
     ready.as_widget().draw(
         &tree,
@@ -721,20 +732,13 @@ fn cold_pending_reader_is_unpainted_without_spinning_but_find_and_empty_settle()
         .layout(&mut tree, &renderer, &limits);
     assert!(!tree.state.downcast_ref::<ReaderState>().revealing);
     // A new, genuinely empty reader has no geometry to wait for.
-    let mut empty = transcript_observed(
-        widget::column::with_children(Vec::<Element<'_, Message>>::new()),
-        target,
-        None,
-        vec![],
-        true,
-        vec![],
-        Observations::default(),
-        memory.clone(),
-        false,
-        HashSet::new(),
-        None,
-        History::default(),
-    );
+    let mut empty = Observed {
+        memory: memory.clone(),
+        ..Observed::new(target)
+    }
+    .view(widget::column::with_children(
+        Vec::<Element<'_, Message>>::new(),
+    ));
     let mut empty_tree = Tree::new(&empty);
     empty
         .as_widget_mut()
@@ -758,23 +762,16 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
     for pending in [false, true] {
         let memory = Memory::default();
         let make = |pending| {
-            transcript_observed(
-                item(
-                    "body",
-                    widget::Space::new().height(2_000).width(Length::Fill),
-                ),
-                target,
-                None,
-                vec![],
-                true,
-                vec![(item_id("body"), "body")],
-                Observations::default(),
-                memory.clone(),
+            Observed {
+                items: vec![(item_id("body"), "body")],
+                memory: memory.clone(),
                 pending,
-                HashSet::new(),
-                None,
-                History::default(),
-            )
+                ..Observed::new(target)
+            }
+            .view(item(
+                "body",
+                widget::Space::new().height(2_000).width(Length::Fill),
+            ))
         };
         {
             let mut initial = make(false);
@@ -782,20 +779,12 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
             let node = initial
                 .as_widget_mut()
                 .layout(&mut tree, &renderer, &limits);
-            initial.as_widget_mut().operate(
-                &mut tree,
-                Layout::new(&node),
-                &renderer,
-                &mut SetBottom(500.0),
-            );
+            operated(&mut initial, &mut tree, &node, &renderer, SetBottom(500.0));
         }
         let mut reader = make(pending);
         let mut tree = Tree::new(&reader);
         let node = reader.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let mut before = ReadTop::default();
-        reader
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut before);
+        let before = operated(&mut reader, &mut tree, &node, &renderer, ReadTop::default());
         assert_eq!(
             before.0,
             Some(if pending { 1_600.0 } else { 1_100.0 }),
@@ -816,10 +805,7 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
         let mut ready = make(false);
         tree.diff(ready.as_widget_mut());
         let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let mut after = ReadTop::default();
-        ready
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut after);
+        let after = operated(&mut ready, &mut tree, &node, &renderer, ReadTop::default());
         final_tops.push(after.0.unwrap());
     }
     assert!(
@@ -859,33 +845,28 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
         app.cards
             .insert(target.card, CardRuntime::Chat(Box::new(live)));
         let make = |pending, height| {
-            transcript_observed(
-                item(
-                    "body",
-                    widget::Space::new().height(height).width(Length::Fill),
-                ),
-                target,
-                None,
-                vec![],
-                true,
-                vec![(item_id("body"), "body")],
-                observations.clone(),
-                memory.clone(),
+            Observed {
+                items: vec![(item_id("body"), "body")],
+                observations: observations.clone(),
+                memory: memory.clone(),
                 pending,
-                HashSet::new(),
-                None,
-                History::default(),
-            )
+                ..Observed::new(target)
+            }
+            .view(item(
+                "body",
+                widget::Space::new().height(height).width(Length::Fill),
+            ))
         };
         {
             let mut ready = make(false, 2_000.0);
             let mut tree = Tree::new(&ready);
             let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
-            ready.as_widget_mut().operate(
+            operated(
+                &mut ready,
                 &mut tree,
-                Layout::new(&node),
+                &node,
                 &renderer,
-                &mut SetBottom(if bottom { 0.0 } else { 1_600.0 }),
+                SetBottom(if bottom { 0.0 } else { 1_600.0 }),
             );
         }
         // A fitting cold placeholder cannot be mistaken for authoritative
@@ -989,20 +970,14 @@ fn history_reader(
             row
         })
         .collect();
-    transcript_observed(
-        virtualized::column(rows, Default::default()),
-        target,
-        None,
-        vec![],
+    Observed {
         follow_end,
-        ids,
+        items: ids,
         observations,
         memory,
-        false,
-        HashSet::new(),
-        None,
-        History::default(),
-    )
+        ..Observed::new(target)
+    }
+    .view(virtualized::column(rows, Default::default()))
 }
 
 #[test]
@@ -1048,11 +1023,12 @@ fn native_paging_shrinks_to_loaded_content_and_wheels_choose_each_edge() {
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
         assert_eq!(node.children()[0].size().height, height);
-        element.as_widget_mut().operate(
+        operated(
+            &mut element,
             &mut tree,
-            Layout::new(&node),
+            &node,
             &renderer,
-            &mut SetBottom((height - viewport.height).max(0.0) - top),
+            SetBottom((height - viewport.height).max(0.0) - top),
         );
         let node = element
             .as_widget_mut()
@@ -1158,12 +1134,7 @@ fn native_newer_page_keeps_the_surviving_exchange_at_its_screen_position() {
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        element.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut SetBottom(0.0),
-        );
+        operated(&mut element, &mut tree, &node, &renderer, SetBottom(0.0));
         element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
@@ -1191,10 +1162,13 @@ fn native_newer_page_keeps_the_surviving_exchange_at_its_screen_position() {
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        let mut top = ReadTop::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut top);
+        let top = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            ReadTop::default(),
+        );
         assert_eq!(top.0, Some(if fitting { 0.0 } else { 100.0 }));
         assert_eq!(
             screen_y(),
@@ -1354,28 +1328,21 @@ fn dropping_and_recreating_native_trees_preserves_only_the_reader_anchor_memory(
     let memory = Memory::default();
     let observations = Observations::default();
     let make = || {
-        transcript_observed(
-            widget::column::with_children(
-                ["first", "middle", "last"]
-                    .into_iter()
-                    .map(|id| item(id, widget::Space::new().height(500).width(Length::Fill)))
-                    .collect::<Vec<_>>(),
-            ),
-            target,
-            None,
-            vec![],
-            true,
-            ["first", "middle", "last"]
+        Observed {
+            items: ["first", "middle", "last"]
                 .into_iter()
                 .map(|id| (item_id(id), id))
                 .collect(),
-            observations.clone(),
-            memory.clone(),
-            false,
-            HashSet::new(),
-            None,
-            History::default(),
-        )
+            observations: observations.clone(),
+            memory: memory.clone(),
+            ..Observed::new(target)
+        }
+        .view(widget::column::with_children(
+            ["first", "middle", "last"]
+                .into_iter()
+                .map(|id| item(id, widget::Space::new().height(500).width(Length::Fill)))
+                .collect::<Vec<_>>(),
+        ))
     };
     let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
     {
@@ -1384,12 +1351,7 @@ fn dropping_and_recreating_native_trees_preserves_only_the_reader_anchor_memory(
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        element.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut SetBottom(500.0),
-        );
+        operated(&mut element, &mut tree, &node, &renderer, SetBottom(500.0));
         element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
@@ -1403,10 +1365,13 @@ fn dropping_and_recreating_native_trees_preserves_only_the_reader_anchor_memory(
     let node = recreated
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut actual = ReadTop::default();
-    recreated
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+    let actual = operated(
+        &mut recreated,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(
         actual.0,
         Some(600.0),
@@ -1429,24 +1394,18 @@ fn cold_reader_restore_ignores_empty_and_same_item_placeholder_layouts() {
         } else {
             vec!["first", "middle", "last"]
         };
-        transcript_observed(
-            widget::column::with_children(
-                ids.iter()
-                    .map(|id| item(id, widget::Space::new().height(height).width(Length::Fill)))
-                    .collect::<Vec<_>>(),
-            ),
-            target,
-            None,
-            vec![],
-            true,
-            ids.into_iter().map(|id| (item_id(id), id)).collect(),
-            observations.clone(),
-            memory.clone(),
+        Observed {
+            items: ids.iter().map(|id| (item_id(id), *id)).collect(),
+            observations: observations.clone(),
+            memory: memory.clone(),
             pending,
-            HashSet::new(),
-            None,
-            History::default(),
-        )
+            ..Observed::new(target)
+        }
+        .view(widget::column::with_children(
+            ids.iter()
+                .map(|id| item(id, widget::Space::new().height(height).width(Length::Fill)))
+                .collect::<Vec<_>>(),
+        ))
     };
     let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
     {
@@ -1455,12 +1414,7 @@ fn cold_reader_restore_ignores_empty_and_same_item_placeholder_layouts() {
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        element.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut SetBottom(500.0),
-        );
+        operated(&mut element, &mut tree, &node, &renderer, SetBottom(500.0));
         // Deliberately drop before another layout: operations must commit
         // actual native geometry when it changes, just as wheel input does.
     }
@@ -1503,10 +1457,7 @@ fn cold_reader_restore_ignores_empty_and_same_item_placeholder_layouts() {
     let mut ready = make(false, 500);
     tree.diff(ready.as_widget_mut());
     let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
-    let mut actual = ReadTop::default();
-    ready
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+    let actual = operated(&mut ready, &mut tree, &node, &renderer, ReadTop::default());
     assert_eq!(actual.0, Some(600.0));
     // An authoritative empty replacement is different from hydration wait.
     let mut empty = make(false, 0);
@@ -1519,10 +1470,13 @@ fn cold_reader_restore_ignores_empty_and_same_item_placeholder_layouts() {
     let node = replacement
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut actual = ReadTop::default();
-    replacement
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+    let actual = operated(
+        &mut replacement,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(
         actual.0,
         Some(1100.0),
@@ -1540,23 +1494,16 @@ fn actual_native_wheel_survives_tree_drop_before_the_next_layout() {
     let memory = Memory::default();
     let observations = Observations::default();
     let make = || {
-        transcript_observed(
-            item(
-                "body",
-                widget::Space::new().height(2000).width(Length::Fill),
-            ),
-            target,
-            None,
-            vec![],
-            true,
-            vec![(item_id("body"), "body")],
-            observations.clone(),
-            memory.clone(),
-            false,
-            HashSet::new(),
-            None,
-            History::default(),
-        )
+        Observed {
+            items: vec![(item_id("body"), "body")],
+            observations: observations.clone(),
+            memory: memory.clone(),
+            ..Observed::new(target)
+        }
+        .view(item(
+            "body",
+            widget::Space::new().height(2000).width(Length::Fill),
+        ))
     };
     let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
     {
@@ -1588,10 +1535,13 @@ fn actual_native_wheel_survives_tree_drop_before_the_next_layout() {
     let node = restored
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut actual = ReadTop::default();
-    restored
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+    let actual = operated(
+        &mut restored,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(actual.0, Some(expected));
 }
 
@@ -1605,28 +1555,23 @@ fn pending_child_switch_and_current_find_preserve_their_own_native_reader_contex
     let memory = Memory::default();
     let navigation = find_navigation::State::default();
     let make = |context: Option<&'static str>, pending, height| {
-        transcript_observed(
-            widget::column::with_children(
-                ["first", "middle", "last"]
-                    .into_iter()
-                    .map(|id| item(id, widget::Space::new().height(height).width(Length::Fill)))
-                    .collect::<Vec<_>>(),
-            ),
-            target,
-            context,
-            vec![],
-            true,
-            ["first", "middle", "last"]
+        Observed {
+            subagent: context,
+            items: ["first", "middle", "last"]
                 .into_iter()
                 .map(|id| (item_id(id), id))
                 .collect(),
-            Observations::default(),
-            memory.clone(),
+            memory: memory.clone(),
             pending,
-            HashSet::new(),
-            Some(navigation.guard()),
-            History::default(),
-        )
+            find: Some(navigation.guard()),
+            ..Observed::new(target)
+        }
+        .view(widget::column::with_children(
+            ["first", "middle", "last"]
+                .into_iter()
+                .map(|id| item(id, widget::Space::new().height(height).width(Length::Fill)))
+                .collect::<Vec<_>>(),
+        ))
     };
     let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
     let mut element = make(None, false, 500);
@@ -1637,12 +1582,7 @@ fn pending_child_switch_and_current_find_preserve_their_own_native_reader_contex
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        element.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut SetBottom(bottom),
-        );
+        operated(&mut element, &mut tree, &node, &renderer, SetBottom(bottom));
     }
     assert!(
         !memory.restoration_pending(None, false, |id| id == "last"),
@@ -1683,10 +1623,13 @@ fn pending_child_switch_and_current_find_preserve_their_own_native_reader_contex
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut actual = ReadTop::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+    let actual = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(actual.0, Some(600.0));
     drop(tree);
     memory.request_edge(None, Edge::End);
@@ -1737,10 +1680,7 @@ fn pending_child_switch_and_current_find_preserve_their_own_native_reader_contex
     let mut ready = make(None, false, 500);
     tree.diff(ready.as_widget_mut());
     let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
-    let mut actual = ReadTop::default();
-    ready
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+    let actual = operated(&mut ready, &mut tree, &node, &renderer, ReadTop::default());
     assert_eq!(
         actual.0,
         Some(900.0),
@@ -1759,24 +1699,19 @@ fn superseded_latest_refresh_keeps_native_find_and_overlap_without_waiting_for_u
     let navigation = find_navigation::State::default();
     let memory = Memory::default();
     let make = |context, ids: Vec<&'static str>, height, preparing| {
-        transcript_observed(
-            widget::column::with_children(
-                ids.iter()
-                    .map(|id| item(id, widget::Space::new().height(height).width(Length::Fill)))
-                    .collect::<Vec<_>>(),
-            ),
-            target,
-            context,
-            vec![],
-            true,
-            ids.into_iter().map(|id| (item_id(id), id)).collect(),
-            Observations::default(),
-            memory.clone(),
-            false,
+        Observed {
+            subagent: context,
+            items: ids.iter().map(|id| (item_id(id), *id)).collect(),
+            memory: memory.clone(),
             preparing,
-            Some(navigation.guard()),
-            History::default(),
-        )
+            find: Some(navigation.guard()),
+            ..Observed::new(target)
+        }
+        .view(widget::column::with_children(
+            ids.iter()
+                .map(|id| item(id, widget::Space::new().height(height).width(Length::Fill)))
+                .collect::<Vec<_>>(),
+        ))
     };
     let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
     let old = vec!["first", "middle", "last"];
@@ -1785,12 +1720,7 @@ fn superseded_latest_refresh_keeps_native_find_and_overlap_without_waiting_for_u
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    element.as_widget_mut().operate(
-        &mut tree,
-        Layout::new(&node),
-        &renderer,
-        &mut SetBottom(500.0),
-    );
+    operated(&mut element, &mut tree, &node, &renderer, SetBottom(500.0));
     memory.preserve_refresh(42, 10);
     let document = navigation.document_epoch();
     navigation.changed_document();
@@ -1814,10 +1744,13 @@ fn superseded_latest_refresh_keeps_native_find_and_overlap_without_waiting_for_u
         &renderer,
         &mut apply(document),
     );
-    let mut actual = ReadTop::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+    let actual = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(actual.0, Some(600.0), "stale Find cannot change reader");
     element.as_widget_mut().operate(
         &mut tree,
@@ -1825,10 +1758,13 @@ fn superseded_latest_refresh_keeps_native_find_and_overlap_without_waiting_for_u
         &renderer,
         &mut apply(navigation.document_epoch()),
     );
-    let mut actual = ReadTop::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+    let actual = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(actual.0, Some(900.0), "current accepted native Find wins");
     memory.latest_source(Some(9), 11, false, false);
     assert!(
@@ -1849,12 +1785,7 @@ fn superseded_latest_refresh_keeps_native_find_and_overlap_without_waiting_for_u
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    element.as_widget_mut().operate(
-        &mut tree,
-        Layout::new(&node),
-        &renderer,
-        &mut SetBottom(300.0),
-    );
+    operated(&mut element, &mut tree, &node, &renderer, SetBottom(300.0));
     let replacement = vec![
         "replacement-first",
         "replacement-middle",
@@ -1888,10 +1819,13 @@ fn superseded_latest_refresh_keeps_native_find_and_overlap_without_waiting_for_u
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut actual = ReadTop::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+    let actual = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(
         actual.0,
         Some(900.0),
@@ -1908,12 +1842,7 @@ fn superseded_latest_refresh_keeps_native_find_and_overlap_without_waiting_for_u
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    element.as_widget_mut().operate(
-        &mut tree,
-        Layout::new(&node),
-        &renderer,
-        &mut SetBottom(500.0),
-    );
+    operated(&mut element, &mut tree, &node, &renderer, SetBottom(500.0));
     memory.preserve_refresh(43, 11);
     memory.latest_source(Some(11), 12, false, false);
     element = make(
@@ -1926,10 +1855,13 @@ fn superseded_latest_refresh_keeps_native_find_and_overlap_without_waiting_for_u
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut actual = ReadTop::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+    let actual = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(
         actual.0,
         Some(1100.0),
@@ -1956,30 +1888,22 @@ fn cold_fitting_native_home_end_and_wheel_keep_explicit_context_intent() {
         for (edge, wheel_cancels) in [(Edge::Start, false), (Edge::End, false), (Edge::End, true)] {
             let memory = Memory::default();
             let make = |pending, height| {
-                transcript_observed(
-                    widget::column::with_children(
-                        ["first", "middle", "last"]
-                            .into_iter()
-                            .map(|id| {
-                                item(id, widget::Space::new().height(height).width(Length::Fill))
-                            })
-                            .collect::<Vec<_>>(),
-                    ),
-                    target,
-                    context,
-                    vec![],
-                    true,
-                    ["first", "middle", "last"]
+                Observed {
+                    subagent: context,
+                    items: ["first", "middle", "last"]
                         .into_iter()
                         .map(|id| (item_id(id), id))
                         .collect(),
-                    Observations::default(),
-                    memory.clone(),
+                    memory: memory.clone(),
                     pending,
-                    HashSet::new(),
-                    None,
-                    History::default(),
-                )
+                    ..Observed::new(target)
+                }
+                .view(widget::column::with_children(
+                    ["first", "middle", "last"]
+                        .into_iter()
+                        .map(|id| item(id, widget::Space::new().height(height).width(Length::Fill)))
+                        .collect::<Vec<_>>(),
+                ))
             };
             {
                 let mut element = make(false, 500);
@@ -1987,12 +1911,7 @@ fn cold_fitting_native_home_end_and_wheel_keep_explicit_context_intent() {
                 let node = element
                     .as_widget_mut()
                     .layout(&mut tree, &renderer, &limits);
-                element.as_widget_mut().operate(
-                    &mut tree,
-                    Layout::new(&node),
-                    &renderer,
-                    &mut SetBottom(500.0),
-                );
+                operated(&mut element, &mut tree, &node, &renderer, SetBottom(500.0));
             }
             memory.request_edge(context, edge);
             let mut pending = make(true, 20);
@@ -2007,17 +1926,23 @@ fn cold_fitting_native_home_end_and_wheel_keep_explicit_context_intent() {
                     y: Some(if edge == Edge::Start { 1.0 } else { 0.0 }),
                 },
             );
-            let mut before = ReadTop::default();
-            pending
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut before);
+            let before = operated(
+                &mut pending,
+                &mut tree,
+                &node,
+                &renderer,
+                ReadTop::default(),
+            );
             pending
                 .as_widget_mut()
                 .operate(&mut tree, Layout::new(&node), &renderer, &mut snap);
-            let mut after = ReadTop::default();
-            pending
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut after);
+            let after = operated(
+                &mut pending,
+                &mut tree,
+                &node,
+                &renderer,
+                ReadTop::default(),
+            );
             assert_eq!(
                 (before.0, after.0),
                 (Some(0.0), Some(0.0)),
@@ -2059,10 +1984,7 @@ fn cold_fitting_native_home_end_and_wheel_keep_explicit_context_intent() {
             let mut ready = make(false, 500);
             tree.diff(ready.as_widget_mut());
             let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
-            let mut actual = ReadTop::default();
-            ready
-                .as_widget_mut()
-                .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+            let actual = operated(&mut ready, &mut tree, &node, &renderer, ReadTop::default());
             assert_eq!(
                 actual.0,
                 Some(if wheel_cancels {
@@ -2075,20 +1997,12 @@ fn cold_fitting_native_home_end_and_wheel_keep_explicit_context_intent() {
             );
             assert_eq!(memory.edge(context), None);
             memory.request_edge(context, Edge::End);
-            let mut empty = transcript_observed(
-                widget::Space::new().height(0).width(Length::Fill),
-                target,
-                context,
-                vec![],
-                true,
-                vec![],
-                Observations::default(),
-                memory.clone(),
-                false,
-                HashSet::new(),
-                None,
-                History::default(),
-            );
+            let mut empty = Observed {
+                subagent: context,
+                memory: memory.clone(),
+                ..Observed::new(target)
+            }
+            .view(widget::Space::new().height(0).width(Length::Fill));
             tree.diff(empty.as_widget_mut());
             empty.as_widget_mut().layout(&mut tree, &renderer, &limits);
             assert_eq!(
@@ -2132,44 +2046,36 @@ fn queued_edge_operation_refuses_new_generation_and_source_document() {
             navigation.changed_document();
             target
         };
-        let mut element = transcript_observed(
-            item(
-                "body",
-                widget::Space::new().height(2000).width(Length::Fill),
-            ),
-            current,
-            None,
-            vec![],
-            true,
-            vec![(item_id("body"), "body")],
-            Observations::default(),
-            Memory::default(),
-            false,
-            HashSet::new(),
-            None,
-            History::default(),
-        );
+        let mut element = Observed {
+            items: vec![(item_id("body"), "body")],
+            ..Observed::new(current)
+        }
+        .view(item(
+            "body",
+            widget::Space::new().height(2000).width(Length::Fill),
+        ));
         let mut tree = Tree::new(&element);
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        element.as_widget_mut().operate(
+        operated(&mut element, &mut tree, &node, &renderer, SetBottom(500.0));
+        let before = operated(
+            &mut element,
             &mut tree,
-            Layout::new(&node),
+            &node,
             &renderer,
-            &mut SetBottom(500.0),
+            ReadTop::default(),
         );
-        let mut before = ReadTop::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut before);
         element
             .as_widget_mut()
             .operate(&mut tree, Layout::new(&node), &renderer, &mut queued);
-        let mut after = ReadTop::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut after);
+        let after = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            ReadTop::default(),
+        );
         assert_eq!(before.0, Some(1100.0));
         assert_eq!(
             after.0, before.0,
@@ -2293,20 +2199,13 @@ fn find_geometry_and_corrections_stay_in_the_exact_mounted_transcript() {
     ))
     .id(horizontal_id.clone());
     let pane = |body, target, guard| {
-        widget::container(transcript_observed(
-            item("opaque-item", body),
-            target,
-            None,
-            vec![],
-            true,
-            vec![],
-            Observations::default(),
-            Memory::default(),
-            false,
-            HashSet::new(),
-            Some(guard),
-            History::default(),
-        ))
+        widget::container(
+            Observed {
+                find: Some(guard),
+                ..Observed::new(target)
+            }
+            .view(item("opaque-item", body)),
+        )
         .width(400)
         .height(400)
         .into()
@@ -2342,27 +2241,36 @@ fn find_geometry_and_corrections_stay_in_the_exact_mounted_transcript() {
             .all(|(id, _)| *id != horizontal_id),
         "neighbor reader IDs never enter the wanted result"
     );
-    let mut before = Offsets::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut before);
+    let before = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        Offsets::default(),
+    );
     let mut defense = location.clone();
     defense.horizontal.push((horizontal_id.clone(), 1500.0));
-    let mut apply = ApplyFind {
-        target: wanted,
-        scope: TranscriptScope::default(),
-        scroll: card_control_id(wanted.card, "chat-transcript"),
-        location: defense,
-        intent: wanted_state.guard(),
-        document: Some(wanted_state.document_epoch()),
-    };
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut apply);
-    let mut after = Offsets::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut after);
+    let mut apply = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ApplyFind {
+            target: wanted,
+            scope: TranscriptScope::default(),
+            scroll: card_control_id(wanted.card, "chat-transcript"),
+            location: defense,
+            intent: wanted_state.guard(),
+            document: Some(wanted_state.document_epoch()),
+        },
+    );
+    let after = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        Offsets::default(),
+    );
     assert_ne!(
         before.0[&card_control_id(wanted.card, "chat-transcript")].y,
         after.0[&card_control_id(wanted.card, "chat-transcript")].y,
@@ -2444,17 +2352,23 @@ fn find_geometry_and_corrections_stay_in_the_exact_mounted_transcript() {
         intent: wanted_state.guard(),
         document: Some(wanted_state.document_epoch()),
     };
-    let mut before = Offsets::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut before);
+    let before = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        Offsets::default(),
+    );
     element
         .as_widget_mut()
         .operate(&mut tree, Layout::new(&node), &renderer, &mut stale);
-    let mut after = Offsets::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut after);
+    let after = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        Offsets::default(),
+    );
     assert_eq!(
         before.0, after.0,
         "a stale-generation operation cannot mutate native readers"
@@ -2504,29 +2418,35 @@ fn find_geometry_and_corrections_stay_in_the_exact_mounted_transcript() {
         (0.0, Some(f32::NEG_INFINITY)),
         (0.0, Some(f32::NAN)),
     ] {
-        let mut invalid = ApplyFind {
-            target: wanted,
-            scope: TranscriptScope::default(),
-            scroll: card_control_id(wanted.card, "chat-transcript"),
-            location: LogicalLocation {
-                offset,
-                exact: false,
-                stage: 0,
-                shape_pending: None,
-                horizontal: horizontal
-                    .map(|x| vec![(owned_horizontal_id.clone(), x)])
-                    .unwrap_or_default(),
+        let mut invalid = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            ApplyFind {
+                target: wanted,
+                scope: TranscriptScope::default(),
+                scroll: card_control_id(wanted.card, "chat-transcript"),
+                location: LogicalLocation {
+                    offset,
+                    exact: false,
+                    stage: 0,
+                    shape_pending: None,
+                    horizontal: horizontal
+                        .map(|x| vec![(owned_horizontal_id.clone(), x)])
+                        .unwrap_or_default(),
+                },
+                intent: wanted_state.guard(),
+                document: Some(wanted_state.document_epoch()),
             },
-            intent: wanted_state.guard(),
-            document: Some(wanted_state.document_epoch()),
-        };
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut invalid);
-        let mut rejected = Offsets::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut rejected);
+        );
+        let rejected = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Offsets::default(),
+        );
         assert_eq!(
             after.0, rejected.0,
             "nonfinite Find offsets cannot mutate a native reader"
@@ -2684,67 +2604,85 @@ fn queued_find_operations_check_live_intent_and_document_before_native_scroll() 
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut apply = ApplyFind {
-        target,
-        scope: TranscriptScope::default(),
-        scroll: card_control_id(target.card, "chat-transcript"),
-        location: location.clone(),
-        intent: guard.clone(),
-        document: Some(epoch),
-    };
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut apply);
-    let mut before = ReadTop::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut before);
+    operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ApplyFind {
+            target,
+            scope: TranscriptScope::default(),
+            scroll: card_control_id(target.card, "chat-transcript"),
+            location: location.clone(),
+            intent: guard.clone(),
+            document: Some(epoch),
+        },
+    );
+    let before = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert!(
         before.0.is_some_and(|top| top > 0.0),
         "positive control actually changed native scroll"
     );
     state.changed_document();
-    let mut stale = ApplyFind {
-        target,
-        scope: TranscriptScope::default(),
-        scroll: card_control_id(target.card, "chat-transcript"),
-        location: LogicalLocation {
-            offset: 0.0,
-            ..location.clone()
+    operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ApplyFind {
+            target,
+            scope: TranscriptScope::default(),
+            scroll: card_control_id(target.card, "chat-transcript"),
+            location: LogicalLocation {
+                offset: 0.0,
+                ..location.clone()
+            },
+            intent: guard.clone(),
+            document: Some(epoch),
         },
-        intent: guard.clone(),
-        document: Some(epoch),
-    };
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut stale);
-    let mut after = ReadTop::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut after);
+    );
+    let after = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(
         before.0, after.0,
         "document changed after task creation rejects actual mutation"
     );
     guard.cancel();
-    let mut canceled = ApplyFind {
-        target,
-        scope: TranscriptScope::default(),
-        scroll: card_control_id(target.card, "chat-transcript"),
-        location: LogicalLocation {
-            offset: 0.0,
-            ..location
+    operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ApplyFind {
+            target,
+            scope: TranscriptScope::default(),
+            scroll: card_control_id(target.card, "chat-transcript"),
+            location: LogicalLocation {
+                offset: 0.0,
+                ..location
+            },
+            intent: guard,
+            document: None,
         },
-        intent: guard,
-        document: None,
-    };
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut canceled);
-    let mut after = ReadTop::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut after);
+    );
+    let after = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(
         before.0, after.0,
         "even a coarse queued operation cannot override newer input"
@@ -2770,41 +2708,35 @@ fn find_corrections_preserve_their_intent_but_native_nested_wheels_cancel_it() {
         } else {
             widget::Space::new().height(10_000).width(400).into()
         };
-        let mut element = transcript_observed(
-            content,
-            target,
-            None,
-            vec![],
-            true,
-            vec![],
-            Observations::default(),
-            Memory::default(),
-            false,
-            HashSet::new(),
-            Some(guard.clone()),
-            History::default(),
-        );
+        let mut element = Observed {
+            find: Some(guard.clone()),
+            ..Observed::new(target)
+        }
+        .view(content);
         let mut tree = Tree::new(&element);
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        let mut apply = ApplyFind {
-            target,
-            scope: TranscriptScope::default(),
-            scroll: card_control_id(target.card, "chat-transcript"),
-            location: LogicalLocation {
-                offset: 600.0,
-                exact: true,
-                stage: 3,
-                shape_pending: None,
-                horizontal: Vec::new(),
+        operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            ApplyFind {
+                target,
+                scope: TranscriptScope::default(),
+                scroll: card_control_id(target.card, "chat-transcript"),
+                location: LogicalLocation {
+                    offset: 600.0,
+                    exact: true,
+                    stage: 3,
+                    shape_pending: None,
+                    horizontal: Vec::new(),
+                },
+                intent: guard.clone(),
+                document: Some(state.document_epoch()),
             },
-            intent: guard.clone(),
-            document: Some(state.document_epoch()),
-        };
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut apply);
+        );
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
@@ -2929,11 +2861,12 @@ fn logical_find_realizes_a_distant_chunk_and_centers_its_mounted_glyph() {
         let mut node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        element.as_widget_mut().operate(
+        operated(
+            &mut element,
             &mut tree,
-            Layout::new(&node),
+            &node,
             &renderer,
-            &mut SetBottom(f32::MAX),
+            SetBottom(f32::MAX),
         );
         node = element
             .as_widget_mut()
@@ -2972,11 +2905,12 @@ fn logical_find_realizes_a_distant_chunk_and_centers_its_mounted_glyph() {
                 .take()
                 .expect("offscreen descriptors remain navigable");
             exact = location.exact;
-            element.as_widget_mut().operate(
+            operated(
+                &mut element,
                 &mut tree,
-                Layout::new(&node),
+                &node,
                 &renderer,
-                &mut SetBottom(location.offset),
+                SetBottom(location.offset),
             );
             node = element
                 .as_widget_mut()
@@ -3032,18 +2966,21 @@ fn logical_find_realizes_a_distant_chunk_and_centers_its_mounted_glyph() {
                 }
             }
         }
-        let mut visible = Visible {
-            scroll: card_control_id(target.card, "chat-transcript"),
-            identity,
-            byte,
-            translation: Vector::ZERO,
-            pending: None,
-            viewport: None,
-            glyph: None,
-        };
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut visible);
+        let visible = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Visible {
+                scroll: card_control_id(target.card, "chat-transcript"),
+                identity,
+                byte,
+                translation: Vector::ZERO,
+                pending: None,
+                viewport: None,
+                glyph: None,
+            },
+        );
         let glyph = visible.glyph.expect("the requested chunk is mounted");
         let viewport = visible.viewport.unwrap();
         assert!(glyph.y >= viewport.y && glyph.y + glyph.height <= viewport.y + viewport.height);
@@ -3068,20 +3005,11 @@ fn native_geometry_updates_the_reader_without_echoing_a_model_message() {
         generation: 0,
     };
     let make = |height| {
-        transcript_observed(
-            widget::Space::new().height(height).width(Length::Fill),
-            target,
-            None,
-            vec![],
-            true,
-            vec![],
-            observations.clone(),
-            Memory::default(),
-            false,
-            HashSet::new(),
-            None,
-            History::default(),
-        )
+        Observed {
+            observations: observations.clone(),
+            ..Observed::new(target)
+        }
+        .view(widget::Space::new().height(height).width(Length::Fill))
     };
     let bounds = Rectangle::with_size(Size::new(400.0, 400.0));
     let limits = layout::Limits::new(Size::ZERO, bounds.size());
@@ -3182,19 +3110,9 @@ fn wheeling_out_of_failed_unfetched_history_reports_the_retry_visibility_change(
         unfetched: Some(60),
         ..Default::default()
     };
-    let mut element = transcript_observed(
-        widget::Space::new().height(1_400.0).width(Length::Fill),
-        target,
-        None,
-        vec![],
-        true,
-        vec![],
-        observations.clone(),
-        Memory::default(),
-        false,
-        HashSet::new(),
-        None,
-        History {
+    let mut element = Observed {
+        observations: observations.clone(),
+        history: History {
             unloaded: view::Unloaded {
                 before: 600.0,
                 after: 0.0,
@@ -3202,19 +3120,16 @@ fn wheeling_out_of_failed_unfetched_history_reports_the_retry_visibility_change(
             earlier_failure: Some(history),
             ..History::default()
         },
-    );
+        ..Observed::new(target)
+    }
+    .view(widget::Space::new().height(1_400.0).width(Length::Fill));
     let bounds = Rectangle::with_size(Size::new(400.0, 400.0));
     let limits = layout::Limits::new(Size::ZERO, bounds.size());
     let mut tree = Tree::new(&element);
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    element.as_widget_mut().operate(
-        &mut tree,
-        Layout::new(&node),
-        &renderer,
-        &mut SetBottom(650.0),
-    );
+    operated(&mut element, &mut tree, &node, &renderer, SetBottom(650.0));
     let mut report = |event, messages: &mut Vec<Message>| {
         element.as_widget_mut().update(
             &mut tree,
@@ -3354,12 +3269,7 @@ fn native_layout_reports_fitting_content_and_anchors_real_column_children() {
     let node = initial
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    initial.as_widget_mut().operate(
-        &mut tree,
-        Layout::new(&node),
-        &renderer,
-        &mut SetBottom(1000.0),
-    );
+    operated(&mut initial, &mut tree, &node, &renderer, SetBottom(1000.0));
     initial.as_widget_mut().update(
         &mut tree,
         &event,
@@ -3381,10 +3291,13 @@ fn native_layout_reports_fitting_content_and_anchors_real_column_children() {
     let node = updated
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut measured = ReadTop::default();
-    updated
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut measured);
+    let measured = operated(
+        &mut updated,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(measured.0, Some(900.0));
     messages.clear();
     updated.as_widget_mut().update(
@@ -3424,16 +3337,19 @@ fn native_layout_reports_fitting_content_and_anchors_real_column_children() {
         matches!(messages.as_slice(), [Message::ChatUi(Action::Scrolled(_, None, scroll, None))]
         if *scroll == Scroll::new(2100.0, 2500.0, 400.0))
     );
-    let mut home = operation::scrollable::snap_to::<()>(
-        card_control_id(target.card, "chat-transcript"),
-        iced::widget::scrollable::RelativeOffset {
-            x: None,
-            y: Some(1.0),
-        },
+    operated(
+        &mut replaced,
+        &mut tree,
+        &node,
+        &renderer,
+        operation::scrollable::snap_to::<()>(
+            card_control_id(target.card, "chat-transcript"),
+            iced::widget::scrollable::RelativeOffset {
+                x: None,
+                y: Some(1.0),
+            },
+        ),
     );
-    replaced
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut home);
     messages.clear();
     replaced.as_widget_mut().update(
         &mut tree,
@@ -3534,12 +3450,7 @@ fn nested_output_consumes_wheel_without_paging_transcript() {
         &renderer,
         &layout::Limits::new(Size::ZERO, bounds.size()),
     );
-    element.as_widget_mut().operate(
-        &mut tree,
-        Layout::new(&node),
-        &renderer,
-        &mut SetBottom(1200.0),
-    );
+    operated(&mut element, &mut tree, &node, &renderer, SetBottom(1200.0));
     let mut messages = Vec::new();
     let mut clipboard = iced::advanced::clipboard::Null;
     // Consume the deliberate outer navigation before wheeling its child.
@@ -3572,10 +3483,13 @@ fn nested_output_consumes_wheel_without_paging_transcript() {
         messages.is_empty(),
         "output scroll must not become outer pagination: {messages:?}"
     );
-    let mut measured = ReadTop::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut measured);
+    let measured = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadTop::default(),
+    );
     assert_eq!(measured.0, Some(0.0));
     // The same upward gesture over plain transcript is a retry at its edge.
     element.as_widget_mut().update(
@@ -4111,11 +4025,12 @@ fn regrouped_answer_and_tool_keep_their_measured_reading_position() {
         let node = initial
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        initial.as_widget_mut().operate(
+        operated(
+            &mut initial,
             &mut tree,
-            Layout::new(&node),
+            &node,
             &renderer,
-            &mut SetBottom(1000.0 - top),
+            SetBottom(1000.0 - top),
         );
         // A second layout captures the native reading position before the
         // prompt is evicted and the answer becomes the group's first row.
@@ -4139,9 +4054,7 @@ fn regrouped_answer_and_tool_keep_their_measured_reading_position() {
         );
         tree.diff(next.as_widget_mut());
         let node = next.as_widget_mut().layout(&mut tree, &renderer, &limits);
-        let mut actual = ReadTop::default();
-        next.as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut actual);
+        let actual = operated(&mut next, &mut tree, &node, &renderer, ReadTop::default());
         let memory = tree.state.downcast_ref::<ReaderState>().memory.0.borrow();
         let context = &memory.contexts[0];
         assert_eq!(
