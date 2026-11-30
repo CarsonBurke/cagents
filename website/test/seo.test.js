@@ -101,7 +101,7 @@ test("the built home page has a canonical preview and structured data matching i
   assert.ok(notes.includes(`<link rel="alternate" type="application/atom+xml" title="cagents releases" href="${SITE}releases.xml"`));
   assert.deepEqual([...notes.matchAll(/<article class="release[^"]*" id="([^"]+)"/g)].map(([, tag]) => tag).slice(0, 2), ["v0.3.0", "v0.2.6"]);
   assert.doesNotMatch(notes, /v0\.3\.1/);
-  assert.ok(notes.includes('href="../#top"'), "the release notes page links home");
+  assert.ok(notes.includes('<a class="brand" href="../"'), "the release notes page links home");
   const feed = await readFile(join(outDir, "releases.xml"), "utf8");
   assert.match(feed, /^<\?xml version="1\.0" encoding="utf-8"\?>\n<feed xmlns="http:\/\/www\.w3\.org\/2005\/Atom">/);
   assert.deepEqual([...feed.matchAll(/<title>cagents (v[^<]+)<\/title>/g)].map(([, tag]) => tag).slice(0, 2), ["v0.3.0", "v0.2.6"]);
