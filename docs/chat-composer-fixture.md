@@ -287,6 +287,14 @@ the tests"},"result":"error[E0308]: mismatched types","is_error":true}`.
 Every turn emits each call and its result in order, before its answer, and
 records them in the synthetic history like the other behaviors.
 
+To show a plan waiting for approval, write the plan's Markdown to
+`fixture-plan.md`. Every turn then proposes it as Claude does on leaving plan
+mode: the session reports plan mode, the turn calls `ExitPlanMode` with the
+plan, and asks for the answer only a person may give, then waits. Approving
+the plan switches the session to the mode the answer names and starts on it;
+keeping it planning shows what was sent back and stays in plan mode. The plan
+is also copied to the config directory's `plans/`, where Claude Code keeps it.
+
 To replay a provider stream exactly, write `fixture-frames.jsonl`: one
 stream-json frame per line, emitted in order on every turn before its answer.
 `@TURN@` in any string becomes the turn number, so IDs stay unique across
