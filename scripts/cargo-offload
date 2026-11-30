@@ -36,6 +36,7 @@ import filecmp
 import hashlib
 import ipaddress
 import json
+import marshal
 import os
 import pwd
 import queue
@@ -47,11 +48,13 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 
 CLIENT_PARENT = os.getppid()
 
@@ -664,6 +667,115 @@ def sources_sealed(slot, generation, operation):
 '''
 
 
+# How both hosts identify a source file's copy, so that an unchanged file is
+# neither read on the build host nor sent there. Each side keeps the digests
+# it worked out, by what writing the file changes (`source_status`), and reads
+# a file again only once that differs. A digest is kept only for a file last
+# written well before it was read: within the timestamp granularity of a file
+# system, a second write can leave the same status behind it, as Git's index
+# also allows for.
+SOURCE_DIGESTS = r'''
+SETTLED_NS = 2 * 10**9
+
+def source_status(status):
+    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns,
+            status.st_ctime_ns, status.st_mode)
+
+def source_digest(path, status):
+    """What a copy of the file or link at `path`, whose lstat is `status`,
+    must match: its kind, its permissions and its content. None when it is
+    neither, or changed while it was read."""
+    if stat.S_ISLNK(status.st_mode):
+        return "l:" + hashlib.sha256(os.readlink(path)).hexdigest()[:32]
+    if not stat.S_ISREG(status.st_mode):
+        return None
+    digest = hashlib.sha256()
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    with open(descriptor, "rb") as file:
+        if source_status(os.fstat(descriptor)) != source_status(status):
+            return None
+        while block := file.read(1 << 20):
+            digest.update(block)
+    if source_status(os.lstat(path)) != source_status(status):
+        return None
+    return f"{stat.S_IMODE(status.st_mode):o}:{digest.hexdigest()[:32]}"
+
+def source_digests(root, names, known):
+    """Each of `names` under `root` with its digest, or None for one that is
+    missing or under something other than a directory, and the digests worth
+    keeping: those of `known`, by name, whose status still matches, and those
+    worked out afresh of files written well before."""
+    now = time.time_ns()
+    directories = {}
+    found, keep = {}, {}
+
+    def real_directory(directory):
+        if not directory:
+            return True
+        if directory not in directories:
+            parent, _, _ = directory.rpartition(b"/")
+            try:
+                directories[directory] = real_directory(parent) and stat.S_ISDIR(
+                    os.lstat(os.path.join(root, directory)).st_mode)
+            except OSError:
+                directories[directory] = False
+        return directories[directory]
+
+    for name in names:
+        found[name] = None
+        if not real_directory(name.rpartition(b"/")[0]):
+            continue
+        path = os.path.join(root, name)
+        try:
+            status = os.lstat(path)
+        except OSError:
+            continue
+        current = source_status(status)
+        entry = known.get(name)
+        if isinstance(entry, tuple) and entry[:-1] == current and isinstance(entry[-1], str):
+            found[name] = keep[name] = entry
+            continue
+        try:
+            digest = source_digest(path, status)
+        except OSError:
+            digest = None
+        if digest is None:
+            continue
+        found[name] = entry = (*current, digest)
+        if max(status.st_mtime_ns, status.st_ctime_ns) < now - SETTLED_NS:
+            keep[name] = entry
+    return {name: entry and entry[-1] for name, entry in found.items()}, keep
+
+def load_digests(path):
+    try:
+        with open(path, "rb") as file:
+            known = marshal.load(file)
+    except (OSError, EOFError, ValueError, TypeError):
+        return {}
+    return known if isinstance(known, dict) else {}
+
+def save_digests(path, keep):
+    """Replaces the digests at `path`; two commands at once each write a
+    whole record, the last one kept."""
+    temporary = f"{path}.{os.getpid()}.{os.urandom(4).hex()}"
+    try:
+        with open(temporary, "xb") as file:
+            marshal.dump(keep, file)
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+'''
+exec(compile(SOURCE_DIGESTS, "cargo-offload", "exec"))
+# The local digests of a checkout's sources, in its Git directory.
+LOCAL_DIGESTS = "cagents-offload-digests"
+
+
 # Leases trim slots before any checkout or build tools arrive. Send their
 # read-only layout adapter with the agent, as with the Git ancestry check.
 _companion = Path(__file__).resolve().with_name
@@ -675,7 +787,7 @@ layout = types.ModuleType("cargo_build_layout")
 sys.modules[layout.__name__] = layout
 exec(compile({_layout_source!r}, "cargo_build_layout.py", "exec"), layout.__dict__)
 ''' + r'''
-import base64, fcntl, glob, hashlib, json, os, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time
+import base64, fcntl, glob, hashlib, json, marshal, os, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
 DIRECTORIES_MARKER = "cargo-offload-directories "
 
@@ -1256,7 +1368,7 @@ def read_claim(slot):
     except (OSError, ValueError):
         return {}
 
-''' + LEASE_PROOF + r'''
+''' + LEASE_PROOF + SOURCE_DIGESTS + r'''
 def slot_indices(base):
     """The slots made so far, in order."""
     try:
@@ -1625,22 +1737,47 @@ elif command == "begin":
         active.write(f"{generation} {operation}")
     os.replace(path + ".new", path)
 
-elif command == "prune":
-    # Removes the slot checkout's files that are not in the list on standard
-    # input, keeping Cargo's target directory.
+elif command in ("prune", "sources"):
+    # `prune` removes the slot checkout's files that are not in the list on
+    # standard input, keeping Cargo's target directory. `sources` is given
+    # each file's digest beside its name, compressed, and first names those
+    # the checkout there lacks or has otherwise, which the caller then sends
+    # and prunes after; when there are none, it prunes at once.
     source = os.path.join(base, "src")
     listing = sys.stdin.buffer.read()
     if len(listing) != int(sys.argv[3]):
         sys.exit(255)  # The connection dropped; a partial list must not remove files.
-    keep = set(filter(None, listing.split(b"\0")))
+    if command == "sources":
+        try:
+            fields = zlib.decompress(listing).split(b"\0")
+        except zlib.error:
+            sys.exit(255)
+        if len(fields) % 2 != 1 or fields[-1]:
+            sys.exit(255)
+        wanted = dict(zip(fields[0:-1:2], (field.decode() for field in fields[1:-1:2])))
+        keep = set(wanted)
+    else:
+        keep = set(filter(None, listing.split(b"\0")))
     # A cancelled build's lease is released only after this ends, as after a
     # command, so the next build's copy cannot lose files to this walk.
     running = open(os.path.join(base, "running"), "a")
     fcntl.flock(running, fcntl.LOCK_EX)
     generation, operation = (sys.argv[4:] + [None, None])[:2]
     require_generation(base, generation, operation)
+    # Sealed for this very build, the sources are a retry's after the
+    # connection dropped: nothing was sent since, as the seal refuses every
+    # upload, so pruning again finishes what the first may not have.
+    if command == "sources" and not (generation is not None
+                                     and sources_sealed(base, generation, operation)):
+        record = os.path.join(base, "source-digests")
+        have, known = source_digests(os.fsencode(source), wanted, load_digests(record))
+        save_digests(record, known)
+        needed = [name for name, digest in wanted.items() if have[name] != digest]
+        if needed:
+            sys.stdout.buffer.write(b"needed\n" + b"".join(name + b"\0" for name in needed))
+            sys.exit(0)
     if generation is not None:
-        if sources_sealed(base, generation, operation):
+        if command == "prune" and sources_sealed(base, generation, operation):
             sys.exit(255)
         seal = os.path.join(base, "sources-sealed")
         # No upload for this build can start once pruning is admitted.
@@ -1669,6 +1806,8 @@ elif command == "prune":
     for directory, relative in reversed(directories):
         if relative not in keep_dirs and not os.listdir(directory):
             os.rmdir(directory)
+    if command == "sources":
+        sys.stdout.buffer.write(b"sealed\n")
 
 elif command == "written":
     # What the last command wrote in the slot's checkout, once it and
@@ -2067,6 +2206,8 @@ class Offload:
         self.cancelled = 0
         # A Git marker above the slot's checkout, as its lease reported.
         self.marker = None
+        # Where this checkout keeps its sources' digests; see sync_sources.
+        self.git_directory = None
 
     def connection(self, master=False):
         if self.loopback:
@@ -2182,9 +2323,12 @@ class Offload:
             [cargo, "metadata", "--format-version", "1", "--no-deps"],
             capture_output=True, text=True, env=self.environment,
         )
-        top = self.local_command(["git", "rev-parse", "--show-toplevel"],
-                                 capture_output=True, text=True)
-        if metadata.returncode or top.returncode:
+        # The checkout, the repository it belongs to and its own Git directory.
+        found = self.local_command(["git", "rev-parse", "--path-format=absolute", "--show-toplevel",
+                                    "--git-common-dir", "--git-dir"],
+                                   capture_output=True, text=True)
+        lines = found.stdout.splitlines()
+        if metadata.returncode or found.returncode or len(lines) != 3:
             raise Refusal("this is not a Cargo workspace in a Git checkout, which is "
                           f"what {self.host} builds")
         try:
@@ -2194,13 +2338,12 @@ class Offload:
                 raise ValueError("invalid Cargo directories")
         except (ValueError, KeyError, TypeError):
             raise Refusal(f"{cargo} metadata did not describe this workspace") from None
-        top = os.path.realpath(top.stdout.strip())
+        top, common, self.git_directory = lines
+        top = os.path.realpath(top)
         cwd = os.path.realpath(os.getcwd())
         if os.path.commonpath([top, workspace, cwd]) != top:
             raise Refusal("the workspace is outside its Git checkout, which is what "
                           f"{self.host} builds")
-        common = self.local_command(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                    capture_output=True, text=True).stdout.strip()
         repository = Path(common).parent.name or Path(top).name
         return top, workspace, cwd, metadata, f"~/.cache/cagents-offload/{repository}"
 
@@ -2245,6 +2388,7 @@ class Offload:
             top, workspace, cwd, metadata, base = self.local(self.locate, admitting=True)
         except Refusal as refusal:
             return self.refuse(str(refusal))
+        trace("located the checkout")
         if self.plan.fixes and not self.plan.flag("--allow-no-vcs"):
             dirty, staged = self.local(
                 lambda: uncommitted(top, workspace, self.environment, run=self.local_command),
@@ -2271,6 +2415,7 @@ class Offload:
             status, slot = self.lease_slot(base, top)
             if slot is None:
                 return status
+            trace("leased a slot")
             try:
                 return self.build(slot, top, workspace, cwd, metadata)
             except Refusal as refusal:
@@ -2746,6 +2891,7 @@ class Offload:
         status = command.wait()
         command.stdin.close()
         command.stdout.close()
+        trace("ran the command")
         if self.cancelled:
             return 128 + self.cancelled
         if status in (255, EXPIRED):
@@ -2755,6 +2901,7 @@ class Offload:
 
         back = self.local(self.take_results, slot, source, top, sent, shell, status,
                           remote_target, local_target, remote_build, directories, messages, mappings)
+        trace("took the results back")
         if self.cancelled:
             return 128 + self.cancelled
         if back:
@@ -2767,10 +2914,37 @@ class Offload:
 
     def sync_sources(self, slot, top, local_target, remote_target, shell, version):
         """Prepare the source listing and upload the checkout and inputs."""
+        # The version stamp's Git queries run while the sources are compared
+        # and sent, rather than after.
+        stamping = {}
+
+        def stamp_checkout():
+            try:
+                stamping["stamp"] = build_metadata(top, version, self.environment,
+                                                   run=self.local_command)
+            except BaseException as error:  # Raised again below, in this thread.
+                stamping["error"] = error
+
+        stamper = threading.Thread(target=stamp_checkout, daemon=True)
+        stamper.start()
+        try:
+            sent, inputs, status = self.send_sources(slot, top, local_target, remote_target, shell)
+        finally:
+            stamper.join()
+        if "error" in stamping:
+            raise stamping["error"]
+        trace("stamped the version")
+        stamp = stamping["stamp"] if not status and not self.cancelled else None
+        return sent, inputs, stamp, status
+
+    def send_sources(self, slot, top, local_target, remote_target, shell):
+        """Sends what of the checkout the slot lacks, and the inputs; returns
+        each file's state as sent, the inputs' settings and the status."""
         listing = self.local_command(
             ["git", "-C", top, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
             capture_output=True, check=True,
         ).stdout
+        trace("listed the sources")
         here = os.fsencode(top)
         files = [name for name in dict.fromkeys(listing.split(b"\0")) if name and (
             os.path.islink(os.path.join(here, name)) or os.path.isfile(os.path.join(here, name)))]
@@ -2783,29 +2957,51 @@ class Offload:
         # Files are compared by content and a changed one is written with
         # the time it arrives, so Cargo notices changes to path crates even
         # when this worktree's copy is older than the one previously built.
+        # Both hosts compare by digests they keep by each file's status, so
+        # an unchanged file is not read again on either, and only the files
+        # whose content or permissions differ there are sent.
         source = f"{slot}/src"
-        sync = self.transfer(
-            ["rsync", self.rsync_path(slot, upload=True), "-rlpgoD", "--checksum", "-z",
-             "--from0", "--files-from=-", "-e", shell,
-             "./", f"{self.host}:{source}/"],
-            cwd=top, data=listing, stdout=subprocess.DEVNULL, rsync=True,
+        record = os.path.join(self.git_directory, LOCAL_DIGESTS) if self.git_directory else None
+        digests, known = source_digests(here, files, load_digests(record) if record else {})
+        if record:
+            save_digests(record, known)
+        trace("digested the sources")
+        # A file that cannot be read here gets no digest, and rsync says why.
+        offer = zlib.compress(b"".join(
+            name + b"\0" + (digests[name] or "unreadable").encode() + b"\0" for name in files), 1)
+        found = self.transfer(
+            self.remote("sources", slot, len(offer), *self.generation_arguments()),
+            data=offer, stdout=subprocess.PIPE,
         )
-        # 24: a file was removed while being copied; the next build copies
-        # the checkout as it is then.
-        status = 0 if sync.returncode in (0, 24) else sync.returncode
+        status = found.returncode
+        reply, _, needed = (found.stdout or b"").partition(b"\n")
+        trace(f"compared the sources: {len(needed.split(bytes(1))) - 1} to send")
+        if not status and reply not in (b"sealed", b"needed"):
+            status = 255
         if status and not self.cancelled:
-            say(f"could not copy the sources to {self.host} (rsync exited {status})")
-        if not status and not self.cancelled:
-            status = self.transfer(
-                self.remote("prune", slot, len(listing), *self.generation_arguments()),
-                data=listing, retry=False,
-            ).returncode
+            say(f"could not compare the sources with {self.host}'s (status {status})")
+        if not status and not self.cancelled and reply == b"needed":
+            sync = self.transfer(
+                ["rsync", self.rsync_path(slot, upload=True), "-rlpgoD", "--ignore-times", "-z",
+                 "--from0", "--files-from=-", "-e", shell,
+                 "./", f"{self.host}:{source}/"],
+                cwd=top, data=needed, stdout=subprocess.DEVNULL, rsync=True,
+            )
+            # 24: a file was removed while being copied; the next build copies
+            # the checkout as it is then.
+            status = 0 if sync.returncode in (0, 24) else sync.returncode
+            trace("sent the sources")
             if status and not self.cancelled:
-                say(f"could not remove stale sources on {self.host} (status {status})")
-        stamp = None
-        if not status and not self.cancelled:
-            stamp = build_metadata(top, version, self.environment, run=self.local_command)
-        return sent, inputs, stamp, status
+                say(f"could not copy the sources to {self.host} (rsync exited {status})")
+            if not status and not self.cancelled:
+                status = self.transfer(
+                    self.remote("prune", slot, len(listing), *self.generation_arguments()),
+                    data=listing, retry=False,
+                ).returncode
+                trace("pruned the sources")
+                if status and not self.cancelled:
+                    say(f"could not remove stale sources on {self.host} (status {status})")
+        return sent, inputs, status
 
     def take_results(self, slot, source, top, sent, shell, status, remote_target, local_target,
                      remote_build, directories, messages, mappings):
@@ -3197,6 +3393,17 @@ def remaining(deadline):
 
 def say(message):
     print(f"{program}: {message}", file=sys.stderr, flush=True)
+
+
+# CAGENTS_BUILD_TRACE=1 says when each phase of an offloaded command ends,
+# in seconds since this client started, to tell where its time goes.
+TRACING = os.environ.get("CAGENTS_BUILD_TRACE") == "1"
+STARTED = time.monotonic()
+
+
+def trace(phase):
+    if TRACING:
+        say(f"trace {time.monotonic() - STARTED:7.3f}s {phase}")
 
 
 def supervise_client(arguments, host, loopback):

@@ -1230,6 +1230,7 @@ and blocks in the kernel. Remote compilation continues without a local slot.
 | `CAGENTS_BUILD_LOCAL_SYNC_LOCK` | `/var/tmp/cagents-offload-local-UID.lock` | Lock file prefix. Clients must use the same prefix to share slots. |
 | `CAGENTS_BUILD_TRANSPORT_TIMEOUT_SECONDS` | `180` | Wall-clock limit for each transfer attempt. A failed connection gets one retry where the transfer can be repeated safely. |
 | `CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS` | `7200` | Wall-clock limit for a long-lived remote command or lease connection. |
+| `CAGENTS_BUILD_TRACE` | unset | `1` prints when each phase of an offloaded command ends (locating the checkout, the lease, comparing and sending sources, the command, taking results back), in seconds since the client started. |
 
 SSH probes the server every 15 seconds and gives up after four unanswered
 probes. The transfer deadline also covers a stuck local SSH proxy, including
@@ -1265,7 +1266,17 @@ gets the time it arrives: Cargo judges the checkout's crates, including the
 `[patch]` crates under `vendor/`, by modification time, so keeping this
 checkout's older time would leave another worktree's build of that file in
 place. A slot last leased by a gate from before this rule rebuilds its sources
-once. The command runs there through `scripts/build-host`, which the gate
+once. Contents are compared by digest, of each file's content and permissions,
+in one round trip that also removes the slot's other files when nothing
+differs: this checkout keeps its files' digests in its Git
+directory and the slot keeps its own, each by the file's size, times and
+inode, so neither host reads a file again until it is written. Only the files
+that differ are sent. Reading every file instead, as `rsync --checksum` did,
+took 4 to 6 seconds of each command on fw16, whose slots' sources are rarely
+in its page cache; a slot's first comparison still reads its copy once. A
+digest is kept only for a file last written over 2 seconds before it was
+read, since a second write within a file system's timestamp granularity can
+leave the same status. The command runs there through `scripts/build-host`, which the gate
 sends with it, exactly as the gate builds [on the host that
 compiles](#sharing-a-host-between-several-checkouts): it takes its memory shares from the
 same lock files as builds started there, runs in `background-cagents.slice` with
