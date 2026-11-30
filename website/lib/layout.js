@@ -18,7 +18,8 @@ export function renderLayout(html, root, { feature } = {}) {
       .replaceAll("<!--home-link-->", feature ? "../" : "#top")
       .replaceAll("<!--home-path-->", home)
       .replace("<!--footer-features-->", () => renderFooterFeatures({ home }))
-      .replaceAll("<!--features-menu-->", () => renderFeaturesMenu({ home, current: feature }))
+      .replace("<!--features-menu-->", () => renderFeaturesMenu({ home, current: feature }))
+      .replace("<!--features-sheet-->", () => renderFeaturesMenu({ home, current: feature, scope: "sheet" }))
       .replaceAll(/<!--icon:([a-z]+)-->/g, (_, name) => icon(name))
       .replace("<!--header-download-->", () => download((platform) => `%%${platform}.nav%%`))
       .replace("<!--sheet-download-->", () => download((platform) => `%%${platform}.button%%`)),

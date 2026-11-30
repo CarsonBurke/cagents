@@ -311,6 +311,9 @@ test("the Features menu lists every feature page with its icon and summary, on e
       assert.deepEqual(items.map(([, , here]) => Boolean(here)), pages.map(([key]) => key === current));
       for (const [, , , name, summary] of items) assert.ok(name.length > 3 && summary.length > 20, `${name}: ${summary}`);
     }
+    const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => id);
+    assert.deepEqual(ids.filter((id, at) => ids.indexOf(id) !== at), [], "ids are unique");
+    for (const [, target] of html.matchAll(/aria-labelledby="([^"]+)"/g)) assert.ok(ids.includes(target), target);
     // Every page's header offers the visitor's download, or the guide.
     const header = html.slice(html.indexOf('<header class="nav"'), html.indexOf("</header>"));
     assert.deepEqual([...header.matchAll(/class="button primary compact" data-for="([^"]+)"/g)].map(([, platforms]) => platforms),
