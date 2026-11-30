@@ -1749,7 +1749,9 @@ impl UpdateDrain {
     /// [`Self::acquire`] in `runtime`, which tests choose.
     #[doc(hidden)]
     pub fn acquire_in(runtime: &Path) -> io::Result<Self> {
-        owned_lock(&drain_path_in(runtime), libc::LOCK_EX | libc::LOCK_NB)
+        // A probe asking whether an update drains holds the file shared for
+        // a moment; only another drain refuses this one.
+        acquire_window_slot(&drain_path_in(runtime), std::thread::sleep)
             .map(|lock| Self { _lock: lock })
     }
 }

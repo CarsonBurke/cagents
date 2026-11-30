@@ -28,6 +28,10 @@ pub(super) struct State {
     restarting: bool,
     pub(super) confirmation: Option<crate::update::UpdateConfirmation>,
     submitted_confirmation: Option<String>,
+    /// The conversations a confirmed update holds new turns in, by job.
+    /// Kept here because the job gives its confirmation up once it has
+    /// prepared the windows, while they are still closing.
+    held_turns: Option<(String, HashSet<crate::model::TerminalId>)>,
     /// The waiting chip's label and its shaped width, measured as the wait
     /// changes rather than on every layout of the tab strip.
     waiting_chip: Option<(String, f32)>,
@@ -423,6 +427,27 @@ fn interruption_choice_summary(impact: Interruptions) -> String {
         summary.push_str(" Messages already being delivered finish before the update starts.");
     }
     summary
+}
+
+/// The conversations a confirmed update replacing the daemon stops, whose
+/// new turns it holds until it is installed or given up.
+fn held_turns(
+    confirmation: &crate::update::UpdateConfirmation,
+) -> HashSet<crate::model::TerminalId> {
+    use crate::update::impact::{Disposition, SessionKind};
+    if !confirmation.preview.replaces_daemon {
+        return HashSet::new();
+    }
+    confirmation
+        .preview
+        .daemon
+        .iter()
+        .flat_map(|daemon| &daemon.sessions)
+        .filter(|session| {
+            session.kind == SessionKind::NativeChat && session.disposition != Disposition::Continues
+        })
+        .map(|session| session.id)
+        .collect()
 }
 
 /// The other way to treat conversations that are mid-turn, when any are.
@@ -1084,39 +1109,48 @@ impl Cagents {
     /// goes once the update is installed or given up. A provider that lives
     /// through the update keeps taking prompts.
     pub(super) fn update_holds_turns(&self, id: crate::model::TerminalId) -> bool {
-        use crate::update::impact::{Disposition, SessionKind};
-        let Some(job) = self.update_ui.job.as_ref() else {
-            return false;
-        };
-        let confirmation = match job.phase {
-            UpdatePhase::WaitingForIdle => job.active_confirmation(),
-            UpdatePhase::ClosingWindows | UpdatePhase::Installing => job.confirmation.as_ref(),
-            _ => return false,
-        };
-        confirmation.is_some_and(|confirmation| {
-            confirmation.preview.replaces_daemon
-                && confirmation.preview.daemon.as_ref().is_some_and(|daemon| {
-                    daemon.sessions.iter().any(|session| {
-                        session.id == id
-                            && session.kind == SessionKind::NativeChat
-                            && session.disposition != Disposition::Continues
-                    })
-                })
-        })
+        self.update_held_turns()
+            .is_some_and(|held| held.contains(&id))
     }
 
     /// Whether a confirmed update holds new turns in any conversation.
     fn update_holds_any_turns(&self) -> bool {
-        self.update_ui.job.as_ref().is_some_and(|job| {
-            job.confirmation.as_ref().is_some_and(|confirmation| {
-                confirmation.preview.daemon.as_ref().is_some_and(|daemon| {
-                    daemon
-                        .sessions
-                        .iter()
-                        .any(|session| self.update_holds_turns(session.id))
-                })
-            })
-        })
+        self.update_held_turns()
+            .is_some_and(|held| !held.is_empty())
+    }
+
+    /// The conversations whose new turns the update holds, from its
+    /// confirmation until it is installed or given up.
+    fn update_held_turns(&self) -> Option<&HashSet<crate::model::TerminalId>> {
+        let job = self.update_ui.job.as_ref()?;
+        matches!(
+            job.phase,
+            UpdatePhase::WaitingForIdle | UpdatePhase::ClosingWindows | UpdatePhase::Installing
+        )
+        .then_some(())?;
+        self.update_ui
+            .held_turns
+            .as_ref()
+            .filter(|(held_by, _)| *held_by == job.id)
+            .map(|(_, held)| held)
+    }
+
+    /// Remembers what the update holds while its confirmation says, for the
+    /// windows' closing after it no longer does. Called on every change to
+    /// the job, so the queries above need not read the confirmation again.
+    fn remember_held_turns(&mut self) {
+        let Some(job) = self.update_ui.job.as_ref() else {
+            self.update_ui.held_turns = None;
+            return;
+        };
+        match job.phase {
+            UpdatePhase::WaitingForIdle | UpdatePhase::ClosingWindows | UpdatePhase::Installing => {
+                if let Some(confirmation) = &job.confirmation {
+                    self.update_ui.held_turns = Some((job.id.clone(), held_turns(confirmation)));
+                }
+            }
+            _ => self.update_ui.held_turns = None,
+        }
     }
 
     /// How wide the header's update control is, for the tab strip to leave
@@ -1525,6 +1559,7 @@ impl Cagents {
         let asked = self.update_ui.confirmation.is_some();
         let held = self.update_holds_any_turns();
         let task = self.apply_update_action(action);
+        self.remember_held_turns();
         self.sync_chat_update_holds();
         // An update given up, or installed while this window stayed open,
         // lets the prompts it held go, in the order they were written.

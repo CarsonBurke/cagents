@@ -12626,6 +12626,13 @@ impl Cagents {
     /// retired, to chat `to`, whose own draft is empty.
     pub(super) fn move_unsent_chat(&mut self, from: CardId, to: CardId) {
         self.stash_unsent_chat(from);
+        if let Some(held) = self.chat_ui.held_for_update.remove(&from) {
+            self.chat_ui
+                .held_for_update
+                .entry(to)
+                .or_default()
+                .extend(held);
+        }
         let delivery = self.chat_ui.draft_deliveries.remove(&from);
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
@@ -12710,12 +12717,6 @@ impl Cagents {
     /// about to be dropped while the card lives on, so whatever runtime the
     /// card builds next opens with them rather than losing them.
     pub(super) fn stash_unsent_chat(&mut self, card: CardId) {
-        let held_for_update = match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime)) => {
-                !runtime.followups.is_empty() && self.update_holds_turns(runtime.session.id)
-            }
-            _ => false,
-        };
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.restore_exited_queue();
             if let Some(receipt) = &runtime.restored_queue {
@@ -12731,18 +12732,7 @@ impl Cagents {
             } else if !runtime.session.is_unstarted() {
                 self.chat_ui.draft_models.remove(&card);
             }
-            // Prompts a confirmed update holds wait for the next runtime to
-            // send them, rather than joining its draft.
-            let (draft, attachments) = if held_for_update {
-                self.chat_ui
-                    .held_for_update
-                    .entry(card)
-                    .or_default()
-                    .extend(runtime.update_held_prompts());
-                runtime.persistent_draft_without_followups()
-            } else {
-                runtime.persistent_draft()
-            };
+            let (draft, attachments) = runtime.persistent_draft();
             if let Some(delivery) = runtime.pending_draft_delivery(&draft, &attachments) {
                 self.chat_ui.draft_deliveries.insert(card, delivery.clone());
             } else {

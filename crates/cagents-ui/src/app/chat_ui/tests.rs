@@ -28852,6 +28852,28 @@ fn prompts_held_by_a_confirmed_update_go_once_it_stops_holding_them() {
         "a window the update closes reopens with them to send"
     );
 
+    // Prepared, the job gives up its confirmation while the windows close;
+    // the prompts stay held all the same.
+    job.phase = UpdatePhase::ClosingWindows;
+    job.confirmation = None;
+    drop(
+        app.update(Message::UpdateUi(crate::app::update_ui::Action::Polled(
+            Some(job.id.clone()),
+            Ok(Some(job.clone())),
+        ))),
+    );
+    let closing = chat_runtime(&app, card);
+    assert!(
+        closing.commands.in_flight().is_none(),
+        "nothing goes mid-cutover"
+    );
+    assert_eq!(closing.followups.len(), 2);
+    assert_eq!(
+        app.persistent_workspace().chat_update_held[&card].len(),
+        2,
+        "still saved to go after the reopen"
+    );
+
     job.phase = UpdatePhase::Failed;
     drop(
         app.update(Message::UpdateUi(crate::app::update_ui::Action::Polled(
