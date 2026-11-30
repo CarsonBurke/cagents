@@ -1116,12 +1116,21 @@ fn persist_bound_capture(checkpoint: &Path, capture: &CapturedCensus) -> Result<
     result
 }
 
-fn persist_capture(checkpoint: &Path, capture: &CapturedCensus) -> Result<(), String> {
+/// Where [`persist_capture`] writes `capture` and what, or why it cannot.
+fn capture_bytes(
+    checkpoint: &Path,
+    capture: &CapturedCensus,
+) -> Result<(PathBuf, Vec<u8>), String> {
     let path = capture_path(checkpoint, &capture.source)?;
     let bytes = serde_json::to_vec(capture).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > LIMIT {
         return Err("Original recovery census exceeds its private size limit".into());
     }
+    Ok((path, bytes))
+}
+
+fn persist_capture(checkpoint: &Path, capture: &CapturedCensus) -> Result<(), String> {
+    let (path, bytes) = capture_bytes(checkpoint, capture)?;
     let parent = path.parent().ok_or("Recovery capture has no directory")?;
     let temporary = parent.join(format!(".recovery-capture-{}", uuid::Uuid::new_v4()));
     let result = (|| {
@@ -1149,6 +1158,67 @@ fn persist_capture(checkpoint: &Path, capture: &CapturedCensus) -> Result<(), St
 
 pub(crate) const EARLIER_CHECKPOINT_PRESENT: &str = "An earlier upgrade checkpoint already exists. Its bytes were preserved and this update did not prepare the source; resolve that checkpoint before attempting another preparation.";
 
+/// What [`capture_before_floor`] would refuse of `census` that the update
+/// can know before it interrupts anything: an earlier checkpoint still
+/// present, evidence that cannot be retained or is too large, or a missing
+/// request. It writes no capture; as the capture itself would, it completes
+/// a checkpoint archival an interrupted helper left unfinished.
+pub(crate) fn preflight_capture(
+    source: &HostSessionProof,
+    census: &Census,
+    guard: &UiUpdateGuard,
+    state: &Path,
+    job: &str,
+) -> Result<(), String> {
+    let store = super::handoff::Store::discover()?;
+    preflight_capture_at(
+        &store.path,
+        source,
+        census,
+        guard.prepared_window_slots(),
+        state,
+        job,
+    )
+}
+
+fn preflight_capture_at(
+    checkpoint: &Path,
+    source: &HostSessionProof,
+    census: &Census,
+    windows: &[String],
+    state: &Path,
+    job: &str,
+) -> Result<(), String> {
+    let capture = floor_capture(checkpoint, source, census, windows, state, job)?;
+    capture_bytes(checkpoint, &capture).map(drop)
+}
+
+/// The capture [`capture_before_floor`] retains, once nothing refuses it.
+fn floor_capture(
+    checkpoint: &Path,
+    source: &HostSessionProof,
+    census: &Census,
+    windows: &[String],
+    state: &Path,
+    job: &str,
+) -> Result<CapturedCensus, String> {
+    require_absent_checkpoint(checkpoint)?;
+    census.validate_capture(source)?;
+    Ok(CapturedCensus {
+        producer: Some(CaptureProducer::Proposed {
+            job: job.into(),
+            request_hash: digest(
+                &read_checkpoint(&state.join(format!("{job}.request")))?
+                    .ok_or("Original update request disappeared before census capture")?,
+            ),
+        }),
+        source: source.clone(),
+        checkpoint_hash: None,
+        census: census.clone().into(),
+        windows: windows.to_vec(),
+    })
+}
+
 /// Durable full original scope before either legacy floor closure or prepare.
 /// This grants no automatic recovery authority and never changes a checkpoint.
 pub(crate) fn capture_before_floor(
@@ -1159,24 +1229,15 @@ pub(crate) fn capture_before_floor(
     job: &str,
 ) -> Result<(), String> {
     let store = super::handoff::Store::discover()?;
-    require_absent_checkpoint(&store.path)?;
-    census.validate_capture(source)?;
-    persist_capture(
+    let capture = floor_capture(
         &store.path,
-        &CapturedCensus {
-            producer: Some(CaptureProducer::Proposed {
-                job: job.into(),
-                request_hash: digest(
-                    &read_checkpoint(&state.join(format!("{job}.request")))?
-                        .ok_or("Original update request disappeared before census capture")?,
-                ),
-            }),
-            source: source.clone(),
-            checkpoint_hash: None,
-            census: census.clone().into(),
-            windows: guard.prepared_window_slots().to_vec(),
-        },
-    )
+        source,
+        census,
+        guard.prepared_window_slots(),
+        state,
+        job,
+    )?;
+    persist_capture(&store.path, &capture)
 }
 
 impl PendingRecovery {
@@ -1654,6 +1715,54 @@ impl Preparation {
         census: Census,
         guard: &UiUpdateGuard,
     ) -> Result<Self, String> {
+        let preparation = Self::assemble(state, job, daemon, census, guard)?;
+        // Retain the original pages before shutdown. This file is evidence for
+        // an explicitly authorized retry, never an automatic prepare receipt.
+        persist_capture(
+            &preparation.authority.checkpoint_path,
+            &preparation.capture(),
+        )?;
+        Ok(preparation)
+    }
+
+    fn capture(&self) -> CapturedCensus {
+        CapturedCensus {
+            producer: Some(CaptureProducer::Proposed {
+                job: self.authority.job.clone(),
+                request_hash: self.authority.job_request_hash.clone(),
+            }),
+            source: self.authority.source.clone(),
+            checkpoint_hash: None,
+            census: self.authority.census.clone(),
+            windows: self.authority.windows.clone(),
+        }
+    }
+
+    /// Whatever [`Self::begin`] would refuse, refused before the update
+    /// interrupts anything. It writes no capture; as `begin` would, it
+    /// completes a checkpoint archival an interrupted helper left unfinished.
+    pub(crate) fn preflight(
+        state: &Path,
+        job: &str,
+        daemon: &DaemonImpact,
+        census: Census,
+        guard: &UiUpdateGuard,
+    ) -> Result<(), String> {
+        let preparation = Self::assemble(state, job, daemon, census, guard)?;
+        capture_bytes(
+            &preparation.authority.checkpoint_path,
+            &preparation.capture(),
+        )
+        .map(drop)
+    }
+
+    fn assemble(
+        state: &Path,
+        job: &str,
+        daemon: &DaemonImpact,
+        census: Census,
+        guard: &UiUpdateGuard,
+    ) -> Result<Self, String> {
         let store = super::handoff::Store::discover()?;
         require_absent_checkpoint(&store.path)?;
         census.validate_capture(&daemon.capability.proof)?;
@@ -1673,21 +1782,6 @@ impl Preparation {
             &read_checkpoint(&state.join(format!("{job}.request")))?
                 .ok_or("The update's exact request is unavailable")?,
         );
-        // Retain the original pages before shutdown. This file is evidence for
-        // an explicitly authorized retry, never an automatic prepare receipt.
-        persist_capture(
-            &store.path,
-            &CapturedCensus {
-                producer: Some(CaptureProducer::Proposed {
-                    job: job.into(),
-                    request_hash: job_request_hash.clone(),
-                }),
-                source: daemon.capability.proof.clone(),
-                checkpoint_hash: None,
-                census: census.clone().into(),
-                windows: guard.prepared_window_slots().to_vec(),
-            },
-        )?;
         let preparation = Self {
             authority: Authority {
                 version: 1,

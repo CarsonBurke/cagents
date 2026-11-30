@@ -1513,6 +1513,55 @@ fn frozen_source_checkpoint_binds_confirmed_thread_to_effective_launch_not_issue
     }
 }
 
+/// The update checks its census capture before interrupting anything. That
+/// check refuses what the capture would, and writes no capture of its own.
+#[test]
+fn the_capture_preflight_refuses_what_capture_would_and_writes_nothing() {
+    let root = crate::test_fixture::tempdir().unwrap();
+    let preparation = preparation(root.path());
+    let authority = &preparation.authority;
+    let path = &authority.checkpoint_path;
+    let capture = capture_path(path, &authority.source).unwrap();
+    let preflight = |job: &str| {
+        preflight_capture_at(
+            path,
+            &authority.source,
+            &authority.census,
+            &[],
+            root.path(),
+            job,
+        )
+    };
+    preflight(&authority.job).unwrap();
+    assert!(
+        preflight("another-job")
+            .unwrap_err()
+            .contains("Original update request disappeared")
+    );
+    let mut oversized = Census::clone(&authority.census);
+    oversized.terminals[0]
+        .launch
+        .environment
+        .insert("LARGE".into(), "x".repeat(LIMIT as usize));
+    assert!(
+        preflight_capture_at(
+            path,
+            &authority.source,
+            &oversized,
+            &[],
+            root.path(),
+            &authority.job
+        )
+        .is_err()
+    );
+    save(path, &checkpoint(&preparation, "Prepared"));
+    assert_eq!(
+        preflight(&authority.job).unwrap_err(),
+        EARLIER_CHECKPOINT_PRESENT
+    );
+    assert!(!capture.exists(), "a preflight never retains a capture");
+}
+
 #[test]
 fn preexisting_prepared_or_unknown_evidence_is_preserved_before_any_prepare() {
     let root = crate::test_fixture::tempdir().unwrap();
