@@ -193,7 +193,7 @@ pub(in crate::host) fn post(
     authority: &Authority,
     outgoing: Outgoing,
 ) -> Result<Delivery, AcceptanceError> {
-    let delivery = leave(host, authority, outgoing)?;
+    let (delivery, _) = leave(host, authority, outgoing)?;
     wake(host);
     Ok(delivery)
 }
@@ -241,7 +241,7 @@ pub(in crate::host) fn hand(
     authority: &Authority,
     outgoing: Outgoing,
 ) -> Result<Handed, AcceptanceError> {
-    let mut delivery = leave(host, authority, outgoing)?;
+    let (mut delivery, members) = leave(host, authority, outgoing)?;
     let limited = delivery
         .recipient
         .as_ref()
@@ -298,7 +298,7 @@ pub(in crate::host) fn hand(
         && let Some(courier) = courier_handle(host)
     {
         match courier.hand_now(host, &delivery.sent.message) {
-            Ok(Some((session, entry))) => handed_now(&mut delivery, session, entry),
+            Ok(Some((session, entry))) => handed_now(&mut delivery, &members, session, entry),
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%error, message = %delivery.sent.message.id, "cannot hand a message to its conversation");
@@ -331,18 +331,26 @@ pub(in crate::host) fn hand(
     Ok(Handed { delivery, agent })
 }
 
-/// Records in `delivery` that `session` took its message as `entry` says.
-/// The listed recipient is then as the courier found it when it took the
-/// message: working on the turn it was steered into, or idle.
-fn handed_now(delivery: &mut Delivery, session: TerminalId, entry: chat::runtime::CourierEntry) {
+/// Records in `delivery` that `session`, one of the recipient's `members`,
+/// took its message as `entry` says. The listed recipient is then that
+/// session as the courier found it when it took the message: working on the
+/// turn it was steered into, or idle, which is how a receipt tells the two
+/// apart.
+fn handed_now(
+    delivery: &mut Delivery,
+    members: &[Member],
+    session: TerminalId,
+    entry: chat::runtime::CourierEntry,
+) {
     let message = &mut delivery.sent.message;
     message.state = State::Delivered;
     message.to.session = Some(session);
-    if let Some(member) = delivery
-        .recipient
-        .as_mut()
-        .filter(|member| member.session.id == session)
-    {
+    // The courier can choose another conversation of the lineage than the
+    // one the sender was shown.
+    if let Some(member) = members.iter().find(|member| member.session.id == session) {
+        delivery.recipient = Some(member.clone());
+    }
+    if let Some(member) = &mut delivery.recipient {
         member.session.state = match entry {
             chat::runtime::CourierEntry::Steer => crate::agent::ActivityState::Working,
             chat::runtime::CourierEntry::Prompt => crate::agent::ActivityState::Idle,
@@ -579,11 +587,13 @@ fn started(
     }
 }
 
+/// Leaves a message, and returns with it the recipient's members as the
+/// sender's listing shows them.
 fn leave(
     host: &SharedHost,
     authority: &Authority,
     outgoing: Outgoing,
-) -> Result<Delivery, AcceptanceError> {
+) -> Result<(Delivery, Vec<Member>), AcceptanceError> {
     outgoing.validate()?;
     let (origin, session) = caller(host, authority)?;
     // Read first, as the listing takes the registry lock itself.
@@ -700,10 +710,20 @@ fn leave(
         registry.post_message(&message)?;
         (message, reach, recipient)
     };
-    Ok(Delivery {
-        sent: Sent { message, reach },
-        recipient,
-    })
+    let members = message.to.lineage.map_or_else(Vec::new, |lineage| {
+        listing
+            .members()
+            .filter(|member| member.session.lineage == lineage)
+            .cloned()
+            .collect()
+    });
+    Ok((
+        Delivery {
+            sent: Sent { message, reach },
+            recipient,
+        },
+        members,
+    ))
 }
 
 /// The session of `lineage` a message reaches, as the listing reports it: a
@@ -1715,8 +1735,19 @@ impl Handle {
             return Ok(None);
         };
         let (chats, lineages) = self.conversations(host)?;
+        // Another conversation of the lineage than the one the sender was
+        // shown can be stopped by a limit; the courier's last judgement of
+        // them stands until its next pass.
+        let limits: BTreeMap<TerminalId, UsageLimit> = self
+            .0
+            .limits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|(id, told)| Some((*id, told.limit.clone()?)))
+            .collect();
         Ok(
-            match self.to_conversation(message, recipient, &chats, &lineages, &BTreeMap::new())? {
+            match self.to_conversation(message, recipient, &chats, &lineages, &limits)? {
                 Delivered::Given { session, entry } => Some((session, entry)),
                 _ => None,
             },
@@ -1796,23 +1827,20 @@ impl Handle {
                 lineages.get(&chat.id) == Some(&recipient) && !limits.contains_key(&chat.id)
             })
             .filter_map(|chat| Some((chat, chat.handle.courier_entry()?)))
+            // A window holds what the person wrote for the next turn of a
+            // held one; that turn is theirs to start, after which the
+            // messages go.
+            .filter(|(chat, entry)| !(chat.held && *entry == chat::runtime::CourierEntry::Steer))
             .min_by_key(|(_, entry)| *entry == chat::runtime::CourierEntry::Steer)
         else {
             return Ok(Delivered::Elsewhere);
         };
         let now = super::now();
-        if chat.held {
-            match entry {
-                chat::runtime::CourierEntry::Prompt => {
-                    if let Some(until) = self.yields(chat.id, now) {
-                        tracing::debug!(message = %message.id, session = %chat.id, "messages wait for the person's follow-ups");
-                        return Ok(Delivered::Yields(until));
-                    }
-                }
-                // A window holds what the person wrote for the next turn;
-                // that turn is theirs to start, after which the messages go.
-                chat::runtime::CourierEntry::Steer => return Ok(Delivered::Elsewhere),
-            }
+        if chat.held
+            && let Some(until) = self.yields(chat.id, now)
+        {
+            tracing::debug!(message = %message.id, session = %chat.id, "messages wait for the person's follow-ups");
+            return Ok(Delivered::Yields(until));
         }
         let messages = self.together(
             message,
@@ -1826,7 +1854,7 @@ impl Handle {
                     session: chat.id,
                     entry,
                 },
-                HandOver::Taken => Delivered::Taken,
+                HandOver::Unconfirmed | HandOver::Taken => Delivered::Taken,
                 HandOver::Waits => Delivered::Elsewhere,
                 HandOver::Retry => Delivered::Failed,
             },
@@ -1973,6 +2001,7 @@ impl Handle {
             }
             Err(Rejection::Unacknowledged(error)) => {
                 tracing::warn!(%error, messages = claimed.len(), %session, "conversation did not acknowledge messages");
+                return Ok(HandOver::Unconfirmed);
             }
         }
         Ok(HandOver::Given)
@@ -1989,9 +2018,11 @@ struct Conversation {
 
 /// What became of the messages [`Handle::hand_over`] tried to give.
 enum HandOver {
-    /// The conversation has them, or may: one it took without acknowledging
-    /// in time may still run, so they stay delivered.
+    /// The conversation has them.
     Given,
+    /// The conversation did not acknowledge them in time. It may still run
+    /// them, so they stay delivered, but nobody is told they arrived.
+    Unconfirmed,
     /// Something else claimed them first.
     Taken,
     /// The conversation refused them; an edge reports when it may take them.
@@ -2008,7 +2039,8 @@ enum Delivered {
         session: TerminalId,
         entry: chat::runtime::CourierEntry,
     },
-    /// Another hand-over claimed it, with the rest waiting for it.
+    /// Another hand-over claimed it, with the rest waiting for it, or its
+    /// conversation has not acknowledged it.
     Taken,
     /// Its conversation waits until then for a window to send the person's
     /// follow-ups first.
@@ -3220,21 +3252,69 @@ mod tests {
             Some((fixture.session, chat::runtime::CourierEntry::Steer))
         );
         assert_eq!(fixture.states(), fixture.all(State::Delivered));
-        let mut delivery = Delivery {
-            sent: Sent {
-                message: message.clone(),
-                reach: Reach::Conversation,
+        fixture.actor.close();
+
+        // The receipt names the session of the lineage that took it, as the
+        // courier found it, even when the sender was shown another one.
+        use crate::agent_execution::directory::{Entry, Relation, Surface};
+        let member = |id: TerminalId, state| Member {
+            session: Entry {
+                id,
+                surface: Surface::Chat,
+                provider: Some(crate::agent::Provider::Claude),
+                title: None,
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state,
+                directory: None,
+                worktree: None,
+                project: None,
+                project_name: None,
+                delegation: None,
+                relation: Relation::Peer,
+                lineage: Lineage(fixture.session),
             },
-            recipient: None,
+            exited: false,
+            failure: None,
+            active_at: None,
+            limit: None,
+            account: None,
+            cache: None,
+            context: None,
         };
-        handed_now(
-            &mut delivery,
-            fixture.session,
+        let listed = member(TerminalId::new(), crate::agent::ActivityState::Idle);
+        let taker = member(fixture.session, crate::agent::ActivityState::Idle);
+        let receipt = |members: &[Member], entry| {
+            let mut delivery = Delivery {
+                sent: Sent {
+                    message: message.clone(),
+                    reach: Reach::Conversation,
+                },
+                recipient: Some(listed.clone()),
+            };
+            handed_now(&mut delivery, members, fixture.session, entry);
+            assert_eq!(delivery.sent.message.state, State::Delivered);
+            assert_eq!(delivery.sent.message.to.session, Some(fixture.session));
+            delivery.recipient.unwrap().session
+        };
+        let steered = receipt(
+            &[listed.clone(), taker.clone()],
             chat::runtime::CourierEntry::Steer,
         );
-        assert_eq!(delivery.sent.message.state, State::Delivered);
-        assert_eq!(delivery.sent.message.to.session, Some(fixture.session));
-        fixture.actor.close();
+        assert_eq!(steered.id, fixture.session);
+        assert_eq!(steered.state, crate::agent::ActivityState::Working);
+        let prompted = receipt(
+            &[listed.clone(), taker],
+            chat::runtime::CourierEntry::Prompt,
+        );
+        assert_eq!(prompted.id, fixture.session);
+        assert_eq!(prompted.state, crate::agent::ActivityState::Idle);
+        // A session the listing no longer shows still reports how it arrived.
+        let unlisted = receipt(&[], chat::runtime::CourierEntry::Steer);
+        assert_eq!(unlisted.id, listed.session.id);
+        assert_eq!(unlisted.state, crate::agent::ActivityState::Working);
     }
 
     #[test]

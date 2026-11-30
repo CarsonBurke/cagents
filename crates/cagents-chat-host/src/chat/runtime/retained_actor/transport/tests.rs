@@ -4153,3 +4153,52 @@ fn connection_loss_requires_death_or_positive_authority_loss_evidence() {
     ));
     assert!(!terminal_endpoint_error("timed out", true));
 }
+
+#[test]
+fn a_helper_from_before_courier_steers_reads_every_courier_input_it_is_sent() {
+    // Only a steer names the field, so a prompt or mailbox frame stays the
+    // one an older helper reads.
+    let prompt = InputPayload::IdlePrompt {
+        text: "from a peer".into(),
+        steer: false,
+    };
+    assert_eq!(
+        serde_json::to_value(&prompt).unwrap(),
+        json!({"IdlePrompt": {"text": "from a peer"}})
+    );
+    let mailbox = serde_json::to_value(InputPayload::Mailbox {
+        run: None,
+        text: "from a peer".into(),
+        evidence: crate::agent_execution::mailbox::FrameEvidence {
+            digest: [7; 32],
+            lengths: vec![11],
+        },
+        steer: false,
+    })
+    .unwrap();
+    assert!(mailbox["Mailbox"].get("steer").is_none(), "{mailbox}");
+    let steered = serde_json::to_value(InputPayload::IdlePrompt {
+        text: "from a peer".into(),
+        steer: true,
+    })
+    .unwrap();
+    assert!(matches!(
+        serde_json::from_value(steered).unwrap(),
+        InputPayload::IdlePrompt { steer: true, .. }
+    ));
+
+    // And a helper that predates the field is never asked to steer.
+    let mut resident = serde_json::to_value(RemoteActor::fixture().state().as_ref()).unwrap();
+    assert!(
+        resident
+            .as_object_mut()
+            .unwrap()
+            .remove("steers_courier")
+            .is_some()
+    );
+    assert!(
+        !serde_json::from_value::<Resident>(resident)
+            .unwrap()
+            .steers_courier
+    );
+}

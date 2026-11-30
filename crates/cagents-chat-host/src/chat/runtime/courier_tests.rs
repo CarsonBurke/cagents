@@ -31,6 +31,9 @@ struct GatedAdapter {
     compaction_pending: bool,
     /// Whether the running turn takes a courier's steer as it is sent.
     steerable: bool,
+    /// Whether the provider refuses a steer the actor sends it, as one
+    /// reaching a turn the provider has not yet named is.
+    refuses_steer: bool,
 }
 
 impl Adapter for GatedAdapter {
@@ -112,6 +115,14 @@ impl Adapter for GatedAdapter {
                     });
                 }
                 "waiting" => vec![Event::Waiting(true)],
+                // A turn that answers a correlated run, such as a delegated
+                // agent's prompt.
+                "correlated" => vec![Event::Execution {
+                    run: crate::model::RunId::new(),
+                    event: crate::agent_execution::ProviderEvent::Started {
+                        key: "fixture-run".into(),
+                    },
+                }],
                 // What the person queued with the provider during a turn, and
                 // the provider taking it.
                 "queued" => vec![Event::QueueChanged(vec![super::super::QueuedMessage::new(
@@ -122,8 +133,9 @@ impl Adapter for GatedAdapter {
                 // An agent that takes messages mid-turn, as ACP's
                 // Antigravity does, and one that holds a steer in the
                 // person's queue until it admits it, as Claude does.
-                "steerable" | "steer-held" => {
-                    self.steerable = model == "steerable";
+                "steerable" | "steer-held" | "steer-refused" => {
+                    self.steerable = model != "steer-held";
+                    self.refuses_steer = model == "steer-refused";
                     vec![Event::Capabilities(chat::Capabilities {
                         compact: self.compact_supported,
                         steer: true,
@@ -158,6 +170,9 @@ impl Adapter for GatedAdapter {
                 attachments,
                 mode: super::super::PromptMode::Steer,
             } if attachments.is_empty() => {
+                if self.refuses_steer {
+                    return Err("fixture refuses the steer".into());
+                }
                 self.observed.steered.lock().unwrap().push(text.clone());
                 return Ok(Step {
                     writes: vec![json!({"courier_fixture_prompt": text})],
@@ -270,6 +285,7 @@ impl RequestRaceFixture {
             compact_supported,
             compaction_pending: false,
             steerable: false,
+            refuses_steer: false,
         };
         let mut initial = adapter.initialize().unwrap();
         // Follow real preflight. Its cfg(test) Store owns a unique private
@@ -781,4 +797,42 @@ fn tracked_compaction_fails_when_the_provider_exits_after_receiving_it() {
             .unwrap(),
         None
     );
+}
+
+#[test]
+fn a_steer_the_provider_refuses_is_the_couriers_to_retry_not_the_conversations_error() {
+    let mut fixture = RequestRaceFixture::new();
+    fixture.set_state("busy");
+    fixture.set_state("steer-refused");
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("into the turn".into(), CourierEntry::Steer),
+    );
+    let state = fixture.handle.snapshot(None).unwrap();
+    assert!(state.error.is_none(), "{:?}", state.error);
+    assert!(fixture.steered_texts().is_empty());
+    assert_eq!(fixture.provider_write_count(), 0);
+    fixture.close();
+}
+
+#[test]
+fn courier_steers_no_turn_that_answers_a_correlated_run() {
+    let mut fixture = RequestRaceFixture::new();
+    fixture.set_state("busy");
+    fixture.set_state("steerable");
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
+    fixture.set_state("correlated");
+    // Only the actor knows of the run, so the courier is refused there.
+    refused(
+        fixture
+            .handle
+            .try_courier_prompt("into the run".into(), CourierEntry::Steer),
+    );
+    // Nor is the courier woken to try again: the turn is not steerable.
+    assert_eq!(fixture.handle.courier_entry(), None);
+    assert!(fixture.steered_texts().is_empty());
+    assert_eq!(fixture.provider_write_count(), 0);
+    fixture.close();
 }

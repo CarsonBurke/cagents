@@ -4471,7 +4471,11 @@ impl Actor {
                             .unwrap_or_else(|p| p.into_inner())
                             .history_failed();
                         self.apply(Event::HistoryError(message.clone()));
-                    } else if !side_question && !courier_steer {
+                    } else if courier_steer {
+                        // The courier delivers the messages after the turn
+                        // instead; the conversation has nothing to show.
+                        tracing::debug!(%message, "the provider refused a courier steer");
+                    } else if !side_question {
                         self.apply(Event::Error {
                             message: message.clone(),
                             fatal: false,
