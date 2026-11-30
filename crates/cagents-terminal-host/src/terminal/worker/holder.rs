@@ -1534,7 +1534,8 @@ impl PtyRoot {
 
     fn reap_orphans(&self) {
         if let Some(orphans) = &self.orphans {
-            orphans.reap(self.pid);
+            // Once reaped, the root's pid can name an adopted orphan.
+            orphans.reap(self.exit.is_none().then_some(self.pid));
         }
     }
 
@@ -1558,6 +1559,8 @@ fn serve(control: UnixStream) -> i32 {
     }
     crate::process::set_name(PROCESS_NAME);
     // Before any thread starts, so every thread leaves child exits to it.
+    // Darwin has no subreaper, so a holder there adopts nothing to reap.
+    #[cfg(target_os = "linux")]
     let mut orphans = match Orphans::watch() {
         Ok(orphans) => Some(orphans),
         Err(error) => {
@@ -1565,6 +1568,8 @@ fn serve(control: UnixStream) -> i32 {
             None
         }
     };
+    #[cfg(target_os = "macos")]
+    let mut orphans: Option<Orphans> = None;
     let fail = |message: String| {
         let _ = send(&control, &Report::Failed(message), &[]);
         1

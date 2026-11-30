@@ -19,6 +19,8 @@ use std::{io::Read, os::fd::AsRawFd, os::unix::fs::DirEntryExt};
 mod tree;
 #[cfg(target_os = "linux")]
 pub(super) use tree::FamilyReaper;
+#[cfg(all(target_os = "linux", test))]
+pub(super) use tree::outcomes_for_test as family_tree_outcomes_for_test;
 
 /// A holder that adopts its terminal's orphans. Darwin has no subreaper.
 #[cfg(target_os = "macos")]
@@ -88,7 +90,14 @@ impl RootIdentity {
             pidfd,
             executable,
             kill_receipt: Arc::new(Mutex::new(false)),
-            reaper: reaper.map(FamilyReaper::try_clone).transpose()?,
+            // Without its own handle on the holder, a close still has the
+            // census; losing the root's identity would lose far more.
+            reaper: reaper.and_then(|reaper| {
+                reaper
+                    .try_clone()
+                    .map_err(|error| tracing::warn!(%error, "terminal holder handle unavailable"))
+                    .ok()
+            }),
         })
     }
 

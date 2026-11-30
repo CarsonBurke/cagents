@@ -7,7 +7,18 @@
 //! the holder. Session membership is inherited only through fork from the
 //! root, so every process of the family is in the holder's tree.
 //!
-//! A walk of that tree reads only three kinds of nodes:
+//! The one way out is through a pid namespace the tree does not contain:
+//! a process that entered one with `setns` (`nsenter` into a container)
+//! forks its children there, and their orphans go to that namespace's init.
+//! A walk that meets such a child defers to the census, but one that already
+//! left cannot be met in the tree. Its namespace's init, though, has lived
+//! since before it entered, and lives as long as anything in its namespace
+//! does. So a pass that finds the holder's tree settled also walks the tree
+//! of every init of a nested pid namespace outside it, found in one read of
+//! /proc that no unrelated fork or exit can invalidate, and treats what it
+//! finds there as it treats the holder's tree.
+//!
+//! A walk of the holder's tree reads only three kinds of nodes:
 //!
 //! - the holder;
 //! - family members: the root's session, and every descendant of a member;
@@ -24,9 +35,10 @@
 //! no relevant process newly died, and no stopped member ran. Each of those
 //! is the only way a child could have reached a list the walk had already
 //! read. Whenever the walk cannot establish its premise (the holder is not a
-//! subreaper or died, a process is in a pid namespace the tree does not
-//! contain, or the kernel lacks the files it reads), the caller falls back to
-//! the host-wide census, which needs no premise but a fork-free moment.
+//! subreaper or died, a process in the holder's tree is in a pid namespace
+//! the tree does not contain, or the kernel lacks the files it reads), the
+//! caller falls back to the host-wide census, which needs no premise but a
+//! fork-free moment.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -98,6 +110,12 @@ pub(super) trait Procfs {
     /// Whether a process with this pid exists, even one this procfs hides.
     fn exists(&self, pid: libc::pid_t) -> bool;
     fn activity(&self, pid: libc::pid_t, thread: libc::pid_t) -> io::Result<ThreadActivity>;
+    /// Whether the thread has begun to exit, after which the kernel gives an
+    /// exiting sibling's children to another thread.
+    fn exiting(&self, pid: libc::pid_t, thread: libc::pid_t) -> io::Result<bool>;
+    /// The init of every pid namespace nested deeper than the holder's
+    /// `levels`, outer namespaces first.
+    fn namespace_inits(&self, levels: usize) -> io::Result<Vec<libc::pid_t>>;
     /// Whether the thread is off its run queue, when that can be read.
     fn off_cpu(&self, pid: libc::pid_t, thread: libc::pid_t) -> bool;
     fn holder_exited(&self) -> io::Result<bool>;
@@ -144,8 +162,11 @@ impl Procfs for LinuxProcfs<'_> {
 
     fn children(&self, pid: libc::pid_t, thread: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
         use std::io::Read;
-        // Each read() call restarts the kernel's list by position; reading
-        // the whole list in one call keeps it on the sibling links.
+        // The kernel follows sibling links within one read() call and
+        // restarts by position at the next, which can skip an entry when one
+        // before it left in between. Every listed child is stat'ed after the
+        // read and the node is read again if one left its parent, so a skip
+        // never goes unseen.
         let mut list = Vec::with_capacity(64 * 1024);
         fs::File::open(format!("/proc/{pid}/task/{thread}/children"))?.read_to_end(&mut list)?;
         std::str::from_utf8(&list)
@@ -206,6 +227,52 @@ impl Procfs for LinuxProcfs<'_> {
         })
     }
 
+    fn exiting(&self, pid: libc::pid_t, thread: libc::pid_t) -> io::Result<bool> {
+        const PF_EXITING: u64 = 0x4;
+        let stat = fs::read(format!("/proc/{pid}/task/{thread}/stat"))?;
+        let mut fields = crate::model::agent_recovery::process_stat_fields(&stat)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        let state = fields.next().and_then(|state| state.bytes().next());
+        let flags: Option<u64> = fields.nth(5).and_then(|flags| flags.parse().ok());
+        match (state, flags) {
+            (Some(state), Some(flags)) => {
+                Ok(matches!(state, b'Z' | b'X') || flags & PF_EXITING != 0)
+            }
+            _ => Err(io::Error::from(io::ErrorKind::InvalidData)),
+        }
+    }
+
+    fn namespace_inits(&self, levels: usize) -> io::Result<Vec<libc::pid_t>> {
+        let own = fs::read_link(format!("/proc/{}/ns/pid", self.holder.pid))?;
+        let mut inits = Vec::new();
+        for entry in fs::read_dir("/proc")? {
+            let entry = entry?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<libc::pid_t>().ok())
+            else {
+                continue;
+            };
+            // The link is the cheap read, but only for a process this one
+            // may trace; anyone can read the status of the rest.
+            match fs::read_link(entry.path().join("ns/pid")) {
+                Ok(link) if link == own => continue,
+                Err(error) if gone(&error) => continue,
+                _ => {}
+            }
+            match self.namespace(pid) {
+                Ok((depth, 1)) if depth > levels => inits.push((depth, pid)),
+                Ok(_) => {}
+                // An init that exited took its namespace's processes along.
+                Err(error) if gone(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        inits.sort_unstable();
+        Ok(inits.into_iter().map(|(_, pid)| pid).collect())
+    }
+
     fn off_cpu(&self, pid: libc::pid_t, thread: libc::pid_t) -> bool {
         // A symbol only for a task that is off its run queue. Reading "0"
         // proves nothing: it is also what a non-dumpable process shows.
@@ -228,6 +295,9 @@ enum Role {
     Exited,
     /// A young foreign session leader, which may hold family children.
     Leader,
+    /// Outside the family, in the tree of another pid namespace's init,
+    /// which any process there may have been orphaned to.
+    Foreign,
 }
 
 /// The caller's verdict on a family member the walk reached.
@@ -353,18 +423,56 @@ impl<'a, P: Procfs> Walk<'a, P> {
         let Ok((levels, _)) = self.procfs.namespace(self.holder) else {
             return Ok(Pass::Fallback("the terminal holder exited"));
         };
-        let mut queue = VecDeque::from([(holder.pid, Role::Holder, levels)]);
+        let holder_levels = levels;
+        // Each node, with whether it is in the tree of another namespace's
+        // init, where the walk reads everything.
+        let mut queue = VecDeque::from([(holder.pid, Role::Holder, levels, false)]);
+        let mut inits: Option<std::vec::IntoIter<libc::pid_t>> = None;
         let mut seen: Vec<Seen> = Vec::new();
+        let mut reached = HashSet::from([holder.pid]);
         let mut zombies = HashSet::new();
         let mut admitted = false;
         let mut unclean = false;
-        while let Some((pid, role, levels)) = queue.pop_front() {
+        loop {
             check_deadline(deadline)?;
-            let children = match self.read_node(pid, role, deadline)? {
-                Node::Children(children) => children,
-                Node::Changed => return Ok(Pass::Unclean),
-                Node::Fallback(reason) => return Ok(Pass::Fallback(reason)),
+            let (role, levels, foreign, children) = match queue.pop_front() {
+                Some((pid, role, levels, foreign)) => match self.read_node(pid, role, deadline)? {
+                    Node::Children(children) => (role, levels, foreign, children),
+                    Node::Changed => return Ok(Pass::Unclean),
+                    Node::Fallback(reason) => return Ok(Pass::Fallback(reason)),
+                },
+                // A pass that already has to be repeated need not look
+                // beyond the holder's tree; it will next time.
+                None if unclean || admitted => break,
+                None => {
+                    if inits.is_none() {
+                        inits = Some(match self.procfs.namespace_inits(holder_levels) {
+                            Ok(found) => found.into_iter(),
+                            Err(error) if gone(&error) => {
+                                return Ok(Pass::Fallback("the terminal holder exited"));
+                            }
+                            Err(error) => return Err(error.to_string()),
+                        });
+                    }
+                    // An inner namespace's init is usually in an outer one's
+                    // tree, walked first.
+                    let next = inits
+                        .as_mut()
+                        .and_then(|inits| inits.find(|init| !reached.contains(init)));
+                    let Some(init) = next else {
+                        break;
+                    };
+                    match self.procfs.stat(init) {
+                        Ok(init) => (Role::Foreign, 0, true, vec![init]),
+                        Err(error) if gone(&error) => continue,
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
             };
+            reached.extend(children.iter().map(|child| child.pid));
+            if reached.len() > MAX_PROCESSES {
+                return Ok(Pass::Fallback("the terminal's process tree is too large"));
+            }
             for child in children {
                 if child.pid == self.daemon {
                     // A daemon started from inside the terminal, and the
@@ -375,24 +483,29 @@ impl<'a, P: Procfs> Walk<'a, P> {
                     || (self.scope.descent && matches!(role, Role::Stopped | Role::Exited));
                 let leader =
                     !family && child.pid == child.session && child.start >= self.scope.since;
-                if !family && !leader {
+                if !family && !leader && !foreign {
                     continue;
                 }
-                let (child_levels, innermost) = match self.procfs.namespace(child.pid) {
-                    Ok(namespace) => namespace,
-                    Err(error) if gone(&error) => return Ok(Pass::Unclean),
-                    Err(error) => return Err(error.to_string()),
+                let child_levels = if foreign {
+                    // Anything below an init is in its namespace or one
+                    // nested in it, and is walked whatever its depth.
+                    0
+                } else {
+                    let (child_levels, innermost) = match self.procfs.namespace(child.pid) {
+                        Ok(namespace) => namespace,
+                        Err(error) if gone(&error) => return Ok(Pass::Unclean),
+                        Err(error) => return Err(error.to_string()),
+                    };
+                    // Orphans stop at the init of their own pid namespace,
+                    // which the tree contains only if it was created inside
+                    // it.
+                    if child_levels != levels && (child_levels != levels + 1 || innermost != 1) {
+                        return Ok(Pass::Fallback(
+                            "a terminal process is in another pid namespace",
+                        ));
+                    }
+                    child_levels
                 };
-                // Orphans stop at the init of their own pid namespace, which
-                // the tree contains only if it was created inside it.
-                if child_levels != levels && (child_levels != levels + 1 || innermost != 1) {
-                    return Ok(Pass::Fallback(
-                        "a terminal process is in another pid namespace",
-                    ));
-                }
-                if seen.len() >= MAX_PROCESSES {
-                    return Ok(Pass::Fallback("the terminal's process tree is too large"));
-                }
                 let zombie = matches!(child.state, b'Z' | b'X');
                 if zombie {
                     // Its children moved before it died, possibly onto a
@@ -412,14 +525,16 @@ impl<'a, P: Procfs> Walk<'a, P> {
                         Member::Live => return Ok(Pass::Live),
                         Member::Vanished => return Ok(Pass::Unclean),
                     }
-                } else {
+                } else if leader && !foreign {
                     Role::Leader
+                } else {
+                    Role::Foreign
                 };
                 seen.push(Seen {
                     process: child.clone(),
                     zombie,
                 });
-                queue.push_back((child.pid, role, child_levels));
+                queue.push_back((child.pid, role, child_levels, foreign));
             }
         }
         self.zombies = zombies;
@@ -460,13 +575,13 @@ impl<'a, P: Procfs> Walk<'a, P> {
         {
             return Ok(Pass::Fallback("the terminal holder exited"));
         }
-        Ok(if unclean {
-            Pass::Unclean
-        } else if admitted {
-            Pass::Admitted
-        } else {
-            Pass::Clean
-        })
+        if unclean {
+            return Ok(Pass::Unclean);
+        }
+        if admitted {
+            return Ok(Pass::Admitted);
+        }
+        Ok(Pass::Clean)
     }
 
     /// One node's children, read until none of them left and none of the
@@ -474,14 +589,18 @@ impl<'a, P: Procfs> Walk<'a, P> {
     fn read_node(&self, pid: libc::pid_t, role: Role, deadline: Instant) -> Result<Node, String> {
         // A stopped member's threads cannot exit unseen: the end of the pass
         // checks its whole thread set.
-        let running = matches!(role, Role::Holder | Role::Leader);
+        let running = matches!(role, Role::Holder | Role::Leader | Role::Foreign);
         'read: for _ in 0..NODE_READS {
             check_deadline(deadline)?;
-            let threads = match self.procfs.threads(pid) {
+            let mut threads = match self.procfs.threads(pid) {
                 Ok(threads) => threads,
                 Err(error) if gone(&error) => return Ok(Node::Changed),
                 Err(error) => return Err(error.to_string()),
             };
+            // An exiting thread's children go to the group's first live
+            // thread, the main one while it lives. Reading its list last
+            // finds them whenever another thread exits during the read.
+            threads.sort_by_key(|&thread| thread == pid);
             let mut listed = Vec::new();
             for &thread in &threads {
                 match self.procfs.children(pid, thread) {
@@ -511,7 +630,17 @@ impl<'a, P: Procfs> Walk<'a, P> {
                     Err(error) => return Err(error.to_string()),
                 }
             }
-            if running {
+            // Once the main thread began to exit, another thread can take
+            // an exiting sibling's children after its own list was read, so
+            // the thread set has to hold. A busy multithreaded process keeps
+            // its main thread and never needs that.
+            let main_exiting = || match self.procfs.exiting(pid, pid) {
+                Ok(exiting) => Ok(exiting),
+                Err(error) if gone(&error) => Ok(true),
+                Err(error) => Err(error.to_string()),
+            };
+            if running && main_exiting()? {
+                threads.sort_unstable();
                 match self.procfs.threads(pid) {
                     Ok(after) if after == threads => {}
                     Ok(_) => continue,
@@ -534,6 +663,42 @@ enum Node {
 fn gone(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound
         || matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
+}
+
+/// For each holder, how many closes its tree decided and how many it left
+/// to the census.
+#[cfg(test)]
+static OUTCOMES: std::sync::Mutex<Option<HashMap<(libc::pid_t, u64), (usize, usize)>>> =
+    std::sync::Mutex::new(None);
+
+fn record(holder: &FamilyReaper, decided: bool) {
+    #[cfg(test)]
+    {
+        let mut outcomes = OUTCOMES.lock().unwrap_or_else(|error| error.into_inner());
+        let outcome = outcomes
+            .get_or_insert_default()
+            .entry((holder.pid, holder.start))
+            .or_default();
+        if decided {
+            outcome.0 += 1;
+        } else {
+            outcome.1 += 1;
+        }
+    }
+    #[cfg(not(test))]
+    let _ = (holder, decided);
+}
+
+/// How many closes the tree of the holder with this pid and start time
+/// decided, and how many fell back to the census.
+#[cfg(test)]
+pub(crate) fn outcomes_for_test(holder: libc::pid_t, start: u64) -> (usize, usize) {
+    OUTCOMES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_ref()
+        .and_then(|outcomes| outcomes.get(&(holder, start)).copied())
+        .unwrap_or_default()
 }
 
 /// Retries after a pass the terminal's own processes changed, until the
@@ -561,6 +726,16 @@ impl Backoff {
 /// Stops the root's whole family from its holder's tree, or `None` when the
 /// tree cannot establish it and the census has to.
 pub(super) fn capture(
+    root: &RootIdentity,
+    holder: &FamilyReaper,
+    deadline: Instant,
+) -> Result<Option<FrozenFamily>, String> {
+    let family = capture_family(root, holder, deadline)?;
+    record(holder, family.is_some());
+    Ok(family)
+}
+
+fn capture_family(
     root: &RootIdentity,
     holder: &FamilyReaper,
     deadline: Instant,
@@ -602,6 +777,14 @@ pub(super) fn capture(
                 Err(error) if census_identity_changed(&error) => return Ok(Member::Vanished),
                 Err(error) => return Err(error.to_string()),
             };
+            // An exited orphan, which the holder is about to reap, has
+            // nothing left to stop. A zombie leader's other threads can
+            // still run, and its pidfd reads as exited only once they end.
+            if matches!(process.state, b'Z' | b'X')
+                && pidfd.exited().map_err(|error| error.to_string())?
+            {
+                return Ok(Member::Exited);
+            }
             family.freeze(process.clone(), pidfd, deadline)?;
             Ok(Member::Admitted)
         })?;
@@ -629,6 +812,16 @@ pub(super) fn capture(
 /// Whether anything of the exited root's session still runs, from its
 /// holder's tree, or `None` when the census has to tell.
 pub(super) fn session_status(
+    session: libc::pid_t,
+    holder: &FamilyReaper,
+    deadline: Instant,
+) -> Result<Option<SessionStatus>, String> {
+    let status = session_members(session, holder, deadline)?;
+    record(holder, status.is_some());
+    Ok(status)
+}
+
+fn session_members(
     session: libc::pid_t,
     holder: &FamilyReaper,
     deadline: Instant,
@@ -709,6 +902,12 @@ mod tests {
         processes: RefCell<BTreeMap<libc::pid_t, Process>>,
         hidden: RefCell<HashSet<libc::pid_t>>,
         holder_exited: Cell<bool>,
+        /// Threads that began to exit.
+        exiting: RefCell<HashSet<libc::pid_t>>,
+        /// The inits of nested pid namespaces.
+        inits: RefCell<Vec<libc::pid_t>>,
+        /// Whether wait channels can be read.
+        wchan_unreadable: Cell<bool>,
         reads: RefCell<Vec<String>>,
         hooks: RefCell<Vec<(String, Hook)>>,
     }
@@ -851,11 +1050,23 @@ mod tests {
         }
 
         fn activity(&self, pid: libc::pid_t, tid: libc::pid_t) -> io::Result<ThreadActivity> {
-            self.thread(pid, tid, |thread| thread.activity)
+            let activity = self.thread(pid, tid, |thread| thread.activity);
+            self.read(format!("activity {pid}/{tid}"));
+            activity
+        }
+
+        fn exiting(&self, pid: libc::pid_t, tid: libc::pid_t) -> io::Result<bool> {
+            let state = self.thread(pid, tid, |thread| thread.activity.state)?;
+            Ok(matches!(state, b'Z' | b'X') || self.exiting.borrow().contains(&tid))
+        }
+
+        fn namespace_inits(&self, _: usize) -> io::Result<Vec<libc::pid_t>> {
+            self.read("inits".into());
+            Ok(self.inits.borrow().clone())
         }
 
         fn off_cpu(&self, _: libc::pid_t, _: libc::pid_t) -> bool {
-            true
+            !self.wchan_unreadable.get()
         }
 
         fn holder_exited(&self) -> io::Result<bool> {
@@ -914,7 +1125,7 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_stops_the_family_and_reads_nothing_outside_it() {
+    fn a_capture_stops_the_family_and_walks_nothing_outside_it() {
         let fake = Fake::terminal();
         // A background job of the root, which left the session and forked.
         fake.add(300, ROOT, ROOT, 1_020, b'S');
@@ -938,10 +1149,10 @@ mod tests {
         assert_eq!(*stopped.borrow(), [300, 410, 310, 320]);
         assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Clean));
         // The leader is walked but never stopped, and nothing below the
-        // foreign orphan is read.
+        // foreign orphan is walked.
         assert!(!stopped.borrow().contains(&400));
+        assert_eq!(fake.count("threads 500"), 0);
         assert_eq!(fake.count("children 500/500"), 0);
-        assert_eq!(fake.count("stat 510"), 0);
     }
 
     #[test]
@@ -977,39 +1188,45 @@ mod tests {
         assert_eq!(fake.count(&format!("children {ROOT}/{ROOT}")), 1);
     }
 
-    #[test]
-    fn a_running_node_whose_thread_exits_during_the_read_is_read_again() {
+    /// A leader at 400 with a second thread, 401, whose child 410 is in the
+    /// root's session.
+    fn threaded_leader() -> Fake {
         let fake = Fake::terminal();
         fake.add(400, HOLDER, 400, 1_050, b'S');
-        // The leader's second thread started a root-session child.
-        fake.processes
-            .borrow_mut()
-            .get_mut(&400)
-            .unwrap()
-            .threads
-            .push(Thread {
-                tid: 401,
-                children: Vec::new(),
-                activity: ThreadActivity {
-                    state: b'S',
-                    switches: 1,
-                    arrivals: 1,
-                },
-            });
-        fake.add(410, 1, ROOT, 1_055, b'S');
-        {
-            let mut processes = fake.processes.borrow_mut();
-            processes.get_mut(&400).unwrap().threads[1]
-                .children
-                .push(410);
-            processes.get_mut(&410).unwrap().stat.parent = 400;
-        }
-        // The thread exits after the first thread's list was read: its child
-        // moves to that already-read list.
+        fake.add(410, 400, ROOT, 1_055, b'S');
+        let mut processes = fake.processes.borrow_mut();
+        let leader = processes.get_mut(&400).unwrap();
+        let child = leader.threads[0].children.pop().unwrap();
+        leader.threads.push(Thread {
+            tid: 401,
+            children: vec![child],
+            activity: ThreadActivity {
+                state: b'S',
+                switches: 1,
+                arrivals: 1,
+            },
+        });
+        drop(processes);
+        fake
+    }
+
+    #[test]
+    fn a_thread_that_exits_during_the_read_leaves_its_children_to_the_main_thread_read_last() {
+        let fake = threaded_leader();
+        // Listed, then exited before its own list was read: the kernel has
+        // already handed its child to the main thread.
+        fake.after("threads 400", |processes| {
+            let leader = processes.get_mut(&400).unwrap();
+            let child = leader.threads[1].children.pop().unwrap();
+            leader.threads[0].children.push(child);
+        });
+        // A busy process starts threads all the time.
         fake.after("children 400/400", |processes| {
             let leader = processes.get_mut(&400).unwrap();
-            leader.threads.pop();
-            leader.threads[0].children.push(410);
+            let mut thread = leader.threads[1].clone();
+            thread.tid = 402;
+            thread.children.clear();
+            leader.threads.push(thread);
         });
         let stopped = RefCell::new(Vec::new());
         let mut walk = capture(&fake);
@@ -1019,7 +1236,112 @@ mod tests {
             Ok(Pass::Admitted)
         );
         assert_eq!(*stopped.borrow(), [410]);
-        assert_eq!(fake.count("children 400/400"), 2);
+        // Read once, with no second listing of its threads.
+        assert_eq!(fake.count("children 400/400"), 1);
+        assert_eq!(fake.count("threads 400"), 1);
+    }
+
+    #[test]
+    fn once_the_main_thread_exits_a_thread_set_change_reads_the_node_again() {
+        let fake = threaded_leader();
+        fake.exiting.borrow_mut().insert(400);
+        // Thread 401 exits after its list was read; with the main thread
+        // exiting, its children could go to any thread already read.
+        fake.after("children 400/400", |processes| {
+            let leader = processes.get_mut(&400).unwrap();
+            let exited = leader.threads.pop().unwrap();
+            leader.threads[0].children.extend(exited.children);
+        });
+        let stopped = RefCell::new(Vec::new());
+        let mut walk = capture(&fake);
+
+        assert_eq!(
+            walk.pass(deadline(), stopping(&stopped)),
+            Ok(Pass::Admitted)
+        );
+        assert_eq!(fake.count("threads 400"), 4);
+    }
+
+    /// A container's init at 800, in a nested pid namespace, with a busy
+    /// tree of its own.
+    fn container(fake: &Fake) {
+        fake.add(800, 1, 800, 900, b'S');
+        fake.add(810, 800, 810, 910, b'S');
+        fake.add(820, 810, 810, 920, b'S');
+        fake.processes.borrow_mut().get_mut(&800).unwrap().namespace = (2, 1);
+        fake.inits.borrow_mut().push(800);
+    }
+
+    #[test]
+    fn a_member_orphaned_in_another_pid_namespace_is_found_below_its_init() {
+        // A job that entered the container's namespace and was orphaned to
+        // its init, with a child that left the session: both family.
+        let fake = Fake::terminal();
+        container(&fake);
+        fake.add(830, 800, ROOT, 1_100, b'S');
+        fake.add(840, 830, 840, 1_110, b'S');
+        let stopped = RefCell::new(Vec::new());
+        let mut walk = capture(&fake);
+        assert_eq!(
+            walk.pass(deadline(), stopping(&stopped)),
+            Ok(Pass::Admitted)
+        );
+        assert_eq!(*stopped.borrow(), [830, 840]);
+        assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Clean));
+
+        // A cleanup check counts it as running.
+        let scope = Scope {
+            session: ROOT,
+            since: HOLDER_START,
+            descent: false,
+        };
+        let mut walk = Walk::new(&fake, HOLDER, HOLDER_START, scope, DAEMON);
+        let live = |process: &CloseProcess| {
+            Ok(if process.pid == ROOT {
+                Member::Exited
+            } else {
+                Member::Live
+            })
+        };
+        assert_eq!(walk.pass(deadline(), live), Ok(Pass::Live));
+    }
+
+    #[test]
+    fn other_namespaces_are_read_only_once_the_holders_tree_settles() {
+        let fake = Fake::terminal();
+        container(&fake);
+        fake.add(300, ROOT, ROOT, 1_020, b'S');
+        let stopped = RefCell::new(Vec::new());
+        let mut walk = capture(&fake);
+
+        assert_eq!(
+            walk.pass(deadline(), stopping(&stopped)),
+            Ok(Pass::Admitted)
+        );
+        assert_eq!(fake.count("inits"), 0);
+        // Nothing of the terminal's there: the whole tree is read, and
+        // nothing in it is stopped.
+        assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Clean));
+        assert_eq!(fake.count("inits"), 1);
+        assert_eq!(fake.count("children 820/820"), 1);
+        assert_eq!(*stopped.borrow(), [300]);
+    }
+
+    #[test]
+    fn without_a_wait_channel_a_baseline_waits_for_settled_counters() {
+        let fake = Fake::terminal();
+        fake.wchan_unreadable.set(true);
+        // Still switching out when first read.
+        fake.after(&format!("activity {ROOT}/{ROOT}"), |processes| {
+            processes.get_mut(&ROOT).unwrap().threads[0]
+                .activity
+                .switches += 1;
+        });
+        let mut walk = Walk::new(&fake, HOLDER, HOLDER_START, capture_scope(), DAEMON);
+
+        walk.baseline(ROOT, deadline()).unwrap();
+        assert_eq!(fake.count(&format!("activity {ROOT}/{ROOT}")), 3);
+        assert_eq!(walk.stopped[&ROOT][0].1.switches, 2);
     }
 
     #[test]
@@ -1246,7 +1568,7 @@ mod tests {
             .env("ROOT", root);
         // SAFETY: prctl is async-signal-safe and takes scalar arguments.
         unsafe {
-            holder.pre_exec(|| crate::process::become_subreaper());
+            holder.pre_exec(crate::process::become_subreaper);
         }
         let holder = holder.spawn().unwrap();
         let holder_pid = holder.id() as libc::pid_t;

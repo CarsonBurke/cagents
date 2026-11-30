@@ -243,6 +243,8 @@ impl CloseSafetyShell {
             child = matching_job(pid, "sleep");
             child.is_some()
         });
+        #[cfg(target_os = "linux")]
+        let holder = holder_of(pid);
         assert_eq!(
             self.terminal.close_checked(false),
             TerminalCloseResult::Active
@@ -251,6 +253,15 @@ impl CloseSafetyShell {
             self.terminal.close_checked(true),
             TerminalCloseResult::Closed
         );
+        // The holder's tree decided every inspection, without a census of
+        // the host.
+        #[cfg(target_os = "linux")]
+        {
+            let (decided, census) =
+                close_processes::family_tree_outcomes_for_test(holder.0, holder.1);
+            assert!(decided >= 2, "the tree decided {decided} inspections");
+            assert_eq!(census, 0, "inspections fell back to the census");
+        }
         assert!(
             child
                 .unwrap()
@@ -267,6 +278,25 @@ impl Drop for CloseSafetyShell {
         let _ = self.terminal.close_checked(true);
         let _ = self.terminal.shutdown();
     }
+}
+
+/// The pid and start time of the holder of the terminal whose session
+/// `pid` is in.
+#[cfg(target_os = "linux")]
+fn holder_of(pid: libc::pid_t) -> (libc::pid_t, u64) {
+    let field = |pid: libc::pid_t, index: usize| -> u64 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let (_, fields) = stat.rsplit_once(')').unwrap();
+        fields
+            .split_whitespace()
+            .nth(index)
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    // The session's leader is the root, whose parent is its holder.
+    let holder = field(field(pid, 3) as libc::pid_t, 1) as libc::pid_t;
+    (holder, field(holder, 19))
 }
 
 fn installed_fish() -> Option<PathBuf> {
