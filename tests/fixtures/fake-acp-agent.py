@@ -38,6 +38,10 @@ word:
   files       asks the client to read a file and reports what it was told
   mode        switches its own mode and reports its new config options
   title       names the conversation
+  question    asks one question with `ask_question`, as Antigravity 1.5.20
+              does: a form (`elicitation/create`) to a client that offers
+              forms, otherwise numbered prose in the chat, ending the turn;
+              `questions` adds a second one that takes any of its answers
   refuse      ends the turn with the `refusal` stop reason
   auth        refuses the prompt until the user signs in
   allowance   refuses the prompt as a login with no usage allowance
@@ -442,6 +446,8 @@ class Agent:
         # messages sent into the turn that it has yet to answer.
         self.owed = {}
         self.steered = {}
+        # Whether the client offered form elicitation in `initialize`.
+        self.forms = False
 
     def read(self):
         # Whatever ends the input, the agent hears that it ended and exits.
@@ -561,6 +567,8 @@ class Agent:
                            record=False)
 
     def on_initialize(self, id, params):
+        elicitation = (params.get("clientCapabilities") or {}).get("elicitation") or {}
+        self.forms = isinstance(elicitation, dict) and "form" in elicitation
         if os.environ.get("FAKE_ACP_NOISE"):
             noise("fake-acp-agent: starting up (this line is not JSON)")
         if AUTH == "initialize":
@@ -785,6 +793,8 @@ class Agent:
             session.update({"sessionUpdate": "config_option_update",
                             "configOptions": session.config_options()}, record=False)
             self.say(session, f"Switched to {session.mode}.")
+        elif "question" in words or "questions" in words:
+            stop = self.question(session, both="questions" in words)
         elif "title" in words:
             session.title = "Fixture conversation title"
             self.remember(session)
@@ -1000,6 +1010,72 @@ class Agent:
                         "content": [{"type": "content",
                                      "content": {"type": "text", "text": "Refused by the user"}}]})
         self.say(session, "Left config.toml unchanged.")
+        return "end_turn"
+
+    def question(self, session, both=False):
+        """Antigravity 1.5.20's `ask_question`, as recorded with
+        gemini-3.8-flash: the call, then a form to a client that offers
+        forms, otherwise the questions as numbered prose and the end of the
+        turn, the reader's next message taken for the answer."""
+        questions = [{"question": "The 5-minute bars aren't in data/bars on this machine. "
+                                  "Where should I get them from?",
+                      "is_multi_select": False,
+                      "options": ["(Recommended) Download them again from the market data API",
+                                  "Copy them from the build host over SSH",
+                                  "They're on a backup disk; I'll mount it",
+                                  "Use the 1-minute bars and resample them"]}]
+        if both:
+            questions.append({"question": "Which symbols should I check first?",
+                              "is_multi_select": True,
+                              "options": ["SPY", "QQQ", "IWM"]})
+        call = "call_" + uuid.uuid4().hex[:16]
+        args = {"questions": questions}
+        for status in ("in_progress", "pending"):
+            session.update({"sessionUpdate": "tool_call" if status == "in_progress" else "tool_call_update",
+                            "toolCallId": call, "name": "ask_question", "args": args,
+                            "status": status, "kind": "other", "title": "Run ask_question",
+                            "rawInput": args})
+        if not self.forms:
+            self.say(session, "\n" + "\n".join(
+                q["question"] + "\n" + "".join(f"- [{n}] {o}\n" for n, o in enumerate(q["options"], 1))
+                for q in questions))
+            return "end_turn"
+        properties = {}
+        for index, q in enumerate(questions, 1):
+            options = [{"const": str(n), "title": o} for n, o in enumerate(q["options"], 1)]
+            properties[f"q{index}"] = (
+                {"type": "array", "title": q["question"], "items": {"anyOf": options}}
+                if q["is_multi_select"] else
+                {"type": "string", "title": q["question"], "oneOf": options})
+            properties[f"q{index}_other"] = {
+                "type": "string", "title": "Other",
+                "description": "Optional free-form answer to: " + q["question"]}
+        count = "a question" if len(questions) == 1 else f"{len(questions)} questions"
+        asked = self.call("elicitation/create", {
+            "sessionId": session.id, "toolCallId": call, "mode": "form",
+            "message": f"The agent has {count}.",
+            "requestedSchema": {"type": "object", "properties": properties}})
+        answer = self.wait_response(asked, session, deadline=600) or {}
+        result = answer.get("result") or {}
+        if session.id in self.cancelled or result.get("action") == "cancel":
+            session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                            "status": "failed"})
+            return "cancelled"
+        session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                        "status": "completed"})
+        if result.get("action") != "accept":
+            self.say(session, "You skipped the question, so I'll stop here.")
+            return "end_turn"
+        content = result.get("content") or {}
+        chosen = []
+        for index, q in enumerate(questions, 1):
+            picked = content.get(f"q{index}")
+            picked = [picked] if isinstance(picked, str) else picked or []
+            words = [q["options"][int(n) - 1] for n in picked if n.isdigit() and 0 < int(n) <= len(q["options"])]
+            if content.get(f"q{index}_other"):
+                words.append(content[f"q{index}_other"])
+            chosen.append(", ".join(words) or "no answer")
+        self.say(session, "You chose: " + "; ".join(chosen) + ".")
         return "end_turn"
 
     def hold(self, session):

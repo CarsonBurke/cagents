@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 pub mod antigravity;
 mod config;
+mod elicitation;
 mod history;
 pub mod muse;
 mod prompt;
@@ -368,17 +369,41 @@ enum Voice {
     Narration,
 }
 
-/// An open `session/request_permission`.
+/// An open request the agent waits on the reader for: an approval or a
+/// form.
 struct Permission {
     /// The JSON-RPC identifier to answer, exactly as the agent sent it.
     rpc: Value,
-    /// Each option's identifier and its kind, which alone says whether
-    /// choosing it refuses the action.
-    options: Vec<(String, String)>,
+    asks: Asks,
     /// The tool call it asks about.
     call: String,
     /// The subagent that asks, where it is not the parent.
     subagent: Option<String>,
+}
+
+/// What an open request asks the reader for.
+enum Asks {
+    /// `session/request_permission`: each option's identifier and its kind,
+    /// which alone says whether choosing it refuses the action.
+    Approval(Vec<(String, String)>),
+    /// `elicitation/create`: a form to fill in, such as Antigravity's
+    /// questions, and the fields the reader was shown for it. A form cagents
+    /// cannot show faithfully has none, and can only be skipped.
+    Form {
+        form: Option<elicitation::Form>,
+        fields: Vec<chat::Field>,
+    },
+}
+
+impl Permission {
+    /// The answer to a request the reader can no longer answer, as each
+    /// kind of request is answered when its turn stops or ends.
+    fn cancelled(&self) -> Value {
+        match self.asks {
+            Asks::Approval(_) => json!({"outcome": {"outcome": "cancelled"}}),
+            Asks::Form { .. } => json!({"action": "cancel"}),
+        }
+    }
 }
 
 struct Acp {
@@ -1235,10 +1260,8 @@ impl Acp {
         if !self.permissions.is_empty() {
             let unanswered = std::mem::take(&mut self.permissions);
             for (id, permission) in &unanswered {
-                step.writes.push(rpc::result(
-                    &permission.rpc,
-                    json!({"outcome": {"outcome": "cancelled"}}),
-                ));
+                step.writes
+                    .push(rpc::result(&permission.rpc, permission.cancelled()));
                 step.events.push(Event::RequestResolved { id: id.clone() });
             }
             self.released(unanswered.into_values(), &mut step.events);
@@ -1589,11 +1612,129 @@ impl Acp {
             id,
             Permission {
                 rpc: rpc.clone(),
-                options: options
-                    .into_iter()
-                    .map(|(option, _, kind)| (option, kind))
-                    .collect(),
+                asks: Asks::Approval(
+                    options
+                        .into_iter()
+                        .map(|(option, _, kind)| (option, kind))
+                        .collect(),
+                ),
                 call: call_id,
+                subagent,
+            },
+        );
+    }
+
+    /// The agent asks the reader to fill in a form, as Antigravity asks its
+    /// questions. It is shown as a question card and stays open until the
+    /// reader answers, the agent withdraws it, or the turn stops or ends.
+    fn elicitation(&mut self, rpc: &Value, params: &Value, step: &mut Step) {
+        let call = params["toolCallId"].as_str().unwrap_or_default().to_owned();
+        let stopping = self.turn.as_ref().is_some_and(|turn| turn.cancelling);
+        // MCP takes a request that names no mode for a form, as an agent
+        // that predates URL elicitation sends it.
+        if !matches!(params["mode"].as_str(), Some("form") | None) {
+            // Only forms were offered; a link to open is not.
+            step.writes.push(rpc::error(
+                rpc,
+                rpc::INVALID_PARAMS,
+                "cagents offers form elicitation only",
+            ));
+            return;
+        }
+        if stopping || self.turn.is_none() || self.permissions.len() >= MAX_PERMISSIONS {
+            step.writes
+                .push(rpc::result(rpc, json!({"action": "cancel"})));
+            return;
+        }
+        // Asking is work of the turn's, not a wait on background commands.
+        self.at_work(&mut step.events);
+        let message = params["message"].as_str().unwrap_or_default().trim();
+        let (asks, fields, actions, description) =
+            match elicitation::form(&params["requestedSchema"]) {
+                Ok((form, fields)) => {
+                    let actions = vec![
+                        Choice {
+                            id: "accept".into(),
+                            label: if fields.len() == 1 {
+                                "Submit answer"
+                            } else {
+                                "Submit answers"
+                            }
+                            .into(),
+                            description: String::new(),
+                        },
+                        Choice {
+                            id: "decline".into(),
+                            label: if fields.len() == 1 {
+                                "Skip question"
+                            } else {
+                                "Skip questions"
+                            }
+                            .into(),
+                            description: String::new(),
+                        },
+                    ];
+                    let shown = fields.clone();
+                    (
+                        Asks::Form {
+                            form: Some(form),
+                            fields,
+                        },
+                        shown,
+                        actions,
+                        message.to_owned(),
+                    )
+                }
+                // A form that cannot be shown faithfully is still the
+                // agent's question: the reader sees it, and can only skip it.
+                Err(reason) => {
+                    (
+                        Asks::Form {
+                            form: None,
+                            fields: Vec::new(),
+                        },
+                        Vec::new(),
+                        vec![Choice {
+                            id: "decline".into(),
+                            label: "Skip".into(),
+                            description: String::new(),
+                        }],
+                        format!(
+                            "{message}\n\ncagents can't show this form: {reason}. Skip it, or stop the turn and answer in a message."
+                        )
+                        .trim_start()
+                        .to_owned(),
+                    )
+                }
+            };
+        self.next_permission += 1;
+        let id = format!("acp-permission:{}", self.next_permission);
+        let subagent = self.subagents.owner(&call).map(str::to_owned);
+        let who = match &subagent {
+            Some(subagent) => self.subagents.name(subagent).to_string(),
+            None => self.profile.label.to_owned(),
+        };
+        step.events.push(Event::Request(Request {
+            kind: RequestKind::Question,
+            id: id.clone(),
+            title: format!("{who} asks"),
+            description,
+            fields,
+            actions,
+        }));
+        step.events.push(Event::Waiting(true));
+        if let Some(subagent) = subagent
+            .as_ref()
+            .filter(|subagent| self.subagents.is_live(subagent))
+        {
+            step.events.push(subagents::waiting(subagent.clone(), true));
+        }
+        self.permissions.insert(
+            id,
+            Permission {
+                rpc: rpc.clone(),
+                asks,
+                call,
                 subagent,
             },
         );
@@ -2035,6 +2176,9 @@ impl Adapter for Acp {
                 "clientCapabilities": {
                     "fs": {"readTextFile": false, "writeTextFile": false},
                     "terminal": false,
+                    // Without forms, Antigravity 1.5.20 writes its questions
+                    // into the chat as numbered prose and ends the turn.
+                    "elicitation": {"form": {}},
                 },
                 "clientInfo": {
                     "name": "cagents",
@@ -2094,16 +2238,19 @@ impl Adapter for Acp {
     fn answer_declines(&self, request_id: &str, action: &str) -> bool {
         // The same reading of the action as answering it: an offered option
         // by its kind, and otherwise the request cancelled.
-        self.permissions.get(request_id).is_some_and(|permission| {
-            match permission
-                .options
-                .iter()
-                .find(|(option, _)| option == action)
-            {
-                Some((_, kind)) => kind.starts_with("reject"),
-                None => action == "cancel",
-            }
-        })
+        self.permissions
+            .get(request_id)
+            .is_some_and(|permission| match &permission.asks {
+                Asks::Approval(options) => {
+                    match options.iter().find(|(option, _)| option == action) {
+                        Some((_, kind)) => kind.starts_with("reject"),
+                        None => action == "cancel",
+                    }
+                }
+                // Skipping a form refuses nothing the agent would do; it
+                // goes on without the answers.
+                Asks::Form { .. } => matches!(action, "decline" | "cancel"),
+            })
     }
 
     fn command_for_run(
@@ -2277,10 +2424,8 @@ impl Adapter for Acp {
                 if !self.permissions.is_empty() {
                     let cancelled = std::mem::take(&mut self.permissions);
                     for (id, permission) in &cancelled {
-                        step.writes.push(rpc::result(
-                            &permission.rpc,
-                            json!({"outcome": {"outcome": "cancelled"}}),
-                        ));
+                        step.writes
+                            .push(rpc::result(&permission.rpc, permission.cancelled()));
                         step.events.push(Event::RequestResolved { id: id.clone() });
                     }
                     self.released(cancelled.into_values(), &mut step.events);
@@ -2295,32 +2440,54 @@ impl Adapter for Acp {
             Command::Answer {
                 request_id,
                 action,
-                answers: _,
+                answers,
             } => {
                 let permission = self
                     .permissions
                     .get(&request_id)
-                    .ok_or("This approval request is no longer pending.")?;
-                let outcome = if permission
-                    .options
-                    .iter()
-                    .any(|(option, _)| *option == action)
-                {
-                    json!({"outcome": "selected", "optionId": action})
-                } else if action == "cancel" {
-                    json!({"outcome": "cancelled"})
-                } else {
-                    return Err(format!("{label} did not offer that choice."));
+                    .ok_or("This request is no longer pending.")?;
+                let (result, record) = match &permission.asks {
+                    Asks::Approval(options) => {
+                        let outcome = if options.iter().any(|(option, _)| *option == action) {
+                            json!({"outcome": "selected", "optionId": action})
+                        } else if action == "cancel" {
+                            json!({"outcome": "cancelled"})
+                        } else {
+                            return Err(format!("{label} did not offer that choice."));
+                        };
+                        (json!({"outcome": outcome}), None)
+                    }
+                    Asks::Form { form, fields } => match (action.as_str(), form) {
+                        ("accept", Some(form)) => {
+                            let content = form.content(&answers)?;
+                            let summary = form.summary(&content, fields);
+                            (
+                                json!({"action": "accept", "content": content}),
+                                Some(summary),
+                            )
+                        }
+                        ("decline" | "cancel", _) => (
+                            json!({"action": action}),
+                            Some("Skipped without answering".to_owned()),
+                        ),
+                        _ => return Err(format!("{label} did not offer that choice.")),
+                    },
                 };
                 let declined = self.answer_declines(&request_id, &action);
                 let permission = self.permissions.remove(&request_id).unwrap();
-                // A call refused is over, whether or not the agent says so.
                 let mut step = Step::default();
-                if declined {
+                // A call refused is over, whether or not the agent says so.
+                if declined && matches!(permission.asks, Asks::Approval(_)) {
                     self.declined(&permission.call, ToolStatus::Denied, &mut step.events);
                 }
-                step.writes
-                    .push(rpc::result(&permission.rpc, json!({"outcome": outcome})));
+                // The question goes with its card; its call keeps what was
+                // asked and answered.
+                if let Some(record) = record
+                    && let Some((id, content)) = self.calls.answered(&permission.call, record)
+                {
+                    step.events.push(Event::Item(tool_item(id, content)));
+                }
+                step.writes.push(rpc::result(&permission.rpc, result));
                 step.events.push(Event::RequestResolved { id: request_id });
                 self.released([permission], &mut step.events);
                 if self.permissions.is_empty() {
@@ -2520,11 +2687,16 @@ impl Adapter for Acp {
                     scoped = true;
                     self.permission(id, params, &mut step);
                 }
-                "session/request_permission" => step.writes.push(rpc::error(
-                    id,
-                    rpc::INVALID_PARAMS,
-                    "cagents has no such session",
-                )),
+                "elicitation/create"
+                    if self.session.is_some()
+                        && params["sessionId"].as_str() == self.session.as_deref() =>
+                {
+                    scoped = true;
+                    self.elicitation(id, params, &mut step);
+                }
+                "session/request_permission" | "elicitation/create" => step.writes.push(
+                    rpc::error(id, rpc::INVALID_PARAMS, "cagents has no such session"),
+                ),
                 // Files and terminals were not offered, and anything newer
                 // is not known; the agent hears so rather than waiting.
                 _ => step.writes.push(rpc::error(

@@ -103,6 +103,22 @@ impl Calls {
         Some((format!("tool:{id}"), call.content()))
     }
 
+    /// Keeps what the reader answered to the call `id`'s question as its
+    /// output, unless the agent reported output of its own, and returns the
+    /// step to show for it.
+    pub fn answered(&mut self, id: &str, answer: String) -> Option<(String, ItemContent)> {
+        let call = self.calls.get_mut(id)?;
+        if call
+            .output
+            .as_ref()
+            .is_some_and(|output| !output.is_empty())
+        {
+            return None;
+        }
+        call.output = Some(answer);
+        Some((format!("tool:{id}"), call.content()))
+    }
+
     /// Marks every command still running as running in the background, as
     /// it is once the agent goes on without waiting for it: it writes, or
     /// reports the usage of a model response that ended after the command

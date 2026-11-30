@@ -9214,12 +9214,20 @@ fn field_view<'a>(
         .unwrap_or("");
     let request_id = request.id.clone();
     let field_id = field.id.clone();
+    // A field with only its question, as Antigravity's are, is named by it.
+    let name = if field.label.is_empty() {
+        field.description.as_str()
+    } else {
+        field.label.as_str()
+    };
     rows.push(
         crate::ui_controls::field::text(
-            if field.choices.is_empty() {
-                field.label.as_str()
-            } else {
+            if !field.choices.is_empty() {
                 "Or type an answer"
+            } else if field.label.is_empty() {
+                "Your answer"
+            } else {
+                field.label.as_str()
             },
             typed,
         )
@@ -9227,7 +9235,7 @@ fn field_view<'a>(
             "chat.{}.{}.{}",
             target.card, request.id, field.id
         )))
-        .name(field.label.as_str())
+        .name(name)
         .secure(field.secret)
         .size(design::TEXT_BODY)
         .on_input_maybe(available.then_some(move |value| {
