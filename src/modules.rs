@@ -42,8 +42,8 @@ pub mod daemon_health;
 #[doc(hidden)]
 pub mod descriptor;
 pub mod descriptor_frame;
-/// The daemon's open-descriptor limit, which the processes it starts never inherit.
-#[cfg(feature = "host")]
+/// The open-descriptor limit of a process that holds many daemon connections:
+/// the daemon, and any process connected to a device through SSH.
 pub mod descriptor_limit;
 #[cfg(feature = "ui")]
 pub mod design;

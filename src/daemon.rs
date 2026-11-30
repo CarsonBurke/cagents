@@ -1241,8 +1241,8 @@ pub fn seal_inherited_descriptors() -> io::Result<()> {
         _ => {
             // SAFETY: getdtablesize has no preconditions.
             let limit = unsafe { libc::getdtablesize() };
-            // Only the daemon raises its own limit.
-            #[cfg(feature = "host")]
+            // A pre-exec hook may have lowered the limit below one this
+            // process raised and still holds descriptors under.
             let limit = limit.max(crate::descriptor_limit::highest());
             (3..limit).try_for_each(close_on_exec)
         }

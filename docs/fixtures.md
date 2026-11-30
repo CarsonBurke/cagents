@@ -371,6 +371,10 @@ To see a transfer's progress, slow the link: a positive whole number in
 the device from the next connection on, so `400000` takes about eight seconds
 over a 3 MiB image. Remove the file for full speed.
 
+To lose the device, create `devices/fixture-device/unreachable`: from the next
+connection on, `ssh` refuses it as it would a computer gone off the network,
+while connections already open keep working. Remove the file to bring it back.
+
 Processes the device starts carry `CAGENTS_FIXTURE_DEVICE_OF`, so `stop`
 reaps its daemon with the session's.
 

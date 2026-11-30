@@ -1,12 +1,16 @@
-//! The daemon's open-descriptor limit: raised for the daemon, never for the
-//! processes it starts.
+//! The open-descriptor limit of a process that holds many daemon connections,
+//! raised for that process and, where it starts them, never for its children.
 //!
 //! Each terminal costs the daemon about fifteen descriptors - its PTY, its
 //! holder's socket and pidfds, and the pipes that wake its threads - so the
 //! customary soft limit of 1024 would cap a daemon at a few dozen terminals.
-//! Only the daemon needs the room. Programs that still use `select` break on
-//! descriptors past 1024, and some size tables or close loops by the limit,
-//! so every child starts with the limit the daemon itself was given.
+//! A process connected to a device pays about ten for each daemon connection,
+//! because every one is its own SSH stream - the client and accepted sockets,
+//! the SSH child's pipes and the stream's wakeups - where a local connection
+//! costs one; a device window holding its cards and chats reaches 1024 at
+//! about ninety. Programs that still use `select` break on descriptors past
+//! 1024, and some size tables or close loops by the limit, so the daemon
+//! starts every child with the limit it was itself given.
 
 use std::{
     io,
@@ -18,7 +22,7 @@ use std::{
     },
 };
 
-/// The limit this daemon was started with, recorded only if it was raised.
+/// The limit this process was started with, recorded only if it was raised.
 static INHERITED: OnceLock<libc::rlimit> = OnceLock::new();
 
 /// The soft limit this process raised itself to, or 0 if it never raised it.
@@ -52,7 +56,7 @@ pub fn raise() {
         tracing::warn!(
             error = %io::Error::last_os_error(),
             limit = inherited.rlim_cur,
-            "cannot raise the open-descriptor limit; the daemon holds fewer terminals"
+            "cannot raise the open-descriptor limit; this process holds fewer daemon connections"
         );
         return;
     }
@@ -95,7 +99,7 @@ fn ceiling(hard: libc::rlim_t) -> libc::rlim_t {
     }
 }
 
-/// Starts `command` with the limit this daemon was started with.
+/// Starts `command` with the limit this process was started with.
 pub fn inherit(command: &mut Command) {
     let Some(&limit) = INHERITED.get() else {
         return;

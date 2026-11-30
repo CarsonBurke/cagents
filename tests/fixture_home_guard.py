@@ -512,6 +512,16 @@ class FixtureDevice(Home):
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "1000"), result.stderr)
         self.assertGreaterEqual(time.monotonic() - started, 0.4)
 
+    def test_an_unreachable_device_refuses_connections_until_it_returns(self):
+        (self.device / "unreachable").touch()
+        result = self.ssh_command("--", "fixture-device", "printf reached")
+        self.assertEqual((result.returncode, result.stdout), (255, ""))
+        self.assertIn("Connection refused", result.stderr)
+        self.assertFalse((self.device / "data").exists())
+        (self.device / "unreachable").unlink()
+        result = self.ssh_command("--", "fixture-device", "printf reached")
+        self.assertEqual((result.returncode, result.stdout), (0, "reached"), result.stderr)
+
     def test_multiplexing_controls_succeed_without_running_anything(self):
         result = self.ssh_command("-O", "exit", "fixture-device")
         self.assertEqual(result.returncode, 0, result.stderr)

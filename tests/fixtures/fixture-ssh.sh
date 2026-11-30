@@ -34,6 +34,12 @@ if [ -z "$host_ok" ] || [ ! -d "$device" ]; then
     echo "ssh: Could not resolve hostname $host: Name or service not known" >&2
     exit 255
 fi
+# An `unreachable` file beside the device's home drops it off the network
+# from the next connection on, as a sleeping or disconnected computer would.
+if [ -e "$device/unreachable" ]; then
+    echo "ssh: connect to host $host port 22: Connection refused" >&2
+    exit 255
+fi
 # Multiplexing has nothing to share or stop: every stream runs on its own.
 if [ -n "$control" ]; then
     exit 0

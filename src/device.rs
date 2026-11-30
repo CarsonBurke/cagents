@@ -595,7 +595,17 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
         })?;
     SELECTED
         .set(ConnectionContext::new(device))
-        .map_err(|_| io::Error::other("device is already selected"))
+        .map_err(|_| io::Error::other("device is already selected"))?;
+    // Every daemon connection is now an SSH stream costing about ten
+    // descriptors. At the customary soft limit, a window holding its cards
+    // and chats ran out at about ninety, and the bridge then dropped each new
+    // connection with its request unread, which its client read as a reset.
+    // Its children keep the raised limit: what a window starts is SSH, which
+    // polls, and programs the person opens, and restoring the limit for them
+    // takes a pre-exec hook, which makes every spawn of this large process a
+    // full fork rather than a `posix_spawn`.
+    crate::descriptor_limit::raise();
+    Ok(())
 }
 /// A namespace independent of both the local primary window and other devices.
 pub fn window_slot(slot: Option<&str>) -> io::Result<Option<String>> {
@@ -2219,6 +2229,99 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(!path.exists());
         assert!(context.socket_path().is_err());
+    }
+
+    /// A device window holds one SSH stream per card and chat, each costing
+    /// the window about ten descriptors. At the customary soft limit the
+    /// bridge ran out at about ninety and dropped each new connection with
+    /// its request unread, which the client read as `ECONNRESET`: a project
+    /// row then said "Connection reset by peer (os error 104)".
+    #[test]
+    fn a_device_window_holds_more_streams_than_the_customary_descriptor_limit_allows() {
+        use std::io::{Read, Write};
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_DESCRIPTOR_LIMIT";
+        const TEST: &str = "device::tests::a_device_window_holds_more_streams_than_the_customary_descriptor_limit_allows";
+        // A tenth of the customary limit, so a tenth of the streams exceed it.
+        const SOFT_LIMIT: libc::rlim_t = 102;
+        const STREAMS: usize = 24;
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let bin = root.path().join("bin");
+            let runtime = root.path().join("runtime");
+            fs::create_dir(&bin).unwrap();
+            fs::create_dir(&runtime).unwrap();
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            // The device echoes; what is measured is this computer's side.
+            let ssh = bin.join("ssh");
+            fs::write(&ssh, b"#!/bin/sh\nexec cat\n").unwrap();
+            fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .env("XDG_RUNTIME_DIR", &runtime)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated descriptor-limit test failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls only read or write this live rlimit, in a
+        // process of this test's own.
+        unsafe {
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            assert!(limit.rlim_max > SOFT_LIMIT * 4, "the fixture needs room");
+            limit.rlim_cur = SOFT_LIMIT;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+        save(Device {
+            name: "fixture".into(),
+            host: "fixture".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        select(Some("fixture")).unwrap();
+        let socket = socket_path().unwrap().unwrap();
+        let mut streams = Vec::new();
+        for index in 0..STREAMS {
+            let mut stream =
+                crate::control::connect_control_socket(&socket, Duration::from_secs(5)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let request = format!("request {index:02}\n");
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut reply = vec![0; request.len()];
+            stream
+                .read_exact(&mut reply)
+                .unwrap_or_else(|error| panic!("stream {index} lost its request: {error}"));
+            assert_eq!(reply, request.as_bytes());
+            // Held, as a card's connection is.
+            streams.push(stream);
+        }
+        let mut raised = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: reads into this live rlimit.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut raised) },
+            0
+        );
+        assert!(raised.rlim_cur > SOFT_LIMIT, "{}", raised.rlim_cur);
+        drop(streams);
+        drop(Cleanup);
     }
 
     fn emfile() -> io::Error {

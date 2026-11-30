@@ -705,13 +705,22 @@ impl Cagents {
             self.refresh_ui
                 .schedule
                 .retain(|id| projects.iter().any(|project| project.id == id));
+            self.device_ui
+                .disconnected
+                .retain(|id| projects.iter().any(|project| project.id == *id));
             let selected = sidebar::selected_project(&self.sidebar_model, &self.sidebar_state)
                 .map(|project| project.id);
             let target = self.refresh_ui.schedule.next(
                 selected,
                 projects
                     .iter()
-                    .filter(|project| project.unreachable.is_none())
+                    // A project that lost its connection is read again in
+                    // the background, with the schedule's failure backoff,
+                    // so it recovers once the device can be reached.
+                    .filter(|project| {
+                        project.unreachable.is_none()
+                            || self.device_ui.disconnected.contains(&project.id)
+                    })
                     .map(|project| (project.id, ACTIVE_PROJECT_INTERVAL)),
                 &self.refresh_ui.projects,
                 regained_focus,
