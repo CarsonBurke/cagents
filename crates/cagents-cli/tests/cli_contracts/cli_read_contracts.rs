@@ -36,7 +36,7 @@ impl Fixture {
         fs::set_permissions(root.path().join("run"), fs::Permissions::from_mode(0o700)).unwrap();
         let cli = root.path().join("bin/cagents");
         if fs::hard_link(env!("CARGO_BIN_EXE_cagents"), &cli).is_err() {
-            fs::copy(env!("CARGO_BIN_EXE_cagents"), &cli).unwrap();
+            crate::copy_executable(env!("CARGO_BIN_EXE_cagents"), &cli);
         }
         let daemon = root.path().join("bin/cagentsd");
         fs::write(

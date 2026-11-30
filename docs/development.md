@@ -78,7 +78,7 @@ and a later `--` reaches the test harness:
 mise run check:host                                  # --all-targets
 mise run check:host -- --bin cagentsd                # just the daemon
 mise run test:host -- --lib terminal::
-mise run test:ui -- --test ui_contracts -- --exact session_restore_contract::restores_tabs
+mise run test:ui -- --test ui_contracts -- --exact session_restore_contract::a_selected_channel_restores_its_chats_focus_and_title
 mise run dev -- --debug --log-file /tmp/cagents-ui.log
 mise run test:lib -- ui --profile dev-runtime --prefix app::chat_ui::
 mise run test:scripts tooling

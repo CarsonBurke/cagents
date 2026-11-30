@@ -1901,15 +1901,21 @@ fn sealed_anonymous_update_probe_does_not_require_installed_routing() {
                 )
             };
             assert_ne!(fd, -1);
-            unsafe { File::from_raw_fd(fd) }
+            let memory = unsafe { File::from_raw_fd(fd) };
+            let mut source = File::open(env!("CARGO_BIN_EXE_cagents")).unwrap();
+            std::io::copy(&mut source, &mut &memory).unwrap();
+            memory
         } else {
+            // A regular executable cannot remain open for writing during exec,
+            // and a sibling test's fork could inherit a writable descriptor
+            // here. Copy it in a child, then keep the unlinked inode through a
+            // read-only one.
             let path = root.path().join("unlinked-update-probe");
-            let file = file(&path);
+            crate::copy_executable(env!("CARGO_BIN_EXE_cagents"), &path);
+            let readable = File::open(&path).unwrap();
             fs::remove_file(path).unwrap();
-            file
+            readable
         };
-        let mut source = File::open(env!("CARGO_BIN_EXE_cagents")).unwrap();
-        std::io::copy(&mut source, &mut &anonymous).unwrap();
         fs::set_permissions(
             format!("/proc/self/fd/{}", anonymous.as_raw_fd()),
             fs::Permissions::from_mode(0o700),
@@ -1930,15 +1936,6 @@ fn sealed_anonymous_update_probe_does_not_require_installed_routing() {
                 0
             );
         }
-        // A regular executable cannot remain open for writing during exec.
-        // Preserve its unlinked inode through a read-only descriptor instead.
-        let anonymous = if sealed {
-            anonymous
-        } else {
-            let readable = File::open(format!("/proc/self/fd/{}", anonymous.as_raw_fd())).unwrap();
-            drop(anonymous);
-            readable
-        };
         let fd = anonymous.as_raw_fd();
         let mut command = Command::new(format!("/proc/self/fd/{fd}"));
         command
