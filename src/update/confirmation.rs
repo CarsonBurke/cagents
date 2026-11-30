@@ -464,13 +464,13 @@ pub(super) fn wait_approved(
 #[derive(Debug, Default)]
 pub(super) struct Drain {
     /// Held for its lock, which ends with it.
-    _held: Option<crate::instance::UpdateDrain>,
+    held: Option<crate::instance::UpdateDrain>,
 }
 
 impl Drain {
-    #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+    /// Whether it holds new turns, rather than a wait that cannot.
     pub(super) fn holds(&self) -> bool {
-        self._held.is_some()
+        self.held.is_some()
     }
 }
 
@@ -630,10 +630,10 @@ fn finishing_message(preview: &impact::Preview) -> String {
 
 /// Why a confirmed update was not installed when its turns kept running past
 /// [`DRAIN_LIMIT`]: their names, and that nothing was interrupted.
-fn drain_expired(preview: &impact::Preview, limit: Duration) -> UpdateError {
+fn drain_expired(preview: &impact::Preview, limit: Duration, held: bool) -> UpdateError {
     let finishing = preview
         .finishing_summary()
-        .unwrap_or_else(|| "conversations were still finishing their work".into());
+        .unwrap_or_else(|| "conversations still finishing their work".into());
     let minutes = limit.as_secs() / 60;
     let waited = if minutes.is_multiple_of(60) {
         let hours = minutes / 60;
@@ -642,7 +642,12 @@ fn drain_expired(preview: &impact::Preview, limit: Duration) -> UpdateError {
         format!("{minutes} minutes")
     };
     invalid(format!(
-        "Update not installed: after {waited}, {finishing}. Nothing was interrupted, and work held for the update is sent now. Update again to interrupt them, or once they finish."
+        "Update not installed after waiting {waited}; {finishing}. Nothing was interrupted{}. Update again to interrupt them, or once they finish.",
+        if held {
+            ", and work held for the update is sent now"
+        } else {
+            ""
+        }
     ))
 }
 
@@ -682,7 +687,7 @@ fn wait_for(
             (Approval::Granted, false) => {
                 draining = Some(Drain {
                     // Only a daemon that is replaced stops turns.
-                    _held: review
+                    held: review
                         .preview
                         .replaces_daemon
                         .then(&mut start_drain)
@@ -701,7 +706,11 @@ fn wait_for(
                 return Err(refused);
             }
             return Err(if draining.is_some() {
-                drain_expired(&review.preview, drain_limit)
+                drain_expired(
+                    &review.preview,
+                    drain_limit,
+                    draining.as_ref().is_some_and(Drain::holds),
+                )
             } else {
                 invalid("Update preview expired without installation; review the update again")
             });
@@ -1216,6 +1225,23 @@ mod tests {
             }],
         });
         preview
+    }
+
+    #[test]
+    fn an_expired_drain_names_the_turns_and_whether_it_held_work() {
+        let message = |held| drain_expired(&working_preview(), DRAIN_LIMIT, held).to_string();
+        let held = message(true);
+        assert!(
+            held.contains(
+                "Update not installed after waiting 2 hours; 1 turn still finishing: Working agent. Nothing was interrupted, and work held for the update is sent now."
+            ),
+            "{held}"
+        );
+        let unheld = message(false);
+        assert!(
+            unheld.contains("Nothing was interrupted. Update again to interrupt them"),
+            "a wait that held nothing does not claim to send held work: {unheld}"
+        );
     }
 
     #[test]

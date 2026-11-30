@@ -305,11 +305,12 @@ impl SessionImpact {
                 " Updating ends"
             });
             reason.push_str(" this agent’s current run as stopped");
-            // The interruption withdraws the prompts queued behind the run,
-            // as a person's own interrupt does (#5571); messages other
-            // agents sent still arrive after the update.
+            // A provider whose interrupt also stops background agents is
+            // interrupted as its owner would, which withdraws the prompts
+            // queued behind the run; other providers keep them (#5571).
+            // Messages other agents sent arrive after the update either way.
             reason.push_str(if queued_prompts {
-                " and withdraws the prompts queued behind it, unsent; messages from other agents are still sent after the update."
+                " and can withdraw the prompts queued behind it, unsent; messages from other agents are still sent after the update."
             } else {
                 "; the agent takes new prompts after the update."
             });

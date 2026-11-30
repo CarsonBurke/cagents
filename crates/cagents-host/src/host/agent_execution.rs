@@ -673,18 +673,7 @@ pub(super) fn start_queued(
         if defers(&accepted) {
             continue;
         }
-        // A confirmed update's drain holds the courier's prompts, which the
-        // next daemon starts, but not an automation's accepted run: the
-        // update waits for that one, so holding it would hold the update.
-        let started = if matches!(accepted.agent.origin, Origin::Automation { .. }) {
-            mailbox::with_open_control(host, || {
-                (!mailbox::refuses_for_update(host)).then(|| start(host, &accepted))
-            })
-            .flatten()
-        } else {
-            mailbox::with_control(host, || start(host, &accepted))
-        };
-        let Some(started) = started else {
+        let Some(started) = mailbox::with_control(host, || start(host, &accepted)) else {
             break;
         };
         if let Err(error) = started {

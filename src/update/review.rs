@@ -766,7 +766,7 @@ mod tests {
             "{output}"
         );
         assert!(
-            output.contains("withdraws the prompts queued behind it, unsent"),
+            output.contains("can withdraw the prompts queued behind it, unsent"),
             "{output}"
         );
     }

@@ -4030,7 +4030,7 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
         let reason = impact.sessions[0].review().reason;
         assert!(reason.contains("current run as stopped"), "{reason}");
         assert!(
-            reason.contains("withdraws the prompts queued behind it, unsent"),
+            reason.contains("can withdraw the prompts queued behind it, unsent"),
             "{reason}"
         );
     }

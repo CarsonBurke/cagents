@@ -463,6 +463,118 @@ fn an_update_defers_manual_and_scheduled_automation_admission() {
     drop(update);
 }
 
+/// A confirmed update's drain holds every new automation turn: a manual run,
+/// a newly due occurrence and a firing waiting for a slot all stay pending
+/// rather than start work the update would wait for, and go once it ends.
+#[test]
+fn an_update_drain_holds_new_automation_turns_until_it_ends() {
+    use crate::{
+        agent_execution::Authority,
+        automations::{Request, Response, SchedulePattern},
+        host::{agent_execution::tests::isolated, client::process_request},
+        terminal_ipc::{ClientRequest, ProtocolErrorCode, ServerResponse},
+    };
+
+    if isolated(
+        "host::automations::broker::slot_tests::an_update_drain_holds_new_automation_turns_until_it_ends",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = SlotFixture::new();
+    fixture.host.lock().unwrap().automations = Some(fixture.handle.clone());
+    let now = service::now().unwrap();
+    let (_, waiting) = fixture.waiting("Slot wait during a drain", now);
+    let manual = fixture.create("Manual during a drain");
+    let scheduled = fixture.create("Scheduled during a drain");
+    let mut definition = scheduled.definition;
+    definition.schedule.pattern = SchedulePattern::Cron {
+        expression: "* * * * *".into(),
+    };
+    let scheduled =
+        service::edit(&fixture.host, scheduled.id, scheduled.revision, definition).unwrap();
+    let occurrence = Compiled::new(&scheduled.definition.schedule)
+        .unwrap()
+        .next_after(now - 60_000)
+        .unwrap();
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .set_automation_enabled(
+            scheduled.id,
+            scheduled.revision,
+            Some(occurrence.clone()),
+            true,
+            now,
+        )
+        .unwrap();
+    let request = Uuid::new_v4();
+    let run_now = || {
+        process_request(
+            &fixture.host,
+            0,
+            ClientRequest::Automation {
+                authority: Authority::default(),
+                operation: Request::RunNow {
+                    id: manual.id,
+                    execution_revision: manual.execution_revision,
+                    request,
+                    confirmed: true,
+                },
+            },
+        )
+    };
+
+    let drain = crate::instance::UpdateDrain::acquire().unwrap();
+    let error = run_now().expect_err("a manual automation started during the drain");
+    assert_eq!(error.code, ProtocolErrorCode::TerminalUnavailable);
+    assert_eq!(error.message, agent_execution::NEW_WORK_HELD);
+    assert!(error.retryable);
+    // A free slot would start the waiting firing on any other wake.
+    fixture.release();
+    assert_eq!(
+        fixture.handle.tick(&fixture.host).unwrap(),
+        Some(Duration::from_millis(250))
+    );
+    assert_eq!(
+        fixture.saved(&waiting).run,
+        None,
+        "the slot wait started a run"
+    );
+    {
+        let registry = fixture.registry.lock().unwrap();
+        assert_eq!(
+            registry.automation(scheduled.id).unwrap().next,
+            Some(occurrence.clone()),
+            "the drain claimed a newly due occurrence"
+        );
+        assert_eq!(registry.active_automation_firings().unwrap().len(), 1);
+    }
+
+    drop(drain);
+    fixture.handle.tick(&fixture.host).unwrap();
+    assert_eq!(
+        fixture.settled(&waiting).state,
+        crate::agent_execution::State::Succeeded
+    );
+    assert!(
+        fixture
+            .registry
+            .lock()
+            .unwrap()
+            .automation(scheduled.id)
+            .unwrap()
+            .next
+            .is_some_and(|next| next.due_ms > occurrence.due_ms)
+    );
+    let ServerResponse::Automation(Response::Firing(accepted)) = run_now().unwrap().0 else {
+        panic!("the manual request was not accepted after the drain");
+    };
+    assert_eq!(accepted.trigger, Trigger::Manual { request });
+}
+
 #[test]
 fn claim_time_dispatch_refusal_fails_the_firing_and_frees_the_slot() {
     use crate::{agent_execution::State, host::agent_execution::tests::isolated};
