@@ -60,23 +60,65 @@ fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view(
     // Before any model, a restored pane may be an agent's the window
     // hasn't heard of yet, unless the daemon has no model to give.
     assert_eq!(
-        owner(&model, None, &sequences, false, card.id, browser),
+        owner(
+            &model,
+            None,
+            &sequences,
+            false,
+            &HashSet::new(),
+            card.id,
+            browser
+        ),
         Owner::Unknown
     );
     assert_eq!(
-        owner(&model, None, &sequences, true, card.id, browser),
+        owner(
+            &model,
+            None,
+            &sequences,
+            true,
+            &HashSet::new(),
+            card.id,
+            browser
+        ),
         Owner::Person
     );
+    // One the window has known to be the person's stays the person's.
+    let persons = HashSet::from([browser]);
+    for through in [None, Some(5)] {
+        assert_eq!(
+            owner(
+                &model, through, &sequences, false, &persons, card.id, browser
+            ),
+            Owner::Person
+        );
+    }
     // A receipt or a scoped read showed the view as of sequence 7, ahead of
     // the edges that list agent panes: the edge that inserted the pane may
     // not have arrived.
     assert_eq!(
-        owner(&model, Some(5), &sequences, false, card.id, browser),
+        owner(
+            &model,
+            Some(5),
+            &sequences,
+            false,
+            &HashSet::new(),
+            card.id,
+            browser
+        ),
         Owner::Unknown
     );
     // The edges caught up and listed no agent for it.
     assert_eq!(
-        owner(&model, Some(7), &sequences, false, card.id, browser),
+        owner(
+            &model,
+            Some(7),
+            &sequences,
+            false,
+            &HashSet::new(),
+            card.id,
+            browser
+        ),
         Owner::Person
     );
     // A pane only this window holds is one the person opened here.
@@ -85,7 +127,15 @@ fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view(
         unreachable!()
     };
     assert_eq!(
-        owner(&model, Some(0), &sequences, false, local.id, session.id),
+        owner(
+            &model,
+            Some(0),
+            &sequences,
+            false,
+            &HashSet::new(),
+            local.id,
+            session.id
+        ),
         Owner::Person
     );
     // Listed, it is the agent's whatever the sequences say.
@@ -95,7 +145,15 @@ fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view(
         .push(agent(browser, lineage, BrowserControl::Agent));
     for through in [None, Some(5), Some(7)] {
         assert_eq!(
-            owner(&model, through, &sequences, false, card.id, browser),
+            owner(
+                &model,
+                through,
+                &sequences,
+                false,
+                &HashSet::new(),
+                card.id,
+                browser
+            ),
             Owner::Agent(lineage)
         );
     }
@@ -113,33 +171,40 @@ fn the_window_knows_owners_through_the_newest_model_or_edge() {
 }
 
 #[test]
-fn the_indicator_says_who_acts_and_offers_the_other_hand_over() {
-    assert_eq!(
-        indicator("Ada", BrowserControl::Agent),
-        Indicator {
-            label: "Opened by Ada".into(),
-            action: Some(("Take over".into(), BrowserControl::Person)),
-        }
+fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
+    let agent = indicator("Ada", BrowserControl::Agent);
+    assert_eq!(agent.chip, "Ada");
+    assert!(
+        agent
+            .tip
+            .starts_with("Ada opened this page and is using it.")
     );
     assert_eq!(
-        indicator("Ada", BrowserControl::Person),
-        Indicator {
-            label: "You have control".into(),
-            action: Some(("Return to Ada".into(), BrowserControl::Agent)),
-        }
+        agent.action,
+        Some(HandOver {
+            label: "Take over",
+            name: "Take over this page from Ada".into(),
+            control: BrowserControl::Person,
+        })
     );
+    let person = indicator("Ada", BrowserControl::Person);
+    assert!(person.tip.contains("you have taken it over"));
     assert_eq!(
-        indicator("Ada", BrowserControl::Ended),
-        Indicator {
-            label: "Opened by Ada".into(),
-            action: None,
-        }
+        person.action,
+        Some(HandOver {
+            label: "Return",
+            name: "Return this page to Ada".into(),
+            control: BrowserControl::Agent,
+        })
     );
+    let ended = indicator("Ada", BrowserControl::Ended);
+    assert_eq!(ended.action, None);
+    assert!(ended.tip.contains("has ended"));
+    // The chip stays short; the tooltip keeps the whole name.
     let long = "a".repeat(INDICATOR_NAME + 5);
-    assert_eq!(
-        indicator(&long, BrowserControl::Ended).label,
-        format!("Opened by {}…", "a".repeat(INDICATOR_NAME))
-    );
+    let shortened = indicator(&long, BrowserControl::Agent);
+    assert_eq!(shortened.chip, format!("{}…", "a".repeat(INDICATOR_NAME)));
+    assert!(shortened.tip.starts_with(&long));
 }
 
 #[cfg(feature = "integrated-browser")]
@@ -277,25 +342,62 @@ fn popups_from_pages_an_agent_still_has_ask_the_daemon() {
 }
 
 #[cfg(feature = "integrated-browser")]
-#[tokio::test(flavor = "current_thread")]
-async fn a_popup_the_daemon_refuses_opens_as_the_persons() {
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_popup_the_daemon_refuses_is_blocked_with_a_notice_that_retires() {
     use cosmic::iced::futures::StreamExt;
-    let url = Url::parse("https://example.test/popup").unwrap();
-    let (mut app, _, _) = app_with_agent_page(BrowserControl::Agent);
+    let (mut app, _, browser) = app_with_agent_page(BrowserControl::Agent);
     let task = app.update_browser_agent(Action::PopupOpened {
-        url: url.clone(),
+        opener: browser,
         result: Err("over the limit".into()),
     });
-    let mut opened = Vec::new();
+    assert!(app.browser_agent_notice(browser).is_some());
+    assert_eq!(
+        app.browser_agents.blocked_popups[&browser].0,
+        "Blocked a popup from this page"
+    );
+    // Nothing opens in the person's profile: the task only retires the
+    // notice.
+    let mut messages = Vec::new();
     if let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) {
         while let Some(action) = stream.next().await {
-            if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(
-                Message::OpenBrowser(url),
-            )) = action
-            {
-                opened.push(url);
+            if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                messages.push(message);
             }
         }
     }
-    assert_eq!(opened, [url]);
+    let [Message::BrowserAgent(expired @ Action::PopupNoticeExpired { .. })] = &messages[..] else {
+        panic!("expected only the notice's expiry, got {messages:?}");
+    };
+    // A later refusal's notice outlives an earlier one's expiry.
+    drop(app.update_browser_agent(Action::PopupOpened {
+        opener: browser,
+        result: Err("over the limit".into()),
+    }));
+    drop(app.update_browser_agent(expired.clone()));
+    assert!(app.browser_agent_notice(browser).is_some());
+    let notice = app.browser_agents.notices;
+    drop(app.update_browser_agent(Action::PopupNoticeExpired {
+        opener: browser,
+        notice,
+    }));
+    assert!(app.browser_agent_notice(browser).is_none());
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn a_blocked_popup_says_when_its_agent_is_at_its_limit() {
+    use crate::browser_agent::MAX_BROWSERS_PER_LINEAGE;
+    let (mut app, _, browser) = app_with_agent_page(BrowserControl::Agent);
+    let lineage = app.workspace_model.browser_agents[0].lineage;
+    for _ in 1..MAX_BROWSERS_PER_LINEAGE {
+        app.workspace_model.browser_agents.push(agent(
+            BrowserId::new(),
+            lineage,
+            BrowserControl::Agent,
+        ));
+    }
+    assert_eq!(
+        app.blocked_popup_notice(browser),
+        "Blocked a popup: this agent has as many pages open as it may"
+    );
 }

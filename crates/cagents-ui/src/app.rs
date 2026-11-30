@@ -8987,8 +8987,9 @@ impl Cagents {
             ]);
         }
         let card_id = CardId::new();
+        let browser_id = BrowserId::new();
         let session = BrowserSession {
-            id: BrowserId::new(),
+            id: browser_id,
             current_url: url.clone(),
             history: vec![url.clone()],
             history_index: 0,
@@ -9038,6 +9039,8 @@ impl Cagents {
             },
         );
         durable.focused = Some(card_id);
+        // The person opened it here, so it is the person's for good.
+        self.remember_persons_browser(browser_id);
         self.register_channel_card(card_id);
         self.register_presence(
             card_id,
@@ -13229,6 +13232,7 @@ impl Cagents {
             };
             let mut rows: Vec<Element<'a, Message>> =
                 vec![toolbar.into(), crate::design::horizontal_rule()];
+            rows.extend(self.browser_agent_notice(session.id));
             if browser_runtime.is_some_and(|browser| browser.address_error) {
                 rows.push(
                     crate::design::caption("Invalid URL — edit the address and try again.").into(),
@@ -13556,6 +13560,10 @@ impl Cagents {
                 if self.browser_agent_unsupported(id) =>
             {
                 self.browser_agent_placeholder()
+            }
+            #[cfg(feature = "integrated-browser")]
+            Some(CardRuntime::Loading) if self.browser_waits_for_daemon(id) => {
+                self.browser_daemon_wait_placeholder()
             }
             // A fenced pane never attaches, so it must not look like it is
             // still starting, nor offer a retry that would use its stale
@@ -17426,6 +17434,8 @@ impl Application for Cagents {
             settings_warnings,
         } = startup.bootstrap;
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
+        let browser_agents =
+            browser_agents::State::beside(session.as_ref().map(|session| session.database_path()));
         let retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
         let scope_project = durable.active_worktree.as_ref().and_then(|scope| {
             worktrees
@@ -17565,7 +17575,7 @@ impl Application for Cagents {
             terminal_crash_notices: HashMap::new(),
             shared_views,
             workspace_model: Default::default(),
-            browser_agents: Default::default(),
+            browser_agents,
             workspace_model_opens: HashSet::new(),
             workspace_model_rx,
             workspace_model_tx,
@@ -17866,6 +17876,8 @@ impl Application for Cagents {
         if let Some(cache) = crate::browser_cache::directory() {
             tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());
         }
+        #[cfg(feature = "integrated-browser")]
+        tasks.push(Self::browser_owners_deadline());
         // Unused default chats are never saved. Recreate the active scope's
         // placeholder only after restored runtimes have been initialized.
         tasks.push(app.ensure_default_pane());

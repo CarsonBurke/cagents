@@ -882,6 +882,40 @@ mod action_tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
+        async fn without_the_daemon_an_unknown_page_waits_and_says_so() {
+            crate::browser::assume_profiles_separate(Some(true));
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            app.browser_agents.forget_registry();
+            hydrate(&mut app, card, parent).await;
+            assert!(spawns.spawns().is_empty(), "nothing says whose it is");
+            assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
+            // It says why only once the daemon is overdue.
+            assert!(!app.browser_waits_for_daemon(card));
+            drop(app.update(Message::BrowserAgent(browser_agents::Action::OwnersOverdue)));
+            assert!(app.browser_waits_for_daemon(card));
+            crate::browser::assume_profiles_separate(None);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn without_the_daemon_a_page_known_to_be_the_persons_opens_at_once() {
+            crate::browser::assume_profiles_separate(Some(true));
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            app.browser_agents.forget_registry();
+            let CardKind::Browser(session) = &app.card_state(card).unwrap().kind else {
+                unreachable!()
+            };
+            app.browser_agents.recorded_persons(session.id);
+            hydrate(&mut app, card, parent).await;
+            let spawned = spawns.spawns();
+            assert_eq!(spawned.len(), 1);
+            assert_eq!(spawned[0].1, None);
+            assert!(!app.browser_waits_for_daemon(card));
+            crate::browser::assume_profiles_separate(None);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
         async fn servo_never_loads_an_agents_page() {
             crate::browser::assume_profiles_separate(Some(false));
             let spawns = BrowserHandle::record_spawns();
