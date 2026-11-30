@@ -9,7 +9,9 @@
 //! Zig's output is cached outside Cargo's target directory, keyed by every
 //! input that changes it, so each checkout, profile and build slot on a
 //! machine shares one build and Zig runs again only when one of those inputs
-//! changes. See README.md for the environment this script reads.
+//! changes. Everything enters the cache by rename, and a failed or interrupted
+//! build removes what it wrote, so the cache never holds a partial file under
+//! a name it reads. See README.md for the environment this script reads.
 
 use std::env;
 use std::ffi::OsString;
@@ -34,6 +36,8 @@ const FEATURES: &str = "-all,+formatter,+selection,+render-state,+input-encode,+
 const RECIPE: &str = "1";
 /// Cached builds unused this long are removed after a build.
 const CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// A download an earlier script left untouched this long has been abandoned.
+const ABANDONED: Duration = Duration::from_secs(60 * 60);
 
 fn main() {
     println!("cargo:rerun-if-env-changed=CAGENTS_CHECKOUT_ROOT");
@@ -123,8 +127,10 @@ fn build_release() {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let target = env::var("TARGET").expect("TARGET");
     let host = env::var("HOST").expect("HOST");
-    let zig = env::var_os("ZIG").unwrap_or_else(|| "zig".into());
-    let zig_version = zig_version(&zig);
+    let zig = Zig::locate(env::var_os("ZIG").unwrap_or_else(|| "zig".into()));
+    // Rerun when that Zig is replaced in place. Another Zig on PATH takes
+    // effect at the next rerun; set ZIG to switch at once.
+    println!("cargo:rerun-if-changed={}", zig.exe);
     let zig_target = (target != host).then(|| zig_target(&target));
     let optimize = optimize();
 
@@ -134,7 +140,11 @@ fn build_release() {
         RECIPE,
         release.source.1,
         release.deps.1,
-        &zig_version,
+        // The compiler and its standard library, by version and by location:
+        // two installations of one version need not build alike.
+        &zig.version,
+        &zig.exe,
+        &zig.lib_dir,
         // The Rust target, which also tells apart native builds of different
         // machines sharing one cache directory.
         &target,
@@ -152,21 +162,11 @@ fn build_release() {
     // One build per key at a time; the others wait for it and reuse it. The
     // lock is held through the copy below, so another key's prune never
     // removes this build while it is read.
-    let lock = File::create(builds.join(format!("{key}.lock")))
-        .unwrap_or_else(|error| panic!("open the build lock in {}: {error}", builds.display()));
+    let lock = lock_file(&builds.join(format!("{key}.lock")));
     lock.lock()
         .unwrap_or_else(|error| panic!("lock {}: {error}", builds.display()));
-    if !build.join("complete").is_file() {
-        zig_build(
-            &release,
-            &cache,
-            &build,
-            &out_dir,
-            &zig,
-            &zig_version,
-            zig_target,
-            optimize,
-        );
+    if !complete(&build) {
+        zig_build(&release, &cache, &build, &out_dir, &zig, zig_target, optimize);
         prune(&builds, &key);
     }
     // Mark the build used, then copy it into OUT_DIR so a pruned cache never
@@ -176,9 +176,11 @@ fn build_release() {
         .open(build.join("complete"))
         .and_then(|file| file.set_modified(SystemTime::now()));
     let installed = out_dir.join("ghostty-vt");
-    let _ = fs::remove_dir_all(&installed);
-    copy_tree(&build, &installed);
+    let copy = Scratch::new(out_dir.join("ghostty-vt.partial"));
+    copy_tree(&build, copy.path());
     drop(lock);
+    remove(&installed);
+    rename(&copy.keep(), &installed);
 
     println!("cargo:rustc-link-search=native={}", installed.join("lib").display());
     println!("cargo:rustc-link-lib=static=ghostty-vt");
@@ -190,15 +192,13 @@ fn zig_build(
     cache: &Path,
     build: &Path,
     out_dir: &Path,
-    zig: &OsString,
-    zig_version: &str,
+    zig: &Zig,
     zig_target: Option<&str>,
     optimize: &str,
 ) {
     let archives = archive_dir(cache, release.version);
-    let work = out_dir.join("ghostty-vt-work");
-    let _ = fs::remove_dir_all(&work);
-    create_dir(&work);
+    let work = Scratch::new(out_dir.join("ghostty-vt-work"));
+    create_dir(work.path());
     for (name, hash) in [release.source, release.deps] {
         let archive = archive(&archives, name, hash);
         run(
@@ -206,29 +206,40 @@ fn zig_build(
                 .arg("-xzf")
                 .arg(&archive)
                 .arg("-C")
-                .arg(&work),
+                .arg(work.path()),
             "unpack libghostty-vt",
         );
     }
-    let source = work.join(format!("libghostty-vt-{}", release.version));
-    let deps = work.join(format!("libghostty-vt-{}-deps", release.version));
-    let staging = build.with_extension(format!("staging-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&staging);
+    let source = work.path().join(format!("libghostty-vt-{}", release.version));
+    let deps = work.path().join(format!("libghostty-vt-{}-deps", release.version));
+    // The caller holds this key's lock, so a staging directory already here
+    // was left by a build that was killed.
+    let staging = Scratch::new(build.with_extension("staging"));
+    let builds = build.parent().expect("a build directory's parent");
+    let earlier = format!("{}.staging-", build.file_name().unwrap().to_string_lossy());
+    for entry in read_dir(builds) {
+        if entry.file_name().to_str().is_some_and(|file| file.starts_with(&earlier)) {
+            remove(&entry.path());
+        }
+    }
+    let staging_path = staging.path();
 
     // Zig's global cache holds the compiled build runner and C dependency
     // objects. With --system it never fetches, so it never holds a package
     // archive, which Zig 0.17 can trip over; keeping it per Zig version
     // saves compiling the build runner again for each release and target.
-    let global_cache = cache.join(format!("zig-{zig_version}"));
-    let mut command = Command::new(zig);
+    // Builds of different keys share it at once: Zig names its entries by a
+    // hash of their inputs, its compiler included, and locks them itself.
+    let global_cache = cache.join(format!("zig-{}", zig.version));
+    let mut command = Command::new(&zig.command);
     command
         .arg("build")
         .arg("--prefix")
-        .arg(&staging)
+        .arg(staging_path)
         .arg("--system")
         .arg(&deps)
         .arg("--cache-dir")
-        .arg(work.join("zig-cache"))
+        .arg(work.path().join("zig-cache"))
         .arg(format!("-Doptimize={optimize}"))
         .arg("-Dcpu=baseline")
         .arg(format!("-Dvt-features={FEATURES}"))
@@ -252,37 +263,42 @@ fn zig_build(
     if jobserver.is_some() {
         command.arg(format!("-j{}", tokens.len() + 1));
     }
-    eprintln!("building libghostty-vt {} with {zig_version}", release.version);
+    eprintln!("building libghostty-vt {} with Zig {} ({})", release.version, zig.version, zig.exe);
     run(&mut command, "zig build libghostty-vt");
     drop(tokens);
 
-    let library = staging.join("lib").join("libghostty-vt.a");
+    let library = staging_path.join("lib").join("libghostty-vt.a");
     assert!(library.is_file(), "zig build did not install {}", library.display());
     assert!(
-        staging.join("include/ghostty/vt.h").is_file(),
+        staging_path.join("include/ghostty/vt.h").is_file(),
         "zig build did not install the headers"
     );
     // Keep only what Cargo links and the headers the bindings came from.
-    for entry in read_dir(&staging.join("lib")) {
+    for entry in read_dir(&staging_path.join("lib")) {
         if entry.file_name() != "libghostty-vt.a" {
-            let path = entry.path();
-            let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+            remove(&entry.path());
         }
     }
-    let _ = fs::remove_dir_all(staging.join("share"));
-    File::create(staging.join("complete")).expect("mark the build complete");
-    let _ = fs::remove_dir_all(build);
-    fs::rename(&staging, build).unwrap_or_else(|error| {
-        panic!("move the build into {}: {error}", build.display())
-    });
-    let _ = fs::remove_dir_all(&work);
+    remove(&staging_path.join("share"));
+    File::create(staging_path.join("complete")).expect("mark the build complete");
+    // An incomplete build of this key goes aside whole before it is replaced,
+    // so a kill mid-removal leaves a staging leftover, never a partial build.
+    if fs::symlink_metadata(build).is_ok() {
+        let replaced = build.with_extension("staging-replaced");
+        remove(&replaced);
+        rename(build, &replaced);
+        remove(&replaced);
+    }
+    rename(&staging.keep(), build);
 }
 
 /// Returns a verified release archive, downloading it into the cache when no
 /// archive directory provides it.
 fn archive(archives: &Path, name: &str, hash: &str) -> PathBuf {
     let path = archives.join(name);
-    if path.is_file() {
+    if archive_override().is_some() {
+        // A directory someone else provides: check it, but never change it.
+        assert!(path.is_file(), "GHOSTTY_VT_ARCHIVE_DIR does not contain {name}");
         let actual = sha256_file(&path);
         assert!(
             actual == hash,
@@ -291,43 +307,71 @@ fn archive(archives: &Path, name: &str, hash: &str) -> PathBuf {
         );
         return path;
     }
-    assert!(
-        env::var_os("GHOSTTY_VT_ARCHIVE_DIR").is_none(),
-        "GHOSTTY_VT_ARCHIVE_DIR does not contain {name}"
-    );
+    create_dir(archives);
+    // One download of an archive at a time; the others wait and reuse it.
+    let lock = lock_file(&archives.join(format!("{name}.lock")));
+    lock.lock()
+        .unwrap_or_else(|error| panic!("lock {}: {error}", archives.display()));
+    // Earlier scripts named their downloads by process and took no lock, so
+    // one may still be writing its file: remove only those long untouched.
+    let earlier = format!("{name}.partial-");
+    for entry in read_dir(archives) {
+        let abandoned = entry.file_name().to_str().is_some_and(|file| file.starts_with(&earlier))
+            && entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|modified| {
+                    SystemTime::now().duration_since(modified).unwrap_or_default() > ABANDONED
+                });
+        if abandoned {
+            remove(&entry.path());
+        }
+    }
+    if path.is_file() {
+        let actual = sha256_file(&path);
+        if actual == hash {
+            return path;
+        }
+        // Only a verified archive is ever renamed into place, so this one was
+        // altered afterwards; fetch it again rather than fail on every build.
+        eprintln!("{} has SHA-256 {actual}, not {hash}; downloading it again", path.display());
+        remove(&path);
+    }
     assert!(
         env::var("CARGO_NET_OFFLINE").as_deref() != Ok("true"),
         "{name} is not in {} and Cargo is offline; download it from {RELEASES}/ \
          or set GHOSTTY_VT_ARCHIVE_DIR",
         archives.display()
     );
-    create_dir(archives);
     let release = release();
-    let partial = archives.join(format!("{name}.partial-{}", std::process::id()));
+    let partial = Scratch::new(archives.join(format!("{name}.partial")));
     eprintln!("downloading {name}");
     run_or(
         Command::new("curl")
             .args(["--proto", "=https", "--tlsv1.2", "--fail", "--location", "--silent"])
             .args(["--show-error", "--retry", "3", "--output"])
-            .arg(&partial)
+            .arg(partial.path())
             .arg(format!("{RELEASES}/{}/{name}", release.version)),
         &format!("download {name}"),
         &format!("; download it from {RELEASES}/ into a directory and set GHOSTTY_VT_ARCHIVE_DIR to it"),
     );
-    let actual = sha256_file(&partial);
-    if actual != hash {
-        let _ = fs::remove_file(&partial);
-        panic!("downloaded {name} has SHA-256 {actual}, but upstream/SHA256SUMS lists {hash}");
-    }
-    fs::rename(&partial, &path).expect("move the verified archive into the cache");
+    let actual = sha256_file(partial.path());
+    assert!(
+        actual == hash,
+        "downloaded {name} has SHA-256 {actual}, but upstream/SHA256SUMS lists {hash}"
+    );
+    rename(&partial.keep(), &path);
     path
 }
 
 fn archive_dir(cache: &Path, version: &str) -> PathBuf {
-    match env::var_os("GHOSTTY_VT_ARCHIVE_DIR") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => cache.join("archives").join(version),
-    }
+    archive_override().unwrap_or_else(|| cache.join("archives").join(version))
+}
+
+fn archive_override() -> Option<PathBuf> {
+    env::var_os("GHOSTTY_VT_ARCHIVE_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
 }
 
 fn cache_dir(out_dir: &Path) -> PathBuf {
@@ -349,30 +393,64 @@ fn cache_dir(out_dir: &Path) -> PathBuf {
     }
 }
 
-/// Removes other cached builds nobody has used for a while.
+/// Removes other cached builds nobody has used for a while, builds a killed
+/// removal left incomplete, and what killed builds of other keys left staged.
 fn prune(builds: &Path, keep: &str) {
-    let now = SystemTime::now();
     for entry in read_dir(builds) {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name == keep || name.contains('.') {
+        // Earlier scripts named staging directories by process.
+        let (key, staged) = match name.split_once('.') {
+            Some((key, suffix)) if suffix.starts_with("staging") => (key, true),
+            Some(_) => continue,
+            None => (name, false),
+        };
+        if key == keep || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let used = fs::metadata(entry.path().join("complete")).and_then(|meta| meta.modified());
-        let stale = used.map_or(true, |used| {
-            now.duration_since(used).unwrap_or_default() > CACHE_LIFETIME
-        });
-        // A build without its marker may still be another build's staging,
-        // and one whose lock is held is being built or copied.
-        if stale && entry.path().join("complete").exists() {
-            let Ok(lock) = File::open(builds.join(format!("{name}.lock"))) else {
-                continue;
-            };
-            if lock.try_lock().is_ok() {
-                let _ = fs::remove_dir_all(entry.path());
-            }
+        // A key whose lock is held is being built or copied. Holding it here
+        // keeps that key's next build waiting until the removal is done, and
+        // the build is judged again under the lock, as it may just have been
+        // used.
+        let Ok(lock) = File::open(builds.join(format!("{key}.lock"))) else {
+            continue;
+        };
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        let path = entry.path();
+        // Pruning is housekeeping: a failure is reported, and never fails the
+        // build that has already succeeded.
+        let pruned = if staged {
+            try_remove(&path)
+        } else if !complete(&path) || stale(&path) {
+            // Out of its key's name first: a removal killed halfway then
+            // leaves a staging directory, never a build that looks complete.
+            let doomed = path.with_extension("staging");
+            try_remove(&doomed)
+                .and_then(|()| fs::rename(&path, &doomed))
+                .and_then(|()| try_remove(&doomed))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = pruned {
+            println!("cargo:warning=could not prune {}: {error}", path.display());
         }
     }
+}
+
+/// Whether a cached build is whole: marked complete, with what Cargo links.
+fn complete(build: &Path) -> bool {
+    build.join("complete").is_file()
+        && build.join("lib/libghostty-vt.a").is_file()
+        && build.join("include/ghostty/vt.h").is_file()
+}
+
+/// Whether a cached build has gone unused for the cache's lifetime.
+fn stale(build: &Path) -> bool {
+    fs::metadata(build.join("complete"))
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|used| SystemTime::now().duration_since(used).unwrap_or_default() > CACHE_LIFETIME)
 }
 
 fn optimize() -> &'static str {
@@ -389,15 +467,63 @@ fn optimize() -> &'static str {
     }
 }
 
-fn zig_version(zig: &OsString) -> String {
-    let output = Command::new(zig).arg("version").output().unwrap_or_else(|error| {
-        panic!(
-            "libghostty-vt needs Zig ({error}); run `mise run setup`, or install the Zig \
-             version mise.toml pins and put it on PATH"
-        )
-    });
-    assert!(output.status.success(), "zig version failed");
-    String::from_utf8(output.stdout).expect("zig version").trim().to_owned()
+/// The Zig that builds the library, as it reports itself: a version manager's
+/// shim on PATH resolves to the installation it runs.
+struct Zig {
+    command: OsString,
+    version: String,
+    exe: String,
+    lib_dir: String,
+}
+
+impl Zig {
+    fn locate(command: OsString) -> Self {
+        let output = Command::new(&command).arg("env").output().unwrap_or_else(|error| {
+            panic!(
+                "libghostty-vt needs Zig ({error}); run `mise run setup`, or install the Zig \
+                 version mise.toml pins and put it on PATH"
+            )
+        });
+        assert!(
+            output.status.success(),
+            "zig env failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = String::from_utf8(output.stdout).expect("zig env is UTF-8");
+        let field = |name| {
+            env_field(&report, name)
+                .unwrap_or_else(|| panic!("zig env does not report {name}:\n{report}"))
+        };
+        Self {
+            version: field("version"),
+            exe: field("zig_exe"),
+            lib_dir: field("lib_dir"),
+            command,
+        }
+    }
+}
+
+/// Reads a string field of `zig env`, which prints ZON (`.name = "value",`)
+/// since Zig 0.15 and JSON (`"name": "value",`) before it.
+fn env_field(report: &str, name: &str) -> Option<String> {
+    let rest = report.lines().find_map(|line| {
+        let line = line.trim_start();
+        line.strip_prefix(&format!(".{name} = \""))
+            .or_else(|| line.strip_prefix(&format!("\"{name}\": \"")))
+    })?;
+    let mut value = String::new();
+    let mut chars = rest.chars();
+    loop {
+        match chars.next()? {
+            '"' => return Some(value),
+            '\\' => value.push(match chars.next()? {
+                'n' => '\n',
+                't' => '\t',
+                escaped => escaped,
+            }),
+            other => value.push(other),
+        }
+    }
 }
 
 fn zig_target(target: &str) -> &'static str {
@@ -459,6 +585,68 @@ fn read_dir(dir: &Path) -> Vec<fs::DirEntry> {
     fs::read_dir(dir)
         .and_then(Iterator::collect)
         .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
+}
+
+/// A path a step writes before renaming it into place. Dropping it before
+/// [`Scratch::keep`], as a panic does, removes whatever the step left there.
+struct Scratch(Option<PathBuf>);
+
+impl Scratch {
+    /// Clears the path, which an earlier, killed build may have left.
+    fn new(path: PathBuf) -> Self {
+        remove(&path);
+        Self(Some(path))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("a kept scratch path")
+    }
+
+    fn keep(mut self) -> PathBuf {
+        self.0.take().expect("a kept scratch path")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // Dropped while a panic unwinds, so report rather than panic again;
+        // the next build of this key, or the next prune, removes it.
+        if let Some(path) = self.0.take()
+            && let Err(error) = try_remove(&path)
+        {
+            eprintln!("could not remove {}: {error}", path.display());
+        }
+    }
+}
+
+/// Removes a file or directory tree, if there is one.
+fn remove(path: &Path) {
+    try_remove(path).unwrap_or_else(|error| panic!("remove {}: {error}", path.display()));
+}
+
+fn try_remove(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Opens a lock file, creating it, without truncating one another process
+/// may hold.
+fn lock_file(path: &Path) -> File {
+    File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .unwrap_or_else(|error| panic!("open the lock {}: {error}", path.display()))
+}
+
+fn rename(from: &Path, to: &Path) {
+    fs::rename(from, to)
+        .unwrap_or_else(|error| panic!("move {} to {}: {error}", from.display(), to.display()));
 }
 
 fn create_dir(dir: &Path) {

@@ -28,13 +28,28 @@ The tarballs and the built library are cached outside Cargo's target directory:
 
 `CACHE` is `$XDG_CACHE_HOME/cagents/ghostty-vt`, by default
 `~/.cache/cagents/ghostty-vt`, and `~/Library/Caches/cagents/ghostty-vt` on
-macOS. `KEY` hashes the tarballs' checksums, the Zig version, the target, the
-optimization mode, the feature list and the script's `RECIPE`, so every
-checkout, worktree, profile and build slot on a machine shares one build, and
-Zig runs only when one of those changes. Concurrent builds of one key wait for
-the first. A build unused for 30 days is removed after another build. Each
-Cargo build copies the library into its `OUT_DIR`, so removing the cache never
-breaks a link; it only costs a rebuild.
+macOS. `KEY` hashes the tarballs' checksums, the Zig installation (its version,
+and the executable and standard library `zig env` reports, so a version
+manager's shim resolves to what it runs), the target, the optimization mode,
+the feature list and the script's `RECIPE`. Every checkout, worktree, profile
+and build slot on a machine shares one build, and Zig runs only when one of
+those changes. Concurrent builds of one key wait for the first. A build unused
+for 30 days is removed after another build. Each Cargo build copies the library
+into its `OUT_DIR`, so removing the cache never breaks a link; it only costs a
+rebuild.
+
+Downloads and builds are written beside their final names (`NAME.partial`,
+`KEY.staging`) and renamed into place once complete and checked, so the cache
+never holds a partial file under a name the script reads. Removals go the other
+way: a build is renamed out of its key's name before it is deleted. A failed
+build removes what it wrote. What a killed one left is removed by the next
+download of that archive, the next build of that key or the next prune, which
+also removes a build missing its library or headers. A cached archive that no
+longer matches `upstream/SHA256SUMS` is downloaded again.
+
+Cargo reruns the script when the Zig executable it used is replaced. Putting a
+different Zig first on `PATH` takes effect at the script's next rerun; set
+`ZIG` to switch immediately.
 
 Zig has no jobserver client, so the script takes the jobserver tokens free when
 it starts and passes their count to `zig build -j`.

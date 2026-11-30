@@ -166,7 +166,7 @@ The terminal host uses Ghostty's native library, so daemon builds require Zig.
 tarballs, which the first build downloads; set `GHOSTTY_VT_ARCHIVE_DIR` to a
 directory holding them to build offline. The tarballs and the built library are
 cached under `~/.cache/cagents/ghostty-vt` (`~/Library/Caches` on macOS), keyed
-by the tarballs' checksums, Zig's version and the target, so a clean target
+by the tarballs' checksums, the Zig installation and the target, so a clean target
 directory or another worktree links the cached build instead of rebuilding it.
 `crates/ghostty-vt-sys/README.md` lists the build's settings, including linking a
 system libghostty-vt.
