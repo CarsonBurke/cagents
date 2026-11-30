@@ -8695,6 +8695,48 @@ fn a_daemon_lost_before_an_update_suspended_run_ends_still_sends_the_queue() {
     );
 }
 
+/// The daemon is lost after the update's stop ended the run, while the
+/// conversation already holds the next prompt, unsent, for the update. The
+/// daemon that serves next must not take that prompt for lost work.
+#[test]
+fn a_daemon_lost_while_the_update_holds_the_next_prompt_keeps_the_queue() {
+    if isolated("a_daemon_lost_while_the_update_holds_the_next_prompt_keeps_the_queue").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    request.prompt = "HOLD_UNTIL_INTERRUPT".into();
+    let first = submit(&host, &Authority::default(), request.clone()).unwrap();
+    eventually(
+        || root.join("turn-open").exists(),
+        "the provider never began its open turn",
+    );
+    let agent = first.agent.id;
+    let queued = queue_in_order(&host, &request, agent, &[1, 2]);
+    let chat = chat_of(&host, agent);
+    let _drain = crate::instance::UpdateDrain::acquire().unwrap();
+    process(
+        &host,
+        Authority::default(),
+        Operation::SuspendForUpdate { chat },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Cancelled);
+    assert_queued(&host, &queued);
+
+    let mut next = Registry::at(&path).unwrap();
+    next.interrupt_unproven_agent_runs(now()).unwrap();
+    for run in &queued {
+        let claimed = !next.agent_run_is_queued(*run).unwrap();
+        let run = next.agent_run(*run).unwrap();
+        assert_eq!(run.state, State::Accepted, "claimed={claimed} {run:?}");
+    }
+    assert!(
+        !next.agent_has_unverified_run(agent).unwrap(),
+        "the update's stop needs no acknowledgment"
+    );
+}
+
 #[test]
 fn an_acknowledged_interruption_continues_as_an_owned_agent_run() {
     if isolated("an_acknowledged_interruption_continues_as_an_owned_agent_run").is_some() {

@@ -2658,8 +2658,15 @@ fn suspend_for_update(
     let Err(refusal) = handle.interrupt_owned(run, false) else {
         return Ok(());
     };
-    // The update did not stop this run, so a later restart must not take it
-    // for the update's.
+    // The turn already ended, perhaps at an earlier request of this update,
+    // and its outcome is on its way. The mark stays, so a daemon lost before
+    // that outcome is recorded still settles the run as the update's; the
+    // outcome ends the mark. The update observes the next turn afresh.
+    if refusal == chat::runtime::RUN_NO_LONGER_ACTIVE {
+        return Ok(());
+    }
+    // The provider would not stop a turn still under way, which goes on as
+    // before, so a later restart must not take it for the update's.
     if let Some(run) = run
         && let Err(error) = registry
             .lock()
@@ -2667,12 +2674,6 @@ fn suspend_for_update(
             .clear_update_suspension(run)
     {
         tracing::warn!(%error, %run, "could not withdraw the update's mark on a run it did not stop");
-    }
-    // The turn ended on its own before the provider heard the request; its
-    // outcome is recorded as reported, and the update observes the next turn
-    // afresh. A provider that would not stop a turn still under way refuses.
-    if refusal == chat::runtime::RUN_NO_LONGER_ACTIVE {
-        return Ok(());
     }
     Err(refusal)
 }

@@ -345,12 +345,13 @@ no acknowledgment needed, even when the old daemon exits before the run's
 outcome is recorded, and then sends the agent's queued prompts and messages in
 order, once each. A run whose turn goes on through the update, or whose
 process the update stops, is recorded and settled the same way. An
-interruption the update did not record still needs acknowledgment. Updating from a daemon before protocol 257 instead interrupts
-the run as its owner would; where the provider's interrupt also stops its
-background agents, as Claude's does, that withdraws the prompts the owner
-queued behind it, unsent, and the review says so for each such run. Messages
-from other agents are still delivered after the update. Choosing to wait instead
-lets each turn finish first. From confirmation, new turns are held rather
+interruption the update did not record still needs acknowledgment. Updating
+from a daemon before protocol 257 instead interrupts the run as its owner
+would; where the provider's interrupt also stops its background agents, as
+Claude's does, that withdraws the prompts the owner queued behind it, unsent,
+and the review says so for each such run. Messages from other agents are still
+delivered after the update. Choosing to wait instead lets each turn finish
+first. From confirmation, new turns are held rather
 than started: prompts sent to a conversation the update replaces wait in its
 queue, and agent follow-ups wait in their agent's queue; new agent launches are
 refused until the update ends. Once the update starts saving windows and

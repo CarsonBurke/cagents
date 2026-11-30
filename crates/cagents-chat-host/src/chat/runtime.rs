@@ -65,12 +65,12 @@ pub use store::Unread;
 mod websocket;
 pub use store::Store;
 
-/// How long a caller waits for the actor to acknowledge a command before its
-/// outcome is unknown.
 /// The refusal to interrupt a run that has already stopped being the
 /// provider's active turn, so a caller can tell a turn that ended first
 /// from a provider that would not stop.
 pub const RUN_NO_LONGER_ACTIVE: &str = "The requested run is no longer the provider's active turn";
+/// How long a caller waits for the actor to acknowledge a command before its
+/// outcome is unknown.
 const COMMAND_ACKNOWLEDGEMENT: Duration = Duration::from_secs(10);
 
 /// A command the actor did not acknowledge in time, which it may still run.
