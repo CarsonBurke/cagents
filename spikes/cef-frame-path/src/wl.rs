@@ -7,10 +7,11 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
-    wl_subsurface, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source,
+    wl_keyboard, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
 };
-use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_client::{delegate_noop, event_created_child, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_protocols::wp::text_input::zv3::client::{zwp_text_input_manager_v3, zwp_text_input_v3};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
@@ -54,7 +55,27 @@ pub struct Shared {
     pub presented: Vec<Presented>,
     pub releases: u64,
     pub clock_id: u32,
+    // Input (spike item 2).
+    pub keyboard_serial: Option<u32>,
+    pub keyboard_focus: bool,
+    pub selection: Option<(wl_data_offer::WlDataOffer, Vec<String>)>,
+    pub selection_events: u32,
+    pub text_input_entered: bool,
+    pub configured_size: Option<(i32, i32)>,
+    pub globals: Vec<String>,
 }
+
+/// One text-input-v3 `done`: the state to apply, per the protocol's order
+/// (delete surrounding, insert commit, then show preedit).
+#[derive(Debug, Clone, Default)]
+pub struct TextInputDone {
+    pub preedit: Option<(String, i32, i32)>,
+    pub commit: Option<String>,
+    pub delete: Option<(u32, u32)>,
+    pub serial: u32,
+}
+
+pub type OfferMimes = Arc<Mutex<Vec<String>>>;
 
 pub struct FeedbackData {
     pub seq: u64,
@@ -73,6 +94,11 @@ pub struct State {
     pub configured: Option<(i32, i32)>,
     pub shared: Arc<Mutex<Shared>>,
     pub closed: bool,
+    pub seat: Option<wl_seat::WlSeat>,
+    pub data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    pub text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+    pending_text: TextInputDone,
+    pub on_text_input: Option<fn(TextInputDone)>,
 }
 
 pub fn monotonic_ns() -> u64 {
@@ -91,7 +117,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
         qh: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global { name, interface, version } = event {
+            state.shared.lock().unwrap().globals.push(format!("{interface}@{version}"));
             match interface.as_str() {
+                "wl_seat" => state.seat = Some(registry.bind(name, version.min(7), qh, ())),
+                "wl_data_device_manager" => state.data_device_manager = Some(registry.bind(name, version.min(3), qh, ())),
+                "zwp_text_input_manager_v3" => state.text_input_manager = Some(registry.bind(name, 1, qh, ())),
                 "wl_compositor" => state.compositor = Some(registry.bind(name, version.min(5), qh, ())),
                 "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
@@ -187,7 +217,10 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for State {
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for State {
     fn event(s: &mut Self, _: &xdg_toplevel::XdgToplevel, e: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match e {
-            xdg_toplevel::Event::Configure { width, height, .. } => s.configured = Some((width, height)),
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                s.configured = Some((width, height));
+                s.shared.lock().unwrap().configured_size = Some((width, height));
+            }
             xdg_toplevel::Event::Close => s.closed = true,
             _ => {}
         }
@@ -277,6 +310,124 @@ impl Dispatch<wl_callback::WlCallback, ()> for State {
     fn event(_: &mut Self, _: &wl_callback::WlCallback, _: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
 }
 
+impl Dispatch<wl_seat::WlSeat, ()> for State {
+    fn event(_: &mut Self, _: &wl_seat::WlSeat, _: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(s: &mut Self, _: &wl_keyboard::WlKeyboard, e: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let mut shared = s.shared.lock().unwrap();
+        match e {
+            wl_keyboard::Event::Enter { serial, .. } => {
+                shared.keyboard_serial = Some(serial);
+                shared.keyboard_focus = true;
+                crate::input::host_log(format!("wl_keyboard.enter serial={serial}"));
+            }
+            wl_keyboard::Event::Leave { serial, .. } => {
+                shared.keyboard_focus = false;
+                crate::input::host_log(format!("wl_keyboard.leave serial={serial}"));
+            }
+            wl_keyboard::Event::Key { serial, key, state, .. } => {
+                shared.keyboard_serial = Some(serial);
+                crate::input::host_log(format!("wl_keyboard.key {key} {state:?}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for State {
+    fn event(_: &mut Self, _: &wl_data_device_manager::WlDataDeviceManager, _: wl_data_device_manager::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
+    fn event(s: &mut Self, _: &wl_data_device::WlDataDevice, e: wl_data_device::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            wl_data_device::Event::Selection { id } => {
+                let mut shared = s.shared.lock().unwrap();
+                shared.selection_events += 1;
+                let mimes = id
+                    .as_ref()
+                    .and_then(|o| o.data::<OfferMimes>().map(|m| m.lock().unwrap().clone()))
+                    .unwrap_or_default();
+                crate::input::host_log(format!("wl_data_device.selection offer={} mimes={mimes:?}", id.is_some()));
+                shared.selection = id.map(|o| (o, mimes));
+            }
+            wl_data_device::Event::Enter { x, y, id, .. } => {
+                crate::input::host_log(format!("wl_data_device.enter {x},{y} offer={}", id.is_some()))
+            }
+            wl_data_device::Event::Drop => crate::input::host_log("wl_data_device.drop".into()),
+            wl_data_device::Event::Leave => crate::input::host_log("wl_data_device.leave".into()),
+            _ => {}
+        }
+    }
+
+    event_created_child!(State, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, OfferMimes::default()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, OfferMimes> for State {
+    fn event(_: &mut Self, _: &wl_data_offer::WlDataOffer, e: wl_data_offer::Event, mimes: &OfferMimes, _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_data_offer::Event::Offer { mime_type } = e {
+            mimes.lock().unwrap().push(mime_type);
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, Arc<String>> for State {
+    fn event(_: &mut Self, source: &wl_data_source::WlDataSource, e: wl_data_source::Event, text: &Arc<String>, _: &Connection, _: &QueueHandle<Self>) {
+        match e {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let mut file = std::fs::File::from(fd);
+                let _ = std::io::Write::write_all(&mut file, text.as_bytes());
+                crate::input::host_log(format!("wl_data_source.send {mime_type} ({} bytes)", text.len()));
+            }
+            wl_data_source::Event::Cancelled => {
+                crate::input::host_log("wl_data_source.cancelled".into());
+                source.destroy();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_text_input_manager_v3::ZwpTextInputManagerV3, ()> for State {
+    fn event(_: &mut Self, _: &zwp_text_input_manager_v3::ZwpTextInputManagerV3, _: zwp_text_input_manager_v3::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for State {
+    fn event(s: &mut Self, _: &zwp_text_input_v3::ZwpTextInputV3, e: zwp_text_input_v3::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        use zwp_text_input_v3::Event;
+        match e {
+            Event::Enter { .. } => {
+                s.shared.lock().unwrap().text_input_entered = true;
+                crate::input::host_log("text_input_v3.enter".into());
+            }
+            Event::Leave { .. } => {
+                s.shared.lock().unwrap().text_input_entered = false;
+                crate::input::host_log("text_input_v3.leave".into());
+            }
+            Event::PreeditString { text, cursor_begin, cursor_end } => {
+                s.pending_text.preedit = text.map(|t| (t, cursor_begin, cursor_end))
+            }
+            Event::CommitString { text } => s.pending_text.commit = text,
+            Event::DeleteSurroundingText { before_length, after_length } => {
+                s.pending_text.delete = Some((before_length, after_length))
+            }
+            Event::Done { serial } => {
+                let mut done = std::mem::take(&mut s.pending_text);
+                done.serial = serial;
+                crate::input::host_log(format!("text_input_v3.done {done:?}"));
+                if let Some(f) = s.on_text_input {
+                    f(done);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 delegate_noop!(State: ignore wl_compositor::WlCompositor);
 delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(State: ignore wl_shm::WlShm);
@@ -299,9 +450,14 @@ pub struct Window {
     _viewport: wp_viewport::WpViewport,
     _toplevel: xdg_toplevel::XdgToplevel,
     _xdg: xdg_surface::XdgSurface,
+    pub keyboard: Option<wl_keyboard::WlKeyboard>,
+    pub data_device: Option<wl_data_device::WlDataDevice>,
+    pub text_input: Option<zwp_text_input_v3::ZwpTextInputV3>,
 }
 
 impl Window {
+    /// `width`x`height` is the logical (surface) size; the child's buffers
+    /// may be larger (fractional scale) and are viewported down to it.
     pub fn connect(width: u32, height: u32) -> Result<Self, String> {
         let conn = Connection::connect_to_env().map_err(|e| format!("wayland connect: {e}"))?;
         let mut queue = conn.new_event_queue();
@@ -319,6 +475,11 @@ impl Window {
             configured: None,
             shared: Arc::new(Mutex::new(Shared::default())),
             closed: false,
+            seat: None,
+            data_device_manager: None,
+            text_input_manager: None,
+            pending_text: TextInputDone::default(),
+            on_text_input: None,
         };
         queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
         let dmabuf = state.dmabuf.clone().ok_or("compositor lacks zwp_linux_dmabuf_v1 v4")?;
@@ -371,6 +532,16 @@ impl Window {
         child.commit();
         parent.commit();
         queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+        let keyboard = state.seat.as_ref().map(|seat| seat.get_keyboard(&qh, ()));
+        let data_device = match (&state.data_device_manager, &state.seat) {
+            (Some(m), Some(seat)) => Some(m.get_data_device(seat, &qh, ())),
+            _ => None,
+        };
+        let text_input = match (&state.text_input_manager, &state.seat) {
+            (Some(m), Some(seat)) => Some(m.get_text_input(seat, &qh, ())),
+            _ => None,
+        };
+        queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
         let _ = Instant::now();
         Ok(Self {
             conn,
@@ -383,6 +554,9 @@ impl Window {
             _viewport: viewport,
             _toplevel: toplevel,
             _xdg: xdg,
+            keyboard,
+            data_device,
+            text_input,
         })
     }
 

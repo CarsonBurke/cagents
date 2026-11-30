@@ -31,6 +31,8 @@ if [ "${1:-}" != __inner ] && [ -z "${SPIKE_INNER:-}" ]; then
     rm -rf "$session"
     mkdir -p -m 700 "$session/runtime"
     mkdir -p "$session"/{home,config,data,cache,state}
+    # KWin activates an input method only when the virtual keyboard is on.
+    printf '[Wayland]\nVirtualKeyboardEnabled=true\n' >"$session/config/kwinrc"
     started=$SECONDS
     status=0
     # Hard limit well under the 30-minute slot rule.
@@ -40,7 +42,8 @@ if [ "${1:-}" != __inner ] && [ -z "${SPIKE_INNER:-}" ]; then
         XDG_DATA_HOME="$session/data" XDG_CACHE_HOME="$session/cache" XDG_STATE_HOME="$session/state" \
         SPIKE_INNER=1 SPIKE_EXE="$exe" \
         dbus-run-session -- kwin_wayland ${SPIKE_XWAYLAND:+--xwayland} --virtual --no-lockscreen --socket spike-cef \
-        --width "$width" --height "$height" --exit-with-session \
+        --width "$width" --height "$height" ${SPIKE_KWIN_SCALE:+--scale "$SPIKE_KWIN_SCALE"} \
+        ${SPIKE_IM:+--inputmethod "$here/im.sh"} --exit-with-session \
         "$0 $width $height $scenarios $out" >"$out/kwin.log" 2>&1 9>&- || status=$?
     echo "[session] released slot after $((SECONDS - started)) s (status $status)"
     exit "$status"

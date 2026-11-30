@@ -8,6 +8,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::time::Instant;
 
 pub const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
+const RING: usize = 8;
 
 pub struct Plane {
     pub fd: OwnedFd,
@@ -45,6 +46,37 @@ pub struct Blitter {
     pub supported: Vec<(u64, u32, vk::FormatFeatureFlags)>,
     cache: HashMap<(u64, u64, u64, u32), Imported>,
     pub cache_imports: bool,
+    semaphore_fd: ash::khr::external_semaphore_fd::Device,
+    /// Async mode: one timeline semaphore counts finished copies; each ring
+    /// slot has its own command buffer, queries and exportable binary
+    /// semaphore (the sync_file we hand back).
+    pub timeline: vk::Semaphore,
+    next_value: u64,
+    ring: Vec<Slot>,
+    ring_index: usize,
+}
+
+struct Slot {
+    cmd: vk::CommandBuffer,
+    queries: vk::QueryPool,
+    export: vk::Semaphore,
+    value: u64,
+    seq: u64,
+}
+
+pub struct AsyncCopy {
+    pub import_us: f64,
+    pub record_submit_us: f64,
+    /// Time spent waiting for this ring slot's previous copy (should be 0).
+    pub slot_wait_us: f64,
+    pub export_us: f64,
+    pub cache_hit: bool,
+    /// Timeline value that signals when this copy is done.
+    pub value: u64,
+    /// sync_file that signals when this copy is done.
+    pub sync_file: OwnedFd,
+    /// GPU time of the copy that last used this slot, with its sequence.
+    pub previous: Option<(u64, f64)>,
 }
 
 pub struct CopyTiming {
@@ -114,17 +146,20 @@ impl Blitter {
                 ash::ext::external_memory_dma_buf::NAME.as_ptr(),
                 ash::ext::image_drm_format_modifier::NAME.as_ptr(),
                 ash::ext::queue_family_foreign::NAME.as_ptr(),
+                ash::khr::external_semaphore_fd::NAME.as_ptr(),
             ];
             let priorities = [1.0f32];
             let queue_info = [vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(family)
                 .queue_priorities(&priorities)];
+            let mut v12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
             let device = instance
                 .create_device(
                     pd,
                     &vk::DeviceCreateInfo::default()
                         .queue_create_infos(&queue_info)
-                        .enabled_extension_names(&names),
+                        .enabled_extension_names(&names)
+                        .push_next(&mut v12),
                     None,
                 )
                 .map_err(|e| format!("create_device: {e}"))?;
@@ -182,6 +217,34 @@ impl Blitter {
                 .collect();
             let memory_fd = ash::khr::external_memory_fd::Device::new(&instance, &device);
             let drm_modifier = ash::ext::image_drm_format_modifier::Device::new(&instance, &device);
+            let semaphore_fd = ash::khr::external_semaphore_fd::Device::new(&instance, &device);
+            let mut timeline_info =
+                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+            let timeline = device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut timeline_info), None)
+                .map_err(|e| format!("timeline semaphore: {e}"))?;
+            let ring_cmds = device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .command_buffer_count(RING as u32),
+                )
+                .map_err(|e| e.to_string())?;
+            let mut ring = Vec::new();
+            for cmd in ring_cmds {
+                let queries = device
+                    .create_query_pool(
+                        &vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mut export_info = vk::ExportSemaphoreCreateInfo::default()
+                    .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+                let export = device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut export_info), None)
+                    .map_err(|e| format!("exportable semaphore: {e}"))?;
+                ring.push(Slot { cmd, queries, export, value: 0, seq: 0 });
+            }
             Ok(Self {
                 _entry: entry,
                 instance,
@@ -199,6 +262,11 @@ impl Blitter {
                 supported,
                 cache: HashMap::new(),
                 cache_imports,
+                semaphore_fd,
+                timeline,
+                next_value: 0,
+                ring,
+                ring_index: 0,
             })
         }
     }
@@ -418,116 +486,7 @@ impl Blitter {
             };
             let t1 = Instant::now();
             let d = &self.device;
-            d.reset_command_buffer(self.cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| e.to_string())?;
-            d.begin_command_buffer(
-                self.cmd,
-                &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-            )
-            .map_err(|e| e.to_string())?;
-            d.cmd_reset_query_pool(self.cmd, self.queries, 0, 2);
-            d.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, self.queries, 0);
-            let range = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
-            let foreign = vk::QUEUE_FAMILY_FOREIGN_EXT;
-            let acquire = [
-                vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::empty())
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                    .old_layout(vk::ImageLayout::GENERAL)
-                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .src_queue_family_index(foreign)
-                    .dst_queue_family_index(self.family)
-                    .image(source)
-                    .subresource_range(range),
-                vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::empty())
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .old_layout(if target.initialized {
-                        vk::ImageLayout::GENERAL
-                    } else {
-                        vk::ImageLayout::UNDEFINED
-                    })
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .src_queue_family_index(if target.initialized { foreign } else { vk::QUEUE_FAMILY_IGNORED })
-                    .dst_queue_family_index(if target.initialized { self.family } else { vk::QUEUE_FAMILY_IGNORED })
-                    .image(target.image)
-                    .subresource_range(range),
-            ];
-            d.cmd_pipeline_barrier(
-                self.cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &acquire,
-            );
-            let layer = vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
-            let copies: Vec<_> = regions
-                .iter()
-                .map(|r| {
-                    let offset = vk::Offset3D { x: r.x as i32, y: r.y as i32, z: 0 };
-                    vk::ImageCopy {
-                        src_subresource: layer,
-                        src_offset: offset,
-                        dst_subresource: layer,
-                        dst_offset: offset,
-                        extent: vk::Extent3D { width: r.w, height: r.h, depth: 1 },
-                    }
-                })
-                .collect();
-            if !copies.is_empty() {
-                d.cmd_copy_image(
-                    self.cmd,
-                    source,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    target.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &copies,
-                );
-            }
-            let release = [
-                vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                    .dst_access_mask(vk::AccessFlags::empty())
-                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .src_queue_family_index(self.family)
-                    .dst_queue_family_index(foreign)
-                    .image(source)
-                    .subresource_range(range),
-                vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::empty())
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .src_queue_family_index(self.family)
-                    .dst_queue_family_index(foreign)
-                    .image(target.image)
-                    .subresource_range(range),
-            ];
-            d.cmd_pipeline_barrier(
-                self.cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &release,
-            );
-            d.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.queries, 1);
-            d.end_command_buffer(self.cmd).map_err(|e| e.to_string())?;
+            record(d, self.cmd, self.queries, self.family, source, target, regions)?;
             let cmds = [self.cmd];
             d.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], self.fence)
                 .map_err(|e| format!("submit: {e}"))?;
@@ -561,9 +520,238 @@ impl Blitter {
         }
     }
 
+    /// Like `copy`, but returns as soon as the copy is submitted. The caller
+    /// gets a sync_file that signals when the copy is done, to put into the
+    /// source DMA-BUF (so CEF's next write waits for our read) and into the
+    /// target (so the compositor's read waits for our write). Requires
+    /// cached imports: the imported source must outlive the callback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_async(
+        &mut self,
+        source_fd: RawFd,
+        source_identity: (u64, u64),
+        planes: &[(u64, u32)],
+        modifier: u64,
+        width: u32,
+        height: u32,
+        target: &mut Target,
+        regions: &[Region],
+        seq: u64,
+    ) -> Result<AsyncCopy, String> {
+        unsafe {
+            let t0 = Instant::now();
+            let key = (source_identity.0, source_identity.1, modifier, width);
+            let mut cache_hit = false;
+            let source = if let Some(found) = self.cache.get(&key) {
+                cache_hit = true;
+                found.image
+            } else {
+                let imported = self.import(source_fd, planes, modifier, width, height)?;
+                let image = imported.image;
+                self.cache.insert(key, imported);
+                image
+            };
+            let t1 = Instant::now();
+            let index = self.ring_index;
+            self.ring_index = (self.ring_index + 1) % self.ring.len();
+            let d = &self.device;
+            let slot = &mut self.ring[index];
+            // The slot's previous copy must be done before its command buffer
+            // and queries are reused.
+            let mut previous = None;
+            if slot.value > 0 {
+                let values = [slot.value];
+                let semaphores = [self.timeline];
+                d.wait_semaphores(
+                    &vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values),
+                    1_000_000_000,
+                )
+                .map_err(|e| format!("slot wait: {e}"))?;
+                let mut stamps = [0u64; 2];
+                if d.get_query_pool_results(slot.queries, 0, &mut stamps, vk::QueryResultFlags::TYPE_64).is_ok() {
+                    previous =
+                        Some((slot.seq, stamps[1].wrapping_sub(stamps[0]) as f64 * self.timestamp_period / 1000.0));
+                }
+            }
+            let t2 = Instant::now();
+            record(d, slot.cmd, slot.queries, self.family, source, target, regions)?;
+            self.next_value += 1;
+            slot.value = self.next_value;
+            slot.seq = seq;
+            let cmds = [slot.cmd];
+            let signals = [self.timeline, slot.export];
+            let values = [slot.value, 0];
+            let mut timeline_info = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
+            d.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default()
+                    .command_buffers(&cmds)
+                    .signal_semaphores(&signals)
+                    .push_next(&mut timeline_info)],
+                vk::Fence::null(),
+            )
+            .map_err(|e| format!("submit: {e}"))?;
+            let t3 = Instant::now();
+            let fd = self
+                .semaphore_fd
+                .get_semaphore_fd(
+                    &vk::SemaphoreGetFdInfoKHR::default()
+                        .semaphore(slot.export)
+                        .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD),
+                )
+                .map_err(|e| format!("export sync_file: {e}"))?;
+            let t4 = Instant::now();
+            target.initialized = true;
+            Ok(AsyncCopy {
+                import_us: (t1 - t0).as_secs_f64() * 1e6,
+                slot_wait_us: (t2 - t1).as_secs_f64() * 1e6,
+                record_submit_us: (t3 - t2).as_secs_f64() * 1e6,
+                export_us: (t4 - t3).as_secs_f64() * 1e6,
+                cache_hit,
+                value: slot.value,
+                sync_file: OwnedFd::from_raw_fd_checked(fd),
+                previous,
+            })
+        }
+    }
+
+    /// What a waiter thread needs to observe copy completion.
+    pub fn waiter(&self) -> (ash::Device, vk::Semaphore) {
+        (self.device.clone(), self.timeline)
+    }
+
+    /// Value of the completed-copies timeline.
+    pub fn completed(&self) -> u64 {
+        unsafe { self.device.get_semaphore_counter_value(self.timeline).unwrap_or(0) }
+    }
+
     pub fn cached_imports(&self) -> usize {
         self.cache.len()
     }
+}
+
+
+/// Records acquire (from foreign), copy, release (to foreign) and timestamps.
+unsafe fn record(
+    d: &ash::Device,
+    cmd: vk::CommandBuffer,
+    queries: vk::QueryPool,
+    family: u32,
+    source: vk::Image,
+    target: &Target,
+    regions: &[Region],
+) -> Result<(), String> {
+            d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+        .map_err(|e| e.to_string())?;
+    d.begin_command_buffer(
+        cmd,
+        &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+    )
+    .map_err(|e| e.to_string())?;
+    d.cmd_reset_query_pool(cmd, queries, 0, 2);
+    d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, queries, 0);
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let foreign = vk::QUEUE_FAMILY_FOREIGN_EXT;
+    let acquire = [
+        vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .src_queue_family_index(foreign)
+            .dst_queue_family_index(family)
+            .image(source)
+            .subresource_range(range),
+        vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .old_layout(if target.initialized {
+                vk::ImageLayout::GENERAL
+            } else {
+                vk::ImageLayout::UNDEFINED
+            })
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(if target.initialized { foreign } else { vk::QUEUE_FAMILY_IGNORED })
+            .dst_queue_family_index(if target.initialized { family } else { vk::QUEUE_FAMILY_IGNORED })
+            .image(target.image)
+            .subresource_range(range),
+    ];
+    d.cmd_pipeline_barrier(
+        cmd,
+        vk::PipelineStageFlags::TOP_OF_PIPE,
+        vk::PipelineStageFlags::TRANSFER,
+        vk::DependencyFlags::empty(),
+        &[],
+        &[],
+        &acquire,
+    );
+    let layer = vk::ImageSubresourceLayers {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        mip_level: 0,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let copies: Vec<_> = regions
+        .iter()
+        .map(|r| {
+            let offset = vk::Offset3D { x: r.x as i32, y: r.y as i32, z: 0 };
+            vk::ImageCopy {
+                src_subresource: layer,
+                src_offset: offset,
+                dst_subresource: layer,
+                dst_offset: offset,
+                extent: vk::Extent3D { width: r.w, height: r.h, depth: 1 },
+            }
+        })
+        .collect();
+    if !copies.is_empty() {
+        d.cmd_copy_image(
+            cmd,
+            source,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            target.image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &copies,
+        );
+    }
+    let release = [
+        vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+            .dst_access_mask(vk::AccessFlags::empty())
+            .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(family)
+            .dst_queue_family_index(foreign)
+            .image(source)
+            .subresource_range(range),
+        vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::empty())
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(family)
+            .dst_queue_family_index(foreign)
+            .image(target.image)
+            .subresource_range(range),
+    ];
+    d.cmd_pipeline_barrier(
+        cmd,
+        vk::PipelineStageFlags::TRANSFER,
+        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+        vk::DependencyFlags::empty(),
+        &[],
+        &[],
+        &release,
+    );
+    d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, queries, 1);
+    d.end_command_buffer(cmd).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 impl Drop for Blitter {
@@ -575,6 +763,11 @@ impl Drop for Blitter {
                 self.device.free_memory(imported.memory, None);
             }
             self.device.destroy_query_pool(self.queries, None);
+            for slot in &self.ring {
+                self.device.destroy_query_pool(slot.queries, None);
+                self.device.destroy_semaphore(slot.export, None);
+            }
+            self.device.destroy_semaphore(self.timeline, None);
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.pool, None);
         }

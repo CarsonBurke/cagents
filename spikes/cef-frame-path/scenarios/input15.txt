@@ -1,0 +1,1 @@
+input-dsf15 SPIKE_MODE=input SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/input.html SPIKE_WARMUP=2 SPIKE_DSF=1.5 SPIKE_SNAP=1 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE

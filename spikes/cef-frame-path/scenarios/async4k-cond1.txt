@@ -1,0 +1,12 @@
+raf-sync SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+raf-async SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html SPIKE_ASYNC=1 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+scroll-sync SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/scroll.html SPIKE_SCROLL_DELTA=20 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+scroll-async SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/scroll.html SPIKE_SCROLL_DELTA=20 SPIKE_ASYNC=1 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+raf165-async SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html SPIKE_FRAME_RATE=165 SPIKE_ASYNC=1 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+default-raf SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html SPIKE_SECONDS=3 SPIKE_WARMUP=2
+nodcc-raf SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html AMD_DEBUG=nodcc SPIKE_SECONDS=8 SPIKE_WARMUP=2
+nodcc-scroll SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/scroll.html SPIKE_SCROLL_DELTA=20 AMD_DEBUG=nodcc SPIKE_SECONDS=8 SPIKE_WARMUP=2
+nodcc-raf-async SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html AMD_DEBUG=nodcc SPIKE_ASYNC=1 SPIKE_SECONDS=8 SPIKE_WARMUP=2
+gpuinfo-flags SPIKE_URL=chrome://gpu SPIKE_SECONDS=1 SPIKE_WARMUP=4 SPIKE_DUMP_JS_FILE=/var/tmp/cagents-5557-spike/proto/pages/dump-text.js SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+gpuinfo-nodcc SPIKE_URL=chrome://gpu SPIKE_SECONDS=1 SPIKE_WARMUP=4 SPIKE_DUMP_JS_FILE=/var/tmp/cagents-5557-spike/proto/pages/dump-text.js AMD_DEBUG=nodcc
+gpuinfo-default SPIKE_URL=chrome://gpu SPIKE_SECONDS=1 SPIKE_WARMUP=4 SPIKE_DUMP_JS_FILE=/var/tmp/cagents-5557-spike/proto/pages/dump-text.js

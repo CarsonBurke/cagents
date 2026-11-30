@@ -1,0 +1,9 @@
+raf-sync SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+raf-async SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html SPIKE_ASYNC=1 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+scroll-sync SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/scroll.html SPIKE_SCROLL_DELTA=20 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+scroll-async SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/scroll.html SPIKE_SCROLL_DELTA=20 SPIKE_ASYNC=1 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+raf165-sync SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html SPIKE_FRAME_RATE=165 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+raf165-async SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html SPIKE_FRAME_RATE=165 SPIKE_ASYNC=1 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+video-async SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/video.html SPIKE_ASYNC=1 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+spinner-async SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/spinner.html SPIKE_ASYNC=1 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+raf-async-snap SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html SPIKE_ASYNC=1 SPIKE_SNAP=1 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE

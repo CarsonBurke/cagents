@@ -1,0 +1,22 @@
+2099124434 started
+2099124436 bound zwp_input_method_v1
+2099135320 activate
+2099135320 surrounding "" cursor=0 anchor=0
+2099135320 content_type hint=0 purpose=0
+2099135320 surrounding "" cursor=0 anchor=0
+2099135320 content_type hint=0 purpose=0
+2099135320 reset
+2099135320 surrounding "" cursor=0 anchor=0
+2099135320 content_type hint=0 purpose=0
+2099135720 preedit "にほ" serial=2
+2099135724 surrounding "" cursor=0 anchor=0
+2099135724 content_type hint=0 purpose=0
+2099135724 surrounding "" cursor=0 anchor=0
+2099135724 content_type hint=0 purpose=0
+2099136120 preedit "にほん" serial=4
+2099136123 surrounding "" cursor=0 anchor=0
+2099136123 content_type hint=0 purpose=0
+2099136123 surrounding "" cursor=0 anchor=0
+2099136123 content_type hint=0 purpose=0
+2099136520 commit "日本" serial=6
+2099137820 deactivate

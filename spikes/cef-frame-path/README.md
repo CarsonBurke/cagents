@@ -49,6 +49,14 @@ Each scenario line sets environment variables:
 | `SPIKE_CACHE_IMPORTS` | `1` reuses Vulkan imports of CEF's pool buffers; `0` imports every frame |
 | `SPIKE_CEF_FLAGS` | Chromium switches, separated by `|` |
 | `SPIKE_SNAP` | `1` takes a screenshot of the compositor output with spectacle |
+| `SPIKE_ASYNC` | `1` returns from `OnAcceleratedPaint` right after submitting the copy, and hands the copy's fence back through the dma-buf reservation objects (see below) |
+| `SPIKE_SHARED` | `0` turns off `shared_texture_enabled` (software `OnPaint`) |
+| `SPIKE_MODE` | `input` runs the scripted input pass in `src/input.rs` against `pages/input.html` and writes `LABEL-input.log` |
+| `SPIKE_DSF` | Device scale factor returned from `GetScreenInfo`; the view is the window size divided by it |
+
+`session.sh` also reads `SPIKE_KWIN_SCALE` (the compositor's output scale) and
+`SPIKE_IM=1`, which starts KWin with `im.sh` as its input method: the
+prototype's scripted `zwp_input_method_v1` client in `src/im.rs`.
 
 The pages are in `pages/`. `video.html` needs a `clip.webm`, which is not
 committed. Make it with:
@@ -60,10 +68,37 @@ ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=60:duration=10 -c:v libvpx-vp9 -
 ## Required Chromium switch
 
 On Wayland ozone, CEF 158 never calls `OnAcceleratedPaint` by default. viz logs
-`Unable to allocate frame for first frame capture: OOM?`. Passing
-`--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE` makes it work.
-All three features are needed: each alone and each pair were tested and
-failed. Chromium still logs `'--ozone-platform=wayland' is not compatible with
-Vulkan`, and chrome://gpu still reports Vulkan as disabled, so why this works
-is not understood. `--ozone-platform=x11` under Xwayland works without the
-switch, but it delivers `DRM_FORMAT_MOD_INVALID`.
+`Unable to allocate frame for first frame capture: OOM?`. The GPU process
+allocates the capture buffers with `gbm_bo_create_with_modifiers` using the
+compositor's modifier list; KWin advertises AMD DCC modifiers, radeonsi returns
+2-3 plane buffers, and `VideoFrame::WrapMappableSharedImage` rejects them
+(CEF issue 4354; unmerged Chromium CL https://crrev.com/c/8789062).
+`--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE` works because,
+once Vulkan initializes, Chromium filters the modifier list to the ones Vulkan
+supports. It also moves CEF's raster to ANGLE on Vulkan, which on fw16 runs on
+the discrete GPU. `AMD_DEBUG=nodcc` without the switch also works and keeps
+everything on the integrated GPU, at a higher GPU cost there (`results/async4k.md`,
+`results/gpu1080.md`). Chromium still logs `'--ozone-platform=wayland' is not
+compatible with Vulkan`, yet chrome://gpu reports Vulkan as enabled with the
+switch. `--ozone-platform=x11` under Xwayland works without the switch, but it
+delivers `DRM_FORMAT_MOD_INVALID`.
+
+## Input runs (`results/input/`)
+
+Each `*-input.log` interleaves the page's DOM events (`SPIKE_EV`, `SPIKE_STATE`)
+with what the host sent or received (`SPIKE_HOST`). Sessions:
+
+| Files | Session | Scenario |
+|---|---|---|
+| `input-dsf1*`, `im-dsf1.log` | `SPIKE_IM=1` | `scenarios/input1.txt` |
+| `input-dsf15*` (not x11), `im-dsf15.log` | `SPIKE_IM=1 SPIKE_KWIN_SCALE=1.5` | `input15.txt` |
+| `input-dsf15-force*`, `input-dsf2*` | same | `input-dsf-probe.txt`, `input-dsf-software.txt` |
+| `input-dsf15-vlog-wayland-input.log`, `dsf15-wayland-override-vlog.log` | same | `input-dsf-vlog.txt` |
+| `input-dsf15-x11*`, `dsf15-x11-first-paint.log` | same plus `SPIKE_XWAYLAND=1` | `input-dsf-x11.txt` |
+| `input-dsf15-auto-x11*` | same plus `SPIKE_XWAYLAND=1` | `input-dsf-vlog.txt`; with `DISPLAY` set CEF picked X11 by itself |
+
+Under Wayland ozone, CEF ignores the `GetScreenInfo` scale factor: Chromium's
+per-window-scaling block in `RenderWidgetHostViewBase::UpdateScreenInfo`
+replaces it with the scale of the (null) native view, 1.0, whenever the
+compositor offers `wp_fractional_scale_manager_v1`. Under X11 ozone the factor
+is honored.

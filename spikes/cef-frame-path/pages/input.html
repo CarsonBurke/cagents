@@ -1,0 +1,47 @@
+<!doctype html><html><head><meta charset="utf-8"><title>input</title>
+<style>
+html,body{margin:0;background:#f4f4f4;font:20px sans-serif;height:3000px}
+#ta{position:absolute;left:40px;top:40px;width:500px;height:120px;font:20px monospace}
+#inp{position:absolute;left:40px;top:200px;width:500px;height:40px;font:20px monospace;box-sizing:border-box}
+#lnk{position:absolute;left:600px;top:40px}
+#text{position:absolute;left:40px;top:280px;margin:0}
+#drag{position:absolute;left:40px;top:360px;width:160px;height:80px;background:#68c}
+#drop{position:absolute;left:400px;top:360px;width:240px;height:160px;background:#cd8}
+</style></head><body>
+<textarea id=ta></textarea>
+<input id=inp>
+<a id=lnk href="#x">a link</a>
+<p id=text>Hello clipboard from CEF</p>
+<div id=drag draggable=true>drag me</div>
+<div id=drop>drop here</div>
+<script>
+const log = (t, o = {}) => console.log('SPIKE_EV ' + JSON.stringify(Object.assign({t}, o)));
+const id = (e) => e && (e.id || e.nodeName);
+for (const t of ['pointerdown', 'pointerup', 'click', 'dblclick', 'contextmenu', 'auxclick'])
+  addEventListener(t, e => log(t, {x: e.clientX, y: e.clientY, b: e.button, bs: e.buttons, d: e.detail, target: id(e.target)}), true);
+let moves = 0, lastMove = null, overs = 0;
+addEventListener('mousemove', e => { moves++; lastMove = [e.clientX, e.clientY, id(e.target)]; }, true);
+addEventListener('mouseover', e => log('mouseover', {target: id(e.target)}), true);
+addEventListener('mouseout', e => { if (!e.relatedTarget) log('mouseout-window', {target: id(e.target)}); }, true);
+addEventListener('wheel', e => log('wheel', {dx: e.deltaX, dy: e.deltaY, mode: e.deltaMode, target: id(e.target)}), true);
+addEventListener('scroll', () => log('scroll', {y: scrollY}));
+for (const t of ['keydown', 'keyup'])
+  addEventListener(t, e => log(t, {key: e.key, code: e.code, kc: e.keyCode, shift: e.shiftKey, ctrl: e.ctrlKey, comp: e.isComposing, target: id(e.target)}), true);
+addEventListener('keypress', e => log('keypress', {key: e.key, cc: e.charCode}), true);
+addEventListener('beforeinput', e => log('beforeinput', {it: e.inputType, data: e.data, target: id(e.target)}), true);
+addEventListener('input', e => log('input', {it: e.inputType, data: e.data, value: e.target.value, target: id(e.target)}), true);
+for (const t of ['compositionstart', 'compositionupdate', 'compositionend'])
+  addEventListener(t, e => log(t, {data: e.data, target: id(e.target)}), true);
+for (const t of ['focus', 'blur']) addEventListener(t, e => log(t, {target: id(e.target)}), true);
+for (const t of ['copy', 'cut', 'paste'])
+  addEventListener(t, e => log(t, {types: [...(e.clipboardData ? e.clipboardData.types : [])], text: e.clipboardData && e.clipboardData.getData('text/plain'), target: id(e.target)}), true);
+for (const t of ['dragstart', 'dragend', 'dragenter', 'drop'])
+  addEventListener(t, e => log(t, {x: e.clientX, y: e.clientY, types: [...(e.dataTransfer ? e.dataTransfer.types : [])], text: t == 'drop' ? e.dataTransfer.getData('text/plain') : undefined, effect: e.dataTransfer && e.dataTransfer.dropEffect, target: id(e.target)}), true);
+addEventListener('dragover', e => { overs++; if (e.target.id === 'drop') e.preventDefault(); }, true);
+drag.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', 'dragged from page'));
+drop.addEventListener('drop', e => { e.preventDefault(); drop.textContent = 'got: ' + e.dataTransfer.getData('text/plain'); });
+const r = (el) => { const b = el.getBoundingClientRect(); return [b.x, b.y, b.width, b.height].map(Math.round); };
+window.spikeState = (label) => console.log('SPIKE_STATE ' + JSON.stringify({label, ta: ta.value, inp: inp.value, active: id(document.activeElement), sel: getSelection().toString(), moves, lastMove, overs, scrollY, dpr: devicePixelRatio, inner: [innerWidth, innerHeight], drop: drop.textContent, rects: {ta: r(ta), inp: r(inp), text: r(text)}}));
+window.selectText = () => { const s = getSelection(); s.removeAllRanges(); const range = document.createRange(); range.selectNodeContents(text); s.addRange(range); };
+window.spikeSelection = () => console.log('SPIKE_SELTEXT ' + getSelection().toString());
+</script></body></html>

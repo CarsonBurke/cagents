@@ -1,0 +1,4 @@
+[spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0xffffffffffffff planes=1 [(0, 7680, 8294400)] coded=(1920, 1080) visible=(0, 0, 1920, 1080) content=(0, 0, 1920, 1080) source
+[spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0xffffffffffffff planes=1 [(0, 7680, 8294400)] coded=(1920, 1080) visible=(0, 0, 1920, 1080) content=(0, 0, 1920, 1080) source
+[spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0xffffffffffffff planes=1 [(0, 7680, 8294400)] coded=(1920, 1080) visible=(0, 0, 1920, 1080) content=(0, 0, 1920, 1080) source
+[spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0xffffffffffffff planes=1 [(0, 7680, 8294400)] coded=(1920, 1080) visible=(0, 0, 1920, 1080) content=(0, 0, 1920, 1080) source

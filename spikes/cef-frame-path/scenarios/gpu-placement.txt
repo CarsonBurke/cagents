@@ -1,0 +1,9 @@
+idle-baseline SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/static.html SPIKE_SECONDS=8 SPIKE_WARMUP=2 AMD_DEBUG=nodcc
+flags-raf SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+flags-igpu-raf SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html MESA_VK_DEVICE_SELECT=1002:15bf SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+nodcc-raf SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html AMD_DEBUG=nodcc SPIKE_SECONDS=8 SPIKE_WARMUP=2
+flags-scroll SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/scroll.html SPIKE_SCROLL_DELTA=20 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+flags-igpu-scroll SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/scroll.html SPIKE_SCROLL_DELTA=20 MESA_VK_DEVICE_SELECT=1002:15bf SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+nodcc-scroll SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/scroll.html SPIKE_SCROLL_DELTA=20 AMD_DEBUG=nodcc SPIKE_SECONDS=8 SPIKE_WARMUP=2
+gpuinfo-flags-igpu SPIKE_URL=chrome://gpu SPIKE_SECONDS=1 SPIKE_WARMUP=4 SPIKE_DUMP_JS_FILE=/var/tmp/cagents-5557-spike/proto/pages/dump-text.js MESA_VK_DEVICE_SELECT=1002:15bf SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+input-dsf1 SPIKE_MODE=input SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/input.html SPIKE_WARMUP=2 SPIKE_SNAP=1 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
