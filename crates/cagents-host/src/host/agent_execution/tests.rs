@@ -1,5 +1,6 @@
 mod acp_mode;
 mod automation_removal;
+mod browser_panes;
 #[cfg(target_os = "linux")]
 mod owned_late_decision;
 mod pane_move;

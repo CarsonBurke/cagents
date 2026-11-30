@@ -26,6 +26,7 @@ pub(super) fn install(db: &Connection) -> Result<(), String> {
         CREATE TEMP TABLE execution_closed_changes(pane TEXT PRIMARY KEY) STRICT;
         CREATE TEMP TABLE execution_agent_changes(agent TEXT PRIMARY KEY) STRICT;
         CREATE TEMP TABLE execution_channel_changes(channel TEXT PRIMARY KEY) STRICT;
+        CREATE TEMP TABLE execution_browser_changes(changed INTEGER PRIMARY KEY CHECK(changed = 1)) STRICT;
         CREATE TEMP TRIGGER execution_view_insert AFTER INSERT ON main.view_scopes BEGIN
             INSERT INTO execution_view_changes VALUES(
                 json_array(NEW.channel,NEW.repository,NEW.worktree),
@@ -72,6 +73,16 @@ pub(super) fn install(db: &Connection) -> Result<(), String> {
         WHEN OLD.repository IS NOT NEW.repository OR OLD.title IS NOT NEW.title
             OR OLD.ordinal <> NEW.ordinal OR OLD.title_source <> NEW.title_source BEGIN
             INSERT OR IGNORE INTO execution_channel_changes VALUES(NEW.id);
+        END;
+        CREATE TEMP TRIGGER execution_browser_insert AFTER INSERT ON main.browser_owners BEGIN
+            INSERT OR IGNORE INTO execution_browser_changes VALUES(1);
+        END;
+        CREATE TEMP TRIGGER execution_browser_update AFTER UPDATE ON main.browser_owners
+        WHEN OLD.control <> NEW.control BEGIN
+            INSERT OR IGNORE INTO execution_browser_changes VALUES(1);
+        END;
+        CREATE TEMP TRIGGER execution_browser_delete AFTER DELETE ON main.browser_owners BEGIN
+            INSERT OR IGNORE INTO execution_browser_changes VALUES(1);
         END;",
     )
     .map_err(|error| error.to_string())
@@ -80,7 +91,19 @@ pub(super) fn install(db: &Connection) -> Result<(), String> {
 const CLEAR: &str = "DELETE FROM execution_view_changes;
     DELETE FROM execution_closed_changes;
     DELETE FROM execution_agent_changes;
-    DELETE FROM execution_channel_changes;";
+    DELETE FROM execution_channel_changes;
+    DELETE FROM execution_browser_changes;";
+
+/// Whether this connection's uncommitted or undrained writes opened, closed
+/// or handed over an agent browser pane.
+pub(super) fn browser_owners_changed(db: &Connection) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM execution_browser_changes)",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
 
 /// Clear the inventory inside a public edit's own transaction, so it commits
 /// or rolls back with the edit.
@@ -172,6 +195,9 @@ impl Registry {
             if let Some(channel) = super::channel_row(&tx, id)? {
                 effects.channels.push(channel);
             }
+        }
+        if browser_owners_changed(&tx)? {
+            effects.browser_agents = Some(super::browser_owners::list(&tx)?);
         }
         tx.execute_batch(CLEAR).map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;

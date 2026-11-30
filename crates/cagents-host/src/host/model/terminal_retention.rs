@@ -795,8 +795,9 @@ mod tests {
             // Schema 28 adds private pane chat ownership, schema 29 deletion
             // history, schema 32 automation attention resolution, schema 33
             // lineage predecessors, schema 34 project order, schema 35
-            // chat-pane successions, and schema 37 agent run continuations.
-            // These start empty for this fixture.
+            // chat-pane successions, schema 37 agent run continuations and
+            // schema 39 agent browser panes. These start empty for this
+            // fixture.
             for table in [
                 "pane_chat_starts",
                 "pane_chat_allocations",
@@ -806,6 +807,7 @@ mod tests {
                 "project_order",
                 "chat_pane_successions",
                 "agent_run_continuations",
+                "browser_owners",
             ] {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
             }

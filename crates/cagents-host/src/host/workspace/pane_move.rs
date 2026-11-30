@@ -28,7 +28,7 @@ use std::{
 };
 
 /// Conflicting edits a move re-reads and re-authorizes before it gives up.
-const ATTEMPTS: usize = 3;
+pub(super) const ATTEMPTS: usize = 3;
 
 #[cfg(test)]
 thread_local! {
@@ -164,6 +164,12 @@ fn attempt(
             CardKind::Chat(session) if opened => Some(session.id),
             _ => None,
         };
+        // An agent moves a browser pane only while it still controls it: a
+        // hand-over changes no revision, so the transaction reads it again.
+        let agents_browser = match (&found.pane().kind, mover) {
+            (CardKind::Browser(browser), terminals::Mover::Agent { .. }) => Some(browser.id),
+            _ => None,
+        };
         let (id, from, edit) = match found {
             Found::Saved(view, found, None) if view.scope == to => {
                 return Ok(PaneMove {
@@ -231,6 +237,13 @@ fn attempt(
                 }
                 if let Some(session) = opening {
                     Registry::guard_paneless_chat_insert(db, session)?;
+                }
+                if let Some(browser) = agents_browser {
+                    Registry::guard_browser_control(
+                        db,
+                        browser,
+                        crate::browser_agent::BrowserControl::Agent,
+                    )?;
                 }
                 let Some((pane, session)) = resumed.as_ref() else {
                     return Ok(None);
@@ -630,7 +643,7 @@ fn unshown(
     }))
 }
 
-fn default_pane_width() -> f32 {
+pub(super) fn default_pane_width() -> f32 {
     use crate::settings::{self, DEFAULT_NATIVE_PANE_FRACTION};
 
     let Some(path) = crate::instance::settings_path() else {
@@ -645,7 +658,7 @@ fn default_pane_width() -> f32 {
     }
 }
 
-fn shows(pane: &Pane, session: crate::model::TerminalId) -> bool {
+pub(super) fn shows(pane: &Pane, session: crate::model::TerminalId) -> bool {
     match &pane.kind {
         CardKind::Chat(chat) => chat.id == session,
         CardKind::Terminal(terminal) => terminal.id == session,

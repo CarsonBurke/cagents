@@ -133,6 +133,9 @@ fn access(request: &ClientRequest) -> Access<'_> {
         // A channel creation and a view change, both open as edits; when the
         // move fails it retires its own channel as `RetireEmptyChannel` does.
         R::MovePane { .. } => Access::Open,
+        // A browser pane names no hosted process; opening and closing one are
+        // view changes, open as edits.
+        R::Browser(_) => Access::Open,
         // Closing an original the reader is still attached to, as when the
         // hold is raised while it runs, is the Close the refusal offers.
         R::ChatClose { chat_id } => Access::Close(Some(*chat_id)),

@@ -37,6 +37,7 @@ pub(super) use automation_attention::AutomationAttentionReceipt;
 pub(super) mod automation_notifications;
 mod automation_proposals;
 mod automations;
+pub(super) mod browser_owners;
 #[cfg(test)]
 mod channel_replay_tests;
 mod channel_retirement;
@@ -75,7 +76,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 38;
+const SCHEMA_VERSION: u32 = 39;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -581,6 +582,7 @@ impl Registry {
         Ok(WorkspaceModel {
             navigation_orders,
             project_order: project_order::read(&self.db)?,
+            browser_agents: browser_owners::list(&self.db)?,
             views: views::store::all_with_chat_successions(&self.db)?,
             agents: self.agents(None)?,
             identity,
@@ -959,6 +961,11 @@ impl Registry {
         let mut effects = recorder.finish(&transaction)?;
         public_effects(&transaction, edit, &mut effects)?;
         effects.removed_channels.extend(removed_channels);
+        // Opening a pane records its owner; closing one, or its channel or
+        // project, forgets it through the foreign key.
+        if execution_deltas::browser_owners_changed(&transaction)? {
+            effects.browser_agents = Some(browser_owners::list(&transaction)?);
+        }
         let identity: String = transaction
             .query_row("SELECT identity FROM metadata WHERE key = 0", [], |row| {
                 row.get(0)
@@ -1507,6 +1514,10 @@ fn migrate_through(
     if version < 38 && target >= 38 {
         execution::migrate_console_provider_aliases(tx)?;
         schema::migration_checkpoint(38)?;
+    }
+    if version < 39 && target >= 39 {
+        browser_owners::migrate(tx)?;
+        schema::migration_checkpoint(39)?;
     }
     Ok(())
 }
