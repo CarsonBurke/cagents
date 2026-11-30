@@ -832,7 +832,7 @@ impl<S: Positioned> SubsurfacePosition<S> {
     /// The engine is about to commit the child: returns whether it was sent a
     /// position since its last commit, which a compositor applying the
     /// position with the child needs a commit for. A position sent after this
-    /// returns waits for the next one.
+    /// returns still counts toward the next one.
     pub(crate) fn take_uncommitted(&self) -> bool {
         std::mem::take(&mut self.state().uncommitted)
     }

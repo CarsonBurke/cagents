@@ -1202,6 +1202,8 @@ impl CardSession {
             events.semantic(BrowserEvent::Error(error));
             return;
         }
+        // Nothing may return between these: `before_present` counts a move
+        // the UI sent as committed, and this present is the commit.
         self.rendering.context.present();
         if let Err(error) = self.rendering.lease.flush() {
             events.semantic(BrowserEvent::Error(error));
