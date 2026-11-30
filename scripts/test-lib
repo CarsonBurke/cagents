@@ -301,11 +301,13 @@ def supervise(command):
             if not os.WIFSTOPPED(waited):
                 break
             # The job was stopped from the terminal: stop with it, as the
-            # caller's shell expects. Continued in the foreground, as by `fg`,
+            # caller's shell expects, with everything else in its group,
+            # such as the gate and hold this runs under on a build host, or
+            # mise: the shell sees a job stop once all of it has. Continued in the foreground, as by `fg`,
             # give the group the terminal again; in the background, as by
             # `bg`, the shell keeps it.
             hand_over(tty, child.pid, os.getpgrp())
-            os.kill(os.getpid(), signal.SIGSTOP)
+            os.killpg(os.getpgrp(), signal.SIGSTOP)
             hand_over(tty, os.getpgrp(), child.pid)
             try:
                 os.killpg(child.pid, signal.SIGCONT)

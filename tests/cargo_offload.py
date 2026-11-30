@@ -31,6 +31,7 @@ import time
 import tomllib
 from types import SimpleNamespace
 import unittest
+import zlib
 from unittest.mock import patch
 
 
@@ -277,14 +278,18 @@ class RemoteCommand(unittest.TestCase):
         self.assertNotIn("'", bootstrap[1:-1])
         echo = "import sys; print(repr(sys.argv[1:]))"
         command = " ".join(words).replace("REMOTE_AGENT", "")
-        payload = json.loads(__import__("base64").b64decode(words[-1]))
+        payload = offload.remote_payload(words[-1])
         self.assertEqual(payload[1], arguments)
+        # The kernel takes no single argument longer than 128 KiB; the agent
+        # alone is near that, and a lease's arguments carry Cargo settings.
+        lease = offload.remote_command(["lease", "~/base", 8, "host:" + "/x" * 200, 0, "s" * 4096])
+        self.assertLess(max(map(len, lease)), 2**17 // 2)
         for shell in ("sh", "bash", "fish"):
             if shutil.which(shell):
                 with self.subTest(shell=shell):
                     probe = offload.remote_command(arguments)
                     probe[-1] = __import__("base64").b64encode(
-                        json.dumps([echo, arguments]).encode()).decode()
+                        zlib.compress(json.dumps([echo, arguments]).encode())).decode()
                     result = subprocess.run([shell, "-c", " ".join(probe)],
                                             capture_output=True, text=True, check=True)
                     self.assertEqual(result.stdout.strip(), repr(arguments))
@@ -1651,7 +1656,7 @@ fn bounded_allocation() {
         """How many slots the build host was asked to lease."""
         if not log.exists():
             return 0
-        requests = [json.loads(base64.b64decode(shlex.split(line)[-1]))[1]
+        requests = [offload.remote_payload(shlex.split(line)[-1])[1]
                     for line in log.read_text().splitlines() if "cargo-offload" in line]
         return sum(1 for request in requests if request[:1] == ["lease"])
 
@@ -2995,6 +3000,70 @@ class RemoteRun(unittest.TestCase):
             self.assertFalse(records[-1]["own"])
             self.assertGreaterEqual(records[-1]["waited"], 0.5)
 
+    def test_a_checkout_waiting_for_its_own_slot_moves_on_once_another_takes_it(self):
+        with self.slots() as base:
+            self.recorded_holds(base, moved=300, stayed=40)
+            lock = self.hold(base, 0, {"build": "", "key": "key", "own": True})
+            self.slot_leased(base, 1, "checkout-1", 600)
+            lease, lines = self.lease(base)
+            self.assertEqual(lines.next(HANG_GUARD), "wait own")
+            # Another checkout's lease takes it as it frees.
+            Path(base, "slot-0", "owner").write_text("checkout-0\n")
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 1)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            lock.close()
+
+    def test_with_every_slot_busy_a_checkout_keeps_its_place_in_line(self):
+        with self.slots() as base:
+            self.recorded_holds(base, moved=300, stayed=40)
+            own = self.hold(base, 0, {"build": "", "key": "key", "own": True})
+            other = self.hold(base, 1)
+            Path(base, "slot-1", "owner").write_text("checkout-1\n")
+            Path(base, "slot-1", "src", "target").mkdir()
+            lease, lines = self.lease(base)
+            self.assertEqual(lines.next(HANG_GUARD), "wait")
+            # Still at the head of the line, where a lease waits its turn.
+            queue = open(Path(base, "queue"), "a")
+            self.addCleanup(queue.close)
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            own.close()
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            other.close()
+
+    def test_how_long_a_lease_is_expected_to_last_is_judged_by_those_like_it(self):
+        agent = agent_scope()
+        holds = [(30.0, True, "check:1")] * 10 + [(600.0, True, "test:2:run")] * 10 + \
+                [(400.0, False, "check:1")] * 10 + [(1000.0, False, "test:2:run")] * 10
+        self.assertEqual(agent["expected_rest"](holds, 10, "check:1", True), 20)
+        self.assertEqual(agent["expected_rest"](holds, 10, "test:2:run", True), 590)
+        self.assertEqual(agent["expected_rest"](holds, 10, "check:1", False), 390)
+        # Too few of its kind: those as much in their own slot as it.
+        self.assertEqual(agent["expected_rest"](holds[:15], 10, "test:2:run", True), 20)
+        self.assertIsNone(agent["expected_rest"](holds, 2000, "check:1", True))
+        self.assertEqual(agent["worth_waiting"](holds, "check:1"), 370)
+        # Too few of its kind: every kind's.
+        self.assertEqual(agent["worth_waiting"](holds, "build:2"), 1000 - 600)
+        self.assertIsNone(agent["worth_waiting"](holds[:15], "check:1"))
+
+    def test_what_cargo_says_is_kept_by_the_files_the_command_names(self):
+        agent = agent_scope()
+        with FixtureDirectory() as scope:
+            slot = Path(scope.name)
+            (slot / "src").mkdir()
+            settings = slot / "src" / "settings.toml"
+            settings.write_text("[build]\n")
+            command = ["cargo", "metadata", "--config", str(settings)]
+            key = lambda: agent["metadata_key"](str(slot), str(slot / "src"), command, {}, [])
+            first = key()
+            self.assertEqual(key(), first)
+            settings.write_text("[build]\ntarget-dir = 'elsewhere'\n")
+            self.assertNotEqual(key(), first)
+            self.assertIsNone(agent["metadata_key"](str(slot), str(slot / "src"), command, {}, None))
+
     def test_the_same_build_from_another_checkout_is_not_waited_for(self):
         with self.slots() as base:
             self.hold(base, 0, {"build": "same", "key": "elsewhere"})
@@ -3847,8 +3916,7 @@ class Sources(unittest.TestCase):
                 return real_digests(root, names, known)
 
             def transfer(command, *, data=None, **_options):
-                kind = "rsync" if command[0] == "rsync" else json.loads(
-                    base64.b64decode(command[-1]))[1][0]
+                kind = "rsync" if command[0] == "rsync" else offload.remote_payload(command[-1])[1][0]
                 calls.append((kind, data))
                 stdout = b"needed\nlib.rs\0" if kind == "sources" else b""
                 return subprocess.CompletedProcess(command, 0, stdout, b"")

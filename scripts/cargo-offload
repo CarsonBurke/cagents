@@ -1395,7 +1395,7 @@ def record_line(path, entry):
 
 def recent_holds(base):
     """How long the latest leases of the repository's slots were held, in
-    seconds, and whether each was its checkout's own slot."""
+    seconds, whether each was its checkout's own slot, and its kind."""
     try:
         with open(os.path.join(base, "holds.log")) as file:
             lines = file.readlines()[-HOLDS_CONSIDERED:]
@@ -1405,8 +1405,8 @@ def recent_holds(base):
     for line in lines:
         try:
             entry = json.loads(line)
-            holds.append((float(entry["held"]), bool(entry["own"])))
-        except (ValueError, KeyError, TypeError):
+            holds.append((float(entry["held"]), bool(entry["own"]), str(entry.get("kind", ""))))
+        except (ValueError, KeyError, TypeError, AttributeError):
             continue
     return holds
 
@@ -1416,21 +1416,30 @@ def median(values):
     return values[len(values) // 2] if values else None
 
 
-def worth_waiting(holds):
-    """How much longer a lease that moved to another checkout's slot took
-    than one that stayed in its own, or None without enough of each."""
-    moved = [held for held, own in holds if not own]
-    stayed = [held for held, own in holds if own]
-    if len(moved) < HOLDS_NEEDED or len(stayed) < HOLDS_NEEDED:
-        return None
-    return max(0.0, min(OWN_WAIT_MOST, median(moved) - median(stayed)))
+def worth_waiting(holds, kind):
+    """How much longer a lease of `kind` that moved to another checkout's
+    slot took than one that stayed in its own, by those of its kind when
+    there are enough, or None without enough of either."""
+    for alike in ([hold for hold in holds if hold[2] == kind], holds):
+        moved = [held for held, own, _ in alike if not own]
+        stayed = [held for held, own, _ in alike if own]
+        if len(moved) >= HOLDS_NEEDED and len(stayed) >= HOLDS_NEEDED:
+            return max(0.0, min(OWN_WAIT_MOST, median(moved) - median(stayed)))
+    return None
 
 
-def expected_rest(holds, held):
-    """How much longer a lease held for `held` seconds is expected to be
-    held, by the recent ones that lasted longer, or None without enough."""
-    longer = [length - held for length, _ in holds if length > held]
-    return median(longer) if len(longer) >= HOLDS_NEEDED else None
+def expected_rest(holds, held, kind=None, own=None):
+    """How much longer a lease of `kind`, in its checkout's own slot or not,
+    held for `held` seconds is expected to be held: by the recent ones like
+    it that lasted longer, those of its kind as much in their own slot, else
+    those of its kind, else those as much in their own, else all; None
+    without enough."""
+    for alike in (lambda hold: hold[2] == kind and hold[1] == own, lambda hold: hold[2] == kind,
+                  lambda hold: hold[1] == own, lambda hold: True):
+        longer = [length - held for length, *_ in filter(alike, holds) if length > held]
+        if len(longer) >= HOLDS_NEEDED:
+            return median(longer)
+    return None
 
 
 def read_claim(slot):
@@ -1442,8 +1451,10 @@ def read_claim(slot):
         return {}
 
 ''' + LEASE_PROOF + SOURCE_DIGESTS + r'''
-# The most descriptions of the checkout's workspace each slot keeps.
+# The most descriptions of the checkout's workspace each slot keeps, and what
+# they hold; another gate's do not serve.
 METADATA_KEPT = 8
+METADATA_FORMAT = 1
 # Configuration files Cargo and rustup read in a directory and in each above it.
 SETTINGS_FILES = (".cargo/config", ".cargo/config.toml", "Cargo.toml",
                   "rust-toolchain", "rust-toolchain.toml")
@@ -1470,6 +1481,14 @@ def metadata_key(slot, cwd, command, environment, manifests):
     paths += [os.path.join(cargo_home, "config"), os.path.join(cargo_home, "config.toml"),
               os.path.join(rustup_home, "settings.toml"), os.path.join(rustup_home, "toolchains"),
               shutil.which(command[0], path=environment.get("PATH")) or command[0]]
+    # Files the command names, such as a `--config` file, and the record
+    # rustup rewrites as it updates a toolchain in place.
+    paths += [word for word in command[1:] if os.path.isabs(word)]
+    try:
+        hashes = os.path.join(rustup_home, "update-hashes")
+        paths += [os.path.join(hashes, name) for name in sorted(os.listdir(hashes))]
+    except OSError:
+        pass
     statuses = []
     for path in paths:
         try:
@@ -1478,7 +1497,8 @@ def metadata_key(slot, cwd, command, environment, manifests):
             statuses.append(None)
     settings = sorted((name, value) for name, value in environment.items()
                       if name.startswith(("CARGO_", "RUSTUP_", "RUSTC")) or name in ("PATH", "HOME"))
-    return hashlib.sha256(json.dumps([cwd, command, settings, paths, statuses]).encode()).hexdigest()
+    return hashlib.sha256(json.dumps([METADATA_FORMAT, cwd, command, settings, paths, statuses])
+                          .encode()).hexdigest()
 
 
 def cached_metadata(slot, key):
@@ -1613,6 +1633,9 @@ if command == "lease":
     build = sys.argv[7] if len(sys.argv) > 7 else ""
     # The most incremental compilation state the slot keeps, in GiB.
     budget = int(sys.argv[8]) * GIB if len(sys.argv) > 8 and sys.argv[8] else INCREMENTAL_BUDGET
+    # What kind of command it is, such as `check`, `test` or a `hold`, by
+    # which the record of leases says how long one like it takes.
+    kind = sys.argv[9] if len(sys.argv) > 9 else ""
     os.makedirs(base, exist_ok=True)
     leases = []
     waiting_for = None
@@ -1717,8 +1740,8 @@ if command == "lease":
     own_wait = None
     own_waited = None
     def wait_for_own(order):
-        """Whether to wait, as the slots before the first of another
-        checkout's in `order`, all this checkout's own, are busy."""
+        """Whether to wait, as this checkout's own slots, first in `order`,
+        are busy, and another checkout's is free."""
         global own_wait, own_waited
         mine = [index for index in order if owner(index) == key]
         now = time.time()
@@ -1726,17 +1749,18 @@ if command == "lease":
             if own_waited is not None or not mine:
                 return False
             holds = recent_holds(base)
-            own_wait = (now, worth_waiting(holds), holds)
+            own_wait = (now, worth_waiting(holds, kind), holds)
         since, worth, holds = own_wait
         # The command holding one is expected to take as long again as the
-        # recent leases like it, in their own slot or moved, that lasted
-        # longer than it has so far.
+        # recent leases like it that lasted longer than it has so far.
         def rest(index):
-            kind = read_claim(os.path.join(base, f"slot-{index}")).get("own")
-            return expected_rest([hold for hold in holds if kind is None or hold[1] == kind],
-                                 now - leased_at(index) / 1e9)
+            claim = read_claim(os.path.join(base, f"slot-{index}"))
+            return expected_rest(holds, now - leased_at(index) / 1e9,
+                                 claim.get("kind"), claim.get("own"))
         left = min((rest(index) for index in mine),
-                   key=lambda left: float("inf") if left is None else left)
+                   key=lambda left: float("inf") if left is None else left, default=None)
+        # Another checkout took the slot meanwhile, or the wait is no longer
+        # worth it.
         if worth is None or left is None or left >= worth or now - since >= worth:
             own_waited = now - since
             own_wait = None
@@ -1754,9 +1778,11 @@ if command == "lease":
         # for the same build, once it ends, gets back in line first.
         taken = False
         for index in order if why != "same" else ():
-            if owner(index) != key and wait_for_own(order):
-                break
             slot = os.path.join(base, f"slot-{index}")
+            # With nowhere else to go, it stays in line, its own slots first.
+            if owner(index) != key and not (os.path.isdir(slot) and leased(slot)) \
+                    and wait_for_own(order):
+                break
             if not os.path.isdir(slot):
                 os.makedirs(os.path.join(slot, "src"), exist_ok=True)
                 open(os.path.join(slot, "made"), "a").close()
@@ -1790,14 +1816,14 @@ if command == "lease":
     own = owner(index) == key
     if own_wait is not None:
         own_waited = time.time() - own_wait[0]
-    granted = {"time": time.time(), "slot": index, "key": key, "own": own}
+    granted = {"time": time.time(), "slot": index, "key": key, "own": own, "kind": kind}
     record_line(os.path.join(base, "leases.log"),
                 {"time": round(granted["time"]), "slot": index, "own": own,
                  "previous": owner(index), "key": key, "waited": round(own_waited or 0, 1)})
     # What this build is, at once, so that a request for the same build
     # waits for it rather than build it again elsewhere.
     with open(os.path.join(slot, "claim.new"), "w") as file:
-        json.dump({"build": build, "key": key, "own": own}, file)
+        json.dump({"build": build, "key": key, "own": own, "kind": kind}, file)
     os.replace(os.path.join(slot, "claim.new"), os.path.join(slot, "claim"))
     queue.close()
     # A previous build's command or transfer may outlive its lease's
@@ -1873,6 +1899,8 @@ if command == "lease":
     epoch = incremental_epoch(slot)
     with open(owner, "w") as file:
         file.write(key + "\n")
+    # Held from here, as another lease reads its time from the owner.
+    granted["time"] = time.time()
     with open(marker, "w") as file:
         file.write(stamp() + "\n")
     with open(os.path.join(slot, "incremental-epoch"), "w") as file:
@@ -2247,14 +2275,21 @@ def remote_command(arguments):
     """The build host's command line for the agent with `arguments`. The
     host's login shell parses it, and may not be a POSIX shell (fish treats
     backslashes in quotes differently), so the agent and its arguments travel
-    as base64, which every shell leaves alone."""
+    as base64, which every shell leaves alone. Compressed, as the kernel takes
+    no single argument longer than 128 KiB: the agent alone is near that."""
     payload = json.dumps([REMOTE_AGENT, [str(argument) for argument in arguments]])
-    encoded = base64.b64encode(payload.encode()).decode()
+    encoded = base64.b64encode(zlib.compress(payload.encode(), 6)).decode()
     return ["python3", "-c", BOOTSTRAP, encoded]
 
 
-BOOTSTRAP = ("'import base64, json, sys; code, sys.argv[1:] = "
-             "json.loads(base64.b64decode(sys.argv[1])); exec(compile(code, \"cargo-offload\", \"exec\"))'")
+def remote_payload(encoded):
+    """The agent and arguments `remote_command` encoded as `encoded`."""
+    return json.loads(zlib.decompress(base64.b64decode(encoded)))
+
+
+BOOTSTRAP = ("'import base64, json, sys, zlib; code, sys.argv[1:] = "
+             "json.loads(zlib.decompress(base64.b64decode(sys.argv[1]))); "
+             "exec(compile(code, \"cargo-offload\", \"exec\"))'")
 
 
 # ssh binds a build's connection at ControlPath plus a 17-byte suffix while
@@ -2822,6 +2857,13 @@ class Offload:
                                                        "RUST_LOG"))])
         return hashlib.sha256(identity.encode()).hexdigest()[:24]
 
+    def lease_kind(self):
+        """What kind of command leases the slot, by which the build host
+        judges how long one like it holds a slot: Cargo's subcommand, its
+        lane's memory shares, and whether it runs tests there."""
+        runs = self.tests_there() and not self.plan.no_run
+        return f"{self.plan.subcommand}:{self.shares}{':run' if runs else ''}"
+
     def try_lease(self, base, top, deadline):
         """("slot", path); ("waiting", why) when the host cannot take the build
         now; ("expired", None) when the admission budget ran out; or
@@ -2830,7 +2872,7 @@ class Offload:
             self.remote("lease", base, self.slots, f"{os.uname().nodename}:{top}", self.floor,
                         profile_config(user_cargo_config(self.environment)),
                         self.build_identity(os.path.relpath(os.path.realpath(os.getcwd()), top)),
-                        self.incremental),
+                        self.incremental, self.lease_kind()),
             timeout=self.command_timeout, remote_long=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
@@ -3490,6 +3532,9 @@ class Hold(Offload):
 
     def build_identity(self, directory):
         return ""
+
+    def lease_kind(self):
+        return "hold"
 
     def tests_there(self):
         # The builds in it learn of the marker when they run tests.
