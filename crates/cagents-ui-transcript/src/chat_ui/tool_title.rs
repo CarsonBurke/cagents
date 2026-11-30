@@ -62,6 +62,14 @@ impl Title {
     }
 }
 
+/// Whether the tool `name` asks the reader questions, as Claude's
+/// `AskUserQuestion` and Antigravity's `ask_question` do. Its result is the
+/// questions with the reader's answers, read as sentences, so it wraps; and
+/// once answered, the questions it was given say nothing more.
+pub(super) fn asks_the_reader(name: &str) -> bool {
+    matches!(name, "AskUserQuestion" | "ask_question")
+}
+
 /// The members of a tool's input that a row can be titled from. Anything
 /// else, such as the content of a file being written, is skipped unread. A
 /// member of an unexpected type is passed over on its own, so a tool whose
@@ -600,7 +608,8 @@ impl Title {
                     .map(|description| watched(description).to_owned())
                     .or_else(|| fields.command.as_deref().map(headline)),
             ),
-            "AskUserQuestion" => named(
+            // Claude's, and Antigravity's of the same shape.
+            "AskUserQuestion" | "ask_question" => named(
                 verb("Asking", "Asked", "Tried to ask"),
                 fields
                     .questions
@@ -820,6 +829,12 @@ mod tests {
                 "AskUserQuestion",
                 json!({"questions":[{"question":"Which layout?","options":[]}]}),
                 "Asked Which layout?",
+            ),
+            (
+                "ask_question",
+                json!({"questions":[{"question":"Where should I get the bars from?",
+                    "is_multi_select":false,"options":["Download them","Copy them"]}]}),
+                "Asked Where should I get the bars from?",
             ),
             (
                 "ExitPlanMode",

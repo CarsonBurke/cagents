@@ -331,7 +331,9 @@ impl Runtime {
         // What a call was given wraps, and so does a result read as lines;
         // what a call printed and a patch keep their columns and scroll
         // sideways.
-        let view = if matches!(part, CopyPart::Input) || raw.is_some() {
+        let asks = matches!(&item.content, ItemContent::Tool { name, .. }
+            if super::tool_title::asks_the_reader(name));
+        let view = if matches!(part, CopyPart::Input) || raw.is_some() || asks {
             tool_text::ToolText::view_wrapped_with_reader
         } else {
             tool_text::ToolText::view_logical_with_reader
@@ -901,8 +903,15 @@ impl Runtime {
             ItemContent::WebSearch { .. } => {
                 rows.push(literal_content::search_view(self, item, cached, settings))
             }
-            ItemContent::Tool { input, output, .. } => {
-                if !chat::readable::is_empty(input) {
+            ItemContent::Tool {
+                name,
+                input,
+                output,
+                ..
+            } => {
+                // An answered question's result repeats what it asked.
+                let answered = super::tool_title::asks_the_reader(name) && !output.is_empty();
+                if !chat::readable::is_empty(input) && !answered {
                     rows.push(self.tool_code_surface(
                         item,
                         cached,

@@ -123,6 +123,22 @@ struct Offer {
     value: String,
 }
 
+/// Whether `message` only counts the questions, as Antigravity's "The agent
+/// has a question." and "The agent has 2 questions." do: each field carries
+/// its own question, so the count tells the reader nothing.
+pub(super) fn counts_questions(message: &str) -> bool {
+    let Some(count) = message
+        .strip_prefix("The agent has ")
+        .and_then(|rest| rest.strip_suffix('.'))
+    else {
+        return false;
+    };
+    count == "a question"
+        || count.strip_suffix(" questions").is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
 /// Reads `schema` as a form, and the fields the reader is shown for it.
 pub(super) fn form(schema: &Value) -> Result<(Form, Vec<Field>), String> {
     let object = schema.as_object().ok_or("the form is not an object")?;
@@ -715,6 +731,21 @@ mod tests {
         Answer {
             field: field.into(),
             values: values.iter().map(|value| (*value).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn only_antigravity_s_count_of_its_questions_goes_unsaid() {
+        for message in ["The agent has a question.", "The agent has 2 questions."] {
+            assert!(counts_questions(message), "{message}");
+        }
+        for message in [
+            "The agent has questions.",
+            "The agent has 2 questions about the deploy.",
+            "Choose where the build goes.",
+            "",
+        ] {
+            assert!(!counts_questions(message), "{message}");
         }
     }
 
