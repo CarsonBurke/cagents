@@ -551,6 +551,12 @@ pub(crate) fn fade_below_header(renderer: &mut Renderer, area: Rectangle, color:
     fill_overflow_fade(renderer, area, Edge::Top, color);
 }
 
+/// Fades what lies under `area` into `color` towards its end: clear at its
+/// start, `color` at its end, where an opaque fill of `color` goes on.
+pub(crate) fn fade_into_end(renderer: &mut Renderer, area: Rectangle, color: Color) {
+    fill_overflow_fade(renderer, area, Edge::Right, color);
+}
+
 /// Fades what reaches the top and the bottom of `area` into `color`: opaque
 /// at each edge and clear `top` and `bottom` inside it. A depth of zero
 /// draws nothing at that edge. Draw it within a layer clipped to `area`.

@@ -3267,27 +3267,88 @@ fn a_channels_tooltip_and_name_list_every_member() {
     assert!(names.iter().any(|name| name.contains(members)), "{names:?}");
 }
 
-/// The delete button a hover lays over a channel row's end covers only the
-/// slot the row keeps for it, never the title or the mark's badge.
+/// A channel's title runs to the row's end at rest: the row keeps no room
+/// for an indicator it does not have, nor for the delete control a hover
+/// lays over its end. That control covers the title's end, and nothing
+/// before it, such as the mark's badge.
 #[test]
-fn a_channel_rows_delete_button_covers_only_its_status_slot() {
+fn a_channel_title_reaches_the_row_end_under_its_delete() {
     for (channel, _) in badged_channels() {
         for width in (120..=360).step_by(2) {
             let width = width as f32;
+            let content_end = width - ROW_GUTTER;
+            let resting = channel_row_layout(&channel, width, false);
+            assert!(
+                (resting.title.x + resting.title.width - content_end).abs() < 0.5,
+                "{:?} at {width}px: {:?} stops short of {content_end}",
+                channel.title,
+                resting.title
+            );
             let row = channel_row_layout(&channel, width, true);
-            for bounds in row
-                .badge()
-                .map(|(_, bounds)| bounds)
-                .iter()
-                .chain([&row.title])
-            {
+            assert!(
+                row.delete.x < row.title.x + row.title.width,
+                "{:?} at {width}px: the delete {:?} is beside the title {:?}, not over it",
+                channel.title,
+                row.delete,
+                row.title
+            );
+            if let Some((_, badge)) = row.badge() {
                 assert!(
-                    bounds.x + bounds.width <= row.delete.x,
-                    "{:?} at {width}px: {bounds:?} runs under {:?}",
+                    badge.x + badge.width <= row.delete.x - QUICK_DELETE_LEAD,
+                    "{:?} at {width}px: the badge {badge:?} runs under {:?}",
                     channel.title,
                     row.delete
                 );
             }
+        }
+    }
+}
+
+/// An indicator ends a channel's title where it starts, a gutter before
+/// it, and the title takes the rest: whether the row is working or has
+/// unread news changes only how far the title reaches, never where the
+/// title or the indicator starts.
+#[test]
+fn an_indicator_ends_a_channel_title_without_moving_it() {
+    let title = "Investigate why switching channels stalls with many agents open";
+    let idle = SidebarChannel::new(
+        ChannelId::new(),
+        title.into(),
+        false,
+        None,
+        false,
+        1,
+        true,
+        1,
+    );
+    let working = SidebarChannel::new(
+        ChannelId::new(),
+        title.into(),
+        false,
+        Some(crate::agent::ActivityState::Working),
+        false,
+        1,
+        true,
+        1,
+    );
+    let mut unread = idle.clone();
+    unread.attention.unread = 3;
+    for width in [180.0, 260.0, 360.0] {
+        let resting = channel_row_layout(&idle, width, false).title;
+        for (case, channel) in [("working", &working), ("unread", &unread)] {
+            let row = channel_row_layout(channel, width, false);
+            assert_eq!(
+                (row.title.x, row.title.y),
+                (resting.x, resting.y),
+                "{case} at {width}px"
+            );
+            let indicator_start = width - ROW_GUTTER - ROW_STATUS_WIDTH;
+            assert!(
+                (row.title.x + row.title.width - (indicator_start - ROW_GUTTER)).abs() < 0.5,
+                "{case} at {width}px: the title {:?} ends a gutter before the indicator \
+                 at {indicator_start}",
+                row.title
+            );
         }
     }
 }
@@ -4000,7 +4061,21 @@ fn navigation_rows(
         .first()
         .is_some_and(|slot| (slot.width - ROW_ICON_WIDTH).abs() < 0.5)
     {
-        rows.push((layout.bounds(), slots));
+        // A child row's label and indicator share one `row_end` in the
+        // label's slot: read them out as the label slot and the indicator
+        // slot after it, then whatever follows.
+        let mut grid = Vec::with_capacity(slots.len() + 1);
+        for (index, child) in layout.children().enumerate() {
+            let end = (index == 1)
+                .then(|| child.children().next())
+                .flatten()
+                .filter(|end| end.children().count() == 3);
+            match end {
+                Some(end) => grid.extend(end.children().take(2).map(|part| part.bounds())),
+                None => grid.push(child.bounds()),
+            }
+        }
+        rows.push((layout.bounds(), grid));
         return;
     }
     for child in layout.children() {
@@ -4481,8 +4556,12 @@ fn a_paneless_worktree_says_so_to_assistive_technology() {
     assert!(!worktree_accessible_name(&row, with_panes).contains("no open panes"));
 }
 
+/// A row with no indicator keeps no room for one, so its label reaches the
+/// row's end. An indicator ends the label sooner but moves nothing: the
+/// label starts where it did, and every one-column indicator ends the
+/// label at the same place.
 #[test]
-fn row_indicators_share_one_reserved_slot() {
+fn row_indicators_end_the_label_without_moving_it() {
     let renderer = headless_renderer();
     let channel = |activity, unread, chats| {
         SidebarChannel::new(
@@ -4530,12 +4609,19 @@ fn row_indicators_share_one_reserved_slot() {
         ("a chat count", channel(None, false, 4)),
     ] {
         let slot = label_slot(&row);
+        assert_eq!(slot.x, plain.x, "{state} moved the label");
         assert_eq!(
-            (slot.x, slot.width),
-            (plain.x, plain.width),
-            "{state} reflowed the label",
+            slot.width,
+            plain.width - ROW_STATUS_WIDTH - ROW_GUTTER,
+            "{state} ends the label a gutter before its column",
         );
     }
+    let content_end = design::NAVIGATION_DEFAULT_WIDTH - ROW_GUTTER;
+    assert_eq!(
+        plain.x + plain.width,
+        content_end,
+        "an idle row's label runs to its end"
+    );
 }
 
 /// Unread news is one accent count badge. A more urgent state keeps its mark
@@ -4719,9 +4805,11 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
         // whose figures sit inside its 5 px inset. A font drawing the status
         // as wide as its bound must still be covered, so the fill reaches
         // the bound back from that end, not just the figures drawn here.
+        // The fill fades in over the title before it is opaque.
+        let opaque = fill.x + QUICK_DELETE_LEAD;
         let status_end = badge.x + badge.width + 5.0 + ATTENTION_COUNT_GAP + ROW_STATUS_WIDTH;
         assert!(
-            status_end - bound >= fill.x - 0.5,
+            status_end - bound >= opaque - 0.5,
             "at {width}px a status {bound}px wide ending at {status_end} peeks past the \
              delete fill {fill:?}"
         );
@@ -8665,8 +8753,15 @@ fn in_progress_rows_say_where_they_are() {
         label.contains(count.center()) && count.x + count.width <= status.x,
         "the count follows the label, as the Worktrees header's does: {count:?} in {label:?}"
     );
+    // The header has no indicator while unfolded and keeps no room for
+    // one; its rows' spinners end where every row's indicator does.
     for (_, slots) in &grid[1..] {
-        assert_eq!(slots[2].x, status.x, "one indicator column");
+        assert_eq!(
+            slots[2].x + slots[2].width,
+            status.x + status.width,
+            "one indicator column"
+        );
+        assert_eq!(slots[2].width, ROW_STATUS_WIDTH);
     }
     assert!(draws_work_spinner(&section()));
 

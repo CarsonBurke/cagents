@@ -1,16 +1,16 @@
-//! A control that takes the place of quieter content while the pointer is
-//! over the row around it, or while the control has keyboard focus.
+//! Whether the pointer is over a row, for actions that show over the row's
+//! end only then, or while one of them has keyboard focus.
 //!
 //! A list row's trailing marks, such as its checks glyph and number, give
-//! way to an action, such as opening the row in a browser, the way a mail
+//! way to actions, such as opening the row in a browser, the way a mail
 //! list swaps a message's date for its actions. The row is wrapped in a
-//! [`region`] and its trailing slot holds a [`reveal`] sharing that region,
-//! so hovering anywhere on the row reveals the action, not only hovering
-//! the trailing slot itself.
+//! [`region`], and its [`row_end`](super::row_end) shares that region, so
+//! hovering anywhere on the row reveals the actions, not only hovering the
+//! row's end itself.
 //!
-//! The action stays in the focus order, just after its row, and in the
-//! accessibility tree while it is hidden, so the keyboard reaches it the
-//! same way the pointer does and focusing it reveals it.
+//! The actions stay in the focus order, just after their row, and in the
+//! accessibility tree while they are hidden, so the keyboard reaches them
+//! the same way the pointer does and focusing one reveals them.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -18,11 +18,11 @@ use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
     widget::{self, Operation, Tree, operation, tree},
 };
-use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, mouse, window};
+use cosmic::iced::{Event, Length, Rectangle, Size, Vector, mouse};
 use cosmic::{Element, Renderer, Theme};
 
 /// Whether the pointer is over a row, shared by the row's [`region`] and
-/// the [`reveal`] inside it. The region writes it before its content sees
+/// the [`row_end`](super::row_end) inside it. The region writes it before its content sees
 /// each event and each draw, so the reveal reads it in the same pass.
 #[derive(Clone, Default)]
 pub struct Region(Rc<Cell<bool>>);
@@ -31,30 +31,21 @@ impl Region {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Whether the pointer was over the region at its last event or draw.
+    pub(super) fn hovered(&self) -> bool {
+        self.0.get()
+    }
 }
 
-/// `content`, whose bounds reveal the [`reveal`]s built with `region`.
+/// `content`, whose bounds reveal the actions of the [`row_end`](super::row_end)s
+/// built with `region`.
 pub fn region<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     region: &Region,
 ) -> Element<'a, Message> {
     Element::new(HoverRegion {
         content: content.into(),
-        hovered: region.clone(),
-    })
-}
-
-/// `idle` until the pointer is over `region` or `active` holds focus, then
-/// `active` in its place. Both are laid out, so the slot keeps one size and
-/// the row never reflows as the pointer crosses it; each is aligned to the
-/// slot's end.
-pub fn reveal<'a, Message: 'a>(
-    idle: impl Into<Element<'a, Message>>,
-    active: impl Into<Element<'a, Message>>,
-    region: &Region,
-) -> Element<'a, Message> {
-    Element::new(Reveal {
-        children: [idle.into(), active.into()],
         hovered: region.clone(),
     })
 }
@@ -334,225 +325,6 @@ impl Operation for Split<'_, '_> {
     }
 }
 
-struct Reveal<'a, Message> {
-    /// The idle content, then the action that replaces it.
-    children: [Element<'a, Message>; 2],
-    hovered: Region,
-}
-
-#[derive(Default)]
-struct RevealState {
-    /// Whether the action holds keyboard focus, read on each redraw.
-    focused: bool,
-    /// Whether the action showed at the last event, which decides whether
-    /// its overlay, such as its tooltip, may show.
-    revealed: bool,
-}
-
-const IDLE: usize = 0;
-const ACTIVE: usize = 1;
-
-impl<Message> Reveal<'_, Message> {
-    fn revealed(&self, tree: &Tree) -> bool {
-        self.hovered.0.get() || tree.state.downcast_ref::<RevealState>().focused
-    }
-}
-
-impl<Message> Widget<Message, Theme, Renderer> for Reveal<'_, Message> {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<RevealState>()
-    }
-
-    fn state(&self) -> tree::State {
-        tree::State::new(RevealState::default())
-    }
-
-    fn children(&self) -> Vec<Tree> {
-        self.children.iter().map(Tree::new).collect()
-    }
-
-    fn diff(&mut self, tree: &mut Tree) {
-        tree.diff_children(&mut self.children);
-    }
-
-    fn size(&self) -> Size<Length> {
-        Size::new(Length::Shrink, Length::Shrink)
-    }
-
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        let loose = limits.loose();
-        let nodes: Vec<layout::Node> = self
-            .children
-            .iter_mut()
-            .zip(&mut tree.children)
-            .map(|(child, tree)| child.as_widget_mut().layout(tree, renderer, &loose))
-            .collect();
-        let natural = nodes.iter().fold(Size::ZERO, |size, node| {
-            Size::new(
-                size.width.max(node.size().width),
-                size.height.max(node.size().height),
-            )
-        });
-        let size = limits.resolve(Length::Shrink, Length::Shrink, natural);
-        let nodes = nodes
-            .into_iter()
-            .map(|node| {
-                let offset = Point::new(
-                    (size.width - node.size().width).max(0.0),
-                    ((size.height - node.size().height) / 2.0).max(0.0),
-                );
-                node.move_to(offset)
-            })
-            .collect();
-        layout::Node::with_children(size, nodes)
-    }
-
-    fn operate(
-        &mut self,
-        tree: &mut Tree,
-        layout: Layout<'_>,
-        renderer: &Renderer,
-        operation: &mut dyn Operation,
-    ) {
-        // Only the action can take focus or be found by an operation; the
-        // idle content is what it covers.
-        self.children[ACTIVE].as_widget_mut().operate(
-            &mut tree.children[ACTIVE],
-            nth(layout, ACTIVE),
-            renderer,
-            operation,
-        );
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        viewport: &Rectangle,
-    ) {
-        if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
-            let mut count = operation::focusable::count();
-            self.children[ACTIVE].as_widget_mut().operate(
-                &mut tree.children[ACTIVE],
-                nth(layout, ACTIVE),
-                renderer,
-                &mut operation::black_box(&mut count),
-            );
-            tree.state.downcast_mut::<RevealState>().focused = match count.finish() {
-                operation::Outcome::Some(count) => count.focused.is_some(),
-                _ => false,
-            };
-        }
-        let revealed = self.revealed(tree);
-        tree.state.downcast_mut::<RevealState>().revealed = revealed;
-        // Hidden, the action answers the keyboard, which reaches it only
-        // through focus, but not the pointer, which presses the row beneath.
-        let pointer = matches!(event, Event::Mouse(_) | Event::Touch(_));
-        let cursor = if revealed || !pointer {
-            cursor
-        } else {
-            mouse::Cursor::Unavailable
-        };
-        self.children[ACTIVE].as_widget_mut().update(
-            &mut tree.children[ACTIVE],
-            event,
-            nth(layout, ACTIVE),
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
-    }
-
-    fn mouse_interaction(
-        &self,
-        tree: &Tree,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-        renderer: &Renderer,
-    ) -> mouse::Interaction {
-        if !self.revealed(tree) {
-            return mouse::Interaction::None;
-        }
-        self.children[ACTIVE].as_widget().mouse_interaction(
-            &tree.children[ACTIVE],
-            nth(layout, ACTIVE),
-            cursor,
-            viewport,
-            renderer,
-        )
-    }
-
-    fn draw(
-        &self,
-        tree: &Tree,
-        renderer: &mut Renderer,
-        theme: &Theme,
-        style: &renderer::Style,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        viewport: &Rectangle,
-    ) {
-        let shown = if self.revealed(tree) { ACTIVE } else { IDLE };
-        self.children[shown].as_widget().draw(
-            &tree.children[shown],
-            renderer,
-            theme,
-            style,
-            nth(layout, shown),
-            cursor,
-            viewport,
-        );
-    }
-
-    fn overlay<'b>(
-        &'b mut self,
-        tree: &'b mut Tree,
-        layout: Layout<'b>,
-        renderer: &Renderer,
-        viewport: &Rectangle,
-        translation: Vector,
-    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        if !tree.state.downcast_ref::<RevealState>().revealed {
-            return None;
-        }
-        let [_, active] = &mut self.children;
-        active.as_widget_mut().overlay(
-            &mut tree.children[ACTIVE],
-            nth(layout, ACTIVE),
-            renderer,
-            viewport,
-            translation,
-        )
-    }
-
-    fn a11y_nodes(
-        &self,
-        layout: Layout<'_>,
-        tree: &Tree,
-        cursor: mouse::Cursor,
-    ) -> iced_accessibility::A11yTree {
-        // The row's own name already says what the idle marks show.
-        self.children[ACTIVE].as_widget().a11y_nodes(
-            nth(layout, ACTIVE),
-            &tree.children[ACTIVE],
-            cursor,
-        )
-    }
-}
-
 fn child(layout: Layout<'_>) -> Layout<'_> {
     nth(layout, 0)
 }
@@ -568,35 +340,8 @@ fn nth(layout: Layout<'_>, index: usize) -> Layout<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cosmic::iced::Point;
     use cosmic::widget;
-
-    fn laid_out(mut element: Element<'_, ()>) -> (Tree, layout::Node) {
-        let renderer = super::super::accessibility_probe::headless_renderer();
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(200.0, 40.0)),
-        );
-        (tree, node)
-    }
-
-    #[test]
-    fn the_slot_fits_both_and_ends_each_at_its_edge() {
-        let region = Region::new();
-        let (_, node) = laid_out(reveal(
-            widget::Space::new().width(48).height(16),
-            widget::Space::new().width(24).height(24),
-            &region,
-        ));
-        assert_eq!(node.size(), Size::new(48.0, 24.0));
-        let [idle, active] = node.children() else {
-            panic!("two children");
-        };
-        assert_eq!(idle.bounds().x + idle.bounds().width, 48.0);
-        assert_eq!(active.bounds().x + active.bounds().width, 48.0);
-        assert_eq!(idle.bounds().y, 4.0);
-    }
 
     /// The bounds of each focusable widget, in focus order.
     struct Focusables(Vec<Rectangle>);
@@ -622,20 +367,20 @@ mod tests {
         let action =
             cosmic::widget::button::custom(cosmic::widget::Space::new().width(24).height(24))
                 .on_press(());
-        let row = cosmic::widget::button::custom(
-            cosmic::widget::row::with_children(vec![
-                cosmic::widget::Space::new()
-                    .width(Length::Fill)
-                    .height(24)
-                    .into(),
-                reveal(
-                    cosmic::widget::Space::new().width(48).height(16),
-                    action,
-                    &shared,
-                ),
-            ])
-            .width(Length::Fill),
-        )
+        let row = cosmic::widget::button::custom(Element::from(
+            super::super::row_end(
+                cosmic::widget::Space::new().width(Length::Fill).height(24),
+                Some(cosmic::widget::Space::new().width(48).height(16).into()),
+            )
+            .actions(
+                action,
+                &shared,
+                super::super::RowFill {
+                    ground: |_| cosmic::iced::Color::BLACK,
+                    selected: false,
+                },
+            ),
+        ))
         .width(Length::Fill)
         .on_press(());
         let mut content = region::<()>(row, &shared);
