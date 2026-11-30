@@ -270,12 +270,12 @@ wrap_life_span_handler! {
         fn on_before_popup(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             _popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
-            _user_gesture: ::std::os::raw::c_int,
+            user_gesture: ::std::os::raw::c_int,
             _popup_features: Option<&PopupFeatures>,
             _window_info: Option<&mut WindowInfo>,
             _client: Option<&mut Option<Client>>,
@@ -284,11 +284,19 @@ wrap_life_span_handler! {
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             let url = text(target_url).filter(|url| !url.is_empty());
-            // An agent's page opens no window it couldn't navigate to.
+            // An agent's page opens no window it couldn't navigate to. A
+            // popup opens a whole page, of the opener's origin if a blob.
+            let opener = frame.map(|frame| CefString::from(&frame.url()).to_string());
             let refused = self.pane.1
-                && !url.as_deref().is_none_or(|url| agent::navigation_allowed(url, true));
+                && !url
+                    .as_deref()
+                    .is_none_or(|url| agent::navigation_allowed(url, true, opener.as_deref()));
             if refused {
                 eprintln!("cagents-browser: refused a popup from an agent's page");
+                if user_gesture != 0 {
+                    let scheme = wire::scheme(url.as_deref().unwrap_or_default());
+                    host::send(Event::Refused { pane: self.pane.0, scheme, popup: true }, Vec::new());
+                }
             } else {
                 host::send(Event::Popup { pane: self.pane.0, url }, Vec::new());
             }
@@ -371,30 +379,31 @@ wrap_request_handler! {
     impl RequestHandler {
         // Every navigation of every frame passes here before it starts: the
         // address bar's, a link's, a script's, and each redirect. An
-        // agent's page goes nowhere but the web.
+        // agent's page goes nowhere but the web. The person hears of a
+        // refusal only when a press or key of theirs led to it; the host
+        // says so for the address bar's, which CEF counts as no gesture. A
+        // page's own attempts, and redirects, are refused unannounced, so
+        // a page can't repeat them at the person.
         fn on_before_browse(
             &self,
             _browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             request: Option<&mut cef::Request>,
-            _user_gesture: ::std::os::raw::c_int,
-            _is_redirect: ::std::os::raw::c_int,
+            user_gesture: ::std::os::raw::c_int,
+            is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
             if !self.pane.1 {
                 return 0;
             }
-            let main = frame.is_none_or(|frame| frame.is_main() == 1);
+            let main = frame.as_ref().is_none_or(|frame| frame.is_main() == 1);
+            let current = frame.map(|frame| CefString::from(&frame.url()).to_string());
             let url = request.map(|request| CefString::from(&request.url()).to_string()).unwrap_or_default();
-            if agent::navigation_allowed(&url, main) {
+            if agent::navigation_allowed(&url, main, current.as_deref()) {
                 return 0;
             }
-            if main {
-                let scheme = url.split_once(':').map_or("that", |(scheme, _)| scheme);
+            if user_gesture != 0 && is_redirect == 0 {
                 host::send(
-                    Event::Failed {
-                        pane: Some(self.pane.0),
-                        message: format!("An agent's page opens only web pages, not {scheme}: addresses"),
-                    },
+                    Event::Refused { pane: self.pane.0, scheme: wire::scheme(&url), popup: false },
                     Vec::new(),
                 );
             }

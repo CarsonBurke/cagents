@@ -4,8 +4,8 @@
 //! the person's, so an agent starts signed out and its cookies, storage and
 //! service workers stay apart from the person's and from other agents'. The UI
 //! names the profile in [`crate::protocol::Request::Open`]; the host keeps one
-//! request context per profile for its life and refuses navigation in it to
-//! anything but web pages.
+//! request context per profile until a while after the UI releases it (see
+//! [`Releases`]), and refuses navigation in it to anything but web pages.
 
 use serde::{Deserialize, Serialize};
 
@@ -49,23 +49,102 @@ impl From<Profile> for String {
     }
 }
 
-/// Whether a frame in an agent's pane may navigate to `url`: http, https and
-/// `data:` pages and exactly `about:blank`, as
+/// Whether a frame in an agent's pane, showing `current`, may navigate to
+/// `url`: http, https and `data:` pages and exactly `about:blank`, as
 /// `cagents::browser_agent::refused_url` allows the address an agent opens,
 /// which this crate can't depend on. Change the two together. A local file,
-/// the browser's own pages, DevTools, a page's source, `javascript:` and
-/// `blob:` URLs would reach beyond the web an agent drives.
+/// the browser's own pages, DevTools, a page's source and `javascript:` URLs
+/// would reach beyond the web an agent drives.
 ///
 /// A subframe may also load `about:srcdoc`, the document of an inline frame
-/// its page wrote, which never leaves that page.
-pub fn navigation_allowed(url: &str, main_frame: bool) -> bool {
+/// its page wrote, which never leaves that page, and a `blob:` URL a web
+/// origin made: web apps show PDFs, previews and editors that way. A blob
+/// holds only what a page of its origin wrote, and Chromium lets only that
+/// origin's pages open one. A whole page may open a blob only of the origin
+/// it shows already, as a viewer opening its own download does; that
+/// reaches nothing the page couldn't, where a blob another origin made
+/// would be a way to show its content under the agent's pane unannounced.
+pub fn navigation_allowed(url: &str, main_frame: bool, current: Option<&str>) -> bool {
     let Some((scheme, rest)) = url.split_once(':') else {
         return false;
     };
     match scheme.to_ascii_lowercase().as_str() {
         "http" | "https" | "data" => true,
         "about" => rest == "blank" || (!main_frame && rest == "srcdoc"),
+        "blob" => match web_origin(rest) {
+            Some(_) if !main_frame => true,
+            Some(origin) => current.and_then(web_origin) == Some(origin),
+            None => false,
+        },
         _ => false,
+    }
+}
+
+/// The origin of http(s) URL `url`, as `scheme://host:port` in lower case
+/// without its credentials; `None` for any other URL, or one with no host.
+fn web_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    (!host.is_empty()).then(|| format!("{scheme}://{}", host.to_ascii_lowercase()))
+}
+
+/// The host's releases of agent profiles: when a released profile's request
+/// context may go. The UI releases a profile once it holds no pane in it;
+/// the context stays [`Releases::GRACE_MS`] longer, so a crashed page that is
+/// retried, or an agent that closes its page and opens the next, keeps its
+/// sign-ins.
+#[derive(Debug, Default)]
+pub struct Releases {
+    /// Each released profile, by the generation of its latest release.
+    pending: std::collections::HashMap<Profile, u64>,
+    last: u64,
+}
+
+/// What to do when a release's grace ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Due {
+    /// Let the profile's context go.
+    Forget,
+    /// A pane still runs in it: wait another grace, under the same release.
+    Again,
+    /// A pane opened in it since, or a later release has its own timer.
+    Stale,
+}
+
+impl Releases {
+    /// How long a released profile's context outlives its last pane.
+    pub const GRACE_MS: i64 = 5 * 60 * 1000;
+
+    /// The UI released `profile`; answers the generation its timer carries.
+    pub fn release(&mut self, profile: &Profile) -> u64 {
+        self.last += 1;
+        self.pending.insert(profile.clone(), self.last);
+        self.last
+    }
+
+    /// A pane opened in `profile`, which keeps it.
+    pub fn reopened(&mut self, profile: &Profile) {
+        self.pending.remove(profile);
+    }
+
+    /// The grace of `profile`'s release at `generation` ended, while a pane
+    /// does or doesn't still run in it.
+    pub fn due(&mut self, profile: &Profile, generation: u64, in_use: bool) -> Due {
+        if self.pending.get(profile) != Some(&generation) {
+            Due::Stale
+        } else if in_use {
+            Due::Again
+        } else {
+            self.pending.remove(profile);
+            Due::Forget
+        }
     }
 }
 
@@ -88,6 +167,7 @@ mod tests {
 
     #[test]
     fn agent_frames_navigate_only_to_the_web() {
+        let page = Some("https://example.com/viewer");
         for allowed in [
             "https://example.com/",
             "http://localhost:3000/a?b#c",
@@ -95,11 +175,11 @@ mod tests {
             "about:blank",
             "data:text/html,hi",
         ] {
-            assert!(navigation_allowed(allowed, true), "{allowed}");
-            assert!(navigation_allowed(allowed, false), "{allowed}");
+            assert!(navigation_allowed(allowed, true, page), "{allowed}");
+            assert!(navigation_allowed(allowed, false, page), "{allowed}");
         }
-        assert!(navigation_allowed("about:srcdoc", false));
-        assert!(!navigation_allowed("about:srcdoc", true));
+        assert!(navigation_allowed("about:srcdoc", false, page));
+        assert!(!navigation_allowed("about:srcdoc", true, page));
         for refused in [
             "file:///etc/passwd",
             "chrome://settings/",
@@ -109,13 +189,82 @@ mod tests {
             "about:settings",
             "about:blank#top",
             "javascript:alert(1)",
-            "blob:https://example.com/0b8f3a52",
+            "blob:null/0b8f3a52",
+            "blob:file:///0b8f3a52",
+            "blob:chrome://settings/0b8f3a52",
+            "blob:0b8f3a52",
             "filesystem:https://example.com/temporary/a",
             "",
             "example.com",
         ] {
-            assert!(!navigation_allowed(refused, true), "{refused}");
-            assert!(!navigation_allowed(refused, false), "{refused}");
+            assert!(!navigation_allowed(refused, true, page), "{refused}");
+            assert!(!navigation_allowed(refused, false, page), "{refused}");
         }
+    }
+
+    #[test]
+    fn blobs_open_in_frames_and_whole_pages_only_of_their_own_origin() {
+        let blob = "blob:https://example.com/0b8f3a52";
+        // Any web origin's in a subframe.
+        assert!(navigation_allowed(blob, false, None));
+        assert!(navigation_allowed(
+            "blob:https://cdn.example.net:8443/0b8f3a52",
+            false,
+            Some("https://example.com/")
+        ));
+        // A whole page only its own origin's.
+        assert!(navigation_allowed(
+            blob,
+            true,
+            Some("https://example.com/a?b")
+        ));
+        assert!(navigation_allowed(
+            blob,
+            true,
+            Some("https://user:pass@EXAMPLE.com/")
+        ));
+        for other in [
+            None,
+            Some("https://example.org/"),
+            Some("http://example.com/"),
+            Some("https://example.com:8443/"),
+            Some("https://sub.example.com/"),
+            Some("about:blank"),
+            Some("data:text/html,hi"),
+        ] {
+            assert!(!navigation_allowed(blob, true, other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_released_profile_goes_only_once_its_latest_grace_ends_unused() {
+        let profile = Profile::new("a").unwrap();
+        let other = Profile::new("b").unwrap();
+        let mut releases = Releases::default();
+
+        // Unused at the end of its grace: it goes, once.
+        let first = releases.release(&profile);
+        assert_eq!(releases.due(&profile, first, false), Due::Forget);
+        assert_eq!(releases.due(&profile, first, false), Due::Stale);
+
+        // A pane opened in it since keeps it.
+        let reopened = releases.release(&profile);
+        releases.reopened(&profile);
+        assert_eq!(releases.due(&profile, reopened, false), Due::Stale);
+
+        // Released again: only the latest release's timer counts.
+        let earlier = releases.release(&profile);
+        let later = releases.release(&profile);
+        assert_eq!(releases.due(&profile, earlier, false), Due::Stale);
+
+        // A pane still running in it waits another grace, then it goes.
+        assert_eq!(releases.due(&profile, later, true), Due::Again);
+        assert_eq!(releases.due(&profile, later, false), Due::Forget);
+
+        // Profiles keep their own releases.
+        let a = releases.release(&profile);
+        let b = releases.release(&other);
+        assert_eq!(releases.due(&other, b, false), Due::Forget);
+        assert_eq!(releases.due(&profile, a, false), Due::Forget);
     }
 }

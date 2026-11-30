@@ -16,7 +16,7 @@ use std::{
 };
 
 use cagents_browser::{
-    agent::Profile,
+    agent::{Due, Profile, Releases, navigation_allowed},
     frames::{Frames, POOL_BUFFERS},
     keys::{self, KeyKind},
     protocol::{self as wire, Event, MouseButton, PaneId, Pointer, Request},
@@ -184,16 +184,14 @@ struct Host {
     blitter: Option<Result<vk::Blitter, String>>,
     panes: HashMap<PaneId, Pane>,
     /// Each agent profile's request context, created with its first pane and
-    /// kept until a while after the UI releases the profile, so the
-    /// lineage's later panes, and its panes woken from hibernation or
-    /// retried after a crash, share its cookies and storage.
-    /// See [`crate::profiles`].
+    /// kept until [`Releases::GRACE_MS`] after the UI releases the profile,
+    /// so the lineage's later panes, and a pane retried after a crash, share
+    /// its cookies and storage. A hibernated pane holds no browser, so the
+    /// UI releases its profile once no other pane runs in it, and a pane
+    /// woken after the grace starts signed out. See [`crate::profiles`].
     contexts: HashMap<Profile, RequestContext>,
-    /// Profiles the UI released, by the generation of the release that lets
-    /// them go once [`RELEASE_GRACE_MS`] passes without a pane opening in
-    /// them.
-    releasing: HashMap<Profile, u64>,
-    last_release: u64,
+    /// The profiles the UI released, which go once their grace ends.
+    releases: Releases,
     /// The last id given a paste the UI answers.
     last_request: u64,
     /// The UI closed its end: close every browser, then quit the loop.
@@ -273,7 +271,7 @@ pub fn stop() {
         host.blitter = None;
         // CEF must not outlive a context reference into its shutdown.
         host.contexts.clear();
-        host.releasing.clear();
+        host.releases = Releases::default();
     });
 }
 
@@ -348,6 +346,27 @@ pub fn handle(request: Option<Request>) {
         } => open(pane, url, size, scale, hidden, focused, profile),
         Request::Navigate { pane, url } => {
             let frame = browser(pane).and_then(|browser| browser.main_frame());
+            // The address bar's navigation is no gesture CEF sees, so its
+            // refusal is said here, where the person asked for it.
+            let agents = with_host(|host| {
+                host.panes
+                    .get(&pane)
+                    .is_some_and(|pane| pane.profile.is_some())
+            });
+            let current = frame
+                .as_ref()
+                .map(|frame| CefString::from(&frame.url()).to_string());
+            if agents && !navigation_allowed(&url, true, current.as_deref()) {
+                send(
+                    Event::Refused {
+                        pane,
+                        scheme: wire::scheme(&url),
+                        popup: false,
+                    },
+                    Vec::new(),
+                );
+                return;
+            }
             match frame {
                 Some(frame) => frame.load_url(Some(&CefString::from(url.as_str()))),
                 None => with_host(|host| {
@@ -817,49 +836,46 @@ fn input_method(pane: PaneId, ime: wire::Ime) {
     }
 }
 
-/// How long a released profile's context outlives its last pane. A page
-/// that crashed and is retried, or an agent that closes its page and opens
-/// the next, finds its sign-ins still there.
-const RELEASE_GRACE_MS: i64 = 5 * 60 * 1000;
-
 /// The UI holds no pane in agent profile `profile` any more: its context
-/// goes after [`RELEASE_GRACE_MS`], unless a pane opens in it first.
+/// goes after [`Releases::GRACE_MS`], unless a pane opens in it first.
 fn release_profile(profile: &Profile) {
-    let generation = with_host(|host| {
-        host.last_release += 1;
-        host.releasing.insert(profile.clone(), host.last_release);
-        host.last_release
-    });
+    let generation = with_host(|host| host.releases.release(profile));
+    forget_later(profile, generation);
+}
+
+fn forget_later(profile: &Profile, generation: u64) {
     let mut task = client::forget_task(profile.clone(), generation);
-    post_delayed_task(ThreadId::UI, Some(&mut task), RELEASE_GRACE_MS);
+    post_delayed_task(ThreadId::UI, Some(&mut task), Releases::GRACE_MS);
 }
 
 /// Lets agent profile `profile`'s request context go, if the release at
-/// `generation` is still the latest and no pane opened in it since, nor
-/// still runs in it rather than closing. A closing browser keeps its own
-/// reference until CEF destroys it, and the context's memory goes with the
-/// last.
+/// `generation` is still the latest and no pane opened in it since. One
+/// that still runs a pane, rather than closing it, waits another grace: the
+/// UI releases a profile only once it holds no pane there, so that pane is
+/// on its way out. A closing browser keeps its own reference until CEF
+/// destroys it, and the context's memory goes with the last.
 pub fn forget_profile(profile: &Profile, generation: u64) {
-    with_host(|host| {
-        if host.releasing.get(profile) != Some(&generation) {
-            return;
-        }
-        host.releasing.remove(profile);
+    let due = with_host(|host| {
         let in_use = host
             .panes
             .values()
             .any(|pane| !pane.closing && pane.profile.as_ref() == Some(profile));
-        if !in_use {
+        let due = host.releases.due(profile, generation, in_use);
+        if due == Due::Forget {
             host.contexts.remove(profile);
         }
+        due
     });
+    if due == Due::Again {
+        forget_later(profile, generation);
+    }
 }
 
 /// The request context for an agent profile, created the first time a pane
 /// opens in it.
 fn context(profile: &Profile) -> Option<RequestContext> {
     // A pane in it again: it stays.
-    with_host(|host| host.releasing.remove(profile));
+    with_host(|host| host.releases.reopened(profile));
     if let Some(context) = with_host(|host| host.contexts.get(profile).cloned()) {
         return Some(context);
     }
@@ -934,7 +950,7 @@ fn open(
     };
     // An agent's page may open nothing but web pages, from the first.
     let url = match &profile {
-        Some(_) if !cagents_browser::agent::navigation_allowed(&url, true) => "about:blank".into(),
+        Some(_) if !navigation_allowed(&url, true, None) => "about:blank".into(),
         _ => url,
     };
     let window = WindowInfo {

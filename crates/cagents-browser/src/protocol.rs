@@ -275,11 +275,12 @@ pub enum Request {
     Close {
         pane: PaneId,
     },
-    /// The UI holds no pane in agent profile `profile` any more, not even
-    /// a hibernated one. Unless a pane opens in it within a few minutes,
-    /// the host lets its request context go, and with it the profile's
-    /// cookies and storage; a pane opened in it after that starts signed
-    /// out.
+    /// The UI runs no browser in agent profile `profile` any more. A
+    /// hibernated pane runs none either, so this follows its hibernation
+    /// when it was the profile's last. Unless a pane opens in it within a
+    /// few minutes, the host lets its request context go, and with it the
+    /// profile's cookies and storage; a pane opened or woken in it after
+    /// that starts signed out.
     ReleaseProfile {
         profile: crate::agent::Profile,
     },
@@ -413,6 +414,17 @@ pub enum Event {
         pane: PaneId,
         url: Option<String>,
     },
+    /// The person asked an agent's pane to go to, or open a window at, an
+    /// address of `scheme` that it may not: by the address bar, or a press
+    /// or key in the page. A page's own attempts are refused unannounced,
+    /// so a page can't repeat them at the person.
+    Refused {
+        pane: PaneId,
+        /// As [`scheme`] gives it; empty when the address has none.
+        scheme: String,
+        /// It would have opened a window.
+        popup: bool,
+    },
     /// The pane can't go on: its page's process ended, or its frames can't
     /// be shown. `reason` is for the person using the app.
     Terminated {
@@ -431,6 +443,28 @@ pub enum Event {
         pane: Option<PaneId>,
         message: String,
     },
+}
+
+/// The longest scheme [`Event::Refused`] carries.
+const MAX_SCHEME: usize = 32;
+
+/// The scheme of address `url`, in lower case, for the person to read:
+/// empty unless it is one a URL may have, letters first, then letters,
+/// digits, `+`, `-` and `.`.
+pub fn scheme(url: &str) -> String {
+    let Some((scheme, _)) = url.split_once(':') else {
+        return String::new();
+    };
+    let valid = scheme.len() <= MAX_SCHEME
+        && scheme.starts_with(|first: char| first.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if valid {
+        scheme.to_ascii_lowercase()
+    } else {
+        String::new()
+    }
 }
 
 /// Cuts `text` to at most `max` bytes, on a character boundary, ending it
@@ -518,6 +552,7 @@ impl Event {
                 entries, current, ..
             } => bound_history(entries, current),
             Self::ClipboardWrite { text, .. } if text.len() > MAX_INLINE_TEXT => text.clear(),
+            Self::Refused { scheme: text, .. } => clip(text, MAX_SCHEME),
             _ => {}
         }
         self
@@ -534,6 +569,7 @@ impl Event {
             | Self::Loading { pane, .. }
             | Self::History { pane, .. }
             | Self::Popup { pane, .. }
+            | Self::Refused { pane, .. }
             | Self::Cursor { pane, .. }
             | Self::TextInput { pane, .. }
             | Self::ClipboardWrite { pane, .. }
@@ -602,6 +638,31 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_names_only_a_scheme() {
+        assert_eq!(scheme("FILE:///etc/passwd"), "file");
+        assert_eq!(scheme("view-source:https://a/"), "view-source");
+        assert_eq!(scheme("chrome-extension://x/"), "chrome-extension");
+        for unnamed in [
+            "example.com",
+            "",
+            "1a:b",
+            "a b:c",
+            "<b>:x",
+            &format!("{}:x", "a".repeat(40)),
+        ] {
+            assert_eq!(scheme(unnamed), "", "{unnamed}");
+        }
+        let refused = Event::Refused {
+            pane: PaneId(4),
+            scheme: "file".into(),
+            popup: true,
+        };
+        let json = serde_json::to_string(&refused).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&json).unwrap(), refused);
+        assert_eq!(refused.pane(), Some(PaneId(4)));
+    }
+
+    #[test]
     fn every_bounded_event_fits_one_message() {
         let huge = format!("data:text/plain,{}", "\\\"".repeat(1024 * 1024));
         let events = [
@@ -620,6 +681,11 @@ mod tests {
             Event::Failed {
                 pane: None,
                 message: huge.clone(),
+            },
+            Event::Refused {
+                pane: PaneId(1),
+                scheme: huge.clone(),
+                popup: false,
             },
             Event::History {
                 pane: PaneId(1),

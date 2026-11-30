@@ -177,8 +177,12 @@ pub enum Reply {
 /// opaque origin and no file access, and is where a driver's new window
 /// starts. A local file, the browser's own pages, DevTools or a page's source
 /// would reach beyond the web an agent drives.
-/// The window's navigation hook applies the same rule to every navigation,
-/// including redirects, scripts and popups.
+/// The integrated browser applies the same rule to every navigation in an
+/// agent's pane, including redirects, scripts and popups
+/// (`cagents_browser::agent::navigation_allowed`; change the two together),
+/// with one exception an opening address has no use for: a page may show a
+/// `blob:` URL of a web origin in a frame, or of its own origin in place of
+/// itself.
 pub fn refused_url(url: &Url) -> Option<String> {
     match url.scheme() {
         "http" | "https" | "data" => None,

@@ -6,9 +6,11 @@
 //! name the same non-empty `cache_path`; each empty one is a profile of its
 //! own. That was checked on CEF 158 by setting a cookie in one agent's pane
 //! and loading the same site in another agent's and in the person's: neither
-//! sent it. The host keeps each lineage's context for its life, so the
-//! lineage's later panes share its sign-ins, and a restarted host starts
-//! every agent signed out.
+//! sent it. The host keeps each lineage's context while a pane runs in it
+//! and for a grace after the UI releases it (see
+//! [`cagents_browser::agent::Releases`]), so the lineage's later panes share
+//! its sign-ins; a pane opened after that, and every pane of a restarted
+//! host, starts signed out.
 
 use cagents_browser::agent::Profile;
 use cef::*;
