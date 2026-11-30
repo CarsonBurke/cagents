@@ -1,6 +1,7 @@
 //! The chat pane's modules that render without the application, under the
 //! paths they have in its `chat_ui`.
 
+pub mod artifacts;
 pub mod attachment_draft;
 pub mod attachment_tile;
 pub mod draft_choice;

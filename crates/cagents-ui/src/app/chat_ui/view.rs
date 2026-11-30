@@ -9168,8 +9168,11 @@ pub(super) fn request_view<'a>(
     }
     for (label, uri) in artifacts::links(request) {
         rows.push(crate::interaction::tooltip(
-            widget::button::link(format!("Open artifact: {label}"))
-                .on_press(action(Action::OpenDocument(target, uri.clone()))),
+            widget::button::link(format!(
+                "Open artifact: {}",
+                Runtime::short_description(&label, 80)
+            ))
+            .on_press(action(Action::OpenDocument(target, uri.clone()))),
             uri,
         ));
     }
