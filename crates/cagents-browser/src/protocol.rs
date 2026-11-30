@@ -276,9 +276,10 @@ pub enum Request {
         pane: PaneId,
     },
     /// The UI holds no pane in agent profile `profile` any more, not even
-    /// a hibernated one: the host lets its request context go, and with it
-    /// the profile's cookies and storage. A pane the UI opens in it later
-    /// starts signed out.
+    /// a hibernated one. Unless a pane opens in it within a few minutes,
+    /// the host lets its request context go, and with it the profile's
+    /// cookies and storage; a pane opened in it after that starts signed
+    /// out.
     ReleaseProfile {
         profile: crate::agent::Profile,
     },

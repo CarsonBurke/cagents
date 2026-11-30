@@ -184,10 +184,16 @@ struct Host {
     blitter: Option<Result<vk::Blitter, String>>,
     panes: HashMap<PaneId, Pane>,
     /// Each agent profile's request context, created with its first pane and
-    /// kept until the UI releases the profile, so the lineage's later panes,
-    /// and its panes woken from hibernation, share its cookies and storage.
+    /// kept until a while after the UI releases the profile, so the
+    /// lineage's later panes, and its panes woken from hibernation or
+    /// retried after a crash, share its cookies and storage.
     /// See [`crate::profiles`].
     contexts: HashMap<Profile, RequestContext>,
+    /// Profiles the UI released, by the generation of the release that lets
+    /// them go once [`RELEASE_GRACE_MS`] passes without a pane opening in
+    /// them.
+    releasing: HashMap<Profile, u64>,
+    last_release: u64,
     /// The last id given a paste the UI answers.
     last_request: u64,
     /// The UI closed its end: close every browser, then quit the loop.
@@ -267,6 +273,7 @@ pub fn stop() {
         host.blitter = None;
         // CEF must not outlive a context reference into its shutdown.
         host.contexts.clear();
+        host.releasing.clear();
     });
 }
 
@@ -810,13 +817,34 @@ fn input_method(pane: PaneId, ime: wire::Ime) {
     }
 }
 
-/// Lets agent profile `profile`'s request context go, unless a pane still
-/// open, rather than closing, runs in it: the UI released the profile and
-/// then opened a pane in it again before this arrived. A closing browser
-/// keeps its own reference until CEF destroys it, and the context's memory
-/// goes with the last.
+/// How long a released profile's context outlives its last pane. A page
+/// that crashed and is retried, or an agent that closes its page and opens
+/// the next, finds its sign-ins still there.
+const RELEASE_GRACE_MS: i64 = 5 * 60 * 1000;
+
+/// The UI holds no pane in agent profile `profile` any more: its context
+/// goes after [`RELEASE_GRACE_MS`], unless a pane opens in it first.
 fn release_profile(profile: &Profile) {
+    let generation = with_host(|host| {
+        host.last_release += 1;
+        host.releasing.insert(profile.clone(), host.last_release);
+        host.last_release
+    });
+    let mut task = client::forget_task(profile.clone(), generation);
+    post_delayed_task(ThreadId::UI, Some(&mut task), RELEASE_GRACE_MS);
+}
+
+/// Lets agent profile `profile`'s request context go, if the release at
+/// `generation` is still the latest and no pane opened in it since, nor
+/// still runs in it rather than closing. A closing browser keeps its own
+/// reference until CEF destroys it, and the context's memory goes with the
+/// last.
+pub fn forget_profile(profile: &Profile, generation: u64) {
     with_host(|host| {
+        if host.releasing.get(profile) != Some(&generation) {
+            return;
+        }
+        host.releasing.remove(profile);
         let in_use = host
             .panes
             .values()
@@ -830,6 +858,8 @@ fn release_profile(profile: &Profile) {
 /// The request context for an agent profile, created the first time a pane
 /// opens in it.
 fn context(profile: &Profile) -> Option<RequestContext> {
+    // A pane in it again: it stays.
+    with_host(|host| host.releasing.remove(profile));
     if let Some(context) = with_host(|host| host.contexts.get(profile).cloned()) {
         return Some(context);
     }

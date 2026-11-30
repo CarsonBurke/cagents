@@ -68,6 +68,8 @@ struct HostTask {
     quit: bool,
     /// Releases a pane's keys held for a paste, at the hold's generation.
     release: Option<(PaneId, u64)>,
+    /// Lets an agent profile's context go, at the release's generation.
+    forget: Option<(agent::Profile, u64)>,
 }
 
 wrap_task! {
@@ -81,6 +83,8 @@ wrap_task! {
                 quit_message_loop();
             } else if let Some((pane, generation)) = self.task.release {
                 host::release_held(pane, Some(generation));
+            } else if let Some((profile, generation)) = &self.task.forget {
+                host::forget_profile(profile, *generation);
             } else {
                 host::handle(self.task.request.clone());
             }
@@ -94,6 +98,7 @@ pub fn task(request: Option<Request>) -> Task {
         request,
         quit: false,
         release: None,
+        forget: None,
     })
 }
 
@@ -103,6 +108,18 @@ pub fn release_task(pane: PaneId, generation: u64) -> Task {
         request: None,
         quit: false,
         release: Some((pane, generation)),
+        forget: None,
+    })
+}
+
+/// Lets agent profile `profile`'s context go, unless a pane opened in it
+/// since the release at `generation`.
+pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: None,
+        forget: Some((profile, generation)),
     })
 }
 
@@ -112,6 +129,7 @@ pub fn quit_task() -> Task {
         request: None,
         quit: true,
         release: None,
+        forget: None,
     })
 }
 
