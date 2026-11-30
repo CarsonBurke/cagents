@@ -270,9 +270,10 @@ impl Mode {
         }
     }
 
-    /// The modes an omitted mode pins for each of the provider's tiers, from
+    /// The mode an omitted mode carries each of the provider's tiers to, from
     /// strictest: the strictest of each tier that still asks a person rather
-    /// than denying, so not `dontAsk`.
+    /// than denying, so not `dontAsk`, and for [`Tier::Full`] the mode where
+    /// nothing asks, as Codex's `yolo` is `never/danger-full-access`.
     fn strictest(provider: Provider) -> Vec<Mode> {
         use Approval::*;
         use Sandbox::*;
@@ -281,13 +282,14 @@ impl Mode {
                 Self::Claude(Claude::Plan),
                 Self::Claude(Claude::Default),
                 Self::Claude(Claude::AcceptEdits),
+                Self::Claude(Claude::Auto),
                 Self::Claude(Claude::BypassPermissions),
             ],
             Provider::Codex => vec![
                 Self::Codex(Untrusted, ReadOnly),
                 Self::Codex(Untrusted, WorkspaceWrite),
                 Self::Codex(OnRequest, WorkspaceWrite),
-                Self::Codex(OnRequest, DangerFullAccess),
+                Self::Codex(Never, DangerFullAccess),
             ],
             Provider::Omp => vec![Self::Omp(Omp::AlwaysAsk), Self::Omp(Omp::Yolo)],
             // Only the modes the agent has, the strictest of each tier.
@@ -310,6 +312,12 @@ impl Mode {
             }
         }
     }
+}
+
+/// Whether an agent started in `provider`'s `mode` asks a person before going
+/// beyond it, when cagents can rank the mode.
+pub fn asks(provider: Provider, mode: &str) -> Option<bool> {
+    Mode::parse(provider, mode).map(Mode::asks)
 }
 
 /// The most a spawning agent session may give the agents it starts.
@@ -448,8 +456,9 @@ impl Ceiling {
     /// The mode a child of `provider` launches in when this session asks for
     /// `requested`: the request itself when it is within this ceiling, and
     /// otherwise a refusal. An omitted mode is pinned: a child of the same
-    /// provider inherits this session's mode, and any other gets the strictest
-    /// mode of its provider within this session's tier, short of one where
+    /// provider inherits this session's mode, and any other gets its
+    /// provider's mode for this session's tier, or the nearest stricter one
+    /// it has, so that a session where nothing asks starts children where
     /// nothing asks. A Codex request without a sandbox takes this session's
     /// sandbox when it is a Codex session too, and that pinned mode's
     /// otherwise.
@@ -479,11 +488,7 @@ impl Ceiling {
             }
             _ => Mode::parse(provider, requested).ok_or_else(unrankable)?,
         };
-        let allowed = match own {
-            Some(own) => mode.within(own),
-            None => mode.tier() <= self.tier(),
-        };
-        if !allowed {
+        if !self.admits(provider, mode) {
             let child = if Some(provider) == self.provider {
                 String::new()
             } else {
@@ -537,19 +542,24 @@ impl Ceiling {
         }
     }
 
-    /// The strictest mode of `provider` within this session's tier. An
-    /// omitted mode never becomes one where nothing asks except by
-    /// inheritance, so the pin stops at [`Tier::AutoEdit`].
+    /// Whether a child of `provider` in `mode` gets no more than this
+    /// session: exactly within its own mode for the same provider, and
+    /// otherwise within its tier.
+    fn admits(&self, provider: Provider, mode: Mode) -> bool {
+        match self.mode.filter(|_| self.provider == Some(provider)) {
+            Some(own) => mode.within(own),
+            None => mode.tier() <= self.tier(),
+        }
+    }
+
+    /// `provider`'s mode, as [`Mode::strictest`] names one for each tier, for
+    /// the highest tier this session admits, so that the pin is always within
+    /// the ceiling.
     fn pin(&self, provider: Provider) -> Result<Mode, String> {
-        let tier = self.tier().min(Tier::AutoEdit);
-        let modes = Mode::strictest(provider);
-        modes
-            .iter()
+        Mode::strictest(provider)
+            .into_iter()
             .rev()
-            .map(|mode| mode.tier())
-            .find(|candidate| *candidate <= tier)
-            .and_then(|best| modes.iter().find(|mode| mode.tier() == best))
-            .copied()
+            .find(|mode| self.admits(provider, *mode))
             .ok_or_else(|| {
                 format!(
                     "{}, and {} has no mode that strict, so it can't start one.",
@@ -1113,8 +1123,11 @@ mod tests {
             ("plan", "untrusted/read-only"),
             ("default", "untrusted/workspace-write"),
             ("acceptEdits", "on-request/workspace-write"),
-            // Only an inherited or explicit mode is one where nothing asks.
-            ("bypassPermissions", "on-request/workspace-write"),
+            // Codex has nothing between leaving its sandbox unasked and
+            // nothing asking, so `auto` keeps the sandbox.
+            ("auto", "on-request/workspace-write"),
+            // Where nothing asks, nothing asks of the child either.
+            ("bypassPermissions", "never/danger-full-access"),
         ] {
             assert_eq!(
                 claude(mode).child(Provider::Codex, None).as_deref(),
@@ -1149,7 +1162,7 @@ mod tests {
         for (mode, pinned) in [
             ("readOnly", "plan"),
             ("workspaceWrite", "acceptEdits"),
-            ("yolo", "acceptEdits"),
+            ("yolo", "bypassPermissions"),
         ] {
             assert_eq!(
                 codex(mode).child(Provider::Claude, None).as_deref(),
@@ -1172,6 +1185,243 @@ mod tests {
             claude("plan").child(Provider::Omp, None),
             Err("This agent runs in plan mode, and Oh My Pi has no mode that strict, so it can't start one.".into())
         );
+    }
+
+    /// An omitted mode carries the lead's tier to every other provider: the
+    /// child gets its provider's mode for that tier, or the nearest stricter
+    /// one it has.
+    #[test]
+    fn an_omitted_mode_carries_the_lead_s_tier_to_each_provider() {
+        let none = "";
+        // Lead, then its Claude, Codex, Antigravity, Muse and Oh My Pi child;
+        // an empty one is a provider with no mode that strict.
+        for ((provider, mode), [claude, codex, antigravity, muse, omp]) in [
+            (
+                (Provider::Claude, "plan"),
+                ["plan", "untrusted/read-only", "plan", none, none],
+            ),
+            (
+                (Provider::Claude, "default"),
+                [
+                    "default",
+                    "untrusted/workspace-write",
+                    "default",
+                    "manual",
+                    "always-ask",
+                ],
+            ),
+            (
+                (Provider::Claude, "acceptEdits"),
+                [
+                    "acceptEdits",
+                    "on-request/workspace-write",
+                    "acceptEdits",
+                    "manual",
+                    "always-ask",
+                ],
+            ),
+            (
+                (Provider::Claude, "auto"),
+                [
+                    "auto",
+                    "on-request/workspace-write",
+                    "auto",
+                    "auto",
+                    "always-ask",
+                ],
+            ),
+            (
+                (Provider::Claude, "bypassPermissions"),
+                [
+                    "bypassPermissions",
+                    "never/danger-full-access",
+                    "auto",
+                    "bypassPermissions",
+                    "yolo",
+                ],
+            ),
+            (
+                (Provider::Codex, "readOnly"),
+                ["plan", "on-request/read-only", "plan", none, none],
+            ),
+            (
+                (Provider::Codex, "workspaceWrite"),
+                [
+                    "acceptEdits",
+                    "on-request/workspace-write",
+                    "acceptEdits",
+                    "manual",
+                    "always-ask",
+                ],
+            ),
+            (
+                (Provider::Codex, "yolo"),
+                [
+                    "bypassPermissions",
+                    "never/danger-full-access",
+                    "auto",
+                    "bypassPermissions",
+                    "yolo",
+                ],
+            ),
+            (
+                (Provider::Antigravity, "auto"),
+                [
+                    "auto",
+                    "on-request/workspace-write",
+                    "auto",
+                    "auto",
+                    "always-ask",
+                ],
+            ),
+            (
+                (Provider::Muse, "bypassPermissions"),
+                [
+                    "bypassPermissions",
+                    "never/danger-full-access",
+                    "auto",
+                    "bypassPermissions",
+                    "yolo",
+                ],
+            ),
+            (
+                (Provider::Omp, "yolo"),
+                [
+                    "bypassPermissions",
+                    "never/danger-full-access",
+                    "auto",
+                    "bypassPermissions",
+                    "yolo",
+                ],
+            ),
+            (
+                (Provider::Omp, "always-ask"),
+                [
+                    "default",
+                    "untrusted/workspace-write",
+                    "default",
+                    "manual",
+                    "always-ask",
+                ],
+            ),
+        ] {
+            let lead = Ceiling::confirmed(provider, Some(mode));
+            for (child, expected) in [
+                (Provider::Claude, claude),
+                (Provider::Codex, codex),
+                (Provider::Antigravity, antigravity),
+                (Provider::Muse, muse),
+                (Provider::Omp, omp),
+            ] {
+                assert_eq!(
+                    lead.child(child, None).ok().as_deref(),
+                    (!expected.is_empty()).then_some(expected),
+                    "{provider:?} {mode} starting {child:?}"
+                );
+            }
+        }
+        // Antigravity's bypass switch is not a mode a child is given, so its
+        // own child gets its loosest mode.
+        let switch = Ceiling {
+            provider: Some(Provider::Antigravity),
+            mode: Some(Mode::Acp(Claude::BypassPermissions, BYPASS)),
+            reported: None,
+        };
+        assert_eq!(
+            switch.child(Provider::Antigravity, None).as_deref(),
+            Ok("auto")
+        );
+        assert_eq!(
+            switch.child(Provider::Codex, None).as_deref(),
+            Ok("never/danger-full-access")
+        );
+        // A Codex request without a sandbox takes the carried mode's.
+        assert_eq!(
+            Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"))
+                .child(Provider::Codex, Some("on-request"))
+                .as_deref(),
+            Ok("on-request/danger-full-access")
+        );
+    }
+
+    /// Whatever the lead and the child's provider, an omitted mode is the
+    /// highest the child's provider has within the lead's tier, and the
+    /// lead could have asked for it.
+    #[test]
+    fn an_omitted_mode_never_exceeds_the_lead() {
+        use Approval::*;
+        use Sandbox::*;
+        let mut leads = vec![
+            Ceiling::unknown(),
+            // Antigravity's bypass switch, and a mode cagents can't rank.
+            Ceiling {
+                provider: Some(Provider::Antigravity),
+                mode: Some(Mode::Acp(Claude::BypassPermissions, BYPASS)),
+                reported: None,
+            },
+            Ceiling::confirmed(Provider::Omp, Some("write")),
+        ];
+        // Every Codex approval and sandbox pair.
+        for approval in [Untrusted, OnRequest, OnFailure, Never] {
+            for sandbox in [ReadOnly, WorkspaceWrite, DangerFullAccess] {
+                leads.push(Ceiling {
+                    provider: Some(Provider::Codex),
+                    mode: Some(Mode::Codex(approval, sandbox)),
+                    reported: None,
+                });
+            }
+        }
+        for provider in Provider::ALL {
+            leads.push(Ceiling {
+                provider: Some(provider),
+                mode: None,
+                reported: None,
+            });
+            let named = provider
+                .permission_modes()
+                .iter()
+                .chain(provider.permission_mode_aliases())
+                .filter_map(|mode| Mode::parse(provider, mode));
+            for mode in Mode::strictest(provider).into_iter().chain(named) {
+                leads.push(Ceiling {
+                    provider: Some(provider),
+                    mode: Some(mode),
+                    reported: None,
+                });
+            }
+        }
+        for lead in &leads {
+            for provider in Provider::ALL {
+                let Ok(omitted) = lead.child(provider, None) else {
+                    // Only when the provider has nothing that strict.
+                    assert!(
+                        Mode::strictest(provider)
+                            .iter()
+                            .all(|mode| mode.tier() > lead.tier()),
+                        "{lead:?} starting {provider:?}"
+                    );
+                    continue;
+                };
+                let mode = Mode::parse(provider, &omitted).expect("a pinned mode parses");
+                assert!(mode.tier() <= lead.tier(), "{lead:?} starting {provider:?}");
+                if let Some(own) = lead.mode.filter(|_| lead.provider == Some(provider)) {
+                    assert!(mode.within(own), "{lead:?} starting {provider:?}");
+                }
+                assert_eq!(
+                    lead.child(provider, Some(&omitted)).as_deref(),
+                    Ok(omitted.as_str()),
+                    "{lead:?} asking for {provider:?} {omitted}"
+                );
+                if lead.provider != Some(provider) {
+                    let highest = Mode::strictest(provider)
+                        .iter()
+                        .map(|mode| mode.tier())
+                        .filter(|tier| *tier <= lead.tier())
+                        .max();
+                    assert_eq!(Some(mode.tier()), highest, "{lead:?} starting {provider:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1241,10 +1491,8 @@ mod tests {
             lead.child(Provider::Codex, None).as_deref(),
             Ok("on-request/workspace-write")
         );
-        assert_eq!(
-            lead.child(Provider::Claude, None).as_deref(),
-            Ok("acceptEdits")
-        );
+        assert_eq!(lead.child(Provider::Claude, None).as_deref(), Ok("auto"));
+        assert_eq!(lead.child(Provider::Muse, None).as_deref(), Ok("auto"));
         // Nothing where nothing asks, and accept-edits can't start auto.
         assert_eq!(
             lead.child(Provider::Codex, Some("never/danger-full-access")),
