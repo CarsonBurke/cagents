@@ -10,8 +10,10 @@ cookies the request carried. That shows whose browser profile a page ran in.
 A page at /set gives its browser a cookie; every page shows the cookies it
 was sent and the state of the permissions a site may be granted, links to
 /check, and has a link and a button that open /popup in a new window, and a
-form for autofill and saved passwords to fill. It serves nothing but these
-invented pages.
+form for autofill and saved passwords to fill. A page at /pane/N fills the
+pane with its number on a colour of its own and links, in a new window, to
+/pane/N+1, so a chain of panes shows at a glance which page each pane draws.
+It serves nothing but these invented pages.
 """
 
 import html
@@ -23,11 +25,31 @@ directory = pathlib.Path(sys.argv[1])
 log = directory / "requests.log"
 
 
+# Light enough for dark text, and far apart, so neighbouring panes differ.
+COLOURS = ["#f6c2c2", "#c2e8c6", "#c4d4f6", "#f6e3b4", "#e0c8f2", "#bfe6ea"]
+
+
+def numbered_pane(number):
+    colour = COLOURS[(number - 1) % len(COLOURS)]
+    return f"""<!doctype html>
+<html><head><title>Pane {number}</title></head>
+<body style="font: 28px sans-serif; margin: 0; padding: 24px; min-height: 100vh;
+box-sizing: border-box; background: {colour}; border: 6px solid #333">
+<p style="font-size: 96px; margin: 0">Pane {number}</p>
+<p><a href="/pane/{number + 1}" target="_blank">Open pane {number + 1}</a></p>
+</body></html>
+"""
+
+
 class Pages(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         cookie = self.headers.get("Cookie", "")
         with log.open("a") as requests:
             requests.write(f"{self.path} cookie={cookie!r}\n")
+        number = self.path.removeprefix("/pane/")
+        if number != self.path and number.isdigit() and 0 < int(number) < 1000:
+            self.respond(numbered_pane(int(number)).encode())
+            return
         path = html.escape(self.path)
         body = f"""<!doctype html>
 <html><head><title>{path}</title></head>
@@ -54,6 +76,9 @@ Promise.all(["geolocation", "notifications", "camera", "microphone", "clipboard-
 </script>
 </body></html>
 """.encode()
+        self.respond(body)
+
+    def respond(self, body):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         if self.path.startswith("/set"):

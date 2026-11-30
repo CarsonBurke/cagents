@@ -12,7 +12,7 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
     os::fd::{AsFd, AsRawFd, OwnedFd},
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
 };
 
 use cagents_browser::protocol::{self as wire, PaneId};
@@ -35,7 +35,7 @@ use wayland_protocols::wp::{
 
 use super::super::{
     SurfacePlacement,
-    fallback::{SharedWayland, placement_delta},
+    fallback::{SharedWayland, SubsurfacePosition, placement_delta},
 };
 
 /// Names one buffer of one pane's pool.
@@ -206,11 +206,13 @@ impl Presenter {
         Ok(())
     }
 
-    /// Creates a pane's child surface of the window `shared` belongs to.
+    /// Creates a pane's child surface of the window `shared` belongs to, at
+    /// the place `position` keeps.
     pub(super) fn surface(
         &self,
         shared: SharedWayland,
         placement: SurfacePlacement,
+        position: Arc<SubsurfacePosition>,
     ) -> Result<PaneSurface, String> {
         if shared.display != self.display {
             return Err("CEF browser panes must all be on one display".into());
@@ -244,12 +246,14 @@ impl Presenter {
             waiting: None,
             content: (1, 1),
             placement,
+            position,
             latched_position: None,
             latched_destination: None,
             latched_source: None,
             visible: true,
             _shared: shared,
         };
+        pane.position.attach(pane.subsurface.clone());
         pane.surface.commit();
         Ok(pane)
     }
@@ -336,6 +340,8 @@ pub(super) struct PaneSurface {
     /// source rectangle must stay inside.
     content: (u32, u32),
     placement: SurfacePlacement,
+    /// Sent from the UI thread: see `SubsurfacePosition`.
+    position: Arc<SubsurfacePosition>,
     latched_position: Option<(i32, i32)>,
     latched_destination: Option<(i32, i32)>,
     latched_source: Option<(u32, u32, u32, u32)>,
@@ -514,8 +520,9 @@ impl PaneSurface {
         }
     }
 
-    /// Sends what changed of the placement, against the painted part of the
-    /// buffer attached last. Returns whether the surface needs a commit.
+    /// Sends what changed of the viewport, against the painted part of the
+    /// buffer attached last. Returns whether the surface needs a commit: for
+    /// that, or for a move the UI thread sent.
     fn apply_placement(&mut self) -> bool {
         let delta = placement_delta(
             self.placement,
@@ -524,9 +531,8 @@ impl PaneSurface {
             self.latched_destination,
             self.latched_source,
         );
-        if let Some((x, y)) = delta.position {
-            self.subsurface.set_position(x, y);
-            self.latched_position = Some((x, y));
+        if delta.position.is_some() {
+            self.latched_position = delta.position;
         }
         if let Some((width, height)) = delta.destination {
             self.viewport.set_destination(width, height);
@@ -541,7 +547,7 @@ impl PaneSurface {
             );
             self.latched_source = Some(source);
         }
-        delta.destination.is_some() || delta.source.is_some()
+        delta.position.is_some() || delta.destination.is_some() || delta.source.is_some()
     }
 }
 
@@ -556,6 +562,7 @@ impl Drop for PaneSurface {
                 buffer.destroy();
             }
         }
+        self.position.detach();
         self.viewport.destroy();
         self.subsurface.destroy();
         self.surface.destroy();

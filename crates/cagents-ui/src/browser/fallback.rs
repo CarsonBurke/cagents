@@ -48,7 +48,8 @@ enum FactoryHost {
 /// committing the parent, and destroy the native child only after Servo's
 /// rendering context is dropped.
 pub trait WaylandSubsurfaceLease: HasDisplayHandle + HasWindowHandle {
-    /// Positions the child and clips the region of Servo's buffer it presents.
+    /// Sizes the child, clips the region of Servo's buffer it presents and
+    /// commits a move the UI thread sent through `SubsurfacePosition`.
     fn set_geometry(&self, placement: SurfacePlacement) -> Result<(), BrowserError>;
 
     fn set_visible(&self, visible: bool) -> Result<(), BrowserError>;
@@ -79,10 +80,12 @@ pub trait WaylandSubsurfaceLease: HasDisplayHandle + HasWindowHandle {
 pub trait WaylandSubsurfaceFactory: Send + Sync + 'static {
     /// Engines may register only after this factory has a prepared host.
     fn availability(&self) -> CapabilityProbe;
+    /// `position` is where the UI places the child, which the lease attaches.
     fn create(
         &self,
         viewport: PhysicalViewport,
         scale_factor: f32,
+        position: Arc<SubsurfacePosition>,
     ) -> Result<Box<dyn WaylandSubsurfaceLease>, BrowserError>;
 
     /// The prepared parent, for an engine that presents its own buffers on
@@ -293,11 +296,13 @@ impl WaylandSubsurfaceFactory for RawWaylandSubsurfaceFactory {
         &self,
         viewport: PhysicalViewport,
         scale_factor: f32,
+        position: Arc<SubsurfacePosition>,
     ) -> Result<Box<dyn WaylandSubsurfaceLease>, BrowserError> {
         Ok(Box::new(WaylandLease::create(
             self.host()?,
             viewport,
             scale_factor,
+            position,
         )?))
     }
 
@@ -586,8 +591,11 @@ struct WaylandLease {
     /// rectangle leaves the attached buffer, and the buffer only reaches a new
     /// size once Servo has actually presented at it.
     attached: Cell<(u32, u32)>,
-    /// Protocol state already sent, so a pan that only moves the card does not
-    /// re-send an unchanged source rectangle or destination every frame.
+    /// Sent from the UI thread: see `SubsurfacePosition`.
+    position: Arc<SubsurfacePosition>,
+    /// Protocol state already sent or committed, so a pan that only moves the
+    /// card does not re-send an unchanged source rectangle or destination
+    /// every frame.
     latched_position: Cell<Option<(i32, i32)>>,
     latched_destination: Cell<Option<(i32, i32)>>,
     latched_source: Cell<Option<(u32, u32, u32, u32)>>,
@@ -598,6 +606,7 @@ impl WaylandLease {
         host: Arc<WaylandHost>,
         viewport_size: PhysicalViewport,
         scale_factor: f32,
+        position: Arc<SubsurfacePosition>,
     ) -> Result<Self, BrowserError> {
         let queue = host
             .dispatch
@@ -656,10 +665,9 @@ impl WaylandLease {
         // pixel-synchronised with iced: it has its own paint cadence, so its
         // buffer and viewport state apply on its own commit.
         //
-        // Tradeoff: wl_subsurface.set_position is parent state in either mode,
-        // so a card that moves lags the parent by a frame during a window
-        // resize. That is acceptable because a card only moves as a result of
-        // an iced relayout, which is itself followed by an iced parent commit.
+        // wl_subsurface.set_position is parent state in either mode, so the
+        // UI thread sends it, before the parent commit that applies it, and
+        // a move commits this child too: see `SubsurfacePosition`.
         subsurface.set_desync();
 
         // A unit buffer scale plus a viewport destination preserves the exact
@@ -675,21 +683,22 @@ impl WaylandLease {
             visible: Cell::new(true),
             placement: Cell::new(SurfacePlacement::unclipped(viewport_size, scale_factor)),
             attached: Cell::new((viewport_size.width, viewport_size.height)),
+            position,
             latched_position: Cell::new(None),
             latched_destination: Cell::new(None),
             latched_source: Cell::new(None),
         };
+        lease.position.attach(lease.subsurface.clone());
         lease.apply_placement(lease.attached.get());
         lease.surface.commit();
         lease.host.flush()?;
         Ok(lease)
     }
 
-    /// Sends the protocol state implied by the current placement against a
+    /// Sends the viewport state implied by the current placement against a
     /// buffer of size `buffer`, skipping requests whose value has not changed.
-    /// Returns whether any double-buffered child state changed and therefore
-    /// needs a commit on this surface; `set_position` is parent state and never
-    /// counts.
+    /// Returns whether any of it changed, or the UI thread moved the child,
+    /// and so this surface needs a commit.
     fn apply_placement(&self, buffer: (u32, u32)) -> bool {
         let delta = placement_delta(
             self.placement.get(),
@@ -698,9 +707,8 @@ impl WaylandLease {
             self.latched_destination.get(),
             self.latched_source.get(),
         );
-        if let Some((x, y)) = delta.position {
-            self.subsurface.set_position(x, y);
-            self.latched_position.set(Some((x, y)));
+        if let Some(position) = delta.position {
+            self.latched_position.set(Some(position));
         }
         if let Some((width, height)) = delta.destination {
             self.viewport.set_destination(width, height);
@@ -715,13 +723,122 @@ impl WaylandLease {
             );
             self.latched_source.set(Some(source));
         }
-        delta.destination.is_some() || delta.source.is_some()
+        delta.position.is_some() || delta.destination.is_some() || delta.source.is_some()
     }
 }
 
-/// The protocol requests a placement still needs, given what was already sent.
+/// Where a pane's child surface sits in its parent window.
+///
+/// The protocol makes `wl_subsurface.set_position` the parent's state, even
+/// for a desynchronized child: the parent's next commit applies it. Smithay,
+/// and so niri and COSMIC, keeps it with the child's own state instead, which
+/// the child's next commit applies. A move must therefore reach both.
+///
+/// The UI thread commits the parent, after its widgets update, so it sends
+/// the position as the widget places the pane, and that frame's commit
+/// carries it. The engine, which owns the child's commits, then commits the
+/// child for a placement that moved it (see [`PlacementDelta::position`]); the
+/// placement reaches the engine after the position was sent, so that commit
+/// follows it. Before, the engine sent the position itself and committed the
+/// child only when its viewport changed: a pane that only moved kept its old
+/// place on Smithay until its page next painted, so a still page stayed over
+/// a neighbour's slot, and elsewhere a position sent after the window's last
+/// commit waited for another (#5680).
+///
+/// The engine attaches the child once it exists, before committing it, and
+/// detaches it before destroying it; until then the position is kept, and
+/// sent on attaching.
+pub struct SubsurfacePosition<S = wl_subsurface::WlSubsurface> {
+    state: Mutex<PositionState<S>>,
+}
+
+struct PositionState<S> {
+    subsurface: Option<S>,
+    /// Where the widget last placed the pane.
+    requested: (i32, i32),
+    /// What the current child was last sent.
+    sent: Option<(i32, i32)>,
+}
+
+/// A child surface that can be moved within its parent.
+pub trait Positioned {
+    fn set_position(&self, x: i32, y: i32);
+}
+
+impl Positioned for wl_subsurface::WlSubsurface {
+    fn set_position(&self, x: i32, y: i32) {
+        wl_subsurface::WlSubsurface::set_position(self, x, y);
+    }
+}
+
+impl<S> std::fmt::Debug for SubsurfacePosition<S> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SubsurfacePosition")
+    }
+}
+
+impl<S> Default for SubsurfacePosition<S> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(PositionState {
+                subsurface: None,
+                requested: (0, 0),
+                sent: None,
+            }),
+        }
+    }
+}
+
+impl<S: Positioned> SubsurfacePosition<S> {
+    fn state(&self) -> std::sync::MutexGuard<'_, PositionState<S>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Places the child at `position`, in the parent's logical coordinates.
+    /// Called on the UI thread, before the frame whose commit applies it.
+    pub(crate) fn place(&self, position: (i32, i32)) {
+        let mut state = self.state();
+        state.requested = position;
+        state.send();
+    }
+
+    /// The engine created the pane's child: it goes where the pane was last
+    /// placed. The parent's next commit applies that, and the creation; the
+    /// engine's announcement that the pane is ready brings one.
+    pub(crate) fn attach(&self, subsurface: S) {
+        let mut state = self.state();
+        state.subsurface = Some(subsurface);
+        state.sent = None;
+        state.send();
+    }
+
+    /// The engine is about to destroy the child: nothing may be sent to it
+    /// from here on.
+    pub(crate) fn detach(&self) {
+        let mut state = self.state();
+        state.subsurface = None;
+        state.sent = None;
+    }
+}
+
+impl<S: Positioned> PositionState<S> {
+    fn send(&mut self) {
+        if let Some(subsurface) = &self.subsurface
+            && self.sent != Some(self.requested)
+        {
+            subsurface.set_position(self.requested.0, self.requested.1);
+            self.sent = Some(self.requested);
+        }
+    }
+}
+
+/// The requests a placement still needs, given what was already sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct PlacementDelta {
+    /// A position the child has not committed yet. The UI thread sends it;
+    /// the child commits it for compositors that apply it with the child.
     pub position: Option<(i32, i32)>,
     pub destination: Option<(i32, i32)>,
     pub source: Option<(u32, u32, u32, u32)>,
@@ -850,6 +967,7 @@ impl Drop for WaylandLease {
         // committed from a browser thread.
         self.surface.attach(None, 0, 0);
         self.surface.commit();
+        self.position.detach();
         self.viewport.destroy();
         self.subsurface.destroy();
         self.surface.destroy();
@@ -925,8 +1043,9 @@ impl FallbackSurface {
         factory: &Arc<dyn WaylandSubsurfaceFactory>,
         viewport: PhysicalViewport,
         scale_factor: f32,
+        position: Arc<SubsurfacePosition>,
     ) -> Result<Self, BrowserError> {
-        let lease = factory.create(viewport, scale_factor)?;
+        let lease = factory.create(viewport, scale_factor, position)?;
         let display = lease
             .display_handle()
             .map_err(|error| BrowserError::Wayland(error.to_string()))?;
@@ -1176,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pan_that_only_moves_the_card_sends_one_request() {
+    fn a_pan_that_only_moves_the_card_only_commits_the_move() {
         let placement = clipped(0, 0, 480, 600);
         let buffer = (480, 600);
         let latched = placement_delta(placement, buffer, None, None, None);
@@ -1188,16 +1307,79 @@ mod tests {
             logical_x: placement.logical_x + 7,
             ..placement
         };
-        let delta = placement_delta(
-            moved,
-            buffer,
-            latched.position,
-            latched.destination,
-            latched.source,
+        // The child still commits, for a compositor that applies the
+        // position with it, but no viewport request is sent again.
+        assert_eq!(
+            placement_delta(
+                moved,
+                buffer,
+                latched.position,
+                latched.destination,
+                latched.source
+            ),
+            PlacementDelta {
+                position: Some((17, 20)),
+                ..PlacementDelta::default()
+            }
         );
-        assert_eq!(delta.position, Some((17, 20)));
-        assert_eq!(delta.destination, None);
-        assert_eq!(delta.source, None);
+    }
+
+    /// Records the positions sent, as the parent's next commit would see them.
+    #[derive(Clone, Default)]
+    struct Child(Arc<Mutex<Vec<(i32, i32)>>>);
+
+    impl Positioned for Child {
+        fn set_position(&self, x: i32, y: i32) {
+            self.0.lock().unwrap().push((x, y));
+        }
+    }
+
+    impl Child {
+        fn sent(&self) -> Vec<(i32, i32)> {
+            std::mem::take(&mut self.0.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn a_placement_moves_the_child_at_once_on_the_placing_thread() {
+        let position = SubsurfacePosition::default();
+        let child = Child::default();
+        position.attach(child.clone());
+        assert_eq!(child.sent(), [(0, 0)]);
+        // The UI thread commits the parent after this returns, so the move
+        // must already be sent: nothing later may be left to carry it.
+        position.place((800, 44));
+        assert_eq!(child.sent(), [(800, 44)]);
+        // An unchanged placement sends nothing.
+        position.place((800, 44));
+        assert!(child.sent().is_empty());
+    }
+
+    #[test]
+    fn a_child_created_later_goes_where_the_pane_was_last_placed() {
+        let position = SubsurfacePosition::default();
+        position.place((10, 20));
+        position.place((830, 44));
+        let child = Child::default();
+        position.attach(child.clone());
+        assert_eq!(child.sent(), [(830, 44)]);
+    }
+
+    #[test]
+    fn a_detached_child_is_sent_nothing_and_its_replacement_is_placed_afresh() {
+        let position = SubsurfacePosition::default();
+        let first = Child::default();
+        position.attach(first.clone());
+        position.place((830, 44));
+        first.sent();
+        position.detach();
+        position.place((30, 44));
+        assert!(first.sent().is_empty());
+        // A pane restored from hibernation gets a new child, which the
+        // compositor places at its origin until told otherwise.
+        let second = Child::default();
+        position.attach(second.clone());
+        assert_eq!(second.sent(), [(30, 44)]);
     }
 
     #[test]

@@ -15,7 +15,8 @@ use url::Url;
 use super::{
     BrowserError, BrowserEvent, BrowserInput, BrowserMouseButton, BrowserRestoreState, ButtonState,
     DelegateRequest, DelegateRequestId, PhysicalViewport, SurfacePlacement, TouchState,
-    fallback::WaylandSubsurfaceFactory, runtime,
+    fallback::{SubsurfacePosition, WaylandSubsurfaceFactory},
+    runtime,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -80,6 +81,9 @@ pub(crate) struct CommandMailbox {
     /// Also called whenever the receiver becomes ready, for an engine that
     /// waits on file descriptors rather than on channels.
     waker: OnceLock<Waker>,
+    /// Where the card's child surface sits, which the UI thread sets itself
+    /// rather than queueing for the engine.
+    position: Arc<SubsurfacePosition>,
 }
 
 /// Wakes an engine's loop.
@@ -175,7 +179,13 @@ impl CommandMailbox {
             shutdown_requested: AtomicBool::new(false),
             engine_gone: AtomicBool::new(false),
             waker: OnceLock::new(),
+            position: Arc::default(),
         })
+    }
+
+    /// Where the card's child surface sits in its window.
+    pub(crate) fn position(&self) -> &Arc<SubsurfacePosition> {
+        &self.position
     }
 
     /// Calls `waker` from now on whenever this card has new work. An engine
@@ -680,11 +690,19 @@ impl BrowserHandle {
     /// presents. Servo keeps rendering the whole `buffer`, so panning a card
     /// past the edge of its clip crops the presented pixels without reflowing
     /// the page.
+    ///
+    /// Called on the UI thread before the frame that shows the placement: the
+    /// position is sent from here, so that frame's commit applies it, and the
+    /// engine sizes, clips and commits the child on its own thread. See
+    /// [`SubsurfacePosition`].
     pub fn place(
         &self,
         buffer: PhysicalViewport,
         placement: SurfacePlacement,
     ) -> Result<(), BrowserError> {
+        self.mailbox
+            .position()
+            .place((placement.logical_x, placement.logical_y));
         self.mailbox.update_coalesced(|state| {
             state.viewport = Some(buffer);
             state.placement = Some(placement);
