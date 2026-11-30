@@ -4347,6 +4347,36 @@ fn checkpoint_retirement_replays_the_exact_custody_after_interruption() {
     }
 }
 
+#[test]
+fn next_prepare_is_not_blocked_by_a_released_guard_inherited_descriptor() {
+    let files = settled_files();
+    let custody = interrupt_checkpoint_archive(&files);
+    let RetirementAcquisition::Acquired(held) =
+        RetirementGuard::acquire(&files.checkpoint).unwrap()
+    else {
+        panic!("private retirement fixture unexpectedly busy");
+    };
+    let error = require_absent_checkpoint(&files.checkpoint).unwrap_err();
+    assert!(error.contains("still retiring"), "{error}");
+    assert!(error.contains(custody.to_str().unwrap()), "{error}");
+    assert_eq!(fs::read(&custody).unwrap(), files.checkpoint_bytes);
+
+    // A child spawned while the guard was held shares its open file
+    // description until that child reaches exec.
+    let inherited = held.lock.try_clone().unwrap();
+    drop(held);
+    require_absent_checkpoint(&files.checkpoint).unwrap();
+    drop(inherited);
+    assert!(!custody.exists());
+    let proof = archived_proof(&files.checkpoint, &files.target)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fs::read(proof.archive_path).unwrap(),
+        files.checkpoint_bytes
+    );
+}
+
 fn interrupt_checkpoint_archive(files: &SettledFiles) -> PathBuf {
     ARCHIVE_TEST_HOOK.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(|stage| {

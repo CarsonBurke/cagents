@@ -1173,18 +1173,69 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
                     .is_none(),
                 "a close receipt must not authorize a changed conversation"
             );
+            // Ordinary close receipts live in the indexed ledger; flat files
+            // appear only while publishing for a rollback daemon. Snapshot both.
             let receipts = || {
-                let mut files = fs::read_dir(registry::directory(Kind::Native).unwrap())
+                let directory = registry::directory(Kind::Native).unwrap();
+                let mut flat = fs::read_dir(&directory)
                     .unwrap()
                     .map(Result::unwrap)
                     .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "closed"))
                     .map(|entry| (entry.file_name(), fs::read(entry.path()).unwrap()))
                     .collect::<Vec<_>>();
-                files.sort_by(|a, b| a.0.cmp(&b.0));
-                files
+                flat.sort_by(|a, b| a.0.cmp(&b.0));
+                let ledger = directory.join("close-receipts.sqlite");
+                let (format, indexed) = if ledger.exists() {
+                    let connection = rusqlite::Connection::open_with_flags(
+                        crate::secure_file::sqlite_path(&ledger),
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                    )
+                    .unwrap();
+                    let format = connection
+                        .query_row("SELECT flat FROM publication_format", [], |row| {
+                            row.get::<_, bool>(0)
+                        })
+                        .unwrap();
+                    let mut statement = connection
+                        .prepare(
+                            "SELECT r.boot, r.terminal, r.pid, r.start, r.scope, r.payload,
+                                    r.paired_closed, r.unindexed,
+                                    (SELECT group_concat(hex(s.digest)) FROM
+                                        (SELECT digest FROM sources WHERE receipt = r.id
+                                         ORDER BY digest) s)
+                             FROM receipts r
+                             ORDER BY r.boot, r.terminal, r.pid, r.start, r.scope",
+                        )
+                        .unwrap();
+                    let rows = statement
+                        .query_map([], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, String>(1)?,
+                                row.get::<_, i64>(2)?,
+                                row.get::<_, Vec<u8>>(3)?,
+                                row.get::<_, String>(4)?,
+                                row.get::<_, Vec<u8>>(5)?,
+                                row.get::<_, bool>(6)?,
+                                row.get::<_, bool>(7)?,
+                                row.get::<_, Option<String>>(8)?,
+                            ))
+                        })
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                    (Some(format), rows)
+                } else {
+                    (None, Vec::new())
+                };
+                (flat, format, indexed)
             };
             let receipts_before = receipts();
-            assert!(!receipts_before.is_empty());
+            assert!(
+                !receipts_before.2.is_empty(),
+                "the completed paired close must have published an indexed receipt"
+            );
             let authority_before = serde_json::to_vec(
                 &execution
                     .lock()

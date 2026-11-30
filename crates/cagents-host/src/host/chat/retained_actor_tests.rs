@@ -1095,7 +1095,9 @@ fn retained_turn_final_action(action: &str) {
     let attention = rusqlite::Connection::open(&attention_path).unwrap();
     let committed: u64 = attention
         .query_row(
-            "SELECT count(*) FROM seen WHERE evidence=?1",
+            // `seen` only allocates ordinals; admitted evidence is durable in
+            // the ledger that a rollback daemon's pruning cannot reach.
+            "SELECT count(*) FROM attention_evidence WHERE evidence=?1",
             [replayed_evidence.unwrap()],
             |row| row.get(0),
         )
@@ -4100,8 +4102,14 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
             mode: chat::PromptMode::Send,
         })
         .unwrap();
+    // The provider's marker follows its result frame, which the actor may not
+    // have read yet; the second prompt below is refused until the turn ends.
     wait_until(
-        || root.join("provider-done").exists() && handle.confirmed_session_id().is_some(),
+        || {
+            root.join("provider-done").exists()
+                && handle.confirmed_session_id().is_some()
+                && handle.is_idle()
+        },
         "fixture provider never confirmed its completed conversation",
     );
     let mut confirmed_source = host.lock().unwrap().chats[&id].session.clone();
