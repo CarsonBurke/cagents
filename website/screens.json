@@ -46,5 +46,8 @@
   },
   "sidebar-attention": {
     "alt": "The project sidebar filtered to what needs attention: each project's conversations with unread counts, and an In progress group with a working agent."
+  },
+  "pr-review": {
+    "alt": "Reviewing pull request #57, Key the response cache by locale: a file tree with two of four files marked viewed, the diff of src/cache.rs, and a review comment being written on line 23."
   }
 }

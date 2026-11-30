@@ -296,6 +296,7 @@ width×height+left+top in its pixels:
 | `account-picker` | A new chat in feat-webhook-retries with its account picker open (<kbd>Ctrl</kbd>+<kbd>A</kbd>) | 1248x460+1852+1480 |
 | `sidebar-attention` | The Projects sidebar with its attention filter (the bell) on | 520x1320+0+90 |
 | `terminals` | After `terminals` and `terminal-agents` (below), the billing-service channel's two agent terminals | 3200x1944+0+0 |
+| `pr-review` | In a task of its own, [the fresh review](#a-fresh-review-from-the-offline-forge) run with `--live --website`: #57 with the Worktrees tab and source control closed, `src/cache.rs` selected and a comment typed on new line 23 | 2668x1855+522+90 |
 
 Take both themes of a scene in the same session, one shot straight after the
 other, and move the pointer off every control first, so neither frame has a
