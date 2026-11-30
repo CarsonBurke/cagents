@@ -5,6 +5,7 @@ use super::tests::{
     task_focuses, write,
 };
 use super::*;
+use crate::app::chat_ui::test_support::{a11y_nodes, laid_out, operated};
 
 /// A draft chat holding `images` pasted at the end of `prefix`, through the
 /// asynchronous insertion path a clipboard paste takes.
@@ -367,36 +368,29 @@ fn tile_keys(
     index: usize,
     keys: &[iced::keyboard::Event],
 ) -> (Vec<Vec<Message>>, Option<String>) {
-    use iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+    use iced::advanced::{Layout, Shell, clipboard};
     let renderer = crate::app::tests::headless_renderer();
     let viewport = iced::Rectangle::with_size(iced::Size::new(720.0, 720.0));
     let mut element = app.chat_view(card);
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(iced::Size::ZERO, viewport.size()),
-    );
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
     let id = view::attachment_tile_id(card, index);
     let accessible =
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
     let a11y_id = iced_accessibility::A11yId::from(id.clone());
-    let description = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
+    let description = a11y_nodes(&accessible)
         .find(|node| *node.id() == a11y_id)
         .expect("the tile is in the accessibility tree")
         .node()
         .description()
         .map(str::to_owned);
-    element.as_widget_mut().operate(
+    operated(
+        &mut element,
         &mut tree,
-        Layout::new(&node),
+        &node,
         &renderer,
-        &mut iced::advanced::widget::operation::focusable::focus::<()>(id),
+        iced::advanced::widget::operation::focusable::focus::<()>(id),
     );
     let sent = keys
         .iter()

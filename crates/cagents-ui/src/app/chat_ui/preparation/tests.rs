@@ -1,16 +1,7 @@
 use super::*;
+use crate::app::chat_ui::test_support::{PlacedProse, Prose, operated, said};
 fn item(body: &str) -> Arc<chat::Item> {
-    Arc::new(chat::Item {
-        id: "message".into(),
-        role: chat::Role::Assistant,
-        started_at: None,
-        at: None,
-        content: ItemContent::Text {
-            text: body.into(),
-            thinking: false,
-            phase: chat::Phase::Final,
-        },
-    })
+    Arc::new(said("message", chat::Role::Assistant, body))
 }
 /// The one input `state` hands over, as a chat with one staged message does.
 fn settle_one(state: &mut State, target: Target, budget: Duration) -> Settled {
@@ -729,17 +720,11 @@ fn a_transcript_ranks_its_newest_messages_first() {
     .unwrap();
     let items: Vec<_> = (0..6)
         .map(|index| {
-            Arc::new(chat::Item {
-                id: format!("answer-{index}"),
-                role: chat::Role::Assistant,
-                content: ItemContent::Text {
-                    text: format!("Answer **{index}**"),
-                    thinking: false,
-                    phase: chat::Phase::Final,
-                },
-                started_at: None,
-                at: None,
-            })
+            Arc::new(said(
+                &format!("answer-{index}"),
+                chat::Role::Assistant,
+                format!("Answer **{index}**"),
+            ))
         })
         .collect();
     let handle = Arc::new(ClientHandle::fixture(
@@ -799,17 +784,11 @@ fn a_saved_window_at_the_old_end_is_in_the_first_staged_wave() {
     let total = 3 * QUEUED_ITEMS;
     let items: Vec<_> = (0..total)
         .map(|index| {
-            Arc::new(chat::Item {
-                id: format!("answer-{index}"),
-                role: chat::Role::Assistant,
-                content: ItemContent::Text {
-                    text: format!("Answer **{index}**"),
-                    thinking: false,
-                    phase: chat::Phase::Final,
-                },
-                started_at: None,
-                at: None,
-            })
+            Arc::new(said(
+                &format!("answer-{index}"),
+                chat::Role::Assistant,
+                format!("Answer **{index}**"),
+            ))
         })
         .collect();
     // The reader left the main transcript near its oldest messages,
@@ -883,6 +862,23 @@ fn another_applications_waiters_leave_this_queue_alone() {
         .unwrap();
         stuck.abort();
     });
+}
+
+/// `count` one-line Rust fences, each followed by a blank line.
+fn fences(count: usize) -> String {
+    (0..count)
+        .map(|index| format!("```rust\nlet value_{index} = {index};\n```\n\n"))
+        .collect()
+}
+
+/// The settled, closed blocks `cached` would offer for reuse.
+fn settled_blocks(cached: &CachedItem) -> HashMap<u64, prose::CodeBlock> {
+    cached
+        .blocks
+        .iter()
+        .filter(|(key, block)| block.is_settled() && Some(**key) != cached.open)
+        .map(|(key, block)| (*key, block.settled_clone()))
+        .collect()
 }
 
 fn permit() -> tokio::sync::OwnedSemaphorePermit {
@@ -1298,10 +1294,7 @@ fn managed_image_actual_worker_uses_receipt_label_and_preserves_diagnostics() {
 
 #[test]
 fn literal_image_worker_native_fields_keep_catalog_and_shared_remote_uri() {
-    use iced::advanced::{
-        layout,
-        widget::{Operation, Tree},
-    };
+    use iced::advanced::{layout, widget::Tree};
     let description = format!("literal **description** {}", "λ ".repeat(8_192));
     let (mut runtime, _handle) = literal_runtime(ItemContent::Image {
         path: "/tmp/very-long-path/image.png".into(),
@@ -1389,30 +1382,7 @@ fn literal_image_worker_native_fields_keep_catalog_and_shared_remote_uri() {
         before,
         "native literal Image fields use primed stable sources"
     );
-    #[derive(Default)]
-    struct Fields(Vec<Arc<str>>);
-    impl Operation for Fields {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn custom(
-            &mut self,
-            _: Option<&iced::advanced::widget::Id>,
-            _: iced::Rectangle,
-            state: &mut dyn std::any::Any,
-        ) {
-            if let Some(text) = state.downcast_ref::<selectable_prose::State>() {
-                self.0.push(text.plain.clone());
-            }
-        }
-    }
-    let mut fields = Fields::default();
-    element.as_widget_mut().operate(
-        &mut tree,
-        iced::advanced::Layout::new(&node),
-        &renderer,
-        &mut fields,
-    );
+    let fields = operated(&mut element, &mut tree, &node, &renderer, Prose::default());
     assert_eq!(
         fields.0.iter().map(AsRef::as_ref).collect::<Vec<&str>>(),
         [description.as_str(), "/tmp/very-long-path/image.png"]
@@ -2543,9 +2513,7 @@ fn cold_rich_paragraph_is_parsed_once_and_syntax_is_ready_before_install() {
         body.len(),
         "cold input must not repeatedly reparse artificial prefixes"
     );
-    let body = (0..4_000)
-        .map(|index| format!("```rust\nlet value_{index} = {index};\n```\n\n"))
-        .collect::<String>();
+    let body = fences(4_000);
     let source = item(&body);
     let target = target();
     let mut state = configured(target, &source);
@@ -2581,9 +2549,7 @@ fn cold_rich_paragraph_is_parsed_once_and_syntax_is_ready_before_install() {
 }
 #[test]
 fn a_regrown_final_answer_reuses_its_unchanged_fence_highlights() {
-    let mut body = (0..20)
-        .map(|index| format!("```rust\nlet value_{index} = {index};\n```\n\n"))
-        .collect::<String>();
+    let mut body = fences(20);
     body.push_str("A final paragraph.");
     let first = item(&body);
     let target = target();
@@ -2609,14 +2575,7 @@ fn a_regrown_final_answer_reuses_its_unchanged_fence_highlights() {
         false,
         theme,
         |_, _| true,
-        || {
-            cached
-                .blocks
-                .iter()
-                .filter(|(key, block)| block.is_settled() && Some(**key) != cached.open)
-                .map(|(key, block)| (*key, block.settled_clone()))
-                .collect()
-        },
+        || settled_blocks(&cached),
     );
     let (_, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
@@ -2626,9 +2585,7 @@ fn a_regrown_final_answer_reuses_its_unchanged_fence_highlights() {
 
 #[test]
 fn a_regrown_final_answer_highlights_only_its_changed_fence() {
-    let mut body = (0..20)
-        .map(|index| format!("```rust\nlet value_{index} = {index};\n```\n\n"))
-        .collect::<String>();
+    let mut body = fences(20);
     body.push_str("A final paragraph.");
     let first = item(&body);
     let target = target();
@@ -2654,14 +2611,7 @@ fn a_regrown_final_answer_highlights_only_its_changed_fence() {
         false,
         theme,
         |_, _| false,
-        || {
-            cached
-                .blocks
-                .iter()
-                .filter(|(key, block)| block.is_settled() && Some(**key) != cached.open)
-                .map(|(key, block)| (*key, block.settled_clone()))
-                .collect()
-        },
+        || settled_blocks(&cached),
     );
     let (_, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
@@ -2692,14 +2642,7 @@ fn open_blocks_are_not_reused() {
         false,
         theme,
         |_, _| false,
-        || {
-            cached
-                .blocks
-                .iter()
-                .filter(|(key, block)| block.is_settled() && Some(**key) != cached.open)
-                .map(|(key, block)| (*key, block.settled_clone()))
-                .collect()
-        },
+        || settled_blocks(&cached),
     );
     let (_, shared) = job(&state);
     let output = execute(shared, permit()).unwrap();
@@ -2736,9 +2679,7 @@ fn a_streamed_answer_turning_final_reuses_its_fences() {
 
 #[test]
 fn streaming_tail_reuses_finished_fence_highlights_without_new_syntax_work() {
-    let mut body = (0..200)
-        .map(|index| format!("```rust\nlet value_{index} = {index};\n```\n\n"))
-        .collect::<String>();
+    let mut body = fences(200);
     body.push_str("A growing tail");
     let first = item(&body);
     let target = target();
@@ -3760,7 +3701,7 @@ fn output_backpressure_and_hidden_eviction_release_actual_owners() {
 #[test]
 fn cold_result_reaches_the_mounted_transcript_without_a_new_snapshot() {
     use iced::advanced::{
-        Layout, layout,
+        layout,
         widget::{Operation, Tree},
     };
     struct Plain {
@@ -3826,14 +3767,16 @@ fn cold_result_reaches_the_mounted_transcript_without_a_new_snapshot() {
             &renderer,
             &layout::Limits::new(iced::Size::ZERO, iced::Size::new(640.0, 1000.0)),
         );
-        let mut plain = Plain {
-            selectable: vec![],
-            captions: vec![],
-        };
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut plain);
-        plain
+        operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Plain {
+                selectable: vec![],
+                captions: vec![],
+            },
+        )
     };
     assert!(
         rendered(&runtime)
@@ -3877,37 +3820,8 @@ fn cold_result_reaches_the_mounted_transcript_without_a_new_snapshot() {
 }
 #[test]
 fn pending_status_is_not_copied_and_unrelated_selection_survives_ready() {
-    use iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
-    #[derive(Default)]
-    struct Clipboard(String);
-    impl iced::advanced::Clipboard for Clipboard {
-        fn read(&self, _: iced::advanced::clipboard::Kind) -> Option<String> {
-            Some(self.0.clone())
-        }
-        fn write(&mut self, _: iced::advanced::clipboard::Kind, text: String) {
-            self.0 = text;
-        }
-    }
-    #[derive(Default)]
-    struct Bounds(Vec<(String, iced::Rectangle)>);
-    impl Operation for Bounds {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn custom(
-            &mut self,
-            _: Option<&iced::advanced::widget::Id>,
-            bounds: iced::Rectangle,
-            state: &mut dyn std::any::Any,
-        ) {
-            if let Some(state) = state.downcast_ref::<selectable_prose::State>() {
-                self.0.push((state.plain.to_string(), bounds));
-            }
-        }
-    }
+    use crate::app::chat_ui::selection::tests::{ClipboardText as Clipboard, command};
+    use iced::advanced::{Layout, layout, widget::Tree};
     fn interact(
         runtime: &Runtime,
         tree: &mut Tree,
@@ -3927,10 +3841,7 @@ fn pending_status_is_not_copied_and_unrelated_selection_survives_ready() {
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(640.0, 1000.0));
         let mut node = element.as_widget_mut().layout(tree, &renderer, &limits);
-        let mut bounds = Bounds::default();
-        element
-            .as_widget_mut()
-            .operate(tree, Layout::new(&node), &renderer, &mut bounds);
+        let bounds = operated(&mut element, tree, &node, &renderer, PlacedProse::default());
         let first = bounds.0.first().expect("existing ready prose").1;
         let start = iced::Point::new(first.x, first.y + 3.0);
         let end = iced::Point::new(first.x + first.width + 5.0, first.y + first.height - 1.0);
@@ -3955,22 +3866,7 @@ fn pending_status_is_not_copied_and_unrelated_selection_survives_ready() {
                 ),
             ]);
         }
-        events.extend(keys.iter().map(|key| {
-            (
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Character((*key).into()),
-                    modified_key: keyboard::Key::Character((*key).into()),
-                    physical_key: keyboard::key::Physical::Unidentified(
-                        keyboard::key::NativeCode::Unidentified,
-                    ),
-                    location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::COMMAND,
-                    text: None,
-                    repeat: false,
-                }),
-                end,
-            )
-        }));
+        events.extend(keys.iter().map(|key| (command(key), end)));
         for (event, pointer) in events {
             let mut messages = vec![];
             let mut shell = iced::advanced::Shell::new(&mut messages);

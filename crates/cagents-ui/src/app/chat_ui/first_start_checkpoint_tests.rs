@@ -1,3 +1,4 @@
+use super::tests::chat_runtime as runtime;
 use super::*;
 use crate::app::workspace_model_sync::{ModelRequest, test_server};
 use crate::workspace_model::{
@@ -5,13 +6,6 @@ use crate::workspace_model::{
     delta::{EditEffects, EditReceipt, ViewRevision},
     views::View,
 };
-
-fn runtime(app: &Cagents, card: CardId) -> &Runtime {
-    match app.cards.get(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => panic!("expected a chat draft"),
-    }
-}
 
 fn fixture() -> (Cagents, tempfile::TempDir, CardId, Target) {
     fixture_for_provider(Provider::Codex)

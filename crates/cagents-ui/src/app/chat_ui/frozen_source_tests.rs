@@ -2,18 +2,13 @@
 //! Keep one already-presented window, without retaining the old client body,
 //! raw logical-message owners or read subscriptions. Hidden rendering is warm
 //! only within the ordinary cache budget; cooling keeps the frozen source.
+use super::tests::chat_runtime as runtime;
 use super::*;
+use crate::app::chat_ui::test_support::said;
 
 const THREAD: &str = "6f1f6f1e-4a4b-4c4d-8e8f-909192939495";
 const DRAFT: &str = "Keep this unsent draft.";
 const REFUSAL: &str = "The exact saved conversation could not be resumed";
-
-fn runtime(app: &Cagents, card: CardId) -> &Runtime {
-    match app.cards.get(&card) {
-        Some(CardRuntime::Chat(runtime)) => runtime,
-        _ => panic!("the conversation must keep its runtime"),
-    }
-}
 
 fn source(
     partial: bool,
@@ -306,17 +301,11 @@ fn hide_newer_chats_and_trim(app: &mut Cagents) {
         let snapshot = Snapshot {
             generation: 1,
             ready: true,
-            items: vec![Arc::new(chat::Item {
-                id: format!("newer-{index}"),
-                role: chat::Role::Assistant,
-                content: ItemContent::Text {
-                    text: "A newer ordinary warm conversation.".into(),
-                    thinking: false,
-                    phase: chat::Phase::Final,
-                },
-                at: None,
-                started_at: None,
-            })],
+            items: vec![Arc::new(said(
+                &format!("newer-{index}"),
+                chat::Role::Assistant,
+                "A newer ordinary warm conversation.",
+            ))],
             ..Snapshot::default()
         };
         let handle = Arc::new(ClientHandle::fixture(session.clone(), snapshot));
@@ -394,17 +383,11 @@ fn the_warm_budget_cools_frozen_resume_rendering_without_losing_the_source() {
                 ready: true,
                 exited: true,
                 session_id: Some(THREAD.into()),
-                items: vec![Arc::new(chat::Item {
-                    id: "answer".into(),
-                    role: chat::Role::Assistant,
-                    content: ItemContent::Text {
-                        text: "A late old-source body must not be retained.".into(),
-                        thinking: false,
-                        phase: chat::Phase::Final,
-                    },
-                    at: None,
-                    started_at: None,
-                })],
+                items: vec![Arc::new(said(
+                    "answer",
+                    chat::Role::Assistant,
+                    "A late old-source body must not be retained.",
+                ))],
                 ..Snapshot::default()
             });
             state.refresh();
@@ -713,17 +696,11 @@ fn an_ordinary_cold_hidden_chat_reveals_its_dead_clients_final_publication() {
     )
     .unwrap();
     session.launch.session_id = Some(THREAD.into());
-    let item = Arc::new(chat::Item {
-        id: "ordinary-final-answer".into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Text {
-            text: "The final answer arrived while this ordinary card was hidden.".into(),
-            thinking: false,
-            phase: chat::Phase::Final,
-        },
-        at: None,
-        started_at: None,
-    });
+    let item = Arc::new(said(
+        "ordinary-final-answer",
+        chat::Role::Assistant,
+        "The final answer arrived while this ordinary card was hidden.",
+    ));
     let final_item = Arc::downgrade(&item);
     let handle = Arc::new(ClientHandle::fixture(
         session.clone(),
