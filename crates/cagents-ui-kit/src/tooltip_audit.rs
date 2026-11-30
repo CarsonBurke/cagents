@@ -11,6 +11,7 @@
 //! It reads every UI crate's sources, so a crate split off the application
 //! later is covered without being named here.
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// Constructors of a control that is a glyph alone. Each call must sit in a
@@ -33,6 +34,7 @@ const TEXT: &[&str] = &[
     "labelled",
     "row_label",
     "label",
+    "file_label",
     "key_caps",
     "count_badge",
 ];
@@ -110,6 +112,23 @@ fn code_only(source: &str) -> String {
                 code[index] = b' ';
                 index += 1;
             }
+        } else if let Some(hashes) = raw_string_at(bytes, index) {
+            // r#"..."#: its contents may hold quotes, so it ends only at a
+            // quote followed by as many hashes.
+            let open = index + 1 + hashes;
+            let close: Vec<u8> = std::iter::once(b'"')
+                .chain(std::iter::repeat_n(b'#', hashes))
+                .collect();
+            let end = bytes[open + 1..]
+                .windows(close.len())
+                .position(|window| window == close.as_slice())
+                .map_or(bytes.len(), |offset| open + 1 + offset);
+            for byte in &mut code[open + 1..end] {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+            index = (end + close.len()).min(bytes.len());
         } else if bytes[index] == b'"' {
             index += 1;
             while index < bytes.len() && bytes[index] != b'"' {
@@ -133,9 +152,73 @@ fn code_only(source: &str) -> String {
     String::from_utf8(code).expect("blanking keeps ASCII boundaries")
 }
 
-/// Where the test module starts, past which nothing is shipped.
-fn shipped_end(code: &str) -> usize {
-    code.find("#[cfg(test)]\nmod tests").unwrap_or(code.len())
+/// The number of hashes of a raw string opening at `index`, such as 1 for
+/// `r#"`, or `None` when no raw string opens there.
+fn raw_string_at(bytes: &[u8], index: usize) -> Option<usize> {
+    if bytes[index] != b'r'
+        || index > 0 && (bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'_')
+    {
+        return None;
+    }
+    let hashes = bytes[index + 1..]
+        .iter()
+        .take_while(|&&byte| byte == b'#')
+        .count();
+    (bytes.get(index + 1 + hashes) == Some(&b'"')).then_some(hashes)
+}
+
+/// The byte ranges of every `#[cfg(test)]` item in `code`: a test module
+/// wherever it sits, a test-only function, field or statement. Shipped code
+/// after a test module is still audited.
+fn test_items(code: &str) -> Vec<std::ops::Range<usize>> {
+    const MARK: &str = "#[cfg(test)]";
+    let bytes = code.as_bytes();
+    let mut items = Vec::new();
+    let mut from = 0;
+    while let Some(found) = code[from..].find(MARK) {
+        let start = from + found;
+        let mut depth = 0isize;
+        let mut end = code.len();
+        for (index, byte) in bytes.iter().enumerate().skip(start + MARK.len()) {
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    // The block around a test-only field or statement closed.
+                    if depth < 0 {
+                        end = index;
+                        break;
+                    }
+                    // The item's own braces closed.
+                    if depth == 0 && *byte == b'}' {
+                        end = index + 1;
+                        break;
+                    }
+                }
+                b';' | b',' if depth == 0 => {
+                    end = index + 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        items.push(start..end);
+        from = end.max(start + MARK.len());
+    }
+    items
+}
+
+/// `text` with `ranges` blanked, newlines kept so lines still line up.
+fn blank(text: &str, ranges: &[std::ops::Range<usize>]) -> String {
+    let mut bytes = text.as_bytes().to_vec();
+    for range in ranges {
+        for byte in &mut bytes[range.clone()] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    String::from_utf8(bytes).expect("blanking keeps ASCII boundaries")
 }
 
 /// The text between the parentheses opened at `open`.
@@ -156,8 +239,8 @@ fn arguments(code: &str, open: usize) -> &str {
     &code[open..]
 }
 
-/// The name and body of the innermost function around `at`.
-fn enclosing_function(code: &str, at: usize) -> Option<(&str, &str)> {
+/// The name and the body's span of the innermost function around `at`.
+fn enclosing_function(code: &str, at: usize) -> Option<(&str, Range<usize>)> {
     let mut search = &code[..at];
     while let Some(start) = search.rfind("fn ") {
         let name: &str = code[start + 3..]
@@ -174,7 +257,7 @@ fn enclosing_function(code: &str, at: usize) -> Option<(&str, &str)> {
                         depth -= 1;
                         if depth == 0 {
                             if open + offset > at {
-                                return Some((name, &code[open..open + offset]));
+                                return Some((name, open..open + offset));
                             }
                             break;
                         }
@@ -188,58 +271,231 @@ fn enclosing_function(code: &str, at: usize) -> Option<(&str, &str)> {
     None
 }
 
-fn mentions(text: &str, words: &[&str]) -> bool {
+fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .any(|word| words.contains(&word))
+}
+
+fn mentions(text: &str, names: &[&str]) -> bool {
+    words(text).any(|word| names.contains(&word))
 }
 
 fn line_of(code: &str, at: usize) -> usize {
     code[..at].matches('\n').count() + 1
 }
 
-/// Every icon-only control is built in a function that gives it a tooltip.
-#[test]
-fn every_icon_only_control_has_a_tooltip() {
-    let mut unnamed = Vec::new();
-    for path in ui_sources() {
-        let source = std::fs::read_to_string(&path).unwrap();
-        let code = code_only(&source);
-        let end = shipped_end(&code);
-        let mut calls: Vec<usize> = ICON_ONLY
-            .iter()
-            .flat_map(|pattern| code[..end].match_indices(pattern).map(|(at, _)| at))
-            .collect();
-        calls.extend(
-            code[..end]
-                .match_indices("button::custom(")
-                .map(|(at, _)| at)
-                .filter(|at| {
-                    let content = arguments(&code, at + "button::custom".len());
-                    mentions(content, GLYPH) && !mentions(content, TEXT)
-                }),
-        );
-        for at in calls {
-            // A definition, not a call.
-            if code[..at].trim_end().ends_with("fn") {
-                continue;
+/// Where the statement starting at `start` ends: its `;`, or the end of the
+/// block it closes.
+fn statement_end(code: &str, start: usize, limit: usize) -> usize {
+    let mut depth = 0isize;
+    for (index, byte) in code.as_bytes()[start..limit].iter().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return start + index;
+                }
             }
-            let Some((function, body)) = enclosing_function(&code, at) else {
-                continue;
-            };
-            if CONSTRUCTORS.contains(&function) || body.contains("tooltip") {
-                continue;
-            }
-            unnamed.push(format!(
-                "{}:{} in fn {function}",
-                path.display(),
-                line_of(&code, at)
-            ));
+            b';' if depth == 0 => return start + index,
+            _ => {}
         }
     }
+    limit
+}
+
+/// The `let` statements in `body`, as the name each binds and the span of
+/// the value it binds.
+fn bindings(code: &str, body: Range<usize>) -> Vec<(&str, Range<usize>)> {
+    let bytes = code.as_bytes();
+    code[body.clone()]
+        .match_indices("let ")
+        .map(|(offset, _)| body.start + offset)
+        .filter(|&at| !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_'))
+        .filter_map(|at| {
+            let mut pattern = code[at + 4..].trim_start();
+            pattern = pattern.strip_prefix("mut ").unwrap_or(pattern);
+            let name = words(pattern).next().filter(|name| !name.is_empty())?;
+            let equals = at + code[at..].find('=')?;
+            let end = statement_end(code, equals + 1, body.end);
+            Some((name, equals + 1..end))
+        })
+        .collect()
+}
+
+/// The spans of the arguments of every tooltip call in `body`, such as
+/// `interaction::tooltip(..)`, `tooltip_above(..)` or cosmic's own.
+fn tooltip_arguments(code: &str, body: Range<usize>) -> Vec<Range<usize>> {
+    let bytes = code.as_bytes();
+    code[body.clone()]
+        .match_indices("tooltip")
+        .filter_map(|(offset, _)| {
+            let mut open = body.start + offset + "tooltip".len();
+            while open < body.end && (bytes[open].is_ascii_alphanumeric() || bytes[open] == b'_') {
+                open += 1;
+            }
+            (bytes.get(open) == Some(&b'(')).then(|| {
+                let inside = arguments(code, open);
+                open + 1..open + 1 + inside.len()
+            })
+        })
+        .collect()
+}
+
+/// Whether the control built at `at` reaches a tooltip in its function:
+/// built inside a tooltip's arguments, or bound to a name, perhaps rebound
+/// by later statements, that one of them takes.
+fn reaches_a_tooltip(code: &str, body: Range<usize>, at: usize) -> bool {
+    let tips = tooltip_arguments(code, body.clone());
+    if tips.iter().any(|tip| tip.contains(&at)) {
+        return true;
+    }
+    let bindings = bindings(code, body);
+    let Some((name, value)) = bindings
+        .iter()
+        .filter(|(_, value)| value.contains(&at))
+        .min_by_key(|(_, value)| value.len())
+    else {
+        return false;
+    };
+    let mut names = vec![*name];
+    for (later, later_value) in bindings.iter().filter(|(_, later)| later.start > value.end) {
+        if mentions(&code[later_value.clone()], &names) {
+            names.push(later);
+        }
+    }
+    tips.iter()
+        .any(|tip| tip.start > value.end && mentions(&code[tip.clone()], &names))
+}
+
+/// Whether a custom button's content is a glyph and no words: its content
+/// argument, or the value of the name it was given. A value built from other
+/// names is not read further, since one of them may be the words.
+fn glyph_only_content(code: &str, body: Range<usize>, at: usize) -> bool {
+    let content = arguments(code, at + "button::custom".len()).trim();
+    let glyph_only = |text: &str| mentions(text, GLYPH) && !mentions(text, TEXT);
+    if !content.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return glyph_only(content);
+    }
+    let earlier: Vec<(&str, Range<usize>)> = bindings(code, body)
+        .into_iter()
+        .filter(|(_, value)| value.end < at)
+        .collect();
+    let names: Vec<&str> = earlier.iter().map(|(name, _)| *name).collect();
+    earlier
+        .iter()
+        .rev()
+        .find(|(name, _)| *name == content)
+        .is_some_and(|(_, value)| {
+            let value = &code[value.clone()];
+            glyph_only(value) && !mentions(value, &names)
+        })
+}
+
+/// The icon-only controls in one file's shipped code that reach no tooltip.
+fn unnamed_controls(source: &str) -> Vec<(usize, String)> {
+    let code = code_only(source);
+    let code = blank(&code, &test_items(&code));
+    let mut calls: Vec<usize> = ICON_ONLY
+        .iter()
+        .flat_map(|pattern| code.match_indices(pattern).map(|(at, _)| at))
+        .collect();
+    calls.extend(
+        code.match_indices("button::custom(")
+            .map(|(at, _)| at)
+            .filter(|&at| {
+                let Some((_, body)) = enclosing_function(&code, at) else {
+                    return false;
+                };
+                glyph_only_content(&code, body, at)
+            }),
+    );
+    calls.sort_unstable();
+    calls
+        .into_iter()
+        // A definition, not a call.
+        .filter(|&at| !code[..at].trim_end().ends_with("fn"))
+        .filter_map(|at| {
+            let (function, body) = enclosing_function(&code, at)?;
+            (!CONSTRUCTORS.contains(&function) && !reaches_a_tooltip(&code, body, at))
+                .then(|| (line_of(&code, at), function.to_owned()))
+        })
+        .collect()
+}
+
+/// Every chord a user can rebind, on either platform: a label that spells
+/// one out goes stale when it is.
+fn rebindable_chords() -> Vec<String> {
+    use crate::settings::{KeyboardShortcuts, ShortcutPlatform};
+    let mut chords: Vec<String> = [ShortcutPlatform::Linux, ShortcutPlatform::MacOs]
+        .into_iter()
+        .flat_map(|platform| {
+            let shortcuts = KeyboardShortcuts::for_platform(platform);
+            shortcuts
+                .actions()
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    chords.sort();
+    chords.dedup();
+    chords
+}
+
+/// Whether `text` names `chord` as a whole, so `Ctrl+A` is not read in
+/// `Ctrl+Alt+Left`.
+fn names_chord(text: &str, chord: &str) -> bool {
+    let joins = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '+');
+    text.match_indices(chord).any(|(at, _)| {
+        !joins(text[..at].chars().next_back()) && !joins(text[at + chord.len()..].chars().next())
+    })
+}
+
+/// The quoted labels in one file's shipped code that spell out a chord: a
+/// closing parenthetical such as "New tab (Ctrl+T)", or any label naming a
+/// chord the user can rebind, such as "Press Ctrl+M to pick a model". A
+/// string that is a chord alone, such as "Alt+Left", is a binding the code
+/// dispatches from, and a fixed key the user cannot rebind may be described.
+fn spelled_chords(source: &str, rebindable: &[String]) -> Vec<(usize, String)> {
+    const MODIFIERS: &[&str] = &["Ctrl+", "Cmd+", "Alt+", "Option+", "Shift+", "Super+"];
+    const KEYS: &[&str] = &["Escape", "Enter", "Esc"];
+    let code = code_only(source);
+    let code = blank(&code, &test_items(&code));
+    // code_only keeps each string's quotes and blanks what is between them,
+    // comments and test code included, so the quotes pair up.
+    let quotes: Vec<usize> = code.match_indices('"').map(|(at, _)| at).collect();
+    quotes
+        .chunks_exact(2)
+        .filter_map(|pair| {
+            let text = source[pair[0] + 1..pair[1]].trim();
+            let parenthetical = MODIFIERS
+                .iter()
+                .any(|modifier| text.contains(&format!("({modifier}")))
+                || KEYS.iter().any(|key| text.contains(&format!("({key})")));
+            let label =
+                text.contains(' ') && rebindable.iter().any(|chord| names_chord(text, chord));
+            (parenthetical || label).then(|| (line_of(&code, pair[0]), text.to_owned()))
+        })
+        .collect()
+}
+
+/// Every icon-only control is built where a tooltip takes it.
+#[test]
+fn every_icon_only_control_has_a_tooltip() {
+    let unnamed: Vec<String> = ui_sources()
+        .iter()
+        .flat_map(|path| {
+            let source = std::fs::read_to_string(path).unwrap();
+            unnamed_controls(&source)
+                .into_iter()
+                .map(move |(line, function)| format!("{}:{line} in fn {function}", path.display()))
+        })
+        .collect();
     assert!(
         unnamed.is_empty(),
-        "these icon-only controls have no tooltip; build them with \
-         ui_controls::icon_button(icon, label) or wrap them in interaction::tooltip:\n{}",
+        "these icon-only controls reach no tooltip; build them with \
+         ui_controls::icon_button(icon, label) or pass them to interaction::tooltip:\n{}",
         unnamed.join("\n")
     );
 }
@@ -248,32 +504,19 @@ fn every_icon_only_control_has_a_tooltip() {
 /// shows the bound chord through `IconButton::shortcut` or `RichTip::shortcut`.
 #[test]
 fn no_label_spells_out_its_shortcut() {
-    const KEYS: &[&str] = &[
-        "Ctrl+", "Cmd+", "Alt+", "Option+", "Shift+", "Super+", "Escape)", "Enter)",
-    ];
-    let mut spelled = Vec::new();
-    for path in ui_sources() {
-        let source = std::fs::read_to_string(&path).unwrap();
-        let end = shipped_end(&code_only(&source));
-        for (number, line) in source[..end].lines().enumerate() {
-            if line.trim_start().starts_with("//") {
-                continue;
-            }
-            // A label's closing parenthetical, such as "New tab (Ctrl+T)".
-            let quoted = line.split('"').skip(1).step_by(2);
-            if quoted
+    let rebindable = rebindable_chords();
+    assert!(rebindable.iter().any(|chord| chord == "Ctrl+M"));
+    let spelled: Vec<String> = ui_sources()
+        .iter()
+        // A program's command-line help describes its default keys.
+        .filter(|path| !path.ends_with("main.rs"))
+        .flat_map(|path| {
+            let source = std::fs::read_to_string(path).unwrap();
+            spelled_chords(&source, &rebindable)
                 .into_iter()
-                .any(|text| KEYS.iter().any(|key| text.contains(&format!("({key}"))))
-            {
-                spelled.push(format!(
-                    "{}:{}: {}",
-                    path.display(),
-                    number + 1,
-                    line.trim()
-                ));
-            }
-        }
-    }
+                .map(move |(line, text)| format!("{}:{line}: {text}", path.display()))
+        })
+        .collect();
     assert!(
         spelled.is_empty(),
         "these labels spell out a chord; show the bound one with .shortcut(..):\n{}",
@@ -282,28 +525,37 @@ fn no_label_spells_out_its_shortcut() {
 }
 
 #[test]
-fn the_audit_sees_an_unnamed_glyph_and_passes_a_named_one() {
+fn the_audit_sees_unnamed_glyphs_and_passes_named_ones() {
     let unnamed = "fn bare() -> Element<'_, M> {\n    widget::button::custom(widget::icon(Icon::Close.handle())).into()\n}\n";
-    let code = code_only(unnamed);
-    let at = code.find("button::custom(").unwrap();
-    let content = arguments(&code, at + "button::custom".len());
-    assert!(mentions(content, GLYPH) && !mentions(content, TEXT));
-    let (name, body) = enclosing_function(&code, at).unwrap();
-    assert_eq!(name, "bare");
-    assert!(!body.contains("tooltip"));
+    assert_eq!(unnamed_controls(unnamed), [(2, "bare".to_owned())]);
 
-    let named = "fn named() -> Element<'_, M> {\n    let close = widget::button::custom(widget::icon(Icon::Close.handle()));\n    interaction::tooltip(close, \"Close\")\n}\n";
-    let code = code_only(named);
-    let at = code.find("button::custom(").unwrap();
-    assert!(enclosing_function(&code, at).unwrap().1.contains("tooltip"));
+    // A tooltip elsewhere in the function names nothing.
+    let elsewhere = "fn two() -> Row<'_, M> {\n    let named = interaction::tooltip(widget::button::icon(Icon::Copy), \"Copy\");\n    let bare = widget::button::icon(Icon::Close);\n    row![named, bare]\n}\n";
+    assert_eq!(unnamed_controls(elsewhere), [(3, "two".to_owned())]);
 
-    // Words in a string are not code: "Close (tooltip)" names nothing.
-    let quoted = code_only("fn quoted() { let _ = \"tooltip\"; widget::button::icon(x) }");
-    let at = quoted.find("button::icon(").unwrap();
-    assert!(
-        !enclosing_function(&quoted, at)
-            .unwrap()
-            .1
-            .contains("tooltip")
+    // A content bound to a name is still read.
+    let bound = "fn bound() -> Element<'_, M> {\n    let glyph = widget::icon(Icon::Close.handle());\n    widget::button::custom(glyph).into()\n}\n";
+    assert_eq!(unnamed_controls(bound), [(3, "bound".to_owned())]);
+
+    // Bound, rebound, then passed to a tooltip.
+    let rebound = "fn rebound() -> Element<'_, M> {\n    let close = widget::button::custom(widget::icon(Icon::Close.handle()));\n    let close = close.on_press(M::Close);\n    interaction::tooltip_above(close, \"Close\")\n}\n";
+    assert!(unnamed_controls(rebound).is_empty());
+
+    // Words in a string are not code.
+    let quoted = "fn quoted() -> B { let _ = \"tooltip(\"; widget::button::icon(x) }";
+    assert_eq!(unnamed_controls(quoted), [(1, "quoted".to_owned())]);
+
+    // Shipped code after a test module is audited; the module is not.
+    let after_tests = "#[cfg(test)]\nmod tests {\n    fn fixture() { widget::button::icon(x); }\n}\n\nfn shipped() -> B { widget::button::icon(x) }\n";
+    assert_eq!(unnamed_controls(after_tests), [(6, "shipped".to_owned())]);
+}
+
+#[test]
+fn the_audit_sees_a_chord_in_a_label_and_passes_a_chord_alone() {
+    let source = "const BACK: &str = \"Alt+Left\";\nfn hint() { text(\"Press Ctrl+M to pick a model\"); tip(\"New tab (Ctrl+T)\"); tip(\"Close (Escape)\"); }\nfn fixed() { text(\"Ctrl+Enter sends\"); text(\"Ctrl+Alt+Left moves\"); }\n// \"Comment (Ctrl+X)\"\n";
+    let spelled = spelled_chords(source, &["Ctrl+M".to_owned(), "Ctrl+A".to_owned()]);
+    assert_eq!(
+        spelled.iter().map(|(line, _)| *line).collect::<Vec<_>>(),
+        [2, 2, 2]
     );
 }

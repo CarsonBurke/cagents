@@ -3158,7 +3158,9 @@ fn is_save_press(event: &keyboard::Event) -> bool {
     )
 }
 
-/// The chords [`browser_shortcut`] answers, as its toolbar's tooltips show them.
+/// The chords [`browser_shortcut`] answers, as its toolbar's tooltips show
+/// them: each tooltip reads the chord the browser dispatches from, so the two
+/// cannot drift apart.
 #[cfg(feature = "integrated-browser")]
 const BROWSER_BACK_CHORD: &str = "Alt+Left";
 #[cfg(feature = "integrated-browser")]
@@ -3168,42 +3170,29 @@ fn browser_reload_chord() -> String {
     format!("{}+R", settings::ModifierNames::CURRENT.primary)
 }
 
+/// Every chord a focused browser pane answers, with the message it sends.
+#[cfg(feature = "integrated-browser")]
+fn browser_chords() -> [(String, fn(CardId) -> Message); 5] {
+    [
+        (
+            format!("{}+L", settings::ModifierNames::CURRENT.primary),
+            Message::FocusBrowserAddress,
+        ),
+        (browser_reload_chord(), Message::BrowserReload),
+        ("F5".to_owned(), Message::BrowserReload),
+        (BROWSER_BACK_CHORD.to_owned(), Message::BrowserBack),
+        (BROWSER_FORWARD_CHORD.to_owned(), Message::BrowserForward),
+    ]
+}
+
 #[cfg(feature = "integrated-browser")]
 fn browser_shortcut(card: CardId, event: &keyboard::Event) -> Option<Message> {
-    use keyboard::{Key, key::Named};
-    let keyboard::Event::KeyPressed {
-        key,
-        physical_key,
-        modifiers,
-        repeat: false,
-        ..
-    } = event
-    else {
-        return None;
-    };
-    if modifiers.shift() {
-        return None;
-    }
-    if settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo()) {
-        return match crate::interaction::latin_key(key, *physical_key) {
-            Some('l') => Some(Message::FocusBrowserAddress(card)),
-            Some('r') => Some(Message::BrowserReload(card)),
-            _ => None,
-        };
-    }
-    if modifiers.logo() {
-        return None;
-    }
-    match key.as_ref() {
-        Key::Named(Named::ArrowLeft) if modifiers.alt() && !modifiers.control() => {
-            Some(Message::BrowserBack(card))
-        }
-        Key::Named(Named::ArrowRight) if modifiers.alt() && !modifiers.control() => {
-            Some(Message::BrowserForward(card))
-        }
-        Key::Named(Named::F5) if modifiers.is_empty() => Some(Message::BrowserReload(card)),
-        _ => None,
-    }
+    browser_chords().into_iter().find_map(|(chord, message)| {
+        settings::parse_shortcut(&chord)
+            .ok()
+            .filter(|binding| crate::workspace_widget::shortcut_event_matches(*binding, event))
+            .map(|_| message(card))
+    })
 }
 
 /// The first native size is reported as Opened, before any resize. Both
