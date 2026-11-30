@@ -3696,6 +3696,57 @@ class Trim(unittest.TestCase):
         self.trim(2**40, pressed=True)
         self.assertFalse(any(path.exists() for path in later))
 
+    def test_a_killed_rustcs_scratch_directory_neither_hides_the_profile_nor_stays(self):
+        """Rustc writes metadata through deps/rmetaXXXXXX and leaves it when
+        it is killed; every profile on the build host held one, and with it
+        no unit of theirs went."""
+        profile = self.slot / "src/target/debug"
+        def written(path, days):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"output")
+            then = time.time() - days * 86400
+            os.utime(path, (then, then))
+            return path
+        stale = written(profile / ".fingerprint/old-crate-1a/lib-old_crate", 4).parent
+        library = written(profile / "deps/libold_crate-1a.rlib", 4)
+        abandoned = written(profile / "deps/rmetaAb12Cd/full.rmeta", 4).parent
+        os.utime(abandoned, (time.time() - 4 * 86400,) * 2)
+        recent = written(profile / "deps/rmetaZz98Yx/full.rmeta", 0).parent
+        moved = self.agent["sweep_dependencies"](str(self.slot), time.time() - 3 * 86400)
+        self.assertGreater(moved, 0)
+        self.assertEqual([path.exists() for path in (stale, library, abandoned, recent)],
+                         [False, False, False, True])
+
+    def test_a_workspace_members_unit_goes_after_a_day_and_a_half_unread(self):
+        if os.statvfs(self.slot).f_flag & os.ST_NOATIME:
+            self.skipTest("this file system keeps no access times")
+        profile = self.slot / "src/target/debug"
+        def written(path, days, text="output"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            then = time.time() - days * 86400
+            os.utime(path, (then, then))
+            return path
+        def unit(crate, unit_hash, source, *, looked):
+            """A legacy unit whose dependency list names `source` first."""
+            written(profile / f".fingerprint/{crate}-{unit_hash}/lib-{crate}", looked)
+            listed = written(profile / f"deps/{crate}-{unit_hash}.d", looked,
+                             f"{profile}/deps/lib{crate}-{unit_hash}.rlib: {source} other.rs\n")
+            written(profile / f"deps/lib{crate}-{unit_hash}.rlib", looked)
+            return profile / f".fingerprint/{crate}-{unit_hash}", listed
+        member = unit("member", "1a", "crates/member/src/lib.rs", looked=2)
+        recent = unit("recent", "2b", "src/lib.rs", looked=1)
+        dependency = unit("dependency", "3c", "/registry/dependency/src/lib.rs", looked=2)
+        vendored = unit("vendored", "4d", "vendor/vendored/src/lib.rs", looked=2)
+        read = os.stat(dependency[1]).st_atime
+        now = time.time()
+        moved = self.agent["sweep_dependencies"](str(self.slot), now - 3 * 86400, now - 1.5 * 86400)
+        self.assertGreater(moved, 0)
+        self.assertEqual([fingerprint.exists() for fingerprint, _ in (member, recent, dependency, vendored)],
+                         [False, True, True, True])
+        # Telling which a unit is leaves it as unread as it was.
+        self.assertEqual(os.stat(dependency[1]).st_atime, read)
+
     def test_from_cargo_1_100_a_stale_unit_directory_goes_whole(self):
         """Cargo 1.100 keeps each unit in <profile>/build/<package>/<hash>,
         its fingerprint beside its outputs, with no .fingerprint or deps."""

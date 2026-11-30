@@ -1033,6 +1033,12 @@ TRIM_ALONGSIDE = int(os.environ.get("CAGENTS_OFFLOAD_TRIM_ALONGSIDE_BYTES") or 1
 # removed, and Cargo builds it again if a build needs it: old versions and
 # feature sets otherwise stay for good. Not where access times are not kept.
 DEPENDENCY_IDLE = 3 * 86400
+# A workspace member's unit goes sooner: its sources change all the time, so
+# a build that needs it again mostly compiles it again anyway, from the
+# incremental session that stays, and every slot held tens of GiB of them.
+# Under relatime a read updates an access time a day old at most, so a unit
+# that goes after this has gone unread for at least 12 hours.
+WORKSPACE_IDLE = 36 * 3600
 # How often a slot's compiled dependencies are looked through for those, unless
 # the disk is below twice the floor.
 DEPENDENCY_SWEEPS = 6 * 3600
@@ -1310,7 +1316,8 @@ def trim(slot, budget, pressed):
     # would look unread.
     if due and not os.statvfs(slot).f_flag & os.ST_NOATIME:
         try:
-            moved += sweep_dependencies(slot, time.time() - DEPENDENCY_IDLE)
+            moved += sweep_dependencies(slot, time.time() - DEPENDENCY_IDLE,
+                                        time.time() - WORKSPACE_IDLE)
             open(swept, "a").close()
             os.utime(swept)
         except OSError:
@@ -1334,9 +1341,30 @@ def newest_file(path):
     return newest, size
 
 
-def sweep_dependencies(slot, cutoff):
+def workspace_member(unit):
+    """Whether `unit` compiles a crate of the workspace, by the first source
+    its dependency list names: relative, and outside vendor/. Cargo names
+    those of other crates by absolute path, and vendored crates are as dear
+    to build again as any other dependency. Read without marking it read,
+    which would make the unit look used."""
+    for listed in unit.dependency_lists:
+        try:
+            descriptor = os.open(listed, os.O_RDONLY | getattr(os, "O_NOATIME", 0))
+        except OSError:
+            continue
+        with open(descriptor, "rb") as file:
+            line = file.readline(65536)
+        _, colon, sources = line.partition(b": ")
+        sources = sources.split()
+        if colon and sources:
+            return not sources[0].startswith((b"/", b"vendor/"))
+    return False
+
+
+def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
     """Moves out of each profile of the slot's target the compiled units
-    that no build has looked at since `cutoff`, and returns the bytes moved.
+    that no build has looked at since `cutoff`, or since `workspace_cutoff`
+    for a workspace member's, and returns the bytes moved.
     Cargo reads the fingerprint of every unit in a build's graph, whether
     or not it compiles it, so a unit's fingerprint dates it: the rlib of a
     build dependency or a compiled build script is read only when it is
@@ -1347,11 +1375,22 @@ def sweep_dependencies(slot, cutoff):
     recently. Evict the invalidation path first so Cargo will rebuild even
     if a later rename fails. In the per-unit layout that rename moves the
     entire unit.
+
+    So does a scratch directory a killed rustc left in deps/, which would
+    otherwise hide the whole profile from this sweep.
     """
     moved = 0
     build = Path(slot).resolve() / "src/target"
     directories = layout.CargoDirectories(build, build)
     for profile in directories.profiles(allow_unfingerprinted=True, skip_unsafe=True):
+        for scratch in profile.scratch:
+            try:
+                used, held = newest_file(scratch)
+                if max(used, scratch.lstat().st_mtime) < cutoff:
+                    evict(slot, scratch)
+                    moved += held
+            except OSError:
+                continue
         for unit in profile.units:
             parts = []
             newest = 0.0
@@ -1368,7 +1407,8 @@ def sweep_dependencies(slot, cutoff):
                     break
                 newest = max(newest, used)
                 parts.append((path, held))
-            if len(parts) != len(unit.parts) or newest >= cutoff:
+            if len(parts) != len(unit.parts) or newest >= max(cutoff, workspace_cutoff or 0) or \
+                    newest >= cutoff and not workspace_member(unit):
                 continue
             for path, held in parts:
                 try:
