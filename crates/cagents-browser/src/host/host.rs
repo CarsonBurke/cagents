@@ -6,7 +6,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     os::fd::{AsFd, OwnedFd},
     sync::{
         Arc, Mutex, OnceLock,
@@ -60,17 +60,21 @@ struct Pane {
     text_input: Option<(wire::Rect, bool)>,
     /// Pastes waiting for the system clipboard, by request.
     pastes: HashMap<u64, PendingPaste>,
-    /// Keys typed since a paste began, which wait for its text.
+    /// Input since a paste began, which waits for its text.
     held: Option<Held>,
+    /// When each paste key not yet followed by a paste was pressed. A
+    /// renderer pastes only after one.
+    paste_keys: VecDeque<Instant>,
     /// The text field each frame reports focused, by frame identifier.
     fields: HashMap<String, Field>,
     /// The frame whose field has the page's focus.
     field_frame: Option<String>,
 }
 
-/// Keys held while a paste finishes: the paste's text arrives from the
+/// Input held while a paste finishes: the paste's text arrives from the
 /// system clipboard after a round trip, and keys typed meanwhile, such as
-/// Enter to send what was pasted, belong after it.
+/// Enter to send what was pasted, belong after it. Clicks wait too, so a
+/// click can't move the caret or focus before the paste and the keys land.
 struct Held {
     keys: Vec<Request>,
     /// The hold's last extension: a release posted for an earlier one is
@@ -83,6 +87,9 @@ struct Held {
 /// no paste, and its keys wait only the first.
 const PASTE_START_WAIT_MS: i64 = 250;
 const PASTE_FINISH_WAIT_MS: i64 = 1000;
+
+/// How long after a paste key a renderer may start a paste.
+const PASTE_KEY_VALID: Duration = Duration::from_secs(2);
 
 /// A paste a frame started, which its renderer finishes with the text.
 struct PendingPaste {
@@ -429,6 +436,11 @@ pub fn handle(request: Option<Request>) {
                 browser.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&NO_RANGE), 0);
             }
             if pressed && pastes(&key, &code, modifiers) {
+                with_host(|host| {
+                    if let Some(state) = host.panes.get_mut(&pane) {
+                        state.paste_keys.push_back(Instant::now());
+                    }
+                });
                 hold(pane, PASTE_START_WAIT_MS, false);
             }
         }
@@ -451,10 +463,14 @@ fn pastes(key: &str, code: &str, modifiers: wire::Modifiers) -> bool {
     !alt && !meta && ((control && code == "KeyV") || (shift && !control && key == "Insert"))
 }
 
-/// Keeps a key or input method request for a pane whose paste is under
-/// way, to run once it finishes.
+/// Keeps an input request for a pane whose paste is under way, to run once
+/// it finishes, in order.
 fn hold_during_paste(request: Request) -> Option<Request> {
-    let (Request::Key { pane, .. } | Request::Ime { pane, .. }) = &request else {
+    let (Request::Key { pane, .. }
+    | Request::Ime { pane, .. }
+    | Request::Pointer { pane, .. }
+    | Request::Wheel { pane, .. }) = &request
+    else {
         return Some(request);
     };
     let pane = *pane;
@@ -759,6 +775,7 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
                 text_input: None,
                 pastes: HashMap::new(),
                 held: None,
+                paste_keys: VecDeque::new(),
                 fields: HashMap::new(),
                 field_frame: None,
             },
@@ -1043,8 +1060,33 @@ fn next_request(host: &mut Host) -> u64 {
     host.last_request
 }
 
-/// The page copied or cut text.
-pub fn copied(pane: PaneId, text: String) {
+/// Whether `frame` is the one in its browser with focus: the main frame
+/// when Chromium names none.
+fn frame_focused(pane: PaneId, frame: &Frame) -> bool {
+    let identifier = |frame: &Frame| CefString::from(&frame.identifier()).to_string();
+    match browser(pane).and_then(|browser| browser.focused_frame()) {
+        Some(focused) => identifier(&focused) == identifier(frame),
+        None => frame.is_main() == 1,
+    }
+}
+
+/// A frame went away: its field, if it had one, no longer has focus.
+pub fn frame_detached(pane: PaneId, frame: &Frame) {
+    let identifier = CefString::from(&frame.identifier()).to_string();
+    let had_field = with_host(|host| {
+        host.panes
+            .get(&pane)
+            .is_some_and(|state| state.fields.contains_key(&identifier))
+    });
+    if had_field {
+        focused_field(pane, identifier, None);
+    }
+}
+
+/// The page copied or cut text. Only the focused frame of the focused pane
+/// writes: a page can't bypass its own script's checks to write from the
+/// background.
+pub fn copied(pane: PaneId, frame: &Frame, text: String) {
     if text.len() > wire::MAX_CLIPBOARD_TEXT {
         eprintln!(
             "cagents-browser: did not copy {} bytes, over the {} MB the clipboard takes",
@@ -1053,7 +1095,9 @@ pub fn copied(pane: PaneId, text: String) {
         );
         return;
     }
-    if !with_host(|host| host.panes.contains_key(&pane)) {
+    let focused = with_host(|host| host.panes.get(&pane).is_some_and(|state| state.focused));
+    if !focused || !frame_focused(pane, frame) {
+        eprintln!("cagents-browser: ignored a copy from a frame without focus");
         return;
     }
     if text.len() <= wire::MAX_INLINE_TEXT {
@@ -1078,6 +1122,18 @@ pub fn paste_requested(pane: PaneId, frame: String, token: i32) {
     let id = with_host(|host| {
         let id = next_request(host);
         let state = host.panes.get_mut(&pane)?;
+        // Only a paste the person asked for reads the clipboard.
+        while state
+            .paste_keys
+            .front()
+            .is_some_and(|pressed| pressed.elapsed() > PASTE_KEY_VALID)
+        {
+            state.paste_keys.pop_front();
+        }
+        if state.paste_keys.pop_front().is_none() {
+            eprintln!("cagents-browser: ignored a paste without a paste key");
+            return None;
+        }
         state.pastes.insert(id, PendingPaste { frame, token });
         Some(id)
     });

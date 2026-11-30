@@ -408,6 +408,20 @@ fn send_history(pane: PaneId, browser: &BrowserHost) {
     }
 }
 
+wrap_frame_handler! {
+    struct FrameBuilder {
+        pane: Pane,
+    }
+
+    impl FrameHandler {
+        fn on_frame_detached(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>) {
+            if let Some(frame) = frame {
+                host::frame_detached(self.pane.0, frame);
+            }
+        }
+    }
+}
+
 /// A field's bounds from a focus message: four integers after its two flags.
 fn field_bounds(arguments: &ListValue) -> Option<Rect> {
     (arguments.size() >= 6 && (2..6).all(|index| arguments.get_type(index) == ValueType::INT)).then(
@@ -428,6 +442,7 @@ wrap_client! {
         load: LoadHandler,
         display: DisplayHandler,
         request: RequestHandler,
+        frame: FrameHandler,
     }
 
     impl Client {
@@ -436,6 +451,7 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> { Some(self.load.clone()) }
         fn display_handler(&self) -> Option<DisplayHandler> { Some(self.display.clone()) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(self.request.clone()) }
+        fn frame_handler(&self) -> Option<FrameHandler> { Some(self.frame.clone()) }
 
         fn on_process_message_received(
             &self,
@@ -460,7 +476,7 @@ wrap_client! {
                 }
                 render::PASTED_MESSAGE => host::release_held(pane, None),
                 render::COPY_MESSAGE if arguments.get_type(0) == ValueType::STRING => {
-                    host::copied(pane, CefString::from(&arguments.string(0)).to_string());
+                    host::copied(pane, frame, CefString::from(&arguments.string(0)).to_string());
                 }
                 render::PASTE_MESSAGE if arguments.get_type(0) == ValueType::INT => {
                     let frame_id = CefString::from(&frame.identifier()).to_string();
@@ -482,5 +498,6 @@ pub fn client(pane: PaneId) -> Client {
         LoadBuilder::new(pane),
         DisplayBuilder::new(pane),
         RequestBuilder::new(pane),
+        FrameBuilder::new(pane),
     )
 }

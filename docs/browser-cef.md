@@ -11,13 +11,13 @@ navigation and history, and report their address, title and loading state.
 They take the pointer, the wheel, the keyboard and input methods, show the
 page's pointer shape, and open a page's own drop-down lists over it. Text
 copied, cut or pasted in a page goes to and from the system clipboard, and
-a page's file input or save picker opens the system's file dialog.
+a page's file input opens the system's file dialog.
 
 Touch input is dropped. Cookie import is refused, and a page's popup
 becomes a new-window request. A hibernated pane reopens at its last
 address but without its back and forward history. Only text reaches the
-clipboard: a page that copies an image, or reads the clipboard with
-`navigator.clipboard.read` or `readText`, is refused. A paste is plain
+clipboard: a page that copies an image is refused, and pages can't read
+the clipboard with `navigator.clipboard.read` or `readText`. A paste is plain
 text, and it reaches the page as an event the page's scripts could have
 made, so a page that ignores those sees nothing pasted.
 
@@ -62,17 +62,26 @@ Chromium's subprocesses.
   Linux port does when a layout has no Latin letter on the key.
 - Chromium's own clipboard can't reach the system's: the host has no
   window for the compositor to give one to. So before a frame's own
-  scripts run, the host's renderer adds one that keeps a native function to
-  itself. Once the page's listeners have run a copy or cut, it sends the
-  page's own text if the page cancelled the event, or else the selection: a
-  copy's as it is then, a cut's as it was before. A selection in a password
-  field is never sent. `navigator.clipboard.writeText` and `write` work
-  from a focused page that the permissions policy lets write. The script
-  stops Chromium's paste event, asks the UI for the system clipboard's
-  text, and pastes that with a paste event and `insertText`. Keys typed
-  after a paste wait for it, for up to a second, so they land after the
-  pasted text. A middle click still pastes Chromium's primary selection.
-  Clipboard text longer than 8 KB travels in a memfd, up to 32 MB.
+  scripts run, the host's renderer adds one that keeps a native function,
+  and every built-in it uses later, to itself.
+  - A copy or cut is read while the page's listeners run and sent once
+    they finish: the page's own text if it cancelled the event, or else
+    the selection. A selection in a password field is never sent.
+  - `navigator.clipboard.writeText` and `write` work from a focused
+    document that the permissions policy lets write; `read` and
+    `readText` are refused. The host itself takes text only from the
+    focused frame of the focused pane, so a page in the background can't
+    write the clipboard however it tampers with its own scripts. The
+    permissions policy check runs in the page's renderer, so it holds
+    against the page's scripts but not a compromised renderer.
+  - A paste reads the system clipboard only after a paste key. The script
+    stops Chromium's paste event, asks the UI for the system clipboard's
+    text, and pastes that with a paste event and `insertText`. Input after
+    the paste key, typing and clicks alike, waits for the paste, up to
+    250 ms for it to start and a second more for it to finish, so it lands
+    after the pasted text. A middle click still pastes Chromium's primary
+    selection.
+  - Clipboard text longer than 8 KB travels in a memfd, up to 32 MB.
 - Each frame's renderer tells the host which element it focused. The
   input method is on while an editable field in the focused frame has
   focus, however it got it, and off otherwise; a password field asks the
