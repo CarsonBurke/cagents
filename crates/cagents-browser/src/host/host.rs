@@ -1455,6 +1455,7 @@ pub fn closed(pane: PaneId) {
 /// Copies a painted frame into a free buffer of the pane's pool and tells
 /// the UI to present it, or keeps a popup's frame to copy over the view's.
 pub fn painted(pane: PaneId, popup: bool, dirty: &[Rect], info: &AcceleratedPaintInfo) {
+    crate::spike::painted(pane);
     let coded = wire::Size::new(
         info.extra.coded_size.width.max(0) as u32,
         info.extra.coded_size.height.max(0) as u32,

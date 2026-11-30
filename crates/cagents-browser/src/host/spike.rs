@@ -196,3 +196,20 @@ pub fn probe(pane: PaneId, browser: &Browser) {
     );
     eprintln!("cagents-browser[spike]: pane {} execute_dev_tools_method -> {sent}", pane.0);
 }
+
+static PAINTS: Mutex<Option<std::collections::BTreeMap<u64, u64>>> = Mutex::new(None);
+
+/// Counts CEF's accelerated paints per pane; a thread logs the counts each
+/// second when `CAGENTS_SPIKE_PAINTS` is set.
+pub fn painted(pane: PaneId) {
+    let mut paints = PAINTS.lock().unwrap();
+    let first = paints.is_none();
+    *paints.get_or_insert_with(Default::default).entry(pane.0).or_default() += 1;
+    if first && std::env::var_os("CAGENTS_SPIKE_PAINTS").is_some() {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let counts = PAINTS.lock().unwrap().clone().unwrap_or_default();
+            eprintln!("cagents-browser[spike]: paints {counts:?}");
+        });
+    }
+}
