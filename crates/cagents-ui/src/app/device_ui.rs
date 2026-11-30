@@ -455,8 +455,19 @@ impl LostProbe {
         self.answered(now);
     }
 
+    /// A read of `project` ended other than by losing the connection or
+    /// succeeding, so nothing is kept for it.
+    pub(super) fn forget(&mut self, project: ProjectId) {
+        self.reading.remove(&project);
+        self.benched.remove(&project);
+    }
+
     /// Someone is looking again: read a lost project now, whatever the wait.
+    /// Projects waiting on their own failures start over too, since a
+    /// connection that dropped and returned repeatedly may have benched
+    /// projects that were never at fault; it costs a read each per focus.
     pub(super) fn wake(&mut self, now: Instant) {
+        self.benched.clear();
         if self.at.is_some() {
             self.at = Some(now);
         }
@@ -757,9 +768,11 @@ impl Cagents {
             .iter_mut()
             .find(|project| project.id == project_id)
         else {
+            self.device_ui.probe.forget(project_id);
             return Task::none();
         };
         if self.project_ui.closed.contains(&project.repository) {
+            self.device_ui.probe.forget(project_id);
             if self
                 .device_ui
                 .entering
@@ -773,6 +786,7 @@ impl Cagents {
         let navigation = match result {
             Ok(navigation) if navigation.repository == project.repository => navigation,
             Ok(_) => {
+                self.device_ui.probe.forget(project_id);
                 self.status = Some(TransientNotice::warning(
                     "The device returned a different project identity",
                 ));
@@ -821,6 +835,7 @@ impl Cagents {
                     }
                     ReadFailure::Failed(_) => {
                         self.device_ui.disconnected.remove(&project_id);
+                        self.device_ui.probe.forget(project_id);
                         Some(TransientNotice::warning(reason.clone()))
                     }
                 };
@@ -4901,9 +4916,18 @@ mod tests {
         assert!(!probe.eligible(failing, now + LOST_PROJECT_FIRST));
         assert!(probe.eligible(failing, now + LOST_PROJECT_FIRST * 3));
         assert!(probe.eligible(other, now));
-        // Its own answer clears it.
+        // Someone looking again gives it another read, in case a connection
+        // that dropped and returned repeatedly benched it unfairly.
+        probe.wake(now);
+        assert!(probe.eligible(failing, now));
+        assert_eq!(strike(&mut probe, now), LOST_PROBE_CAP);
+        // Its own answer clears it, as does a read ending some other way.
         probe.recovered(failing, now);
         assert!(probe.eligible(failing, now));
+        strike(&mut probe, now);
+        probe.forget(failing);
+        assert!(probe.eligible(failing, now));
+        assert!(probe.reading.is_empty());
     }
 
     fn device_projects(names: &[&str]) -> (Cagents, Vec<ProjectId>) {
