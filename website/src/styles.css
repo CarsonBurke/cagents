@@ -1376,6 +1376,10 @@ main > .section:has(+ .closing) {
 /* Phones list each capability with the agents beneath it rather than
    scrolling a table sideways. */
 @media (max-width: 39.99rem) {
+  .support-table {
+    position: relative;
+  }
+
   .support-table table,
   .support-table tbody,
   .support-table tr {
@@ -1383,8 +1387,15 @@ main > .section:has(+ .closing) {
     min-width: 0;
   }
 
+  /* Hidden from view but not from screen readers, which still name each
+     cell's agent from its column. */
   .support-table thead {
-    display: none;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   .support-table tbody tr {
@@ -1413,7 +1424,7 @@ main > .section:has(+ .closing) {
   }
 
   .support-table td::after {
-    content: attr(data-agent);
+    content: attr(data-agent) / "";
     position: absolute;
     top: 0.125rem;
     left: 0;
@@ -1560,7 +1571,9 @@ main > .section:has(+ .closing) {
   max-width: 34rem;
 }
 
-.feature :is(h2, h3) {
+/* The home tour's features are h3s under one h2; a feature page's rows are
+   sections of their own, with h2s the size of every other section's. */
+.feature h3 {
   font-size: clamp(1.5rem, 0.8vw + 1.2rem, 1.75rem);
   line-height: 1.2;
   letter-spacing: -0.02em;

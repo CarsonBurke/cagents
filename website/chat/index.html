@@ -37,10 +37,10 @@
           </p>
         </header>
         <ul class="checklist">
-          <li><span><strong>Finished reasoning folds away.</strong> It collapses into a summary you can expand.</span></li>
+          <li><span><strong>Finished reasoning folds away.</strong> It collapses so the answer stays in view.</span></li>
           <li><span><strong>Find opens what matches.</strong> <span class="keys" data-platform="linux"><kbd>Ctrl</kbd>+<kbd>F</kbd></span><span class="keys" data-platform="mac" hidden><kbd aria-label="Command F">⌘F</kbd></span> searches the conversation and expands the steps it finds.</span></li>
           <li><span><strong>Paths open in the editor.</strong> A <code>src/auth.rs:42:7</code> in a reply opens that line.</span></li>
-          <li><span><strong>Context stays in view.</strong> The meter shows how much context is left, or how long until the agent compacts.</span></li>
+          <li><span><strong>Context stays in view.</strong> The meter shows how much context is left, or how close the agent is to compacting.</span></li>
           <li><span><strong>Mention files and paste images.</strong> Type <code>@</code> for a file; pasted images are labelled <code>[Image 1]</code>, <code>[Image 2]</code> and so on.</span></li>
         </ul>
       </section>
@@ -49,10 +49,10 @@
         <div class="feature-copy">
           <h2 id="terminal-title">The same session in a terminal</h2>
           <p>
-            Switch a Claude Code, Codex, Oh My Pi or Antigravity chat to the
-            agent's own terminal interface and back. cagents uses the
+            Switch a Claude Code, Codex, Oh My Pi, Antigravity or Muse chat to
+            the agent's own terminal interface and back. cagents uses the
             provider's exact conversation, never the most recent one, so
-            nothing is forked or lost.
+            nothing is forked.
           </p>
           <p>
             Codex shows both views of one live thread, even mid-response. The
@@ -77,7 +77,7 @@
           </p>
         </header>
         <ul class="checklist">
-          <li><span><strong>See what's queued.</strong> Waiting messages sit above the composer, where you can copy or remove one, or take it back to revise.</span></li>
+          <li><span><strong>See what's queued.</strong> Waiting messages sit above the composer, where you can copy or remove one, or take it back to revise, where the agent allows it.</span></li>
           <li><span><strong>Ask on the side.</strong> In Claude Code and Codex, <code>/btw</code> asks a quick question about the conversation while the turn keeps running, without adding to it.</span></li>
           <li><span><strong>Follow subagents.</strong> Child agents open in their own tabs, with working ones first.</span></li>
           <li><span><strong>Pick up where you left off.</strong> Resume any saved conversation, including ones started outside cagents, by title, project or account.</span></li>
@@ -95,25 +95,25 @@
           </p>
         </header>
         <div class="support-table">
-          <table>
-            <thead>
-              <tr><th scope="col"><span class="visually-hidden">Capability</span></th><th scope="col">Claude Code</th><th scope="col">Codex</th><th scope="col">Oh My Pi</th></tr>
+          <table role="table">
+            <thead role="rowgroup">
+              <tr role="row"><th scope="col" role="columnheader"><span class="visually-hidden">Capability</span></th><th scope="col" role="columnheader">Claude Code</th><th scope="col" role="columnheader">Codex</th><th scope="col" role="columnheader">Oh My Pi</th></tr>
             </thead>
-            <tbody>
-              <tr><th scope="row">Steer, queue and interrupt</th><td class="yes" data-agent="Claude Code">Yes</td><td class="yes" data-agent="Codex">Yes</td><td class="yes" data-agent="Oh My Pi">Yes</td></tr>
-              <tr><th scope="row">Switch to a terminal and back</th><td class="yes" data-agent="Claude Code">Hands over</td><td class="yes" data-agent="Codex">Same live thread</td><td class="yes" data-agent="Oh My Pi">Hands over</td></tr>
-              <tr><th scope="row">Resume conversations from outside cagents</th><td class="yes" data-agent="Claude Code">Yes</td><td class="yes" data-agent="Codex">Yes</td><td class="yes" data-agent="Oh My Pi">Yes</td></tr>
-              <tr><th scope="row">Subagent tabs</th><td class="yes" data-agent="Claude Code">Yes</td><td class="yes" data-agent="Codex">Yes, nested too</td><td class="yes" data-agent="Oh My Pi">Read-only</td></tr>
-              <tr><th scope="row">Branch a conversation</th><td class="no" data-agent="Claude Code">No</td><td class="yes" data-agent="Codex">Yes</td><td class="yes" data-agent="Oh My Pi">Yes</td></tr>
-              <tr><th scope="row">Side questions with <code>/btw</code></th><td class="yes" data-agent="Claude Code">Yes</td><td class="yes" data-agent="Codex">Yes</td><td class="no" data-agent="Oh My Pi">No</td></tr>
-              <tr><th scope="row">Suggested next prompt</th><td class="yes" data-agent="Claude Code">Yes</td><td class="yes" data-agent="Codex">Yes</td><td class="no" data-agent="Oh My Pi">No</td></tr>
+            <tbody role="rowgroup">
+              <tr role="row"><th scope="row" role="rowheader">Steer, queue and interrupt</th><td role="cell" class="yes" data-agent="Claude Code">Yes</td><td role="cell" class="yes" data-agent="Codex">Yes</td><td role="cell" class="yes" data-agent="Oh My Pi">Yes</td></tr>
+              <tr role="row"><th scope="row" role="rowheader">Switch to a terminal and back</th><td role="cell" class="yes" data-agent="Claude Code">Hands over</td><td role="cell" class="yes" data-agent="Codex">Same live thread</td><td role="cell" class="yes" data-agent="Oh My Pi">Hands over</td></tr>
+              <tr role="row"><th scope="row" role="rowheader">Resume conversations from outside cagents</th><td role="cell" class="yes" data-agent="Claude Code">Yes</td><td role="cell" class="yes" data-agent="Codex">Yes</td><td role="cell" class="yes" data-agent="Oh My Pi">Yes</td></tr>
+              <tr role="row"><th scope="row" role="rowheader">Subagent tabs</th><td role="cell" class="yes" data-agent="Claude Code">Yes</td><td role="cell" class="yes" data-agent="Codex">Yes, nested too</td><td role="cell" class="yes" data-agent="Oh My Pi">Read-only</td></tr>
+              <tr role="row"><th scope="row" role="rowheader">Branch a conversation</th><td role="cell" class="no" data-agent="Claude Code">No</td><td role="cell" class="yes" data-agent="Codex">Yes</td><td role="cell" class="yes" data-agent="Oh My Pi">Yes</td></tr>
+              <tr role="row"><th scope="row" role="rowheader">Side questions with <code>/btw</code></th><td role="cell" class="yes" data-agent="Claude Code">Yes</td><td role="cell" class="yes" data-agent="Codex">Yes</td><td role="cell" class="no" data-agent="Oh My Pi">No</td></tr>
+              <tr role="row"><th scope="row" role="rowheader">Suggested next prompt</th><td role="cell" class="yes" data-agent="Claude Code">Yes</td><td role="cell" class="yes" data-agent="Codex">Yes</td><td role="cell" class="no" data-agent="Oh My Pi">No</td></tr>
             </tbody>
           </table>
         </div>
         <p class="fine">
           Antigravity and Muse chats get models, thinking levels, modes,
-          approvals, stop and images where the agent offers them. Antigravity
-          switches to its terminal and back; Muse stays in chat.
+          approvals, stop and images where the agent offers them, and switch to
+          their terminals and back.
         </p>
       </section>
 
@@ -125,7 +125,7 @@
           <details><summary>Does native chat scrape the terminal?</summary><p>No. It uses each agent's structured protocol. Controls the agent doesn't support are hidden rather than imitated with keystrokes.</p></details>
           <details><summary>Does closing the window stop a chat?</summary><p>No. A background process runs your chats, so they keep working with the window closed and reconnect when you open cagents again.</p></details>
           <details><summary>Is switching to the terminal a fork?</summary><p>No. cagents opens the provider's exact conversation by its ID. With Codex both views share one live thread; with the other agents, one side stops while the other runs.</p></details>
-          <details><summary>Can I branch a Claude Code conversation?</summary><p>Not yet: Claude Code has no native branch control. Codex can branch into a separate conversation, and Oh My Pi can branch before any of your messages.</p></details>
+          <details><summary>Can I branch a Claude Code conversation?</summary><p>Not yet: Claude Code has no native branch control. Codex can branch into a separate conversation, and Oh My Pi can branch from before any message you sent, which comes back as a draft.</p></details>
           <details><summary>Which agent versions does it need?</summary><p>Install the agents' own command-line tools as usual; run <code>cagents provider status</code> to see which ones cagents finds and their versions. With Claude Code older than 2.1.286, messages you send during a turn wait until it ends.</p></details>
         </div>
       </section>

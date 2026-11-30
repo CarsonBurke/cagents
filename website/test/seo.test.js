@@ -34,6 +34,14 @@ function node(schema, type) {
   return nodes[0];
 }
 
+// One title first, and no heading skips a level below it.
+function assertOutline(html, page) {
+  const headings = [...html.matchAll(/<h([1-6])\b/g)].map(([, level]) => Number(level));
+  assert.equal(headings.filter((level) => level === 1).length, 1, page);
+  assert.equal(headings[0], 1, page);
+  headings.reduce((previous, level) => (assert.ok(level <= previous + 1, `${page}: h${previous} then h${level}`), level));
+}
+
 function pngSize(image) {
   assert.equal(image.subarray(12, 16).toString(), "IHDR");
   return [image.readUInt32BE(16), image.readUInt32BE(20)];
@@ -146,17 +154,14 @@ test("the built home page has a canonical preview and structured data matching i
     assert.equal(node(graph, "WebPage").isPartOf["@id"], website["@id"]);
     assert.deepEqual(node(graph, "BreadcrumbList").itemListElement.map(({ name, item }) => [name, item]),
       [["cagents", SITE], [HUB.name, new URL(HUB.path, SITE).href], [features[key].name, canonical]]);
-    // One title, and no heading skips a level below it.
-    const headings = [...feature.matchAll(/<h([1-6])\b/g)].map(([, level]) => Number(level));
-    assert.equal(headings.filter((level) => level === 1).length, 1);
-    assert.equal(headings[0], 1);
-    headings.reduce((previous, level) => (assert.ok(level <= previous + 1, `h${previous} then h${level}`), level));
+    assertOutline(feature, path);
     // The structured answers are the ones the page shows.
     const faq = node(graph, "FAQPage").mainEntity.map(({ name, acceptedAnswer }) => [name, acceptedAnswer.text]);
     const shown = [...feature.match(/<section\b[^>]*\bid="faq"[\s\S]*?<\/section>/)[0].matchAll(/<summary>([^<]+)<\/summary>/g)].map(([, question]) => question);
     assert.ok(faq.length >= 3);
     assert.deepEqual(faq.map(([question]) => escapeHtml(question)), shown);
-    for (const [, answer] of faq) assert.ok(answer.length > 40 && !/[<>]/.test(answer), answer);
+    // Answers are plain text: no markup, and every character reference decoded.
+    for (const [, answer] of faq) assert.ok(answer.length > 40 && !/[<>]|&#?\w+;/.test(answer), answer);
     assert.match(feature, /<img src="\/assets\/[^\"]+\.webp" width="\d+" height="\d+" alt="[^\"]+"/);
     const main = feature.slice(feature.indexOf("<main"), feature.indexOf("</main>"));
     // The hero offers each visitor one download.
@@ -178,6 +183,7 @@ test("the built home page has a canonical preview and structured data matching i
   const hub = await readFile(join(outDir, HUB.path, "index.html"), "utf8");
   titles.add(hub.match(/<title>([^<]+)<\/title>/)[1]);
   descriptions.add(hub.match(/<meta name="description" content="([^"]+)"/)[1]);
+  assertOutline(hub, HUB.path);
   const collection = node(structuredData(hub), "CollectionPage");
   assert.equal(collection.url, new URL(HUB.path, SITE).href);
   assert.deepEqual(collection.hasPart.map(({ url }) => url), paths.map((path) => new URL(path, SITE).href));
@@ -190,6 +196,7 @@ test("the built home page has a canonical preview and structured data matching i
   // absolute address, and search engines leave it out.
   const missing = await readFile(join(outDir, "404.html"), "utf8");
   assert.match(missing, /<meta name="robots" content="noindex" \/>/);
+  assertOutline(missing, "404.html");
   assert.doesNotMatch(missing, /rel="canonical"|<!--[\w:-]+-->/);
   assert.doesNotMatch(sitemap, /404/);
   const urls = [...missing.matchAll(/\b(?:href|src)="([^"]+)"/g)].map(([, url]) => url);
