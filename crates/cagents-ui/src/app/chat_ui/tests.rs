@@ -44,10 +44,7 @@ fn remote_resume_command_preserves_draft_without_opening_desktop_history() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     drop(app.insert_chat_card(session, None, None));
     let card = app.workspace.focused().unwrap();
-    let runtime = match app.cards.get_mut(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => unreachable!(),
-    };
+    let runtime = chat_runtime_mut(&mut app, card);
     let target = runtime.target;
     let draft = "/resume private project";
     runtime.replace_draft(text_editor::Content::with_text(draft));
@@ -92,9 +89,7 @@ fn remote_resume_command_preserves_draft_without_opening_desktop_history() {
 
 #[test]
 fn accepting_next_prompt_suggestion_preserves_newer_user_input_and_requires_exact_observation() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("session"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, _, target) = live_app(Some("session"));
     let runtime = app.chat_runtime_mut(target).unwrap();
     let suggestion = chat::PromptSuggestion {
         session_id: "session".into(),
@@ -128,9 +123,7 @@ fn accepting_next_prompt_suggestion_preserves_newer_user_input_and_requires_exac
 
 #[test]
 fn typing_and_clearing_before_delayed_suggestion_keeps_it_dismissed_for_that_turn() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("session"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("session"));
     show_chat_snapshot_for_test(
         &mut app,
         card,
@@ -166,9 +159,7 @@ fn typing_and_clearing_before_delayed_suggestion_keeps_it_dismissed_for_that_tur
 
 #[test]
 fn a_stopped_claude_pane_keeps_its_permissions_surface_without_refreshing_the_actor() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("permissions"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some("permissions"));
     let runtime = app.chat_runtime_mut(target).unwrap();
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.ready = true;
@@ -215,9 +206,7 @@ fn a_stopped_claude_pane_keeps_its_permissions_surface_without_refreshing_the_ac
 
 #[test]
 fn a_stopped_pane_cannot_take_back_a_stale_provider_queue_entry() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("queued"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some("queued"));
     let runtime = app.chat_runtime_mut(target).unwrap();
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.capabilities.queue_remove = true;
@@ -247,12 +236,8 @@ fn a_stopped_pane_cannot_take_back_a_stale_provider_queue_entry() {
 
 #[test]
 fn native_permissions_opens_locally_even_while_busy_and_preserves_attachments() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("permissions"));
-    let runtime = match app.cards.get_mut(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => unreachable!(),
-    };
+    let (mut app, card, _) = live_app(Some("permissions"));
+    let runtime = chat_runtime_mut(&mut app, card);
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;
     snapshot.capabilities.permission_modes = vec!["manual".into(), "auto".into()];
@@ -261,10 +246,7 @@ fn native_permissions_opens_locally_even_while_busy_and_preserves_attachments() 
         description: "Provider dialog".into(),
     });
     runtime.replace_draft(text_editor::Content::with_text("/PERMISSIONS"));
-    runtime.attachments.push(Attachment {
-        path: "retained.png".into(),
-        reference: None,
-    });
+    runtime.attachments.push(Attachment::file("retained.png"));
     let target = runtime.target;
     drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
     let runtime = chat_runtime(&app, card);
@@ -291,12 +273,8 @@ fn native_permissions_opens_locally_even_while_busy_and_preserves_attachments() 
 /// no error, and its turn keeps its own outcome.
 #[test]
 fn a_refused_composer_action_is_a_note_at_the_composer_not_the_conversations_error() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("permissions"));
-    let runtime = match app.cards.get_mut(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => unreachable!(),
-    };
+    let (mut app, card, _) = live_app(Some("permissions"));
+    let runtime = chat_runtime_mut(&mut app, card);
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.capabilities.permission_modes = vec!["manual".into(), "auto".into()];
     snapshot.commands.push(chat::SlashCommand {
@@ -344,12 +322,8 @@ fn a_refused_composer_action_is_a_note_at_the_composer_not_the_conversations_err
 
 #[test]
 fn permission_retry_preserves_the_draft_and_requires_a_current_exact_action() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("permissions"));
-    let runtime = match app.cards.get_mut(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => unreachable!(),
-    };
+    let (mut app, card, _) = live_app(Some("permissions"));
+    let runtime = chat_runtime_mut(&mut app, card);
     Arc::make_mut(&mut runtime.snapshot)
         .permission_denials
         .push(chat::PermissionDenial {
@@ -361,10 +335,7 @@ fn permission_retry_preserves_the_draft_and_requires_a_current_exact_action() {
             agent_id: None,
         });
     runtime.replace_draft(text_editor::Content::with_text("Keep this next task"));
-    runtime.attachments.push(Attachment {
-        path: "retained.png".into(),
-        reference: None,
-    });
+    runtime.attachments.push(Attachment::file("retained.png"));
     let target = runtime.target;
     drop(app.handle_chat_ui(Action::PermissionRetry(target, "stale".into())));
     assert_eq!(
@@ -389,16 +360,11 @@ fn permission_retry_preserves_the_draft_and_requires_a_current_exact_action() {
 #[test]
 fn permission_retry_promotes_recalled_text_for_navigation_and_persistence() {
     for recalled_steps in [1, 2] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some("permissions"));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app(Some("permissions"));
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.history = vec!["older sent prompt".into(), "newest sent prompt".into()];
         runtime.replace_draft(text_editor::Content::with_text("original unsent draft"));
-        runtime.attachments.push(Attachment {
-            path: "retained.png".into(),
-            reference: None,
-        });
+        runtime.attachments.push(Attachment::file("retained.png"));
         Arc::make_mut(&mut runtime.snapshot)
             .permission_denials
             .push(chat::PermissionDenial {
@@ -458,12 +424,8 @@ fn permission_retry_promotes_recalled_text_for_navigation_and_persistence() {
 
 #[test]
 fn composer_thumbnail_lifecycle_tracks_attach_remove_submit_and_take_back() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let runtime = match app.cards.get_mut(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => unreachable!(),
-    };
+    let (mut app, card, _) = draft_app();
+    let runtime = chat_runtime_mut(&mut app, card);
     let path = PathBuf::from("/fixture/image.png");
     runtime.attach([path.clone()]);
     assert_eq!(runtime.thumbnails.subscriptions(runtime.target).len(), 1);
@@ -515,8 +477,7 @@ fn composer_thumbnail_lifecycle_tracks_attach_remove_submit_and_take_back() {
 /// the draft they left and any later edit of the next draft.
 #[test]
 fn a_queued_message_keeps_its_image_previews() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     let path = PathBuf::from("/fixture/image.png");
     let target = chat_runtime(&app, card).target;
     app.chat_runtime_mut(target).unwrap().attach([path.clone()]);
@@ -578,12 +539,8 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
             .expect("the action reports its outcome")
     }
     let _context = text_copy::isolated_context();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let runtime = match app.cards.get_mut(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => unreachable!(),
-    };
+    let (mut app, card, _) = draft_app();
+    let runtime = chat_runtime_mut(&mut app, card);
     runtime.set_visible(true).unwrap();
     let content = ItemContent::Image {
         path: "shots/result.png".into(),
@@ -745,12 +702,8 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
 
 #[test]
 fn only_literal_image_paths_are_offered_for_copying() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let runtime = match app.cards.get_mut(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => unreachable!(),
-    };
+    let (mut app, card, _) = draft_app();
+    let runtime = chat_runtime_mut(&mut app, card);
     let image = |path: &str, reference: Option<chat::ImageReference>| ItemContent::Image {
         path: path.into(),
         description: String::new(),
@@ -807,27 +760,21 @@ fn only_literal_image_paths_are_offered_for_copying() {
 
 #[test]
 fn image_loads_ignore_replaced_items_and_retired_runtime_generations() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     let image = |path: &str| {
-        Arc::new(chat::Item {
-            id: "image".into(),
-            role: chat::Role::Assistant,
-            content: ItemContent::Image {
+        item(
+            "image",
+            chat::Role::Assistant,
+            ItemContent::Image {
                 path: path.into(),
                 description: "Image".into(),
                 reference: None,
             },
-            started_at: None,
-            at: None,
-        })
+        )
     };
     let old = image("/old.png");
     let current = image("/current.png");
-    let runtime = match app.cards.get_mut(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => unreachable!(),
-    };
+    let runtime = chat_runtime_mut(&mut app, card);
     runtime.visible.store(true, Ordering::Relaxed);
     let mut cached = CachedItem::new(&current.content, runtime.syntax_theme);
     cached.image_source = Some(current.clone());
@@ -873,22 +820,18 @@ fn image_loads_ignore_replaced_items_and_retired_runtime_generations() {
 }
 #[test]
 fn image_refresh_invalidates_tail_token_collisions_and_accepts_equal_content_replacements() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("images"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("images"));
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
     let image = |prefix: &str| {
-        Arc::new(chat::Item {
-            id: "image".into(),
-            role: chat::Role::Assistant,
-            content: ItemContent::Image {
+        item(
+            "image",
+            chat::Role::Assistant,
+            ItemContent::Image {
                 path: format!("/{prefix}/{}.png", "same-tail".repeat(20)),
                 description: "Image".into(),
                 reference: None,
             },
-            started_at: None,
-            at: None,
-        })
+        )
     };
     let old = image("old");
     let changed = image("new");
@@ -965,17 +908,15 @@ fn image_refresh_invalidates_tail_token_collisions_and_accepts_equal_content_rep
     assert!(cached.image_source.is_none());
 }
 fn preview_item(id: &str) -> Arc<chat::Item> {
-    Arc::new(chat::Item {
-        id: id.into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Image {
+    item(
+        id,
+        chat::Role::Assistant,
+        ItemContent::Image {
             path: format!("/{id}.png"),
             description: id.into(),
             reference: None,
         },
-        started_at: None,
-        at: None,
-    })
+    )
 }
 fn preview_png() -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -1010,9 +951,7 @@ fn finish_preview(runtime: &mut Runtime, item: &Arc<chat::Item>, loaded: images:
 #[test]
 fn preview_pressure_admits_newer_images_only_after_retained_trees_release_pixels() {
     use iced::advanced::{layout, widget::Tree};
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, _, target) = draft_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     let items: Vec<_> = (0..3)
         .map(|index| preview_item(&format!("image-{index}")))
@@ -1115,9 +1054,7 @@ fn preview_pressure_admits_newer_images_only_after_retained_trees_release_pixels
 }
 #[test]
 fn preview_interest_bounds_manual_requests_and_suppresses_over_budget_recent_candidates() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, _, target) = draft_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     let items: Vec<_> = (0..20)
         .map(|index| preview_item(&format!("image-{index}")))
@@ -1169,9 +1106,7 @@ fn preview_interest_bounds_manual_requests_and_suppresses_over_budget_recent_can
 }
 #[test]
 fn preview_transient_pressure_retries_without_retiring_ready_images() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, _, target) = draft_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     let items: Vec<_> = (0..3)
         .map(|index| preview_item(&format!("image-{index}")))
@@ -1216,9 +1151,7 @@ fn preview_transient_pressure_retries_without_retiring_ready_images() {
 
 #[test]
 fn preview_hide_and_subagent_switch_release_owners_and_fence_late_attempts() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = draft_app();
     let parent = preview_item("parent");
     let child = preview_item("child-image");
     let bytes = preview_png();
@@ -1233,17 +1166,11 @@ fn preview_hide_and_subagent_switch_release_owners_and_fence_late_attempts() {
     );
     Arc::make_mut(&mut runtime.snapshot)
         .subagents
-        .push(chat::Subagent {
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            id: "child".into(),
-            kind: "fixture".into(),
-            description: "Child".into(),
-            status: chat::ToolStatus::Succeeded,
-            background: false,
-            items: vec![child.clone()],
-        });
+        .push(subagent(
+            "child",
+            chat::ToolStatus::Succeeded,
+            vec![child.clone()],
+        ));
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("child".into()))));
     assert!(chat_runtime(&app, card).cache[&parent.id].image.is_none());
     // The real lease can now be acquired for the selected transcript.
@@ -1284,9 +1211,7 @@ fn preview_hide_and_subagent_switch_release_owners_and_fence_late_attempts() {
 }
 #[test]
 fn explicit_preview_pressure_can_retire_automatic_owners_in_other_panes() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let owner = draft_chat(&mut app);
-    let owner_target = chat_runtime(&app, owner).target;
+    let (mut app, owner, owner_target) = draft_app();
     let requested_card = draft_chat(&mut app);
     let target = chat_runtime(&app, requested_card).target;
     let old = preview_item("old");
@@ -1326,12 +1251,8 @@ fn explicit_preview_pressure_can_retire_automatic_owners_in_other_panes() {
 
 #[test]
 fn image_loading_only_subscribes_recent_visible_images_and_explicit_older_requests() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let runtime = match app.cards.get_mut(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => unreachable!(),
-    };
+    let (mut app, card, _) = draft_app();
+    let runtime = chat_runtime_mut(&mut app, card);
     let items: Vec<Arc<chat::Item>> = (0..20)
         .map(|index| {
             Arc::new(chat::Item {
@@ -1357,33 +1278,21 @@ fn image_loading_only_subscribes_recent_visible_images_and_explicit_older_reques
     assert_eq!(images::subscriptions(runtime).len(), 1);
     images::request(runtime, "image-0");
     assert_eq!(images::subscriptions(runtime).len(), 1);
-    let child = Arc::new(chat::Item {
-        id: "child-image".into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Image {
+    let child = item(
+        "child-image",
+        chat::Role::Assistant,
+        ItemContent::Image {
             path: "/child.png".into(),
             description: "Child".into(),
             reference: None,
         },
-        started_at: None,
-        at: None,
-    });
+    );
     let mut cached = CachedItem::new(&child.content, runtime.syntax_theme);
     cached.image_source = Some(child.clone());
     runtime.child_cache.insert(child.id.clone(), cached);
     Arc::make_mut(&mut runtime.snapshot)
         .subagents
-        .push(chat::Subagent {
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            id: "child".into(),
-            kind: "fixture".into(),
-            description: "Child".into(),
-            status: chat::ToolStatus::Succeeded,
-            background: false,
-            items: vec![child],
-        });
+        .push(subagent("child", chat::ToolStatus::Succeeded, vec![child]));
     // Hidden child transcripts and the explicit parent request do not
     // consume worker slots while another transcript is selected.
     assert_eq!(images::subscriptions(runtime).len(), 1);
@@ -1399,13 +1308,7 @@ fn followup(id: u64, text: &str, paths: &[&str]) -> Followup {
         id,
         text: text.into(),
         preview: prompt::queue_preview(text),
-        attachments: paths
-            .iter()
-            .map(|path| Attachment {
-                path: path.into(),
-                reference: None,
-            })
-            .collect(),
+        attachments: paths.iter().map(Attachment::file).collect(),
     }
 }
 
@@ -1438,13 +1341,9 @@ fn paths(attachments: &[Attachment]) -> Vec<&Path> {
 /// named a picker that takes the keyboard itself.
 #[test]
 fn a_pressed_send_control_returns_the_keyboard_to_the_composer() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("send-control"));
+    let (mut app, card, _) = live_app(Some("send-control"));
     let composer = card_control_id(card, "chat-composer");
-    let runtime = match app.cards.get_mut(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => unreachable!(),
-    };
+    let runtime = chat_runtime_mut(&mut app, card);
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;
     snapshot.capabilities.queue = false;
@@ -1469,12 +1368,8 @@ fn a_pressed_send_control_returns_the_keyboard_to_the_composer() {
 
 #[test]
 fn a_busy_provider_without_native_queue_keeps_a_followup_editable() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("followup"));
-    let runtime = match app.cards.get_mut(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => unreachable!(),
-    };
+    let (mut app, card, _) = live_app(Some("followup"));
+    let runtime = chat_runtime_mut(&mut app, card);
     Arc::make_mut(&mut runtime.snapshot).busy = true;
     Arc::make_mut(&mut runtime.snapshot).capabilities.queue = false;
     runtime.replace_draft(text_editor::Content::with_text("next task"));
@@ -1496,9 +1391,7 @@ fn a_busy_provider_without_native_queue_keeps_a_followup_editable() {
 
 #[test]
 fn local_followups_stay_separate_and_are_taken_back_or_removed_one_at_a_time() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("followup"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("followup"));
     let runtime = app.chat_runtime_mut(target).unwrap();
     Arc::make_mut(&mut runtime.snapshot).busy = true;
     Arc::make_mut(&mut runtime.snapshot).capabilities.queue = false;
@@ -1575,9 +1468,7 @@ fn local_followups_stay_separate_and_are_taken_back_or_removed_one_at_a_time() {
 
 #[test]
 fn taking_a_message_back_keeps_the_draft_a_history_walk_set_aside() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("followup"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("followup"));
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.remember("sent earlier".into());
     runtime.followups.push(followup(0, "waiting", &[]));
@@ -1594,9 +1485,7 @@ fn taking_a_message_back_keeps_the_draft_a_history_walk_set_aside() {
 fn a_local_followup_resumes_when_idle_arrives_before_an_unrelated_ack() {
     for refreshing in [false, true] {
         for result in [Ok(()), Err("fixture refused selection".into())] {
-            let mut app = crate::app::tests::context_inspector_test_app(false);
-            let card = live_chat(&mut app, Some("followup"));
-            let target = chat_runtime(&app, card).target;
+            let (mut app, card, target) = live_app(Some("followup"));
             let runtime = app.chat_runtime_mut(target).unwrap();
             Arc::make_mut(&mut runtime.snapshot).busy = true;
             Arc::make_mut(&mut runtime.snapshot).capabilities.queue = false;
@@ -1632,9 +1521,7 @@ fn a_local_followup_resumes_when_idle_arrives_before_an_unrelated_ack() {
 
 #[test]
 fn a_combined_followup_is_sent_as_one_prompt_and_keeps_the_new_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("followup"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("followup"));
     app.chat_runtime_mut(target).unwrap().show(true);
     let runtime = app.chat_runtime_mut(target).unwrap();
     Arc::make_mut(&mut runtime.snapshot).busy = true;
@@ -1667,9 +1554,7 @@ fn a_combined_followup_is_sent_as_one_prompt_and_keeps_the_new_draft() {
 
 #[test]
 fn a_rejected_combined_followup_restores_order_without_consuming_an_inflight_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("followup"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("followup"));
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.followups = vec![
         followup(0, "first", &["first.png"]),
@@ -1715,9 +1600,7 @@ fn a_rejected_combined_followup_restores_order_without_consuming_an_inflight_dra
 /// turn they start rather than going out beside them.
 #[test]
 fn a_followup_written_while_others_are_sent_waits_for_the_next_turn() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("followup"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("followup"));
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.followups = vec![followup(0, "first", &[])];
     runtime.next_written = 1;
@@ -1744,18 +1627,13 @@ fn a_followup_written_while_others_are_sent_waits_for_the_next_turn() {
 
 #[test]
 fn combined_followup_attachment_limit_keeps_both_messages_editable() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("followup"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("followup"));
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.session.launch.provider = Provider::Claude;
     Arc::make_mut(&mut runtime.snapshot).busy = true;
     Arc::make_mut(&mut runtime.snapshot).capabilities.queue = false;
     let attachments = (0..8)
-        .map(|index| Attachment {
-            path: format!("{index}.png").into(),
-            reference: None,
-        })
+        .map(|index| Attachment::file(format!("{index}.png")))
         .collect::<Vec<_>>();
     runtime.followups = vec![Followup {
         id: 0,
@@ -1770,13 +1648,7 @@ fn combined_followup_attachment_limit_keeps_both_messages_editable() {
     assert_eq!(runtime.followups.len(), 1);
     assert_eq!(runtime.followups[0].attachments, attachments);
     assert_eq!(runtime.composer.text().trim(), "second");
-    assert_eq!(
-        runtime.attachments,
-        [Attachment {
-            path: "extra.png".into(),
-            reference: None,
-        }]
-    );
+    assert_eq!(runtime.attachments, [Attachment::file("extra.png")]);
     assert!(
         runtime
             .composer_note
@@ -1788,9 +1660,7 @@ fn combined_followup_attachment_limit_keeps_both_messages_editable() {
 
 #[test]
 fn sending_a_local_followup_preserves_the_later_composer_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("followup"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("followup"));
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.followups.push(followup(0, "queued task", &[]));
     runtime.replace_draft(text_editor::Content::with_text("later draft"));
@@ -1884,8 +1754,7 @@ fn new_chat_pins_selected_home_credential_policy_and_system_resolves_the_default
 
 #[test]
 fn an_untouched_muse_draft_returns_using_its_recorded_recipe() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat_for_provider(&mut app, Provider::Muse);
+    let (mut app, card, _) = draft_app_for(Provider::Muse);
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.snapshot.permission_mode.as_deref(), Some("auto"));
     assert!(runtime.session.launch.recipe.arguments.is_empty());
@@ -1928,9 +1797,7 @@ fn a_muse_drafts_chosen_mode_is_saved_and_used_for_the_terminal() {
 
 #[test]
 fn a_muse_permission_choice_keeps_its_draft_when_muse_is_missing() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat_for_provider(&mut app, Provider::Muse);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = draft_app_for(Provider::Muse);
     assert!(app.chat_is_unused(card));
     drop(app.update(Message::ChatUi(Action::PermissionMode(
         target,
@@ -1951,9 +1818,7 @@ fn a_muse_chat_without_an_id_returns_using_its_provider_report() {
         (None, vec![]),
         (Some("manual"), vec!["--approval-mode", "untrusted"]),
     ] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Muse, None);
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app_for(Provider::Muse, None);
         let runtime = app.chat_runtime_mut(target).unwrap();
         // The pane can still show its startup preview while the provider's
         // publication is waiting to be rendered.
@@ -2038,13 +1903,11 @@ fn automatic_channel_names_observe_metadata_without_replaying_old_snapshots() {
         ..Default::default()
     };
     assert!(observation.observe(&snapshot).is_none());
-    snapshot.items.push(Arc::new(chat::Item {
-        id: "first-task".into(),
-        role: chat::Role::User,
-        content: text("Review bundle encryption and performance"),
-        started_at: None,
-        at: None,
-    }));
+    snapshot.items.push(item(
+        "first-task",
+        chat::Role::User,
+        text("Review bundle encryption and performance"),
+    ));
     assert_eq!(
         observation.observe(&snapshot).unwrap().0,
         "Review bundle encryption and performance"
@@ -2080,27 +1943,24 @@ fn automatic_channel_names_observe_metadata_without_replaying_old_snapshots() {
 fn streaming_wakes_skip_the_workspace_projection() {
     use crate::agent_execution::directory::UsageLimit;
     use crate::app::terminal_output_tests::projections;
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
     let mut answer = String::new();
     let mut stream = |app: &mut Cagents, delta: &str| {
         answer.push_str(delta);
-        let mut snapshot = (*handle.snapshot()).clone();
-        snapshot.generation += 1;
-        snapshot.items.retain(|item| item.id != "answer");
-        snapshot.items.push(
-            chat::Item {
-                id: "answer".into(),
-                role: chat::Role::Assistant,
-                content: text(&answer),
-                started_at: None,
-                at: None,
-            }
-            .into(),
-        );
-        handle.publish_snapshot_for_test(snapshot);
+        republish(&handle, |snapshot| {
+            snapshot.items.retain(|item| item.id != "answer");
+            snapshot.items.push(
+                chat::Item {
+                    id: "answer".into(),
+                    role: chat::Role::Assistant,
+                    content: text(&answer),
+                    started_at: None,
+                    at: None,
+                }
+                .into(),
+            );
+        });
         drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
     };
     // The first wake finishes attaching the conversation.
@@ -2128,10 +1988,9 @@ fn streaming_wakes_skip_the_workspace_projection() {
     assert_eq!(app.sidebar_model, sidebar);
     // A pane name the provider reports reaches the tab through the
     // chrome alone.
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.title = Some("Renamed by the provider".into());
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot.title = Some("Renamed by the provider".into())
+    });
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
     assert_eq!(
         app.card_state(card).unwrap().title,
@@ -2173,24 +2032,16 @@ fn chat_actions_name_their_variant_without_their_payload() {
 /// says the provider gave it, which arrives apart from the transcript.
 #[test]
 fn a_message_card_resolves_its_recipient_once_the_daemon_says_how() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.subagents.push(chat::Subagent {
-        id: "toolu_relocate".into(),
-        kind: "general-purpose".into(),
-        description: "Relocate the repo".into(),
-        status: chat::ToolStatus::Running,
-        model: None,
-        waiting: false,
-        detail: String::new(),
-        background: true,
-        items: Vec::new(),
+    republish(&handle, |snapshot| {
+        snapshot.subagents.push(chat::Subagent {
+            kind: "general-purpose".into(),
+            description: "Relocate the repo".into(),
+            background: true,
+            ..subagent("toolu_relocate", chat::ToolStatus::Running, Vec::new())
+        });
     });
-    handle.publish_snapshot_for_test(snapshot);
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
     let agent = "a1892b93e88999a7d";
     assert_eq!(chat_runtime(&app, card).listed_agent_name(agent), None);
@@ -2210,15 +2061,10 @@ fn a_message_card_resolves_its_recipient_once_the_daemon_says_how() {
 #[test]
 fn a_usage_limit_the_daemon_judges_reads_limited_until_it_lifts_even_unseen() {
     use crate::agent_execution::directory::UsageLimit;
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
     let failure = "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)";
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.error = Some(failure.into());
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| snapshot.error = Some(failure.into()));
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
     // The provider's words alone do not make it limited: the daemon,
     // which knows the account's readings, judges that.
@@ -2430,10 +2276,9 @@ fn a_read_usage_limited_channel_stays_visible_after_selecting_another_channel() 
     ))));
 
     // The daemon reports a limit while the channel is unread, without a pending request.
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.error = Some("You've hit your weekly limit".into());
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot.error = Some("You've hit your weekly limit".into())
+    });
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
     handle.judge_limit_for_test(Some(UsageLimit {
         summary: "Weekly limit reached".into(),
@@ -2549,9 +2394,7 @@ fn a_read_usage_limited_channel_stays_visible_after_selecting_another_channel() 
 fn tail_only_history_cannot_replace_a_channels_first_task() {
     use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, ProjectId};
     use crate::workspace_model::views::{Pane, Scope, View};
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let id = ChannelId::new();
     Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
         id,
@@ -2582,13 +2425,11 @@ fn tail_only_history_cannot_replace_a_channels_first_task() {
     snapshot.generation += 1;
     snapshot.title = None;
     snapshot.has_earlier = true;
-    snapshot.items = vec![Arc::new(chat::Item {
-        id: "visible-window-edge".into(),
-        role: chat::Role::User,
-        content: text("Fix a later unrelated task"),
-        started_at: None,
-        at: None,
-    })];
+    snapshot.items = vec![item(
+        "visible-window-edge",
+        chat::Role::User,
+        text("Fix a later unrelated task"),
+    )];
     handle.publish_snapshot_for_test(snapshot.clone());
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
     assert_eq!(
@@ -2638,37 +2479,26 @@ fn text(body: &str) -> ItemContent {
 
 #[test]
 fn a_new_transcript_window_prunes_parent_and_child_caches_independently() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("cache-window"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("cache-window"));
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    let item = |id: &str, body| {
-        Arc::new(chat::Item {
-            id: id.into(),
-            role: chat::Role::Assistant,
-            content: text(body),
-            started_at: None,
-            at: None,
-        })
-    };
     let mut snapshot = Snapshot {
         generation: 20,
         ready: true,
         items: vec![
-            item("parent-old", "Earlier parent"),
-            item("shared", "Parent"),
-            item("shared", "Another parent row"),
+            presentation_text("parent-old", "Earlier parent"),
+            presentation_text("shared", "Parent"),
+            presentation_text("shared", "Another parent row"),
         ],
         subagents: vec![chat::Subagent {
-            id: "child".into(),
-            kind: "fixture".into(),
-            description: "Child".into(),
-            status: chat::ToolStatus::Running,
             background: true,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            items: vec![item("child-old", "Earlier child"), item("shared", "Child")],
+            ..subagent(
+                "child",
+                chat::ToolStatus::Running,
+                vec![
+                    presentation_text("child-old", "Earlier child"),
+                    presentation_text("shared", "Child"),
+                ],
+            )
         }],
         ..Snapshot::default()
     };
@@ -2704,27 +2534,23 @@ fn a_new_transcript_window_prunes_parent_and_child_caches_independently() {
 
 #[test]
 fn hidden_children_prepare_no_transcript_cache_until_their_tab_is_selected() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("lazy-child-cache"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("lazy-child-cache"));
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
     let children = (0..5)
         .map(|index| chat::Subagent {
-            id: format!("child-{index}"),
-            kind: "fixture".into(),
             description: "Lazy child".into(),
-            status: chat::ToolStatus::Running,
             background: true,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            items: vec![Arc::new(chat::Item {
-                id: format!("body-{index}"),
-                role: chat::Role::Assistant,
-                content: text(&"source ".repeat(20000)),
-                started_at: None,
-                at: None,
-            })],
+            ..subagent(
+                format!("child-{index}"),
+                chat::ToolStatus::Running,
+                vec![Arc::new(chat::Item {
+                    id: format!("body-{index}"),
+                    role: chat::Role::Assistant,
+                    content: text(&"source ".repeat(20000)),
+                    started_at: None,
+                    at: None,
+                })],
+            )
         })
         .collect();
     app.chat_runtime_mut(target).unwrap().show(true);
@@ -2732,13 +2558,7 @@ fn hidden_children_prepare_no_transcript_cache_until_their_tab_is_selected() {
         generation: 20,
         ready: true,
         subagents: children,
-        items: vec![Arc::new(chat::Item {
-            id: "body-2".into(),
-            role: chat::Role::Assistant,
-            content: text("Parent source"),
-            started_at: None,
-            at: None,
-        })],
+        items: vec![presentation_text("body-2", "Parent source")],
         ..Snapshot::default()
     });
     let runtime = app.chat_runtime_mut(target).unwrap();
@@ -2776,19 +2596,8 @@ fn hidden_children_prepare_no_transcript_cache_until_their_tab_is_selected() {
 
 #[test]
 fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("streaming-children"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("streaming-children"));
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    let item = |id: &str, body: &str| {
-        Arc::new(chat::Item {
-            id: id.into(),
-            role: chat::Role::Assistant,
-            content: text(body),
-            started_at: None,
-            at: None,
-        })
-    };
     let live = |runtime: &Runtime, id: &str| {
         runtime
             .preparation
@@ -2801,29 +2610,27 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
         session_id: Some("streaming-children".into()),
         ready: true,
         busy: false,
-        items: vec![item("parent", body)],
+        items: vec![presentation_text("parent", body)],
         subagents: vec![
             chat::Subagent {
-                model: None,
-                waiting: false,
-                detail: String::new(),
-                id: "running-child".into(),
                 kind: "task".into(),
                 description: String::new(),
-                status: chat::ToolStatus::Running,
                 background: true,
-                items: vec![item("child-first", body)],
+                ..subagent(
+                    "running-child",
+                    chat::ToolStatus::Running,
+                    vec![presentation_text("child-first", body)],
+                )
             },
             chat::Subagent {
-                model: None,
-                waiting: false,
-                detail: String::new(),
-                id: "finished-child".into(),
                 kind: "task".into(),
                 description: String::new(),
-                status: chat::ToolStatus::Succeeded,
                 background: true,
-                items: vec![item("finished", body)],
+                ..subagent(
+                    "finished-child",
+                    chat::ToolStatus::Succeeded,
+                    vec![presentation_text("finished", body)],
+                )
             },
         ],
         ..Snapshot::default()
@@ -2865,7 +2672,7 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     publish(&mut app, &snapshot);
     assert!(live(chat_runtime(&app, card), "child-first"));
     let longer = format!("{body}fn second() {{}}\n");
-    snapshot.subagents[0].items[0] = item("child-first", &longer);
+    snapshot.subagents[0].items[0] = presentation_text("child-first", &longer);
     snapshot.generation += 1;
     publish(&mut app, &snapshot);
     let runtime = chat_runtime(&app, card);
@@ -2887,8 +2694,10 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     // A new child item ends the previous item's continuation, even while
     // both the child and its parent are running.
     snapshot.busy = true;
-    snapshot.items.push(item("parent-new", body));
-    snapshot.subagents[0].items.push(item("child-new", body));
+    snapshot.items.push(presentation_text("parent-new", body));
+    snapshot.subagents[0]
+        .items
+        .push(presentation_text("child-new", body));
     snapshot.generation += 1;
     publish(&mut app, &snapshot);
     let runtime = chat_runtime(&app, card);
@@ -2913,7 +2722,9 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     {
         let id = format!("child-ending-{index}");
         snapshot.subagents[0].status = chat::ToolStatus::Running;
-        snapshot.subagents[0].items.push(item(&id, body));
+        snapshot.subagents[0]
+            .items
+            .push(presentation_text(&id, body));
         snapshot.generation += 1;
         publish(&mut app, &snapshot);
         assert!(live(chat_runtime(&app, card), &id));
@@ -2930,7 +2741,7 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
         snapshot.subagents[0].status = chat::ToolStatus::Running;
         snapshot.generation += 1;
         publish(&mut app, &snapshot);
-        *snapshot.subagents[0].items.last_mut().unwrap() = item(&id, &longer);
+        *snapshot.subagents[0].items.last_mut().unwrap() = presentation_text(&id, &longer);
         snapshot.generation += 1;
         publish(&mut app, &snapshot);
         let cached = &chat_runtime(&app, card).child_cache[&id];
@@ -2944,18 +2755,16 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
     }
     // A tool can become newest while its preceding answer's fence is
     // still open. Being in a running child does not keep old text live.
-    snapshot.subagents[0].items.push(Arc::new(chat::Item {
-        id: "child-tool".into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Tool {
+    snapshot.subagents[0].items.push(item(
+        "child-tool",
+        chat::Role::Assistant,
+        ItemContent::Tool {
             name: "fixture".into(),
             input: "{}".into(),
             output: String::new(),
             status: chat::ToolStatus::Running,
         },
-        started_at: None,
-        at: None,
-    }));
+    ));
     snapshot.generation += 1;
     publish(&mut app, &snapshot);
     let runtime = chat_runtime(&app, card);
@@ -2966,30 +2775,17 @@ fn streaming_children_keep_only_their_newest_fence_live_after_parent_completion(
 #[test]
 fn ending_a_child_item_flushes_its_provisional_markdown_tail() {
     for another_item in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some("child-tail"));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app(Some("child-tail"));
         let handle = chat_runtime(&app, card).handle().unwrap().clone();
-        let child_item = Arc::new(chat::Item {
-            id: "unfinished".into(),
-            role: chat::Role::Assistant,
-            content: text("Use <Type"),
-            started_at: None,
-            at: None,
-        });
+        let child_item = presentation_text("unfinished", "Use <Type");
         let mut snapshot = Snapshot {
             generation: 10,
             ready: true,
             subagents: vec![chat::Subagent {
-                model: None,
-                waiting: false,
-                detail: String::new(),
-                id: "child".into(),
                 kind: "task".into(),
                 description: String::new(),
-                status: chat::ToolStatus::Running,
                 background: true,
-                items: vec![child_item.clone()],
+                ..subagent("child", chat::ToolStatus::Running, vec![child_item.clone()])
             }],
             ..Snapshot::default()
         };
@@ -3028,9 +2824,7 @@ fn ending_a_child_item_flushes_its_provisional_markdown_tail() {
 
 #[test]
 fn a_short_historical_page_can_explicitly_return_to_latest() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("history"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("history"));
     Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).has_later = true;
     let _ = app.handle_chat_ui(Action::Latest(target));
     assert_eq!(
@@ -3053,10 +2847,7 @@ fn history_fixture_for_provider(
     runtime.show(true);
     let target = runtime.target;
     let handle = runtime.handle().unwrap().clone();
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.has_earlier = true;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| snapshot.has_earlier = true);
     runtime.refresh();
     (card, target, handle)
 }
@@ -3067,12 +2858,10 @@ fn provider_queue(
     messages: Vec<chat::QueuedMessage>,
 ) -> (CardId, Target, Arc<ClientHandle>) {
     let (card, target, handle) = history_fixture(app);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.capabilities.queue_remove = true;
-    snapshot.queued_messages = messages;
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(app, target, &handle, |snapshot| {
+        snapshot.capabilities.queue_remove = true;
+        snapshot.queued_messages = messages;
+    });
     (card, target, handle)
 }
 
@@ -3089,29 +2878,24 @@ fn provider_drops(
     id: &str,
     removed: Option<bool>,
 ) {
-    let mut snapshot = (*handle.snapshot()).clone();
-    if removed != Some(false) {
-        snapshot.queued_messages.retain(|message| message.id != id);
-    }
-    if let Some(removed) = removed {
-        snapshot.queue_removals.push(chat::QueueRemoval {
-            id: id.into(),
-            removed,
-        });
-    }
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(app, target, handle, |snapshot| {
+        if removed != Some(false) {
+            snapshot.queued_messages.retain(|message| message.id != id);
+        }
+        if let Some(removed) = removed {
+            snapshot.queue_removals.push(chat::QueueRemoval {
+                id: id.into(),
+                removed,
+            });
+        }
+    });
 }
 
 #[test]
 fn a_provider_queued_message_returns_to_the_composer_once_the_provider_lets_go() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let mut newest = provider_message("newest", "revise me");
-    newest.attachments = vec![Attachment {
-        path: "queued.png".into(),
-        reference: None,
-    }];
+    newest.attachments = vec![Attachment::file("queued.png")];
     let (card, target, handle) =
         provider_queue(&mut app, vec![provider_message("older", "stay"), newest]);
     let runtime = app.chat_runtime_mut(target).unwrap();
@@ -3198,10 +2982,7 @@ fn a_refused_take_back_leaves_the_message_waiting_and_the_composer_alone() {
     // That earlier answer does not settle a second attempt.
     drop(app.handle_chat_ui(Action::TakeBackQueued(target, None)));
     settle(&mut app, card, Ok(()));
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |_| {});
     assert!(chat_runtime(&app, card).is_recalling("queued"));
     provider_drops(&mut app, target, &handle, "queued", Some(true));
     assert_eq!(
@@ -3223,12 +3004,10 @@ fn only_a_whole_removable_message_can_be_taken_back() {
     )));
     assert!(chat_runtime(&app, card).commands.is_idle());
     // A provider that cannot remove a message cannot give it back either.
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.capabilities.queue_remove = false;
-    snapshot.queued_messages = vec![provider_message("whole", "text")];
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.capabilities.queue_remove = false;
+        snapshot.queued_messages = vec![provider_message("whole", "text")];
+    });
     assert_eq!(chat_runtime(&app, card).newest_take_back(), None);
 }
 
@@ -3330,9 +3109,7 @@ fn a_closed_updater_pipe_after_surface_open_keeps_the_conversation_and_unsaved_d
         "the control must observe the real exit before a recovery window opens"
     );
 
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text(
@@ -3369,8 +3146,7 @@ fn a_closed_updater_pipe_after_surface_open_keeps_the_conversation_and_unsaved_d
 
 #[test]
 fn history_reconnect_discards_old_request_generation_and_navigation() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, _) = history_fixture(&mut app);
+    let (mut app, card, target, _) = history_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.page_request = Some((view::Page::Earlier, 100));
     runtime.deferred_page = Some(HistoryNavigation::Latest);
@@ -3402,8 +3178,7 @@ fn history_reconnect_discards_old_request_generation_and_navigation() {
 
 #[test]
 fn history_loading_outlives_ack_and_releases_on_provider_response() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     drop(app.handle_chat_ui(Action::Command(target, Command::LoadEarlier)));
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
@@ -3428,13 +3203,9 @@ fn history_loading_outlives_ack_and_releases_on_provider_response() {
 
 #[test]
 fn history_cached_response_before_ack_does_not_latch_loading_forever() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     drop(app.handle_chat_ui(Action::Command(target, Command::LoadEarlier)));
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |_| {});
     assert!(chat_runtime(&app, card).page_request.is_some());
     settle(&mut app, card, Ok(()));
     assert!(chat_runtime(&app, card).page_request.is_none());
@@ -3448,8 +3219,7 @@ fn history_cached_response_before_ack_does_not_latch_loading_forever() {
 #[test]
 fn history_edge_and_short_page_click_wait_for_unrelated_command() {
     for explicit in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let (card, target, _) = history_fixture(&mut app);
+        let (mut app, card, target, _) = history_app();
         let scroll = view::Scroll::new(0.0, if explicit { 200.0 } else { 1000.0 }, 400.0);
         app.chat_runtime_mut(target).unwrap().scroll = scroll;
         drop(app.chat_send(
@@ -3483,8 +3253,7 @@ fn history_edge_and_short_page_click_wait_for_unrelated_command() {
 
 #[test]
 fn history_explicit_navigation_survives_wheeling_away_from_the_edge() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, _) = history_fixture(&mut app);
+    let (mut app, card, target, _) = history_app();
     drop(app.chat_send(
         target,
         Command::SetPermissionMode {
@@ -3493,18 +3262,18 @@ fn history_explicit_navigation_survives_wheeling_away_from_the_edge() {
         false,
     ));
     drop(app.handle_chat_ui(Action::Command(target, Command::LoadEarlier)));
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(0.0, 1000.0, 400.0),
         Some(view::Page::Earlier),
-    )));
-    drop(app.handle_chat_ui(Action::Scrolled(
+    );
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(200.0, 1000.0, 400.0),
         Some(view::Page::Newer),
-    )));
+    );
     assert_eq!(
         chat_runtime(&app, card).deferred_page,
         Some(HistoryNavigation::EarlierExplicit)
@@ -3518,36 +3287,33 @@ fn history_explicit_navigation_survives_wheeling_away_from_the_edge() {
 
 #[test]
 fn history_report_from_loaded_rows_cancels_an_earlier_landing() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.history = chat::HistoryExtent {
-        before: 400,
-        after: 0,
-        unfetched: Some(0),
-    };
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history = chat::HistoryExtent {
+            before: 400,
+            after: 0,
+            unfetched: Some(0),
+        };
+    });
     let unloaded = view::Unloaded {
         before: 40_000.0,
         after: 0.0,
     };
     // A drag reported in the space standing for earlier history, then, in
     // the same batch of events, back among the loaded rows.
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(20_000.0, 50_000.0, 400.0).with_unloaded(unloaded),
         None,
-    )));
+    );
     assert!(chat_runtime(&app, card).scroll_memory.landing().is_some());
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(45_000.0, 50_000.0, 400.0).with_unloaded(unloaded),
         None,
-    )));
+    );
     assert_eq!(chat_runtime(&app, card).scroll_memory.landing(), None);
 }
 
@@ -3558,29 +3324,26 @@ fn history_report_from_loaded_rows_cancels_an_earlier_landing() {
 /// window on what they read; coming back to the end follows the turn again.
 #[test]
 fn a_reader_off_the_end_holds_the_window_until_they_return() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.has_earlier = false;
-    snapshot.history = chat::HistoryExtent {
-        before: 200,
-        after: 0,
-        unfetched: Some(0),
-    };
-    snapshot.items = (0..3)
-        .map(|index| {
-            Arc::new(chat::Item {
-                id: format!("step-{index}"),
-                role: chat::Role::Assistant,
-                content: text("Ran 2 commands"),
-                started_at: None,
-                at: None,
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = false;
+        snapshot.history = chat::HistoryExtent {
+            before: 200,
+            after: 0,
+            unfetched: Some(0),
+        };
+        snapshot.items = (0..3)
+            .map(|index| {
+                Arc::new(chat::Item {
+                    id: format!("step-{index}"),
+                    role: chat::Role::Assistant,
+                    content: text("Ran 2 commands"),
+                    started_at: None,
+                    at: None,
+                })
             })
-        })
-        .collect();
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+            .collect();
+    });
     let unloaded = view::Unloaded {
         before: 20_000.0,
         after: 0.0,
@@ -3588,51 +3351,42 @@ fn a_reader_off_the_end_holds_the_window_until_they_return() {
     let scroll = |top| view::Scroll::new(top, 21_000.0, 400.0).with_unloaded(unloaded);
 
     // Layout reports at the end leave the window following the turn.
-    drop(app.handle_chat_ui(Action::Scrolled(target, None, scroll(20_600.0), None)));
+    scrolled(&mut app, target, scroll(20_600.0), None);
     assert!(chat_runtime(&app, card).commands.is_idle());
     // A wheel up among the loaded rows holds it on its newest item.
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         scroll(20_300.0),
         Some(view::Page::Earlier),
-    )));
+    );
     let runtime = chat_runtime(&app, card);
     assert!(runtime.window_held);
     assert!(runtime.commands.in_flight().unwrap().seeks());
     assert_eq!(runtime.sought, None, "no landing moves the reader");
     settle(&mut app, card, Ok(()));
     // Reading on does not ask again.
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         scroll(20_250.0),
         Some(view::Page::Earlier),
-    )));
+    );
     assert!(chat_runtime(&app, card).commands.is_idle());
     // The turn's new items arrive after the held window, and the jump to
     // them shows.
     assert!(!chat_runtime(&app, card).unseen_activity);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.has_later = true;
-    snapshot.history.after = 5;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_later = true;
+        snapshot.history.after = 5;
+    });
     assert!(chat_runtime(&app, card).unseen_activity);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.has_later = false;
-    snapshot.history.after = 0;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_later = false;
+        snapshot.history.after = 0;
+    });
     // Back at the end, the window follows the turn again.
-    drop(app.handle_chat_ui(Action::Scrolled(
-        target,
-        None,
-        scroll(20_600.0),
-        Some(view::Page::Newer),
-    )));
+    scrolled(&mut app, target, scroll(20_600.0), Some(view::Page::Newer));
     let runtime = chat_runtime(&app, card);
     assert!(!runtime.window_held);
     assert_eq!(
@@ -3640,18 +3394,15 @@ fn a_reader_off_the_end_holds_the_window_until_they_return() {
         Some(view::Page::Latest)
     );
     settle(&mut app, card, Ok(()));
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |_| {});
     assert_eq!(chat_runtime(&app, card).page_request, None);
     // End refreshes a held window even when it has no later history.
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         scroll(20_300.0),
         Some(view::Page::Earlier),
-    )));
+    );
     settle(&mut app, card, Ok(()));
     assert!(chat_runtime(&app, card).window_held);
     drop(app.handle_chat_ui(Action::Latest(target)));
@@ -3666,35 +3417,21 @@ fn a_reader_off_the_end_holds_the_window_until_they_return() {
 /// it.
 #[test]
 fn a_fling_into_unloaded_history_seeks_the_reader_not_the_window_end() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.has_earlier = false;
-    snapshot.history = chat::HistoryExtent {
-        before: 200,
-        after: 0,
-        unfetched: Some(0),
-    };
-    snapshot.items = vec![Arc::new(chat::Item {
-        id: "step".into(),
-        role: chat::Role::Assistant,
-        content: text("Ran 2 commands"),
-        started_at: None,
-        at: None,
-    })];
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = false;
+        snapshot.history = chat::HistoryExtent {
+            before: 200,
+            after: 0,
+            unfetched: Some(0),
+        };
+        snapshot.items = vec![presentation_text("step", "Ran 2 commands")];
+    });
     let scroll = view::Scroll::new(10_000.0, 21_000.0, 400.0).with_unloaded(view::Unloaded {
         before: 20_000.0,
         after: 0.0,
     });
-    drop(app.handle_chat_ui(Action::Scrolled(
-        target,
-        None,
-        scroll,
-        Some(view::Page::Earlier),
-    )));
+    scrolled(&mut app, target, scroll, Some(view::Page::Earlier));
     let runtime = chat_runtime(&app, card);
     let sought = runtime.sought.expect("the window moves to the reader");
     assert!(sought < 200);
@@ -3711,28 +3448,25 @@ fn a_fling_into_unloaded_history_seeks_the_reader_not_the_window_end() {
 /// edge is what lands them on its first item.
 #[test]
 fn a_thumb_at_the_top_of_unfetched_history_waits_at_the_start() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.has_earlier = true;
-    snapshot.history = chat::HistoryExtent {
-        before: 0,
-        after: 0,
-        unfetched: Some(3),
-    };
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_earlier = true;
+        snapshot.history = chat::HistoryExtent {
+            before: 0,
+            after: 0,
+            unfetched: Some(3),
+        };
+    });
     // Three items' worth of space, less than half the viewport.
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(0.0, 6_000.0, 800.0).with_unloaded(view::Unloaded {
             before: 300.0,
             after: 0.0,
         }),
         None,
-    )));
+    );
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.scroll_memory.edge(None), Some(scroll::Edge::Start));
     assert_eq!(
@@ -3745,35 +3479,27 @@ fn a_thumb_at_the_top_of_unfetched_history_waits_at_the_start() {
 /// pages are fetched, with a subagent they can read meanwhile.
 fn reader_waiting_at_the_start(app: &mut Cagents) -> (CardId, Target, Arc<ClientHandle>) {
     let (card, target, handle) = history_fixture(app);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.history = chat::HistoryExtent {
-        before: 0,
-        after: 0,
-        unfetched: Some(3),
-    };
-    snapshot.subagents.push(chat::Subagent {
-        id: "child".into(),
-        kind: "general-purpose".into(),
-        description: "Read the logs".into(),
-        status: chat::ToolStatus::Running,
-        model: None,
-        waiting: false,
-        detail: String::new(),
-        background: false,
-        items: Vec::new(),
+    publish(app, target, &handle, |snapshot| {
+        snapshot.history = chat::HistoryExtent {
+            before: 0,
+            after: 0,
+            unfetched: Some(3),
+        };
+        snapshot.subagents.push(chat::Subagent {
+            kind: "general-purpose".into(),
+            description: "Read the logs".into(),
+            ..subagent("child", chat::ToolStatus::Running, Vec::new())
+        });
     });
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        app,
         target,
-        None,
         view::Scroll::new(0.0, 6_000.0, 800.0).with_unloaded(view::Unloaded {
             before: 300.0,
             after: 0.0,
         }),
         None,
-    )));
+    );
     assert_eq!(
         chat_runtime(app, card).commands.in_flight().unwrap().page,
         Some(view::Page::Earlier)
@@ -3783,20 +3509,19 @@ fn reader_waiting_at_the_start(app: &mut Cagents) -> (CardId, Target, Arc<Client
 
 /// The page asked for arrives: one more of the conversation's earliest.
 fn earlier_page_arrives(app: &mut Cagents, card: CardId, handle: &ClientHandle, unfetched: u64) {
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.history.unfetched = Some(unfetched);
-    snapshot.items.insert(
-        0,
-        Arc::new(chat::Item {
-            id: format!("earlier-{unfetched}"),
-            role: chat::Role::User,
-            content: text("Earlier"),
-            started_at: None,
-            at: None,
-        }),
-    );
-    handle.publish_snapshot_for_test(snapshot);
+    republish(handle, |snapshot| {
+        snapshot.history.unfetched = Some(unfetched);
+        snapshot.items.insert(
+            0,
+            Arc::new(chat::Item {
+                id: format!("earlier-{unfetched}"),
+                role: chat::Role::User,
+                content: text("Earlier"),
+                started_at: None,
+                at: None,
+            }),
+        );
+    });
     app.chat_runtime_mut(chat_runtime(app, card).target)
         .unwrap()
         .refresh();
@@ -3807,22 +3532,19 @@ fn earlier_page_arrives(app: &mut Cagents, card: CardId, handle: &ClientHandle, 
 /// sent again once they move there again.
 #[test]
 fn a_failed_seek_to_the_start_lets_the_reader_go() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.history = chat::HistoryExtent {
-        before: 5,
-        after: 0,
-        unfetched: Some(0),
-    };
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history = chat::HistoryExtent {
+            before: 5,
+            after: 0,
+            unfetched: Some(0),
+        };
+    });
     let top = view::Scroll::new(0.0, 6_000.0, 800.0).with_unloaded(view::Unloaded {
         before: 500.0,
         after: 0.0,
     });
-    drop(app.handle_chat_ui(Action::Scrolled(target, None, top, None)));
+    scrolled(&mut app, target, top, None);
     assert_eq!(chat_runtime(&app, card).sought, Some(0));
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
     settle(&mut app, card, Err("history unavailable".into()));
@@ -3830,7 +3552,7 @@ fn a_failed_seek_to_the_start_lets_the_reader_go() {
     assert_eq!(runtime.sought, None);
     assert_eq!(runtime.scroll_memory.edge(None), None);
     assert!(runtime.commands.in_flight().is_none());
-    drop(app.handle_chat_ui(Action::Scrolled(target, None, top, None)));
+    scrolled(&mut app, target, top, None);
     assert_eq!(chat_runtime(&app, card).sought, Some(0));
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
 }
@@ -3869,13 +3591,10 @@ fn a_reader_held_at_the_start_asks_for_each_page() {
 
 #[test]
 fn a_new_seek_runs_after_an_earlier_seek_fails() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.history.before = 40;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history.before = 40
+    });
 
     let scroll = |top| {
         view::Scroll::new(top, 6_000.0, 400.0).with_unloaded(view::Unloaded {
@@ -3883,19 +3602,9 @@ fn a_new_seek_runs_after_an_earlier_seek_fails() {
             after: 0.0,
         })
     };
-    drop(app.handle_chat_ui(Action::Scrolled(
-        target,
-        None,
-        scroll(2_000.0),
-        Some(view::Page::Earlier),
-    )));
+    scrolled(&mut app, target, scroll(2_000.0), Some(view::Page::Earlier));
     let first = chat_runtime(&app, card).sought.unwrap();
-    drop(app.handle_chat_ui(Action::Scrolled(
-        target,
-        None,
-        scroll(0.0),
-        Some(view::Page::Earlier),
-    )));
+    scrolled(&mut app, target, scroll(0.0), Some(view::Page::Earlier));
     assert_ne!(first, 0);
     assert_eq!(
         chat_runtime(&app, card).deferred_page,
@@ -3911,15 +3620,12 @@ fn a_new_seek_runs_after_an_earlier_seek_fails() {
 #[test]
 fn seeking_earlier_supersedes_a_queued_or_failed_latest_request() {
     for running in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let (card, target, handle) = history_fixture(&mut app);
-        let mut snapshot = (*handle.snapshot()).clone();
-        snapshot.generation += 1;
-        snapshot.has_later = true;
-        snapshot.history.before = 40;
-        snapshot.history.after = 20;
-        handle.publish_snapshot_for_test(snapshot);
-        app.chat_runtime_mut(target).unwrap().refresh();
+        let (mut app, card, target, handle) = history_app();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_later = true;
+            snapshot.history.before = 40;
+            snapshot.history.after = 20;
+        });
         if !running {
             drop(app.chat_send(
                 target,
@@ -3944,12 +3650,7 @@ fn seeking_earlier_supersedes_a_queued_or_failed_latest_request() {
             before: 4_000.0,
             after: 2_000.0,
         });
-        drop(app.handle_chat_ui(Action::Scrolled(
-            target,
-            None,
-            scroll,
-            Some(view::Page::Earlier),
-        )));
+        scrolled(&mut app, target, scroll, Some(view::Page::Earlier));
         assert_eq!(
             chat_runtime(&app, card).deferred_page,
             Some(HistoryNavigation::Seek)
@@ -3972,8 +3673,7 @@ fn seeking_earlier_supersedes_a_queued_or_failed_latest_request() {
 
 #[test]
 fn a_seek_uses_the_history_extent_after_an_in_flight_provider_page() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
     snapshot.history.before = 40;
@@ -3985,12 +3685,7 @@ fn a_seek_uses_the_history_extent_after_an_in_flight_provider_page() {
         before: 4_000.0,
         after: 0.0,
     });
-    drop(app.handle_chat_ui(Action::Scrolled(
-        target,
-        None,
-        scroll,
-        Some(view::Page::Earlier),
-    )));
+    scrolled(&mut app, target, scroll, Some(view::Page::Earlier));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.deferred_page, Some(HistoryNavigation::Seek));
     assert_eq!(runtime.scroll_memory.landing(), None);
@@ -4025,12 +3720,7 @@ fn a_failed_page_pauses_a_history_seek_until_the_reader_retries() {
     assert_eq!(runtime.failed_history_seek(), Some(view::Sought::Start));
     assert!(runtime.can_retry_history_seek());
     let scroll = runtime.parent_scroll();
-    drop(app.handle_chat_ui(Action::Scrolled(
-        target,
-        None,
-        scroll,
-        Some(view::Page::Earlier),
-    )));
+    scrolled(&mut app, target, scroll, Some(view::Page::Earlier));
     assert!(chat_runtime(&app, card).commands.is_idle());
 
     drop(app.handle_chat_ui(Action::RetryEarlierHistory(target)));
@@ -4050,13 +3740,10 @@ fn a_failed_page_pauses_a_history_seek_until_the_reader_retries() {
 
 #[test]
 fn a_failed_provider_page_offers_retry_only_where_the_reader_is_waiting() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.history.unfetched = Some(500);
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.history.unfetched = Some(500)
+    });
     let scroll = |top| {
         view::Scroll::new(top, 25_000.0, 600.0).with_unloaded(view::Unloaded {
             before: 20_000.0,
@@ -4064,7 +3751,7 @@ fn a_failed_provider_page_offers_retry_only_where_the_reader_is_waiting() {
         })
     };
     let drag = |app: &mut Cagents, top| {
-        drop(app.handle_chat_ui(Action::Scrolled(target, None, scroll(top), None)));
+        scrolled(app, target, scroll(top), None);
     };
     drag(&mut app, 10_000.0);
     settle(&mut app, card, Err("history unavailable".into()));
@@ -4094,36 +3781,33 @@ fn a_failed_provider_page_offers_retry_only_where_the_reader_is_waiting() {
 
 #[test]
 fn history_paging_to_a_reader_in_unfetched_history_seeks_the_start_after_every_page() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let window = |app: &mut Cagents, before: u64, unfetched: u64| {
-        let mut snapshot = (*handle.snapshot()).clone();
-        snapshot.generation += 1;
-        snapshot.history = chat::HistoryExtent {
-            before,
-            after: 0,
-            unfetched: Some(unfetched),
-        };
-        snapshot.items = vec![Arc::new(chat::Item {
-            id: format!("item-{before}-{unfetched}"),
-            role: chat::Role::User,
-            content: text("Earlier"),
-            started_at: None,
-            at: None,
-        })];
-        handle.publish_snapshot_for_test(snapshot);
-        app.chat_runtime_mut(target).unwrap().refresh();
+        publish(app, target, &handle, |snapshot| {
+            snapshot.history = chat::HistoryExtent {
+                before,
+                after: 0,
+                unfetched: Some(unfetched),
+            };
+            snapshot.items = vec![Arc::new(chat::Item {
+                id: format!("item-{before}-{unfetched}"),
+                role: chat::Role::User,
+                content: text("Earlier"),
+                started_at: None,
+                at: None,
+            })];
+        });
     };
     window(&mut app, 0, 1000);
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(1000.0, 50_000.0, 400.0).with_unloaded(view::Unloaded {
             before: 40_000.0,
             after: 0.0,
         }),
         None,
-    )));
+    );
     assert_eq!(
         chat_runtime(&app, card).commands.in_flight().unwrap().page,
         Some(view::Page::Earlier)
@@ -4145,44 +3829,42 @@ fn history_paging_to_a_reader_in_unfetched_history_seeks_the_start_after_every_p
     }
 }
 
+/// A failed earlier page can be retried at the same edge, whether the
+/// command failed or the provider reported an error after acknowledging it.
 #[test]
-fn history_failure_can_retry_without_leaving_the_boundary() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, _) = history_fixture(&mut app);
-    let scroll = view::Scroll::new(0.0, 1000.0, 400.0);
-    app.chat_runtime_mut(target).unwrap().scroll = scroll;
-    drop(app.handle_chat_ui(Action::Scrolled(
-        target,
-        None,
-        scroll,
-        Some(view::Page::Earlier),
-    )));
-    settle(&mut app, card, Err("temporary history failure".into()));
-    drop(app.handle_chat_ui(Action::Scrolled(
-        target,
-        None,
-        scroll,
-        Some(view::Page::Earlier),
-    )));
-    assert_eq!(
-        chat_runtime(&app, card).commands.in_flight().unwrap().page,
-        Some(view::Page::Earlier)
-    );
+fn history_failure_can_retry_at_the_same_edge() {
+    for provider_failure in [false, true] {
+        let (mut app, card, target, handle) = history_app();
+        let scroll = view::Scroll::new(0.0, 1000.0, 400.0);
+        app.chat_runtime_mut(target).unwrap().scroll = scroll;
+        scrolled(&mut app, target, scroll, Some(view::Page::Earlier));
+        if provider_failure {
+            republish(&handle, |snapshot| snapshot.history_loading = true);
+            settle(&mut app, card, Ok(()));
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.history_loading = false;
+                snapshot.error = Some("temporary provider error".into());
+            });
+        } else {
+            settle(&mut app, card, Err("temporary history failure".into()));
+        }
+        scrolled(&mut app, target, scroll, Some(view::Page::Earlier));
+        assert_eq!(
+            chat_runtime(&app, card).commands.in_flight().unwrap().page,
+            Some(view::Page::Earlier),
+            "provider failure: {provider_failure}"
+        );
+    }
 }
 
 #[test]
 fn provider_failure_stays_at_its_turn_after_recovery_and_new_work() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
-    snapshot.items.push(Arc::new(chat::Item {
-        id: "failed-prompt".into(),
-        role: chat::Role::User,
-        content: text("Investigate"),
-        started_at: None,
-        at: None,
-    }));
+    snapshot
+        .items
+        .push(item("failed-prompt", chat::Role::User, text("Investigate")));
     snapshot.error = Some("Provider failure".into());
     handle.publish_snapshot_for_test(snapshot.clone());
     app.chat_runtime_mut(target).unwrap().refresh();
@@ -4198,20 +3880,12 @@ fn provider_failure_stays_at_its_turn_after_recovery_and_new_work() {
     );
     snapshot.generation += 1;
     snapshot.error = None;
-    snapshot.items.push(Arc::new(chat::Item {
-        id: "recovered-reply".into(),
-        role: chat::Role::Assistant,
-        content: text("Signed in again."),
-        started_at: None,
-        at: None,
-    }));
-    snapshot.items.push(Arc::new(chat::Item {
-        id: "next-prompt".into(),
-        role: chat::Role::User,
-        content: text("Try again"),
-        started_at: None,
-        at: None,
-    }));
+    snapshot
+        .items
+        .push(presentation_text("recovered-reply", "Signed in again."));
+    snapshot
+        .items
+        .push(item("next-prompt", chat::Role::User, text("Try again")));
     handle.publish_snapshot_for_test(snapshot);
     app.chat_runtime_mut(target).unwrap().refresh();
     let runtime = chat_runtime(&app, card);
@@ -4231,58 +3905,22 @@ fn provider_failure_stays_at_its_turn_after_recovery_and_new_work() {
 }
 
 #[test]
-fn history_provider_failure_can_retry_at_the_same_edge_after_ack() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
-    let scroll = view::Scroll::new(0.0, 1000.0, 400.0);
-    app.chat_runtime_mut(target).unwrap().scroll = scroll;
-    drop(app.handle_chat_ui(Action::Scrolled(
-        target,
-        None,
-        scroll,
-        Some(view::Page::Earlier),
-    )));
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.history_loading = true;
-    handle.publish_snapshot_for_test(snapshot.clone());
-    settle(&mut app, card, Ok(()));
-    snapshot.generation += 1;
-    snapshot.history_loading = false;
-    snapshot.error = Some("temporary provider error".into());
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
-    drop(app.handle_chat_ui(Action::Scrolled(
-        target,
-        None,
-        scroll,
-        Some(view::Page::Earlier),
-    )));
-    assert_eq!(
-        chat_runtime(&app, card).commands.in_flight().unwrap().page,
-        Some(view::Page::Earlier)
-    );
-}
-
-#[test]
 fn history_geometry_changes_never_trigger_paging_even_when_page_heights_match() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, _) = history_fixture(&mut app);
+    let (mut app, card, target, _) = history_app();
     Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).has_later = true;
     for scroll in [
         view::Scroll::new(0.0, 1000.0, 400.0),
         view::Scroll::new(600.0, 1000.0, 400.0),
         view::Scroll::new(0.0, 100.0, 400.0),
     ] {
-        drop(app.handle_chat_ui(Action::Scrolled(target, None, scroll, None)));
+        scrolled(&mut app, target, scroll, None);
         assert!(chat_runtime(&app, card).commands.is_idle());
     }
 }
 
 #[test]
 fn history_latest_gesture_cancels_when_reader_leaves_bottom() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, _) = history_fixture(&mut app);
+    let (mut app, card, target, _) = history_app();
     Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).has_later = true;
     drop(app.chat_send(
         target,
@@ -4291,22 +3929,22 @@ fn history_latest_gesture_cancels_when_reader_leaves_bottom() {
         },
         false,
     ));
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(600.0, 1000.0, 400.0),
         Some(view::Page::Newer),
-    )));
+    );
     assert_eq!(
         chat_runtime(&app, card).deferred_page,
         Some(HistoryNavigation::NewerEdge)
     );
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(300.0, 1000.0, 400.0),
         Some(view::Page::Earlier),
-    )));
+    );
     assert!(chat_runtime(&app, card).deferred_page.is_none());
     settle(&mut app, card, Ok(()));
     assert!(chat_runtime(&app, card).commands.is_idle());
@@ -4314,15 +3952,14 @@ fn history_latest_gesture_cancels_when_reader_leaves_bottom() {
 
 #[test]
 fn history_bottom_requests_cached_next_page_instead_of_refreshing_to_latest() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, _) = history_fixture(&mut app);
+    let (mut app, card, target, _) = history_app();
     Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).has_later = true;
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(600.0, 1000.0, 400.0),
         Some(view::Page::Newer),
-    )));
+    );
     assert_eq!(
         chat_runtime(&app, card).commands.in_flight().unwrap().page,
         Some(view::Page::Newer)
@@ -4331,13 +3968,10 @@ fn history_bottom_requests_cached_next_page_instead_of_refreshing_to_latest() {
 
 #[test]
 fn history_explicit_latest_survives_leaving_bottom() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.has_later = true;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_later = true
+    });
     drop(app.chat_send(
         target,
         Command::SetPermissionMode {
@@ -4346,12 +3980,12 @@ fn history_explicit_latest_survives_leaving_bottom() {
         false,
     ));
     drop(app.handle_chat_ui(Action::Latest(target)));
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(300.0, 1000.0, 400.0),
         Some(view::Page::Earlier),
-    )));
+    );
     assert_eq!(
         chat_runtime(&app, card).deferred_page,
         Some(HistoryNavigation::Latest)
@@ -4365,32 +3999,30 @@ fn history_explicit_latest_survives_leaving_bottom() {
 
 #[test]
 fn history_bottom_does_not_mark_unloaded_latest_activity_seen() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, _) = history_fixture(&mut app);
+    let (mut app, card, target, _) = history_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.unseen_activity = true;
     Arc::make_mut(&mut runtime.snapshot).has_later = true;
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(600.0, 1000.0, 400.0),
         None,
-    )));
+    );
     assert!(chat_runtime(&app, card).unseen_activity);
     Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).has_later = false;
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(600.0, 1000.0, 400.0),
         None,
-    )));
+    );
     assert!(!chat_runtime(&app, card).unseen_activity);
 }
 
 #[test]
 fn history_repeated_latest_after_ack_waits_for_provider_history() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
     snapshot.has_later = true;
@@ -4417,8 +4049,7 @@ fn history_repeated_latest_after_ack_waits_for_provider_history() {
 
 #[test]
 fn history_repeated_latest_is_fulfilled_by_the_pending_refresh() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
     snapshot.has_later = true;
@@ -4449,14 +4080,12 @@ fn history_repeated_latest_is_fulfilled_by_the_pending_refresh() {
 
 #[test]
 fn history_latest_cancels_earlier_even_before_historical_page_arrives() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     drop(app.handle_chat_ui(Action::Command(target, Command::LoadEarlier)));
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.history_loading = true;
-    assert!(!snapshot.has_later);
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot.history_loading = true;
+        assert!(!snapshot.has_later);
+    });
     settle(&mut app, card, Ok(()));
     drop(app.handle_chat_ui(Action::Latest(target)));
     assert_eq!(
@@ -4467,8 +4096,7 @@ fn history_latest_cancels_earlier_even_before_historical_page_arrives() {
 
 #[test]
 fn history_subagent_scroll_and_latest_never_page_parent() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, _) = history_fixture(&mut app);
+    let (mut app, card, target, _) = history_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.selected_subagent = Some("child".into());
     Arc::make_mut(&mut runtime.snapshot).has_later = true;
@@ -4482,12 +4110,12 @@ fn history_subagent_scroll_and_latest_never_page_parent() {
         child,
         Some(view::Page::Earlier),
     )));
-    drop(app.handle_chat_ui(Action::Scrolled(
+    scrolled(
+        &mut app,
         target,
-        None,
         view::Scroll::new(0.0, 1000.0, 400.0),
         None,
-    )));
+    );
     assert_eq!(
         chat_runtime(&app, card).scroll,
         parent,
@@ -4500,23 +4128,19 @@ fn history_subagent_scroll_and_latest_never_page_parent() {
 
 #[test]
 fn finding_collapsed_reasoning_reveals_it_and_restores_disclosure() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("find-reasoning"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("find-reasoning"));
     let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
     snapshot.generation += 1;
     snapshot.busy = true;
-    snapshot.items = vec![Arc::new(chat::Item {
-        id: "reasoning".into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Text {
+    snapshot.items = vec![item(
+        "reasoning",
+        chat::Role::Assistant,
+        ItemContent::Text {
             text: "Unique reasoning needle".into(),
             thinking: true,
             phase: chat::Phase::Commentary,
         },
-        started_at: None,
-        at: None,
-    })];
+    )];
     show_chat_snapshot_for_test(&mut app, card, snapshot);
     assert!(!chat_runtime(&app, card).expanded.contains("reasoning"));
     drop(find_navigation::find_for_test(
@@ -4531,21 +4155,18 @@ fn finding_collapsed_reasoning_reveals_it_and_restores_disclosure() {
 
 #[test]
 fn parent_find_reveals_completed_large_thinking_without_reparsing_its_prepared_graph() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let body=format!("{}\n\nCOMPLETED_THINKING_NEEDLE λ\n", "> Rich **reasoning** café é.\n>\n> - nested `source` leaf\n\n| exact | table |\n| --- | --- |\n| value | λ |\n\n```text\noriginal fenced source\n```\n\n".repeat(2400));
     assert!(body.len() > 256 * 1024);
-    let source = Arc::new(chat::Item {
-        id: "completed-thinking".into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Text {
+    let source = item(
+        "completed-thinking",
+        chat::Role::Assistant,
+        ItemContent::Text {
             text: body.clone(),
             thinking: true,
             phase: chat::Phase::Final,
         },
-        started_at: None,
-        at: None,
-    });
+    );
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
     snapshot.busy = false;
@@ -4678,33 +4299,23 @@ fn find_actions_restore_automatic_disclosures_and_keep_explicit_choices() {
     }
     let renderer = crate::app::tests::headless_renderer();
     let mut rendered_tree = None;
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("find-disclosure"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("find-disclosure"));
     let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
     snapshot.generation += 1;
-    snapshot.items = std::iter::once(Arc::new(chat::Item {
-        id: "prompt".into(),
-        role: chat::Role::User,
-        content: text("question"),
-        started_at: None,
-        at: None,
-    }))
-    .chain(["automatic", "manual", "changed"].map(|id| {
-        Arc::new(chat::Item {
-            id: id.into(),
-            role: chat::Role::Assistant,
-            content: ItemContent::Tool {
-                name: "Inspect".into(),
-                input: "{}".into(),
-                output: "Straße Needle".into(),
-                status: chat::ToolStatus::Succeeded,
-            },
-            started_at: None,
-            at: None,
-        })
-    }))
-    .collect();
+    snapshot.items = std::iter::once(item("prompt", chat::Role::User, text("question")))
+        .chain(["automatic", "manual", "changed"].map(|id| {
+            item(
+                id,
+                chat::Role::Assistant,
+                ItemContent::Tool {
+                    name: "Inspect".into(),
+                    input: "{}".into(),
+                    output: "Straße Needle".into(),
+                    status: chat::ToolStatus::Succeeded,
+                },
+            )
+        }))
+        .collect();
     show_chat_snapshot_for_test(&mut app, card, snapshot);
     drop(app.handle_chat_ui(Action::Toggle(target, "manual".into())));
     app.chat_runtime_mut(target)
@@ -4812,9 +4423,7 @@ fn find_matches_displayed_command_labels_directories_and_changed_paths() {
 #[test]
 fn tool_group_toggles_override_both_default_choices() {
     for default in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some("disclosure"));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app(Some("disclosure"));
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.tool_groups_expanded = default;
         runtime.turns = turn::group(
@@ -4839,19 +4448,8 @@ fn tool_group_toggles_override_both_default_choices() {
 #[test]
 fn paged_tool_groups_keep_reader_choices_when_their_prompt_is_evicted() {
     for default in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some("paged-disclosure"));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app(Some("paged-disclosure"));
         app.chat_runtime_mut(target).unwrap().tool_groups_expanded = default;
-        let item = |id: &str, role, content| {
-            Arc::new(chat::Item {
-                id: id.into(),
-                role,
-                content,
-                at: None,
-                started_at: None,
-            })
-        };
         let tool = |id| {
             item(
                 id,
@@ -4903,31 +4501,21 @@ fn paged_tool_groups_keep_reader_choices_when_their_prompt_is_evicted() {
 
 #[test]
 fn selection_catalog_is_rebuilt_only_when_exposed_text_or_disclosure_changes() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("selection-catalog"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("selection-catalog"));
     let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
     snapshot.generation += 1;
     snapshot.items = vec![
-        Arc::new(chat::Item {
-            id: "prompt".into(),
-            role: chat::Role::User,
-            content: text("question"),
-            started_at: None,
-            at: None,
-        }),
-        Arc::new(chat::Item {
-            id: "tool".into(),
-            role: chat::Role::Assistant,
-            content: ItemContent::Tool {
+        item("prompt", chat::Role::User, text("question")),
+        item(
+            "tool",
+            chat::Role::Assistant,
+            ItemContent::Tool {
                 name: "Inspect".into(),
                 input: "{}".into(),
                 output: "tool output".into(),
                 status: chat::ToolStatus::Succeeded,
             },
-            started_at: None,
-            at: None,
-        }),
+        ),
     ];
     show_chat_snapshot_for_test(&mut app, card, snapshot.clone());
     // An open diagnostic whose bounded preview a Find query can move.
@@ -5029,31 +4617,21 @@ fn selection_catalog_is_rebuilt_only_when_exposed_text_or_disclosure_changes() {
 #[test]
 fn paging_inherits_reader_choices_without_retaining_temporary_find_disclosure() {
     for explicit in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some("paged-find-disclosure"));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app(Some("paged-find-disclosure"));
         let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
         snapshot.generation += 1;
         snapshot.items = vec![
-            Arc::new(chat::Item {
-                id: "prompt".into(),
-                role: chat::Role::User,
-                content: text("Work"),
-                at: None,
-                started_at: None,
-            }),
-            Arc::new(chat::Item {
-                id: "tool".into(),
-                role: chat::Role::Assistant,
-                content: ItemContent::Tool {
+            item("prompt", chat::Role::User, text("Work")),
+            item(
+                "tool",
+                chat::Role::Assistant,
+                ItemContent::Tool {
                     name: "shell".into(),
                     input: "run".into(),
                     output: "search needle".into(),
                     status: chat::ToolStatus::Succeeded,
                 },
-                at: None,
-                started_at: None,
-            }),
+            ),
         ];
         app.chat_runtime_mut(target).unwrap().tool_groups_expanded = false;
         show_chat_snapshot_for_test(&mut app, card, snapshot.clone());
@@ -5263,15 +4841,10 @@ fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
     let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
     let runtime = app.chat_runtime_mut(target).unwrap();
     Arc::make_mut(&mut runtime.snapshot).subagents = vec![chat::Subagent {
-        id: "toolu_dev_server".into(),
         kind: "Run the dev server".into(),
         description: "Run the dev server".into(),
-        status: chat::ToolStatus::Waiting,
-        model: None,
-        waiting: false,
-        detail: String::new(),
         background: true,
-        items: Vec::new(),
+        ..subagent("toolu_dev_server", chat::ToolStatus::Waiting, Vec::new())
     }];
     let (_, generation, _) = app
         .automatic_chat_account(target, PromptMode::Send)
@@ -5291,8 +4864,7 @@ fn automatic_account_switch_names_the_subagent_holding_the_conversation() {
 
 #[test]
 fn omp_snapshot_error_renders_provider_reason_once_while_idle() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Omp, Some("omp-error"));
+    let (mut app, card, _) = live_app_for(Provider::Omp, Some("omp-error"));
     show_chat_snapshot_for_test(
         &mut app,
         card,
@@ -5325,6 +4897,11 @@ fn omp_snapshot_error_renders_provider_reason_once_while_idle() {
 /// footer's fit follows the workspace's geometry for the card, not this
 /// limit, so a test of the wide footer resizes the workspace first.
 pub(super) fn visible_text(app: &Cagents, card: CardId) -> Vec<String> {
+    texts(app.chat_view(card), iced::Size::new(900.0, 980.0))
+}
+
+/// The text `element` lays out within `size`, in order.
+pub(super) fn texts(mut element: Element<'_, Message>, size: iced::Size) -> Vec<String> {
     use iced::advanced::{
         Layout, layout,
         widget::{Operation, Tree},
@@ -5340,12 +4917,11 @@ pub(super) fn visible_text(app: &Cagents, card: CardId) -> Vec<String> {
         }
     }
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = app.chat_view(card);
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 980.0)),
+        &layout::Limits::new(iced::Size::ZERO, size),
     );
     let mut text = Texts::default();
     element
@@ -5403,14 +4979,7 @@ fn the_footer_names_the_conversations_account_through_a_pending_switch() {
         );
 
         let attempt = chat_runtime_attempt(&app, card);
-        answer_start(
-            &mut app,
-            attempt,
-            Err(chat::StartFailure {
-                message: crate::terminal_ipc::DAEMON_BUSY.into(),
-                recovery: refusal,
-            }),
-        );
+        fail_start(&mut app, attempt, crate::terminal_ipc::DAEMON_BUSY, refusal);
         assert!(!app.chat_start_pending(card));
         assert!(
             named(&app),
@@ -5424,10 +4993,7 @@ fn the_footer_names_the_conversations_account_through_a_pending_switch() {
 fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, target) = limited_automatic_chat(&mut app, "Still my draft");
-    let attachment = Attachment {
-        path: "draft.png".into(),
-        reference: None,
-    };
+    let attachment = Attachment::file("draft.png");
     app.chat_runtime_mut(target)
         .unwrap()
         .attachments
@@ -5436,13 +5002,11 @@ fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft
     let switch = app.chat_ui.attempt(card).unwrap();
     let source = switch.recovery.as_ref().unwrap().source.clone();
     let target = switch.target;
-    answer_start(
+    fail_start(
         &mut app,
         target,
-        Err(chat::StartFailure {
-            message: "Resume the conversation on its original account.".into(),
-            recovery: chat::Recovery::AccountSwitchSourceClosed,
-        }),
+        "Resume the conversation on its original account.",
+        chat::Recovery::AccountSwitchSourceClosed,
     );
     let resume = app.chat_ui.attempt(card).unwrap();
     assert_eq!(resume.intent, chat::Intent::Resume);
@@ -5517,10 +5081,7 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
         app.chat_runtime_mut(target)
             .unwrap()
             .attachments
-            .push(Attachment {
-                path: "kept.png".into(),
-                reference: None,
-            });
+            .push(Attachment::file("kept.png"));
         let source = chat_runtime(&app, card).session.clone();
         let handle = chat_runtime(&app, card).handle().unwrap().clone();
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
@@ -5529,14 +5090,7 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
             app.chat_ui.attempt(card).unwrap().recovery.is_some(),
             "sending asked for an account switch"
         );
-        answer_start(
-            &mut app,
-            attempt,
-            Err(chat::StartFailure {
-                message: message.into(),
-                recovery,
-            }),
-        );
+        fail_start(&mut app, attempt, message, recovery);
         assert!(!app.chat_start_pending(card));
         assert!(
             !app.chat_ui.removed_accounts.contains(&card),
@@ -5618,14 +5172,7 @@ fn a_busy_daemon_refusing_an_automatic_switch_keeps_the_conversation_on_its_acco
             "the wake was not read while the switch was pending"
         );
         let attempt = chat_runtime_attempt(&app, card);
-        answer_start(
-            &mut app,
-            attempt,
-            Err(chat::StartFailure {
-                message: message.into(),
-                recovery,
-            }),
-        );
+        fail_start(&mut app, attempt, message, recovery);
         assert!(!app.chat_ui.removed_accounts.contains(&card));
         assert!(
             app.chat_ui
@@ -5655,22 +5202,17 @@ fn a_busy_refusal_gives_way_to_an_exit_reported_after_it() {
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     let attempt = chat_runtime_attempt(&app, card);
-    answer_start(
+    fail_start(
         &mut app,
         attempt,
-        Err(chat::StartFailure {
-            message: crate::terminal_ipc::DAEMON_BUSY.into(),
-            recovery: chat::Recovery::Busy,
-        }),
+        crate::terminal_ipc::DAEMON_BUSY,
+        chat::Recovery::Busy,
     );
     assert_eq!(
         chat_runtime(&app, card).error.as_deref(),
         Some(chat::failure::delivery::ACCOUNT_SWITCH_BUSY)
     );
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.exited = true;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| snapshot.exited = true);
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.snapshot.exited);
@@ -5691,19 +5233,14 @@ fn a_refusal_after_a_known_exit_leaves_the_exit_as_the_reason() {
     let attempt = chat_runtime_attempt(&app, card);
     // The provider exits while the switch waits; its wake goes unread
     // while the switch is pending.
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.exited = true;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| snapshot.exited = true);
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
     assert!(!chat_runtime(&app, card).snapshot.exited);
-    answer_start(
+    fail_start(
         &mut app,
         attempt,
-        Err(chat::StartFailure {
-            message: crate::terminal_ipc::DAEMON_BUSY.into(),
-            recovery: chat::Recovery::Busy,
-        }),
+        crate::terminal_ipc::DAEMON_BUSY,
+        chat::Recovery::Busy,
     );
     let runtime = chat_runtime(&app, card);
     assert!(runtime.snapshot.exited, "the refusal reads the exit");
@@ -5737,14 +5274,7 @@ fn an_unadmitted_switch_keeps_the_conversation_without_claiming_busy() {
         let source = chat_runtime(&app, card).session.clone();
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
         let attempt = chat_runtime_attempt(&app, card);
-        answer_start(
-            &mut app,
-            attempt,
-            Err(chat::StartFailure {
-                message: message.into(),
-                recovery,
-            }),
-        );
+        fail_start(&mut app, attempt, message, recovery);
         assert!(
             !app.chat_ui.removed_accounts.contains(&card),
             "{recovery:?}"
@@ -5949,8 +5479,7 @@ fn a_pane_inspector_overlay_excludes_covered_widgets_and_keeps_other_panes_reach
         .into()
     }
     let renderer = crate::app::tests::headless_renderer();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    let (mut app, card, _) = draft_app_for(Provider::Claude);
     let resize = app.workspace.resize_viewport(500.0);
     drop(app.apply_viewport(resize, false, DurableChange::None));
     write(&mut app, card, "keep");
@@ -6075,8 +5604,7 @@ fn workspace_switcher_preview_cleanup_preserves_visible_chats_with_pane_inspecto
         ("same-pane inspector overlay", true, true),
         ("outside the returned workspace", false, false),
     ] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let left = draft_chat_for_provider(&mut app, Provider::Claude);
+        let (mut app, left, _) = draft_app_for(Provider::Claude);
         let right = draft_chat_for_provider(&mut app, Provider::Claude);
         let durable = Arc::make_mut(&mut app.durable);
         durable.focused = Some(left);
@@ -6157,17 +5685,7 @@ fn scrolling_a_subagent_transcript_leaves_the_parents_news_unread() {
     let runtime = app.chat_runtime_mut(target).unwrap();
     Arc::make_mut(&mut runtime.snapshot)
         .subagents
-        .push(chat::Subagent {
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            id: "child".into(),
-            kind: "fixture".into(),
-            description: "Child".into(),
-            status: chat::ToolStatus::Succeeded,
-            background: false,
-            items: Vec::new(),
-        });
+        .push(subagent("child", chat::ToolStatus::Succeeded, Vec::new()));
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("child".into()))));
     app.observe_agent_update_for_card(card);
     assert!(app.sidebar_state.has_card_update(card));
@@ -6212,39 +5730,184 @@ pub(super) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
     }
 }
 
-fn presentation_child(id: &str, item: Arc<chat::Item>) -> chat::Subagent {
+/// [`chat_runtime`], mutably.
+pub(super) fn chat_runtime_mut(app: &mut Cagents, card: CardId) -> &mut Runtime {
+    match app.cards.get_mut(&card) {
+        Some(CardRuntime::Chat(runtime)) => runtime,
+        _ => panic!("the card holds a chat"),
+    }
+}
+
+/// A fresh test app holding the chat `open` makes, with its card and target.
+fn app_with(open: impl FnOnce(&mut Cagents) -> CardId) -> (Cagents, CardId, Target) {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = open(&mut app);
+    let target = chat_runtime(&app, card).target;
+    (app, card, target)
+}
+
+/// [`app_with`] a [`live_chat`].
+fn live_app(session_id: Option<&str>) -> (Cagents, CardId, Target) {
+    app_with(|app| live_chat(app, session_id))
+}
+
+/// [`app_with`] a [`live_chat_for_provider`].
+fn live_app_for(provider: Provider, session_id: Option<&str>) -> (Cagents, CardId, Target) {
+    app_with(|app| live_chat_for_provider(app, provider, session_id))
+}
+
+/// [`app_with`] a [`draft_chat`].
+fn draft_app() -> (Cagents, CardId, Target) {
+    app_with(draft_chat)
+}
+
+/// [`app_with`] a [`draft_chat_for_provider`].
+fn draft_app_for(provider: Provider) -> (Cagents, CardId, Target) {
+    app_with(|app| draft_chat_for_provider(app, provider))
+}
+
+/// [`app_with`] a [`reasoning_action_draft`].
+fn reasoning_app(provider: Provider) -> (Cagents, CardId, Target) {
+    app_with(|app| reasoning_action_draft(app, provider))
+}
+
+/// A fresh test app holding a [`history_fixture`].
+fn history_app() -> (Cagents, CardId, Target, Arc<ClientHandle>) {
+    history_app_for(Provider::Codex)
+}
+
+/// A fresh test app holding a [`history_fixture_for_provider`].
+fn history_app_for(provider: Provider) -> (Cagents, CardId, Target, Arc<ClientHandle>) {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = history_fixture_for_provider(&mut app, provider);
+    (app, card, target, handle)
+}
+
+/// A fresh test app holding a [`starting_chat`].
+fn starting_app() -> (Cagents, CardId, Target) {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = starting_chat(&mut app);
+    (app, card, target)
+}
+
+/// A fresh test app holding a [`failed_chat`].
+fn failed_app() -> (Cagents, CardId) {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = failed_chat(&mut app);
+    (app, card)
+}
+
+/// The reader's scroll at `target`, as the view reports it.
+fn scrolled(app: &mut Cagents, target: Target, scroll: view::Scroll, page: Option<view::Page>) {
+    drop(app.handle_chat_ui(Action::Scrolled(target, None, scroll, page)));
+}
+
+/// Publishes `handle`'s snapshot one generation on, after `edit`.
+pub(super) fn republish(handle: &ClientHandle, edit: impl FnOnce(&mut Snapshot)) {
+    let mut next = (*handle.snapshot()).clone();
+    next.generation += 1;
+    edit(&mut next);
+    handle.publish_snapshot_for_test(next);
+}
+
+/// [`republish`], then refreshes the runtime at `target` from it.
+pub(super) fn publish(
+    app: &mut Cagents,
+    target: Target,
+    handle: &ClientHandle,
+    edit: impl FnOnce(&mut Snapshot),
+) {
+    republish(handle, edit);
+    app.chat_runtime_mut(target).unwrap().refresh();
+}
+
+/// A runtime outside any app, live on a fixture provider showing `items`.
+pub(super) fn live_runtime(
+    provider: Provider,
+    items: Vec<chat::Item>,
+) -> (Runtime, Arc<ClientHandle>) {
+    let session = fresh_chat_session(
+        provider,
+        TerminalId::new(),
+        "/project".into(),
+        &Account::system(provider),
+        false,
+    )
+    .unwrap();
+    let snapshot = Snapshot {
+        ready: true,
+        items: items.into_iter().map(Arc::new).collect(),
+        ..Snapshot::default()
+    };
+    let handle = Arc::new(ClientHandle::fixture(session.clone(), snapshot));
+    let runtime = Runtime::new(
+        Target {
+            card: CardId::new(),
+            generation: 1,
+        },
+        session,
+        Connection::Live(handle.clone()),
+        true,
+        crate::settings::EditorSyntaxTheme::default(),
+    );
+    (runtime, handle)
+}
+
+/// [`republish`], then refreshes `runtime`, for a runtime outside any app.
+pub(super) fn publish_runtime(
+    runtime: &mut Runtime,
+    handle: &ClientHandle,
+    edit: impl FnOnce(&mut Snapshot),
+) {
+    republish(handle, edit);
+    runtime.refresh();
+}
+
+/// A foreground fixture subagent, "Child", showing `items`.
+fn subagent(
+    id: impl Into<String>,
+    status: chat::ToolStatus,
+    items: Vec<Arc<chat::Item>>,
+) -> chat::Subagent {
     chat::Subagent {
         id: id.into(),
         kind: "fixture".into(),
-        description: id.into(),
+        description: "Child".into(),
         model: None,
         waiting: false,
         detail: String::new(),
-        status: chat::ToolStatus::Running,
-        background: true,
-        items: vec![item],
+        status,
+        background: false,
+        items,
     }
 }
-fn presentation_text(id: &str, text: &str) -> Arc<chat::Item> {
+fn presentation_child(id: &str, item: Arc<chat::Item>) -> chat::Subagent {
+    chat::Subagent {
+        description: id.into(),
+        background: true,
+        ..subagent(id, chat::ToolStatus::Running, vec![item])
+    }
+}
+/// An untimed transcript item.
+fn item(id: impl Into<String>, role: chat::Role, content: ItemContent) -> Arc<chat::Item> {
     Arc::new(chat::Item {
         id: id.into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Text {
-            text: text.into(),
-            thinking: false,
-            phase: chat::Phase::Final,
-        },
+        role,
+        content,
         at: None,
         started_at: None,
     })
+}
+/// An untimed final assistant answer.
+fn presentation_text(id: &str, body: &str) -> Arc<chat::Item> {
+    item(id, chat::Role::Assistant, text(body))
 }
 
 #[test]
 fn antigravity_role_resolution_keeps_the_open_transcript_step_and_scroll() {
     const PROVISIONAL: &str = "fda78ebe-9f8e-4b41-998a-937927675ef0";
     const NAMED: &str = "tool:review";
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Antigravity);
+    let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
     let mut step = child_find_tool("Three files changed");
@@ -6318,8 +5981,7 @@ fn antigravity_role_resolution_keeps_the_open_transcript_step_and_scroll() {
 fn antigravity_role_resolution_requires_steps_from_the_selected_session() {
     const PROVISIONAL: &str = "fda78ebe-9f8e-4b41-998a-937927675ef0";
     const OTHER_SESSION: &str = "6afc4ccb-915a-4c9e-9c93-3f160bdbb8f0";
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Antigravity);
+    let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
     let mut step = child_find_tool("Three files changed");
@@ -6340,24 +6002,21 @@ fn antigravity_role_resolution_requires_steps_from_the_selected_session() {
 }
 
 fn child_find_tool(text: &str) -> Arc<chat::Item> {
-    Arc::new(chat::Item {
-        id: "same#opaque-id".into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Tool {
+    item(
+        "same#opaque-id",
+        chat::Role::Assistant,
+        ItemContent::Tool {
             name: "Inspect".into(),
             input: "{}".into(),
             output: text.into(),
             status: chat::ToolStatus::Succeeded,
         },
-        at: None,
-        started_at: None,
-    })
+    )
 }
 
 #[test]
 fn child_find_ownership_follows_window_pruning_and_preserves_manual_choices() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     app.chat_runtime_mut(target)
         .unwrap()
         .session
@@ -6436,8 +6095,7 @@ fn child_find_ownership_follows_window_pruning_and_preserves_manual_choices() {
 
 #[test]
 fn selected_child_find_searches_visible_scope_and_preserves_explicit_disclosures() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
     snapshot.items = vec![child_find_tool("parent-only needle")];
@@ -6513,17 +6171,9 @@ fn selected_child_find_searches_visible_scope_and_preserves_explicit_disclosures
 
 #[test]
 fn selected_child_find_restores_coordination_disclosures_only_in_their_original_scope() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Claude);
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
     let card_item = |scope: &str| {
-        Arc::new(chat::Item {
-        id: "same#opaque-id".into(), role: chat::Role::Assistant,
-        content: ItemContent::Tool {
-            name: "SendMessage".into(),
-            input: serde_json::json!({"to":"reviewer", "message": format!("{} {scope}-only", "Long coordination body\n\n".repeat(32))}).to_string(),
-            output: String::new(), status: chat::ToolStatus::Succeeded,
-        }, at: None, started_at: None,
-    })
+        item("same#opaque-id", chat::Role::Assistant, ItemContent::Tool { name: "SendMessage".into(), input: serde_json::json!({"to":"reviewer", "message": format!("{} {scope}-only", "Long coordination body\n\n".repeat(32))}).to_string(), output: String::new(), status: chat::ToolStatus::Succeeded, })
     };
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
@@ -6570,8 +6220,7 @@ fn selected_child_find_restores_coordination_disclosures_only_in_their_original_
 
 #[test]
 fn selected_child_find_refreshes_on_live_changes_and_child_retirement() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
     snapshot.items = vec![child_find_tool("parent-only")];
@@ -6634,22 +6283,19 @@ fn selected_child_find_refreshes_on_live_changes_and_child_retirement() {
 
 #[test]
 fn selected_presentation_admits_only_current_child_and_prunes_old_backing() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let parent = presentation_text("parent-answer", "Parent answer");
     let output = "complete tool output\n".repeat(8192);
-    let tool = Arc::new(chat::Item {
-        id: "child-tool".into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Tool {
+    let tool = item(
+        "child-tool",
+        chat::Role::Assistant,
+        ItemContent::Tool {
             name: "fixture".into(),
             input: "read".into(),
             output,
             status: chat::ToolStatus::Running,
         },
-        at: None,
-        started_at: None,
-    });
+    );
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
     snapshot.items = vec![parent.clone()];
@@ -6719,16 +6365,13 @@ fn selected_presentation_admits_only_current_child_and_prunes_old_backing() {
 }
 #[test]
 fn row_actions_distinguish_colliding_ids_and_refuse_a_replacement() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let id = "answer:native-part:1:text:131072-262144:0-0";
     let first = presentation_text(id, "Generated part");
     let second = presentation_text(id, "Opaque provider item");
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.items = vec![first.clone(), second.clone()];
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![first.clone(), second.clone()]
+    });
 
     let runtime = chat_runtime(&app, card);
     assert_ne!(runtime.cache_key(&first), runtime.cache_key(&second));
@@ -6758,12 +6401,10 @@ fn row_actions_distinguish_colliding_ids_and_refuse_a_replacement() {
     assert!(runtime.row_copy_note_shown(&second));
     assert!(!runtime.row_copy_note_shown(&first));
 
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.items.pop();
-    snapshot.items.push(presentation_text(id, "Replacement"));
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items.pop();
+        snapshot.items.push(presentation_text(id, "Replacement"));
+    });
     assert_eq!(
         app.handle_chat_ui(Action::Copy(target, row.clone(), CopyPart::Text))
             .units(),
@@ -6775,12 +6416,10 @@ fn row_actions_distinguish_colliding_ids_and_refuse_a_replacement() {
 
 #[test]
 fn row_actions_survive_unique_appends_at_the_live_edge() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.items = vec![presentation_text("original", "Original answer")];
-    handle.publish_snapshot_for_test(snapshot);
+    let (mut app, card, target, handle) = history_app();
+    republish(&handle, |snapshot| {
+        snapshot.items = vec![presentation_text("original", "Original answer")]
+    });
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.refresh();
     let original_action = runtime.row_target(&runtime.snapshot.items[0]);
@@ -6813,12 +6452,11 @@ fn row_actions_survive_unique_appends_at_the_live_edge() {
     assert!(runtime.action_item(&current_action).is_some());
     assert!(runtime.row_copy_note_shown(&runtime.snapshot.items[0]));
 
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot
-        .items
-        .push(presentation_text("original", "Different row"));
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot
+            .items
+            .push(presentation_text("original", "Different row"));
+    });
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.refresh();
     assert!(runtime.action_item(&current_action).is_none());
@@ -6826,16 +6464,13 @@ fn row_actions_survive_unique_appends_at_the_live_edge() {
 
 #[test]
 fn copy_and_disclosures_stay_with_their_row_across_separate_history_windows() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let id = "answer:native-part:1:text:131072-262144:0-0";
     let original = presentation_text(id, "Generated part");
     let replacement = presentation_text(id, "Opaque provider item");
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.items = vec![original.clone()];
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![original.clone()]
+    });
     let row = chat_runtime(&app, card).row_target(&original);
     drop(app.handle_chat_ui(Action::Toggle(target, row.clone())));
     drop(app.handle_chat_ui(Action::Unfold(target, row.clone(), "details".into())));
@@ -6845,11 +6480,9 @@ fn copy_and_disclosures_stay_with_their_row_across_separate_history_windows() {
     assert!(runtime.row_part_unfolded(&original, "details"));
     assert!(runtime.row_copy_note_shown(&original));
 
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.items = vec![replacement.clone()];
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![replacement.clone()]
+    });
     let runtime = chat_runtime(&app, card);
     assert!(!runtime.row_expanded(&replacement));
     assert!(!runtime.row_part_unfolded(&replacement, "details"));
@@ -6858,30 +6491,25 @@ fn copy_and_disclosures_stay_with_their_row_across_separate_history_windows() {
 
 #[test]
 fn find_reveals_and_restores_only_the_matching_report_continuation() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (_, target, handle) = history_fixture(&mut app);
+    let (mut app, _, target, handle) = history_app();
     let report = |body: &str| {
-        Arc::new(chat::Item {
-            id: "report:native-part:1:delivery:131072-140000:0-0".into(),
-            role: chat::Role::User,
-            content: ItemContent::Delivery {
+        item(
+            "report:native-part:1:delivery:131072-140000:0-0",
+            chat::Role::User,
+            ItemContent::Delivery {
                 kind: chat::DeliveryKind::Report,
                 from: String::new(),
                 sender: "Fixture".into(),
                 summary: "Review report".into(),
                 body: body.into(),
             },
-            at: None,
-            started_at: None,
-        })
+        )
     };
     let neighbor = report("Summary of the first review");
     let matching = report("The second report includes an exact-find-needle");
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.items = vec![neighbor.clone(), matching.clone()];
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![neighbor.clone(), matching.clone()]
+    });
     drop(find_navigation::find_for_test(
         &mut app,
         target,
@@ -6897,16 +6525,13 @@ fn find_reveals_and_restores_only_the_matching_report_continuation() {
 #[test]
 fn selected_presentation_same_item_id_keeps_parent_and_child_copy_independent() {
     use iced::futures::StreamExt;
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let parent = presentation_text("same-id", "Parent source");
     let child = presentation_text("same-id", "Child source");
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.items = vec![parent.clone()];
-    snapshot.subagents = vec![presentation_child("child", child.clone())];
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![parent.clone()];
+        snapshot.subagents = vec![presentation_child("child", child.clone())];
+    });
     let turns = chat_runtime(&app, card)
         .turns
         .iter()
@@ -6971,24 +6596,8 @@ fn selected_presentation_same_item_id_keeps_parent_and_child_copy_independent() 
 }
 #[test]
 fn selected_presentation_bounds_child_disclosure_history_without_crossing_transcripts() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Claude);
-    let item = Arc::new(chat::Item {
-        id: "same#opaque-id".into(),
-        role: chat::Role::Assistant,
-        content: ItemContent::Tool {
-            name: "SendMessage".into(),
-            input: serde_json::json!({
-                "to": "reviewer",
-                "message": "Current coordination body\n\n".repeat(32),
-            })
-            .to_string(),
-            output: String::new(),
-            status: chat::ToolStatus::Succeeded,
-        },
-        at: None,
-        started_at: None,
-    });
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    let item = item("same#opaque-id", chat::Role::Assistant, ItemContent::Tool { name: "SendMessage".into(), input: serde_json::json!({ "to": "reviewer", "message": "Current coordination body\n\n".repeat(32), }) .to_string(), output: String::new(), status: chat::ToolStatus::Succeeded, });
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
     snapshot.items = vec![item.clone()];
@@ -7050,19 +6659,12 @@ fn selected_presentation_bounds_child_disclosure_history_without_crossing_transc
 
 #[test]
 fn selected_presentation_hide_releases_bodies_and_rehydrates_history_draft_and_selection() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let snapshot = || Snapshot {
         generation: 17,
         ready: true,
         session_id: Some(KNOWN_THREAD.into()),
-        items: vec![Arc::new(chat::Item {
-            id: "prompt".into(),
-            role: chat::Role::User,
-            content: text("Saved prompt"),
-            at: None,
-            started_at: None,
-        })],
+        items: vec![item("prompt", chat::Role::User, text("Saved prompt"))],
         subagents: vec![presentation_child(
             "child",
             presentation_text("answer", "Selected **answer**"),
@@ -7148,9 +6750,7 @@ fn pane_menu_actions_recheck_fork_availability_and_ignore_replaced_targets() {
             "obsolete or unavailable menu action must not emit effects"
         );
     }
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = draft_app();
     {
         let runtime = app.chat_runtime_mut(target).unwrap();
         let snapshot = Arc::make_mut(&mut runtime.snapshot);
@@ -7252,8 +6852,7 @@ fn chat_keyboard_pickers_own_tab_and_restore_the_shell_preference_on_close() {
             assert!(!chat_runtime(&app, card).picker_keyboard);
         }
     }
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     app.core.set_keyboard_nav(true);
     drop(app.update(Message::RunCommand(GlobalShortcut::ChatPermissions)));
     let target = chat_runtime(&app, card).target;
@@ -7270,8 +6869,7 @@ fn chat_keyboard_pickers_own_tab_and_restore_the_shell_preference_on_close() {
 
 #[test]
 fn captured_escape_closes_model_search_without_closing_the_inspector() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     let resize = app.workspace.resize_viewport(1600.0);
     drop(app.apply_viewport(resize, false, DurableChange::None));
     app.open_pane_inspector_now(card);
@@ -7799,12 +7397,8 @@ fn permission_navigation_messages(
 fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
     use cosmic::iced::advanced::{Layout, layout, mouse, renderer, widget::Tree};
     use cosmic::iced::{Rectangle, Size};
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("permissions"));
-    let runtime = match app.cards.get_mut(&card).unwrap() {
-        CardRuntime::Chat(runtime) => runtime,
-        _ => unreachable!(),
-    };
+    let (mut app, card, _) = live_app(Some("permissions"));
+    let runtime = chat_runtime_mut(&mut app, card);
     runtime.session.launch.provider = Provider::Claude;
     Arc::make_mut(&mut runtime.snapshot).requests = vec![chat::Request {
         kind: crate::chat::RequestKind::Approval,
@@ -7869,24 +7463,17 @@ fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
 #[test]
 fn a_subagent_block_names_its_agent_not_its_id() {
     const AGENT: &str = "a404930e4df62e728";
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("denied agent"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, _, target) = live_app_for(Provider::Claude, Some("denied agent"));
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(runtime.denial_agent(AGENT), "From a subagent");
     let handle = runtime.handle().unwrap().clone();
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
     snapshot.subagents = vec![chat::Subagent {
-        id: AGENT.into(),
         kind: "general-purpose".into(),
         description: "Build and install the app".into(),
-        model: None,
-        status: chat::ToolStatus::Running,
-        waiting: false,
-        detail: String::new(),
         background: true,
-        items: Vec::new(),
+        ..subagent(AGENT, chat::ToolStatus::Running, Vec::new())
     }];
     handle.publish_delta_snapshot_for_test(snapshot);
     runtime.refresh();
@@ -7900,9 +7487,7 @@ fn a_subagent_block_names_its_agent_not_its_id() {
 #[test]
 fn permission_keyboard_traverses_visible_approvals_pages_retry_and_close_both_ways() {
     use crate::workspace_widget::GlobalShortcut;
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("permissions"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some("permissions"));
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.show(true);
     let handle = runtime.handle().unwrap().clone();
@@ -8004,9 +7589,7 @@ fn permission_keyboard_traverses_visible_approvals_pages_retry_and_close_both_wa
 #[test]
 fn permission_keyboard_skips_disabled_actions_and_closes_an_unsent_popup() {
     use crate::workspace_widget::GlobalShortcut;
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = draft_app();
     drop(app.open_chat_control(GlobalShortcut::ChatPermissions));
     // A disconnected/exited runtime leaves only Close enabled on Codex.
     Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).exited = true;
@@ -8228,11 +7811,8 @@ fn default_pane_keeps_unsent_work_and_in_flight_starts() {
 #[test]
 fn window_close_protects_attachments_local_followups_and_request_answers() {
     for kind in 0..3 {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat(&mut app);
-        let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-            panic!("expected chat");
-        };
+        let (mut app, card, _) = draft_app();
+        let runtime = chat_runtime_mut(&mut app, card);
         match kind {
             // A file is saved with the draft; an image the workspace
             // cannot save is not.
@@ -8268,8 +7848,7 @@ fn window_close_protects_attachments_local_followups_and_request_answers() {
 #[test]
 fn managed_image_drafts_can_close_with_their_saved_receipts() {
     chat::attachment_assets::with_test_image(|image| {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat(&mut app);
+        let (mut app, card, _) = draft_app();
         let text = format!("keep {} here", image.reference.as_ref().unwrap().token());
         write(&mut app, card, &text);
         let target = chat_runtime(&app, card).target;
@@ -8304,8 +7883,7 @@ fn managed_image_drafts_can_close_with_their_saved_receipts() {
 /// must not adopt or close over it, now that the file no longer blocks.
 #[test]
 fn a_draft_of_only_a_file_is_local_work() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     assert!(!app.shared_chat_has_local_work(card));
     let target = chat_runtime(&app, card).target;
     app.chat_runtime_mut(target)
@@ -8322,8 +7900,7 @@ fn unsent_files_survive_saving_reopening_and_closing_with_the_draft() {
         let notes = directory.path().join("notes.txt");
         std::fs::write(&notes, "notes").unwrap();
         let file = Attachment::file(&notes);
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat_for_provider(&mut app, Provider::Claude);
+        let (mut app, card, _) = draft_app_for(Provider::Claude);
         let text = format!(
             "read this with {}",
             image.reference.as_ref().unwrap().token()
@@ -8372,9 +7949,7 @@ fn unsent_files_survive_saving_reopening_and_closing_with_the_draft() {
 fn image_draft_close_keeps_pending_and_unpersistable_work_protected() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat(&mut app);
-        let target = chat_runtime(&app, card).target;
+        let (mut app, _, target) = draft_app();
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.replace_attachments(vec![image.clone()]);
         let ticket = runtime.begin_attachment_insert();
@@ -8421,13 +7996,10 @@ fn image_draft_close_keeps_pending_and_unpersistable_work_protected() {
 
 #[test]
 fn update_snapshot_restores_live_stashed_and_parked_composers() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let live = draft_chat(&mut app);
+    let (mut app, live, _) = draft_app();
     write(&mut app, live, "live draft");
     assert!(chat_runtime(&app, live).restart_blocker().is_none());
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&live) else {
-        panic!("expected live chat runtime");
-    };
+    let runtime = chat_runtime_mut(&mut app, live);
     // A file is saved with the draft; an image the workspace cannot save
     // holds the update back.
     runtime
@@ -8462,9 +8034,7 @@ fn update_snapshot_restores_live_stashed_and_parked_composers() {
     let _ = app.open_chat_draft(stashed, stashed_session);
     assert_eq!(chat_runtime(&app, stashed).composer.text(), "stashed draft");
 
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&live) else {
-        panic!("expected live chat runtime");
-    };
+    let runtime = chat_runtime_mut(&mut app, live);
     runtime.replace_draft(text_editor::Content::new());
     let saved = app.persistent_workspace();
     assert!(!saved.chat_drafts.contains_key(&live));
@@ -8482,8 +8052,7 @@ fn update_snapshot_restores_live_stashed_and_parked_composers() {
 /// held instead of a fresh copy of every card in it.
 #[test]
 fn saves_after_a_draft_change_copy_the_workspace_only_when_it_changes_again() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     write(&mut app, card, "kept draft");
     let first = app.persistent_workspace();
     assert_eq!(first.chat_drafts[&card], "kept draft");
@@ -8507,9 +8076,7 @@ fn saves_after_a_draft_change_copy_the_workspace_only_when_it_changes_again() {
     );
     assert!(Arc::ptr_eq(&app.persistent_workspace(), &changed));
 
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-        panic!("expected live chat runtime");
-    };
+    let runtime = chat_runtime_mut(&mut app, card);
     runtime.replace_draft(text_editor::Content::new());
     let cleared = app.persistent_workspace();
     assert!(!cleared.chat_drafts.contains_key(&card));
@@ -8524,8 +8091,7 @@ fn saves_after_a_draft_change_copy_the_workspace_only_when_it_changes_again() {
 #[ignore = "measurement: run with --ignored --nocapture under --profile dev-runtime"]
 fn measure_unchanged_saves_after_a_draft_at_desktop_inventory_scale() {
     crate::app::projection_oracle::disable();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     write(&mut app, card, "kept draft");
     let durable = Arc::make_mut(&mut app.durable);
     for index in 0..555 {
@@ -8566,21 +8132,17 @@ fn default_pane_keeps_attached_files() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let _ = app.select_worktree(FIXTURE_DIRECTORY.into(), true);
     let card = app.workspace.focused().unwrap();
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-        panic!("chat")
-    };
-    runtime.attachments.push(Attachment {
-        path: "/workspace/example.txt".into(),
-        reference: None,
-    });
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime
+        .attachments
+        .push(Attachment::file("/workspace/example.txt"));
     let _ = app.select_worktree("/workspace/elsewhere".into(), false);
     assert!(app.card_state(card).unwrap().existence.is_open());
 }
 
 #[test]
 fn file_completion_reuses_matches_until_files_or_query_change() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     write(&mut app, card, "@sr");
     let target = chat_runtime(&app, card).target;
     let runtime = app.chat_runtime_mut(target).unwrap();
@@ -8628,8 +8190,7 @@ fn file_completion_reuses_matches_until_files_or_query_change() {
 #[test]
 fn a_draft_completes_a_skill_and_queues_it_without_starting_early() {
     const INVOCATION: &str = "[$review](/skills/review/SKILL.md)";
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     let runtime = chat_runtime(&app, card);
     let target = runtime.target;
     let launch = runtime.session.launch.clone();
@@ -8688,8 +8249,7 @@ fn a_draft_completes_a_skill_and_queues_it_without_starting_early() {
 
 #[test]
 fn a_provider_command_takes_precedence_over_a_queued_draft_skill() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     let runtime = chat_runtime(&app, card);
     let target = runtime.target;
     let launch = runtime.session.launch.clone();
@@ -8725,8 +8285,7 @@ fn a_provider_command_takes_precedence_over_a_queued_draft_skill() {
 
 #[test]
 fn draft_skill_results_are_scoped_to_the_current_launch_and_card_generation() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     let runtime = chat_runtime(&app, card);
     let target = runtime.target;
     let launch = runtime.session.launch.clone();
@@ -8796,8 +8355,7 @@ fn draft_skill_results_are_scoped_to_the_current_launch_and_card_generation() {
 
 #[test]
 fn a_running_chat_ignores_late_draft_skill_discovery() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let runtime = chat_runtime(&app, card);
     let target = runtime.target;
     let launch = runtime.session.launch.clone();
@@ -8925,8 +8483,7 @@ fn native_composer_up_crosses_wrapped_rows_before_history_and_restores_the_draft
                 "a long second line wraps too ".repeat(20)
             ),
         ] {
-            let mut app = crate::app::tests::context_inspector_test_app(false);
-            let card = live_chat(&mut app, Some("wrapped-history"));
+            let (mut app, card, _) = live_app(Some("wrapped-history"));
             write(&mut app, card, &paragraph);
             let target = chat_runtime(&app, card).target;
             let runtime = app.chat_runtime_mut(target).unwrap();
@@ -8973,8 +8530,7 @@ fn native_composer_up_crosses_wrapped_rows_before_history_and_restores_the_draft
 fn native_composer_up_collapses_a_selection_before_starting_history() {
     use keyboard::key::Named;
     let renderer = crate::app::tests::headless_renderer();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("selected-history"));
+    let (mut app, card, _) = live_app(Some("selected-history"));
     write(&mut app, card, "selected draft");
     let target = chat_runtime(&app, card).target;
     let runtime = app.chat_runtime_mut(target).unwrap();
@@ -8998,8 +8554,7 @@ fn native_composer_up_collapses_a_selection_before_starting_history() {
 fn native_composer_up_keeps_whitespace_drafts_out_of_queue_take_back() {
     let renderer = crate::app::tests::headless_renderer();
     for text in [" ".repeat(1200), "\n\n\n".into()] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some("whitespace-queue"));
+        let (mut app, card, _) = live_app(Some("whitespace-queue"));
         write(&mut app, card, &text);
         let target = chat_runtime(&app, card).target;
         let runtime = app.chat_runtime_mut(target).unwrap();
@@ -9038,8 +8593,7 @@ fn native_composer_up_uses_native_layout_at_different_font_sizes() {
     // size API against the same Content and controller, in addition to
     // the full chat-view key-binding regressions above.
     for font_size in [13.0, 23.0] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some("font-size-history"));
+        let (mut app, card, _) = live_app(Some("font-size-history"));
         let draft =
             "Unicode café 🦀 日本語 remains a draft while moving through native rows. ".repeat(12);
         write(&mut app, card, &draft);
@@ -9082,8 +8636,7 @@ fn native_composer_up_uses_native_layout_at_different_font_sizes() {
 
 #[test]
 fn multiline_prompt_history_restores_the_exact_unsent_draft_and_attachments() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("history"));
+    let (mut app, card, _) = live_app(Some("history"));
     let original = "unsent message\nsecond line\n\n";
     write(&mut app, card, original);
     let target = chat_runtime(&app, card).target;
@@ -9133,8 +8686,7 @@ fn multiline_prompt_history_restores_the_exact_unsent_draft_and_attachments() {
 
 #[test]
 fn appended_provider_draft_leaves_history_and_persists_the_visible_text() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("history"));
+    let (mut app, card, _) = live_app(Some("history"));
     write(&mut app, card, "original unsent draft");
     let target = chat_runtime(&app, card).target;
     {
@@ -9162,8 +8714,7 @@ fn appended_provider_draft_leaves_history_and_persists_the_visible_text() {
 #[test]
 fn dropped_mentions_restart_completion_and_promote_the_recalled_prompt() {
     let _admission = attachment_draft::test_admission();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     write(&mut app, card, "original unsent draft");
     let target = chat_runtime(&app, card).target;
     {
@@ -9194,8 +8745,7 @@ fn dropped_mentions_restart_completion_and_promote_the_recalled_prompt() {
 
 #[test]
 fn prompt_history_keeps_multiline_draft_navigation_and_saved_text() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     write(&mut app, card, "unsent\nlast line");
     let target = chat_runtime(&app, card).target;
     {
@@ -9249,12 +8799,11 @@ fn start_with(app: &mut Cagents, target: Target, action: Action) {
     // first, while never polling the returned provider-start Task.
     let directory = app.session.is_none().then(|| tempfile::tempdir().unwrap());
     if let Some(directory) = &directory {
-        let (writer, _) = crate::session::SessionRuntime::open(
+        open_session_at(
+            app,
             directory.path().join("first-start-test.sqlite3"),
-            crate::model::BootId::new("chat-submit-test"),
-        )
-        .unwrap();
-        app.session = Some(writer);
+            "chat-submit-test",
+        );
     }
     let task = app.update(Message::ChatUi(action));
     settle_first_start_checkpoint(app, target.card, task);
@@ -9267,9 +8816,7 @@ fn start_with(app: &mut Cagents, target: Target, action: Action) {
 fn late_image_insert_preserves_a_later_native_word_selection() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat(&mut app);
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = draft_app();
         write(&mut app, card, "start middle end");
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.composer.move_to(text_editor::Cursor {
@@ -9308,9 +8855,7 @@ fn late_image_insert_preserves_a_later_native_word_selection() {
 #[test]
 fn a_word_selection_whose_text_repeats_is_edited_and_undone_where_it_is() {
     chat::attachment_assets::with_test_image(|image| {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat(&mut app);
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = draft_app();
         let token = image.reference.as_ref().unwrap().token();
         let text = format!("{token} 中中中");
         write(&mut app, card, &text);
@@ -9366,9 +8911,7 @@ fn same_caret_image_pastes_follow_initiation_order_in_both_completion_orders() {
     chat::attachment_assets::with_test_image(|first| {
         let second = chat::attachment_assets::test_image("second sequence image.png");
         for second_finishes_first in [false, true] {
-            let mut app = crate::app::tests::context_inspector_test_app(false);
-            let card = draft_chat(&mut app);
-            let target = chat_runtime(&app, card).target;
+            let (mut app, card, target) = draft_app();
             write(&mut app, card, "tail");
             let runtime = app.chat_runtime_mut(target).unwrap();
             runtime.composer.move_to(text_editor::Cursor {
@@ -9402,9 +8945,7 @@ fn same_caret_image_pastes_follow_initiation_order_in_both_completion_orders() {
 #[test]
 fn a_device_transfer_reports_its_progress_until_its_attachment_settles() {
     let _admission = attachment_draft::test_admission();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, _, target) = draft_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(runtime.attachment_loading_caption(), None);
     let ticket = runtime.begin_attachment_insert();
@@ -9485,9 +9026,7 @@ fn completing_an_image_selection_cancels_an_overlapping_jobs_lease_before_its_io
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|first| {
         let second = chat::attachment_assets::test_image("overlapping second.png");
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat(&mut app);
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = draft_app();
         write(&mut app, card, "alpha beta gamma");
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.composer.move_to(text_editor::Cursor {
@@ -9531,9 +9070,7 @@ fn managed_images_keep_caret_identity_through_out_of_order_pastes_remove_and_dra
         let second = chat::attachment_assets::test_image("second.png");
         let first_ref = first.reference.as_ref().unwrap();
         let second_ref = second.reference.as_ref().unwrap();
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat(&mut app);
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = draft_app();
         write(&mut app, card, "alpha omega");
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.composer.move_to(text_editor::Cursor {
@@ -9592,9 +9129,7 @@ fn image_history_recall_takeback_and_retry_preserve_full_receipts_and_unsent_sta
         let draft = chat::attachment_assets::test_image("draft.png");
         let sent_text = format!("Describe {}", sent.reference.as_ref().unwrap().token());
         let draft_text = format!("Unsent {}", draft.reference.as_ref().unwrap().token());
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat(&mut app);
-        let target = chat_runtime(&app, card).target;
+        let (mut app, _, target) = draft_app();
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.remember_with_attachments(sent_text.clone(), vec![sent.clone()]);
         runtime.replace_draft(text_editor::Content::with_text(&draft_text));
@@ -9628,9 +9163,7 @@ fn image_history_recall_takeback_and_retry_preserve_full_receipts_and_unsent_sta
 fn identical_history_prose_does_not_borrow_an_earlier_turns_image_authority() {
     chat::attachment_assets::with_test_image(|image| {
         let text = format!("Compare {}", image.reference.as_ref().unwrap().token());
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat(&mut app);
-        let target = chat_runtime(&app, card).target;
+        let (mut app, _, target) = draft_app();
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.remember_with_attachments(text.clone(), vec![image.clone()]);
         runtime.remember_with_attachments(text.clone(), Vec::new());
@@ -9656,24 +9189,13 @@ fn refreshed_history_keeps_identical_prose_turns_separate_and_replays_all_image_
         let second = chat::attachment_assets::test_image("second history.png");
         let first_ref = first.reference.as_ref().unwrap();
         let second_ref = second.reference.as_ref().unwrap();
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some("image-history"));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app(Some("image-history"));
         app.chat_runtime_mut(target)
             .unwrap()
             .session
             .launch
             .provider = Provider::Codex;
         let text = format!("Compare {}", first_ref.token());
-        let item = |id: &str, role, content| {
-            Arc::new(chat::Item {
-                id: id.into(),
-                role,
-                content,
-                started_at: None,
-                at: None,
-            })
-        };
         let image = |id: &str, attachment: &Attachment| {
             item(
                 id,
@@ -9804,9 +9326,7 @@ fn refreshed_history_keeps_identical_prose_turns_separate_and_replays_all_image_
 #[test]
 fn retargeted_runtime_retires_old_insert_leases_before_ignoring_old_callbacks() {
     let _admission = attachment_draft::test_admission();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let old_target = chat_runtime(&app, card).target;
+    let (mut app, card, old_target) = draft_app();
     write(&mut app, card, "retained prose");
     let runtime = app.chat_runtime_mut(old_target).unwrap();
     let first = runtime.begin_attachment_insert();
@@ -9848,9 +9368,7 @@ fn retargeted_runtime_retires_old_insert_leases_before_ignoring_old_callbacks() 
 #[test]
 fn replacing_drafts_cannot_admit_more_owned_clipboard_callbacks() {
     let _admission = attachment_draft::test_admission();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, _, target) = draft_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     let first = runtime.begin_attachment_insert();
     let second = runtime.begin_attachment_insert();
@@ -9876,9 +9394,7 @@ fn replacing_drafts_cannot_admit_more_owned_clipboard_callbacks() {
 #[test]
 fn cancelled_empty_image_callback_does_not_read_a_later_clipboard() {
     let _admission = attachment_draft::test_admission();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = draft_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     let ticket = runtime.begin_attachment_insert();
     runtime.replace_draft(text_editor::Content::with_text("replacement draft"));
@@ -9907,9 +9423,7 @@ fn valid_empty_paste_preserves_later_native_selection_and_caret() {
     };
     for empty in [None, Some(String::new())] {
         for selection in 0..3 {
-            let mut app = crate::app::tests::context_inspector_test_app(false);
-            let card = draft_chat(&mut app);
-            let target = chat_runtime(&app, card).target;
+            let (mut app, card, target) = draft_app();
             write(&mut app, card, "start middle end\nsecond line");
             let runtime = app.chat_runtime_mut(target).unwrap();
             runtime.attach([PathBuf::from("/fixture/existing.png")]);
@@ -9984,9 +9498,7 @@ fn valid_empty_paste_keeps_recalled_history_and_down_restores_the_image_draft() 
             draft.reference.as_ref().unwrap().token()
         );
         for empty in [None, Some(String::new())] {
-            let mut app = crate::app::tests::context_inspector_test_app(false);
-            let card = draft_chat(&mut app);
-            let target = chat_runtime(&app, card).target;
+            let (mut app, card, target) = draft_app();
             let runtime = app.chat_runtime_mut(target).unwrap();
             runtime.remember_with_attachments(sent_text.clone(), vec![sent.clone()]);
             runtime.replace_draft(text_editor::Content::with_text(&draft_text));
@@ -10052,9 +9564,7 @@ fn valid_empty_paste_keeps_recalled_history_and_down_restores_the_image_draft() 
 fn empty_paste_callbacks_resume_explicit_submit_once_after_the_last_job() {
     let _admission = attachment_draft::test_admission();
     for text in ["send after both empty callbacks", ""] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some("empty-paste-submit"));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app(Some("empty-paste-submit"));
         write(&mut app, card, text);
         let runtime = app.chat_runtime_mut(target).unwrap();
         let first = runtime.begin_attachment_insert();
@@ -10120,9 +9630,7 @@ fn attach_files_refuses_a_non_image_for_an_images_only_provider() {
         let shot = directory.path().join("shot.png");
         std::fs::write(&notes, "Meeting notes").unwrap();
         std::fs::copy(&image.path, &shot).unwrap();
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Codex, Some(KNOWN_THREAD));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
         let runtime = app.chat_runtime_mut(target).unwrap();
         Arc::make_mut(&mut runtime.snapshot)
             .capabilities
@@ -10163,9 +9671,7 @@ fn a_chooser_refusal_survives_a_deferred_account_change() {
     let directory = tempfile::tempdir().unwrap();
     let notes = directory.path().join("notes.txt");
     std::fs::write(&notes, "Meeting notes").unwrap();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = draft_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(runtime.accepts_draft_attachments());
     let original = runtime.session.clone();
@@ -10223,9 +9729,7 @@ fn a_chooser_choice_is_judged_by_the_provider_the_draft_adopts() {
     let directory = tempfile::tempdir().unwrap();
     let notes = directory.path().join("notes.txt");
     std::fs::write(&notes, "Meeting notes").unwrap();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat_for_provider(&mut app, Provider::Claude);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = draft_app_for(Provider::Claude);
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(runtime.accepts_draft_attachments());
     let ticket = runtime.try_attachment_insert().unwrap();
@@ -10300,20 +9804,12 @@ fn a_paste_refusal_leaves_draft_and_ready_chat_states_unchanged() {
 #[test]
 fn dismissing_an_attachment_refusal_preserves_the_draft_and_its_files() {
     let _admission = attachment_draft::test_admission();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = draft_app();
     write(&mut app, card, "keep this draft");
     let runtime = app.chat_runtime_mut(target).unwrap();
     let kept = Attachment::file("/project/kept.txt");
     runtime.merge_attachments([kept.clone()]);
-    let ticket = runtime.begin_attachment_insert();
-    drop(app.handle_chat_ui(Action::PasteRefused(
-        target,
-        ticket,
-        "The current model cannot accept images.",
-    )));
-    assert!(chat_runtime(&app, card).composer_note.is_some());
+    refuse_image_paste(&mut app, target);
     drop(app.handle_chat_ui(Action::DismissComposerNote(target)));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.composer_note.is_none());
@@ -10327,20 +9823,9 @@ fn dismissing_an_attachment_refusal_preserves_the_draft_and_its_files() {
 #[test]
 fn choosing_another_model_clears_an_attachment_refusal() {
     let _admission = attachment_draft::test_admission();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = draft_app();
     write(&mut app, card, "keep this draft");
-    let ticket = app
-        .chat_runtime_mut(target)
-        .unwrap()
-        .begin_attachment_insert();
-    drop(app.handle_chat_ui(Action::PasteRefused(
-        target,
-        ticket,
-        "The current model cannot accept images.",
-    )));
-    assert!(chat_runtime(&app, card).composer_note.is_some());
+    refuse_image_paste(&mut app, target);
     let _ = app.update(Message::ChatUi(Action::DraftModel(
         target,
         Provider::Claude,
@@ -10355,8 +9840,7 @@ fn choosing_another_model_clears_an_attachment_refusal() {
 #[test]
 fn choosing_another_model_in_a_live_chat_clears_an_attachment_refusal() {
     let _admission = attachment_draft::test_admission();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, None);
+    let (mut app, card, _) = live_app(None);
     show_chat_snapshot_for_test(
         &mut app,
         card,
@@ -10368,16 +9852,7 @@ fn choosing_another_model_in_a_live_chat_clears_an_attachment_refusal() {
         },
     );
     let target = chat_runtime(&app, card).target;
-    let ticket = app
-        .chat_runtime_mut(target)
-        .unwrap()
-        .begin_attachment_insert();
-    drop(app.handle_chat_ui(Action::PasteRefused(
-        target,
-        ticket,
-        "The current model cannot accept images.",
-    )));
-    assert!(chat_runtime(&app, card).composer_note.is_some());
+    refuse_image_paste(&mut app, target);
     let _ = app.update(Message::ChatUi(Action::Model(target, "gpt-b".into())));
     assert!(chat_runtime(&app, card).composer_note.is_none());
 }
@@ -10387,20 +9862,9 @@ fn the_next_successfully_staged_attachment_clears_an_attachment_refusal() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
         for image_saved in [true, false] {
-            let mut app = crate::app::tests::context_inspector_test_app(false);
-            let card = draft_chat(&mut app);
-            let target = chat_runtime(&app, card).target;
-            let ticket = app
-                .chat_runtime_mut(target)
-                .unwrap()
-                .begin_attachment_insert();
-            drop(app.handle_chat_ui(Action::PasteRefused(
-                target,
-                ticket,
-                "The current model cannot accept images.",
-            )));
+            let (mut app, card, target) = draft_app();
+            refuse_image_paste(&mut app, target);
             let runtime = app.chat_runtime_mut(target).unwrap();
-            assert!(runtime.composer_note.is_some());
             let ticket = runtime.begin_attachment_insert();
             let action = if image_saved {
                 Action::ImageSaved(target, ticket, Ok(image.clone()))
@@ -10428,16 +9892,7 @@ fn sending_a_draft_or_live_message_clears_its_attachment_refusal() {
         };
         let target = chat_runtime(&app, card).target;
         write(&mut app, card, "send this message");
-        let ticket = app
-            .chat_runtime_mut(target)
-            .unwrap()
-            .begin_attachment_insert();
-        drop(app.handle_chat_ui(Action::PasteRefused(
-            target,
-            ticket,
-            "The current model cannot accept images.",
-        )));
-        assert!(chat_runtime(&app, card).composer_note.is_some());
+        refuse_image_paste(&mut app, target);
         submit(&mut app, card);
         let runtime = chat_runtime(&app, card);
         assert!(runtime.composer_note.is_none());
@@ -10459,20 +9914,9 @@ fn sending_a_draft_or_live_message_clears_its_attachment_refusal() {
 #[test]
 fn an_attachment_refusal_is_not_restored_with_a_saved_draft() {
     let _admission = attachment_draft::test_admission();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = draft_app();
     write(&mut app, card, "saved draft");
-    let ticket = app
-        .chat_runtime_mut(target)
-        .unwrap()
-        .begin_attachment_insert();
-    drop(app.handle_chat_ui(Action::PasteRefused(
-        target,
-        ticket,
-        "The current model cannot accept images.",
-    )));
-    assert!(chat_runtime(&app, card).composer_note.is_some());
+    refuse_image_paste(&mut app, target);
     let saved = app.persistent_workspace();
     let CardRuntime::Chat(runtime) = app.cards.remove(&card).unwrap() else {
         unreachable!()
@@ -10495,9 +9939,7 @@ fn attachment_staging_refusals_are_not_reported_as_io_failures() {
     let _admission = attachment_draft::test_admission();
     for image_saved in [true, false] {
         for failed in [true, false] {
-            let mut app = crate::app::tests::context_inspector_test_app(false);
-            let card = draft_chat(&mut app);
-            let target = chat_runtime(&app, card).target;
+            let (mut app, card, target) = draft_app();
             let ticket = app
                 .chat_runtime_mut(target)
                 .unwrap()
@@ -10543,9 +9985,7 @@ fn attachment_staging_refusals_are_not_reported_as_io_failures() {
 fn attachment_completion_refuses_a_model_change_without_marking_the_chat_failed() {
     let _admission = attachment_draft::test_admission();
     for image_saved in [true, false] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
         let runtime = app.chat_runtime_mut(target).unwrap();
         let ticket = runtime.begin_attachment_insert();
         Arc::make_mut(&mut runtime.snapshot)
@@ -10575,79 +10015,63 @@ fn attachment_completion_refuses_a_model_change_without_marking_the_chat_failed(
     }
 }
 
+/// Attach files stages an image for a provider that takes only images
+/// (Codex), and any file for one that takes files (Claude).
 #[test]
-fn attach_files_still_stages_images_for_an_images_only_provider() {
+fn attach_files_stages_what_the_provider_accepts() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
         let directory = tempfile::tempdir().unwrap();
         let shot = directory.path().join("shot.png");
         std::fs::copy(&image.path, &shot).unwrap();
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Codex, Some(KNOWN_THREAD));
-        let target = chat_runtime(&app, card).target;
-        let runtime = app.chat_runtime_mut(target).unwrap();
-        Arc::make_mut(&mut runtime.snapshot)
-            .capabilities
-            .attachments = true;
-        assert!(runtime.accepts_draft_attachments());
-        let ticket = runtime.try_attachment_insert().unwrap();
-        runtime.attachment_chooser_pending = Some(ticket.id);
+        let notes = directory.path().join("notes.txt");
+        std::fs::write(&notes, "Meeting notes").unwrap();
+        for (provider, path, case) in [
+            (
+                Provider::Codex,
+                shot,
+                "accepted images must schedule staging",
+            ),
+            (
+                Provider::Claude,
+                notes,
+                "accepted files must schedule staging",
+            ),
+        ] {
+            let (mut app, card, target) = live_app_for(provider, Some(KNOWN_THREAD));
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            Arc::make_mut(&mut runtime.snapshot)
+                .capabilities
+                .attachments = true;
+            assert!(runtime.accepts_draft_attachments(), "{case}");
+            let ticket = runtime.try_attachment_insert().unwrap();
+            runtime.attachment_chooser_pending = Some(ticket.id);
 
-        let task = app.handle_chat_ui(Action::Attached(
-            target,
-            ticket.clone(),
-            Ok(Some(vec![shot])),
-        ));
+            let task = app.handle_chat_ui(Action::Attached(
+                target,
+                ticket.clone(),
+                Ok(Some(vec![path])),
+            ));
 
-        assert!(task.units() > 0, "accepted images must schedule staging");
-        let runtime = chat_runtime(&app, card);
-        assert!(runtime.composer_note.is_none());
-        assert!(runtime.error.is_none());
-        assert_eq!(runtime.pastes_pending, 1);
-        assert!(runtime.attachment_bookmarks.contains_key(&ticket.id));
-        assert!(runtime.attachment_chooser_pending.is_none());
+            assert!(task.units() > 0, "{case}");
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.composer_note.is_none(), "{case}");
+            assert!(runtime.error.is_none(), "{case}");
+            assert_eq!(runtime.pastes_pending, 1, "{case}");
+            assert!(
+                runtime.attachment_bookmarks.contains_key(&ticket.id),
+                "{case}"
+            );
+            assert!(runtime.attachment_chooser_pending.is_none(), "{case}");
+        }
     });
-}
-
-#[test]
-fn attach_files_takes_any_file_for_a_provider_that_accepts_files() {
-    let _admission = attachment_draft::test_admission();
-    let directory = tempfile::tempdir().unwrap();
-    let notes = directory.path().join("notes.txt");
-    std::fs::write(&notes, "Meeting notes").unwrap();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    Arc::make_mut(&mut runtime.snapshot)
-        .capabilities
-        .attachments = true;
-    assert!(runtime.accepts_draft_attachments());
-    let ticket = runtime.try_attachment_insert().unwrap();
-    runtime.attachment_chooser_pending = Some(ticket.id);
-
-    let task = app.handle_chat_ui(Action::Attached(
-        target,
-        ticket.clone(),
-        Ok(Some(vec![notes])),
-    ));
-
-    assert!(task.units() > 0, "accepted files must schedule staging");
-    let runtime = chat_runtime(&app, card);
-    assert!(runtime.composer_note.is_none());
-    assert!(runtime.error.is_none());
-    assert_eq!(runtime.pastes_pending, 1);
-    assert!(runtime.attachment_bookmarks.contains_key(&ticket.id));
-    assert!(runtime.attachment_chooser_pending.is_none());
 }
 
 #[test]
 fn cancelled_chooser_and_repeated_drops_cannot_queue_unbounded_image_staging() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat(&mut app);
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = draft_app();
         let runtime = app.chat_runtime_mut(target).unwrap();
         Arc::make_mut(&mut runtime.snapshot)
             .capabilities
@@ -10713,9 +10137,7 @@ fn cancelled_chooser_and_repeated_drops_cannot_queue_unbounded_image_staging() {
 fn a_mixed_drop_replaces_selection_once_and_keeps_its_images_after_its_own_prose() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat(&mut app);
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = draft_app();
         write(&mut app, card, "replace me");
         let runtime = app.chat_runtime_mut(target).unwrap();
         Arc::make_mut(&mut runtime.snapshot)
@@ -10795,9 +10217,7 @@ fn metadata_only_stashed_image_draft_blocks_alias_overwrite() {
 fn conflicting_pending_image_selection_refuses_without_erasing_new_prose() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat(&mut app);
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = draft_app();
         write(&mut app, card, "alpha beta gamma");
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.composer.move_to(text_editor::Cursor {
@@ -10837,9 +10257,7 @@ fn conflicting_pending_image_selection_refuses_without_erasing_new_prose() {
 #[test]
 fn a_pending_image_paste_stays_with_the_message_it_precedes() {
     let _admission = attachment_draft::test_admission();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("thread"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("thread"));
     write(&mut app, card, "describe this image");
     let id = app
         .chat_runtime_mut(target)
@@ -10893,9 +10311,7 @@ fn a_pending_image_paste_stays_with_the_message_it_precedes() {
 #[test]
 fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
     let _admission = attachment_draft::test_admission();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("thread"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("thread"));
     let id = app
         .chat_runtime_mut(target)
         .unwrap()
@@ -10959,8 +10375,7 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
 /// rather than left blank.
 #[test]
 fn a_chat_on_screen_across_a_strip_rebuild_is_shown_again() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let handle = Arc::clone(chat_runtime(&app, card).handle().unwrap());
     drop(app.update(Message::Viewport {
         generation: app.workspace_view_generation,
@@ -11022,6 +10437,57 @@ pub(in crate::app) fn answer_start(
     )));
 }
 
+/// Answers the start at `target` with a failure the daemon reports.
+fn fail_start(
+    app: &mut Cagents,
+    target: Target,
+    message: impl Into<String>,
+    recovery: chat::Recovery,
+) {
+    let message = message.into();
+    answer_start(app, target, Err(chat::StartFailure { message, recovery }));
+}
+
+/// Refuses an image paste into the composer at `target`, which notes why.
+fn refuse_image_paste(app: &mut Cagents, target: Target) {
+    let ticket = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .begin_attachment_insert();
+    drop(app.handle_chat_ui(Action::PasteRefused(
+        target,
+        ticket,
+        "The current model cannot accept images.",
+    )));
+    assert!(
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .composer_note
+            .is_some()
+    );
+}
+
+/// Gives `app` a session writer on a fresh store in `directory`.
+fn open_session(app: &mut Cagents, directory: &Path) {
+    open_session_at(app, directory.join("state.sqlite3"), "boot-test");
+}
+
+/// Gives `app` a session writer on a fresh store at `path`, for `boot`.
+fn open_session_at(app: &mut Cagents, path: PathBuf, boot: &str) {
+    let (writer, _) =
+        crate::session::SessionRuntime::open(path, crate::model::BootId::new(boot)).unwrap();
+    app.session = Some(writer);
+}
+
+/// Waits up to ten seconds for `app`'s session writer to save what it holds.
+fn flush_session(app: &Cagents) {
+    app.session
+        .as_ref()
+        .unwrap()
+        .flush(Duration::from_secs(10))
+        .unwrap();
+}
+
 pub(super) use crate::app::tests::{task_focuses, task_focuses_from};
 
 /// A conversation that finishes attaching while another pane is in use
@@ -11029,8 +10495,7 @@ pub(super) use crate::app::tests::{task_focuses, task_focuses_from};
 /// was typing into.
 #[test]
 fn an_attachment_behind_another_pane_leaves_the_keyboard_where_it_is() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (background, target) = starting_chat(&mut app);
+    let (mut app, background, target) = starting_app();
     let composer = card_control_id(background, "chat-composer");
     let in_use = draft_chat(&mut app);
     app.workspace.resize_viewport(1_600.0);
@@ -11059,48 +10524,38 @@ fn an_attachment_behind_another_pane_leaves_the_keyboard_where_it_is() {
 }
 
 /// The same attachment in the pane the user is in does take the keyboard,
-/// which is what the guard has to keep working.
+/// which is what the guard has to keep working. While it starts, the
+/// pane's title holds the keyboard in the input's place and hands it over
+/// once the input is drawn; a control the person chose meanwhile, such as
+/// sidebar search, keeps the keyboard.
 #[test]
-fn an_attachment_in_the_focused_pane_takes_the_keyboard() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
-    app.workspace.resize_viewport(1_600.0);
-    assert_eq!(app.workspace.focused(), Some(card));
-
-    // While it starts, the pane's title holds the keyboard in the
-    // input's place, and hands it over once the input is drawn.
-    let handle = fixture_handle(&app, card, Some("focused"));
-    let task = app.update(Message::ChatUi(Action::Ready(
-        target,
-        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
-    )));
+fn an_attachment_in_the_focused_pane_takes_the_keyboard_but_leaves_a_chosen_control_alone() {
+    let attach = || {
+        let (mut app, card, target) = starting_app();
+        app.workspace.resize_viewport(1_600.0);
+        assert_eq!(app.workspace.focused(), Some(card));
+        let handle = fixture_handle(&app, card, Some("focused"));
+        let task = app.update(Message::ChatUi(Action::Ready(
+            target,
+            Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+        )));
+        (app, card, task)
+    };
+    let (app, card, task) = attach();
     assert_eq!(
         task_focuses_from(
             task,
             &card_control_id(card, "chat-composer"),
             &app.card_header_widget_id(card),
         ),
-        (true, false)
+        (true, false),
+        "the title hands the keyboard to the input"
     );
-}
-
-/// A control the person chose while the conversation was starting, such
-/// as sidebar search, keeps the keyboard when it finishes attaching.
-#[test]
-fn an_attachment_in_the_focused_pane_leaves_a_chosen_control_alone() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
-    app.workspace.resize_viewport(1_600.0);
-    assert_eq!(app.workspace.focused(), Some(card));
-
-    let handle = fixture_handle(&app, card, Some("focused"));
-    let task = app.update(Message::ChatUi(Action::Ready(
-        target,
-        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
-    )));
+    let (_, card, task) = attach();
     assert_eq!(
         task_focuses(task, &card_control_id(card, "chat-composer")),
-        (false, true)
+        (false, true),
+        "another control keeps the keyboard"
     );
 }
 
@@ -11110,9 +10565,7 @@ fn an_attachment_in_the_focused_pane_leaves_a_chosen_control_alone() {
 /// composer: an open find bar does not take over the pane's keyboard.
 #[test]
 fn stepping_through_find_matches_keeps_the_keyboard_in_the_search() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("find-keyboard"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("find-keyboard"));
     drop(find_navigation::find_for_test(
         &mut app,
         target,
@@ -11216,11 +10669,7 @@ fn fixture_handle_continuing(
     }
     // The daemon starts a new Codex thread on a listener of its own and
     // hands the thread back naming it.
-    let proof = crate::model::HostSessionProof {
-        host_session_id: "fixture-host".into(),
-        boot_id: "fixture-boot".into(),
-        host_incarnation: "fixture-incarnation".into(),
-    };
+    let proof = daemon_proof("fixture");
     if session.launch.provider == Provider::Codex {
         session.claim_owned_codex_listener(std::path::Path::new("/daemon-temp-root"), &proof);
     }
@@ -11515,9 +10964,7 @@ fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
 
 #[test]
 fn deferred_title_marker_only_rearms_the_exact_current_candidate_without_an_eager_task() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let id = crate::model::ChannelId::new();
     app.chat_ui.channel_names.insert(
         target,
@@ -11650,9 +11097,7 @@ fn a_cleared_channel_name_takes_its_conversation_name_again() {
         views::{Pane, Scope, View},
     };
     const NAME: &str = "Plan the quarterly roadmap review";
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, None);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app_for(Provider::Claude, None);
     let id = ChannelId::new();
     Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
         id,
@@ -11766,9 +11211,7 @@ fn presentation_projection_retries_a_deferred_title_with_the_ahead_scope_proof()
         delta::{EditEffects, ViewChanges, ViewRevision},
         views::{Pane, Scope, View},
     };
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
     let channel = ChannelId::new();
     let project = ProjectId::new();
@@ -11828,10 +11271,9 @@ fn presentation_projection_retries_a_deferred_title_with_the_ahead_scope_proof()
     app.shared_views
         .initialize(scope.clone(), vec![pane.clone()]);
     app.shared_views.attached.insert(card);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.title = Some("Current provider title".into());
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot.title = Some("Current provider title".into())
+    });
     app.chat_ui.channel_names.insert(
         target,
         ChannelNameObservation {
@@ -11898,8 +11340,7 @@ fn presentation_projection_retries_a_deferred_title_with_the_ahead_scope_proof()
 fn a_secondary_title_wake_is_used_when_it_becomes_primary_without_another_wake() {
     use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, ProjectId};
     use crate::workspace_model::views::{Pane, Scope, View};
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let a = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, a, _) = live_app(Some(KNOWN_THREAD));
     let b = live_chat(&mut app, Some("0299a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6b"));
     let target = chat_runtime(&app, b).target;
     let original = app.card_state(b).unwrap().kind.clone();
@@ -11932,10 +11373,9 @@ fn a_secondary_title_wake_is_used_when_it_becomes_primary_without_another_wake()
             .collect(),
     }];
     let handle = chat_runtime(&app, b).handle().unwrap().clone();
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.title = Some("Secondary encryption review".into());
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot.title = Some("Secondary encryption review".into())
+    });
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
     assert_eq!(app.durable.channels[0].title, "First conversation");
     assert_eq!(
@@ -11979,13 +11419,11 @@ fn prompt_and_provider_titles_name_the_chat_tab_and_window() {
         ready: true,
         ..Snapshot::default()
     };
-    snapshot.items.push(Arc::new(chat::Item {
-        id: "prompt".into(),
-        role: chat::Role::User,
-        content: text("Implement conversation titles"),
-        started_at: None,
-        at: None,
-    }));
+    snapshot.items.push(item(
+        "prompt",
+        chat::Role::User,
+        text("Implement conversation titles"),
+    ));
     for title in [None, Some("Provider summary".to_owned())] {
         snapshot.title = title.clone();
         snapshot.generation += 1;
@@ -12008,8 +11446,7 @@ fn prompt_and_provider_titles_name_the_chat_tab_and_window() {
 
 #[test]
 fn manual_channel_name_titles_its_main_chat_without_hiding_sibling_titles() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     app.card_state_mut(card).unwrap().title = "Provider conversation summary".into();
     let mut sibling = app.card_state(card).unwrap().clone();
     sibling.id = CardId::new();
@@ -12110,23 +11547,16 @@ fn manual_channel_title_survives_provider_updates_after_utility_and_closing_pane
 
 #[test]
 fn cancelling_background_agents_requires_confirmation_and_disarms_at_idle() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let runtime = app.chat_runtime_mut(target).unwrap();
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;
     snapshot.capabilities.interrupt_stops_background = true;
     snapshot.subagents.push(chat::Subagent {
-        model: None,
-        waiting: false,
-        detail: String::new(),
-        id: "background".into(),
         kind: String::new(),
         description: String::new(),
-        status: chat::ToolStatus::Running,
         background: true,
-        items: Vec::new(),
+        ..subagent("background", chat::ToolStatus::Running, Vec::new())
     });
     let busy = (*runtime.snapshot).clone();
     show_chat_snapshot_for_test(&mut app, card, busy);
@@ -12160,9 +11590,7 @@ fn cancelling_background_agents_requires_confirmation_and_disarms_at_idle() {
 
 #[test]
 fn send_now_goes_to_the_provider_only_when_the_turn_can_take_the_queue() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let runtime = app.chat_runtime_mut(target).unwrap();
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;
@@ -12192,9 +11620,7 @@ fn send_now_goes_to_the_provider_only_when_the_turn_can_take_the_queue() {
 
 #[test]
 fn cancel_confirmation_does_not_cross_a_coalesced_turn_boundary() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let runtime = app.chat_runtime_mut(target).unwrap();
     Arc::make_mut(&mut runtime.snapshot).busy = true;
     runtime.interrupt_armed = Some(Instant::now());
@@ -12248,9 +11674,7 @@ fn a_declined_send_is_a_notice_unless_the_conversation_cannot_go_on() {
         (delivery::UNSUPPORTED_INPUT, true),
         (delivery::UNAVAILABLE_INPUT, true),
     ] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
         app.chat_runtime_mut(target)
             .unwrap()
             .replace_draft(text_editor::Content::with_text("Keep this message"));
@@ -12313,9 +11737,7 @@ fn an_exit_after_a_declined_send_replaces_only_a_send_notice() {
         (delivery::UNCONFIRMED_INPUT, false),
         (delivery::UNAVAILABLE_INPUT, true),
     ] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
         let handle = chat_runtime(&app, card).handle().unwrap().clone();
         app.chat_runtime_mut(target)
             .unwrap()
@@ -12323,10 +11745,7 @@ fn an_exit_after_a_declined_send_replaces_only_a_send_notice() {
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
         settle(&mut app, card, Err(outcome.into()));
         assert_eq!(chat_runtime(&app, card).error.as_deref(), Some(outcome));
-        let mut snapshot = (*handle.snapshot()).clone();
-        snapshot.generation += 1;
-        snapshot.exited = true;
-        handle.publish_snapshot_for_test(snapshot);
+        republish(&handle, |snapshot| snapshot.exited = true);
         drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
         let runtime = chat_runtime(&app, card);
         assert!(runtime.snapshot.exited, "{outcome}");
@@ -12414,11 +11833,8 @@ fn close_chat(app: &mut Cagents, card: CardId) {
 fn late_native_ownership_is_saved_even_while_the_chat_is_hidden() {
     for provider in [Provider::Codex, Provider::Claude] {
         for visible in [true, false] {
-            let mut app = crate::app::tests::context_inspector_test_app(false);
-            let card = live_chat_for_provider(&mut app, provider, Some(KNOWN_THREAD));
-            let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-                unreachable!()
-            };
+            let (mut app, card, _) = live_app_for(provider, Some(KNOWN_THREAD));
+            let runtime = chat_runtime_mut(&mut app, card);
             let target = runtime.target;
             runtime.show(visible);
             let handle = runtime.handle().unwrap().clone();
@@ -12452,8 +11868,7 @@ fn late_native_ownership_is_saved_even_while_the_chat_is_hidden() {
 /// retry has reopened it.
 #[test]
 fn a_successful_retry_clears_the_failed_reopen_notice() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let session = chat_runtime(&app, card).session.clone();
     app.chat_forget(card);
     app.cards.insert(card, CardRuntime::Loading);
@@ -12488,8 +11903,7 @@ fn a_successful_retry_clears_the_failed_reopen_notice() {
 /// without asking the daemon to restore a conversation that never began.
 #[test]
 fn a_fresh_start_reports_a_start_and_restores_as_an_unstarted_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let session = chat_runtime(&app, card).session.clone();
     app.chat_forget(card);
     app.cards.insert(card, CardRuntime::Loading);
@@ -12541,8 +11955,7 @@ fn a_fresh_start_reports_a_start_and_restores_as_an_unstarted_draft() {
 /// applies when the daemon tells the card to return to a draft.
 #[test]
 fn a_begun_but_unnamed_conversation_withdraws_its_failure_when_restored_as_a_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, None);
+    let (mut app, card, _) = live_app(None);
     let unnamed = chat_runtime(&app, card).session.clone();
     assert_eq!(unnamed.launch.session_id, None);
     assert!(unnamed.proof.is_some());
@@ -12580,8 +11993,7 @@ fn a_begun_but_unnamed_conversation_withdraws_its_failure_when_restored_as_a_dra
 /// it is on screen cannot fail in a way worth a notice.
 #[test]
 fn a_disconnected_chat_raises_no_visibility_notice() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     chat_runtime(&app, card)
         .handle()
         .unwrap()
@@ -12608,38 +12020,17 @@ fn a_metadata_only_disconnected_client_keeps_the_last_readable_runtime_body() {
         session_id: Some(KNOWN_THREAD.into()),
         ready: true,
         items: vec![
-            Arc::new(chat::Item {
-                id: "question".into(),
-                role: chat::Role::User,
-                content: text("Original question"),
-                started_at: None,
-                at: None,
-            }),
-            Arc::new(chat::Item {
-                id: "answer".into(),
-                role: chat::Role::Assistant,
-                content: text("Last readable parent answer"),
-                started_at: None,
-                at: None,
-            }),
+            item("question", chat::Role::User, text("Original question")),
+            presentation_text("answer", "Last readable parent answer"),
         ],
-        subagents: vec![chat::Subagent {
-            id: "child".into(),
-            kind: "fixture".into(),
-            description: "Child".into(),
-            status: chat::ToolStatus::Succeeded,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            background: false,
-            items: vec![Arc::new(chat::Item {
-                id: "child-answer".into(),
-                role: chat::Role::Assistant,
-                content: text("Last readable child answer"),
-                started_at: None,
-                at: None,
-            })],
-        }],
+        subagents: vec![subagent(
+            "child",
+            chat::ToolStatus::Succeeded,
+            vec![presentation_text(
+                "child-answer",
+                "Last readable child answer",
+            )],
+        )],
         ..Snapshot::default()
     };
     let parent = Arc::downgrade(&snapshot.items[1]);
@@ -12740,13 +12131,10 @@ fn a_disconnected_resident_client_can_still_release_and_restore_runtime_body() {
         card,
         Snapshot {
             ready: true,
-            items: vec![Arc::new(chat::Item {
-                id: "resident-answer".into(),
-                role: chat::Role::Assistant,
-                content: text("Resident client answer"),
-                started_at: None,
-                at: None,
-            })],
+            items: vec![presentation_text(
+                "resident-answer",
+                "Resident client answer",
+            )],
             ..Snapshot::default()
         },
     );
@@ -12782,8 +12170,7 @@ fn a_disconnected_resident_client_can_still_release_and_restore_runtime_body() {
 
 #[test]
 fn connected_read_only_history_releases_body_until_the_daemon_rehydrates_it() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+    let (app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let source_runtime = chat_runtime(&app, card);
     let missing = tempfile::tempdir().unwrap();
     let mut session = source_runtime.session.clone();
@@ -12796,13 +12183,7 @@ fn connected_read_only_history_releases_body_until_the_daemon_rehydrates_it() {
         ready: true,
         exited: true,
         read_only_reason: Some("Working directory no longer exists".into()),
-        items: vec![Arc::new(chat::Item {
-            id: "archived-answer".into(),
-            role: chat::Role::Assistant,
-            content: text("Archived answer"),
-            started_at: None,
-            at: None,
-        })],
+        items: vec![presentation_text("archived-answer", "Archived answer")],
         ..Snapshot::default()
     };
     let first = snapshot();
@@ -12859,9 +12240,7 @@ fn connected_read_only_history_releases_body_until_the_daemon_rehydrates_it() {
 #[test]
 fn non_floor_read_only_snapshot_renders_without_index_reads_or_writer_permission() {
     for provider in [Provider::Claude, Provider::Codex] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, provider, Some(KNOWN_THREAD));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app_for(provider, Some(KNOWN_THREAD));
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.session.reset_owned_codex_listener();
         runtime.session.native_continuity = chat::NativeContinuity::ReconnectOnly;
@@ -12903,8 +12282,7 @@ fn non_floor_read_only_snapshot_renders_without_index_reads_or_writer_permission
 
 #[test]
 fn saved_history_readiness_requires_exact_settled_read_only_attachment() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+    let (app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let original = chat_runtime(&app, card);
     let mut source = original.session.clone();
     source.native_continuity = chat::NativeContinuity::ReconnectOnly;
@@ -12947,9 +12325,7 @@ fn saved_history_readiness_requires_exact_settled_read_only_attachment() {
 fn saved_history_admits_attachment_chooser_and_completion_without_starting_or_sending() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.session.launch.session_id = Some(KNOWN_THREAD.into());
         runtime.session.native_continuity = chat::NativeContinuity::ReconnectOnly;
@@ -13075,8 +12451,7 @@ fn ready_provider(source: &chat::Session) -> Arc<ClientHandle> {
 /// leave the message unsent.
 #[test]
 fn resuming_stopped_work_on_saved_history_starts_a_provider_to_send_it() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let source = reading_saved_history(&mut app, card);
     assert!(app.chat_takes_resume(card));
     assert!(
@@ -13098,8 +12473,7 @@ fn resuming_stopped_work_on_saved_history_starts_a_provider_to_send_it() {
 /// Saved history read without a provider then starts one to send it.
 #[test]
 fn a_resume_held_while_reopening_starts_a_provider_if_it_reopens_as_saved_history() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let source = reading_saved_history(&mut app, card);
     // The reader reattaches, as a tab does when it opens.
     let target = chat_runtime(&app, card).target;
@@ -13138,8 +12512,7 @@ fn a_resume_held_while_reopening_starts_a_provider_if_it_reopens_as_saved_histor
 /// message.
 #[test]
 fn a_resume_on_a_disconnected_reader_reconnects_then_starts_a_provider() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let source = reading_saved_history(&mut app, card);
     let target = chat_runtime(&app, card).target;
     app.chat_runtime_mut(target).unwrap().disconnected = true;
@@ -13176,8 +12549,7 @@ fn a_resume_on_a_disconnected_reader_reconnects_then_starts_a_provider() {
 /// yet. The message waits for the history, then starts one.
 #[test]
 fn a_resume_held_while_reopening_waits_for_saved_history_to_load() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let source = reading_saved_history(&mut app, card);
     let target = chat_runtime(&app, card).target;
     drop(app.handle_chat_ui(Action::Reconnect(target)));
@@ -13215,8 +12587,7 @@ fn a_resume_held_while_reopening_waits_for_saved_history_to_load() {
 #[test]
 fn saved_history_explicit_resume_keeps_the_pane_draft_and_image_unsent() {
     chat::attachment_assets::with_test_image(|image| {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let mut source = chat_runtime(&app, card).session.clone();
         source.launch.session_id = Some(KNOWN_THREAD.into());
         source.native_continuity = chat::NativeContinuity::ReconnectOnly;
@@ -13316,9 +12687,7 @@ fn saved_history_explicit_resume_keeps_the_pane_draft_and_image_unsent() {
 #[test]
 fn saved_history_explicit_resume_refuses_unsettled_or_executing_attachments() {
     for mutation in 0..6 {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.session.launch.session_id = Some(KNOWN_THREAD.into());
         runtime.session.native_continuity = chat::NativeContinuity::ReconnectOnly;
@@ -13356,9 +12725,7 @@ fn saved_history_explicit_resume_refuses_unsettled_or_executing_attachments() {
 #[test]
 fn disconnected_saved_history_reconnects_without_borrowing_explicit_start_permission() {
     for stale_resume_click in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let mut source = chat_runtime(&app, card).session.clone();
         source.launch.session_id = Some(KNOWN_THREAD.into());
         source.native_continuity = chat::NativeContinuity::ReconnectOnly;
@@ -13414,11 +12781,8 @@ fn disconnected_saved_history_reconnects_without_borrowing_explicit_start_permis
 
 #[test]
 fn failed_retry_adapter_cannot_acknowledge_retained_native_cleanup() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-        unreachable!()
-    };
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    let runtime = chat_runtime_mut(&mut app, card);
     let target = runtime.target;
     runtime.disconnected = true;
     let _ = app.update(Message::ChatUi(Action::Reconnect(target)));
@@ -13459,8 +12823,7 @@ fn failed_retry_adapter_cannot_acknowledge_retained_native_cleanup() {
 #[test]
 fn a_refused_close_stays_on_its_pane_and_ends_what_holds_it() {
     use crate::terminal::ipc::{LostProcess, ProcessStart};
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let source = app.chat_return_session(card).unwrap();
     refused_once(&mut app, card);
     let _ = app.begin_chat_close(card);
@@ -13548,11 +12911,7 @@ fn retained_claude_insert_restores_and_a_refused_disconnected_close_reopens_its_
     )
     .unwrap();
     source.launch.session_id = Some("f0e49307-af96-4edd-b23f-60b185fe4fea".into());
-    source.proof = Some(crate::model::HostSessionProof {
-        host_session_id: "fixture-host".into(),
-        boot_id: "fixture-boot".into(),
-        host_incarnation: "fixture-incarnation".into(),
-    });
+    source.proof = Some(daemon_proof("fixture"));
     source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
     drop(app.insert_chat_card(source.clone(), None, None));
     let card = app.workspace.focused().unwrap();
@@ -13573,9 +12932,7 @@ fn retained_claude_insert_restores_and_a_refused_disconnected_close_reopens_its_
         },
     ));
     answer_start(&mut app, target, Ok(handle));
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-        panic!("native pane")
-    };
+    let runtime = chat_runtime_mut(&mut app, card);
     runtime.disconnected = true;
     runtime.replace_draft(text_editor::Content::with_text("  keep this draft 🦀\n"));
     runtime
@@ -13628,12 +12985,7 @@ fn a_resumed_successor_replaces_its_card_only_after_the_store_commits_it() {
     for outcome in ["committed", "refused", "closed"] {
         let directory = tempfile::tempdir().unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let (writer, _) = crate::session::SessionRuntime::open(
-            directory.path().join("state.sqlite3"),
-            crate::model::BootId::new("boot-test"),
-        )
-        .unwrap();
-        app.session = Some(writer);
+        open_session(&mut app, directory.path());
         let mut source = chat::fresh_session(
             Provider::Claude,
             TerminalId::new(),
@@ -13653,21 +13005,13 @@ fn a_resumed_successor_replaces_its_card_only_after_the_store_commits_it() {
         app.persist();
         let store = app.session.as_ref().unwrap().operation_store();
         let stored = |app: &Cagents| {
-            app.session
-                .as_ref()
-                .unwrap()
-                .flush(Duration::from_secs(10))
-                .unwrap();
+            flush_session(app);
             store.load_card(card, None).unwrap().unwrap()
         };
         assert_eq!(stored(&app).kind, CardKind::Chat(source.clone()));
         let mut successor = source.clone();
         successor.id = TerminalId::new();
-        successor.proof = Some(crate::model::HostSessionProof {
-            host_session_id: "fixture-host".into(),
-            boot_id: "fixture-boot".into(),
-            host_incarnation: "fixture-incarnation".into(),
-        });
+        successor.proof = Some(daemon_proof("fixture"));
         let handle = Arc::new(ClientHandle::fixture_resumed(
             source.clone(),
             successor.clone(),
@@ -13827,17 +13171,8 @@ fn late_muse_handoff_refusal_keeps_the_draft_until_explicit_resume() {
 fn resuming_a_stopped_chat_keeps_its_transcript_and_draft_and_starts_once() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (writer, _) = crate::session::SessionRuntime::open(
-        directory.path().join("state.sqlite3"),
-        crate::model::BootId::new("boot-test"),
-    )
-    .unwrap();
-    app.session = Some(writer);
-    let live = crate::model::HostSessionProof {
-        host_session_id: "fixture-host".into(),
-        boot_id: "fixture-boot".into(),
-        host_incarnation: "fixture-incarnation".into(),
-    };
+    open_session(&mut app, directory.path());
+    let live = daemon_proof("fixture");
     let mut source = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -14031,12 +13366,7 @@ fn resuming_a_stopped_chat_keeps_its_transcript_and_draft_and_starts_once() {
 fn a_failed_resume_offers_to_try_again_and_resumes_when_pressed() {
     let directory = tempfile::tempdir().unwrap();
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (writer, _) = crate::session::SessionRuntime::open(
-        directory.path().join("state.sqlite3"),
-        crate::model::BootId::new("boot-test"),
-    )
-    .unwrap();
-    app.session = Some(writer);
+    open_session(&mut app, directory.path());
     let mut source = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -14045,11 +13375,7 @@ fn a_failed_resume_offers_to_try_again_and_resumes_when_pressed() {
     )
     .unwrap();
     source.launch.session_id = Some("f0e49307-af96-4edd-b23f-60b185fe4fea".into());
-    source.proof = Some(crate::model::HostSessionProof {
-        host_session_id: "fixture-host".into(),
-        boot_id: "fixture-boot".into(),
-        host_incarnation: "fixture-incarnation".into(),
-    });
+    source.proof = Some(daemon_proof("fixture"));
     source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
     drop(app.insert_chat_card(source.clone(), None, None));
     let card = app.workspace.focused().unwrap();
@@ -14348,17 +13674,15 @@ fn a_message_the_history_shows_delivered_is_not_restored() {
         "old",
         saved_queue(),
         Snapshot {
-            items: vec![Arc::new(chat::Item {
-                id: "queued-1:0".into(),
-                role: chat::Role::User,
-                at: None,
-                started_at: None,
-                content: ItemContent::Text {
+            items: vec![item(
+                "queued-1:0",
+                chat::Role::User,
+                ItemContent::Text {
                     text: "Then run the tests".into(),
                     thinking: false,
                     phase: chat::Phase::Final,
                 },
-            })],
+            )],
             ..Snapshot::default()
         },
     );
@@ -14486,10 +13810,9 @@ fn a_provider_queue_is_saved_while_it_holds_messages() {
         })
     );
     // The provider's next publication is saved when it arrives.
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.queued_messages.remove(0);
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot.queued_messages.remove(0);
+    });
     let saves = crate::app::terminal_output_tests::persists();
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
     assert_eq!(crate::app::terminal_output_tests::persists(), saves + 1);
@@ -14498,9 +13821,7 @@ fn a_provider_queue_is_saved_while_it_holds_messages() {
         &saved_queue()[1..]
     );
     // A publication that leaves the queue as it was saves nothing more.
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |_| {});
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
     assert_eq!(crate::app::terminal_output_tests::persists(), saves + 1);
     provider_drops(&mut app, target, &handle, "queued-2", None);
@@ -14515,11 +13836,8 @@ fn a_provider_queue_is_saved_while_it_holds_messages() {
 /// restart cannot lose them either.
 #[test]
 fn held_followups_are_saved_with_the_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-        panic!("expected chat");
-    };
+    let (mut app, card, _) = draft_app();
+    let runtime = chat_runtime_mut(&mut app, card);
     runtime
         .followups
         .push(followup(0, "first task", &["/project/a.txt"]));
@@ -14534,9 +13852,7 @@ fn held_followups_are_saved_with_the_draft() {
 /// them at once, so a restart cannot offer them to be sent again.
 #[test]
 fn sent_followups_leave_the_saved_draft_when_the_provider_takes_them() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("followup"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("followup"));
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.followups.push(followup(0, "first task", &[]));
     runtime.replace_draft(text_editor::Content::with_text("still typing"));
@@ -14588,10 +13904,9 @@ fn a_parked_conversation_saves_its_provider_queue_as_it_changes() {
         app.persistent_workspace().chat_waiting_messages[&card].messages,
         saved_queue()
     );
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.queued_messages.remove(0);
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot.queued_messages.remove(0);
+    });
     let saves = crate::app::terminal_output_tests::persists();
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
     assert_eq!(crate::app::terminal_output_tests::persists(), saves + 1);
@@ -14613,21 +13928,16 @@ fn an_open_conversation_reconnecting_gets_back_what_its_lost_provider_held() {
         ("fixture", true, true),
         ("fixture", false, false),
     ] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Claude);
-        let mut snapshot = (*handle.snapshot()).clone();
-        snapshot.queued_messages = saved_queue();
-        snapshot.generation += 1;
-        handle.publish_snapshot_for_test(snapshot);
+        let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+        republish(&handle, |snapshot| snapshot.queued_messages = saved_queue());
         app.chat_runtime_mut(target)
             .unwrap()
             .replace_draft(text_editor::Content::with_text("typed after"));
-        let mut snapshot = (*handle.snapshot()).clone();
-        if ended {
-            snapshot.exited = true;
-        }
-        snapshot.generation += 1;
-        handle.publish_snapshot_for_test(snapshot);
+        republish(&handle, |snapshot| {
+            if ended {
+                snapshot.exited = true;
+            }
+        });
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.refresh();
         runtime.disconnected = !ended;
@@ -14694,11 +14004,7 @@ fn stopped_and_disconnected_cards_label_an_action_that_works() {
     )
     .unwrap();
     session.launch.session_id = Some("codex-thread".into());
-    session.proof = Some(crate::model::HostSessionProof {
-        host_session_id: "fixture-host".into(),
-        boot_id: "fixture-boot".into(),
-        host_incarnation: "fixture-incarnation".into(),
-    });
+    session.proof = Some(daemon_proof("fixture"));
     drop(app.insert_chat_card(session.clone(), None, None));
     let card = app.workspace.focused().unwrap();
     let target = chat_runtime_attempt(&app, card);
@@ -14779,8 +14085,7 @@ fn retained_chat_close_and_channel_move_do_not_overtake_each_other() {
         },
     };
     for close_first in [true, false] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
         let saved = app.chat_return_session(card).unwrap();
         let repository = saved.launch.recipe.working_directory.clone();
         let source = ChannelId::new();
@@ -15319,8 +14624,7 @@ fn a_shared_pane_admitted_while_its_stop_is_asked_again_waits_for_it() {
 #[test]
 fn retained_shared_chat_close_never_recaptures_a_replacement_after_cleanup() {
     use crate::workspace_model::{ModelEdit, views::Change};
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = failed_chat(&mut app);
+    let (mut app, card) = failed_app();
     let saved = app.chat_return_session(card).unwrap();
     let original = share_close_source(&mut app, card);
     let (tx, published) = async_channel::unbounded();
@@ -15350,8 +14654,7 @@ fn retained_shared_chat_close_never_recaptures_a_replacement_after_cleanup() {
 
 #[test]
 fn retained_shared_chat_close_parked_continuation_cannot_close_a_replacement() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let Some(CardRuntime::Chat(runtime)) = app.cards.remove(&card) else {
         panic!("chat runtime");
     };
@@ -15385,8 +14688,7 @@ fn retained_shared_chat_close_parked_continuation_cannot_close_a_replacement() {
 
 #[test]
 fn retained_shared_chat_close_queued_continuation_cannot_recapture_a_replacement() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = failed_chat(&mut app);
+    let (mut app, card) = failed_app();
     let saved = app.chat_return_session(card).unwrap();
     let original = share_close_source(&mut app, card);
     let other = saved_terminal_pane(&mut app);
@@ -15411,13 +14713,9 @@ fn retained_shared_chat_close_queued_continuation_cannot_recapture_a_replacement
 
 #[test]
 fn retained_shared_chat_close_queue_preserves_unasked_consent() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.waiting = true;
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| snapshot.waiting = true);
     share_close_source(&mut app, card);
     assert!(app.chat_working_session(card).is_some());
     assert!(app.capture_shared_removal(card));
@@ -15432,8 +14730,7 @@ fn retained_shared_chat_close_queue_preserves_unasked_consent() {
 
 #[test]
 fn failed_retained_native_close_keeps_saved_identity_until_exact_acknowledgment() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = failed_chat(&mut app);
+    let (mut app, card) = failed_app();
     let saved = app.chat_return_session(card).unwrap();
     refused_once(&mut app, card);
     let _ = app.begin_chat_close(card);
@@ -15503,8 +14800,7 @@ fn retired(app: &mut Cagents, card: CardId) -> Target {
 #[test]
 fn a_chat_still_connecting_closes_at_once_and_retires_what_its_start_produced() {
     for started in [true, false] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let (card, target) = starting_chat(&mut app);
+        let (mut app, card, target) = starting_app();
         let handle = fixture_handle(&app, card, None);
         close_chat(&mut app, card);
         assert!(
@@ -15535,8 +14831,7 @@ fn a_chat_still_connecting_closes_at_once_and_retires_what_its_start_produced() 
 /// The failed card's own Close button did nothing.
 #[test]
 fn a_chat_whose_start_failed_closes() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = failed_chat(&mut app);
+    let (mut app, card) = failed_app();
     let _ = app.update(Message::CloseCard(card));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     let target = retired(&mut app, card);
@@ -15557,8 +14852,7 @@ fn a_chat_whose_start_failed_closes() {
 /// tombstoned card on the strip, spinning, with no way to close it.
 #[test]
 fn a_live_chat_closes_without_leaving_its_card_behind() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("thread"));
+    let (mut app, card, _) = live_app(Some("thread"));
     close_chat(&mut app, card);
     assert!(
         app.chat_ui.retiring.is_empty(),
@@ -15571,8 +14865,7 @@ fn a_live_chat_closes_without_leaving_its_card_behind() {
 /// surface after it.
 #[test]
 fn a_conversations_account_report_reaches_its_account() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let handle = fixture_handle(&app, card, Some("thread"));
     let account = crate::account::Account::system(Provider::Codex).id();
     let report = |used: u32| {
@@ -15694,10 +14987,9 @@ fn a_new_chat_limit_without_usage_frames_forces_one_read_with_usage_views_closed
         })),
     );
     assert!(app.utility_card(&CardKind::Accounts).is_none());
-    let mut next = (*handle.snapshot()).clone();
-    next.generation += 1;
-    next.error = Some("Usage limit reached for this plan".into());
-    handle.publish_snapshot_for_test(next);
+    republish(&handle, |next| {
+        next.error = Some("Usage limit reached for this plan".into())
+    });
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
     assert!(app.refresh_ui.focused);
     assert!(
@@ -16014,8 +15306,7 @@ fn first_cold_limit_hydration_reads_current_rejections_but_not_unseen_historical
 /// and the failure only set a status: the card stayed forever.
 #[test]
 fn a_disconnected_chat_closes() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("thread"));
+    let (mut app, card, _) = live_app(Some("thread"));
     let target = match app.cards.get(&card) {
         Some(CardRuntime::Chat(runtime)) => runtime.target,
         _ => unreachable!(),
@@ -16035,8 +15326,7 @@ fn a_disconnected_chat_closes() {
 #[test]
 fn closing_a_chat_twice_is_one_close() {
     // The pane leaves at once, so a second close finds nothing to start.
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, None);
+    let (mut app, card, _) = live_app(None);
     let _ = app.update(Message::CloseCard(card));
     let stopping = retired(&mut app, card);
     let _ = app.update(Message::CloseCard(card));
@@ -16046,8 +15336,7 @@ fn closing_a_chat_twice_is_one_close() {
     assert!(!app.chat_ui.closing_in_background());
 
     // After a refusal the close waits on its pane, and a second is the same one.
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, None);
+    let (mut app, card, _) = live_app(None);
     refused_once(&mut app, card);
     let _ = app.update(Message::CloseCard(card));
     let closing = app.chat_ui.phases[&card].target();
@@ -16176,12 +15465,7 @@ fn stopped_agent_terminal(app: &mut Cagents, arguments: &[&str], exited: bool) -
 fn a_stopped_terminal_switched_to_chat_opens_a_new_conversation_beside_it() {
     let mut app = crate::app::tests::context_inspector_test_app(true);
     let directory = tempfile::tempdir().unwrap();
-    let (writer, _) = crate::session::SessionRuntime::open(
-        directory.path().join("state.sqlite3"),
-        crate::model::BootId::new("boot-test"),
-    )
-    .unwrap();
-    app.session = Some(writer);
+    open_session(&mut app, directory.path());
     let card = stopped_agent_terminal(
         &mut app,
         &["--resume", KNOWN_THREAD, "--dangerously-skip-permissions"],
@@ -16856,12 +16140,7 @@ fn draft_permission_choice_sets_the_first_turns_launch_policy() {
 fn a_draft_moved_to_another_provider_or_account_is_saved_as_its_new_conversation() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let directory = tempfile::tempdir().unwrap();
-    let (writer, _) = crate::session::SessionRuntime::open(
-        directory.path().join("state.sqlite3"),
-        crate::model::BootId::new("boot-test"),
-    )
-    .unwrap();
-    app.session = Some(writer);
+    open_session(&mut app, directory.path());
     let managed = app.account_ui.add_managed_fixture(Provider::Claude, 24);
     let home = app
         .known_account(&managed)
@@ -16999,9 +16278,7 @@ fn a_begun_chat_cannot_change_account() {
 /// conversation it was asked to resume, which offers a fresh start.
 fn unresumable_chat(app: &mut Cagents) -> (CardId, Target) {
     let card = live_chat(app, Some(KNOWN_THREAD));
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-        unreachable!()
-    };
+    let runtime = chat_runtime_mut(app, card);
     runtime.session.launch.session_id = Some(KNOWN_THREAD.into());
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.exited = true;
@@ -17075,8 +16352,7 @@ fn a_chat_closed_mid_restart_never_starts_its_replacement() {
 /// a worktree being deleted, and the message stays where it was written.
 #[test]
 fn a_draft_in_a_worktree_being_deleted_does_not_start() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     app.project_ui
         .begin_deleting(PathBuf::from(FIXTURE_DIRECTORY));
     write(&mut app, card, "hello");
@@ -17274,8 +16550,7 @@ fn a_chat_with_no_conversation_to_return_to_opens_its_provider_cli() {
 #[test]
 fn a_failed_chat_with_a_known_conversation_resumes_it_in_its_cli() {
     for retired in [true, false] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = failed_chat(&mut app);
+        let (mut app, card) = failed_app();
         let state = Arc::make_mut(&mut app.durable)
             .cards
             .iter_mut()
@@ -17330,8 +16605,7 @@ fn a_failed_chat_with_a_known_conversation_resumes_it_in_its_cli() {
 /// card rather than kill that CLI, and a close then closes it as usual.
 #[test]
 fn a_codex_chat_whose_cli_still_runs_is_kept_rather_than_killing_it() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = failed_chat(&mut app);
+    let (mut app, card) = failed_app();
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     let target = local_return(&app).0;
     let _ = app.update(Message::CloseCard(card));
@@ -17350,8 +16624,7 @@ fn a_codex_chat_whose_cli_still_runs_is_kept_rather_than_killing_it() {
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert!(app.chat_ui.retiring.is_empty());
 
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = failed_chat(&mut app);
+    let (mut app, card) = failed_app();
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     let target = local_return(&app).0;
     let _ = app.update(Message::ChatUi(Action::ReturnedLocally(
@@ -17375,8 +16648,7 @@ fn a_codex_chat_whose_cli_still_runs_is_kept_rather_than_killing_it() {
 #[test]
 fn a_chat_whose_return_failed_reads_the_activity_it_missed() {
     use crate::agent::ActivityState;
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     let target = app
         .chat_ui
@@ -17416,8 +16688,7 @@ fn a_chat_whose_return_failed_reads_the_activity_it_missed() {
 #[test]
 fn a_chat_closed_during_its_return_closes_once_the_return_lands() {
     for confirmed in [true, false] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, None);
+        let (mut app, card, _) = live_app(None);
         let _ = app.update(Message::ChatUi(Action::Switch(card)));
         let target = local_return(&app).0;
         let _ = app.update(Message::CloseCard(card));
@@ -17477,8 +16748,7 @@ fn a_chat_closed_during_its_return_closes_once_the_return_lands() {
 #[test]
 fn a_return_that_cannot_take_the_chats_place_keeps_the_chat() {
     for away in [true, false] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let other = failed_chat(&mut app);
+        let (mut app, other) = failed_app();
         let card = failed_chat(&mut app);
         let _ = app.update(Message::ChatUi(Action::Switch(card)));
         let target = local_return(&app).0;
@@ -17563,9 +16833,7 @@ fn a_draft_with_only_a_model_pick_gives_its_place_to_a_resume() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let project = tempfile::tempdir().unwrap();
     let card = draft_in(&mut app, project.path());
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-        panic!("draft runtime")
-    };
+    let runtime = chat_runtime_mut(&mut app, card);
     runtime.draft_model_chosen = true;
     assert!(
         !app.chat_is_unused(card),
@@ -17672,8 +16940,7 @@ fn earlier(app: &Cagents, card: CardId) -> crate::persistence::SavedConversation
 /// conversation in the card it is removing.
 #[test]
 fn a_closing_draft_never_starts() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     write(&mut app, card, "hello");
     let target = chat_runtime(&app, card).target;
     let _ = app.update(Message::CloseCard(card));
@@ -17949,8 +17216,7 @@ fn a_channel_closes_when_its_last_pane_does() {
 
 #[test]
 fn failed_workspace_commit_keeps_runtime_operation_and_saved_identity() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let other = failed_chat(&mut app);
+    let (mut app, other) = failed_app();
     let (card, target) = starting_chat(&mut app);
     let source = app.card_state(card).unwrap().clone();
     let order = app.workspace.order().collect::<Vec<_>>();
@@ -18009,8 +17275,7 @@ fn settle_proven_gone(app: &mut Cagents, card: CardId) {
 /// tell the panes behind it.
 #[test]
 fn a_failed_retained_chat_close_does_not_strand_the_panes_behind_it() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = failed_chat(&mut app);
+    let (mut app, card) = failed_app();
     refused_once(&mut app, card);
     let first = saved_terminal_pane(&mut app);
     let second = saved_terminal_pane(&mut app);
@@ -18047,8 +17312,7 @@ fn a_failed_retained_chat_close_does_not_strand_the_panes_behind_it() {
 /// removal at the end, when another pane could be holding it.
 #[test]
 fn a_chat_finishing_during_another_removal_waits_its_turn() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let chat = failed_chat(&mut app);
+    let (mut app, chat) = failed_app();
     refused_once(&mut app, chat);
     let pane = saved_terminal_pane(&mut app);
     app.workspace.request_close(pane).unwrap();
@@ -18078,8 +17342,7 @@ fn a_chat_finishing_during_another_removal_waits_its_turn() {
 /// about it is a reason to hold up a terminal in another pane.
 #[test]
 fn a_chat_closing_does_not_hold_up_another_panes_close() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let chat = failed_chat(&mut app);
+    let (mut app, chat) = failed_app();
     refused_once(&mut app, chat);
     let pane = saved_terminal_pane(&mut app);
     let _ = app.update(Message::CloseCard(chat));
@@ -18096,8 +17359,7 @@ fn a_chat_closing_does_not_hold_up_another_panes_close() {
 /// while it closes isn't being turned away.
 #[test]
 fn a_queued_chat_that_starts_closing_is_not_reported_as_kept() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let chat = failed_chat(&mut app);
+    let (mut app, chat) = failed_app();
     refused_once(&mut app, chat);
     app.queue_card_close(chat, false);
     let _ = app.next_queued_card_close();
@@ -18109,8 +17371,7 @@ fn a_queued_chat_that_starts_closing_is_not_reported_as_kept() {
 /// too late to stop the return starting a terminal in the chat's place.
 #[test]
 fn a_chat_closed_during_its_return_beside_another_removal_starts_no_terminal() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, None);
+    let (mut app, card, _) = live_app(None);
     let pane = saved_terminal_pane(&mut app);
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     let target = local_return(&app).0;
@@ -18150,8 +17411,7 @@ fn a_chat_closed_during_its_return_beside_another_removal_starts_no_terminal() {
 /// terminal waits for its turn rather than being refused.
 #[test]
 fn panes_closed_together_each_get_their_turn() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let first = failed_chat(&mut app);
+    let (mut app, first) = failed_app();
     let second = failed_chat(&mut app);
     // Each waits on its own pane, after a refusal.
     refused_once(&mut app, first);
@@ -18187,8 +17447,7 @@ fn panes_closed_together_each_get_their_turn() {
 /// removal it was holding has to go back, or no other pane can ever close.
 #[test]
 fn a_chat_close_turned_away_at_commit_gives_up_its_removal() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = failed_chat(&mut app);
+    let (mut app, card) = failed_app();
     let other = saved_terminal_pane(&mut app);
     app.chrome_ui.closing_group = vec![card];
     drop(app.close_pane_group());
@@ -18204,8 +17463,7 @@ fn a_chat_close_turned_away_at_commit_gives_up_its_removal() {
 
 #[test]
 fn repeated_removal_request_reuses_its_reservation() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = failed_chat(&mut app);
+    let (mut app, card) = failed_app();
     let _ = app.request_card_removal(card);
     let reservation = app.workspace.pending_close();
     let _ = app.request_card_removal(card);
@@ -18235,8 +17493,7 @@ fn late_handoff_reply_cannot_consume_a_restart_close() {
 
 #[test]
 fn local_return_places_terminal_before_a_scope_switch_can_interleave() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let _left = failed_chat(&mut app);
+    let (mut app, _left) = failed_app();
     let card = failed_chat(&mut app);
     let _right = failed_chat(&mut app);
     let before = app.workspace.order().collect::<Vec<_>>();
@@ -18261,8 +17518,7 @@ fn local_return_places_terminal_before_a_scope_switch_can_interleave() {
 
 #[test]
 fn deletion_started_during_local_return_keeps_the_source_card() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = failed_chat(&mut app);
+    let (mut app, card) = failed_app();
     let source = app.card_state(card).unwrap().clone();
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     let target = local_return(&app).0;
@@ -18282,8 +17538,7 @@ fn deletion_started_during_local_return_keeps_the_source_card() {
 /// rather than leaving a daemon actor no card can reach.
 #[test]
 fn a_discarded_card_never_strands_a_start() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = failed_chat(&mut app);
+    let (mut app, card) = failed_app();
     refused_once(&mut app, card);
     let _ = app.update(Message::CloseCard(card));
     let closing = app.chat_ui.phases[&card].target();
@@ -18303,8 +17558,7 @@ fn a_discarded_card_never_strands_a_start() {
     assert!(!app.chat_start_pending(card));
     assert!(!app.card_state(card).unwrap().existence.is_open());
 
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let handle = fixture_handle(&app, card, None);
     app.chat_discard(card);
     assert!(
@@ -18323,8 +17577,7 @@ fn a_discarded_card_never_strands_a_start() {
 /// CLI first reserved the card's removal twice and left it stuck.
 #[test]
 fn a_codex_chat_closed_during_its_daemon_return_closes_its_cli_too() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     write(&mut app, card, "Draft behind the terminal");
     let _ = app.update(Message::ChatUi(Action::Switch(card)));
     let target = app
@@ -18450,8 +17703,7 @@ fn a_chat_replaced_by_its_provider_cli_keeps_its_channel() {
 /// and can move to another provider and try again under a new identity.
 #[test]
 fn a_draft_whose_start_failed_keeps_its_message_and_can_move() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let failed = app.chat_ui.attempt(card).unwrap().session.id;
     answer_start(
         &mut app,
@@ -18500,6 +17752,20 @@ fn fixture_model(id: &str, reasoning: &[&str]) -> chat::Model {
     }
 }
 
+/// Picks `model` at `effort` in the draft at `target`, as its pickers do.
+fn choose_model(app: &mut Cagents, target: Target, provider: Provider, model: &str, effort: &str) {
+    drop(app.update(Message::ChatUi(Action::DraftModel(
+        target,
+        provider,
+        Some(model.into()),
+    ))));
+    drop(app.update(Message::ChatUi(Action::Reasoning(
+        target,
+        model.into(),
+        Some(effort.into()),
+    ))));
+}
+
 fn reasoning_action_draft(app: &mut Cagents, provider: Provider) -> CardId {
     drop(app.observe_listed_models(
         provider,
@@ -18511,16 +17777,7 @@ fn reasoning_action_draft(app: &mut Cagents, provider: Provider) -> CardId {
     ));
     let card = draft_chat_for_provider(app, provider);
     let target = chat_runtime(app, card).target;
-    drop(app.update(Message::ChatUi(Action::DraftModel(
-        target,
-        provider,
-        Some("fixture-model".into()),
-    ))));
-    drop(app.update(Message::ChatUi(Action::Reasoning(
-        target,
-        "fixture-model".into(),
-        Some("high".into()),
-    ))));
+    choose_model(app, target, provider, "fixture-model", "high");
     assert_eq!(
         chat_runtime(app, card).snapshot.reasoning.as_deref(),
         Some("high")
@@ -18532,9 +17789,7 @@ fn reasoning_action_draft(app: &mut Cagents, provider: Provider) -> CardId {
 /// fast mode and the model can still be set in the same visit.
 #[test]
 fn choosing_an_effort_keeps_the_model_picker_open() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Claude);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = reasoning_app(Provider::Claude);
     drop(app.update(Message::ChatUi(Action::ModelPicker(target, true))));
     drop(app.update(Message::ChatUi(Action::ModelRail(target, Provider::Codex))));
     drop(app.update(Message::ChatUi(Action::Reasoning(
@@ -18557,8 +17812,7 @@ fn choosing_an_effort_keeps_the_model_picker_open() {
 fn saved_draft_model_is_restored_through_shared_startup() {
     use crate::model::BootId;
     for save_while_awaiting in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let started = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+        let (mut app, started, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         drop(app.observe_listed_models(
             Provider::Claude,
             vec![fixture_model("other-model", &["low", "high"])],
@@ -18573,16 +17827,7 @@ fn saved_draft_model_is_restored_through_shared_startup() {
         assert_ne!(card, started);
         assert_eq!(app.workspace.cards().len(), 2);
         let target = chat_runtime(&app, card).target;
-        drop(app.update(Message::ChatUi(Action::DraftModel(
-            target,
-            Provider::Claude,
-            Some("other-model".into()),
-        ))));
-        drop(app.update(Message::ChatUi(Action::Reasoning(
-            target,
-            "other-model".into(),
-            Some("low".into()),
-        ))));
+        choose_model(&mut app, target, Provider::Claude, "other-model", "low");
         Arc::make_mut(&mut app.durable).workspace_model_identity = Some(uuid::Uuid::new_v4());
         let saved = app.persistent_workspace();
         let chosen = saved.chat_draft_models[&card].clone();
@@ -18751,19 +17996,8 @@ fn saved_draft_model_automatic_picks_keep_the_empty_draft() {
 
 #[test]
 fn saved_draft_model_follows_retained_content_through_shared_startup() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Claude);
-    let target = chat_runtime(&app, card).target;
-    drop(app.update(Message::ChatUi(Action::DraftModel(
-        target,
-        Provider::Claude,
-        Some("other-model".into()),
-    ))));
-    drop(app.update(Message::ChatUi(Action::Reasoning(
-        target,
-        "other-model".into(),
-        Some("low".into()),
-    ))));
+    let (mut app, card, target) = reasoning_app(Provider::Claude);
+    choose_model(&mut app, target, Provider::Claude, "other-model", "low");
     write(&mut app, card, "keep this draft with its choice");
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(uuid::Uuid::new_v4());
     let saved = app.persistent_workspace();
@@ -18812,8 +18046,7 @@ fn saved_draft_model_follows_retained_content_through_shared_startup() {
 /// no pick of its own for that provider: the draft follows its preference.
 #[test]
 fn a_peer_provider_switch_clears_this_windows_model_pick() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Claude);
+    let (mut app, card, _) = reasoning_app(Provider::Claude);
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(uuid::Uuid::new_v4());
     assert!(
         app.persistent_workspace()
@@ -18846,16 +18079,7 @@ fn a_model_chosen_in_one_window_is_shown_in_the_other() {
     let mut chooser = crate::app::tests::context_inspector_test_app(false);
     let card = reasoning_action_draft(&mut chooser, Provider::Claude);
     let target = chat_runtime(&chooser, card).target;
-    drop(chooser.update(Message::ChatUi(Action::DraftModel(
-        target,
-        Provider::Claude,
-        Some("other-model".into()),
-    ))));
-    drop(chooser.update(Message::ChatUi(Action::Reasoning(
-        target,
-        "other-model".into(),
-        Some("low".into()),
-    ))));
+    choose_model(&mut chooser, target, Provider::Claude, "other-model", "low");
     // What the shared view carries to every window showing the pane.
     let Some(CardKind::Chat(shared)) = chooser.card_state(card).map(|state| state.kind.clone())
     else {
@@ -18904,8 +18128,7 @@ fn a_model_chosen_in_one_window_is_shown_in_the_other() {
 
 #[test]
 fn a_model_only_draft_a_peer_replaced_is_neither_copied_nor_inherited() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Claude);
+    let (mut app, card, _) = reasoning_app(Provider::Claude);
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(uuid::Uuid::new_v4());
     let saved = app.persistent_workspace();
     assert!(saved.chat_draft_models.contains_key(&card));
@@ -18938,8 +18161,7 @@ fn a_model_only_draft_a_peer_replaced_is_neither_copied_nor_inherited() {
 #[test]
 fn saved_draft_model_checkpoint_reopens_after_the_workspace_save_is_refused() {
     use iced::futures::StreamExt;
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Claude);
+    let (mut app, card, _) = reasoning_app(Provider::Claude);
     write(&mut app, card, "checkpoint keeps the text and choice");
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(uuid::Uuid::new_v4());
     let saved = app.persistent_workspace();
@@ -19077,9 +18299,7 @@ fn saved_draft_model_checkpoint_reopens_after_the_workspace_save_is_refused() {
 #[test]
 fn saved_draft_model_picks_schedule_their_own_save() {
     use crate::app::terminal_output_tests::persists;
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Claude);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = reasoning_app(Provider::Claude);
     // Finish setup's save so each pick must request its own next save.
     app.save_snapshot();
     for (action, effort) in [
@@ -19112,19 +18332,8 @@ fn saved_draft_model_picks_schedule_their_own_save() {
 
 #[test]
 fn a_drafts_model_and_effort_survive_reopening_the_window() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Claude);
-    let target = chat_runtime(&app, card).target;
-    drop(app.update(Message::ChatUi(Action::DraftModel(
-        target,
-        Provider::Claude,
-        Some("other-model".into()),
-    ))));
-    drop(app.update(Message::ChatUi(Action::Reasoning(
-        target,
-        "other-model".into(),
-        Some("low".into()),
-    ))));
+    let (mut app, card, target) = reasoning_app(Provider::Claude);
+    choose_model(&mut app, target, Provider::Claude, "other-model", "low");
     let saved = app.persistent_workspace();
     assert_eq!(
         saved.chat_draft_models[&card],
@@ -19162,19 +18371,8 @@ fn a_drafts_model_and_effort_survive_reopening_the_window() {
 
 #[test]
 fn a_dropped_draft_runtime_comes_back_on_its_own_model() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let a = reasoning_action_draft(&mut app, Provider::Claude);
-    let target = chat_runtime(&app, a).target;
-    drop(app.update(Message::ChatUi(Action::DraftModel(
-        target,
-        Provider::Claude,
-        Some("other-model".into()),
-    ))));
-    drop(app.update(Message::ChatUi(Action::Reasoning(
-        target,
-        "other-model".into(),
-        Some("low".into()),
-    ))));
+    let (mut app, a, target) = reasoning_app(Provider::Claude);
+    choose_model(&mut app, target, Provider::Claude, "other-model", "low");
     let b = reasoning_action_draft(&mut app, Provider::Claude);
     assert_ne!(a, b);
     assert_eq!(
@@ -19199,19 +18397,8 @@ fn a_dropped_draft_runtime_comes_back_on_its_own_model() {
 /// another draft of the provider chose since.
 #[test]
 fn a_draft_back_from_a_lost_start_keeps_its_own_model() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Codex);
-    let target = chat_runtime(&app, card).target;
-    drop(app.update(Message::ChatUi(Action::DraftModel(
-        target,
-        Provider::Codex,
-        Some("other-model".into()),
-    ))));
-    drop(app.update(Message::ChatUi(Action::Reasoning(
-        target,
-        "other-model".into(),
-        Some("low".into()),
-    ))));
+    let (mut app, card, target) = reasoning_app(Provider::Codex);
+    choose_model(&mut app, target, Provider::Codex, "other-model", "low");
     let other = reasoning_action_draft(&mut app, Provider::Codex);
     assert_ne!(card, other);
     assert_eq!(
@@ -19242,8 +18429,7 @@ fn a_draft_back_from_a_lost_start_keeps_its_own_model() {
 
 #[test]
 fn a_saved_draft_model_for_another_provider_is_ignored() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    let (mut app, card, _) = draft_app_for(Provider::Claude);
     let expected = app.chat_draft_snapshot(Provider::Claude);
     app.chat_ui.draft_models.insert(
         card,
@@ -19266,8 +18452,7 @@ fn a_saved_draft_model_for_another_provider_is_ignored() {
 
 #[test]
 fn a_started_chat_saves_no_draft_model() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Claude);
+    let (mut app, card, _) = reasoning_app(Provider::Claude);
     assert!(
         app.persistent_workspace()
             .chat_draft_models
@@ -19298,9 +18483,7 @@ fn a_started_chat_saves_no_draft_model() {
 #[test]
 fn reasoning_action_default_clears_the_draft_and_its_next_draft_preference() {
     for provider in [Provider::Claude, Provider::Codex] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = reasoning_action_draft(&mut app, provider);
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = reasoning_app(provider);
         drop(app.update(Message::ChatUi(Action::Reasoning(
             target,
             "fixture-model".into(),
@@ -19387,8 +18570,7 @@ fn reasoning_action_implicit_default_alias_preserves_high_and_reset_for_first_su
 #[test]
 fn reasoning_action_default_targets_the_staged_live_model_and_is_remembered_on_ack() {
     for provider in [Provider::Claude, Provider::Codex] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, provider, None);
+        let (mut app, card, _) = live_app_for(provider, None);
         show_chat_snapshot_for_test(
             &mut app,
             card,
@@ -19451,9 +18633,7 @@ fn reasoning_action_default_targets_the_staged_live_model_and_is_remembered_on_a
 
 #[test]
 fn reasoning_action_rejects_stale_models_and_unlisted_efforts() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Codex);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = reasoning_app(Provider::Codex);
     for (model, effort) in [("other-model", None), ("fixture-model", Some("unlisted"))] {
         drop(app.update(Message::ChatUi(Action::Reasoning(
             target,
@@ -19476,9 +18656,7 @@ fn reasoning_action_rejects_stale_models_and_unlisted_efforts() {
 
 #[test]
 fn reasoning_action_draft_default_is_sent_when_startup_reports_an_override() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Codex);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = reasoning_app(Provider::Codex);
     drop(app.update(Message::ChatUi(Action::Reasoning(
         target,
         "fixture-model".into(),
@@ -19642,8 +18820,7 @@ fn a_first_message_drops_an_effort_its_conversation_lacks_from_the_draft() {
 #[test]
 fn a_first_message_keeps_acp_reasoning_until_the_model_switch() {
     for observed in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = reasoning_action_draft(&mut app, Provider::Muse);
+        let (mut app, card, _) = reasoning_app(Provider::Muse);
         write(&mut app, card, "hello");
         submit(&mut app, card);
 
@@ -19893,8 +19070,7 @@ fn a_first_message_waits_for_the_conversation_to_list_its_models() {
 /// still waiting keeps that snapshot coming.
 #[test]
 fn a_first_message_waits_for_its_provider_to_be_ready() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let handle = fixture_handle(&app, card, None);
     handle.replace_snapshot_for_test(Snapshot::default());
     answer_start(&mut app, target, Ok(handle.clone()));
@@ -19947,8 +19123,7 @@ fn a_first_message_waits_for_its_provider_to_be_ready() {
 /// that holds nothing is given up.
 #[test]
 fn a_refused_first_message_returns_the_card_to_its_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let started = app.chat_ui.attempt(card).unwrap().session.clone();
     let handle = fixture_handle(&app, card, None);
     answer_start(&mut app, target, Ok(handle));
@@ -19976,8 +19151,7 @@ fn a_refused_first_message_returns_the_card_to_its_draft() {
 /// conversation that is merely busy does not show that.
 #[test]
 fn a_first_message_that_arrived_is_not_handed_back() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let handle = fixture_handle(&app, card, None);
     answer_start(&mut app, target, Ok(handle.clone()));
     handle.replace_snapshot_for_test(Snapshot {
@@ -19992,8 +19166,7 @@ fn a_first_message_that_arrived_is_not_handed_back() {
     );
     assert!(chat_runtime(&app, card).choosing(), "busy is not arrival");
 
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let handle = fixture_handle(&app, card, None);
     answer_start(&mut app, target, Ok(handle.clone()));
     let _ = app.chat_runtime_mut(target).unwrap().set_visible(false);
@@ -20042,8 +19215,7 @@ fn a_first_message_that_arrived_is_not_handed_back() {
 /// back to its draft saying why; a warning it carries on past does not.
 #[test]
 fn a_provider_that_cannot_start_returns_the_card_to_its_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let handle = fixture_handle(&app, card, None);
     handle.replace_snapshot_for_test(Snapshot {
         error: Some("fixture: deprecated setting".into()),
@@ -20093,8 +19265,7 @@ fn a_card_back_to_its_draft_keeps_nothing_of_its_conversation() {
 /// not while its first message waits: the terminal would never send it.
 #[test]
 fn a_first_message_waiting_keeps_its_codex_chat_from_its_terminal() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let handle = fixture_handle(&app, card, Some("thread"));
     handle.replace_snapshot_for_test(Snapshot {
         session_id: Some("thread".into()),
@@ -20121,8 +19292,7 @@ fn a_first_message_waiting_keeps_its_codex_chat_from_its_terminal() {
 /// leaves the card a draft, not a dead conversation with nothing in it.
 #[test]
 fn a_conversation_lost_before_its_first_message_leaves_a_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let handle = fixture_handle(&app, card, None);
     handle.replace_snapshot_for_test(Snapshot::default());
     answer_start(&mut app, target, Ok(handle));
@@ -20143,8 +19313,7 @@ fn a_conversation_lost_before_its_first_message_leaves_a_draft() {
 /// conversation starts, and after, while it waits on the provider.
 #[test]
 fn a_first_message_can_be_taken_back_until_it_is_on_its_way() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, started) = starting_chat(&mut app);
+    let (mut app, card, started) = starting_app();
     let handle = fixture_handle(&app, card, None);
     let target = chat_runtime(&app, card).target;
     let _ = app.update(Message::ChatUi(Action::CancelQueued(target)));
@@ -20157,8 +19326,7 @@ fn a_first_message_can_be_taken_back_until_it_is_on_its_way() {
     retired(&mut app, card);
     assert!(chat_runtime(&app, card).is_draft());
 
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let handle = fixture_handle(&app, card, None);
     handle.replace_snapshot_for_test(Snapshot::default());
     answer_start(&mut app, target, Ok(handle));
@@ -20169,8 +19337,7 @@ fn a_first_message_can_be_taken_back_until_it_is_on_its_way() {
     assert_eq!(runtime.composer.text().trim(), "hello");
     retired(&mut app, card);
 
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let handle = fixture_handle(&app, card, None);
     answer_start(&mut app, target, Ok(handle));
     assert_eq!(pending_step(&app, card), Some(QueuedStep::Prompt));
@@ -20187,8 +19354,7 @@ fn a_first_message_can_be_taken_back_until_it_is_on_its_way() {
 /// when it is asked for.
 #[test]
 fn a_model_is_remembered_once_its_conversation_takes_it() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, None);
+    let (mut app, card, _) = live_app(None);
     show_chat_snapshot_for_test(
         &mut app,
         card,
@@ -20214,8 +19380,7 @@ fn a_model_is_remembered_once_its_conversation_takes_it() {
 
 #[test]
 fn removed_account_without_available_alternatives_still_offers_accounts() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let session = chat_runtime(&app, card).session.clone();
     assert!(
         app.chat_accounts(session.launch.provider, &session.launch.recipe)
@@ -20230,8 +19395,7 @@ fn removed_account_without_available_alternatives_still_offers_accounts() {
 
 #[test]
 fn a_chat_view_reads_its_account_choices_without_resolving_account_homes() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let work = app.account_ui.add_managed_fixture(Provider::Codex, 106);
     // An update ends with the choices its frame reads.
     let _ = app.update(Message::AccountUi(account_ui::Action::Tick));
@@ -20282,13 +19446,11 @@ fn a_conversation_whose_account_list_lost_its_kept_home_offers_to_restore_it() {
         app.cards.insert(card, CardRuntime::Loading);
         let _ = app.open_chat(card, source.clone(), chat::Intent::Restore);
         let target = chat_runtime_attempt(app, card);
-        answer_start(
+        fail_start(
             app,
             target,
-            Err(chat::StartFailure {
-                message: "This Codex account isn't in the account list".into(),
-                recovery: chat::Recovery::Account,
-            }),
+            "This Codex account isn't in the account list",
+            chat::Recovery::Account,
         );
     };
 
@@ -20434,13 +19596,11 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
         .environment
         .insert("CODEX_HOME".into(), home.to_str().unwrap().into());
     let refuse = |app: &mut Cagents, target| {
-        answer_start(
+        fail_start(
             app,
             target,
-            Err(chat::StartFailure {
-                message: "This Codex account isn't in the account list".into(),
-                recovery: chat::Recovery::Account,
-            }),
+            "This Codex account isn't in the account list",
+            chat::Recovery::Account,
         );
     };
     refuse(&mut app, target);
@@ -20473,12 +19633,11 @@ fn a_draft_whose_account_list_lost_its_kept_home_restores_it_and_sends() {
     let _ = app.update(Message::ChatUi(Action::RestoreAccount(card)));
     // Sending saves the draft first; give it somewhere to.
     let storage = tempfile::tempdir().unwrap();
-    let (writer, _) = crate::session::SessionRuntime::open(
+    open_session_at(
+        &mut app,
         storage.path().join("restored-draft.sqlite3"),
-        crate::model::BootId::new("restored-draft-test"),
-    )
-    .unwrap();
-    app.session = Some(writer);
+        "restored-draft-test",
+    );
     let task = app.update(Message::ChatUi(Action::AccountRestored(
         card,
         Ok(crate::account::remote::RestoredHome {
@@ -20524,22 +19683,19 @@ fn a_draft_restored_before_its_refused_start_retires_still_sends_once() {
         .recipe
         .environment
         .insert("CODEX_HOME".into(), home.to_str().unwrap().into());
-    answer_start(
+    fail_start(
         &mut app,
         target,
-        Err(chat::StartFailure {
-            message: "This Codex account isn't in the account list".into(),
-            recovery: chat::Recovery::Account,
-        }),
+        "This Codex account isn't in the account list",
+        chat::Recovery::Account,
     );
     let retirement = retired(&mut app, card);
     let storage = tempfile::tempdir().unwrap();
-    let (writer, _) = crate::session::SessionRuntime::open(
+    open_session_at(
+        &mut app,
         storage.path().join("restored-draft.sqlite3"),
-        crate::model::BootId::new("restored-draft-order-test"),
-    )
-    .unwrap();
-    app.session = Some(writer);
+        "restored-draft-order-test",
+    );
     // The device answers the restore before the refused start's cleanup.
     let task = app.update(Message::ChatUi(Action::AccountRestored(
         card,
@@ -20592,20 +19748,16 @@ fn a_refused_draft_the_reader_changed_is_not_sent_when_its_account_is_restored()
             .recipe
             .environment
             .insert("CODEX_HOME".into(), home.to_str().unwrap().into());
-        answer_start(
+        fail_start(
             &mut app,
             target,
-            Err(chat::StartFailure {
-                message: "This Codex account isn't in the account list".into(),
-                recovery: chat::Recovery::Account,
-            }),
+            "This Codex account isn't in the account list",
+            chat::Recovery::Account,
         );
         assert!(app.chat_ui.restorable_accounts[&card].resend.is_some());
         let retirement = retired(&mut app, card);
         let _ = app.update(Message::ChatUi(Action::Retired(retirement, Ok(()))));
-        let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-            panic!("the card is a draft");
-        };
+        let runtime = chat_runtime_mut(&mut app, card);
         apply(runtime, &other);
         let _ = app.update(Message::ChatUi(Action::AccountRestored(
             card,
@@ -20649,8 +19801,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
         (false, false, true, false, 1, true),
         (false, false, true, false, 2, true),
     ] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
         // This assertion observes the presented history. Hidden panes
         // intentionally keep no rendered snapshot until they are shown.
         app.workspace.resize_viewport(1_600.0);
@@ -20723,18 +19874,9 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
         }
         app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
         let directory = tempfile::tempdir().unwrap();
-        let (writer, _) = crate::session::SessionRuntime::open(
-            directory.path().join("state.sqlite3"),
-            crate::model::BootId::new("boot-test"),
-        )
-        .unwrap();
-        app.session = Some(writer);
+        open_session(&mut app, directory.path());
         app.persist();
-        app.session
-            .as_ref()
-            .unwrap()
-            .flush(Duration::from_secs(10))
-            .unwrap();
+        flush_session(&app);
         if writer_refused {
             app.session
                 .as_ref()
@@ -20762,13 +19904,10 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
                 host_incarnation: proof.host_incarnation,
             };
         }
-        let history = vec![Arc::new(chat::Item {
-            id: "paired-upgrade-existing-answer".into(),
-            role: chat::Role::Assistant,
-            content: text("Existing paired answer survives upgrade"),
-            started_at: None,
-            at: None,
-        })];
+        let history = vec![presentation_text(
+            "paired-upgrade-existing-answer",
+            "Existing paired answer survives upgrade",
+        )];
         let snapshot = Snapshot {
             session_id: replacement.launch.session_id.clone(),
             ready: true,
@@ -20893,8 +20032,7 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
 #[test]
 fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
     for close_before_ack in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
         let mut source = chat_runtime(&app, card).session.clone();
         source
             .launch
@@ -20903,12 +20041,7 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             .insert("CODEX_HOME".into(), "/removed-account".into());
         app.install_chat_session(card, source.clone());
         let directory = tempfile::tempdir().unwrap();
-        let (writer, _) = crate::session::SessionRuntime::open(
-            directory.path().join("state.sqlite3"),
-            crate::model::BootId::new("boot-test"),
-        )
-        .unwrap();
-        app.session = Some(writer);
+        open_session(&mut app, directory.path());
         app.persist();
         let saved = |app: &Cagents| {
             let writer = app.session.as_ref().unwrap();
@@ -20926,13 +20059,11 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
         app.cards.insert(card, CardRuntime::Loading);
         let _ = app.open_chat(card, source.clone(), chat::Intent::Restore);
         let target = chat_runtime_attempt(&app, card);
-        answer_start(
+        fail_start(
             &mut app,
             target,
-            Err(chat::StartFailure {
-                message: "The saved account was removed".into(),
-                recovery: chat::Recovery::Account,
-            }),
+            "The saved account was removed",
+            chat::Recovery::Account,
         );
         assert!(app.chat_ui.removed_accounts.contains(&card));
         assert_eq!(
@@ -21052,11 +20183,7 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
             close_chat(&mut app, card);
             let reply = account_commit_reply(task);
             let _ = app.update(reply);
-            app.session
-                .as_ref()
-                .unwrap()
-                .flush(Duration::from_secs(10))
-                .unwrap();
+            flush_session(&app);
             let stored = store.load_card(card, None).unwrap().unwrap();
             assert!(
                 !stored.existence.is_open(),
@@ -21086,8 +20213,7 @@ fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
 fn confirmed_account_replacement_retires_only_predecessor_attention_without_acknowledging_it() {
     use crate::agent::ActivityState;
 
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     app.refresh_ui.focused = false;
     let old_target = chat_runtime(&app, card).target;
     let old_handle = chat_runtime(&app, card).handle().unwrap().clone();
@@ -21147,29 +20273,22 @@ fn confirmed_account_replacement_retires_only_predecessor_attention_without_ackn
     app.install_chat_session(card, source.clone());
 
     let directory = tempfile::tempdir().unwrap();
-    let (writer, _) = crate::session::SessionRuntime::open(
+    open_session_at(
+        &mut app,
         directory.path().join("state.sqlite3"),
-        crate::model::BootId::new("account-attention"),
-    )
-    .unwrap();
-    app.session = Some(writer);
+        "account-attention",
+    );
     app.persist();
-    app.session
-        .as_ref()
-        .unwrap()
-        .flush(Duration::from_secs(10))
-        .unwrap();
+    flush_session(&app);
     app.chat_forget(card);
     app.cards.insert(card, CardRuntime::Loading);
     drop(app.open_chat(card, source.clone(), chat::Intent::Restore));
     let target = chat_runtime_attempt(&app, card);
-    answer_start(
+    fail_start(
         &mut app,
         target,
-        Err(chat::StartFailure {
-            message: "The saved account was removed".into(),
-            recovery: chat::Recovery::Account,
-        }),
+        "The saved account was removed",
+        chat::Recovery::Account,
     );
     assert!(app.chat_ui.removed_accounts.contains(&card));
     assert!(app.sidebar_state.has_card_update(card));
@@ -21293,8 +20412,7 @@ fn confirmed_account_replacement_retires_only_predecessor_attention_without_ackn
 /// nothing to resume: it reopens as a draft rather than as a failure.
 #[test]
 fn a_never_named_conversation_whose_daemon_is_gone_reopens_as_a_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, None);
+    let (mut app, card, _) = live_app(None);
     let session = chat_runtime(&app, card).session.clone();
     assert!(!session.is_unstarted());
     app.chat_forget(card);
@@ -21349,8 +20467,7 @@ fn a_never_named_conversation_whose_daemon_is_gone_reopens_as_a_draft() {
 /// restore found the daemon gone. `kept_runtime` keeps the card's chat
 /// runtime, as a window open across the daemon's restart does.
 fn unreachable_unnamed_agent(kept_runtime: bool) -> (Cagents, CardId, chat::Session) {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, None);
+    let (mut app, card, _) = live_app(None);
     let session = chat_runtime(&app, card).session.clone();
     assert!(!session.is_unstarted());
     assert!(session.launch.session_id.is_none());
@@ -21378,8 +20495,7 @@ fn unreachable_unnamed_agent(kept_runtime: bool) -> (Cagents, CardId, chat::Sess
 #[test]
 fn an_agents_card_missing_the_thread_its_agent_names_reopens_it() {
     for same_launch in [true, false] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, None);
+        let (mut app, card, _) = live_app(None);
         let mut session = chat_runtime(&app, card).session.clone();
         session.reset_owned_codex_listener();
         let proof = session.proof.clone().expect("a started conversation");
@@ -21617,9 +20733,7 @@ fn closing_an_unreachable_unnamed_agent_ends_it_after_asking_then_closes() {
             app.chat_close_owned(card) || !app.card_state(card).unwrap().existence.is_open()
         };
         if kept_runtime {
-            let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-                unreachable!()
-            };
+            let runtime = chat_runtime_mut(&mut app, card);
             runtime.replace_draft(text_editor::Content::with_text("Keep this unsent note."));
             let _ = app.update(Message::CloseCard(card));
             assert!(app.chat_close_dialog_visible());
@@ -21655,15 +20769,12 @@ fn closing_an_unreachable_unnamed_agent_ends_it_after_asking_then_closes() {
 
 #[test]
 fn attention_session_click_reveals_the_parent_before_reading_its_notice() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     app.refresh_ui.focused = true;
     let target = chat_runtime(&app, card).target;
     let source = chat_runtime(&app, card).session.clone();
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-        panic!("chat fixture");
-    };
+    let runtime = chat_runtime_mut(&mut app, card);
     runtime.selected_subagent = Some("currently-viewed-child".into());
     let id = uuid::Uuid::new_v4();
     drop(app.update(Message::NotificationUi(
@@ -21709,9 +20820,7 @@ fn attention_session_click_reveals_the_parent_before_reading_its_notice() {
 
 #[test]
 fn chat_descriptor_unchanged_observed_wakes_keep_the_retained_workspace_allocation() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let source = chat_runtime(&app, card).session.clone();
     assert_eq!(*app.residency(card), Residency::Hot);
     app.lifecycle
@@ -21739,8 +20848,7 @@ fn chat_descriptor_unchanged_observed_wakes_keep_the_retained_workspace_allocati
 
 #[test]
 fn chat_descriptor_unchanged_attachment_still_promotes_cold_residency() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let source = chat_runtime(&app, card).session.clone();
     app.set_residency(card, Residency::Cold);
     app.lifecycle
@@ -21757,8 +20865,7 @@ fn chat_descriptor_unchanged_attachment_still_promotes_cold_residency() {
 
 #[test]
 fn chat_descriptor_changed_source_still_replaces_the_retained_workspace_source() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let original = chat_runtime(&app, card).session.clone();
     let mut changed = original.clone();
     changed.launch.session_id = Some("new-provider-confirmed-thread".into());
@@ -21780,8 +20887,7 @@ fn chat_descriptor_changed_source_still_replaces_the_retained_workspace_source()
 
 #[test]
 fn unnamed_hosted_chat_attachment_finishes_hydration_without_replacing_identity() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, None);
+    let (mut app, card, _) = live_app(None);
     let session = chat_runtime(&app, card).session.clone();
     assert!(session.launch.session_id.is_none());
     assert!(!session.is_unstarted());
@@ -21819,8 +20925,7 @@ fn unnamed_hosted_chat_attachment_finishes_hydration_without_replacing_identity(
 /// another window's possible execution; a started one reconnects.
 #[test]
 fn only_a_conversation_that_ran_reconnects_on_restore() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     let session = chat_runtime(&app, card).session.clone();
     app.chat_forget(card);
     app.cards.insert(card, CardRuntime::Loading);
@@ -21878,9 +20983,7 @@ fn recovery_labels(mut element: Element<'_, Message>) -> Vec<String> {
 
 #[test]
 fn nonretryable_start_refusal_keeps_the_saved_card_until_explicit_recovery() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("keep this draft"));
@@ -21890,14 +20993,7 @@ fn nonretryable_start_refusal_keeps_the_saved_card_until_explicit_recovery() {
     drop(app.open_chat(card, source.clone(), chat::Intent::Restore));
     let target = chat_runtime_attempt(&app, card);
     let reason = "Codex recipe resume ID does not match the selected thread";
-    answer_start(
-        &mut app,
-        target,
-        Err(chat::StartFailure {
-            message: reason.into(),
-            recovery: chat::Recovery::Blocked,
-        }),
-    );
+    fail_start(&mut app, target, reason, chat::Recovery::Blocked);
     assert_eq!(attach_failure_details(&app, card).as_deref(), Some(reason));
     assert!(app.chat_retry_blocked(card));
     assert!(app.chat_offers_fresh_conversation(card));
@@ -21943,8 +21039,7 @@ fn a_refusal_a_restart_lifts_says_so_on_the_failed_and_stopped_card() {
         chat::UNPROVEN_OWNER_REFUSAL
     );
     for intent in [chat::Intent::Restore, chat::Intent::Resume] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
         let source = chat_runtime(&app, card).session.clone();
         if intent == chat::Intent::Restore {
             app.chat_forget(card);
@@ -21954,13 +21049,11 @@ fn a_refusal_a_restart_lifts_says_so_on_the_failed_and_stopped_card() {
             drop(app.start_chat(card, source.clone(), intent, None, false));
         }
         let attempt = chat_runtime_attempt(&app, card);
-        answer_start(
+        fail_start(
             &mut app,
             attempt,
-            Err(chat::StartFailure {
-                message: reason.clone(),
-                recovery: chat::Recovery::AfterRestart,
-            }),
+            reason.clone(),
+            chat::Recovery::AfterRestart,
         );
         assert!(app.chat_retry_blocked(card), "{intent:?}");
         assert!(!app.chat_start_pending(card), "{intent:?}");
@@ -22005,14 +21098,7 @@ fn nonretryable_failed_resume_preserves_an_explicit_fresh_start_offer() {
     drop(app.start_chat(card, source.clone(), chat::Intent::Resume, None, false));
     let attempt = chat_runtime_attempt(&app, card);
     let reason = "The saved conversation has a different exact recipe";
-    answer_start(
-        &mut app,
-        attempt,
-        Err(chat::StartFailure {
-            message: reason.into(),
-            recovery: chat::Recovery::Blocked,
-        }),
-    );
+    fail_start(&mut app, attempt, reason, chat::Recovery::Blocked);
     assert!(app.chat_retry_blocked(card));
     assert!(app.chat_offers_fresh_conversation(card));
     assert!(!app.chat_start_pending(card));
@@ -22093,9 +21179,7 @@ fn an_explicit_fresh_start_drops_retained_actor_and_pair_authority() {
         .into_iter()
         .flat_map(|provider| [false, true].map(|paired| (provider, paired)))
     {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, provider, Some(conversation));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app_for(provider, Some(conversation));
         let mut source = chat_runtime(&app, card).session.clone();
         source
             .launch
@@ -22278,9 +21362,7 @@ fn unsafe_fresh_recipe_keeps_the_source_and_draft_without_a_close() {
 
 #[test]
 fn nonretryable_resume_refusal_keeps_runtime_and_rejects_stale_retry_actions() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("keep this draft"));
@@ -22288,14 +21370,7 @@ fn nonretryable_resume_refusal_keeps_runtime_and_rejects_stale_retry_actions() {
     drop(app.start_chat(card, source.clone(), chat::Intent::Resume, None, false));
     let target = chat_runtime_attempt(&app, card);
     let reason = "Codex recipe resume ID does not match the selected thread";
-    answer_start(
-        &mut app,
-        target,
-        Err(chat::StartFailure {
-            message: reason.into(),
-            recovery: chat::Recovery::Blocked,
-        }),
-    );
+    fail_start(&mut app, target, reason, chat::Recovery::Blocked);
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.error.as_deref(), Some(reason));
     assert_eq!(runtime.composer.text(), "keep this draft");
@@ -22329,14 +21404,7 @@ fn nonretryable_resume_refusal_keeps_runtime_and_rejects_stale_retry_actions() {
     let handle = fixture_handle(&app, card, Some(KNOWN_THREAD));
     answer_start(&mut app, recovered, Ok(handle));
     assert!(!app.chat_retry_blocked(card));
-    answer_start(
-        &mut app,
-        target,
-        Err(chat::StartFailure {
-            message: "stale refusal".into(),
-            recovery: chat::Recovery::Blocked,
-        }),
-    );
+    fail_start(&mut app, target, "stale refusal", chat::Recovery::Blocked);
     assert!(!app.chat_retry_blocked(card));
     assert_eq!(chat_runtime(&app, card).composer.text(), "keep this draft");
 }
@@ -22353,13 +21421,10 @@ fn failed_resume_retains_history_and_refusal_when_a_stale_connected_handle_canno
         let target = chat_runtime(&app, card).target;
         let mut source = chat_runtime(&app, card).session.clone();
         source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
-        let item = Arc::new(chat::Item {
-            id: "retained-answer".into(),
-            role: chat::Role::Assistant,
-            content: text("The original conversation is still readable"),
-            at: None,
-            started_at: None,
-        });
+        let item = presentation_text(
+            "retained-answer",
+            "The original conversation is still readable",
+        );
         let handle = Arc::new(ClientHandle::fixture(
             source.clone(),
             Snapshot {
@@ -22394,14 +21459,7 @@ fn failed_resume_retains_history_and_refusal_when_a_stale_connected_handle_canno
         }
         let reason =
             "Provider executable claude is not executable in the preserved launch environment";
-        answer_start(
-            &mut app,
-            attempt,
-            Err(chat::StartFailure {
-                message: reason.into(),
-                recovery,
-            }),
-        );
+        fail_start(&mut app, attempt, reason, recovery);
         let runtime = match app.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => runtime,
             _ => panic!("the failed resume keeps its runtime"),
@@ -22475,17 +21533,9 @@ fn failed_resume_retains_history_and_refusal_when_a_stale_connected_handle_canno
 
 #[test]
 fn capacity_refusal_restores_first_message_and_retry_starts_it_once() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
+    let (mut app, card, target) = starting_app();
     let message = "Native chat capacity reached: 128 resident, 0 starting; limit 128";
-    answer_start(
-        &mut app,
-        target,
-        Err(chat::StartFailure {
-            message: message.into(),
-            recovery: chat::Recovery::Capacity,
-        }),
-    );
+    fail_start(&mut app, target, message, chat::Recovery::Capacity);
     let runtime = chat_runtime(&app, card);
     assert!(runtime.is_draft());
     assert!(runtime.capacity_refused());
@@ -22536,15 +21586,12 @@ fn capacity_refusal_restores_first_message_and_retry_starts_it_once() {
 
 #[test]
 fn a_later_error_replaces_the_capacity_refusal_and_its_guidance() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = starting_chat(&mut app);
-    answer_start(
+    let (mut app, card, target) = starting_app();
+    fail_start(
         &mut app,
         target,
-        Err(chat::StartFailure {
-            message: "No room for another chat".into(),
-            recovery: chat::Recovery::Capacity,
-        }),
+        "No room for another chat",
+        chat::Recovery::Capacity,
     );
     assert!(chat_runtime(&app, card).capacity_refused());
     let labels = capacity_refusal_labels(&mut app, card);
@@ -22557,9 +21604,7 @@ fn a_later_error_replaces_the_capacity_refusal_and_its_guidance() {
     // A failure of something else in the pane, such as saving the draft,
     // takes the refusal's place; its notice must not tell the user to close
     // a chat.
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-        panic!("chat card");
-    };
+    let runtime = chat_runtime_mut(&mut app, card);
     runtime.error = Some("Couldn't save the draft".into());
     assert!(!chat_runtime(&app, card).capacity_refused());
     let labels = capacity_refusal_labels(&mut app, card);
@@ -22573,9 +21618,7 @@ fn a_later_error_replaces_the_capacity_refusal_and_its_guidance() {
 
 #[test]
 fn capacity_refusal_on_cold_restore_keeps_guidance_identity_and_stashed_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("saved capacity draft"));
@@ -22584,13 +21627,11 @@ fn capacity_refusal_on_cold_restore_keeps_guidance_identity_and_stashed_draft() 
     app.cards.insert(card, CardRuntime::Loading);
     drop(app.open_chat(card, source.clone(), chat::Intent::Restore));
     let target = chat_runtime_attempt(&app, card);
-    answer_start(
+    fail_start(
         &mut app,
         target,
-        Err(chat::StartFailure {
-            message: "128 resident, 0 starting; limit 128".into(),
-            recovery: chat::Recovery::Capacity,
-        }),
+        "128 resident, 0 starting; limit 128",
+        chat::Recovery::Capacity,
     );
     assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
     assert_eq!(app.chat_capacity_guidance(card), Some(CAPACITY_GUIDANCE));
@@ -22630,14 +21671,7 @@ fn capacity_refusal_on_cold_restore_keeps_guidance_identity_and_stashed_draft() 
     assert_eq!(app.chat_capacity_guidance(card), None);
     // A delayed old failure cannot replace the recovered attachment or
     // re-offer capacity recovery for its superseded attempt.
-    answer_start(
-        &mut app,
-        target,
-        Err(chat::StartFailure {
-            message: "stale capacity".into(),
-            recovery: chat::Recovery::Capacity,
-        }),
-    );
+    fail_start(&mut app, target, "stale capacity", chat::Recovery::Capacity);
     assert!(!chat_runtime(&app, card).capacity_refused());
     assert_eq!(app.chat_capacity_guidance(card), None);
     assert_eq!(
@@ -22648,22 +21682,18 @@ fn capacity_refusal_on_cold_restore_keeps_guidance_identity_and_stashed_draft() 
 
 #[test]
 fn capacity_refusal_retry_preserves_saved_identity_and_unsent_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     app.chat_runtime_mut(target)
         .unwrap()
         .replace_draft(text_editor::Content::with_text("unsent capacity draft"));
     let source = chat_runtime(&app, card).session.clone();
     drop(app.handle_chat_ui(Action::Reconnect(target)));
     let attempt = chat_runtime_attempt(&app, card);
-    answer_start(
+    fail_start(
         &mut app,
         attempt,
-        Err(chat::StartFailure {
-            message: "Resident slots full".into(),
-            recovery: chat::Recovery::Capacity,
-        }),
+        "Resident slots full",
+        chat::Recovery::Capacity,
     );
     let runtime = chat_runtime(&app, card);
     assert!(runtime.capacity_refused());
@@ -22791,10 +21821,7 @@ fn a_message_naming_several_skills_is_sent_as_one_message() {
         skills: vec![skill("alpha", '/'), skill("beta", '/')],
         ..Snapshot::default()
     };
-    let attachment = [Attachment {
-        path: "shot.png".into(),
-        reference: None,
-    }];
+    let attachment = [Attachment::file("shot.png")];
     assert_eq!(
         prompt(
             submission(
@@ -22909,11 +21936,8 @@ fn switching_a_terminal_never_opens_a_conversation_chooser() {
 
 #[test]
 fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-        unreachable!()
-    };
+    let (mut app, card, _) = draft_app();
+    let runtime = chat_runtime_mut(&mut app, card);
     // An image whose receipt is malformed cannot be saved with the draft.
     runtime
         .attachments
@@ -22933,9 +21957,7 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
             .iter()
             .any(|entry| entry.notice.message == reason)
     );
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-        unreachable!()
-    };
+    let runtime = chat_runtime_mut(&mut app, card);
     runtime.attachments.clear();
     assert!(app.chat_switch_ready(card));
 }
@@ -22995,39 +22017,24 @@ fn retheme_preserves_completed_and_hidden_continuation_release() {
 
 #[test]
 fn hidden_selected_child_resumes_actual_appended_body_after_scratch_release() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("continuation-child"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("continuation-child"));
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    let parent = Arc::new(chat::Item {
-        id: "continuation-parent".into(),
-        role: chat::Role::Assistant,
-        content: text(&"p".repeat(256 * 1024)),
-        started_at: None,
-        at: None,
-    });
-    let child = Arc::new(chat::Item {
-        id: "continuation-child-item".into(),
-        role: chat::Role::Assistant,
-        content: text(&"c".repeat(256 * 1024)),
-        started_at: None,
-        at: None,
-    });
+    let parent = presentation_text("continuation-parent", &"p".repeat(256 * 1024));
+    let child = presentation_text("continuation-child-item", &"c".repeat(256 * 1024));
     let mut snapshot = Snapshot {
         generation: 10,
         ready: true,
         busy: true,
         items: vec![parent.clone()],
         subagents: vec![chat::Subagent {
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            id: "actual-child".into(),
             kind: "task".into(),
             description: String::new(),
-            status: chat::ToolStatus::Running,
             background: true,
-            items: vec![child.clone()],
+            ..subagent(
+                "actual-child",
+                chat::ToolStatus::Running,
+                vec![child.clone()],
+            )
         }],
         ..Snapshot::default()
     };
@@ -23159,8 +22166,7 @@ fn suspended_prose_resumes_to_the_same_full_rendering_and_fences() {
 
 #[test]
 fn hidden_prose_releases_graph_and_scratch_and_rehydrates_reader_state() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let snapshot = || Snapshot {
         generation: 17,
         ready: true,
@@ -23876,9 +22882,7 @@ async fn retired_chat_cannot_open_a_file_when_its_filesystem_resolution_returns(
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("file.txt");
     std::fs::write(&file, "file").unwrap();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("retired-file-open"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("retired-file-open"));
     let before = app.workspace.cards().len();
     let task = app.handle_chat_ui(Action::OpenChangedFile(target, file));
     app.chat_runtime_mut(target).unwrap().target.generation += 1;
@@ -23917,8 +22921,7 @@ fn file_review_replies_finish_while_modal_input_is_blocked() {
 }
 #[test]
 fn composer_actions_navigate_dismiss_and_ignore_stale_targets() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("composer-actions"));
+    let (mut app, card, _) = live_app(Some("composer-actions"));
     app.workspace.focus(card).unwrap();
     let target = chat_runtime(&app, card).target;
     let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
@@ -24004,8 +23007,7 @@ fn composer_actions_navigate_dismiss_and_ignore_stale_targets() {
 
 #[test]
 fn composer_menu_names_commands_and_skills_into_the_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("composer-menu"));
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some("composer-menu"));
     app.workspace.focus(card).unwrap();
     let target = chat_runtime(&app, card).target;
     let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
@@ -24170,9 +23172,7 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
 
 #[test]
 fn composer_menu_plan_row_enters_and_leaves_plan_mode() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some("composer-plan"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some("composer-plan"));
     let rows = |app: &Cagents| chat_runtime(app, card).composer_action_rows(false);
     // Providers without a plan mode have no row for it.
     assert!(!rows(&app).iter().any(|(row, _)| *row == ComposerRow::Plan));
@@ -24209,9 +23209,7 @@ fn composer_menu_plan_row_enters_and_leaves_plan_mode() {
 
 #[test]
 fn inline_fork_and_file_review_actions_never_leave_both_panels_open() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("review-picker-exclusion"));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some("review-picker-exclusion"));
     let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
     snapshot.ready = true;
     snapshot.capabilities.branch = true;
@@ -24225,8 +23223,7 @@ fn inline_fork_and_file_review_actions_never_leave_both_panels_open() {
 }
 #[test]
 fn auth_recovery_rejects_stale_wrong_account_and_unknown_home_actions() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, _) = history_fixture(&mut app);
+    let (mut app, card, target, _) = history_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.error = Some("Codex RPC error: Not logged in".into());
     runtime.replace_draft(text_editor::Content::with_text("unsent recovery draft"));
@@ -24431,17 +23428,14 @@ fn a_signed_out_draft_with_nothing_to_send_offers_only_sign_in() {
 /// a new chat; once the daemon connection is gone, resuming starts it again.
 #[test]
 fn a_stopped_conversation_the_daemon_still_holds_offers_no_resume_after_sign_in() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Antigravity);
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.error = Some(format!(
-        "{}: sign in to Antigravity from cagents, then try again.",
-        chat::ACP_SIGN_IN_PREFIX
-    ));
-    snapshot.exited = true;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.error = Some(format!(
+            "{}: sign in to Antigravity from cagents, then try again.",
+            chat::ACP_SIGN_IN_PREFIX
+        ));
+        snapshot.exited = true;
+    });
     assert!(!chat_runtime(&app, card).is_draft());
     assert!(app.chat_auth_recovery(chat_runtime(&app, card)).is_some());
     assert!(!app.chat_auth_resume_enabled(target));
@@ -24493,8 +23487,7 @@ fn a_draft_whose_start_fails_otherwise_offers_no_sign_in() {
 }
 #[test]
 fn auth_recovery_reconnect_preserves_session_and_draft_and_rejects_resolved_error() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, _) = history_fixture(&mut app);
+    let (mut app, card, target, _) = history_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.replace_draft(text_editor::Content::with_text("keep this unsent"));
     let launch = runtime.session.launch.clone();
@@ -24519,8 +23512,7 @@ fn auth_recovery_reconnect_preserves_session_and_draft_and_rejects_resolved_erro
 /// provider's own failure stays.
 #[test]
 fn an_unanswered_read_is_withdrawn_once_a_read_succeeds() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (_, target, _) = history_fixture(&mut app);
+    let (mut app, _, target, _) = history_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     let unanswered = format!(
         "{} during the `presentation_binary` request",
@@ -24547,8 +23539,7 @@ fn an_unanswered_read_is_withdrawn_once_a_read_succeeds() {
 }
 #[test]
 fn auth_recovery_notice_dedup_is_scoped_to_its_turn() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (_, target, _) = history_fixture(&mut app);
+    let (mut app, _, target, _) = history_app();
     let runtime = app.chat_runtime_mut(target).unwrap();
     let message = "Codex RPC error: Not logged in".to_owned();
     runtime.note(message.clone());
@@ -24581,8 +23572,7 @@ fn auth_recovery_notice_dedup_is_scoped_to_its_turn() {
 }
 #[test]
 fn auth_recovery_requires_the_recipe_to_bind_a_known_account_home() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, _) = history_fixture(&mut app);
+    let (mut app, card, target, _) = history_app();
     let system = Account::system(Provider::Codex);
     let home = system.resolved_home().unwrap();
     let runtime = app.chat_runtime_mut(target).unwrap();
@@ -24636,8 +23626,7 @@ fn auth_recovery_requires_the_recipe_to_bind_a_known_account_home() {
 }
 #[test]
 fn auth_recovery_changed_identity_keeps_sign_in_but_fences_resume() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, _) = history_fixture(&mut app);
+    let (mut app, card, target, _) = history_app();
     let id = app.account_ui.add_managed_fixture(Provider::Codex, 9902);
     let account = app.known_account(&id).unwrap();
     let runtime = app.chat_runtime_mut(target).unwrap();
@@ -24694,15 +23683,13 @@ fn auth_recovery_changed_identity_keeps_sign_in_but_fences_resume() {
 }
 #[test]
 fn auth_recovery_live_resume_dispatches_verification_without_reconnecting_or_replaying() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let failure = "Codex RPC error: Not logged in";
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.error = Some(failure.into());
-    snapshot.busy = false;
-    snapshot.exited = false;
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot.error = Some(failure.into());
+        snapshot.busy = false;
+        snapshot.exited = false;
+    });
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.refresh();
     runtime.replace_draft(text_editor::Content::with_text("unsent recovery draft"));
@@ -24718,8 +23705,7 @@ fn auth_recovery_live_resume_dispatches_verification_without_reconnecting_or_rep
 }
 #[test]
 fn auth_recovery_panel_reads_latest_verification_detail_from_current_snapshot() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let original = "Authentication required. Please sign in again.";
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.error = Some(chat::sign_in_verification_failure(
@@ -24745,10 +23731,7 @@ fn auth_recovery_panel_reads_latest_verification_detail_from_current_snapshot() 
         original,
         "older verification detail",
     ));
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.error = Some(original.into());
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| snapshot.error = Some(original.into()));
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.refresh();
     assert_eq!(runtime.auth_error(), Some(original));
@@ -24757,10 +23740,7 @@ fn auth_recovery_panel_reads_latest_verification_detail_from_current_snapshot() 
         None,
         "a new plain failure suppresses older local verification detail"
     );
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.error = None;
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| snapshot.error = None);
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.refresh();
     runtime.error = None;
@@ -24768,8 +23748,7 @@ fn auth_recovery_panel_reads_latest_verification_detail_from_current_snapshot() 
 }
 #[test]
 fn verified_idle_auth_recovery_removes_only_current_exchange_warning() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let failure = "Authentication required. Please sign in again.";
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.ready = true;
@@ -24828,8 +23807,7 @@ fn verified_idle_auth_recovery_removes_only_current_exchange_warning() {
 #[test]
 fn auth_warning_remains_when_new_work_or_error_prevents_idle_recovery() {
     for transition in 0..3 {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let (card, target, handle) = history_fixture(&mut app);
+        let (mut app, card, target, handle) = history_app();
         let failure = "Authentication required. Please sign in again.";
         let mut snapshot = (*handle.snapshot()).clone();
         snapshot.ready = true;
@@ -24845,13 +23823,9 @@ fn auth_warning_remains_when_new_work_or_error_prevents_idle_recovery() {
             0 => snapshot.busy = true,
             1 => {
                 snapshot.turn_generation += 1;
-                snapshot.items.push(Arc::new(chat::Item {
-                    id: "new-auth-turn".into(),
-                    role: chat::Role::User,
-                    content: text("new work"),
-                    at: None,
-                    started_at: None,
-                }));
+                snapshot
+                    .items
+                    .push(item("new-auth-turn", chat::Role::User, text("new work")));
             }
             _ => snapshot.error = Some(failure.into()),
         }
@@ -24964,8 +23938,7 @@ fn assert_chat_copy_task_has_no_clipboard_write(task: Task<Message>, reason: &st
 #[test]
 fn logical_message_copy_uses_aligned_scope_and_never_loaded_fragment_fallback() {
     let _context = text_copy::isolated_context();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let parent = presentation_text("same:opaque:id", "loaded final 45 KiB fragment");
     let child = presentation_text("same:opaque:id", "child loaded fragment");
     let source = chat::TextCopySource {
@@ -24977,17 +23950,15 @@ fn logical_message_copy_uses_aligned_scope_and_never_loaded_fragment_fallback() 
     };
     let mut child_source = source.clone();
     child_source.scope = chat::TextCopyScope::Subagent { id: "child".into() };
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.items = vec![parent];
-    snapshot.subagents = vec![presentation_child("child", child)];
-    snapshot.text_copy_sources.conversation = vec![Some(source.clone())];
-    snapshot
-        .text_copy_sources
-        .children
-        .insert("child".into(), vec![Some(child_source.clone())]);
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![parent];
+        snapshot.subagents = vec![presentation_child("child", child)];
+        snapshot.text_copy_sources.conversation = vec![Some(source.clone())];
+        snapshot
+            .text_copy_sources
+            .children
+            .insert("child".into(), vec![Some(child_source.clone())]);
+    });
     assert_eq!(
         chat_runtime(&app, card).message_copy_source(
             chat_runtime(&app, card)
@@ -25023,15 +23994,14 @@ fn logical_message_copy_uses_aligned_scope_and_never_loaded_fragment_fallback() 
 #[test]
 fn an_excerpted_output_copies_whole_from_its_source() {
     let _context = text_copy::isolated_context();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     app.workspace.focus(card).unwrap();
     let whole = "line\n".repeat(200_000);
     let step = |id: &str, output: &str| {
-        Arc::new(chat::Item {
-            id: id.into(),
-            role: chat::Role::Assistant,
-            content: ItemContent::Command {
+        item(
+            id,
+            chat::Role::Assistant,
+            ItemContent::Command {
                 label: String::new(),
                 command: "cargo build".into(),
                 working_directory: String::new(),
@@ -25041,9 +24011,7 @@ fn an_excerpted_output_copies_whole_from_its_source() {
                 duration_ms: None,
                 output: output.into(),
             },
-            at: None,
-            started_at: None,
-        })
+        )
     };
     let source = |token, bytes: usize| chat::TextCopySource {
         cache: uuid::Uuid::new_v4(),
@@ -25054,20 +24022,18 @@ fn an_excerpted_output_copies_whole_from_its_source() {
     };
     let excerpt = &format!("line\n{}line\n", chat::excerpt_gap(1_000_000));
     let excerpted = source(1, whole.len());
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.items = vec![
-        step("long", excerpt),
-        step("short", "done\n"),
-        step("huge", excerpt),
-    ];
-    snapshot.text_copy_sources.conversation = vec![
-        Some(excerpted.clone()),
-        Some(source(2, 5)),
-        Some(source(3, chat::TEXT_COPY_LIMIT_BYTES + 1)),
-    ];
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![
+            step("long", excerpt),
+            step("short", "done\n"),
+            step("huge", excerpt),
+        ];
+        snapshot.text_copy_sources.conversation = vec![
+            Some(excerpted.clone()),
+            Some(source(2, 5)),
+            Some(source(3, chat::TEXT_COPY_LIMIT_BYTES + 1)),
+        ];
+    });
     let runtime = chat_runtime(&app, card);
     assert_eq!(
         runtime.excerpted_output_source(runtime.active_item("long").unwrap()),
@@ -25144,12 +24110,10 @@ fn valid_message_copy_completion(
         revision: 9,
         bytes: body.len() as u64,
     };
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.items = vec![presentation_text("last-part", "only the last loaded part")];
-    snapshot.text_copy_sources.conversation = vec![Some(source.clone())];
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(app, target, &handle, |snapshot| {
+        snapshot.items = vec![presentation_text("last-part", "only the last loaded part")];
+        snapshot.text_copy_sources.conversation = vec![Some(source.clone())];
+    });
     let request = text_copy::Request::for_test(handle, source);
     let control = app.handle_chat_ui(Action::MessageCopied(
         target,
@@ -25194,14 +24158,13 @@ fn valid_child_failure_copy_completion(
         revision: 3,
         bytes: raw.len() as u64,
     };
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.subagents = vec![presentation_child("child", Arc::new(preview))];
-    snapshot
-        .text_copy_sources
-        .children
-        .insert("child".into(), vec![Some(source)]);
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot.subagents = vec![presentation_child("child", Arc::new(preview))];
+        snapshot
+            .text_copy_sources
+            .children
+            .insert("child".into(), vec![Some(source)]);
+    });
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.selected_subagent = Some("child".into());
     runtime.refresh();
@@ -25246,22 +24209,21 @@ fn child_failure_copy_completion_writes_exact_original_and_rechecks_deferred_aut
         let task = app.handle_chat_ui(Action::FailureCopied(target, key, request, Ok(raw.clone())));
         match change {
             "source" | "remove" => {
-                let mut snapshot = (*handle.snapshot()).clone();
-                if change == "source" {
-                    snapshot
-                        .text_copy_sources
-                        .children
-                        .get_mut("child")
-                        .unwrap()[0]
-                        .as_mut()
-                        .unwrap()
-                        .revision += 1;
-                } else {
-                    snapshot.subagents.clear();
-                    snapshot.text_copy_sources.children.clear();
-                }
-                snapshot.generation += 1;
-                handle.publish_snapshot_for_test(snapshot);
+                republish(&handle, |snapshot| {
+                    if change == "source" {
+                        snapshot
+                            .text_copy_sources
+                            .children
+                            .get_mut("child")
+                            .unwrap()[0]
+                            .as_mut()
+                            .unwrap()
+                            .revision += 1;
+                    } else {
+                        snapshot.subagents.clear();
+                        snapshot.text_copy_sources.children.clear();
+                    }
+                });
             }
             "new-copy" => {
                 drop(app.handle_chat_ui(Action::CopyLiteral("newer intent".into())));
@@ -25287,13 +24249,12 @@ fn child_failure_copy_refuses_unavailable_original_instead_of_copying_preview() 
         let (target, key, _, _) = valid_child_failure_copy_completion(&mut app, provider);
         let runtime = app.chat_runtime_mut(target).unwrap();
         let handle = runtime.handle().unwrap().clone();
-        let mut snapshot = (*handle.snapshot()).clone();
-        snapshot
-            .text_copy_sources
-            .children
-            .insert("child".into(), vec![None]);
-        snapshot.generation += 1;
-        handle.publish_snapshot_for_test(snapshot);
+        republish(&handle, |snapshot| {
+            snapshot
+                .text_copy_sources
+                .children
+                .insert("child".into(), vec![None]);
+        });
         runtime.refresh();
         assert_eq!(runtime.failure_originals_retained(&key), Some(false));
         let task = app.handle_chat_ui(Action::CopyFailure(target, key));
@@ -25371,11 +24332,10 @@ fn logical_message_copy_completion_survives_parent_window_eviction() {
     let (_, target, request, body) = valid_message_copy_completion(&mut app);
     let runtime = app.chat_runtime_mut(target).unwrap();
     let handle = runtime.handle().unwrap().clone();
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.items = vec![presentation_text("another-page", "another resident body")];
-    snapshot.text_copy_sources.conversation = vec![None];
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot.items = vec![presentation_text("another-page", "another resident body")];
+        snapshot.text_copy_sources.conversation = vec![None];
+    });
     runtime.refresh();
     // The worker has verified canonical pages; the loaded presentation no
     // longer contains the clicked part when its completion reaches App.
@@ -25422,20 +24382,16 @@ fn provider_queued_copy_survives_unrelated_streaming_but_refuses_rewrite_removal
         task,
         "newer intent still supersedes unchanged provider queue Copy",
     );
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.queued_messages[0].text = "same id, changed queue body".into();
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.queued_messages[0].text = "same id, changed queue body".into()
+    });
     assert_chat_copy_task_has_no_effects(
         app.handle_chat_ui(Action::CopyQueued(target, copied.clone())),
         "same queue ID cannot authorize old rendered source after rewrite",
     );
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.queued_messages.clear();
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.queued_messages.clear();
+    });
     assert_chat_copy_task_has_no_effects(
         app.handle_chat_ui(Action::CopyQueued(target, copied)),
         "removed provider queue source cannot copy",
@@ -25449,8 +24405,7 @@ fn provider_queued_copy_survives_unrelated_streaming_but_refuses_rewrite_removal
 #[test]
 fn queued_literal_actual_reply_copy_and_takeback_preserve_source_and_reject_late_ownership() {
     let _context = text_copy::isolated_context();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat(&mut app);
+    let (mut app, card, _) = draft_app();
     let body = format!(
         "  **literal queued**\r\n{}END_QUEUED_λ\r\n",
         "raw `code` [no link](invalid:source) ".repeat(16_384)
@@ -25564,9 +24519,7 @@ fn queued_literal_actual_reply_copy_and_takeback_preserve_source_and_reject_late
 #[test]
 fn shared_code_copy_keeps_exact_bytes_typed_target_and_clipboard_intent_until_effect() {
     let _context = text_copy::isolated_context();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, _, target) = live_app(Some(KNOWN_THREAD));
     let raw: Arc<str> = "  literal *code* λ é\r\ntrailing\n".repeat(3000).into();
     let task = app.handle_chat_ui(Action::CopySharedCode(target, raw.clone()));
     assert_chat_copy_task_writes(task, &raw);
@@ -25595,23 +24548,22 @@ fn logical_message_copy_completion_refuses_destructive_changes_after_last_page()
         let (_, target, request, body) = valid_message_copy_completion(&mut app);
         let runtime = app.chat_runtime_mut(target).unwrap();
         let handle = runtime.handle().unwrap().clone();
-        let mut snapshot = (*handle.snapshot()).clone();
-        snapshot.text_copy_sources.conversation_revision += 1;
-        if change == "rewrite" {
-            snapshot.items = vec![presentation_text("last-part", "replacement")];
-            snapshot.text_copy_sources.conversation[0]
-                .as_mut()
-                .unwrap()
-                .revision += 1;
-        } else {
-            snapshot.items.clear();
-            snapshot.text_copy_sources.conversation.clear();
-        }
-        if change == "reset" {
-            snapshot.session_id = None;
-        }
-        snapshot.generation += 1;
-        handle.publish_snapshot_for_test(snapshot);
+        republish(&handle, |snapshot| {
+            snapshot.text_copy_sources.conversation_revision += 1;
+            if change == "rewrite" {
+                snapshot.items = vec![presentation_text("last-part", "replacement")];
+                snapshot.text_copy_sources.conversation[0]
+                    .as_mut()
+                    .unwrap()
+                    .revision += 1;
+            } else {
+                snapshot.items.clear();
+                snapshot.text_copy_sources.conversation.clear();
+            }
+            if change == "reset" {
+                snapshot.session_id = None;
+            }
+        });
         // Completion must consult the latest client publication even when
         // the UI's ordinary refresh has not consumed it yet.
         let task = app.update(Message::ChatUi(Action::MessageCopied(
@@ -25686,22 +24638,21 @@ fn logical_message_copy_deferred_write_reads_again_after_destructive_publication
             .handle()
             .unwrap()
             .clone();
-        let mut snapshot = (*handle.snapshot()).clone();
-        snapshot.text_copy_sources.conversation_revision += 1;
-        if change == "rewrite" {
-            snapshot.text_copy_sources.conversation[0]
-                .as_mut()
-                .unwrap()
-                .revision += 1;
-        } else {
-            snapshot.items.clear();
-            snapshot.text_copy_sources.conversation.clear();
-        }
-        if change == "reset" {
-            snapshot.session_id = None;
-        }
-        snapshot.generation += 1;
-        handle.publish_snapshot_for_test(snapshot);
+        republish(&handle, |snapshot| {
+            snapshot.text_copy_sources.conversation_revision += 1;
+            if change == "rewrite" {
+                snapshot.text_copy_sources.conversation[0]
+                    .as_mut()
+                    .unwrap()
+                    .revision += 1;
+            } else {
+                snapshot.items.clear();
+                snapshot.text_copy_sources.conversation.clear();
+            }
+            if change == "reset" {
+                snapshot.session_id = None;
+            }
+        });
         // The ordinary UI refresh has not consumed this publication.
         let effects = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -25771,18 +24722,17 @@ fn logical_message_copy_deferred_write_preserves_paging_and_append_authority() {
             .handle()
             .unwrap()
             .clone();
-        let mut snapshot = (*handle.snapshot()).clone();
-        if change == "paging" {
-            snapshot.items = vec![presentation_text("another-page", "another body")];
-            snapshot.text_copy_sources.conversation = vec![None];
-        } else {
-            snapshot.text_copy_sources.conversation[0]
-                .as_mut()
-                .unwrap()
-                .bytes += 10;
-        }
-        snapshot.generation += 1;
-        handle.publish_snapshot_for_test(snapshot);
+        republish(&handle, |snapshot| {
+            if change == "paging" {
+                snapshot.items = vec![presentation_text("another-page", "another body")];
+                snapshot.text_copy_sources.conversation = vec![None];
+            } else {
+                snapshot.text_copy_sources.conversation[0]
+                    .as_mut()
+                    .unwrap()
+                    .bytes += 10;
+            }
+        });
         assert_chat_copy_task_writes(task, &body);
     }
 }
@@ -25791,8 +24741,7 @@ fn logical_message_copy_deferred_write_preserves_paging_and_append_authority() {
 fn logical_message_copy_deferred_child_write_rechecks_resident_authority() {
     let _context = text_copy::isolated_context();
     for change in ["rewrite", "trim", "append"] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let (card, target, handle) = history_fixture(&mut app);
+        let (mut app, card, target, handle) = history_app();
         app.workspace.focus(card).unwrap();
         let body = "complete child 🦀";
         let source = chat::TextCopySource {
@@ -25802,17 +24751,16 @@ fn logical_message_copy_deferred_child_write_rechecks_resident_authority() {
             revision: 1,
             bytes: body.len() as u64,
         };
-        let mut snapshot = (*handle.snapshot()).clone();
-        snapshot.subagents = vec![presentation_child(
-            "child",
-            presentation_text("child-message", body),
-        )];
-        snapshot
-            .text_copy_sources
-            .children
-            .insert("child".into(), vec![Some(source.clone())]);
-        snapshot.generation += 1;
-        handle.publish_snapshot_for_test(snapshot);
+        republish(&handle, |snapshot| {
+            snapshot.subagents = vec![presentation_child(
+                "child",
+                presentation_text("child-message", body),
+            )];
+            snapshot
+                .text_copy_sources
+                .children
+                .insert("child".into(), vec![Some(source.clone())]);
+        });
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.selected_subagent = Some("child".into());
         runtime.refresh();
@@ -25938,8 +24886,7 @@ fn captured_builtin_copy_event_on_same_card_supersedes_async_message_copy() {
 #[test]
 fn logical_copy_footer_uses_item_identity_when_display_ids_collide() {
     let _context = text_copy::isolated_context();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let first = presentation_text("opaque:native-part:1", "first logical message part");
     let second = presentation_text("opaque:native-part:1", "different opaque provider message");
     let source = chat::TextCopySource {
@@ -25951,13 +24898,11 @@ fn logical_copy_footer_uses_item_identity_when_display_ids_collide() {
     };
     let mut second_source = source.clone();
     second_source.token += 1;
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.items = vec![first.clone(), second.clone()];
-    snapshot.text_copy_sources.conversation =
-        vec![Some(source.clone()), Some(second_source.clone())];
-    snapshot.generation += 1;
-    handle.publish_snapshot_for_test(snapshot);
-    app.chat_runtime_mut(target).unwrap().refresh();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![first.clone(), second.clone()];
+        snapshot.text_copy_sources.conversation =
+            vec![Some(source.clone()), Some(second_source.clone())];
+    });
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.message_copy_source(first.as_ref()), Some(source));
     assert_eq!(
@@ -25975,8 +24920,7 @@ fn logical_copy_footer_uses_item_identity_when_display_ids_collide() {
 #[test]
 fn a_long_answer_is_presented_and_copied_as_one_logical_message() {
     let _context = text_copy::isolated_context();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let part = chat::TRANSCRIPT_PART_BYTES;
     let mut message = "Intro paragraph.\n\n```rust\n".to_owned();
     message.push_str(&"let crab = \"🦀\";\n".repeat(part / 12));
@@ -26038,8 +24982,7 @@ fn a_long_answer_is_presented_and_copied_as_one_logical_message() {
 #[test]
 fn a_long_answer_keeps_its_prepared_text_while_parts_are_appended() {
     let _context = text_copy::isolated_context();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (_card, target, handle) = history_fixture(&mut app);
+    let (mut app, _card, target, handle) = history_app();
     let part = chat::TRANSCRIPT_PART_BYTES;
     let message = "- list item that streams in\n".repeat(4 * part / 28);
     let source = |bytes: usize, revision: u64| chat::TextCopySource {
@@ -26086,8 +25029,7 @@ fn a_long_answer_keeps_its_prepared_text_while_parts_are_appended() {
 #[test]
 fn a_long_answer_streaming_past_its_window_never_blanks() {
     let _context = text_copy::isolated_context();
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture(&mut app);
+    let (mut app, card, target, handle) = history_app();
     let part = chat::TRANSCRIPT_PART_BYTES;
     let message = "- list item that streams in\n".repeat(12 * part / 28);
     let source = |bytes: usize| chat::TextCopySource {
@@ -26188,9 +25130,7 @@ fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSh
         delta::{EditEffects, EditReceipt, ViewRevision},
         views::{Scope, View},
     };
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let mut source = chat_runtime(&app, card).session.clone();
     source.launch.provider = Provider::Claude;
     source.launch.session_id = session_id.map(str::to_owned);
@@ -26206,13 +25146,7 @@ fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSh
     source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
     assert!(source.has_valid_native_continuity());
     app.install_chat_session(card, source.clone());
-    let before = Arc::new(chat::Item {
-        id: "native-before-recovery".into(),
-        role: chat::Role::Assistant,
-        content: text("BEFORE_RECOVERY"),
-        started_at: None,
-        at: None,
-    });
+    let before = presentation_text("native-before-recovery", "BEFORE_RECOVERY");
     {
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.session = source.clone();
@@ -26367,11 +25301,7 @@ fn live_shared_recovery_fixture_for_identity(session_id: Option<&str>) -> LiveSh
     });
     app.session = Some(writer);
     app.persist();
-    app.session
-        .as_ref()
-        .unwrap()
-        .flush(Duration::from_secs(10))
-        .unwrap();
+    flush_session(&app);
     drop(app.update(Message::ChatUi(Action::Wake(
         target,
         Wake::Disconnected("fixture native HOST lost".into()),
@@ -26445,12 +25375,7 @@ fn exercise_live_shared_recovery_fixture(mut f: LiveSharedRecovery, reconnect_fi
     );
     assert_eq!(saved.chat_drafts.get(&f.card), Some(&f.draft));
     f.app.persist();
-    f.app
-        .session
-        .as_ref()
-        .unwrap()
-        .flush(Duration::from_secs(10))
-        .unwrap();
+    flush_session(&f.app);
     assert_eq!(
         f.app
             .session
@@ -26491,13 +25416,10 @@ fn exercise_live_shared_recovery_fixture(mut f: LiveSharedRecovery, reconnect_fi
     let snapshot = Snapshot {
         session_id: f.canonical.launch.session_id.clone(),
         ready: true,
-        items: vec![Arc::new(chat::Item {
-            id: "native-after-recovery".into(),
-            role: chat::Role::Assistant,
-            content: text("BEFORE_RECOVERY\nAFTER_RECOVERY_EXACT_ONCE"),
-            started_at: None,
-            at: None,
-        })],
+        items: vec![presentation_text(
+            "native-after-recovery",
+            "BEFORE_RECOVERY\nAFTER_RECOVERY_EXACT_ONCE",
+        )],
         ..Snapshot::default()
     };
     if let Some(old) = old_attempt {
@@ -26992,12 +25914,7 @@ fn retained_live_model_upgrade_refuses_future_unnamed_alias_over_a_known_checkpo
     f.model.views[0].panes[0].kind = CardKind::Chat(f.canonical.clone());
     let target = project_live_shared_recovery(&mut f);
     f.app.persist();
-    f.app
-        .session
-        .as_ref()
-        .unwrap()
-        .flush(Duration::from_secs(10))
-        .unwrap();
+    flush_session(&f.app);
     // A separate already-known checkpoint wins over this older unnamed
     // alias, even though its future B attachment has authentic lineage.
     let mut checkpoint = (*f.app.persistent_workspace()).clone();
@@ -27015,12 +25932,7 @@ fn retained_live_model_upgrade_refuses_future_unnamed_alias_over_a_known_checkpo
         .as_ref()
         .unwrap()
         .snapshot(Arc::new(checkpoint));
-    f.app
-        .session
-        .as_ref()
-        .unwrap()
-        .flush(Duration::from_secs(10))
-        .unwrap();
+    flush_session(&f.app);
     let handle = live_shared_recovery_handle(&f);
     assert!(handle.authenticated_upgrade_recovery().unwrap().validate());
     let task = f.app.update(Message::ChatUi(Action::Ready(
@@ -27073,8 +25985,7 @@ fn retained_claude_identity_is_installed_only_after_its_exact_durable_receipt() 
         (false, 2, true),
     ] {
         let codex_resume = mode == 1;
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
         let mut source = chat_runtime(&app, card).session.clone();
         if codex_resume {
             source.launch.provider = Provider::Codex;
@@ -27118,18 +26029,9 @@ fn retained_claude_identity_is_installed_only_after_its_exact_durable_receipt() 
         let draft = "Keep this unsent thought\n  with λ and spacing";
         write(&mut app, card, draft);
         let directory = tempfile::tempdir().unwrap();
-        let (writer, _) = crate::session::SessionRuntime::open(
-            directory.path().join("state.sqlite3"),
-            crate::model::BootId::new("boot-test"),
-        )
-        .unwrap();
-        app.session = Some(writer);
+        open_session(&mut app, directory.path());
         app.persist();
-        app.session
-            .as_ref()
-            .unwrap()
-            .flush(Duration::from_secs(10))
-            .unwrap();
+        flush_session(&app);
         let fault = rusqlite::Connection::open(directory.path().join("state.sqlite3")).unwrap();
         if refused {
             // Refuse the identity CAS while allowing the unchanged old-source title autosave.
@@ -27346,9 +26248,7 @@ fn flow_dispatch_prepares_cached_tools_and_recreated_temporary_contexts() {
             }
         }
     }
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let theme = crate::settings::EditorSyntaxTheme::Auto;
     let source = "x".repeat(6000);
     let renderer = crate::app::tests::headless_renderer();
@@ -27517,22 +26417,18 @@ fn collapsed_tool_bookmarks_survive_runtime_updates_and_reopen_only_after_worker
     for child in [false, true] {
         for hidden in [false, true] {
             for rewrite in [false, true] {
-                let mut app = crate::app::tests::context_inspector_test_app(false);
-                let card = live_chat(&mut app, Some(KNOWN_THREAD));
-                let target = chat_runtime(&app, card).target;
+                let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
                 let original = format!("{}old-tail", "x".repeat(4096));
-                let item = Arc::new(chat::Item {
-                    id: "bookmarked-tool".into(),
-                    role: chat::Role::Assistant,
-                    content: ItemContent::Tool {
+                let item = item(
+                    "bookmarked-tool",
+                    chat::Role::Assistant,
+                    ItemContent::Tool {
                         name: "FixtureInspect".into(),
                         input: original.clone(),
                         output: original.clone(),
                         status: chat::ToolStatus::Running,
                     },
-                    started_at: None,
-                    at: None,
-                });
+                );
                 let mut snapshot = Snapshot {
                     generation: 5,
                     session_id: Some(KNOWN_THREAD.into()),
@@ -27542,15 +26438,12 @@ fn collapsed_tool_bookmarks_survive_runtime_updates_and_reopen_only_after_worker
                 };
                 if child {
                     snapshot.subagents.push(chat::Subagent {
-                        id: "selected-child".into(),
-                        kind: "fixture".into(),
-                        description: "Child".into(),
-                        status: chat::ToolStatus::Running,
-                        model: None,
-                        waiting: false,
-                        detail: String::new(),
                         background: true,
-                        items: vec![item.clone()],
+                        ..subagent(
+                            "selected-child",
+                            chat::ToolStatus::Running,
+                            vec![item.clone()],
+                        )
                     });
                 }
                 show_chat_snapshot_for_test(&mut app, card, snapshot.clone());
@@ -27757,40 +26650,27 @@ fn collapsed_tool_bookmarks_survive_runtime_updates_and_reopen_only_after_worker
 
 #[test]
 fn hidden_chat_releases_all_transcript_owners_and_rehydrates_reader_state() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let snapshot = || Snapshot {
         generation: 17,
         session_id: Some(KNOWN_THREAD.into()),
         ready: true,
-        items: vec![Arc::new(chat::Item {
-            id: "parent".into(),
-            role: chat::Role::Assistant,
-            content: text(&format!(
+        items: vec![item(
+            "parent",
+            chat::Role::Assistant,
+            text(&format!(
                 "```rust\n{}\n```",
                 "let value = 123;\n".repeat(4096)
             )),
-            started_at: None,
-            at: None,
-        })],
-        subagents: vec![chat::Subagent {
-            id: "child".into(),
-            kind: "fixture".into(),
-            description: "Child".into(),
-            status: chat::ToolStatus::Succeeded,
-            model: None,
-            waiting: false,
-            detail: String::new(),
-            background: false,
-            items: vec![Arc::new(chat::Item {
-                id: "child-item".into(),
-                role: chat::Role::Assistant,
-                content: text(&"child words\n".repeat(4096)),
-                started_at: None,
-                at: None,
-            })],
-        }],
+        )],
+        subagents: vec![subagent(
+            "child",
+            chat::ToolStatus::Succeeded,
+            vec![presentation_text(
+                "child-item",
+                &"child words\n".repeat(4096),
+            )],
+        )],
         ..Snapshot::default()
     };
     let first = snapshot();
@@ -27916,9 +26796,7 @@ fn hidden_chat_releases_all_transcript_owners_and_rehydrates_reader_state() {
 
 #[test]
 fn late_connection_callbacks_cannot_change_a_reconnected_card() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let old = chat_runtime(&app, card).target;
+    let (mut app, card, old) = live_app(Some(KNOWN_THREAD));
     // This is exactly the closure shape installed by start_chat: a late
     // worker callback carries the connection Target, never the current card.
     let sender = app.chat_ui.sender.clone();
@@ -28084,8 +26962,7 @@ fn a_draft_whose_provider_is_missing_names_one_to_choose_instead() {
 /// own turns out to be missing, picking no model for it (#4413).
 #[test]
 fn an_untouched_draft_moves_off_a_provider_found_missing() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat_for_provider(&mut app, Provider::Codex);
+    let (mut app, card, _) = draft_app_for(Provider::Codex);
     let id = chat_runtime(&app, card).session.id;
     app.account_ui.set_cli_for_test(Provider::Codex, false);
     app.account_ui.set_cli_for_test(Provider::Claude, true);
@@ -28144,12 +27021,8 @@ fn shared_draft_keeps_its_provider_when_the_blank_window_discovers_it_missing() 
 fn a_touched_draft_on_a_missing_provider_says_so_and_stays() {
     let note = "Codex isn't installed on this computer. Choose a model under Claude in the model menu, or install Codex there.";
     for typed in [true, false] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat_for_provider(&mut app, Provider::Codex);
-        let target = chat_runtime(&app, card).target;
-        let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-            unreachable!()
-        };
+        let (mut app, card, target) = draft_app_for(Provider::Codex);
+        let runtime = chat_runtime_mut(&mut app, card);
         if typed {
             runtime.composer_action(text_editor::Action::Edit(text_editor::Edit::Insert('x')));
         } else {
@@ -28176,8 +27049,7 @@ fn a_touched_draft_on_a_missing_provider_says_so_and_stays() {
     }
 
     // With nothing to move to, it says how to start the conversation.
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat_for_provider(&mut app, Provider::Codex);
+    let (mut app, card, _) = draft_app_for(Provider::Codex);
     for provider in Provider::ALL {
         app.account_ui.set_cli_for_test(provider, false);
     }
@@ -28201,8 +27073,7 @@ fn a_touched_draft_on_a_missing_provider_says_so_and_stays() {
 #[test]
 fn a_draft_opened_on_a_missing_provider_moves_once_open() {
     for chosen in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = draft_chat_for_provider(&mut app, Provider::Codex);
+        let (mut app, card, _) = draft_app_for(Provider::Codex);
         let mut session = chat_runtime(&app, card).session.clone();
         if chosen {
             super::draft_choice::set(&mut session, &(Some("gpt-fixture".into()), None));
@@ -28233,8 +27104,7 @@ fn a_draft_opened_on_a_missing_provider_moves_once_open() {
 /// nothing (#4413).
 #[test]
 fn a_provisional_discovery_moves_no_draft() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = draft_chat_for_provider(&mut app, Provider::Codex);
+    let (mut app, card, _) = draft_app_for(Provider::Codex);
     app.account_ui.set_cli_for_test(Provider::Codex, false);
     app.account_ui.set_cli_for_test(Provider::Claude, true);
     app.account_ui.set_provisional_for_test();
@@ -28289,21 +27159,16 @@ fn an_acp_chat_s_sign_in_allowance_or_quota_failure_refreshes_its_account() {
             }));
             let (card, target) = starting_chat_for_provider(&mut app, provider);
             let handle = fixture_handle(&app, card, Some("fixture-thread"));
-            let mut snapshot = (*handle.snapshot()).clone();
-            if active {
-                snapshot.error = Some(raw.clone());
-            } else {
-                // The same failure, but only as an earlier turn's notice.
-                snapshot.items.push(Arc::new(chat::Item {
-                    id: "historical-error".into(),
-                    role: chat::Role::System,
-                    at: None,
-                    started_at: None,
-                    content: text(&raw),
-                }));
-            }
-            snapshot.generation += 1;
-            handle.publish_snapshot_for_test(snapshot);
+            republish(&handle, |snapshot| {
+                if active {
+                    snapshot.error = Some(raw.clone());
+                } else {
+                    // The same failure, but only as an earlier turn's notice.
+                    snapshot
+                        .items
+                        .push(item("historical-error", chat::Role::System, text(&raw)));
+                }
+            });
             answer_start(&mut app, target, Ok(handle));
             let runtime = chat_runtime(&app, card);
             if active {
@@ -28344,8 +27209,7 @@ fn recently_closed_session(app: &Cagents, card: CardId) -> chat::Session {
 #[test]
 fn a_closed_chat_leaves_before_the_daemon_answers() {
     for provider in [Provider::Codex, Provider::Claude] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, provider, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app_for(provider, Some(KNOWN_THREAD));
         let source = app.chat_return_session(card).unwrap();
         let _ = app.update(Message::CloseCard(card));
         assert!(!app.chat_close_asked(card), "an idle chat closes unasked");
@@ -28374,8 +27238,7 @@ fn a_closed_chat_leaves_before_the_daemon_answers() {
 /// was saved, so reopening it resumes that conversation (#1923).
 #[test]
 fn a_closed_chat_keeps_the_identity_its_provider_confirmed() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, None);
+    let (mut app, card, _) = live_app(None);
     let Some(CardKind::Chat(saved)) = app.card_state(card).map(|state| state.kind.clone()) else {
         unreachable!()
     };
@@ -28390,9 +27253,7 @@ fn a_closed_chat_keeps_the_identity_its_provider_confirmed() {
             ..Snapshot::default()
         },
     ));
-    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
-        unreachable!()
-    };
+    let runtime = chat_runtime_mut(&mut app, card);
     runtime.connection = Connection::Live(handle);
     let _ = app.begin_chat_close(card);
     let closed = recently_closed_session(&app, card);
@@ -28430,8 +27291,7 @@ fn reopened_pane(app: &Cagents, closed: CardId, source: &chat::Session) -> Vec<C
 /// with (see `a_refused_close_stays_on_its_pane_and_ends_what_holds_it`).
 #[test]
 fn a_refused_background_close_is_reported_with_a_way_back() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let source = app.chat_return_session(card).unwrap();
     let _ = app.update(Message::CloseCard(card));
     assert_eq!(
@@ -28493,8 +27353,7 @@ fn a_refused_background_close_is_reported_with_a_way_back() {
 /// notice goes.
 #[test]
 fn reopening_a_refused_close_from_its_notice_attaches_to_what_still_runs() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let source = app.chat_return_session(card).unwrap();
     let _ = app.update(Message::CloseCard(card));
     let target = retired(&mut app, card);
@@ -28517,8 +27376,7 @@ fn reopening_a_refused_close_from_its_notice_attaches_to_what_still_runs() {
 /// still running it and its notice goes; it is not started a second time.
 #[test]
 fn a_refused_close_reopened_another_way_attaches_and_clears_its_notice() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
     let source = app.chat_return_session(card).unwrap();
     let _ = app.update(Message::CloseCard(card));
     let target = retired(&mut app, card);
@@ -28674,8 +27532,7 @@ fn a_reopen_waiting_on_a_refused_close_attaches_to_what_still_runs() {
 #[test]
 fn a_close_the_exit_does_not_hear_is_reported_at_the_next_launch() {
     for acknowledged in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
         let source = app.chat_return_session(card).unwrap();
         let _ = app.update(Message::CloseCard(card));
         let target = retired(&mut app, card);
@@ -28796,8 +27653,7 @@ fn an_applied_chat_close_retries_its_acknowledgement_after_window_exit() {
 #[test]
 fn a_closed_pane_a_view_brings_back_at_the_next_launch_goes_again() {
     for before_answer in [true, false] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
         let source = app.chat_return_session(card).unwrap();
         let open = app.persistent_workspace();
         let _ = app.update(Message::CloseCard(card));
@@ -28898,9 +27754,7 @@ fn window_with_a_named_runtime_attached_since_reconciliation() -> (
         delta::{EditEffects, ViewChanges, ViewRevision},
         views::{Change, Pane, Scope, View},
     };
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
     let project = ProjectId::new();
     let repository = std::path::PathBuf::from("/repo/.git");
     app.sidebar_model.projects.push(SidebarProject::new(
@@ -28960,10 +27814,9 @@ fn window_with_a_named_runtime_attached_since_reconciliation() -> (
     // that already has a name.
     app.chat_ui.channel_names.remove(&target);
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.title = Some("Parser cache work".into());
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot.title = Some("Parser cache work".into())
+    });
     let echo = super::super::workspace_model_sync::ModelUpdate::Changed {
         sequence: 10,
         edit: ModelEdit::ChangeView {
@@ -29021,9 +27874,7 @@ fn a_skipped_edge_suggests_the_name_of_a_runtime_attached_since_reconciliation()
 /// a reply still being written.
 #[test]
 fn a_turn_waiting_on_background_commands_says_so() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, _, target) = live_app(Some(KNOWN_THREAD));
     let runtime = app.chat_runtime_mut(target).unwrap();
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;
@@ -29048,20 +27899,13 @@ fn a_turn_waiting_on_background_commands_says_so() {
 #[test]
 fn ended_acp_queue_returns_to_the_existing_draft_once() {
     for observed_exit in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Antigravity);
-        let mut snapshot = (*handle.snapshot()).clone();
-        snapshot.generation += 1;
-        snapshot.queued_messages = saved_queue();
-        handle.publish_snapshot_for_test(snapshot);
+        let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
+        republish(&handle, |snapshot| snapshot.queued_messages = saved_queue());
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.refresh();
         runtime.replace_draft(text_editor::Content::with_text("typed after"));
 
-        let mut snapshot = (*handle.snapshot()).clone();
-        snapshot.generation += 1;
-        snapshot.exited = true;
-        handle.publish_snapshot_for_test(snapshot);
+        republish(&handle, |snapshot| snapshot.exited = true);
         if observed_exit {
             let saves = crate::app::terminal_output_tests::persists();
             drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
@@ -29098,8 +27942,7 @@ fn ended_acp_queue_returns_to_the_existing_draft_once() {
 
 #[test]
 fn reopening_a_direct_provider_does_not_return_the_same_exit_queue_again() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target, handle) = history_fixture_for_provider(&mut app, Provider::Antigravity);
+    let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
     let source = chat_runtime(&app, card).session.clone();
     let mut exit = (*handle.snapshot()).clone();
     exit.generation += 1;
@@ -29130,9 +27973,7 @@ fn reopening_a_direct_provider_does_not_return_the_same_exit_queue_again() {
 
 #[test]
 fn a_retained_provider_exit_returns_the_queue_but_a_disconnected_attachment_does_not() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let mut session = chat_runtime(&app, card).session.clone();
     session.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
     let handle = Arc::new(ClientHandle::fixture(
@@ -29151,10 +27992,7 @@ fn a_retained_provider_exit_returns_the_queue_but_a_disconnected_attachment_does
         assert!(!runtime.restore_exited_queue());
         assert!(runtime.composer.text().trim().is_empty());
     }
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.exited = true;
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| snapshot.exited = true);
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert!(runtime.restore_exited_queue());
     assert!(!runtime.restore_exited_queue());
@@ -29169,9 +28007,7 @@ And summarize"
 #[test]
 fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
     for residency in [Residency::Cold, Residency::Hot, Residency::Hibernated] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let mut source = chat_runtime(&app, card).session.clone();
         source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
         app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
@@ -29345,8 +28181,7 @@ fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
 
 #[test]
 fn refused_direct_queue_recovery_is_committed_before_an_immediate_close() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
     let runtime = chat_runtime(&app, card);
     let mut source = runtime.session.clone();
     source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
@@ -29361,11 +28196,7 @@ fn refused_direct_queue_recovery_is_committed_before_an_immediate_close() {
     let workspace = app.durable.id;
     app.session = Some(writer);
     app.persist();
-    app.session
-        .as_ref()
-        .unwrap()
-        .flush(Duration::from_secs(10))
-        .unwrap();
+    flush_session(&app);
 
     let mut message = provider_message("final-1", "Then summarize the complete result");
     message.attachments = vec![Attachment::file("/project/notes.txt")];
@@ -29421,11 +28252,7 @@ fn refused_direct_queue_recovery_is_committed_before_an_immediate_close() {
         );
     }
     app.persist();
-    app.session
-        .as_ref()
-        .unwrap()
-        .flush(Duration::from_secs(10))
-        .unwrap();
+    flush_session(&app);
     let store = app.session.as_ref().unwrap().operation_store();
     let saved = store.load_workspace(workspace, None).unwrap().unwrap();
     assert!(!saved.kept_chat_drafts.contains_key(&card));
@@ -29451,8 +28278,7 @@ fn refused_direct_queue_recovery_is_committed_before_an_immediate_close() {
 #[test]
 fn early_completed_queues_recover_in_delivery_order() {
     for refused in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Antigravity, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app_for(Provider::Antigravity, Some(KNOWN_THREAD));
         let source = chat_runtime(&app, card).session.clone();
         let mut anonymous_source = source.clone();
         anonymous_source.launch.session_id = None;
@@ -29462,12 +28288,11 @@ fn early_completed_queues_recover_in_delivery_order() {
             .insert(card, "independently typed".into());
 
         let directory = tempfile::tempdir().unwrap();
-        let (writer, _) = crate::session::SessionRuntime::open(
+        open_session_at(
+            &mut app,
             directory.path().join("early-receipts.sqlite3"),
-            crate::model::BootId::new("early-completed-queue-fixture"),
-        )
-        .unwrap();
-        app.session = Some(writer);
+            "early-completed-queue-fixture",
+        );
         drop(app.start_chat(card, source.clone(), chat::Intent::Restore, None, false));
         let target = chat_runtime_attempt(&app, card);
         let handle = fixture_handle(&app, card, Some(KNOWN_THREAD));
@@ -29544,8 +28369,7 @@ fn early_completed_queues_recover_in_delivery_order() {
 #[test]
 fn a_later_completion_stays_after_the_recovered_prefix_or_the_edited_draft() {
     for edited in [false, true] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Antigravity, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app_for(Provider::Antigravity, Some(KNOWN_THREAD));
         let source = chat_runtime(&app, card).session.clone();
         app.cards.remove(&card);
         app.chat_ui
@@ -29622,8 +28446,7 @@ fn refused_queue_read_before_ready_keeps_the_exact_attachment_retryable() {
         (false, false, None),
         (false, true, Some("Conversation connection closed")),
     ] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Antigravity, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app_for(Provider::Antigravity, Some(KNOWN_THREAD));
         let existing = chat_runtime(&app, card);
         let stale = existing.target;
         let source = existing.session.clone();
@@ -29672,16 +28495,13 @@ fn refused_queue_read_before_ready_keeps_the_exact_attachment_retryable() {
 
 #[test]
 fn recovering_a_prior_archive_leaves_the_live_replacements_queue_waiting() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat_for_provider(&mut app, Provider::Antigravity, Some(KNOWN_THREAD));
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = live_app_for(Provider::Antigravity, Some(KNOWN_THREAD));
     let source = chat_runtime(&app, card).session.clone();
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
     let held = provider_message("replacement-1", "The live actor is still holding this");
-    let mut snapshot = (*handle.snapshot()).clone();
-    snapshot.generation += 1;
-    snapshot.queued_messages = vec![held.clone()];
-    handle.publish_snapshot_for_test(snapshot);
+    republish(&handle, |snapshot| {
+        snapshot.queued_messages = vec![held.clone()]
+    });
 
     let previous = provider_message("archived-1", "The old queue");
     let key = completed_queue_key(source.id, std::slice::from_ref(&previous)).unwrap();
@@ -29713,8 +28533,7 @@ fn recovering_a_prior_archive_leaves_the_live_replacements_queue_waiting() {
 #[test]
 fn startup_releases_only_a_complete_direct_queue_after_its_checkpoint() {
     for (retained, editable) in [(false, true), (true, true), (false, false)] {
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat_for_provider(&mut app, Provider::Claude, Some(KNOWN_THREAD));
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let mut source = chat_runtime(&app, card).session.clone();
         if retained {
             source.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
@@ -29770,9 +28589,7 @@ fn startup_releases_only_a_complete_direct_queue_after_its_checkpoint() {
 #[test]
 fn dismissing_a_picker_returns_the_keyboard_to_where_it_opened_from() {
     use crate::workspace_widget::GlobalShortcut;
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = reasoning_action_draft(&mut app, Provider::Claude);
-    let target = chat_runtime(&app, card).target;
+    let (mut app, card, target) = reasoning_app(Provider::Claude);
     let control = |name| crate::app::card_control_id(card, name);
     let dismissal = |app: &Cagents, control| {
         let runtime = chat_runtime(app, card);
@@ -29847,8 +28664,7 @@ fn dismissing_a_picker_returns_the_keyboard_to_where_it_opened_from() {
 
 #[test]
 fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_a_refusal() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("choices-only"));
+    let (mut app, card, _) = live_app(Some("choices-only"));
     let choice = |id: &str| chat::Choice {
         id: id.into(),
         label: id.into(),
@@ -29927,19 +28743,6 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
 /// what was asked.
 #[test]
 fn an_unanswered_question_s_row_still_shows_what_it_asked() {
-    use iced::advanced::{
-        Layout,
-        widget::{Operation, Tree},
-    };
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
-            self.0.push(text.to_owned());
-        }
-    }
     let question = "The bars aren't in data/bars. Where should I get them from?";
     let input = serde_json::json!({"questions": [
         {"question": question, "is_multi_select": false, "options": ["Download them"]}
@@ -29963,57 +28766,36 @@ fn an_unanswered_question_s_row_still_shows_what_it_asked() {
             false,
         ),
     ] {
-        let renderer = crate::app::tests::headless_renderer();
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let card = live_chat(&mut app, Some("unanswered-question"));
-        let target = chat_runtime(&app, card).target;
+        let (mut app, card, target) = live_app(Some("unanswered-question"));
         let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
         snapshot.generation += 1;
         snapshot.items = vec![
-            Arc::new(chat::Item {
-                id: "prompt".into(),
-                role: chat::Role::User,
-                content: text("Load the bars"),
-                started_at: None,
-                at: None,
-            }),
-            Arc::new(chat::Item {
-                id: "ask".into(),
-                role: chat::Role::Assistant,
-                content: ItemContent::Tool {
+            item("prompt", chat::Role::User, text("Load the bars")),
+            item(
+                "ask",
+                chat::Role::Assistant,
+                ItemContent::Tool {
                     name: name.into(),
                     input: input.clone(),
                     output: output.into(),
                     status: chat::ToolStatus::Failed,
                 },
-                started_at: None,
-                at: None,
-            }),
+            ),
         ];
         show_chat_snapshot_for_test(&mut app, card, snapshot);
         drop(app.handle_chat_ui(Action::Toggle(target, "ask".into())));
-        let runtime = chat_runtime(&app, card);
-        let mut element = runtime.find_turn_view_for_test();
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(640.0, 4000.0)),
+        let shown = texts(
+            chat_runtime(&app, card).find_turn_view_for_test(),
+            iced::Size::new(640.0, 4000.0),
         );
-        let mut texts = Texts(Vec::new());
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
         assert!(
-            texts.0.iter().any(|text| text == "Output"),
-            "{name} {output}: {:?}",
-            texts.0
+            shown.iter().any(|text| text == "Output"),
+            "{name} {output}: {shown:?}"
         );
         assert_eq!(
-            texts.0.iter().any(|text| text == "Input"),
+            shown.iter().any(|text| text == "Input"),
             shows_input,
-            "{name} {output}: {:?}",
-            texts.0
+            "{name} {output}: {shown:?}"
         );
     }
 }

@@ -1,3 +1,4 @@
+use super::tests::{live_runtime, publish_runtime};
 use super::*;
 
 const CAPACITY: &str = "Selected model is at capacity. Please try a different model.";
@@ -40,44 +41,6 @@ fn image(id: String) -> chat::Item {
     }
 }
 
-fn fixture(provider: Provider, items: Vec<chat::Item>) -> (Runtime, Arc<ClientHandle>) {
-    let session = fresh_chat_session(
-        provider,
-        TerminalId::new(),
-        "/project".into(),
-        &Account::system(provider),
-        false,
-    )
-    .unwrap();
-    let handle = Arc::new(ClientHandle::fixture(
-        session.clone(),
-        Snapshot {
-            ready: true,
-            items: items.into_iter().map(Arc::new).collect(),
-            ..Snapshot::default()
-        },
-    ));
-    let runtime = Runtime::new(
-        Target {
-            card: CardId::new(),
-            generation: 1,
-        },
-        session,
-        Connection::Live(handle.clone()),
-        true,
-        crate::settings::EditorSyntaxTheme::default(),
-    );
-    (runtime, handle)
-}
-
-fn publish(runtime: &mut Runtime, handle: &ClientHandle, edit: impl FnOnce(&mut Snapshot)) {
-    let mut next = (*handle.snapshot()).clone();
-    next.generation += 1;
-    edit(&mut next);
-    handle.publish_snapshot_for_test(next);
-    runtime.refresh();
-}
-
 fn notice_before_prompt(runtime: &mut Runtime, key: &str, prompt: &str) {
     preparation::drain_fixture(runtime);
     runtime.failure_ui.expanded.edit().insert(key.into());
@@ -101,15 +64,15 @@ fn early_capacity_note_stays_before_the_later_prompt_and_streaming_reply() {
         let first = part(provider, FIRST, 0);
         let next = part(provider, NEXT, 0);
         let (mut runtime, handle) =
-            fixture(provider, vec![text(first, chat::Role::User, "Investigate")]);
+            live_runtime(provider, vec![text(first, chat::Role::User, "Investigate")]);
         runtime.replace_draft(text_editor::Content::with_text("Unsent draft"));
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.error = Some(CAPACITY.into())
         });
         let original = runtime.failures[0].clone();
         let key = runtime.failure_ui.incidents[0].key.clone();
 
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.error = None;
             page.busy = true;
             page.turn_generation += 1;
@@ -120,7 +83,7 @@ fn early_capacity_note_stays_before_the_later_prompt_and_streaming_reply() {
         });
         assert!(runtime.snapshot.busy);
         notice_before_prompt(&mut runtime, &key, &next);
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.items[2] = Arc::new(text(
                 "reply",
                 chat::Role::Assistant,
@@ -131,7 +94,7 @@ fn early_capacity_note_stays_before_the_later_prompt_and_streaming_reply() {
         runtime.refresh();
         preparation::drain_fixture(&mut runtime);
         notice_before_prompt(&mut runtime, &key, &next);
-        publish(&mut runtime, &handle, |page| page.busy = false);
+        publish_runtime(&mut runtime, &handle, |page| page.busy = false);
         notice_before_prompt(&mut runtime, &key, &next);
         assert_eq!(runtime.failures, vec![original]);
         assert_eq!(runtime.composer.text(), "Unsent draft");
@@ -145,13 +108,13 @@ fn the_same_error_after_later_work_retains_both_attempts_in_order() {
         let first = part(provider, FIRST, 0);
         let next = part(provider, NEXT, 0);
         let (mut runtime, handle) =
-            fixture(provider, vec![text(first, chat::Role::User, "Investigate")]);
-        publish(&mut runtime, &handle, |page| {
+            live_runtime(provider, vec![text(first, chat::Role::User, "Investigate")]);
+        publish_runtime(&mut runtime, &handle, |page| {
             page.error = Some(CAPACITY.into())
         });
         let first_note = runtime.failures[0].clone();
         let first_key = runtime.failure_ui.incidents[0].key.clone();
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.error = None;
             page.turn_generation += 1;
             page.items.extend([
@@ -159,7 +122,7 @@ fn the_same_error_after_later_work_retains_both_attempts_in_order() {
                 Arc::new(text("reply", chat::Role::Assistant, "Checking again.")),
             ]);
         });
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.error = Some(CAPACITY.into())
         });
         assert_eq!(runtime.failures.len(), 2);
@@ -198,14 +161,14 @@ fn the_same_error_after_later_work_retains_both_attempts_in_order() {
 #[test]
 fn failed_prompt_parts_still_group_together_before_the_next_message() {
     for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
-        let (mut runtime, handle) = fixture(
+        let (mut runtime, handle) = live_runtime(
             provider,
             vec![text(part(provider, FIRST, 0), chat::Role::User, "Inspect")],
         );
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.error = Some(CAPACITY.into())
         });
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.items
                 .extend((1..=2).map(|index| Arc::new(image(part(provider, FIRST, index)))));
         });
@@ -213,7 +176,7 @@ fn failed_prompt_parts_still_group_together_before_the_next_message() {
         assert_eq!(runtime.turns[0].prompt.len(), 3);
         let key = runtime.failure_ui.incidents[0].key.clone();
         let next = part(provider, NEXT, 0);
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.error = None;
             page.items.extend([
                 Arc::new(text(&next, chat::Role::User, "Next image")),
@@ -232,7 +195,7 @@ fn a_paged_prompt_part_keeps_the_notice_before_a_new_message() {
     for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
         let remaining = part(provider, FIRST, 1);
         let next = part(provider, NEXT, 0);
-        let (mut runtime, handle) = fixture(
+        let (mut runtime, handle) = live_runtime(
             provider,
             vec![
                 text(part(provider, FIRST, 0), chat::Role::User, "Inspect"),
@@ -240,11 +203,11 @@ fn a_paged_prompt_part_keeps_the_notice_before_a_new_message() {
                 image(part(provider, FIRST, 2)),
             ],
         );
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.error = Some(CAPACITY.into())
         });
         let key = runtime.failure_ui.incidents[0].key.clone();
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.has_earlier = true;
             page.error = None;
             page.items.retain(|item| item.id == remaining);
@@ -262,7 +225,7 @@ fn a_provider_diagnostic_already_keeps_later_prompts_separate() {
         let mut error = text("provider-error:0", chat::Role::System, CAPACITY);
         assert!(chat::failure::mark_provider_error(provider, &mut error));
         let next = part(provider, NEXT, 0);
-        let (mut runtime, handle) = fixture(
+        let (mut runtime, handle) = live_runtime(
             provider,
             vec![
                 text(part(provider, FIRST, 0), chat::Role::User, "Inspect"),
@@ -270,7 +233,7 @@ fn a_provider_diagnostic_already_keeps_later_prompts_separate() {
             ],
         );
         let key = runtime.failure_ui.incidents[0].key.clone();
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.items.extend([
                 Arc::new(text(&next, chat::Role::User, "Next")),
                 Arc::new(text("reply", chat::Role::Assistant, "Continuing.")),
