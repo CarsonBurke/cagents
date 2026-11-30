@@ -248,7 +248,8 @@ modifiers, joined by `+`. Names are case-insensitive.
   unless a focused text field takes it as Select All. An empty composer
   passes it on. A terminal keeps it as beginning of line. Account selection is available before the conversation
   starts. Up/Down or Tab/Shift+Tab choose an account or permission mode, and
-  Enter confirms it. The model picker accepts a search followed by Enter.
+  Enter confirms it. The model picker, and an account picker listing more
+  than three accounts, accept a search followed by Enter.
 - `new_terminal`, `close_focused_column`, `search_projects`,
   `previous_column`, and `next_column` need at least one chord. The rest
   including the command palette, pane actions and the six `review_*` actions
