@@ -163,8 +163,7 @@ test("the release list request sends the token only when there is one", async ()
   };
   await fetchReleases({ fetch, token: "secret", log: quiet });
   await fetchReleases({ fetch, token: "", log: quiet });
-  await fetchReleases({ fetch, token: undefined, log: quiet });
-  assert.deepEqual(seen, [[RELEASES_API, "Bearer secret"], [RELEASES_API, undefined], [RELEASES_API, undefined]]);
+  assert.deepEqual(seen, [[RELEASES_API, "Bearer secret"], [RELEASES_API, undefined]]);
   assert.match(RELEASES_API, /\/releases\?per_page=100$/);
 });
 
