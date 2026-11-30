@@ -616,7 +616,17 @@ mod tests {
         writer: &mut impl std::io::Write,
         value: &T,
     ) -> Result<(), crate::terminal_ipc::FrameError> {
-        crate::terminal_ipc::encoding_for(156, || crate::terminal_ipc::write_frame(writer, value))
+        write_frame_at(156, writer, value)
+    }
+
+    fn write_frame_at<T: serde::Serialize>(
+        protocol: u16,
+        writer: &mut impl std::io::Write,
+        value: &T,
+    ) -> Result<(), crate::terminal_ipc::FrameError> {
+        crate::terminal_ipc::encoding_for(protocol, || {
+            crate::terminal_ipc::write_frame(writer, value)
+        })
     }
 
     /// Runs a fake protocol 156 source on its own thread, reading the client's
@@ -624,7 +634,14 @@ mod tests {
     fn spawn_source<R: Send + 'static>(
         source: impl FnOnce() -> R + Send + 'static,
     ) -> thread::JoinHandle<R> {
-        thread::spawn(move || crate::terminal_ipc::decoding_from(156, source))
+        spawn_source_at(156, source)
+    }
+
+    fn spawn_source_at<R: Send + 'static>(
+        protocol: u16,
+        source: impl FnOnce() -> R + Send + 'static,
+    ) -> thread::JoinHandle<R> {
+        thread::spawn(move || crate::terminal_ipc::decoding_from(protocol, source))
     }
 
     fn fixture() -> (Session, impact::DaemonImpact, directory::Entry) {
@@ -789,7 +806,7 @@ mod tests {
         let source = session.clone();
         let impact = daemon.clone();
         let late_run = RunId::new();
-        let server = spawn_source(move || {
+        let server = spawn_source_at(protocol, move || {
             while let Some(envelope) = read_frame::<ClientEnvelope>(&mut server_stream).unwrap() {
                 let phase = server_phase.load(Ordering::SeqCst);
                 let response = match envelope.request {
@@ -868,7 +885,8 @@ mod tests {
                     }
                     other => panic!("unexpected or work-starting request: {other:?}"),
                 };
-                write_frame(
+                write_frame_at(
+                    protocol,
                     &mut server_stream,
                     &ServerEnvelope {
                         version: protocol,

@@ -338,13 +338,17 @@ Before replacing a daemon, the confirmation names each affected session and
 whether it continues, resumes, waits for idle, or is blocked. Supported held
 Codex servers keep their process, active turn, and approvals. By default the
 update interrupts other native providers' active turns and resumes their saved
-conversations on the new daemon; an agent's interrupted run ends as stopped,
-and the agent then takes its queued prompts in order. Where the provider's
-interrupt also stops its background agents, as Claude's does, the update
-interrupts the run as its owner would, which withdraws the prompts the owner
-queued behind it, unsent; the review warns of this for any run with prompts
-queued behind it. Messages from
-other agents are still delivered after the update. Choosing to wait instead
+conversations on the new daemon. The update first records the exact agent run
+it stops, then interrupts it without withdrawing anything queued behind it.
+Whichever daemon serves next settles that run as stopped for the update, with
+no acknowledgment needed, even when the old daemon exits before the run's
+outcome is recorded, and then sends the agent's queued prompts and messages in
+order, once each. An interruption the update did not record still needs
+acknowledgment. Updating from a daemon before protocol 257 instead interrupts
+the run as its owner would; where the provider's interrupt also stops its
+background agents, as Claude's does, that withdraws the prompts the owner
+queued behind it, unsent, and the review says so for each such run. Messages
+from other agents are still delivered after the update. Choosing to wait instead
 lets each turn finish first. From confirmation, new turns are held rather
 than started: prompts sent to a conversation the update replaces wait in its
 queue, and agent follow-ups wait in their agent's queue; new agent launches are

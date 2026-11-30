@@ -740,7 +740,7 @@ mod tests {
         let mut preview = preview();
         let mut retained = session("Running conversation", Disposition::Continues, "");
         retained.reason = crate::update::impact::SessionCause::AgentRunUnconfirmed {
-            queued_prompts: true,
+            queued_prompts: crate::update::impact::QueuedPrompts::Withdrawable,
         };
         retained.id = saved(
             &mut preview,
@@ -769,6 +769,20 @@ mod tests {
             output.contains("can withdraw the prompts queued behind it, unsent"),
             "{output}"
         );
+
+        // A source that suspends the run for the update keeps its queue.
+        preview.daemon.as_mut().unwrap().sessions[0].reason =
+            crate::update::impact::SessionCause::AgentRunUnconfirmed {
+                queued_prompts: crate::update::impact::QueuedPrompts::Kept,
+            };
+        let output = render_review(&preview);
+        assert!(
+            output.contains(
+                "the prompts queued behind it are kept and sent after the update, in order"
+            ),
+            "{output}"
+        );
+        assert!(!output.contains("withdraw"), "{output}");
     }
 
     #[test]

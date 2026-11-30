@@ -2599,7 +2599,7 @@ fn verify_agent_run_warning(
         })
         .collect();
 
-    use crate::update::impact::{Disposition, Policy, SessionCause};
+    use crate::update::impact::{Disposition, Policy, QueuedPrompts, SessionCause};
     let idle_disposition = if disposition == Disposition::Interrupted {
         Disposition::WaitsForIdle
     } else {
@@ -2613,7 +2613,11 @@ fn verify_agent_run_warning(
         assert!(!impact.blocked(), "{impact:?}");
         let session = impact.sessions.iter().find(|item| item.id == id).unwrap();
         assert_eq!(session.disposition, expected);
-        let queued_prompts = !messages.is_empty();
+        let queued_prompts = if messages.is_empty() {
+            QueuedPrompts::None
+        } else {
+            QueuedPrompts::Kept
+        };
         assert_eq!(
             session.reason,
             SessionCause::AgentRunUnconfirmed { queued_prompts }
@@ -2621,8 +2625,10 @@ fn verify_agent_run_warning(
         let reason = session.review().reason;
         assert!(reason.contains("current run as stopped"), "{reason}");
         assert_eq!(
-            reason.contains("queued prompts are sent after the update, in order"),
-            queued_prompts,
+            reason.contains(
+                "the prompts queued behind it are kept and sent after the update, in order"
+            ),
+            !messages.is_empty(),
             "{reason}"
         );
     }

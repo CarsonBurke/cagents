@@ -1,7 +1,7 @@
 use super::*;
 use crate::host::model::AgentRunUpdateRisk;
 use crate::update::impact::{
-    DaemonImpact, Disposition, Policy, SessionCause, SessionImpact, SessionKind,
+    DaemonImpact, Disposition, Policy, QueuedPrompts, SessionCause, SessionImpact, SessionKind,
 };
 use sha2::{Digest, Sha256};
 
@@ -397,8 +397,14 @@ impl HostState {
                         return None;
                     }
                 }
+                // This daemon suspends a run for the update rather than
+                // interrupting it, so the prompts queued behind it are kept.
                 Some(SessionCause::AgentRunUnconfirmed {
-                    queued_prompts: risk.queued_prompts,
+                    queued_prompts: if risk.queued_prompts {
+                        QueuedPrompts::Kept
+                    } else {
+                        QueuedPrompts::None
+                    },
                 })
             };
             let (disposition, reason) = if record.returning_terminal {
