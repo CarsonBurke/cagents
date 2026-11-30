@@ -10,6 +10,15 @@ const download = (label, name = () => "") => `<a class="button primary compact" 
           <a class="button primary compact" data-for="mac" href="%%mac.href%%"${name("mac")}>${label("mac")}</a>
           <a class="button primary compact" data-for="other android" href="${INSTALL_GUIDE}">Install</a>`;
 
+// A page's install action for the visitor's system, as on the home page:
+// their download, or the install guide. An iPhone gets a note instead.
+export function installButtons() {
+  return `<p class="actions-note" data-for="ios">cagents runs on your computer; open this page on Linux or a Mac.</p>
+            <a class="button primary" data-for="other android" href="${INSTALL_GUIDE}">Install cagents</a>
+            <a class="button primary" data-for="linux" href="%%linux.href%%">%%linux.button%%</a>
+            <a class="button primary" data-for="mac" href="%%mac.href%%">%%mac.button%%</a>`;
+}
+
 // `feature` names the feature page being rendered, if it is one. Every link
 // between pages is absolute, so a page reads the same at any depth, the
 // not-found page included.

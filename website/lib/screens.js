@@ -1,4 +1,4 @@
-// Turns `<!--screenshot:NAME-->` markers in index.html into expandable screenshots.
+// Turns a page's `<!--screenshot:NAME-->` markers into expandable screenshots.
 // Every screenshot is a real capture of the native app; screens.json names
 // each one's alt text and the themes it was captured in.
 import { readFileSync } from "node:fs";
@@ -89,10 +89,9 @@ export function renderPage(html, { screens }) {
   const marker = /<!--screenshot:([a-z0-9-]+)(:eager)?-->/g;
   const names = [...html.matchAll(marker)].map(([, name]) => name);
   for (const name of names) {
-    if (!screens[name]) throw new Error(`index.html names screenshot ${name}, which screens.json does not list`);
+    if (!screens[name]) throw new Error(`the page names screenshot ${name}, which screens.json does not list`);
   }
-  const unused = Object.keys(screens).filter((name) => !names.includes(name));
-  if (unused.length) throw new Error(`screens.json lists screenshots the page doesn't show: ${unused.join(", ")}`);
+  if (!names.length) return html;
   const themes = sharedThemes(names, screens);
   return html.replace(marker, (_, name, eager) =>
     pictureHtml({ ...screens[name], themes }, { eager: Boolean(eager) }),

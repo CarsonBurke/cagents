@@ -5,6 +5,7 @@ import { renderDownloads, SITE, VISITOR_PLATFORMS } from "../lib/downloads.js";
 import { features, GROUPS } from "../lib/features.js";
 import { renderArrowLinks } from "../lib/links.js";
 import { renderSitePage } from "../lib/page.js";
+import { pages } from "../lib/pages.js";
 import { decodeQr } from "./qr-decode.js";
 import { PLATFORMS } from "../lib/release.js";
 import { loadCurated, releaseNotes } from "../lib/releases.js";
@@ -25,10 +26,15 @@ const released = renderSitePage(source, {
     assets: Object.values(PLATFORMS).map(({ asset }) => ({ name: asset })),
   },
 });
-const featurePages = Object.entries(features).map(([name, { path }]) =>
-  renderSitePage(readFileSync(new URL(`${path}index.html`, root), "utf8"), { root, screens, release: null, page: name }));
-const releasesPage = renderSitePage(readFileSync(new URL("releases/index.html", root), "utf8"),
-  { root, screens, release: null, releases: releaseNotes(loadCurated(root), null), page: "releases" });
+// Every other page the site builds, as served.
+const otherPages = Object.entries(pages).filter(([name]) => name !== "home").map(([name, { source }]) =>
+  renderSitePage(readFileSync(new URL(source, root), "utf8"), { root, screens, release: null, releases: releaseNotes(loadCurated(root), null), page: name }));
+
+test("every screenshot screens.json lists is shown on some page", () => {
+  const shown = new Set(Object.values(pages).flatMap(({ source }) =>
+    [...readFileSync(new URL(source, root), "utf8").matchAll(/<!--screenshot:([a-z0-9-]+?)(?::eager)?-->/g)].map(([, name]) => name)));
+  assert.deepEqual(Object.keys(screens).filter((name) => !shown.has(name)), []);
+});
 
 test("every screenshot has both formats in every theme it lists, at a sensible weight", () => {
   for (const [name, screen] of Object.entries(screens)) {
@@ -271,9 +277,10 @@ test("every platform the page shows content for is one the visitor can have", ()
 
 test("every text link is an arrow link, with the arrow drawn rather than typed", () => {
   // Links that aren't arrow links each have a role of their own.
-  const roles = new Set(["arrow-link", "button", "shot-expand", "brand", "nav-github", "platform-link"]);
-  for (const html of [page, released, ...featurePages, releasesPage]) {
-    const main = html.slice(html.indexOf("<main"), html.indexOf("</main>"));
+  const roles = new Set(["arrow-link", "button", "shot-expand", "brand", "nav-github", "platform-link", "card-link"]);
+  for (const html of [page, released, ...otherPages]) {
+    // A breadcrumb is navigation, styled as a trail rather than a link.
+    const main = html.slice(html.indexOf("<main"), html.indexOf("</main>")).replace(/<nav class="breadcrumb"[\s\S]*?<\/nav>/, "");
     for (const [anchor] of main.matchAll(/<a\b[^>]*>/g)) {
       const classes = anchor.match(/\bclass="([^"]*)"/)?.[1].split(/\s+/) ?? [];
       assert.ok(classes.some((name) => roles.has(name)), `${anchor} has no link style`);
@@ -303,15 +310,16 @@ test("the footer doesn't advertise the font licences, which stay beside the font
 });
 
 test("the Features menu lists every feature page with its icon and summary, on every page", () => {
-  const pages = Object.entries(features);
-  for (const [index, html] of [page, ...featurePages].entries()) {
-    const current = index === 0 ? undefined : pages[index - 1][0];
+  const listed = Object.entries(features);
+  const names = Object.keys(pages).filter((name) => name !== "home");
+  for (const [index, html] of [page, ...otherPages].entries()) {
+    const current = names[index - 1];
     const panel = html.slice(html.indexOf('id="features-menu"'), html.indexOf("</header>"));
     const sheet = html.slice(html.indexOf('id="site-menu"'), html.indexOf("</dialog>", html.indexOf('id="site-menu"')));
     for (const menu of [panel, sheet]) {
       const items = [...menu.matchAll(/<a class="menu-item" href="([^"]+)"( aria-current="page")?><svg class="menu-icon"[\s\S]*?<span class="menu-name">([^<]+)<\/span><span class="menu-summary">([^<]+)<\/span>/g)];
-      assert.deepEqual(items.map(([, href]) => href), pages.map(([, { path }]) => `/${path}`));
-      assert.deepEqual(items.map(([, , here]) => Boolean(here)), pages.map(([key]) => key === current));
+      assert.deepEqual(items.map(([, href]) => href), listed.map(([, { path }]) => `/${path}`));
+      assert.deepEqual(items.map(([, , here]) => Boolean(here)), listed.map(([key]) => key === current));
       for (const [, , , name, summary] of items) assert.ok(name.length > 3 && summary.length > 20, `${name}: ${summary}`);
     }
     const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => id);
@@ -323,5 +331,5 @@ test("the Features menu lists every feature page with its icon and summary, on e
       ["linux", "mac", "other android"]);
     assert.match(header, /data-for="linux" href="[^"]+" aria-label="Install on Linux">Install</);
   }
-  for (const [, page] of pages) assert.ok(GROUPS.includes(page.group), `${page.name} is in no menu group`);
+  for (const [, feature] of listed) assert.ok(GROUPS.includes(feature.group), `${feature.name} is in no menu group`);
 });

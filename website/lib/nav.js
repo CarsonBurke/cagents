@@ -2,7 +2,7 @@
 // about it. The header shows it as a panel under "Features"; the small-screen
 // menu lists the same pages.
 import { escapeHtml } from "./html.js";
-import { features, GROUPS } from "./features.js";
+import { features, GROUPS, HUB } from "./features.js";
 import { icon } from "./icons.js";
 
 function item(key, page, current) {
@@ -23,5 +23,6 @@ export function renderFeaturesMenu({ current, scope = "menu" } = {}) {
 }
 
 export function renderFooterFeatures() {
-  return Object.values(features).map((page) => `<li><a href="/${page.path}">${escapeHtml(page.name)}</a></li>`).join("");
+  const links = Object.values(features).map((page) => `<li><a href="/${page.path}">${escapeHtml(page.name)}</a></li>`);
+  return [...links, `<li><a href="/${HUB.path}">All features</a></li>`].join("");
 }

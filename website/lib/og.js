@@ -1,5 +1,5 @@
 // The link preview cards for feature pages: the page's name and summary
-// beside its first screenshot, in the site's dark theme, as one HTML document
+// beside its lead screenshot, in the site's dark theme, as one HTML document
 // with its fonts and images inlined. scripts/og-images.mjs draws each into
 // public/og/NAME.png and records a digest of the document it drew, so the
 // tests can tell when an image no longer matches its page.
@@ -67,7 +67,7 @@ export function previewCard(root, key) {
   const fonts = ["regular", "semibold", "bold"].map((weight, index) =>
     `@font-face { font-family: "Open Sans"; font-weight: ${[400, 600, 700][index]}; src: url(${dataUrl(root, `public/fonts/open-sans-${weight}.woff2`, "font/woff2")}); }`);
   const brand = dataUrl(root, "public/icon.svg", "image/svg+xml");
-  const screenshot = dataUrl(root, `src/screens/${feature.screenshots[0]}-dark.webp`, "image/webp");
+  const screenshot = dataUrl(root, `src/screens/${feature.screenshot}-dark.webp`, "image/webp");
   const html = cardHtml({ ...feature, screenshot, fonts, brand });
   return { html, digest: createHash("sha256").update(html).digest("hex") };
 }

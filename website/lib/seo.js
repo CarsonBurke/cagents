@@ -80,20 +80,52 @@ function webPage({ path, title, description, image }, extra) {
   };
 }
 
-// A feature page: its metadata, and structured data naming it a page of the
-// site about cagents, one step below the home page.
-export function featureMetadata(page) {
-  const url = new URL(page.path, SITE).href;
-  const breadcrumb = {
+function breadcrumbs(url, trail) {
+  return {
     "@type": "BreadcrumbList",
     "@id": `${url}#breadcrumb`,
-    itemListElement: [
-      { "@type": "ListItem", position: 1, name: "cagents", item: SITE },
-      { "@type": "ListItem", position: 2, name: page.name, item: url },
-    ],
+    itemListElement: trail.map(([name, item], index) => ({ "@type": "ListItem", position: index + 1, name, item })),
   };
+}
+
+function faqPage(url, questions) {
+  return {
+    "@type": "FAQPage",
+    "@id": `${url}#faq`,
+    isPartOf: { "@id": `${url}#webpage` },
+    mainEntity: questions.map(([question, answer]) => ({
+      "@type": "Question",
+      name: question,
+      acceptedAnswer: { "@type": "Answer", text: answer },
+    })),
+  };
+}
+
+// A feature page: its metadata, and structured data naming it a page of the
+// site about cagents, below the features page, with the questions it answers.
+export function featureMetadata(page, hub) {
+  const url = new URL(page.path, SITE).href;
+  const trail = breadcrumbs(url, [["cagents", SITE], [hub.name, new URL(hub.path, SITE).href], [page.name, url]]);
+  const graph = [website, webPage(page, { breadcrumb: { "@id": trail["@id"] } }), trail];
+  if (page.questions?.length) graph.push(faqPage(url, page.questions));
   return `${pageMetadata(page)}
-    ${jsonLd([website, webPage(page, { breadcrumb: { "@id": breadcrumb["@id"] } }), breadcrumb])}`;
+    ${jsonLd(graph)}`;
+}
+
+// The features page lists every feature page, by name and address.
+export function hubMetadata(page, parts) {
+  const url = new URL(page.path, SITE).href;
+  const trail = breadcrumbs(url, [["cagents", SITE], [page.name, url]]);
+  const hub = webPage({ ...page, image: socialImage }, {
+    "@type": "CollectionPage",
+    breadcrumb: { "@id": trail["@id"] },
+    hasPart: parts.map(({ name, path }) => {
+      const part = new URL(path, SITE).href;
+      return { "@type": "WebPage", "@id": `${part}#webpage`, url: part, name };
+    }),
+  });
+  return `${pageMetadata(page)}
+    ${jsonLd([website, hub, trail])}`;
 }
 
 export function renderNotFoundSeo(html) {
