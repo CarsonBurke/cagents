@@ -3703,6 +3703,36 @@ class Sources(unittest.TestCase):
                 self.assertEqual(late.returncode, 255)
                 self.assertTrue((slot / "src/recorded.snap").exists())
 
+    def test_a_file_still_differing_after_it_was_sent_is_pruned_around_and_a_vanished_one_not_offered(self):
+        with FixtureDirectory() as scope:
+            top = Path(scope.name, "checkout")
+            self.write(top / "lib.rs", "edited while sent")
+            self.write(top / "gone.rs", "removed after listing")
+            scope.run(["git", "init", "-q"], cwd=top, check=True)
+            build = offload.Offload("host", offload.parse(["check"]), {})
+            calls = []
+            real_digests = offload.source_digests
+
+            def listed_then_removed(root, names, known):
+                (top / "gone.rs").unlink()
+                return real_digests(root, names, known)
+
+            def transfer(command, *, data=None, **_options):
+                kind = "rsync" if command[0] == "rsync" else json.loads(
+                    base64.b64decode(command[-1]))[1][0]
+                calls.append((kind, data))
+                stdout = b"needed\nlib.rs\0" if kind == "sources" else b""
+                return subprocess.CompletedProcess(command, 0, stdout, b"")
+
+            with patch.object(build, "transfer", side_effect=transfer), \
+                    patch.object(offload, "source_digests", side_effect=listed_then_removed):
+                _sent, _inputs, status = build.send_sources("/slot", str(top), str(top / "target"),
+                                                            "/slot/src/target", "ssh")
+            self.assertEqual(status, 0)
+            self.assertEqual([kind for kind, _ in calls], ["sources", "rsync", "sources", "prune"])
+            self.assertEqual(calls[1][1], b"lib.rs\0")
+            self.assertEqual(calls[3][1], b"lib.rs\0")
+
     def test_a_damaged_offer_changes_nothing(self):
         with FixtureDirectory() as scope:
             slot = Path(scope.name, "slot")
