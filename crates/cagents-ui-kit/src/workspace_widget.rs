@@ -222,7 +222,7 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::ToggleCheckouts,
-        label: "Show checkouts",
+        label: "Show or hide checkouts",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },

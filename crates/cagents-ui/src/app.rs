@@ -3914,7 +3914,7 @@ impl SettingsField {
             Self::ShortcutDictate => "Dictate",
             Self::ShortcutFilterAttention => "Show projects needing attention",
             Self::ShortcutOpenProject => "New project",
-            Self::ShortcutToggleCheckouts => "Show checkouts",
+            Self::ShortcutToggleCheckouts => "Show or hide checkouts",
             Self::ShortcutToggleInspector => "Toggle inspector",
             Self::ShortcutOpenSettings => "Open settings",
             Self::ShortcutOpenWorktrees => "Open worktrees",

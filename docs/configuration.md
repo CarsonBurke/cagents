@@ -124,7 +124,10 @@ chat_permissions = ["Ctrl+O"]
 new_channel = ["Ctrl+Shift+G"]
 clone_pane = ["Ctrl+Shift+D"]
 close_focused_column = ["Ctrl+W"]
-search_projects = ["Ctrl+F"]
+search_projects = ["Ctrl+Shift+F"]
+find_in_pane = ["Ctrl+F"]
+filter_attention = ["Alt+A"]
+open_project = ["Ctrl+Shift+O"]
 previous_column = ["Alt+Q", "Ctrl+PageUp"]
 next_column = ["Alt+R", "Ctrl+PageDown"]
 cycle_pane_width = ["Alt+W"]
@@ -206,7 +209,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `lsp_max_sessions` | integer | `8` | Global language-server limit (1–64); idle servers are evicted in least recently used order, active documents are preserved |
 | `language_servers` | array of tables | built-in list | See [Language servers](#language-servers). An empty list turns off language servers |
 | `shortcut_defaults_revision` | integer | `9` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
-| `preference_defaults_revision` | integer | `3` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
+| `preference_defaults_revision` | integer | `4` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
 | `notifications.enabled` | boolean | `true` | Enables desktop agent alerts |
 | `notifications.success` | boolean | `true` | Alerts for explicit successful turn completion |
@@ -234,15 +237,16 @@ modifiers, joined by `+`. Names are case-insensitive.
   with a letter or arrow, can be bound but then no longer reach a terminal.
   The defaults bind **Ctrl+W** to close the focused pane, **Alt+Q** and
   **Alt+R** to move to the previous and next pane, **Alt+W** to cycle pane
-  width, **Alt+I** to toggle the inspector, and **Ctrl+T** to create a native
-  thread tab.
-- The `search_projects` chords reach terminal programs, except **Ctrl+F**,
-  which opens terminal scrollback find. The same key finds in the focused
-  editor or chat transcript, and otherwise searches projects.
+  width, **Alt+I** to toggle the inspector, **Alt+A** to show only projects
+  needing attention, and **Ctrl+T** to create a native thread tab.
+- `find_in_pane` (**Ctrl+F**) finds in the focused editor, chat transcript or
+  terminal scrollback. `search_projects` (**Ctrl+Shift+F**) searches projects.
   File and hunk navigation also works in local diff panes. Viewed-file commands
   act only in a pull request pane. The chords reach terminals outside that scope.
 - `chat_account`, `chat_model`, and `chat_permissions` apply only to the
-  focused native chat. Account selection is available before the conversation
+  focused native chat. `chat_account`'s **Ctrl+A** opens the account picker
+  unless a focused text field takes it as Select All. An empty composer
+  passes it on. A terminal keeps it as beginning of line. Account selection is available before the conversation
   starts. Up/Down or Tab/Shift+Tab choose an account or permission mode, and
   Enter confirms it. The model picker accepts a search followed by Enter.
 - `new_terminal`, `close_focused_column`, `search_projects`,

@@ -464,8 +464,9 @@ impl KeyboardShortcuts {
                 dictate: chords(&["Ctrl+Shift+Space"]),
                 // `Alt` letters are the workspace's own, as for the inspector.
                 filter_attention: chords(&["Alt+A"]),
-                // Beside `Ctrl+O` for the chat's permissions, as a terminal
-                // keeps `Ctrl+Shift` for its own commands.
+                // `Ctrl+O` is the chat's permissions and a shell's own, so
+                // opening a project takes the `Ctrl+Shift` form the other
+                // workspace commands use.
                 open_project: chords(&["Ctrl+Shift+O"]),
                 toggle_checkouts: Vec::new(),
             },
