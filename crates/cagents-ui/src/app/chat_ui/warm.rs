@@ -338,12 +338,9 @@ mod tests {
     fn a_warm_chat_that_reads_while_hidden_goes_cold_instead_of_preparing() {
         let (mut runtime, handle) = shown(items());
         // A local follow-up keeps the client reading while the chat is hidden.
-        runtime.followups.push(Followup {
-            id: 0,
-            text: "Then this".into(),
-            preview: "Then this".into(),
-            attachments: Vec::new(),
-        });
+        runtime
+            .followups
+            .push(Followup::new(0, "Then this".into(), Vec::new(), None));
         runtime.set_visible(false).unwrap();
         assert!(runtime.warm_stamp().is_some());
         runtime.refresh();

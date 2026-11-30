@@ -8339,12 +8339,12 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         crate::settings::EditorSyntaxTheme::default(),
     );
     assert!(runtime.queue_view().is_none());
-    runtime.followups.push(super::super::Followup {
-        id: 0,
-        text: "Local follow-up".into(),
-        preview: "Local follow-up".into(),
-        attachments: Vec::new(),
-    });
+    runtime.followups.push(super::super::Followup::new(
+        0,
+        "Local follow-up".into(),
+        Vec::new(),
+        None,
+    ));
     assert!(runtime.queue_view().is_some());
     runtime.selected_subagent = Some("child".into());
     let snapshot = Arc::make_mut(&mut runtime.snapshot);

@@ -574,6 +574,39 @@ pub struct UpdateHeldPrompt {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::chat::Attachment>,
+    /// Where the conversation stood when it was held, which a window that
+    /// may have sent it before closing reads it after. Kept as recorded:
+    /// a later window cannot know whether an earlier one sent it since.
+    /// Prompts saved before this was recorded, and those held while the
+    /// conversation's latest messages were out of view, have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<HeldPromptAnchor>,
+}
+
+/// Where a conversation stood when a prompt was held for an update: the
+/// reader's last message in it then, with the conversation it belongs to.
+/// A copy of the prompt the conversation shows after that message, or its
+/// provider holds, is the prompt already sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldPromptAnchor {
+    #[serde(flatten)]
+    conversation: ProviderConversation,
+    /// The transcript item id of the reader's last message, or none where
+    /// the conversation had none and its beginning was in view.
+    pub last_user: Option<String>,
+}
+
+impl HeldPromptAnchor {
+    pub fn new(session: &crate::chat::Session, last_user: Option<String>) -> Option<Self> {
+        Some(Self {
+            conversation: ProviderConversation::of(session)?,
+            last_user,
+        })
+    }
+
+    pub fn matches_session(&self, session: &crate::chat::Session) -> bool {
+        self.conversation.matches_session(session)
+    }
 }
 
 /// A chat provider's queue as last saved, with the daemon that held it.
@@ -1778,34 +1811,67 @@ impl ChatDraftModel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatDraftDelivery {
     pub anchor: String,
-    provider: crate::agent::Provider,
-    provider_session: String,
-    working_directory: PathBuf,
-    provider_home: Option<PathBuf>,
+    #[serde(flatten)]
+    conversation: ProviderConversation,
     draft_hash: [u8; 32],
 }
 
 impl ChatDraftDelivery {
     pub fn new(session: &crate::chat::Session, anchor: String, draft: &str) -> Option<Self> {
-        let launch = &session.launch;
         Some(Self {
             anchor,
-            provider: launch.provider,
-            provider_session: launch.session_id.clone()?,
-            working_directory: launch.recipe.working_directory.clone(),
-            provider_home: Self::provider_home(launch),
+            conversation: ProviderConversation::of(session)?,
             draft_hash: Self::draft_hash(draft),
         })
     }
 
     pub fn matches_session(&self, session: &crate::chat::Session) -> bool {
-        self.matches_conversation_id(session)
-            && self.matches_home(Self::provider_home(&session.launch).as_deref())
+        self.conversation.matches_session(session)
     }
 
     /// Keep the current spelling once an equivalent provider home is proved.
     /// Subsequent transcript updates can use the path equality fast path.
     pub fn rebind_session(&mut self, session: &crate::chat::Session) -> bool {
+        self.conversation.rebind_session(session)
+    }
+
+    pub fn matches_draft(&self, text: &str) -> bool {
+        Self::draft_hash(text) == self.draft_hash
+    }
+
+    fn draft_hash(text: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(text.as_bytes()).into()
+    }
+}
+
+/// A provider conversation, as its own identity and where its provider
+/// keeps it, which outlive the session that showed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ProviderConversation {
+    provider: crate::agent::Provider,
+    provider_session: String,
+    working_directory: PathBuf,
+    provider_home: Option<PathBuf>,
+}
+
+impl ProviderConversation {
+    fn of(session: &crate::chat::Session) -> Option<Self> {
+        let launch = &session.launch;
+        Some(Self {
+            provider: launch.provider,
+            provider_session: launch.session_id.clone()?,
+            working_directory: launch.recipe.working_directory.clone(),
+            provider_home: Self::provider_home(launch),
+        })
+    }
+
+    fn matches_session(&self, session: &crate::chat::Session) -> bool {
+        self.matches_conversation_id(session)
+            && self.matches_home(Self::provider_home(&session.launch).as_deref())
+    }
+
+    fn rebind_session(&mut self, session: &crate::chat::Session) -> bool {
         if !self.matches_conversation_id(session) {
             return false;
         }
@@ -1834,15 +1900,6 @@ impl ChatDraftDelivery {
                     .zip(current.canonicalize().ok())
                     .is_some_and(|(saved, current)| saved == current)
             })
-    }
-
-    pub fn matches_draft(&self, text: &str) -> bool {
-        Self::draft_hash(text) == self.draft_hash
-    }
-
-    fn draft_hash(text: &str) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-        Sha256::digest(text.as_bytes()).into()
     }
 
     fn provider_home(launch: &crate::chat::Launch) -> Option<PathBuf> {
@@ -2033,6 +2090,72 @@ mod durable_save_workload;
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    fn claude_session(session_id: &str) -> crate::chat::Session {
+        crate::chat::Session {
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            id: TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: LaunchRecipe {
+                    unset_environment: Default::default(),
+                    program: "/usr/bin/claude".into(),
+                    arguments: Vec::new(),
+                    working_directory: PathBuf::from("/repo"),
+                    environment: Default::default(),
+                },
+                session_id: Some(session_id.into()),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+        }
+    }
+
+    /// A draft delivery keeps the shape it was saved in, and a prompt an
+    /// update held, saved before anything said where it was held, loads
+    /// with nothing to say so.
+    #[test]
+    fn saved_chat_deliveries_and_held_prompts_keep_their_shape() {
+        let session = claude_session("thread");
+        let delivery = ChatDraftDelivery::new(&session, "u-1".into(), "draft").unwrap();
+        let saved = serde_json::to_value(&delivery).unwrap();
+        let mut keys: Vec<_> = saved.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "anchor",
+                "draft_hash",
+                "provider",
+                "provider_home",
+                "provider_session",
+                "working_directory"
+            ]
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatDraftDelivery>(saved).unwrap(),
+            delivery
+        );
+
+        let earlier: UpdateHeldPrompt =
+            serde_json::from_value(serde_json::json!({ "text": "held" })).unwrap();
+        assert_eq!(earlier.anchor, None);
+        let held = UpdateHeldPrompt {
+            text: "held".into(),
+            attachments: Vec::new(),
+            anchor: HeldPromptAnchor::new(&session, Some("u-1".into())),
+        };
+        let saved = serde_json::to_value(&held).unwrap();
+        assert_eq!(saved["anchor"]["last_user"], "u-1");
+        assert_eq!(saved["anchor"]["provider_session"], "thread");
+        let loaded: UpdateHeldPrompt = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded, held);
+        let anchor = loaded.anchor.unwrap();
+        assert!(anchor.matches_session(&session));
+        assert!(!anchor.matches_session(&claude_session("another")));
+    }
 
     #[test]
     fn launch_recipe_debug_names_environment_without_values() {

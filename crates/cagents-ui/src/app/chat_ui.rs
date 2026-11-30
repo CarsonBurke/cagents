@@ -146,6 +146,7 @@ mod text_copy;
 mod thumbnails;
 mod tool_text;
 mod turn;
+mod update_held;
 mod update_recovery;
 mod view;
 mod warm;
@@ -3633,6 +3634,60 @@ struct Followup {
     text: String,
     preview: String,
     attachments: Vec<Attachment>,
+    /// Where the conversation stood when it was written, or, for one an
+    /// earlier window saved, where it stood when that window held it.
+    anchor: Option<crate::model::HeldPromptAnchor>,
+    /// For a prompt an earlier window saved for an update, whether this
+    /// window has looked for it in the conversation.
+    restored: Option<update_held::Restored>,
+}
+
+impl Followup {
+    fn new(
+        id: u64,
+        text: String,
+        attachments: Vec<Attachment>,
+        anchor: Option<crate::model::HeldPromptAnchor>,
+    ) -> Self {
+        Self {
+            id,
+            preview: prompt::queue_preview(&text),
+            text,
+            attachments,
+            anchor,
+            restored: None,
+        }
+    }
+}
+
+/// Held follow-ups as the one prompt they are sent as: their text in order,
+/// and each file once.
+fn combine_followups<'a>(
+    followups: impl Iterator<Item = &'a Followup>,
+) -> (String, Vec<Attachment>) {
+    let mut text = String::new();
+    let mut attachments: Vec<Attachment> = Vec::new();
+    for followup in followups {
+        if !followup.text.trim().is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(followup.text.trim_end());
+        }
+        for attachment in &followup.attachments {
+            if !attachments
+                .iter()
+                .any(|old| match (&old.reference, &attachment.reference) {
+                    (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
+                    (None, None) => old.path == attachment.path,
+                    _ => false,
+                })
+            {
+                attachments.push(attachment.clone());
+            }
+        }
+    }
+    (text, attachments)
 }
 
 struct HeldUpdateResume {
@@ -3960,6 +4015,9 @@ pub(super) struct Runtime {
     /// Whether a confirmed update holds this conversation's new turns, as
     /// the update's latest state said, so its queue says why it waits.
     pub(super) update_holds: bool,
+    /// How long restored prompts have waited for the conversation's latest
+    /// messages, to tell whether it already has them.
+    restored_wait: Option<update_held::RestoredWait>,
     resume_guards: Vec<ResumeGuard>,
     /// The place of the next thing the reader writes: a held follow-up's ID,
     /// or a message's, so that what comes back to the composer from both
@@ -5538,12 +5596,9 @@ impl Runtime {
     fn hold_followup(&mut self, text: String) -> u64 {
         let id = self.next_written;
         self.next_written += 1;
-        self.followups.push(Followup {
-            id,
-            preview: prompt::queue_preview(&text),
-            text,
-            attachments: Vec::new(),
-        });
+        let anchor = self.held_prompt_anchor();
+        self.followups
+            .push(Followup::new(id, text, Vec::new(), anchor));
         let _ = self.present();
         id
     }
@@ -5607,29 +5662,7 @@ impl Runtime {
     /// The held follow-ups as the one prompt they are sent as: their text in
     /// order, and each file once.
     fn combined_followups(&self) -> (String, Vec<Attachment>) {
-        let mut text = String::new();
-        let mut attachments: Vec<Attachment> = Vec::new();
-        for followup in &self.followups {
-            if !followup.text.trim().is_empty() {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(followup.text.trim_end());
-            }
-            for attachment in &followup.attachments {
-                if !attachments
-                    .iter()
-                    .any(|old| match (&old.reference, &attachment.reference) {
-                        (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
-                        (None, None) => old.path == attachment.path,
-                        _ => false,
-                    })
-                {
-                    attachments.push(attachment.clone());
-                }
-            }
-        }
-        (text, attachments)
+        combine_followups(self.followups.iter())
     }
 
     /// Whether a command is carrying held follow-ups to the provider.
@@ -5984,48 +6017,23 @@ impl Runtime {
         self.unsent_with_held(self.queued.as_ref())
     }
 
-    /// [`Self::persistent_draft`] without the held follow-ups, which an
-    /// update holds and saves to send on their own.
-    fn persistent_draft_without_followups(&self) -> (String, Vec<Attachment>) {
-        self.unsent_with(self.queued.as_ref(), false)
-    }
-
-    /// The held follow-ups, in the order they were written.
-    fn update_held_prompts(&self) -> Vec<crate::model::UpdateHeldPrompt> {
-        self.followups
-            .iter()
-            .map(|followup| crate::model::UpdateHeldPrompt {
-                text: followup.text.clone(),
-                attachments: followup.attachments.clone(),
-            })
-            .collect()
-    }
-
-    /// Queues prompts an update held before this conversation reopened.
-    fn hold_update_prompts(&mut self, held: Vec<crate::model::UpdateHeldPrompt>) {
-        for prompt in held {
-            let id = self.next_written;
-            self.next_written += 1;
-            self.followups.push(Followup {
-                id,
-                preview: prompt::queue_preview(&prompt.text),
-                text: prompt.text,
-                attachments: prompt.attachments,
-            });
-        }
-        let _ = self.present();
-    }
-
     /// The composer's text and attachments, after `queued`, the messages on
     /// their way the provider has not taken yet, and the held follow-ups,
     /// each part on its own line, every attachment once.
     fn unsent_with_held(&self, queued: Option<&Queued>) -> (String, Vec<Attachment>) {
-        self.unsent_with(queued, true)
+        self.unsent_with(queued, |_| true)
     }
 
-    fn unsent_with(&self, queued: Option<&Queued>, followups: bool) -> (String, Vec<Attachment>) {
+    /// [`Self::unsent_with_held`], with only the held follow-ups `kept`.
+    fn unsent_with(
+        &self,
+        queued: Option<&Queued>,
+        kept: impl Fn(&Followup) -> bool,
+    ) -> (String, Vec<Attachment>) {
         let followups =
-            (followups && !self.followups.is_empty()).then(|| self.combined_followups());
+            self.followups.iter().any(&kept).then(|| {
+                combine_followups(self.followups.iter().filter(|followup| kept(followup)))
+            });
         let held = queued
             .map(|queued| &queued.prompt)
             .into_iter()
@@ -6177,6 +6185,7 @@ impl Runtime {
             queued: None,
             followups: Vec::new(),
             update_holds: false,
+            restored_wait: None,
             resume_guards: Vec::new(),
             next_written: 0,
             recalling: Vec::new(),
@@ -11638,17 +11647,14 @@ impl Cagents {
                 chat_draft_models.remove(card);
             }
             // Prompts a confirmed update holds are saved to send on their
-            // own once the conversation reopens, not folded into its draft.
-            let (draft, attachments) =
-                if !runtime.followups.is_empty() && self.update_holds_turns(runtime.session.id) {
-                    chat_update_held
-                        .entry(*card)
-                        .or_default()
-                        .extend(runtime.update_held_prompts());
-                    runtime.persistent_draft_without_followups()
-                } else {
-                    runtime.persistent_draft()
-                };
+            // own once the conversation reopens, not folded into its draft,
+            // as are those an earlier window saved, until they are sent.
+            let holds = self.update_holds_turns(runtime.session.id);
+            let held = runtime.update_held_prompts(holds);
+            if !held.is_empty() {
+                chat_update_held.entry(*card).or_default().extend(held);
+            }
+            let (draft, attachments) = runtime.persistent_draft_without_update_held(holds);
             if let Some(delivery) = runtime.pending_draft_delivery(&draft, &attachments) {
                 chat_draft_deliveries.insert(*card, delivery.clone());
             } else {
@@ -14856,6 +14862,23 @@ impl Cagents {
             return Task::none();
         }
         let latest = handle.snapshot();
+        if latest.ready
+            && !latest.busy
+            && !latest.exited
+            && runtime.commands.outgoing().next().is_none()
+        {
+            match runtime.settle_restored_prompts(target, &latest) {
+                update_held::Settled::Unchanged => {}
+                update_held::Settled::Waiting(task) => return task,
+                update_held::Settled::Dropped => {
+                    self.persist();
+                    return self.dispatch_queued(target);
+                }
+            }
+        }
+        let Some(runtime) = self.chat_card_runtime_mut(target) else {
+            return Task::none();
+        };
         // Held follow-ups wait until a message just sent has shown, which
         // is when the turn it starts can be seen.
         if latest.ready
@@ -16243,11 +16266,13 @@ impl Cagents {
                 }
             }
             Action::DispatchQueued(target) => {
-                if let Some(queued) = self
-                    .chat_runtime_mut(target)
-                    .and_then(|runtime| runtime.queued.as_mut())
-                {
-                    queued.rechecking = false;
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    if let Some(queued) = runtime.queued.as_mut() {
+                        queued.rechecking = false;
+                    }
+                    if let Some(wait) = runtime.restored_wait.as_mut() {
+                        wait.rechecking = false;
+                    }
                 }
                 return self.dispatch_queued(target);
             }
@@ -16970,6 +16995,13 @@ impl Cagents {
                             // Whatever was typed before this card last left the
                             // chat surface comes back with it.
                             self.restore_saved_draft(target.card, &mut runtime);
+                            // Prompts an update held were written before
+                            // anything this window can send here, so they
+                            // are queued before anything can be.
+                            if let Some(prompts) = self.chat_ui.held_for_update.remove(&target.card)
+                            {
+                                runtime.hold_update_prompts(prompts);
+                            }
                             runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
                             runtime.show(visible);
                             if let Some(CardRuntime::Terminal(terminal)) = self
@@ -18504,13 +18536,10 @@ impl Cagents {
                     let text = runtime.composer.text().trim_end().to_owned();
                     let attachments = runtime.take_attachments();
                     runtime.finish_history_walk_after_send(&attachments);
-                    let followup = Followup {
-                        id,
-                        preview: prompt::queue_preview(&text),
-                        text,
-                        attachments,
-                    };
-                    runtime.followups.push(followup);
+                    let anchor = runtime.held_prompt_anchor();
+                    runtime
+                        .followups
+                        .push(Followup::new(id, text, attachments, anchor));
                     runtime.error = None;
                     let _ = runtime.present();
                     let busy = runtime.turn_under_way();
