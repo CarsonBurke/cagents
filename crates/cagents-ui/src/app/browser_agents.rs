@@ -374,7 +374,7 @@ pub(super) fn indicator(name: &str, control: BrowserControl, pages: AgentPages) 
         BrowserControl::Agent => Indicator {
             chip,
             tip: format!(
-                "{name} opened this page and controls it. Press in the page or choose Take over to use it yourself."
+                "{name} opened this page and controls it. It runs signed out, apart from your sign-ins. Use the page or choose Take over to use it yourself."
             ),
             action: Some(HandOver {
                 label: "Take over",
@@ -385,7 +385,7 @@ pub(super) fn indicator(name: &str, control: BrowserControl, pages: AgentPages) 
         BrowserControl::Person => Indicator {
             chip,
             tip: format!(
-                "{name} opened this page, and you took it over. {name} can't use it until you return it."
+                "{name} opened this page, and you took it over. It still runs apart from your sign-ins, and {name} can use anything you sign into here once you return it."
             ),
             action: Some(HandOver {
                 label: "Return",
@@ -971,6 +971,21 @@ impl Cagents {
         }))
     }
 
+    /// Runs `task`, a toolbar action on agent pane `card` (going back or
+    /// forward, reloading, stopping or opening an address), taking the page
+    /// over first while the agent controls it, as a press in the page would.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn browser_toolbar_action(
+        &self,
+        card: CardId,
+        task: Task<Message>,
+    ) -> Task<Message> {
+        match self.browser_take_over_on_input(card) {
+            Some(take_over) => cosmic::task::message(take_over).chain(task),
+            None => task,
+        }
+    }
+
     /// Asks the daemon to open a popup from agent pane `opener` as another
     /// of its agent's panes; one it refuses is blocked, never opened in the
     /// person's profile. A page that runs in an agent's profile whose agent
@@ -1123,17 +1138,12 @@ impl Cagents {
     /// place of any notice it showed. The same notice again only shows
     /// longer, so a page that repeats what was refused adds nothing.
     #[cfg(feature = "integrated-browser")]
-    pub(super) fn show_notice(
-        &mut self,
-        browser: BrowserId,
-        text: String,
-    ) -> Task<Message> {
+    pub(super) fn show_notice(&mut self, browser: BrowserId, text: String) -> Task<Message> {
         self.browser_agents.last_notice += 1;
         let number = self.browser_agents.last_notice;
-        self.browser_agents.notices.insert(
-            browser,
-            Notice { text, number },
-        );
+        self.browser_agents
+            .notices
+            .insert(browser, Notice { text, number });
         cosmic::task::future(async move {
             tokio::time::sleep(NOTICE).await;
             Message::BrowserAgent(Action::NoticeExpired { browser, number })
@@ -1164,10 +1174,15 @@ impl Cagents {
                 agent.control != BrowserControl::Ended && Some(agent.lineage) == lineage
             })
             .count();
-        if own >= MAX_BROWSERS_PER_LINEAGE {
-            "Blocked a popup: this agent has as many pages open as it may".into()
-        } else {
-            "Blocked a popup: agents have as many pages open as they may".into()
+        match agent {
+            Some(agent) if own >= MAX_BROWSERS_PER_LINEAGE => format!(
+                "Blocked a popup: {} already has {MAX_BROWSERS_PER_LINEAGE} pages open. Close one to open more.",
+                agent.name
+            ),
+            _ => format!(
+                "Blocked a popup: agents already have {} pages open. Close one to open more.",
+                crate::browser_agent::MAX_AGENT_BROWSERS
+            ),
         }
     }
 
@@ -1228,7 +1243,7 @@ impl Cagents {
         Some(
             widget::container(design::caption(notice.text.as_str()))
                 .padding([space::XXS, space::S])
-            .into(),
+                .into(),
         )
     }
 
@@ -1319,7 +1334,7 @@ impl Cagents {
                     })
                     .into(),
                     widget::text(
-                        "This page opens once the daemon says whether you or an agent opened it, so an agent's page never opens with your sign-ins. To use the pane now, open it blank, with its address ready to go to.",
+                        "This page opens once the daemon says whether you or an agent opened it, so an agent's page never opens with your sign-ins. Open blank opens the pane empty with its address filled in, so you can load it yourself.",
                     )
                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                     .width(Length::Fill)

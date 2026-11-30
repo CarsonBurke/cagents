@@ -449,13 +449,19 @@ fn a_blocked_popup_says_when_its_agent_is_at_its_limit() {
     );
     assert_eq!(
         app.blocked_popup_notice(browser, &limit),
-        "Blocked a popup: this agent has as many pages open as it may"
+        format!(
+            "Blocked a popup: {} already has {MAX_BROWSERS_PER_LINEAGE} pages open. Close one to open more.",
+            app.workspace_model.browser_agents[0].name
+        )
     );
     // Below its own limit, the limit it met is every agent's together.
     app.workspace_model.browser_agents.truncate(1);
     assert_eq!(
         app.blocked_popup_notice(browser, &limit),
-        "Blocked a popup: agents have as many pages open as they may"
+        format!(
+            "Blocked a popup: agents already have {} pages open. Close one to open more.",
+            crate::browser_agent::MAX_AGENT_BROWSERS
+        )
     );
     // Another refusal isn't put down to a limit, however many are open.
     app.workspace_model.browser_agents.truncate(1);

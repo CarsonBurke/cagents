@@ -20665,28 +20665,38 @@ impl Cagents {
             ),
             #[cfg(feature = "integrated-browser")]
             Message::BrowserBack(card) => {
-                browser_command(&self.cards, card, |handle| handle.back(), &mut self.status)
+                let task =
+                    browser_command(&self.cards, card, |handle| handle.back(), &mut self.status);
+                self.browser_toolbar_action(card, task)
             }
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserForward(card) => browser_command(
-                &self.cards,
-                card,
-                |handle| handle.forward(),
-                &mut self.status,
-            ),
+            Message::BrowserForward(card) => {
+                let task = browser_command(
+                    &self.cards,
+                    card,
+                    |handle| handle.forward(),
+                    &mut self.status,
+                );
+                self.browser_toolbar_action(card, task)
+            }
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserReload(card) => browser_command(
-                &self.cards,
-                card,
-                |handle| handle.reload(),
-                &mut self.status,
-            ),
+            Message::BrowserReload(card) => {
+                let task = browser_command(
+                    &self.cards,
+                    card,
+                    |handle| handle.reload(),
+                    &mut self.status,
+                );
+                self.browser_toolbar_action(card, task)
+            }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserStop(card) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
                     browser.load_state = None;
                 }
-                browser_command(&self.cards, card, |handle| handle.stop(), &mut self.status)
+                let task =
+                    browser_command(&self.cards, card, |handle| handle.stop(), &mut self.status);
+                self.browser_toolbar_action(card, task)
             }
             #[cfg(feature = "integrated-browser")]
             Message::FocusBrowserAddress(card) => {
@@ -20752,6 +20762,7 @@ impl Cagents {
                             |handle| handle.navigate(url),
                             &mut self.status,
                         );
+                        let navigate = self.browser_toolbar_action(card, navigate);
                         // The page takes the keyboard once its address is
                         // opened, as in other browsers, so Space or Page
                         // Down scrolls it rather than editing the address.
