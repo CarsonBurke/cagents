@@ -19,6 +19,7 @@ mod input;
 mod surface;
 
 use std::{
+    collections::HashMap,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
@@ -170,6 +171,9 @@ struct Card {
     /// The pane the host has a browser for, if any. Each browser the card
     /// opens gets a new one, so events for one it closed are ignored.
     pane: Option<PaneId>,
+    /// The pane each paste and file dialog the UI hasn't answered came
+    /// from. An answer reaches only that pane, while the card still has it.
+    requests: HashMap<u64, PaneId>,
     surface: Option<surface::PaneSurface>,
     /// Dropped with the card, after its surface: see `BrowserHandle::shutdown`.
     _teardown: Sender<()>,
@@ -282,6 +286,7 @@ impl Client {
             placement: SurfacePlacement::unclipped(restore.viewport, restore.scale_factor),
             restore,
             pane: None,
+            requests: HashMap::new(),
             surface: None,
             _teardown: teardown,
             closed: false,
@@ -333,6 +338,8 @@ impl Client {
             fds,
         );
         card.pane = Some(pane);
+        // Requests from a browser the card had before can't be answered.
+        card.requests.clear();
         card.surface = Some(surface);
         let _ = card.lifecycle.resources_created(card.visible);
         card.events.semantic(BrowserEvent::Ready {
@@ -455,11 +462,20 @@ impl Client {
         }
     }
 
+    /// The pane awaiting the answer to request `id`, if the card still
+    /// shows it.
+    fn answering(&mut self, index: usize, id: u64) -> Option<PaneId> {
+        let card = &mut self.cards[index];
+        let pane = card.requests.remove(&id)?;
+        (card.pane == Some(pane)).then_some(pane)
+    }
+
     /// Answers a page's paste, with the text in a memfd when it is long.
     fn paste(&mut self, index: usize, id: u64, text: Option<String>) {
-        let (Some(pane), Some(host)) = (self.cards[index].pane, &mut self.host) else {
+        let Some(pane) = self.answering(index, id) else {
             return;
         };
+        let Some(host) = &mut self.host else { return };
         let (text, fds) = match text {
             Some(text) if text.len() > wire::MAX_CLIPBOARD_TEXT => {
                 tracing::warn!(
@@ -483,9 +499,10 @@ impl Client {
     /// Answers a page's file dialog, with the paths in a memfd when they
     /// are many. Paths that aren't UTF-8 can't reach CEF and are left out.
     fn files_chosen(&mut self, index: usize, id: u64, paths: Option<Vec<PathBuf>>) {
-        let (Some(pane), Some(host)) = (self.cards[index].pane, &mut self.host) else {
+        let Some(pane) = self.answering(index, id) else {
             return;
         };
+        let Some(host) = &mut self.host else { return };
         let paths: Option<Vec<String>> = paths.map(|paths| {
             paths
                 .into_iter()
@@ -855,7 +872,8 @@ impl Client {
                         text,
                     }));
             }
-            Event::ClipboardRead { id, .. } => {
+            Event::ClipboardRead { pane, id } => {
+                card.requests.insert(id, pane);
                 if !card
                     .events
                     .semantic(BrowserEvent::Delegate(DelegateRequest::ClipboardRead {
@@ -866,12 +884,13 @@ impl Client {
                 }
             }
             Event::FileDialog {
+                pane,
                 id,
                 mode,
                 default_path,
                 accept,
-                ..
             } => {
+                card.requests.insert(id, pane);
                 let mode = match mode {
                     wire::FileDialogMode::Open => FilePickerMode::Open,
                     wire::FileDialogMode::OpenMultiple => FilePickerMode::OpenMultiple,

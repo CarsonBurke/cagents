@@ -62,7 +62,29 @@ struct Pane {
     pastes: HashMap<u64, PendingPaste>,
     /// File dialogs waiting for the person's choice, by request.
     dialogs: HashMap<u64, FileDialogCallback>,
+    /// Keys typed since a paste began, which wait for its text.
+    held: Option<Held>,
+    /// The text field each frame reports focused, by frame identifier.
+    fields: HashMap<String, Field>,
+    /// The frame whose field has the page's focus.
+    field_frame: Option<String>,
 }
+
+/// Keys held while a paste finishes: the paste's text arrives from the
+/// system clipboard after a round trip, and keys typed meanwhile, such as
+/// Enter to send what was pasted, belong after it.
+struct Held {
+    keys: Vec<Request>,
+    /// The hold's last extension: a release posted for an earlier one is
+    /// stale.
+    generation: u64,
+}
+
+/// How long keys wait for the page to start pasting after the paste key,
+/// and then for the paste to finish. A page that cancels the key starts
+/// no paste, and its keys wait only the first.
+const PASTE_START_WAIT_MS: i64 = 250;
+const PASTE_FINISH_WAIT_MS: i64 = 1000;
 
 /// A paste a frame started, which its renderer finishes with the text.
 struct PendingPaste {
@@ -244,6 +266,9 @@ pub fn handle(request: Option<Request>) {
         quit();
         return;
     };
+    let Some(request) = hold_during_paste(request) else {
+        return;
+    };
     // An input method empties its preedit just before it commits; anything
     // else after the empty preedit ends the composition without text.
     match &request {
@@ -405,10 +430,89 @@ pub fn handle(request: Option<Request>) {
             if let Some(text) = translated.commit {
                 browser.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&NO_RANGE), 0);
             }
+            if pressed && pastes(&key, &code, modifiers) {
+                hold(pane, PASTE_START_WAIT_MS, false);
+            }
         }
         Request::Ime { pane, ime } => input_method(pane, ime),
         Request::Paste { pane, id, text } => paste(pane, id, text),
         Request::FilesChosen { pane, id, paths } => files_chosen(pane, id, paths),
+    }
+}
+
+/// Whether a key is one Chromium pastes with on Linux: Ctrl+V, with Shift
+/// for plain text, by its place on the keyboard as Chromium's key code
+/// has it, or Shift+Insert.
+fn pastes(key: &str, code: &str, modifiers: wire::Modifiers) -> bool {
+    let wire::Modifiers {
+        shift,
+        control,
+        alt,
+        meta,
+        ..
+    } = modifiers;
+    !alt && !meta && ((control && code == "KeyV") || (shift && !control && key == "Insert"))
+}
+
+/// Keeps a key or input method request for a pane whose paste is under
+/// way, to run once it finishes.
+fn hold_during_paste(request: Request) -> Option<Request> {
+    let (Request::Key { pane, .. } | Request::Ime { pane, .. }) = &request else {
+        return Some(request);
+    };
+    let pane = *pane;
+    with_host(|host| {
+        match host
+            .panes
+            .get_mut(&pane)
+            .and_then(|state| state.held.as_mut())
+        {
+            Some(held) => {
+                held.keys.push(request);
+                None
+            }
+            None => Some(request),
+        }
+    })
+}
+
+/// Holds the pane's keys for up to `wait_ms` more. `extend` only lengthens
+/// a hold already begun.
+fn hold(pane: PaneId, wait_ms: i64, extend: bool) {
+    let generation = with_host(|host| {
+        let generation = next_request(host);
+        let state = host.panes.get_mut(&pane)?;
+        match &mut state.held {
+            Some(held) => held.generation = generation,
+            None if extend => return None,
+            None => {
+                state.held = Some(Held {
+                    keys: Vec::new(),
+                    generation,
+                });
+            }
+        }
+        Some(generation)
+    });
+    if let Some(generation) = generation {
+        let mut task = client::release_task(pane, generation);
+        post_delayed_task(ThreadId::UI, Some(&mut task), wait_ms);
+    }
+}
+
+/// Runs the keys held for a paste, now that it finished or the wait for it
+/// ran out. `generation` names the hold a timed release was posted for.
+pub fn release_held(pane: PaneId, generation: Option<u64>) {
+    let held = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        match (&state.held, generation) {
+            (Some(held), Some(generation)) if held.generation != generation => None,
+            _ => state.held.take(),
+        }
+    });
+    // A held key may begin another paste, which holds the rest again.
+    for request in held.map(|held| held.keys).unwrap_or_default() {
+        handle(Some(request));
     }
 }
 
@@ -658,6 +762,9 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
                 text_input: None,
                 pastes: HashMap::new(),
                 dialogs: HashMap::new(),
+                held: None,
+                fields: HashMap::new(),
+                field_frame: None,
             },
         );
         true
@@ -795,27 +902,58 @@ pub fn cursor_changed(pane: PaneId, cursor: wire::Cursor) {
     }
 }
 
-/// A text field took the page's focus, or none has it.
-pub fn focused_field(pane: PaneId, field: Option<Field>) {
+/// A frame's renderer says which text field it has focused, if any. Each
+/// renderer reports on its own, in no order with the others', so the host
+/// keeps each frame's report: the field that has the page's focus is the
+/// one a frame just focused, or after a frame's field lost focus, the one
+/// in the frame Chromium says is focused.
+pub fn focused_field(pane: PaneId, frame: String, field: Option<Field>) {
+    let focused_frame = field.is_none().then(|| {
+        browser(pane)
+            .and_then(|browser| browser.focused_frame())
+            .map(|frame| CefString::from(&frame.identifier()).to_string())
+    });
     with_host(|host| {
-        if let Some(state) = host.panes.get_mut(&pane) {
-            let scale = scale_of(state);
-            let dip = |value: i32| (value as f32 / scale).round() as i32;
-            state.input.field = field.map(|field| Field {
-                bounds: field.bounds.map(|bounds| Rect {
-                    x: dip(bounds.x),
-                    y: dip(bounds.y),
-                    width: dip(bounds.width),
-                    height: dip(bounds.height),
-                }),
-                ..field
-            });
-            if state.input.field.is_none() {
-                state.input.caret = None;
-                state.input.composing = false;
-                state.input.emptied = false;
+        let Some(state) = host.panes.get_mut(&pane) else {
+            return;
+        };
+        let scale = scale_of(state);
+        let dip = |value: i32| (value as f32 / scale).round() as i32;
+        let reported = field.is_some();
+        let (frame, field) = match field {
+            Some(field) => {
+                let field = Field {
+                    bounds: field.bounds.map(|bounds| Rect {
+                        x: dip(bounds.x),
+                        y: dip(bounds.y),
+                        width: dip(bounds.width),
+                        height: dip(bounds.height),
+                    }),
+                    ..field
+                };
+                state.fields.insert(frame.clone(), field.clone());
+                (Some(frame), Some(field))
             }
+            None => {
+                state.fields.remove(&frame);
+                let frame = focused_frame.flatten();
+                let field = frame
+                    .as_ref()
+                    .and_then(|frame| state.fields.get(frame))
+                    .cloned();
+                (frame.filter(|_| field.is_some()), field)
+            }
+        };
+        // Another field's caret and composition aren't this one's. A frame
+        // reporting a field focused a new one; one losing its field leaves
+        // the same one focused only when that is in another frame.
+        if reported || state.field_frame != frame {
+            state.input.caret = None;
+            state.input.composing = false;
+            state.input.emptied = false;
         }
+        state.field_frame = frame;
+        state.input.field = field;
     });
     report_text_input(pane);
 }
@@ -948,6 +1086,7 @@ pub fn paste_requested(pane: PaneId, frame: String, token: i32) {
         Some(id)
     });
     if let Some(id) = id {
+        hold(pane, PASTE_FINISH_WAIT_MS, true);
         send(Event::ClipboardRead { pane, id }, Vec::new());
     }
 }

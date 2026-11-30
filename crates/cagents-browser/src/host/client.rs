@@ -63,6 +63,8 @@ pub fn app() -> App {
 struct HostTask {
     request: Option<Request>,
     quit: bool,
+    /// Releases a pane's keys held for a paste, at the hold's generation.
+    release: Option<(PaneId, u64)>,
 }
 
 wrap_task! {
@@ -74,6 +76,8 @@ wrap_task! {
         fn execute(&self) {
             if self.task.quit {
                 quit_message_loop();
+            } else if let Some((pane, generation)) = self.task.release {
+                host::release_held(pane, Some(generation));
             } else {
                 host::handle(self.task.request.clone());
             }
@@ -86,6 +90,16 @@ pub fn task(request: Option<Request>) -> Task {
     TaskBuilder::new(HostTask {
         request,
         quit: false,
+        release: None,
+    })
+}
+
+/// Releases a pane's keys held for a paste, unless the hold was extended.
+pub fn release_task(pane: PaneId, generation: u64) -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: Some((pane, generation)),
     })
 }
 
@@ -94,6 +108,7 @@ pub fn quit_task() -> Task {
     TaskBuilder::new(HostTask {
         request: None,
         quit: true,
+        release: None,
     })
 }
 
@@ -282,19 +297,6 @@ wrap_load_handler! {
             host::send(Event::Loading { pane, loading: is_loading == 1 }, Vec::new());
             if let Some(browser) = browser.and_then(|browser| browser.host()) {
                 send_history(pane, &browser);
-            }
-        }
-
-        fn on_load_start(
-            &self,
-            _browser: Option<&mut Browser>,
-            frame: Option<&mut Frame>,
-            _transition_type: TransitionType,
-        ) {
-            // A new document has no focused text field yet, and a renderer
-            // that held the last one may be gone without saying so.
-            if frame.is_some_and(|frame| frame.is_main() == 1) {
-                host::focused_field(self.pane.0, None);
             }
         }
     }
@@ -490,8 +492,9 @@ wrap_client! {
                         secure: arguments.bool(1) == 1,
                         bounds: field_bounds(&arguments),
                     });
-                    host::focused_field(pane, field);
+                    host::focused_field(pane, CefString::from(&frame.identifier()).to_string(), field);
                 }
+                render::PASTED_MESSAGE => host::release_held(pane, None),
                 render::COPY_MESSAGE if arguments.get_type(0) == ValueType::STRING => {
                     host::copied(pane, CefString::from(&arguments.string(0)).to_string());
                 }

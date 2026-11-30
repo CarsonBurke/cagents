@@ -1,6 +1,7 @@
 // Runs in every frame before the page's own scripts. `bridge` is native and
-// stays in this closure: bridge('copy', text) puts text on the system
-// clipboard; bridge('paste') asks for the system clipboard's text and
+// stays in this closure: bridge('copy', text, selection) puts text on the
+// system clipboard, selection saying it is the page's selection rather than
+// text the page chose; bridge('paste') asks for the system clipboard's text and
 // returns a token the returned function is later called with.
 (function (bridge) {
   'use strict';
@@ -51,10 +52,13 @@
   };
 
   // Copy and cut: once the page's listeners have run, the page's own text if
-  // it cancelled the event, else the selection as it was before a cut.
+  // it cancelled the event, else the selection. A copy reads it then, as the
+  // listeners may have selected something; a cut has removed it by then, so
+  // it is read first.
   const onCopy = (event) => {
     if (!event.isTrusted) return;
     const record = { selection: selectedText(), set: null };
+    const cut = event.type === 'cut';
     const data = event.clipboardData;
     if (data) {
       const setData = data.setData;
@@ -79,8 +83,12 @@
       });
     }
     setTimer(() => {
-      const text = event.defaultPrevented ? record.set : record.selection;
-      if (text) bridge('copy', text);
+      if (event.defaultPrevented) {
+        if (record.set) bridge('copy', record.set, false);
+        return;
+      }
+      const text = (!cut && selectedText()) || record.selection;
+      if (text) bridge('copy', text, true);
     }, 0);
   };
   listen('copy', onCopy);
@@ -122,18 +130,34 @@
         return false;
       }
     };
+    // An iframe writes only where its embedder allows it.
+    const policy = doc.permissionsPolicy || doc.featurePolicy;
+    const allowed = () => {
+      try {
+        return !policy || policy.allowsFeature('clipboard-write');
+      } catch (_) {
+        return true;
+      }
+    };
+    const permitted = () => {
+      if (!allowed()) return 'Writing to the clipboard is not allowed here.';
+      if (!focused()) return 'Document is not focused.';
+      return null;
+    };
     const define = (name, value) =>
       defineProperty(clipboard, name, { configurable: true, writable: true, value });
     define('writeText', function writeText(text) {
       if (arguments.length < 1) {
         return Promise.reject(new TypeError('writeText needs the text to write.'));
       }
-      if (!focused()) return refuse('Document is not focused.');
-      bridge('copy', String(text));
+      const refusal = permitted();
+      if (refusal) return refuse(refusal);
+      bridge('copy', String(text), false);
       return Promise.resolve();
     });
     define('write', function write(items) {
-      if (!focused()) return refuse('Document is not focused.');
+      const refusal = permitted();
+      if (refusal) return refuse(refusal);
       const item = items && items[0];
       const types = (item && item.types) || [];
       if (!Array.prototype.includes.call(types, 'text/plain')) {
@@ -142,7 +166,7 @@
       return Promise.resolve(item.getType('text/plain'))
         .then((blob) => (typeof blob === 'string' ? blob : blob.text()))
         .then((text) => {
-          bridge('copy', String(text));
+          bridge('copy', String(text), false);
         });
     });
   }

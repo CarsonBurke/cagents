@@ -7,7 +7,10 @@
 //! writes with `navigator.clipboard` to the UI, and redoes each paste with the
 //! system clipboard's text.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
 
 use cef::*;
 
@@ -19,6 +22,8 @@ pub const FOCUS_MESSAGE: &str = "cagents.focus";
 pub const COPY_MESSAGE: &str = "cagents.copy";
 /// Both ways: a paste's token, then, back to the renderer, its text or null.
 pub use crate::host::PASTE_MESSAGE;
+/// Renderer to browser: a paste finished, so the keys typed since may run.
+pub const PASTED_MESSAGE: &str = "cagents.pasted";
 
 /// The script each frame runs before the page's. It is a function of the
 /// native bridge, which it keeps to itself, and returns the function that
@@ -37,6 +42,20 @@ thread_local! {
     static FRAMES: RefCell<HashMap<String, (V8Context, V8Value)>> = RefCell::new(HashMap::new());
     /// The last token given a paste in this process.
     static LAST_TOKEN: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    /// Frames whose focused field takes a password, which Chromium won't
+    /// copy from.
+    static PASSWORD_FOCUSED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+fn identifier(frame: &Frame) -> String {
+    CefString::from(&frame.identifier()).to_string()
+}
+
+fn send(frame: &Frame, name: &str, fill: impl FnOnce(&ListValue)) {
+    if let Some((mut message, list)) = message(name) {
+        fill(&list);
+        frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+    }
 }
 
 fn string(value: &V8Value) -> Option<String> {
@@ -72,14 +91,25 @@ wrap_v8_handler! {
                 return 0;
             };
             match argument(0).as_deref() {
+                // A third argument marks the selection, rather than text
+                // the page chose.
                 Some("copy") => {
-                    let Some(text) = argument(1).filter(|text| text.len() <= MAX_TEXT) else {
+                    let Some(text) = argument(1) else { return 1 };
+                    let selection = arguments.get(2).and_then(Option::as_ref).is_some_and(|value| value.bool_value() == 1);
+                    if selection && PASSWORD_FOCUSED.with(|frames| frames.borrow().contains(&identifier(&frame))) {
                         return 1;
-                    };
-                    if let Some((mut message, list)) = message(COPY_MESSAGE) {
-                        list.set_string(0, Some(&CefString::from(text.as_str())));
-                        frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
                     }
+                    if text.len() > MAX_TEXT {
+                        eprintln!(
+                            "cagents-browser: did not copy {} bytes, over the {} MB the clipboard takes",
+                            text.len(),
+                            MAX_TEXT / (1024 * 1024)
+                        );
+                        return 1;
+                    }
+                    send(&frame, COPY_MESSAGE, |list| {
+                        list.set_string(0, Some(&CefString::from(text.as_str())));
+                    });
                 }
                 Some("paste") => {
                     let token = LAST_TOKEN.with(|last| {
@@ -87,12 +117,11 @@ wrap_v8_handler! {
                         last.set(token);
                         token
                     });
-                    if let Some((mut message, list)) = message(PASTE_MESSAGE) {
+                    send(&frame, PASTE_MESSAGE, |list| {
                         list.set_int(0, token);
-                        frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
-                        if let Some(retval) = retval {
-                            *retval = v8_value_create_int(token);
-                        }
+                    });
+                    if let Some(retval) = retval {
+                        *retval = v8_value_create_int(token);
                     }
                 }
                 _ => {}
@@ -102,9 +131,43 @@ wrap_v8_handler! {
     }
 }
 
-/// Tags of elements that hold a frame of their own, whose renderer reports
-/// the focus inside it.
+/// Tags of elements that hold a frame of their own: the field inside is the
+/// frame's to report.
 const FRAME_OWNERS: &[&str] = &["IFRAME", "FRAME", "FENCEDFRAME", "OBJECT", "EMBED"];
+
+/// The editable field a frame focused.
+struct FocusedField {
+    secure: bool,
+    /// Its bounds in physical pixels, from a page's own frame.
+    bounds: Option<Rect>,
+}
+
+/// Tells the browser process what field the frame has focused, if any.
+fn focus_changed(frame: &Frame, field: Option<FocusedField>) {
+    let secure = field.as_ref().is_some_and(|field| field.secure);
+    PASSWORD_FOCUSED.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        if secure {
+            frames.insert(identifier(frame));
+        } else {
+            frames.remove(&identifier(frame));
+        }
+    });
+    send(frame, FOCUS_MESSAGE, |list| {
+        list.set_bool(0, field.is_some().into());
+        if let Some(field) = field {
+            list.set_bool(1, field.secure.into());
+            if let Some(bounds) = field.bounds {
+                for (index, value) in [bounds.x, bounds.y, bounds.width, bounds.height]
+                    .into_iter()
+                    .enumerate()
+                {
+                    list.set_int(2 + index, value);
+                }
+            }
+        }
+    });
+}
 
 #[derive(Clone)]
 struct Renderer;
@@ -122,6 +185,9 @@ wrap_render_process_handler! {
             context: Option<&mut V8Context>,
         ) {
             let (Some(frame), Some(context)) = (frame, context) else { return };
+            // A new document has no focused field yet. Said on the frame's
+            // own channel, it comes before any field the page focuses.
+            focus_changed(frame, None);
             let mut handler = BridgeBuilder::new(Bridge);
             let Some(bridge) = v8_value_create_function(Some(&CefString::from("bridge")), Some(&mut handler)) else {
                 return;
@@ -141,8 +207,7 @@ wrap_render_process_handler! {
                 .filter(|finisher| finisher.is_function() == 1);
             match finisher {
                 Some(finisher) => {
-                    let identifier = CefString::from(&frame.identifier()).to_string();
-                    FRAMES.with(|frames| frames.borrow_mut().insert(identifier, (context.clone(), finisher)));
+                    FRAMES.with(|frames| frames.borrow_mut().insert(identifier(frame), (context.clone(), finisher)));
                 }
                 None => {
                     let message = exception
@@ -160,7 +225,7 @@ wrap_render_process_handler! {
             context: Option<&mut V8Context>,
         ) {
             let (Some(frame), Some(context)) = (frame, context) else { return };
-            let identifier = CefString::from(&frame.identifier()).to_string();
+            let identifier = identifier(frame);
             FRAMES.with(|frames| {
                 let mut frames = frames.borrow_mut();
                 if frames.get(&identifier).is_some_and(|(kept, _)| kept.is_same(Some(context)) == 1) {
@@ -176,33 +241,19 @@ wrap_render_process_handler! {
             node: Option<&mut Domnode>,
         ) {
             let Some(frame) = frame else { return };
-            let field = match node {
-                Some(node) => {
-                    let tag = CefString::from(&node.element_tag_name()).to_string().to_ascii_uppercase();
-                    if FRAME_OWNERS.contains(&tag.as_str()) {
-                        return;
-                    }
-                    let attribute = |name: &str| node.has_element_attribute(Some(&CefString::from(name))) == 1;
-                    let form_field = matches!(tag.as_str(), "INPUT" | "TEXTAREA");
-                    let editable = node.is_editable() == 1 && !(form_field && (attribute("readonly") || attribute("disabled")));
-                    editable.then(|| {
-                        let secure = node.form_control_element_type() == DomFormControlType::INPUT_PASSWORD;
-                        (secure, (frame.is_main() == 1).then(|| node.element_bounds()))
-                    })
-                }
-                None => None,
-            };
-            let Some((mut message, list)) = message(FOCUS_MESSAGE) else { return };
-            list.set_bool(0, field.is_some().into());
-            if let Some((secure, bounds)) = field {
-                list.set_bool(1, secure.into());
-                if let Some(bounds) = bounds {
-                    for (index, value) in [bounds.x, bounds.y, bounds.width, bounds.height].into_iter().enumerate() {
-                        list.set_int(2 + index, value);
-                    }
-                }
-            }
-            frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            let field = node.and_then(|node| {
+                let tag = CefString::from(&node.element_tag_name()).to_string().to_ascii_uppercase();
+                let attribute = |name: &str| node.has_element_attribute(Some(&CefString::from(name))) == 1;
+                let form_field = matches!(tag.as_str(), "INPUT" | "TEXTAREA");
+                let editable = node.is_editable() == 1
+                    && !FRAME_OWNERS.contains(&tag.as_str())
+                    && !(form_field && (attribute("readonly") || attribute("disabled")));
+                editable.then(|| FocusedField {
+                    secure: node.form_control_element_type() == DomFormControlType::INPUT_PASSWORD,
+                    bounds: (frame.is_main() == 1).then(|| node.element_bounds()),
+                })
+            });
+            focus_changed(frame, field);
         }
 
         fn on_process_message_received(
@@ -219,15 +270,16 @@ wrap_render_process_handler! {
             let Some(list) = message.argument_list() else { return 1 };
             let token = list.int(0);
             let text = (list.get_type(1) == ValueType::STRING).then(|| list.string(1));
-            let identifier = CefString::from(&frame.identifier()).to_string();
-            let Some((mut context, finisher)) = FRAMES.with(|frames| frames.borrow().get(&identifier).cloned()) else {
-                return 1;
-            };
-            let text = match text {
-                Some(text) => v8_value_create_string(Some(&CefString::from(&text))),
-                None => v8_value_create_null(),
-            };
-            finisher.execute_function_with_context(Some(&mut context), None, Some(&[v8_value_create_int(token), text]));
+            let finisher = FRAMES.with(|frames| frames.borrow().get(&identifier(frame)).cloned());
+            if let Some((mut context, finisher)) = finisher {
+                let text = match text {
+                    Some(text) => v8_value_create_string(Some(&CefString::from(&text))),
+                    None => v8_value_create_null(),
+                };
+                finisher.execute_function_with_context(Some(&mut context), None, Some(&[v8_value_create_int(token), text]));
+            }
+            // The text is in, so keys typed after the paste may follow it.
+            send(frame, PASTED_MESSAGE, |_| {});
             1
         }
     }
