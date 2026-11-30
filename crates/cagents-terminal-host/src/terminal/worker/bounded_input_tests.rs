@@ -1384,7 +1384,7 @@ fn preservation_releases_a_hold_after_all_else_and_a_refusal_keeps_that_release(
         .unwrap();
     assert!(!worker.handle_command(worker.commands.try_recv().unwrap()));
     let refused = preserved.try_recv().unwrap().unwrap_err();
-    assert!(refused.contains("still pending"), "{refused}");
+    assert!(refused.contains("unread by the program"), "{refused}");
     assert!(!worker.carried);
     assert_eq!(worker.pending_input.front(), b"\x1b[1;1:3B");
     worker.pending_input.consume(b"\x1b[1;1:3B".len());

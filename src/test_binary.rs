@@ -27,12 +27,13 @@ macro_rules! test_binary_setup {
         // Give self-spawned helpers the same entry point as product binaries.
         // Ordinary runs mark this binary as a test harness.
         //
-        // The mark precedes every unprioritized constructor, such as the
-        // terminal holder's, which serves and exits in place of `main`. Link
-        // order among unprioritized ones follows codegen units, so a holder
-        // could otherwise run unmarked and treat its fixture as the product.
-        // It runs after the standard library's arguments (priority 99) and
-        // the version stamp (100).
+        // On ELF the mark precedes every unprioritized constructor, such as
+        // the terminal holder's, which serves and exits in place of `main`.
+        // Link order among unprioritized ones follows codegen units, so a
+        // holder could otherwise run unmarked and treat its fixture as the
+        // product. It runs after the standard library's arguments (priority
+        // 99) and the version stamp (100). Mach-O has no priorities, so there
+        // the order still follows the link.
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
         #[used]
         #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array.00101"))]
@@ -154,5 +155,29 @@ pub fn raise_descriptor_limit() {
             limit.rlim_cur = limit.rlim_cur.max(limit.rlim_max.min(ceiling));
             libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static MARKED_BEFORE_UNPRIORITIZED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn record_mark() {
+        MARKED_BEFORE_UNPRIORITIZED.store(
+            super::TEST_BINARY.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    }
+
+    // Like the terminal holder's, which serves in place of `main`.
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static RECORD_MARK: extern "C" fn() = record_mark;
+
+    #[test]
+    fn an_unprioritized_constructor_sees_the_test_binary_marked() {
+        assert!(MARKED_BEFORE_UNPRIORITIZED.load(Ordering::Relaxed));
     }
 }

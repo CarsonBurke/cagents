@@ -5961,21 +5961,24 @@ impl Worker {
     }
 
     /// The terminal as its tab names it, for a refusal the reader must act
-    /// on. The program in it chose that title, so only a short, printable
-    /// part of it is quoted, without the controls and bidirectional
-    /// overrides that could reorder the refusal around it.
+    /// on. The program in it chose that title, so only a short, visible part
+    /// of it is quoted: spacing becomes a space, and controls, invisible
+    /// format characters and the bidirectional controls that could reorder
+    /// the refusal around it are dropped.
     fn handoff_name(&self) -> String {
         const LIMIT: usize = 48;
-        let printable = || {
-            self.display_title.trim().chars().filter(|&c| {
-                !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            })
-        };
-        let mut name: String = printable().take(LIMIT).collect();
-        if name.is_empty() {
+        let visible: String = self
+            .display_title
+            .chars()
+            .map(|c| if c.is_whitespace() { ' ' } else { c })
+            .filter(|&c| !c.is_control() && !is_invisible_format(c))
+            .collect();
+        let visible = visible.trim();
+        if visible.is_empty() {
             return "A terminal".into();
         }
-        if printable().nth(LIMIT).is_some() {
+        let mut name: String = visible.chars().take(LIMIT).collect();
+        if visible.chars().nth(LIMIT).is_some() {
             name.push('\u{2026}');
         }
         format!("Terminal \u{201c}{name}\u{201d}")
@@ -7893,6 +7896,25 @@ fn working_directory_path<S: AsRef<str>>(
         let path = PathBuf::from(raw);
         path.is_absolute().then_some(path)
     }
+}
+
+/// Format characters (Unicode category Cf) that a title could use to hide or
+/// reorder text: soft hyphen, zero-width characters, directional marks,
+/// embeddings, overrides and isolates, invisible operators and the byte order
+/// mark. The standard library does not expose general categories.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+    )
 }
 
 #[cfg(test)]

@@ -4288,7 +4288,7 @@ fn each_release_once_around_a_failed_carry() {
     handle.key(page(KeyAction::Release)).unwrap();
     assert_eq!(worker.published.cleanup_commands.lock().unwrap().len(), 1);
     let refused = carry_refusal(&mut worker).unwrap();
-    assert!(refused.contains("still pending"), "{refused}");
+    assert!(refused.contains("input or control sent to it"), "{refused}");
     assert!(worker.pending_input.has_held_input());
     worker.handle_command(worker.published.take_cleanup_command(true).unwrap());
 
@@ -4407,6 +4407,30 @@ fn a_refusal_quotes_only_a_short_printable_title() {
     assert!(error.contains("\u{2026}\u{201d}"), "{error}");
     assert!(error.len() < 200, "{error}");
     worker.retained_commands.clear();
+    worker.run();
+}
+
+#[test]
+fn a_refusal_names_the_terminal_by_its_visible_title() {
+    let (mut worker, _) = capture_worker();
+    let mut named = |title: &str| {
+        worker.display_title = title.into();
+        worker.handoff_name()
+    };
+    assert_eq!(named(""), "A terminal");
+    // Nothing visible is left of a title of format characters and spacing.
+    assert_eq!(named(" \t\u{200b}\u{feff}\u{2028} "), "A terminal");
+    // Spacing becomes a space, and invisible or reordering characters go.
+    assert_eq!(
+        named(" a\tb\u{200b}\u{200e}c\u{2028}d\u{202e}e\u{2067}f\n"),
+        "Terminal \u{201c}a bc def\u{201d}"
+    );
+    let full = "\u{e9}".repeat(48);
+    assert_eq!(named(&full), format!("Terminal \u{201c}{full}\u{201d}"));
+    assert_eq!(
+        named(&format!("{full}x")),
+        format!("Terminal \u{201c}{full}\u{2026}\u{201d}")
+    );
     worker.run();
 }
 
