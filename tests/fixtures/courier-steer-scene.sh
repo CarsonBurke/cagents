@@ -13,9 +13,13 @@
 # "$tool/tests/fixtures/courier-steer-scene.sh"`, with SIDE set as the pair
 # sets it.
 #
-# In the channel "Release lead", an Antigravity conversation (the offline ACP
-# agent) waits ten minutes on a build in the background, in a turn the person
-# started. Each sender runs this side's real `cagents send` as a Bash call of
+# In the channel "Release lead", a conversation works on a long build, in a
+# turn the person started. COURIER_SCENE_LEAD picks its agent: agy (default),
+# the offline ACP agent, waits ten minutes on the build in the background;
+# claude, the synthetic Claude, runs it as a Bash call held until the scene
+# lets it go on (pair with --acp for the senders' fixture); codex, the
+# offline Codex peer, works through a ten-minute plan (pair with --codex
+# tool-rows). Each sender runs this side's real `cagents send` as a Bash call of
 # the synthetic Claude, and is shot with its row's tooltip:
 #
 #   steered   "Release notes" tells the busy lead the checks passed. Shoots
@@ -37,17 +41,31 @@ evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
 acp=$fixture/acp/agy
+codex_home=$fixture/home/.codex
+lead=${COURIER_SCENE_LEAD:-agy}
 require_fixture_home CLAUDE_CONFIG_DIR "$config"
 require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-run-once"
 require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-reply.md"
 require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-first-turn-seconds"
 require_fixture_home 'ACP agent state' "$acp/background-seconds"
+require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-frames.jsonl"
+require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-release.steered"
+require_fixture_home CODEX_HOME "$codex_home/fixture-turn.json"
+require_fixture_home CODEX_HOME "$codex_home/fixture-plan"
+case $lead in
+    agy | claude | codex) ;;
+    *) printf '%s\n' "courier-steer-scene: no lead agent $lead" >&2; exit 2 ;;
+esac
 [ -d "$fixture/bin" ] && [ -d "$fixture/project/.git" ] && [ -d "$config" ] || {
     printf '%s\n' 'courier-steer-scene: start native-evidence first' >&2
     exit 2
 }
 [ -x "$fixture/bin/agy" ] && [ -d "$acp" ] || {
     printf '%s\n' 'courier-steer-scene: start native-evidence with --acp' >&2
+    exit 2
+}
+[ "$lead" != codex ] || [ -d "$codex_home" ] || {
+    printf '%s\n' 'courier-steer-scene: start native-evidence with --codex tool-rows' >&2
     exit 2
 }
 # This side's own CLI: the provider's PATH need not hold the development
@@ -173,9 +191,11 @@ spawn() {
 
 evidence cli project open "$fixture/project" >/dev/null
 sleep 2
-rm -f "$config/fixture-frames.jsonl" "$config/fixture-run-once"
-# A send left for a later turn would run there.
-trap 'rm -f "$config/fixture-run-once"' EXIT
+rm -f "$config/fixture-frames.jsonl" "$config/fixture-run-once" "$config/fixture-reply.md" \
+    "$config"/fixture-release.*
+# A send left for a later turn would run there, and a held Claude lead goes
+# on.
+trap 'rm -f "$config/fixture-run-once"; touch "$config/fixture-release.steered" "$config/fixture-release.done"' EXIT
 # How each side's sender row says the message went, in its tooltip: "Went
 # into the turn they are working on", "Started their next turn" or "Arrives
 # when they are idle", matched on fragments the reader keeps together, as it
@@ -192,19 +212,54 @@ fi
 printf '%s\n' 3 >"$config/fixture-first-turn-seconds"
 
 # The lead's build outlasts the scene, so its turn is still running when the
-# message reaches it.
-printf '%s\n' 600 >"$acp/background-seconds"
-# A turn that answers the agent's spawn prompt answers a correlated run, which
-# a message must not change, so the person starts the long turn.
-spawn release-lead agy 'Release lead' 'Lead the release.'
+# message reaches it. A turn that answers the agent's spawn prompt answers a
+# correlated run, which a message must not change, so the person starts the
+# long turn.
+case $lead in
+    agy)
+        printf '%s\n' 600 >"$acp/background-seconds"
+        answered='Fake answer'
+        working='Waiting for it'
+        ;;
+    claude)
+        answered='submission logs'
+        working='make release'
+        ;;
+    codex)
+        jq -n '{name: "Release lead", items: [], answer: "The release is tagged."}' \
+            >"$codex_home/fixture-turn.json"
+        touch "$codex_home/fixture-user-items"
+        rm -f "$codex_home/fixture-plan"
+        answered='release is tagged'
+        working='Check the running items'
+        ;;
+esac
+spawn release-lead "$lead" 'Release lead' 'Lead the release.'
 show 'Release lead'
-await 'Fake answer' 60
+await "$answered" 60
 sleep 8
+case $lead in
+    claude)
+        # The build is a Bash call, held until the scene lets it go on: then
+        # Claude Code takes what was steered in at the turn's next step.
+        jq -cn '
+            {type: "assistant", uuid: "lead-build-@TURN@", message: {id: "lead-build-@TURN@", role: "assistant",
+             content: [{type: "tool_use", id: "lead-build-@TURN@", name: "Bash",
+                        input: {command: "make release", description: "Build the release"}}]}},
+            {_await: "steered"},
+            {type: "user", uuid: "lead-built-@TURN@", message: {role: "user",
+             content: [{type: "tool_result", tool_use_id: "lead-build-@TURN@", content: "Release build finished."}]}},
+            {_await: "done"}' >"$config/fixture-frames.jsonl"
+        ;;
+    codex) printf '%s\n' 600 >"$codex_home/fixture-plan" ;;
+esac
 evidence drive click "$composer" >/dev/null
 evidence drive type 'Run the release build in the background, then tag the release.' >/dev/null
 evidence drive key Return >/dev/null
 # Its turn runs until the build ends.
-await 'Waiting for it' 90
+await "$working" 90
+# Only the lead's turn builds; the senders' turns answer.
+rm -f "$config/fixture-frames.jsonl"
 sleep 3
 
 log steered
@@ -215,6 +270,7 @@ spawn release-notes claude 'Release notes' 'Tell the release lead the checks pas
 show 'Release notes'
 await 'checks passed\.$|Told the release' 90
 row_shot steered-sender "$steered"
+touch "$config/fixture-release.steered"
 show 'Release lead'
 if [ "$SIDE" = after ]; then
     # The peer-message row's title or the lead's answer to it; the reader
