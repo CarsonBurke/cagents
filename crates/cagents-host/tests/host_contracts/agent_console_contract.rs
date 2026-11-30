@@ -1,17 +1,4 @@
-#[path = "support/acp_settings.rs"]
-mod acp_settings;
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "support/console_fixture.rs"]
-mod console_fixture;
-#[path = "support/host_fixture.rs"]
-mod host_fixture;
-#[path = "support/hosted_agent_cleanup.rs"]
-mod hosted_agent_cleanup;
-
-#[path = "support/private_cli_capture.rs"]
-mod private_cli_capture;
-
+use crate::{acp_settings, console_fixture, host_fixture, private_cli_capture};
 use cagents::{
     chat::Session,
     model::HostSessionProof,
@@ -36,9 +23,9 @@ use std::{
 type Fixture = PrivateHostFixture;
 
 impl PrivateHostFixture {
-    fn new() -> Self {
+    fn with_claude() -> Self {
         Self::with_provider(include_str!(
-            "../../../tests/fixtures/execution-console-claude.sh"
+            "../../../../tests/fixtures/execution-console-claude.sh"
         ))
     }
 
@@ -61,18 +48,18 @@ impl PrivateHostFixture {
         fs::create_dir_all(root.join("scripts")).unwrap();
         fs::write(
             root.join("scripts/fixture_home.py"),
-            include_str!("../../../scripts/fixture_home.py"),
+            include_str!("../../../../scripts/fixture_home.py"),
         )
         .unwrap();
         fs::write(
             root.join("libexec/acp/fake-acp-agent.py"),
-            include_str!("../../../tests/fixtures/fake-acp-agent.py"),
+            include_str!("../../../../tests/fixtures/fake-acp-agent.py"),
         )
         .unwrap();
         let executable = root.join("bin/agy");
         fs::write(
             &executable,
-            include_str!("../../../tests/fixtures/fixture-acp.sh"),
+            include_str!("../../../../tests/fixtures/fixture-acp.sh"),
         )
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -291,12 +278,12 @@ fn acp_spawn_applies_settings_before_prompt_and_preserves_plan_for_followup() {
             (
                 "libexec/acp",
                 "fake-acp-agent.py",
-                include_str!("../../../tests/fixtures/fake-acp-agent.py"),
+                include_str!("../../../../tests/fixtures/fake-acp-agent.py"),
             ),
             (
                 "scripts",
                 "fixture_home.py",
-                include_str!("../../../scripts/fixture_home.py"),
+                include_str!("../../../../scripts/fixture_home.py"),
             ),
         ] {
             let path = root.join(directory);
@@ -304,7 +291,7 @@ fn acp_spawn_applies_settings_before_prompt_and_preserves_plan_for_followup() {
             fs::write(path.join(name), source).unwrap();
         }
         fs::create_dir(root.join("home/.gemini")).unwrap();
-        let provider = include_str!("../../../tests/fixtures/fixture-acp.sh");
+        let provider = include_str!("../../../../tests/fixtures/fixture-acp.sh");
         Fixture::install_program(root, "agy", provider);
         Fixture::install_program(root, "muse-upstream", provider);
         Fixture::install_program(root, "muse", "#!/bin/sh\nexec muse-upstream \"$@\"\n");
@@ -482,7 +469,7 @@ fn antigravity_agent_reopens_its_exact_conversation_after_a_daemon_crash() {
     if retained_fixture::run_isolated() {
         return;
     }
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::with_claude();
     let provider = fixture.install_antigravity();
     let project = fixture.root.path().join("project");
     let project = project.to_str().unwrap();
@@ -588,7 +575,7 @@ fn chat_delivery_survives_daemon_restart() {
     }
     use cagents::chat::{Command, ItemContent, NativeContinuity, PromptMode};
 
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::with_claude();
     let project = fixture.root.path().join("project");
     let project = project.to_str().unwrap();
     fixture.cli(&["project", "open", project]);
@@ -707,7 +694,7 @@ fn terminal_console_answers_requests_and_submits_durable_followups() {
     if retained_fixture::run_isolated() {
         return;
     }
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_claude();
     let project = fixture.root.path().join("project");
     let project = project.to_str().unwrap();
     fixture.cli(&["project", "open", project]);
@@ -824,7 +811,7 @@ fn terminal_console_prints_each_line_once_without_tool_payloads() {
         return;
     }
     let fixture = Fixture::with_provider(include_str!(
-        "../../../tests/fixtures/console-transcript-claude.sh"
+        "../../../../tests/fixtures/console-transcript-claude.sh"
     ));
     let project = fixture.root.path().join("project");
     let project = project.to_str().unwrap();
@@ -896,7 +883,7 @@ fn retained_agent_closes_during_a_delayed_fixture_stream() {
         control::ControlClient,
     };
     let fixture = Fixture::with_provider(include_str!(
-        "../../../tests/fixtures/chat-composer-claude.sh"
+        "../../../../tests/fixtures/chat-composer-claude.sh"
     ));
     let config = fixture.root.path().join("home/.claude");
     let reply = "Offline background update for responsiveness comparison.\n".repeat(40000);
@@ -1066,7 +1053,7 @@ fn cli_checkout_and_linked_worktree_share_project_and_keep_retry_receipts() {
     if retained_fixture::run_isolated() {
         return;
     }
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_claude();
     let project = fixture.root.path().join("project");
     let worktree = fixture.root.path().join("linked");
     for arguments in [
@@ -1148,7 +1135,7 @@ fn an_owner_drives_its_agent_by_short_handles() {
     if retained_fixture::run_isolated() {
         return;
     }
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_claude();
     let project = fixture.root.path().join("project");
     let project = project.to_str().unwrap();
     fixture.cli(&["project", "open", project]);
@@ -1214,7 +1201,7 @@ fn waiting_cli_commands_report_timeout_cancellation_failure_and_success() {
         return;
     }
     let fixture = Fixture::with_provider(include_str!(
-        "../../../tests/fixtures/wait-outcomes-claude.sh"
+        "../../../../tests/fixtures/wait-outcomes-claude.sh"
     ));
     let project_path = fixture.root.path().join("project");
     let project = project_path.to_str().unwrap();
@@ -1318,7 +1305,7 @@ fn active_native_chat_moves_without_restarting_and_accepts_followups() {
         },
     };
 
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_claude();
     let project = fixture.root.path().join("project");
     let project = project.to_str().unwrap();
     fixture.cli(&["project", "open", project]);

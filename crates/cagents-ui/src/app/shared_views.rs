@@ -554,7 +554,7 @@ impl State {
 
     /// Stops comparing each complete pass with a rediscovery, for timing
     /// workloads that measure what a pass costs.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "measurements"))]
     pub(super) fn skip_rediscovery_check(&mut self) {
         self.discovery.unchecked = true;
     }

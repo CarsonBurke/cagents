@@ -404,7 +404,7 @@ A client must therefore:
 - treat `unknown_op` as a feature this computer's cagents doesn't have yet.
 
 `crates/mobile-api/fixtures/v1.jsonl` records an example of every message.
-`tests/mobile_api_contract.rs` checks that each still decodes and says the
+`tests/shared_contracts/mobile_api_contract.rs` checks that each still decodes and says the
 same, so a change that breaks an existing client fails. Record a new
 example by adding it to the test and running it with
 `CAGENTS_RECORD_MOBILE_API=1` (or append the lines it prints); never edit or

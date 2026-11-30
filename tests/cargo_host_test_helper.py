@@ -223,7 +223,7 @@ elif arguments[0] in ("test", "t"):
     def test_split_daemon_package_builds_the_daemon_and_the_cli_it_runs(self):
         # The host lane selects the shared library and the daemon's package.
         arguments = ["test", "--locked", "--no-default-features", "-p", "cagents", "--package",
-                     "cagents-host", "--features", "cagents/host", "--test", "account_default_contract"]
+                     "cagents-host", "--features", "cagents/host", "--test", "host_contracts"]
         result, events = self.invoke(arguments, gate=True, extra={"FIXTURE_LAYOUT": "split"})
         self.assertEqual(result.returncode, 0, result.stderr)
         events = compiled(events)
@@ -249,7 +249,7 @@ elif arguments[0] in ("test", "t"):
     def test_split_cli_is_built_beside_the_daemon_in_its_own_lane(self):
         arguments = ["test", "--locked", "--no-default-features", "-p", "cagents", "-p", "cagents-host",
                      "--features", "cagents/host,cagents-host/development", "--target-dir", str(self.product.parent),
-                     "--profile", "dev-runtime", "--test", "account_default_contract"]
+                     "--profile", "dev-runtime", "--test", "host_contracts"]
         result, events = self.invoke(arguments, gate=True, extra={"FIXTURE_LAYOUT": "cli-split"})
         self.assertEqual(result.returncode, 0, result.stderr)
         events = compiled(events)

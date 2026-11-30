@@ -11212,7 +11212,7 @@ mod tests {
     /// commit objects imported from CVS and Subversion — and a rendered
     /// timestamp has to agree with `git log` on them rather than merely
     /// survive them. The commit objects themselves are pinned against real
-    /// Git in `tests/repository_git_contract.rs`.
+    /// Git in `tests/shared_contracts/repository_git_contract.rs`.
     #[test]
     fn a_commit_offset_is_read_exactly_as_git_reads_it() {
         assert_eq!(parse_timezone_offset("+0230"), Some(150));

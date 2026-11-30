@@ -189,7 +189,7 @@ fn interactive_color_survives_launcher_ci_but_respects_explicit_policy() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "interactive_color_survives_launcher_ci_but_respects_explicit_policy",
+                &test_name!(interactive_color_survives_launcher_ci_but_respects_explicit_policy),
                 "--nocapture",
             ])
             .env(CHILD, "1")

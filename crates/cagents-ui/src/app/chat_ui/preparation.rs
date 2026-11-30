@@ -1886,11 +1886,11 @@ impl Pool {
     /// Two parsers. Ranking, not parallelism, is what shows the reader's rows
     /// sooner: more parsers only finish off-screen history sooner, while each
     /// holds its message's working set and installs more outputs before one
-    /// frame (`frame_cost::a_cold_open_parses_what_is_read_first`).
+    /// frame (`frame_cost::measurements::a_cold_open_parses_what_is_read_first`).
     const PARSERS: usize = 2;
 
     fn sized() -> Self {
-        #[cfg(test)]
+        #[cfg(all(test, feature = "measurements"))]
         if let Some((capacity, ranked)) = POLICY.get() {
             return Self {
                 ranked,
@@ -2070,7 +2070,7 @@ impl Pool {
         })
     }
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "measurements"))]
 thread_local! {
     /// The parser count and whether ranks apply, for pools this thread
     /// creates from now on; measurements compare policies on fresh threads.
@@ -2347,7 +2347,7 @@ pub(super) fn drain_fixture_within(runtime: &mut Runtime, limit: usize) {
 /// list them. Results are installed on this thread in UI updates: each takes
 /// every result that arrived since the last, then `frame` draws, as the
 /// event loop handles all queued messages before a redraw.
-#[cfg(test)]
+#[cfg(all(test, feature = "measurements"))]
 pub(super) fn drain_concurrently<T>(
     owner: &mut T,
     runtime: impl Fn(&mut T) -> &mut Runtime,
@@ -2411,13 +2411,13 @@ pub(super) fn drain_concurrently<T>(
 
 /// What [`drain_concurrently`] saw: when each output was installed, and each
 /// UI update that installed some.
-#[cfg(test)]
+#[cfg(all(test, feature = "measurements"))]
 #[derive(Default)]
 pub(super) struct Drained {
     pub(super) installed: Vec<(String, std::time::Duration)>,
     pub(super) updates: Vec<Update>,
 }
-#[cfg(test)]
+#[cfg(all(test, feature = "measurements"))]
 pub(super) struct Update {
     pub(super) outputs: usize,
     pub(super) installing: std::time::Duration,

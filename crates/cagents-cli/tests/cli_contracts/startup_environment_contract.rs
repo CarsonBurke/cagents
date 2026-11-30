@@ -10,7 +10,7 @@
 //! change its own `/proc` entry, so a child is the only honest witness.
 
 #[allow(dead_code, reason = "each contract uses part of the shared support")]
-#[path = "../../../tests/support/startup_environment.rs"]
+#[path = "../../../../tests/support/startup_environment.rs"]
 mod startup_environment;
 
 use startup_environment::{Home, Installation, assert_detached};

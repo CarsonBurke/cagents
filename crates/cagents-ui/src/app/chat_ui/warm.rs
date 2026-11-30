@@ -27,7 +27,8 @@ use std::cell::Cell;
 /// Conservative per-node allowance beyond the document's text. The parse
 /// and its document share raw runs but keep their own items, text cells,
 /// metadata and outline. Keep headroom for complex nodes; the cooling census
-/// in `frame_cost::what_a_warm_hidden_chat_holds` measures the retained graph.
+/// in `frame_cost::measurements::what_a_warm_hidden_chat_holds` measures the
+/// retained graph.
 pub(super) const NODE_BYTES: usize = 2 << 10;
 /// What a prepared item holds whatever its content: its cached state, flow
 /// cache and reader memory. Measured the same way, about 10 KiB an item in a

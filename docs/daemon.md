@@ -645,9 +645,12 @@ qualification against the native Codex executable:
 
 ```sh
 CAGENTS_QUALIFY_CODEX=/path/to/native/codex cargo test --locked \
-    --no-default-features -p cagents-host \
-    --test codex_continuity_qualification -- --ignored --test-threads=1
+    --no-default-features -p cagents-host --features qualification \
+    --test codex_continuity_qualification -- --include-ignored --test-threads=1
 ```
+
+Ordinary test runs leave this target out; only the `qualification` feature
+builds it.
 
 It hosts that executable in an isolated daemon, with a local stand-in for the
 Responses API, and kills the daemon with `SIGKILL` during a long-running

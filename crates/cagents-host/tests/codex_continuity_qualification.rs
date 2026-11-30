@@ -13,14 +13,14 @@
 //! - a poll of a command that yielded while it runs, and
 //! - an approval that nobody has answered.
 //!
-//! They are ignored by default because they need Linux and an executable this
-//! repository does not ship. To qualify a version, add it to the allowlist
-//! locally, then run
+//! They need Linux and an executable this repository does not ship, so they
+//! are ignored, and the target is built only with the host's `qualification`
+//! feature. To qualify a version, add it to the allowlist locally, then run
 //!
 //! ```sh
 //! CAGENTS_QUALIFY_CODEX=/path/to/native/codex cargo test --locked \
-//!     --no-default-features -p cagents-host \
-//!     --test codex_continuity_qualification -- --ignored --test-threads=1
+//!     --no-default-features -p cagents-host --features qualification \
+//!     --test codex_continuity_qualification -- --include-ignored --test-threads=1
 //! ```
 //!
 //! and keep the allowlist entry only if all three pass. The path must name the
@@ -709,25 +709,6 @@ fn running_command_survives(scenario: &str, marker: &str, requests: usize) {
     });
     assert_one_uninterrupted_turn(&fixture, scenario, &servers, requests);
     close(&fixture, &mut window, &chat);
-}
-
-#[test]
-fn run_until_drains_output_larger_than_a_pipe() {
-    let root = tempfile::tempdir().unwrap();
-    let command = ENVIRONMENT.spec(root.path(), Path::new("/bin/sh")).args([
-        "-c",
-        "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2",
-    ]);
-    let started = Instant::now();
-    let output = capture(command, started + Duration::from_secs(20)).unwrap();
-    let elapsed = started.elapsed();
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout.len(), 1048576);
-    assert_eq!(output.stderr.len(), 1048576);
-    assert!(
-        elapsed < Duration::from_secs(10),
-        "capture took {elapsed:?}"
-    );
 }
 
 #[test]

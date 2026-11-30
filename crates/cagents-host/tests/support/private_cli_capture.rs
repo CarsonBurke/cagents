@@ -157,6 +157,33 @@ mod tests {
         assert_eq!(output.stderr, vec![0; BYTES]);
     }
 
+    /// The Codex qualification's environment: a terminal and the adopted
+    /// `PATH`, without the caller's authority or Claude configuration.
+    #[test]
+    fn a_terminal_environment_drains_output_larger_than_a_pipe() {
+        let root = tempfile::tempdir().unwrap();
+        let environment = PrivateEnvironment {
+            inherit_authority: false,
+            claude_config: false,
+            terminal: true,
+            adopted_path: true,
+        };
+        let spec = environment.spec(root.path(), Path::new("/bin/sh")).args([
+            "-c",
+            "head -c 1048576 /dev/zero; head -c 1048576 /dev/zero >&2",
+        ]);
+        let started = Instant::now();
+        let output = capture(spec, started + Duration::from_secs(20)).unwrap();
+        let elapsed = started.elapsed();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout.len(), 1048576);
+        assert_eq!(output.stderr.len(), 1048576);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "capture took {elapsed:?}"
+        );
+    }
+
     #[test]
     fn preserves_signal_exit_status() {
         let root = tempfile::tempdir().unwrap();

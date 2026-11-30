@@ -1,11 +1,7 @@
 #![cfg(target_os = "linux")]
 //! Store maintenance forwards the updater's lease to the matched daemon.
 
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "../../../tests/support/user_fixture.rs"]
-mod user_fixture;
-
+use crate::{cli, user_fixture};
 use cagents::{
     daemon::{self, HostLease, RuntimePaths},
     model::HostSessionProof,

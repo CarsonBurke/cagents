@@ -354,8 +354,9 @@ the same optimized instrumentable binary with the variable unset and set.
 Keep source, provider rate, selected scope, focus preparation, observer actions
 and process identity receipts fixed. Record sampler overhead and ambient
 pressure; repeat controls separately when needed to measure variance. Source
-tests and headless `frame_cost` workloads do not replace native measurements,
-selection/Copy/accessibility validation, or complete history preservation.
+tests and headless `frame_cost::measurements` workloads do not replace native
+measurements, selection/Copy/accessibility validation, or complete history
+preservation.
 
 The focused recorder tests require the UI lane; include `development` for
 output-custody tests:
@@ -690,7 +691,8 @@ from the shared views' projection (`reconcile_shared_views`). The structural
 projection is split in turn, from `shared_topology` to `shared_postlude`, so
 its admission, overlay, per-view projection, save and release stages show
 apart. The ignored `changing_edge_timing` workload in
-`channel_open_workload.rs` reports these stages offline for edges that each
+`channel_open_workload/measurements.rs`, built with the `cagents-ui`
+`measurements` feature, reports these stages offline for edges that each
 rename one agent in the large workspace. An edge that
 changes nothing the window holds, such as the observer's copy of this window's
 own receipt, skips the reconciliation and the projection after it. At
@@ -718,13 +720,14 @@ qualifications; historical #2573 results are not measurements of this branch.
 ## Native chat viewport
 
 Run the headless viewport contract with optimized application code, separately
-from native application measurements:
+from native application measurements. Like the other timing workloads, it
+compiles only with the `measurements` feature:
 
 ```sh
-CARGO_BUILD_JOBS=2 cargo test --locked -p cagents-ui \
+scripts/cargo-gate test --locked -p cagents-ui --features measurements \
   --profile dev-runtime --config 'profile.dev-runtime.opt-level=2' \
   --config 'profile.dev-runtime.debug-assertions=false' --lib \
-  chat_ui::view::frame_cost::viewport_cost_with_a_megabyte_answer_and_three_hundred_tools \
+  chat_ui::view::frame_cost::measurements::viewport_cost_with_a_megabyte_answer_and_three_hundred_tools \
   -- --ignored --nocapture --test-threads=1
 ```
 
@@ -754,7 +757,7 @@ the 1 MiB answer has a 150 MB RSS growth budget. Switching away keeps the
 most recently hidden chats warm (`crates/cagents-ui/src/app/chat_ui/warm.rs`): at most 8, within
 an estimated 96 MiB of heap together, and none over 32 MiB, which goes cold as
 it hides. The estimate is calibrated against the heap cooling frees, measured
-by `frame_cost::what_a_warm_hidden_chat_holds`. After switching away from a
+by `frame_cost::measurements::what_a_warm_hidden_chat_holds`. After switching away from a
 chat that goes cold, the UI must return within 30 MB of its prior baseline;
 while chats are warm, within 30 MB of that baseline plus their estimate. Record
 RSS for 1, 4, 8 and 9 hidden chats, the ninth sending the first cold. Freed
