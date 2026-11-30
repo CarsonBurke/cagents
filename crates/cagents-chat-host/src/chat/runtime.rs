@@ -251,10 +251,9 @@ impl Drop for InputEffects {
     }
 }
 
-type CommandRequest = (
-    ActorCommand,
-    crossbeam_channel::Sender<Result<(), Rejection>>,
-);
+type CommandRequest = (ActorCommand, CommandReply);
+/// Where the actor answers a command: taken, or why not.
+type CommandReply = crossbeam_channel::Sender<Result<(), Rejection>>;
 
 /// How the courier gives a conversation messages from other sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1021,6 +1020,7 @@ impl LocalHandle {
                     scanned: 0,
                     pending: VecDeque::new(),
                     first_model_reply: None,
+                    courier_reply: None,
                     offset: 0,
                     queued: 0,
                     stderr: VecDeque::new(),
@@ -1254,6 +1254,13 @@ impl LocalHandle {
                         .lock()
                         .unwrap_or_else(|p| p.into_inner()) =
                         actor.adapter.recovery_queue().map(Arc::from);
+                }
+                if let Some(reply) = actor.courier_reply.take() {
+                    // The steer was written, so the provider may have taken
+                    // it: a message reaches a conversation at most once.
+                    let _ = reply.send(Err(Rejection::Unacknowledged(
+                        "The provider closed before it said whether it took the message".into(),
+                    )));
                 }
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
@@ -3152,7 +3159,9 @@ struct Actor {
     scanned: usize,
     pending: VecDeque<QueuedWrite>,
     /// The provider's first model and effort replies may arrive separately.
-    first_model_reply: Option<crossbeam_channel::Sender<Result<(), Rejection>>>,
+    first_model_reply: Option<CommandReply>,
+    /// The courier waiting to hear whether the provider took its steer.
+    courier_reply: Option<CommandReply>,
     offset: usize,
     queued: usize,
     stderr: VecDeque<u8>,
@@ -4419,6 +4428,8 @@ impl Actor {
                 self.adapter.interrupt_interactive_turn()
             } else if tracked_compaction.is_some() {
                 self.adapter.tracked_compaction()
+            } else if courier_steer {
+                self.adapter.courier_steer(command)
             } else {
                 match run {
                     Some(run) => self.adapter.command_for_run(run, command),
@@ -4455,6 +4466,13 @@ impl Actor {
                         && self.adapter.first_model_pending()
                     {
                         self.first_model_reply = Some(reply);
+                    } else if result.is_ok()
+                        && courier_steer
+                        && self.adapter.courier_steer_pending()
+                    {
+                        // Delivered only once the provider says it took it.
+                        self.courier_reply = Some(reply);
+                        self.publish_activity();
                     } else {
                         let _ = reply.send(result.clone().map_err(Rejection::Unacknowledged));
                     }
@@ -4948,7 +4966,13 @@ impl Actor {
                 crate::agent_execution::ProviderEvent::Scope => {}
             }
         }
+        let courier_answer = self.courier_steer_answer();
         self.publish_activity();
+        // After publishing, so a courier that hears back sees whether the
+        // conversation now takes its next message.
+        if let Some((reply, outcome)) = courier_answer {
+            let _ = reply.send(outcome);
+        }
         if self.first_model_reply.is_some()
             && !self.adapter.first_model_pending()
             && let Some(reply) = self.first_model_reply.take()
@@ -5121,17 +5145,35 @@ impl Actor {
             (self.notify)(Update::FailureChanged);
         }
     }
+    /// The provider's answer to the courier's steer, once it has one, with
+    /// the courier waiting for it.
+    fn courier_steer_answer(&mut self) -> Option<(CommandReply, Result<(), Rejection>)> {
+        let outcome = self.adapter.take_courier_steer()?;
+        let Some(reply) = self.courier_reply.take() else {
+            // The courier stopped waiting, so it counts the message delivered.
+            if let Err(error) = outcome {
+                tracing::warn!(
+                    %error,
+                    "the provider refused a courier steer after the courier stopped waiting"
+                );
+            }
+            return None;
+        };
+        Some((reply, outcome.map_err(Rejection::Refused)))
+    }
     /// Whether the courier may steer messages into the running turn: the
-    /// snapshot allows it, the provider takes them into this turn as it is
-    /// given them, the turn answers no correlated run, whose reply they
-    /// would change, and it is neither compacting nor being stopped. What
-    /// the courier is told and what the actor admits are this one judgement.
+    /// snapshot allows it, the provider takes them into this turn, the turn
+    /// answers no correlated run, whose reply they would change, it is
+    /// neither compacting nor being stopped, and no earlier steer awaits the
+    /// provider's answer. What the courier is told and what the actor admits
+    /// are this one judgement.
     fn courier_may_steer(&self, state: &Snapshot) -> bool {
         accepts_courier_steer(state)
             && !self.adapter.compaction_pending()
             && !self.stop.load(Ordering::Acquire)
             && self.adapter.courier_steers()
             && self.execution.active().is_none()
+            && self.courier_reply.is_none()
     }
 
     fn publish_activity(&mut self) {

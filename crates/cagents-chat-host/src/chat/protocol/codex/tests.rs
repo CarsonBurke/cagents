@@ -2385,6 +2385,8 @@ fn adapter() -> Codex {
         ready: true,
         attached: true,
         direct_input: true,
+        courier_steer: None,
+        courier_refused_turn: None,
         cursor: None,
         history_initialized: false,
         history_loading: false,
@@ -7437,6 +7439,98 @@ fn changing_model_never_sends_control_to_a_running_turn() {
             })
             .is_err()
     );
+}
+
+#[test]
+fn a_courier_steer_is_delivered_once_codex_takes_it_and_refused_quietly_otherwise() {
+    let steer = |adapter: &mut Codex| {
+        adapter
+            .courier_steer(Command::Prompt {
+                text: "from a peer".into(),
+                attachments: vec![],
+                mode: PromptMode::Steer,
+            })
+            .unwrap()
+    };
+    let mut adapter = adapter();
+    adapter.busy = true;
+    adapter.turn = Some("active".into());
+    // Not before Codex has named the turn it runs.
+    assert!(!adapter.courier_steers());
+    adapter.observed_turn_start = Some("active".into());
+    assert!(adapter.courier_steers());
+    let sent = steer(&mut adapter);
+    assert_eq!(sent.writes[0]["method"], "turn/steer");
+    assert_eq!(
+        sent.writes[0]["params"],
+        json!({"threadId":"thread-exact","expectedTurnId":"active","input":[{"type":"text","text":"from a peer"}]})
+    );
+    // Undecided until Codex answers, and one at a time.
+    assert!(adapter.courier_steer_pending());
+    assert!(!adapter.courier_steers());
+    assert_eq!(adapter.take_courier_steer(), None);
+    let taken = adapter
+        .receive(json!({"id":sent.writes[0]["id"],"result":{"turnId":"active"}}))
+        .unwrap();
+    assert!(
+        !taken
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. }))
+    );
+    assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+    assert_eq!(adapter.take_courier_steer(), None);
+    assert!(adapter.courier_steers());
+
+    // A refusal is the courier's to act on, not the conversation's error,
+    // and the turn that refused is not asked again.
+    let sent = steer(&mut adapter);
+    let refused = adapter
+        .receive(json!({"id":sent.writes[0]["id"],"error":{"code":-32600,"message":"cannot steer a review turn"}}))
+        .unwrap();
+    assert!(
+        !refused
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. }))
+    );
+    assert_eq!(
+        adapter.take_courier_steer(),
+        Some(Err("cannot steer a review turn".into()))
+    );
+    assert!(!adapter.courier_steers());
+    assert!(
+        adapter
+            .courier_steer(Command::Prompt {
+                text: "again".into(),
+                attachments: vec![],
+                mode: PromptMode::Steer,
+            })
+            .is_err()
+    );
+    adapter.turn = Some("next".into());
+    adapter.observed_turn_start = Some("next".into());
+    assert!(adapter.courier_steers());
+    // Nor is anything but a steering prompt sent as one.
+    assert!(adapter.courier_steer(Command::Interrupt).is_err());
+    // The person's own steer keeps its error in the conversation.
+    let person = adapter
+        .command(Command::Prompt {
+            text: "mine".into(),
+            attachments: vec![],
+            mode: PromptMode::Steer,
+        })
+        .unwrap();
+    let failed = adapter
+        .receive(json!({"id":person.writes[0]["id"],"error":{"code":-32600,"message":"no"}}))
+        .unwrap();
+    assert!(
+        failed
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. }))
+    );
+    assert_eq!(adapter.take_courier_steer(), None);
 }
 
 #[test]

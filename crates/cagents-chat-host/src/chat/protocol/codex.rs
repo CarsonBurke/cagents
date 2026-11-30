@@ -551,6 +551,8 @@ fn create_inner(
             ready: false,
             attached: false,
             direct_input: false,
+            courier_steer: None,
+            courier_refused_turn: None,
             cursor: None,
             history_initialized: false,
             history_loading: false,
@@ -727,6 +729,11 @@ enum Pending {
     /// history/context refresh. The provider reports the turn separately.
     Compact,
     Other,
+    /// The courier's steer of the turn, whose answer says whether Codex took
+    /// it into that turn.
+    CourierSteer {
+        turn: String,
+    },
     SideQuestion {
         id: String,
         turn: String,
@@ -949,6 +956,12 @@ struct Codex {
     ready: bool,
     attached: bool,
     direct_input: bool,
+    /// Codex's answer to the courier's last steer, until the actor takes it.
+    courier_steer: Option<Result<(), String>>,
+    /// The turn that last refused a courier's steer, which is not asked
+    /// again: Codex refuses a review or compaction turn for as long as it
+    /// runs.
+    courier_refused_turn: Option<String>,
     cursor: Option<String>,
     history_initialized: bool,
     history_loading: bool,
@@ -2775,6 +2788,58 @@ impl Adapter for Codex {
                 .any(|pending| matches!(pending, Pending::Compact))
     }
 
+    fn courier_steers(&self) -> bool {
+        // A turn Codex has named, with nothing about to start or compact
+        // ahead of the message. Once it answers `turn/steer`, it records
+        // what it took into that turn even if the turn then ends.
+        self.ready
+            && self.direct_input
+            && self.busy
+            && self.turn.is_some()
+            && self.turn == self.observed_turn_start
+            && self.turn != self.courier_refused_turn
+            && !self.courier_steer_pending()
+            && self.courier_steer.is_none()
+            && !self.compaction_admission_pending()
+    }
+
+    fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
+        let Command::Prompt {
+            text,
+            attachments,
+            mode: PromptMode::Steer,
+        } = command
+        else {
+            return Err("The courier steers only a prompt".into());
+        };
+        if !self.courier_steers() {
+            return Err("This Codex turn takes no message now".into());
+        }
+        let turn = self
+            .turn
+            .clone()
+            .ok_or("There is no known active Codex turn to steer")?;
+        let input = self.input(text, attachments)?;
+        let mut step = Step::default();
+        self.call(
+            &mut step,
+            "turn/steer",
+            json!({"threadId":self.thread,"expectedTurnId":turn,"input":input}),
+            Pending::CourierSteer { turn },
+        )?;
+        Ok(step)
+    }
+
+    fn courier_steer_pending(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::CourierSteer { .. }))
+    }
+
+    fn take_courier_steer(&mut self) -> Option<Result<(), String>> {
+        self.courier_steer.take()
+    }
+
     fn compaction_admission_pending(&self) -> bool {
         self.compaction_pending()
             || self
@@ -3167,6 +3232,16 @@ impl Codex {
                 self.history_loading = false;
             }
             if let Some(error) = frame.get("error") {
+                // The courier delivers it after the turn instead; the
+                // conversation has nothing to show for it.
+                if let Pending::CourierSteer { turn } = pending {
+                    self.courier_refused_turn = Some(turn);
+                    self.courier_steer = Some(Err(error["message"]
+                        .as_str()
+                        .unwrap_or("Codex refused the steer")
+                        .to_owned()));
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::Compact) {
                     self.compaction_starting = false;
                     if self
@@ -4186,6 +4261,7 @@ impl Codex {
                         self.thread_state(&result["thread"], true, &mut step)?;
                     }
                 }
+                Pending::CourierSteer { .. } => self.courier_steer = Some(Ok(())),
             }
             return Ok(step);
         }
