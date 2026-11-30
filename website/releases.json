@@ -3,12 +3,8 @@
     "tag": "v0.2.6",
     "date": "2026-11-29",
     "headline": "Ask side questions while an agent works, pick models by provider, and read PDFs in the browser pane.",
-    "platforms": [
-      "Linux gets an AppImage you download and open, and Macs get a disk image you drag to Applications.",
-      "Ceditor now installs and updates together with cagents."
-    ],
     "new": [
-      "Type /btw and a question while an agent works. The answer appears above the composer, and the turn keeps going.",
+      "In Claude Code and Codex chats, type /btw and a question while the agent works. The answer appears above the composer, and the turn keeps going.",
       "The model picker lists one provider's models at a time; choose the provider from a rail of icons.",
       "PDFs open in the browser pane with page, zoom and dark-color controls. Files it can't display are offered as downloads.",
       "Paste or attach an image in a window connected to another computer, and cagents sends it to that computer.",
@@ -19,15 +15,17 @@
       "Windows and sessions are saved when you log out or the system shuts cagents down.",
       "Importing browser logins finds Helium, Edge, Vivaldi, Opera, LibreWolf and other installed browsers.",
       "On computers that draw with OpenGL, usage rings no longer leave ghost copies across the window."
+    ],
+    "install": [
+      "Linux: an AppImage you download and open.",
+      "macOS: a disk image you drag to Applications.",
+      "Ceditor now installs and updates together with cagents."
     ]
   },
   {
     "tag": "v0.2.4",
     "date": "2026-11-28",
     "headline": "The first build for Apple silicon Macs, with hunk staging, guided conflict resolution and chats that reconnect by themselves.",
-    "platforms": [
-      "First macOS release, for Apple silicon Macs with macOS 11 or newer, installed from a terminal."
-    ],
     "new": [
       "Stage, unstage or revert a single hunk from the diff.",
       "Resolve merge, rebase and cherry-pick conflicts from the Changes panel, without staging a file that still has conflict markers.",
@@ -40,6 +38,9 @@
       "Letter shortcuts work on non-Latin keyboard layouts.",
       "Notices show commands in full, with a copy button.",
       "A worktree behind its open pull request is no longer marked as unpushed."
+    ],
+    "install": [
+      "Apple silicon Macs with macOS 11 or newer, installed from a terminal."
     ]
   },
   {
@@ -79,16 +80,16 @@
   {
     "tag": "v0.1.2",
     "date": "2026-09-11",
-    "headline": "The first release: a desktop workspace for coding agents, terminals and Git worktrees.",
-    "platforms": [
-      "Linux on x86_64 with Wayland and glibc 2.35 or newer."
-    ],
+    "headline": "The first stable release: a desktop workspace for coding agents, terminals and Git worktrees.",
     "new": [
       "Run coding-agent sessions beside terminals, repositories and Git worktrees in one window, with a built-in browser.",
       "A browserless build that opens links in your default browser.",
       "Ceditor, the editor inside cagents, also comes as a standalone app.",
       "A background process keeps your terminals and agents running, and the cagents command scripts it.",
       "Update installs a newer release after checking its downloads."
+    ],
+    "install": [
+      "Linux on x86_64 with Wayland and glibc 2.35 or newer."
     ]
   }
 ]

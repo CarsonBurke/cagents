@@ -4,7 +4,7 @@
 import { readFileSync } from "node:fs";
 import { SITE } from "./downloads.js";
 import { escapeHtml } from "./html.js";
-import { arrowLink } from "./links.js";
+import { renderArrowLinks } from "./links.js";
 import { pageMetadata } from "./seo.js";
 
 const repository = "https://github.com/CarsonBurke/cagents";
@@ -47,7 +47,7 @@ export function validateCurated(entries) {
     if (typeof entry.headline !== "string" || entry.headline.trim() === "") throw new Error(`${entry.tag} needs a headline`);
     if (!sentences(entry.new) || entry.new.length < 1 || entry.new.length > 5) throw new Error(`${entry.tag} needs one to five New items`);
     if (entry.fixed !== undefined && (!sentences(entry.fixed) || entry.fixed.length > 4)) throw new Error(`${entry.tag} lists at most four Fixed items`);
-    if (entry.platforms !== undefined && !sentences(entry.platforms)) throw new Error(`${entry.tag} platforms must be sentences`);
+    if (entry.install !== undefined && (!sentences(entry.install) || entry.install.length > 3)) throw new Error(`${entry.tag} lists at most three Install notes`);
   }
   return entries;
 }
@@ -77,14 +77,21 @@ export function publishedReleases(list) {
 }
 
 // The releases the page lists, newest first. `published` is GitHub's list, or
-// null when it couldn't be read. Once it is read, a curated release that isn't
-// published yet waits for publication, so a summary can land before its
-// release; without it, every curated release is shown.
+// null when it couldn't be read. A summary can land before its release, so
+// once the list is read, a curated release newer than every published one
+// waits for publication. Older ones are shown even when the list, one page of
+// GitHub's newest, has no room for them. A published release's own date wins
+// over the curated one, which was written before publishing.
 export function releaseNotes(curated, published) {
   const live = published === null ? null : new Map(publishedReleases(published).map((release) => [release.tag_name, release]));
+  const newest = live && [...live.keys()].sort(compareVersions)[0];
+  const upcoming = (tag) => live !== null && !live.has(tag) && (newest === undefined || compareVersions(tag, newest) < 0);
   const entries = curated
-    .filter(({ tag }) => live === null || live.has(tag))
-    .map((entry) => ({ ...entry, publishedAt: live?.get(entry.tag)?.published_at ?? `${entry.date}T00:00:00Z` }));
+    .filter(({ tag }) => !upcoming(tag))
+    .map((entry) => {
+      const publishedAt = live?.get(entry.tag)?.published_at;
+      return publishedAt ? { ...entry, date: publishedAt.slice(0, 10), publishedAt } : { ...entry, publishedAt: `${entry.date}T00:00:00Z` };
+    });
   const known = new Set(curated.map(({ tag }) => tag));
   for (const release of live?.values() ?? []) {
     if (known.has(release.tag_name)) continue;
@@ -132,15 +139,21 @@ const list = (title, items, id) => items?.length
             <ul class="release-items" aria-labelledby="${id}">${items.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`
   : "";
 
+// Every release has this link, so it names its release to assistive
+// technology through the release's heading.
+const moreLink = (tag) => renderArrowLinks(
+  `<a class="arrow-link" href="${releaseUrl(tag)}" aria-describedby="${tag}-title">Full release notes on GitHub</a>`,
+);
+
 function renderRelease(release, index) {
   const { tag, date } = release;
   const latest = index === 0 ? ` <span class="tag">Latest</span>` : "";
-  const summary = release.headline ? `
-            <p class="release-headline">${escapeHtml(release.headline)}</p>${
-              release.platforms?.length ? `
-            <p class="release-platforms">${release.platforms.map(escapeHtml).join(" ")}</p>` : ""}
-            ${list("New", release.new, `${tag}-new`)}
-            ${list("Fixed", release.fixed, `${tag}-fixed`)}` : "";
+  const summary = release.headline ? [
+    `<p class="release-headline">${escapeHtml(release.headline)}</p>`,
+    list("New", release.new, `${tag}-new`),
+    list("Fixed", release.fixed, `${tag}-fixed`),
+    list("Install", release.install, `${tag}-install`),
+  ].filter(Boolean).map((part) => `\n            ${part}`).join("") : "";
   return `<li>
         <article class="release${release.headline ? "" : " uncurated"}" id="${tag}" aria-labelledby="${tag}-title">
           <header class="release-meta">
@@ -148,7 +161,7 @@ function renderRelease(release, index) {
             <time datetime="${date}">${formatDate(date)}</time>
           </header>
           <div class="release-body">${summary}
-            <p class="release-more">${arrowLink(releaseUrl(tag), "Full release notes on GitHub")}</p>
+            <p class="release-more">${moreLink(tag)}</p>
           </div>
         </article>
       </li>`;
@@ -170,7 +183,7 @@ export function releasesFeed(releases) {
   const entries = releases.map((release) => {
     const items = (title, list) => list?.length ? `<h3>${title}</h3><ul>${list.map((item) => `<li>${escapeHtml(item)}</li>`).join("")}</ul>` : "";
     const content = release.headline
-      ? `<p>${escapeHtml(release.headline)}</p>${release.platforms?.length ? `<p>${release.platforms.map(escapeHtml).join(" ")}</p>` : ""}${items("New", release.new)}${items("Fixed", release.fixed)}`
+      ? `<p>${escapeHtml(release.headline)}</p>${items("New", release.new)}${items("Fixed", release.fixed)}${items("Install", release.install)}`
       : "";
     const body = `${content}<p><a href="${releaseUrl(release.tag)}">Full release notes on GitHub</a></p>`;
     return `  <entry>

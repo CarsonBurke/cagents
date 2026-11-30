@@ -36,7 +36,7 @@ test("curated releases name unique stable tags, real dates and short lists", () 
     assert.equal(new Date(`${release.date}T00:00:00Z`).toISOString().slice(0, 10), release.date);
     assert.ok(release.new.length >= 1 && release.new.length <= 5, `${release.tag} New`);
     assert.ok((release.fixed ?? []).length <= 4, `${release.tag} Fixed`);
-    for (const item of [release.headline, ...release.new, ...(release.fixed ?? []), ...(release.platforms ?? [])]) {
+    for (const item of [release.headline, ...release.new, ...(release.fixed ?? []), ...(release.install ?? [])]) {
       assert.ok(item.length <= 200, `${release.tag}: keep "${item}" short`);
       assert.doesNotMatch(item, /#\d|\b(?:feat|fix|perf)\(/, `${release.tag}: "${item}" reads like a commit`);
     }
@@ -56,7 +56,8 @@ test("curated content that can't render fails validation", () => {
     [{ new: [] }, /New/],
     [{ new: ["1", "2", "3", "4", "5", "6"] }, /New/],
     [{ fixed: ["1", "2", "3", "4", "5"] }, /Fixed/],
-    [{ platforms: "Linux" }, /platforms/],
+    [{ install: "Linux" }, /Install/],
+    [{ install: ["1", "2", "3", "4"] }, /Install/],
   ]) {
     assert.throws(() => validateCurated([{ ...good, ...change }]), message, JSON.stringify(change));
   }
@@ -72,9 +73,10 @@ test("every curated release renders with its anchor, date, lists and GitHub link
     assert.ok(entry, release.tag);
     assert.match(entry, new RegExp(`<h2 id="${release.tag}-title">${release.tag.replace(/\./g, "\\.")}`));
     assert.match(entry, new RegExp(`<time datetime="${release.date}">[A-Z][a-z]+ \\d{1,2}, \\d{4}</time>`));
-    assert.ok(entry.includes(`<a class="arrow-link" href="${releaseUrl(release.tag)}"><span>Full release notes on GitHub</span><svg class="arrow"`));
-    assert.equal([...entry.matchAll(/<ul class="release-items"/g)].length, release.fixed ? 2 : 1);
-    for (const item of [...release.new, ...(release.fixed ?? [])]) {
+    assert.ok(entry.includes(`<a class="arrow-link" href="${releaseUrl(release.tag)}" aria-describedby="${release.tag}-title">Full release notes on <span class="arrow-tail">GitHub<svg class="arrow"`));
+    const headings = [...entry.matchAll(/<h3 id="[^"]+">([^<]+)<\/h3>\s*<ul class="release-items"/g)].map(([, heading]) => heading);
+    assert.deepEqual(headings, ["New", ...(release.fixed ? ["Fixed"] : []), ...(release.install ? ["Install"] : [])]);
+    for (const item of [...release.new, ...(release.fixed ?? []), ...(release.install ?? [])]) {
       assert.ok(entry.includes(item.replace(/&/g, "&amp;").replace(/</g, "&lt;")), item);
     }
   }
@@ -125,6 +127,22 @@ test("a summary that lands before its release is published waits for it", () => 
   const notes = releaseNotes([upcoming, ...curated], githubList);
   assert.ok(!notes.some(({ tag }) => tag === "v9.0.0"), "GitHub has no such release yet");
   assert.deepEqual(releaseNotes([upcoming, ...curated], githubList.concat(published("v9.0.0", "2027-01-02T00:00:00Z"))).map(({ tag }) => tag)[0], "v9.0.0");
+});
+
+test("a published release's own date replaces the curated one", () => {
+  const [latest] = curated;
+  const notes = releaseNotes(curated, [published(latest.tag, "2030-01-02T03:04:05Z")]);
+  assert.equal(notes[0].date, "2030-01-02");
+  assert.match(article(render(notes), latest.tag), /<time datetime="2030-01-02">January 2, 2030<\/time>/);
+  assert.equal(releaseNotes(curated, null)[0].date, latest.date);
+});
+
+test("an older curated release stays listed when GitHub's page of releases leaves it out", () => {
+  // GitHub's list is one page of its newest releases.
+  const page = Array.from({ length: 100 }, (_, index) => published(`v9.${index}.0`, "2030-01-01T00:00:00Z"));
+  const tags = releaseNotes(curated, page).map(({ tag }) => tag);
+  for (const { tag } of curated) assert.ok(tags.includes(tag), tag);
+  assert.equal(tags.length, 100 + curated.length);
 });
 
 test("without GitHub, every curated release still renders", () => {

@@ -1775,17 +1775,6 @@ main:has(> .closing:last-child) + .footer {
   line-height: 1.5;
 }
 
-.release-platforms {
-  justify-self: stretch;
-  margin-top: 1rem;
-  padding: 0.75rem 1rem;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 0.9375rem;
-}
-
 .release-body h3 {
   margin-top: 1.75rem;
   font-size: 1rem;

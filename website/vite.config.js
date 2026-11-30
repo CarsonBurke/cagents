@@ -19,9 +19,10 @@ const latestRelease = () => (release ??= process.env.CAGENTS_SITE_OFFLINE ? Prom
 
 // The release notes: releases.json, completed by one read of GitHub's release
 // list (skipped offline, when the page lists only the curated releases).
-let notes;
-const releaseNotesList = () => (notes ??= (process.env.CAGENTS_SITE_OFFLINE ? Promise.resolve(null) : fetchReleases())
-  .then((published) => releaseNotes(loadCurated(root), published)));
+// releases.json is read on every render, so the dev server shows its edits.
+let published;
+const releaseNotesList = async () => releaseNotes(loadCurated(root),
+  await (published ??= process.env.CAGENTS_SITE_OFFLINE ? Promise.resolve(null) : fetchReleases()));
 
 export default defineConfig({
   base: "./",
