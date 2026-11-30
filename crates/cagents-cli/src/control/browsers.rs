@@ -12,6 +12,7 @@ pub(super) fn execute(
     context: &ProjectChannelContext,
 ) -> Result<CommandOutput, AppError> {
     let mut client = context.connect(true)?;
+    let agent = context.authority.token().is_some();
     match command {
         BrowserCommand::Open { url } => {
             let url = url
@@ -50,7 +51,7 @@ pub(super) fn execute(
             let panes = list(&mut client)?;
             Ok(CommandOutput {
                 command: "browser.list",
-                human: list_lines(&panes),
+                human: list_lines(&panes, agent),
                 data: json!({ "browsers": panes }),
             })
         }
@@ -108,9 +109,16 @@ fn resolve(client: &mut ControlClient, id: &str) -> Result<BrowserId, AppError> 
     }
 }
 
-fn list_lines(panes: &[BrowserPane]) -> String {
+/// The panes, one per line; an agent session, `agent`, is told how to open
+/// one when it has none.
+fn list_lines(panes: &[BrowserPane], agent: bool) -> String {
     if panes.is_empty() {
-        return "No browser panes. Open one with `cagents browser open URL`.".into();
+        return if agent {
+            "No browser panes. Open one with `cagents browser open URL`."
+        } else {
+            "No agent browser panes are open."
+        }
+        .into();
     }
     panes
         .iter()
@@ -137,21 +145,29 @@ fn short(browser: BrowserId) -> String {
     browser.to_string()[..8].to_owned()
 }
 
-/// The daemon's refusal says what to do instead; keep it as its sentence.
+/// The daemon's refusal says what to do instead; keep it as its sentence,
+/// with the kind its beginning names. A limit is retryable once a pane
+/// closes.
 fn refusal(error: ControlError) -> AppError {
     match error {
         ControlError::Remote {
             code: code @ (ProtocolErrorCode::PermissionDenied | ProtocolErrorCode::InvalidRequest),
             message,
             ..
-        } => AppError::new(
-            if code == ProtocolErrorCode::PermissionDenied {
-                "permission_denied"
-            } else {
-                "invalid_target"
-            },
-            message,
-        ),
+        } => {
+            let kind = cagents::browser_agent::refusals::kind(&message).unwrap_or(
+                if code == ProtocolErrorCode::PermissionDenied {
+                    "permission_denied"
+                } else {
+                    "invalid_target"
+                },
+            );
+            AppError {
+                kind,
+                message,
+                details: Some(json!({ "code": code, "retryable": kind == "limit_reached" })),
+            }
+        }
         error => protocol_error(error),
     }
 }
@@ -184,11 +200,12 @@ mod tests {
     #[test]
     fn the_list_says_who_controls_each_pane() {
         assert_eq!(
-            list_lines(&[]),
+            list_lines(&[], true),
             "No browser panes. Open one with `cagents browser open URL`."
         );
+        assert_eq!(list_lines(&[], false), "No agent browser panes are open.");
         let panes = [pane(BrowserControl::Agent), pane(BrowserControl::Person)];
-        let lines = list_lines(&panes);
+        let lines = list_lines(&panes, true);
         let lines = lines.lines().collect::<Vec<_>>();
         assert_eq!(
             lines[0],
@@ -198,6 +215,50 @@ mod tests {
             )
         );
         assert!(lines[1].ends_with("(taken over by the person from scout)"));
+    }
+
+    /// Each refusal is reported with the kind its beginning names.
+    #[test]
+    fn refusals_name_their_kind() {
+        use cagents::browser_agent::refusals;
+        let kind = |code, message: &str| {
+            refusal(ControlError::Remote {
+                code,
+                message: message.into(),
+                retryable: false,
+            })
+        };
+        let limit = kind(
+            ProtocolErrorCode::InvalidRequest,
+            &format!(
+                "{}this session already has 8 browser panes open",
+                refusals::LIMIT
+            ),
+        );
+        assert_eq!(limit.kind, "limit_reached");
+        assert_eq!(limit.details.unwrap()["retryable"], true);
+        for (message, expected) in [
+            (refusals::SESSION_CLOSED.to_owned(), "refused"),
+            (format!("{}, so ...", refusals::NO_SESSION_PANE), "refused"),
+            (format!("{}0b5a: it closed", refusals::UNKNOWN), "not_found"),
+            (format!("{}0b5a", refusals::CLOSED_BY_PERSON), "not_found"),
+            (
+                "An agent's browser pane opens http".into(),
+                "invalid_target",
+            ),
+        ] {
+            let error = kind(ProtocolErrorCode::InvalidRequest, &message);
+            assert_eq!(error.kind, expected, "{message}");
+            assert_eq!(error.message, message);
+        }
+        assert_eq!(
+            kind(
+                ProtocolErrorCode::PermissionDenied,
+                "belongs to another session"
+            )
+            .kind,
+            "permission_denied"
+        );
     }
 
     /// A daemon from before browser panes refuses the connection by its
