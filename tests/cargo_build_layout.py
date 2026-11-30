@@ -212,6 +212,19 @@ class CargoBuildLayout(unittest.TestCase):
         self.write(self.build / "debug/build/unfingerprinted/fedcba9876543210/out/loose.rlib")
         self.assert_unknown(self.directories.profile("debug"))
 
+    def test_rustc_scratch_directories_are_debris_only_to_a_caller_handling_it(self):
+        fingerprint, library, dependencies, output = self.legacy(unit_hash="0123456789abcdef")
+        scratch = self.write(self.build / "debug/deps/rmetaAb12Cd/full.rmeta").parent
+        self.assert_unknown(self.directories.profile("debug"))
+        profile = self.directories.profile("debug", allow_unfingerprinted=True)
+        self.assertEqual(profile.layout, "legacy")
+        self.assertEqual(profile.scratch, (scratch,))
+        self.assertEqual([unit.parts for unit in profile.units],
+                         [(fingerprint, library, dependencies, output.parent)])
+        # Only rustc's own name: another directory there is still unknown.
+        self.write(self.build / "debug/deps/rmeta-other/full.rmeta")
+        self.assert_unknown(self.directories.profile("debug", allow_unfingerprinted=True))
+
     def test_evicted_and_unfinished_units_do_not_hide_active_fingerprints(self):
         fingerprint, _, _, _ = self.modern()
         self.build.joinpath("debug/build/evicted").mkdir()

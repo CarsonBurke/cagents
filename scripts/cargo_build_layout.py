@@ -22,6 +22,10 @@ import sys
 UNIT_HASH = re.compile(r"[0-9a-f]{16}")
 LEGACY_UNIT = re.compile(r"(.+)-([0-9a-f]+)")
 HASHED_LIBRARY = re.compile(r"lib.+-[0-9a-f]{16}\.(rlib|rmeta)")
+# The scratch directory rustc writes crate metadata through beside its output
+# (tempfile's "rmeta" prefix and six random letters or digits). One whose
+# rustc was killed outlives it.
+RUSTC_SCRATCH = re.compile(r"rmeta[0-9A-Za-z]{6}")
 PROFILE_PARTS = (".fingerprint", "deps", "build")
 PROFILE_MARKERS = {*PROFILE_PARTS, "incremental"}
 PROFILE_LOCKS = (".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock")
@@ -200,6 +204,9 @@ class BuildProfile:
     build_script_outputs: tuple[Path, ...] = ()
     seed_parts: tuple[Path, ...] = ()
     clone_probe: Path | None = None
+    # rustc's scratch directories in deps/, recognized only for a caller
+    # handling old build debris; see RUSTC_SCRATCH.
+    scratch: tuple[Path, ...] = ()
 
     @property
     def known_layout(self):
@@ -213,8 +220,9 @@ class BuildProfile:
         per-unit out/*.d. Build-script output means only Cargo's output or
         run/stdout file, never similarly named files inside an OUT_DIR.
         A caller handling old build debris may allow recognizable outputs
-        with missing fingerprints. They are never members of an evictable
-        unit and do not by themselves establish a known layout.
+        with missing fingerprints, and rustc's scratch directories in deps/.
+        They are never members of an evictable unit and do not by themselves
+        establish a known layout.
         """
         target, build = Path(target_directory), Path(build_directory)
         unknown = cls(target, build)
@@ -248,9 +256,14 @@ class BuildProfile:
             outputs = {key: [] for key in legacy_units}
             dependencies = list(_files(target, ".d"))
             probe = None
+            scratch = []
             for output in _entries(build / "deps", parents_checked=True):
                 match = LEGACY_UNIT.fullmatch(output.name.split(".", 1)[0])
-                if not stat.S_ISREG(output.lstat().st_mode):
+                mode = output.lstat().st_mode
+                if allow_unfingerprinted and stat.S_ISDIR(mode) and RUSTC_SCRATCH.fullmatch(output.name):
+                    scratch.append(output)
+                    continue
+                if not stat.S_ISREG(mode):
                     return unknown
                 matching = legacy_hashes.get(match[2], ()) if match else ()
                 if len(matching) > 1:
@@ -342,7 +355,7 @@ class BuildProfile:
                 *orphaned_script_outputs, *(path for unit in units for path in unit.build_script_outputs))))
             layout = "mixed" if legacy and modern else "legacy" if legacy else "unit"
             return cls(target, build, layout, tuple(units), tuple(sorted(set(dependencies))),
-                       script_outputs, seed_parts, probe)
+                       script_outputs, seed_parts, probe, tuple(scratch))
         except (OSError, ValueError):
             return unknown
 
