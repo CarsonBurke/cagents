@@ -41,9 +41,14 @@ jobs:
       - name: Refuse missing, symlinked or unlisted suites and bad shell syntax
         run: python3 -I -B scripts/script-contracts verify
 
-      # A pull request that changes only Rust sources, which nothing here
-      # compiles, runs just the suites that read a changed one; any other
-      # change runs them all, as every main push does.
+      # The selection below can skip the suite that tests it, so it is tested
+      # here first, on every event.
+      - name: Test the suite planner
+        run: python3 -I -B tests/script_contracts.py
+
+      # A pull request that changes only Rust sources or Markdown, which
+      # nothing here compiles or renders, runs just the suites that read a
+      # changed file; any other change runs them all, as every main push does.
       - name: Plan suite jobs
         id: plan
         run: |
@@ -148,5 +153,8 @@ jobs:
           MATRIX: ${{ needs.plan.outputs.matrix }}
         run: |
           printf 'structure=%s source=%s suites=%s\n' "$PLAN" "$SOURCE" "$SUITES"
-          test "$PLAN" = success && test "$SOURCE" = success
+          # One test per line: errexit ignores a failure before the last
+          # command of an && list.
+          test "$PLAN" = success
+          test "$SOURCE" = success
           test "$SUITES" = success || { test "$SUITES" = skipped && test "$MATRIX" = '[]'; }

@@ -198,7 +198,35 @@ class RepositoryManifest(unittest.TestCase):
         # GitHub refuses an empty matrix, so the suites job is skipped instead,
         # and the result accepts that skip only when the plan selected nothing.
         self.assertIn("if: needs.plan.outputs.matrix != '[]'", workflow)
-        self.assertIn('test "$SUITES" = success || { test "$SUITES" = skipped && test "$MATRIX" = \'[]\'; }', workflow)
+        # The selection can skip this suite, so the planning job runs it first.
+        plan_job = workflow[workflow.index("  plan:"):workflow.index("  source:")]
+        self.assertLess(plan_job.index("run: python3 -I -B tests/script_contracts.py"),
+                        plan_job.index("scripts/script-contracts plan"))
+
+    def test_the_result_passes_only_when_every_job_passed_or_no_suite_was_selected(self):
+        workflow = (ROOT / ".github/workflows/script-contracts.yml").read_text()
+        step = workflow[workflow.index("- name: Require every contract job"):]
+        lines = step[step.index("        run: |\n") + len("        run: |\n"):].splitlines()
+        script = "\n".join(line[10:] for line in lines if line.startswith("          ") or not line.strip())
+        selected, empty = '[{"job":"tooling"}]', "[]"
+        for plan, source, suites, matrix, passes in (
+            ("success", "success", "success", selected, True),
+            ("success", "success", "skipped", empty, True),
+            ("success", "success", "skipped", selected, False),
+            ("success", "success", "failure", selected, False),
+            ("success", "success", "cancelled", selected, False),
+            ("success", "failure", "success", selected, False),
+            ("success", "cancelled", "skipped", empty, False),
+            ("failure", "success", "skipped", empty, False),
+            ("cancelled", "failure", "skipped", empty, False),
+            ("cancelled", "success", "skipped", "", False),
+        ):
+            with self.subTest(plan=plan, source=source, suites=suites, matrix=matrix):
+                # As GitHub runs a step: bash with errexit and pipefail.
+                result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                        env={"PLAN": plan, "SOURCE": source, "SUITES": suites, "MATRIX": matrix,
+                                             "PATH": os.environ["PATH"]}, capture_output=True, text=True)
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
 
     def test_a_rust_only_change_runs_the_suites_that_read_rust(self):
         def selected(*changed):

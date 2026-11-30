@@ -2162,8 +2162,10 @@ the plan cannot compute runs every suite, and every `main` push runs them all,
 so a dependency the manifest misses is caught as soon as it merges. When a
 suite starts reading Rust sources or Markdown from the checkout, directly or
 through Git, list them in its `sources` or `reads`; `verify` refuses a `reads`
-glob that matches no file. When no suite is selected, the suite jobs are
-skipped and `Script contracts` passes on the remaining jobs.
+glob that matches no file. The structure job runs the planner's own suite,
+`tests/script_contracts.py`, before planning, since the selection could skip
+it. When no suite is selected, the suite jobs are skipped and `Script
+contracts` passes on the remaining jobs.
 
 Run the same steps locally:
 

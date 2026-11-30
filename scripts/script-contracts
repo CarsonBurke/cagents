@@ -538,7 +538,8 @@ def select(jobs, changed):
         if suites:
             selected.append(Job(job.name, suites, job.shards))
     count = sum(len(job.suites) for job in selected)
-    return tuple(selected), (f"only Rust sources or Markdown changed ({len(changed)} paths), so {count} of "
+    paths = f"{len(changed)} path{'' if len(changed) == 1 else 's'}"
+    return tuple(selected), (f"only Rust sources or Markdown changed ({paths}), so {count} of "
                              f"{sum(len(job.suites) for job in jobs)} suites read one")
 
 
