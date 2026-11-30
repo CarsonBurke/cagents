@@ -1117,6 +1117,14 @@ class QueuedWork(unittest.TestCase):
     PHASES = [{"time": 0, "phase": "AwaitingConfirmation"}, {"time": 10, "phase": "WaitingForIdle"},
               {"time": 20, "phase": "ClosingWindows"}, {"time": 40, "phase": "Complete"}]
 
+    def test_only_a_report_of_loss_counts_as_lost(self):
+        lost = self.queued.LOST
+        for line in ("2 prompts were lost", "Not sent: Earlier message: x", "UNVERIFIED_BEHIND chat"):
+            self.assertTrue(lost.search(line), line)
+        for line in ("It was kept running; nothing was lost. Run `cagents daemon status`, then retry.",
+                     "Nothing is lost", "closed 3 conversations"):
+            self.assertFalse(lost.search(line), line)
+
     def assess(self, work, turns, phases=PHASES, **options):
         counts = {item["token"]: sum(item["token"] in p for row in turns if row["event"] == "started"
                                      for p in row["prompts"]) for item in work["items"]}

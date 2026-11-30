@@ -26,8 +26,9 @@ TURN_SECONDS = 'home/.claude/fixture-turn-seconds'
 # The update's own work between a drained turn's end and closing windows:
 # checking the drain, saving the census and preparing the windows.
 DRAIN_SLACK_SECONDS = 15
-# Phrases a transcript of the update must not hold about this work.
-LOST = re.compile(r'\blost\b|\bNot sent\b|UNVERIFIED_BEHIND', re.IGNORECASE)
+# Phrases a transcript of the update must not hold about this work. The
+# update's own reassurance, "nothing was lost", is not a loss.
+LOST = re.compile(r'(?<!nothing was )(?<!nothing is )\blost\b|\bNot sent\b|UNVERIFIED_BEHIND', re.IGNORECASE)
 DAEMON = re.compile(r'/versions/([^/]+)/bin/cagentsd$')
 
 
