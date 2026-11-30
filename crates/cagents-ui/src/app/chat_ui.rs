@@ -3183,6 +3183,10 @@ impl CachedItem {
                 }
             }
         }
+        // Snapshot the inline cache input once per cache change, including
+        // empty loading placeholders. Runtime routes full changed prose
+        // through admission instead, and disclosure and row factories reuse
+        // prepared roots.
         self.document = Some(prose_document::Document::snapshot(
             &self.markdown,
             preparation::retire_document,

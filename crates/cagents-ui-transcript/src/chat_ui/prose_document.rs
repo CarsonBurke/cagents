@@ -1,7 +1,8 @@
 //! Immutable publication roots shared by UI factories without cloning subtrees.
 //!
 //! Text has UI-local caches, so roots use Rc rather than claiming Sync. Only
-//! the raw Send graph crosses to the persistent reclaimer at its final release.
+//! the raw Send graph leaves the UI thread: at its final release it goes to
+//! the root's [`Retire`] function, such as a reclaimer on another thread.
 use super::{image_preview, markdown, virtualized};
 use crate::design;
 use cosmic::iced;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Stats {
     pub bytes: usize,
-    pub leaves: usize,
+    leaves: usize,
     nodes: usize,
     prose_bytes: usize,
     prose_rows: usize,
@@ -271,9 +272,9 @@ pub struct Data {
     disposed: Option<std::sync::mpsc::Sender<(std::thread::ThreadId, usize)>>,
 }
 impl Data {
-    /// Full transcript publications and rich coordination parts snapshot on
-    /// admitted parser workers. The bounded inline cache route also uses this
-    /// constructor; it does not intrinsically bound the supplied graph.
+    /// A copy of `content`'s items with their stats and outline. A caller
+    /// publishing large prose builds it on a worker thread; this does not
+    /// bound the supplied graph.
     pub fn snapshot(content: &markdown::Content) -> Self {
         Self::items(content.items().to_vec())
     }
@@ -348,10 +349,10 @@ impl Document {
             retire,
         }))
     }
-    /// Snapshot CachedItem::extend's inline cache input once per cache change,
-    /// including empty loading placeholders. This clones the supplied graph;
-    /// Runtime routes full changed prose through admission instead. Disclosure
-    /// and row factories reuse prepared roots; full workers transfer Data via new.
+    /// A root for a copy of `content`, built on this thread. It clones the
+    /// supplied graph, so large prose is better built as [`Data`] on a worker
+    /// and given to [`Self::new`]. Clones of a root share it rather than
+    /// copying the graph.
     pub fn snapshot(content: &markdown::Content, retire: Retire) -> Self {
         Self::new(Data::snapshot(content), retire)
     }
