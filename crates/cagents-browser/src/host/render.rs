@@ -226,12 +226,17 @@ wrap_render_process_handler! {
         ) {
             let (Some(frame), Some(context)) = (frame, context) else { return };
             let identifier = identifier(frame);
-            FRAMES.with(|frames| {
+            let released = FRAMES.with(|frames| {
                 let mut frames = frames.borrow_mut();
-                if frames.get(&identifier).is_some_and(|(kept, _)| kept.is_same(Some(context)) == 1) {
+                let current = frames.get(&identifier).is_some_and(|(kept, _)| kept.is_same(Some(context)) == 1);
+                if current {
                     frames.remove(&identifier);
                 }
+                current
             });
+            if released {
+                PASSWORD_FOCUSED.with(|frames| frames.borrow_mut().remove(&identifier));
+            }
         }
 
         fn on_focused_node_changed(

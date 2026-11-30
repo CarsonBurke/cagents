@@ -9,7 +9,6 @@
 (function (bridge) {
   'use strict';
   const view = globalThis;
-  const doc = view.document;
   const apply = Reflect.apply;
   const defineProperty = Object.defineProperty;
   const create = Object.create;
@@ -21,6 +20,10 @@
     return () => undefined;
   };
   const get = (object, read) => apply(read, object, []);
+  // The window outlives its first document when that navigates within its
+  // origin, so the document is looked up each time.
+  const documentOf = getter(view, 'document');
+  const currentDocument = () => get(view, documentOf);
 
   const addListener = EventTarget.prototype.addEventListener;
   const dispatch = EventTarget.prototype.dispatchEvent;
@@ -73,7 +76,7 @@
 
   // The focused element, inside open shadow roots too.
   const activeElement = () => {
-    let element = get(doc, documentActiveElement);
+    let element = get(currentDocument(), documentActiveElement);
     for (;;) {
       const root = element && get(element, shadowRoot);
       const inner = root && get(root, shadowActiveElement);
@@ -213,27 +216,26 @@
   // navigator.clipboard writes text the same way, from a focused document
   // the permissions policy lets write, as Chromium requires. Other kinds of
   // content can't reach the system, and the clipboard isn't read.
-  // Blink fills in the clipboard's prototype after this runs, so the methods
-  // go on the instance too. Chromium's own write only reaches Chromium's
-  // clipboard, never the system's.
+  // The methods go on the instance: Blink fills in the clipboard's prototype
+  // after this runs. Its own methods, still on the prototype, reach only
+  // Chromium's clipboard, never the system's.
   const clipboard = view.navigator && view.navigator.clipboard;
   if (clipboard) {
-    const Clipboard = view.Clipboard;
-    const targets = Clipboard ? [clipboard, Clipboard.prototype] : [clipboard];
     const refuse = (message) => reject(new Exception(message, 'NotAllowedError'));
     const focused = () => {
       try {
-        return apply(hasFocus, doc, []);
+        return apply(hasFocus, currentDocument(), []);
       } catch (_) {
         return false;
       }
     };
     const allowed = () => {
       try {
+        const doc = currentDocument();
         const policy = get(doc, policyOf) || get(doc, featurePolicyOf);
         return !policy || !allowsFeature || apply(allowsFeature, policy, ['clipboard-write']);
       } catch (_) {
-        return true;
+        return false;
       }
     };
     const refusal = () => {
@@ -241,11 +243,8 @@
       if (!focused()) return 'Document is not focused.';
       return null;
     };
-    const define = (name, value) => {
-      for (const target of targets) {
-        defineProperty(target, name, { configurable: true, writable: true, value });
-      }
-    };
+    const define = (name, value) =>
+      defineProperty(clipboard, name, { configurable: true, writable: true, value });
     define('writeText', function writeText(text) {
       if (arguments.length < 1) {
         return reject(new ArgumentError('writeText needs the text to write.'));
@@ -298,7 +297,7 @@
     });
     // Inserted only where the paste started: focus may have moved on.
     if (apply(dispatch, paste.target, [event]) && activeElement() === paste.focus) {
-      apply(execCommand, doc, ['insertText', false, text]);
+      apply(execCommand, currentDocument(), ['insertText', false, text]);
     }
   };
 })

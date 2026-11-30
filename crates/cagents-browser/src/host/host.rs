@@ -387,6 +387,7 @@ pub fn handle(request: Option<Request>) {
                     state.focused = focused;
                     if !focused {
                         state.input.forget_held();
+                        state.last_press = None;
                     }
                 }
             });
@@ -440,15 +441,17 @@ pub fn handle(request: Option<Request>) {
             let Some(browser) = browser_host(pane) else {
                 return;
             };
+            let paste_key = pressed && pastes(&translated.events, modifiers);
             for event in translated.events {
                 browser.send_keyboard_event(Some(&keyboard_event(event)));
             }
             if let Some(text) = translated.commit {
                 browser.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&NO_RANGE), 0);
             }
-            if pressed && pastes(&key, &code, modifiers) {
+            if paste_key {
                 with_host(|host| {
                     if let Some(state) = host.panes.get_mut(&pane) {
+                        forget_old_paste_keys(&mut state.paste_keys);
                         state.paste_keys.push_back(Instant::now());
                     }
                 });
@@ -460,10 +463,12 @@ pub fn handle(request: Option<Request>) {
     }
 }
 
-/// Whether a key is one Chromium pastes with on Linux: Ctrl+V, with Shift
-/// for plain text, by its place on the keyboard as Chromium's key code
-/// has it, or Shift+Insert.
-fn pastes(key: &str, code: &str, modifiers: wire::Modifiers) -> bool {
+/// Whether a key press is one Chromium pastes with on Linux: Ctrl+V, with
+/// Shift for plain text, or Shift+Insert. Chromium decides by the key code
+/// it is sent, which follows the layout, not the key's place.
+fn pastes(events: &[keys::KeyboardEvent], modifiers: wire::Modifiers) -> bool {
+    const VKEY_V: i32 = 0x56;
+    const VKEY_INSERT: i32 = 0x2D;
     let wire::Modifiers {
         shift,
         control,
@@ -471,7 +476,24 @@ fn pastes(key: &str, code: &str, modifiers: wire::Modifiers) -> bool {
         meta,
         ..
     } = modifiers;
-    !alt && !meta && ((control && code == "KeyV") || (shift && !control && key == "Insert"))
+    let Some(down) = events
+        .iter()
+        .find(|event| event.kind == KeyKind::RawKeyDown)
+    else {
+        return false;
+    };
+    !alt && !meta
+        && ((control && down.windows_key_code == VKEY_V)
+            || (shift && !control && down.windows_key_code == VKEY_INSERT))
+}
+
+fn forget_old_paste_keys(keys: &mut VecDeque<Instant>) {
+    while keys
+        .front()
+        .is_some_and(|pressed| pressed.elapsed() > PASTE_KEY_VALID)
+    {
+        keys.pop_front();
+    }
 }
 
 /// Keeps an input request for a pane whose paste is under way, to run once
@@ -537,6 +559,18 @@ pub fn release_held(pane: PaneId, generation: Option<u64>) {
     // A held key may begin another paste, which holds the rest again.
     for request in held.map(|held| held.keys).unwrap_or_default() {
         handle(Some(request));
+    }
+}
+
+/// A frame finished a paste. Input waits on while another paste is pending.
+pub fn pasted(pane: PaneId) {
+    let pending = with_host(|host| {
+        host.panes
+            .get(&pane)
+            .is_some_and(|state| !state.pastes.is_empty())
+    });
+    if !pending {
+        release_held(pane, None);
     }
 }
 
@@ -1145,13 +1179,7 @@ pub fn paste_requested(pane: PaneId, frame: String, token: i32) {
         let id = next_request(host);
         let state = host.panes.get_mut(&pane)?;
         // Only a paste the person asked for reads the clipboard.
-        while state
-            .paste_keys
-            .front()
-            .is_some_and(|pressed| pressed.elapsed() > PASTE_KEY_VALID)
-        {
-            state.paste_keys.pop_front();
-        }
+        forget_old_paste_keys(&mut state.paste_keys);
         if state.paste_keys.pop_front().is_none() {
             eprintln!("cagents-browser: ignored a paste without a paste key");
             return None;

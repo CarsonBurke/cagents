@@ -474,7 +474,7 @@ wrap_client! {
                     });
                     host::focused_field(pane, CefString::from(&frame.identifier()).to_string(), field);
                 }
-                render::PASTED_MESSAGE => host::release_held(pane, None),
+                render::PASTED_MESSAGE => host::pasted(pane),
                 render::COPY_MESSAGE if arguments.get_type(0) == ValueType::STRING => {
                     host::copied(pane, frame, CefString::from(&arguments.string(0)).to_string());
                 }
