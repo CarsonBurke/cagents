@@ -3052,21 +3052,25 @@ fn require_absent_checkpoint(path: &Path) -> Result<(), String> {
     };
     // The preparation caller can try mechanical completion without waiting
     // for a verifier that may itself be reading the serving daemon.
-    if let RetirementAcquisition::Acquired(guard) =
-        RetirementGuard::acquire_for(path, std::time::Duration::ZERO)?
-    {
-        guard.replay_checkpoint_claims(path, RetirementClaimScope::Any)?;
-        if let Some(retained) = checkpoint_custody(path)?.next().transpose()? {
-            return Err(unfinished_checkpoint_claim(&retained));
+    match RetirementGuard::acquire_for(path, std::time::Duration::ZERO)? {
+        RetirementAcquisition::Acquired(guard) => {
+            guard.replay_checkpoint_claims(path, RetirementClaimScope::Any)?;
+            if let Some(retained) = checkpoint_custody(path)?.next().transpose()? {
+                return Err(unfinished_checkpoint_claim(&retained));
+            }
+            if read_checkpoint(path)?.is_some() {
+                return Err(
+                    "An upgrade checkpoint appeared during archival; its bytes were preserved"
+                        .into(),
+                );
+            }
+            Ok(())
         }
-        if read_checkpoint(path)?.is_some() {
-            return Err(
-                "An upgrade checkpoint appeared during archival; its bytes were preserved".into(),
-            );
-        }
-        return Ok(());
+        RetirementAcquisition::Busy => Err(format!(
+            "Another update helper is still retiring the earlier checkpoint in custody at {}. Its bytes were preserved; retry once that helper finishes",
+            custody.display()
+        )),
     }
-    Err(unfinished_checkpoint_claim(&custody))
 }
 
 fn checkpoint_custody(
@@ -4337,6 +4341,16 @@ pub(crate) fn retirement_archive_available_for_source(
         return Ok(false);
     };
     Ok(&record.source == source && open_checkpoint(&proof.archive_path)?.is_some())
+}
+
+// A child that another thread forks while the guard is held shares the
+// lock's open file description until it reaches exec. Closing only this
+// descriptor would leave the retirement lock held for that long.
+impl Drop for RetirementGuard {
+    fn drop(&mut self) {
+        // SAFETY: the guard owns this open descriptor.
+        unsafe { libc::flock(self.lock.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 impl RetirementGuard {
