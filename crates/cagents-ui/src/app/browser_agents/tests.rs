@@ -344,13 +344,17 @@ fn only_the_persons_press_in_a_page_the_agent_controls_takes_it_over() {
 
 #[cfg(feature = "integrated-browser")]
 #[test]
-fn popups_from_pages_an_agent_still_has_ask_the_daemon() {
+fn popups_from_agent_pages_ask_the_daemon_or_are_blocked() {
     let url = Url::parse("https://example.test/popup").unwrap();
-    let (app, card, _) = app_with_agent_page(BrowserControl::Agent);
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
     assert!(app.browser_agent_popup(card, url.clone()).is_some());
-    // The person's pages and ended ones open popups as the person's.
-    let (app, card, _) = app_with_agent_page(BrowserControl::Ended);
-    assert!(app.browser_agent_popup(card, url.clone()).is_none());
+    assert!(app.browser_agent_notice(browser).is_none());
+    // An ended agent's page still runs in its profile: its popups are
+    // blocked, not opened as the person's.
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Ended);
+    assert!(app.browser_agent_popup(card, url.clone()).is_some());
+    assert!(app.browser_agent_notice(browser).is_some());
+    // The person's pages open popups as the person's.
     let (mut app, card, _) = app_with_agent_page(BrowserControl::Agent);
     app.workspace_model.browser_agents.clear();
     assert!(app.browser_agent_popup(card, url.clone()).is_none());
@@ -415,4 +419,20 @@ fn a_blocked_popup_says_when_its_agent_is_at_its_limit() {
         app.blocked_popup_notice(browser),
         "Blocked a popup: this agent has as many pages open as it may"
     );
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn a_page_the_model_lists_as_an_agents_leaves_the_record_of_the_persons() {
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
+    let listed = std::mem::take(&mut app.workspace_model.browser_agents);
+    app.browser_agents.recorded_persons(browser);
+    assert_eq!(app.browser_pane_owner(card, browser), Owner::Person);
+    app.workspace_model.browser_agents = listed;
+    drop(app.settle_browser_agents());
+    assert!(!app.browser_agents.persons.contains(&browser));
+    assert!(matches!(
+        app.browser_pane_owner(card, browser),
+        Owner::Agent(_)
+    ));
 }

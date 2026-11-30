@@ -404,6 +404,21 @@ impl Cagents {
         }
     }
 
+    /// Drops from the record of the person's panes any the model lists as
+    /// an agent's, so no later start opens one in the person's profile.
+    #[cfg(feature = "integrated-browser")]
+    fn forget_agents_browsers_as_persons(&mut self, agents: &[BrowserAgent]) {
+        let before = self.browser_agents.persons.len();
+        self.browser_agents
+            .persons
+            .retain(|browser| !agents.iter().any(|agent| agent.browser == *browser));
+        if self.browser_agents.persons.len() != before
+            && let Some(file) = &self.browser_agents.owners_file
+        {
+            file.save(self.browser_agents.persons.iter().copied().collect());
+        }
+    }
+
     /// Whether browser pane `card` is waiting for the daemon to say whose it
     /// is, and has waited long enough to say so.
     #[cfg(feature = "integrated-browser")]
@@ -438,8 +453,17 @@ impl Cagents {
             Launch::Wait => {
                 self.browser_agents.waiting.insert(card);
             }
-            Launch::Open(None) => self.remember_persons_browser(browser),
-            Launch::Open(Some(_)) | Launch::Unsupported => {}
+            // A daemon with no registry has no agents, so this is no guess.
+            // A verdict from the model's views could be one, which
+            // `reopen_agent_pages` corrects; recording it would repeat the
+            // mistake at every later start.
+            Launch::Open(None)
+                if self.shared_views.registry_unavailable
+                    && self.browser_agents.through.is_none() =>
+            {
+                self.remember_persons_browser(browser);
+            }
+            Launch::Open(_) | Launch::Unsupported => {}
         }
         launch
     }
@@ -487,6 +511,8 @@ impl Cagents {
                 };
                 control(&agents).is_some() && control(&agents) == control(seen)
             });
+            #[cfg(feature = "integrated-browser")]
+            self.forget_agents_browsers_as_persons(&agents);
             self.browser_agents.seen = agents;
             #[cfg(feature = "integrated-browser")]
             if self.reopen_agent_pages() {
@@ -598,13 +624,34 @@ impl Cagents {
 
     /// Asks the daemon to open a popup from agent pane `opener` as another
     /// of its agent's panes; one it refuses is blocked, never opened in the
-    /// person's profile. `None` when `opener` isn't a pane an agent still
-    /// has, whose popups open as the person's.
+    /// person's profile. A page that runs in an agent's profile whose agent
+    /// has ended, or that the model no longer lists, can't open one at all.
+    /// `None` when `opener` is the person's page, whose popups open as the
+    /// person's.
     #[cfg(feature = "integrated-browser")]
-    pub(super) fn browser_agent_popup(&self, opener: CardId, url: Url) -> Option<Task<Message>> {
-        let agent = self
-            .card_browser_agent(opener)
-            .filter(|agent| agent.control != BrowserControl::Ended)?;
+    pub(super) fn browser_agent_popup(
+        &mut self,
+        opener: CardId,
+        url: Url,
+    ) -> Option<Task<Message>> {
+        let in_agent_profile = matches!(
+            self.cards.get(&opener),
+            Some(CardRuntime::Browser(browser)) if browser.profile.is_some()
+        );
+        let agent = self.card_browser_agent(opener).cloned();
+        let listed = agent.is_some();
+        let Some(agent) = agent.filter(|agent| agent.control != BrowserControl::Ended) else {
+            if !in_agent_profile && !listed {
+                return None;
+            }
+            let Some(CardKind::Browser(session)) = self.card_state(opener).map(|card| &card.kind)
+            else {
+                return Some(Task::none());
+            };
+            let browser = session.id;
+            tracing::info!(%browser, "blocked a popup from a page in an agent's profile that no agent has");
+            return Some(self.show_blocked_popup(browser, "Blocked a popup from this page".into()));
+        };
         let opener = agent.browser;
         Some(request(
             Request::Popup {
@@ -678,15 +725,7 @@ impl Cagents {
                 // person's logins, on a page's say alone; it is blocked.
                 tracing::info!(%opener, %message, "blocked an agent page's popup the daemon refused");
                 let notice = self.blocked_popup_notice(opener);
-                self.browser_agents.notices += 1;
-                let id = self.browser_agents.notices;
-                self.browser_agents
-                    .blocked_popups
-                    .insert(opener, (notice, id));
-                cosmic::task::future(async move {
-                    tokio::time::sleep(BLOCKED_POPUP_NOTICE).await;
-                    Message::BrowserAgent(Action::PopupNoticeExpired { opener, notice: id })
-                })
+                self.show_blocked_popup(opener, notice)
             }
             #[cfg(feature = "integrated-browser")]
             Action::OwnersOverdue => {
@@ -706,6 +745,20 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    /// Shows `notice` under browser pane `opener`'s toolbar for a while.
+    #[cfg(feature = "integrated-browser")]
+    fn show_blocked_popup(&mut self, opener: BrowserId, notice: String) -> Task<Message> {
+        self.browser_agents.notices += 1;
+        let id = self.browser_agents.notices;
+        self.browser_agents
+            .blocked_popups
+            .insert(opener, (notice, id));
+        cosmic::task::future(async move {
+            tokio::time::sleep(BLOCKED_POPUP_NOTICE).await;
+            Message::BrowserAgent(Action::PopupNoticeExpired { opener, notice: id })
+        })
     }
 
     /// Why a popup from agent pane `opener` was blocked, as the person
