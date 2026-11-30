@@ -430,6 +430,49 @@ class Provider(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("fixture-turn-seconds must hold whole seconds", result.stderr)
 
+    def test_next_input_joins_the_running_turn_at_its_next_step_and_later_input_waits(self):
+        (self.config / "fixture-first-turn-seconds").write_text("2\n")
+        self.frames({"type": "assistant", "uuid": "build-@TURN@", "message": {
+                        "id": "build-@TURN@", "role": "assistant", "content": [
+                            {"type": "tool_use", "id": "build", "name": "Bash",
+                             "input": {"command": "make release"}}]}},
+                    {"_sleep": 1},
+                    {"type": "assistant", "uuid": "built-@TURN@", "message": {
+                        "id": "built-@TURN@", "role": "assistant",
+                        "content": [{"type": "text", "text": "The build finished."}]}})
+        steer = dict(prompt(2), uuid="steer-a", priority="next")
+        later = dict(prompt(3), uuid="later-a", priority="later")
+        provider = subprocess.Popen(
+            [str(SCRIPT)], cwd=self.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+            env={"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
+                 "PATH": "/usr/local/bin:/usr/bin:/bin"})
+        self.addCleanup(provider.kill)
+        provider.stdin.write("".join(json.dumps(frame) + "\n" for frame in (prompt(1), steer, later)))
+        provider.stdin.flush()
+        # The input stays open until both turns end, as the app keeps it.
+        output = []
+        deadline = time.monotonic() + HANG_GUARD
+        while sum(frame.get("type") == "result" for frame in output) < 2:
+            self.assertLess(time.monotonic(), deadline, output)
+            line = provider.stdout.readline()
+            self.assertTrue(line, output)
+            output.append(json.loads(line))
+        _, stderr = provider.communicate(timeout=HANG_GUARD)
+        self.assertEqual(provider.returncode, 0, stderr)
+        lifecycle = [(frame["command_uuid"], frame["state"]) for frame in output
+                     if frame.get("type") == "command_lifecycle" and frame["command_uuid"] != "prompt-1"]
+        self.assertEqual(lifecycle, [("steer-a", "queued"), ("later-a", "queued"),
+                                     ("steer-a", "started"), ("steer-a", "completed"),
+                                     ("later-a", "started"), ("later-a", "completed")])
+        texts = self.texts(output)
+        answered = next(index for index, text in enumerate(texts) if text.startswith("Thanks"))
+        self.assertLess(answered, texts.index("The build finished."))
+        # Both turns' results: the steer ended none of its own.
+        self.assertEqual(len([frame for frame in output if frame.get("type") == "result"]), 2)
+        self.assertEqual([frame["uuid"] for frame in output if frame.get("isReplay")],
+                         ["steer-a", "later-a"])
+
     def test_send_now_is_advertised_only_with_its_switch(self):
         _, output, _ = self.run_provider()
         init = next(frame for frame in output if frame.get("subtype") == "init")

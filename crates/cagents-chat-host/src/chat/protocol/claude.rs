@@ -693,6 +693,9 @@ struct Submission {
     /// Claude Code has reported this message as queued. Until then it is
     /// still being admitted, and a request to send it now would find nothing.
     admitted: bool,
+    /// The courier steered it in from another session. It is not the
+    /// person's to edit or remove, so it never joins the visible queue.
+    courier: bool,
 }
 
 /// A written request to send what is queued now.
@@ -1058,6 +1061,11 @@ struct Claude {
     hand_over: Option<String>,
     submissions: HashMap<String, Submission>,
     queued: Vec<chat::QueuedMessage>,
+    /// Whether Claude Code took the courier's last steer, once it said.
+    courier_steer: Option<Result<(), String>>,
+    /// The turn ended before taking a message the courier steered in, which
+    /// starts the next; the conversation stays busy until it does.
+    awaiting_courier: bool,
     interruption: Option<bool>,
     /// The last turn ended because the reader stopped it, which neither the
     /// idle state Claude reports after its result nor the last decision it
@@ -1659,6 +1667,29 @@ impl Claude {
             && self.interruption.is_none()
             && cut_short(frame)
     }
+    /// Settles a courier steer Claude Code dropped: one it never held goes
+    /// back to the courier, which delivers it after the turn.
+    fn drop_courier_steer(&mut self, admitted: bool, state: &str, step: &mut Step) {
+        // The ended turn waited only on courier messages, and none is left.
+        if self.awaiting_courier
+            && !self
+                .submissions
+                .values()
+                .any(|submission| submission.courier)
+        {
+            self.awaiting_courier = false;
+            if self.pending.is_empty() {
+                self.status(false, "Claude turn complete", step);
+            }
+        }
+        if admitted {
+            // Claude Code drops what it holds only as it closes, and the
+            // courier already counts it delivered.
+            tracing::warn!(state, "Claude Code dropped a courier message it had taken");
+        } else {
+            self.courier_steer = Some(Err(format!("Claude Code {state} the message")));
+        }
+    }
     fn accept_user_prompt(&mut self, id: &str, step: &mut Step) {
         if self.accepted_user_prompts.iter().any(|known| known == id) {
             return;
@@ -2017,6 +2048,16 @@ impl Claude {
         attachments: Vec<Attachment>,
         mode: PromptMode,
     ) -> Result<Step, String> {
+        self.submit_prompt(text, attachments, mode, false)
+    }
+    /// Writes a prompt; `courier` marks one the courier steered in.
+    fn submit_prompt(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        mode: PromptMode,
+        courier: bool,
+    ) -> Result<Step, String> {
         if !self.ready {
             return Err("Claude is still initializing".into());
         }
@@ -2136,8 +2177,10 @@ impl Claude {
                 } else {
                     self.queued.len()
                 };
-                self.queued.insert(position, input.preview.clone());
-                step.events.push(Event::QueueChanged(self.queued.clone()));
+                if !courier {
+                    self.queued.insert(position, input.preview.clone());
+                    step.events.push(Event::QueueChanged(self.queued.clone()));
+                }
                 Some(items)
             } else {
                 None
@@ -2150,6 +2193,7 @@ impl Claude {
                     deferred,
                     deferred_bytes,
                     admitted: false,
+                    courier,
                 },
             );
         }
@@ -4697,8 +4741,14 @@ impl Adapter for Claude {
             .collect();
         // Optimistically shown submissions have not been reported held by
         // the provider. A later receipt must never claim they were returned.
-        (!proved.is_empty() || (self.queued.is_empty() && self.submissions.is_empty()))
-            .then_some(proved)
+        // The courier's are its own to deliver, never the person's.
+        (!proved.is_empty()
+            || (self.queued.is_empty()
+                && self
+                    .submissions
+                    .values()
+                    .all(|submission| submission.courier)))
+        .then_some(proved)
     }
     fn refresh_visible_context(&mut self, observed: &dyn Fn() -> bool) -> Option<Step> {
         if !self.ready
@@ -5228,6 +5278,50 @@ impl Adapter for Claude {
         self.tracked_compaction.is_some()
     }
 
+    /// Claude Code takes a "next" message into the running turn at its next
+    /// step, or starts the next turn with it if none is left, once the
+    /// person's turn has started. It says so as it queues the message, which
+    /// stays out of the person's queue. A turn answering a correlated run,
+    /// being stopped, making way for a Send now or compacting takes none.
+    fn courier_steers(&self) -> bool {
+        self.ready
+            && self.async_input
+            && self.busy
+            && self.confirmed_start_generation == Some(self.attention_generation)
+            && self.execution.is_none()
+            && self.interruption.is_none()
+            && self.send_now.is_none()
+            && self.hand_over.is_none()
+            && self.tracked_compaction.is_none()
+            && self.courier_steer.is_none()
+            && !self.courier_steer_pending()
+    }
+
+    fn courier_steer(&mut self, command: Command) -> Result<Step, String> {
+        let Command::Prompt {
+            text,
+            attachments,
+            mode: PromptMode::Steer,
+        } = command
+        else {
+            return Err("The courier steers only a prompt".into());
+        };
+        if !self.courier_steers() {
+            return Err("Claude is not taking messages into this turn".into());
+        }
+        self.submit_prompt(text, attachments, PromptMode::Steer, true)
+    }
+
+    fn courier_steer_pending(&self) -> bool {
+        self.submissions
+            .values()
+            .any(|submission| submission.courier && !submission.admitted)
+    }
+
+    fn take_courier_steer(&mut self) -> Option<Result<(), String>> {
+        self.courier_steer.take()
+    }
+
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let mut step = self.receive_frame(frame)?;
         for event in &mut step.events {
@@ -5439,7 +5533,11 @@ impl Claude {
                 self.recent_failed_agents.clear();
                 self.accepted_user_prompts.clear();
                 self.handed_back.clear();
-                self.submissions.clear();
+                for (_, submission) in std::mem::take(&mut self.submissions) {
+                    if submission.courier {
+                        self.drop_courier_steer(submission.admitted, "cleared", &mut step);
+                    }
+                }
                 self.queued.clear();
                 self.send_now = None;
                 self.send_now_request = None;
@@ -6026,13 +6124,23 @@ impl Claude {
                     )
                 });
                 // Background agents have their own status. They must not
-                // prevent new input once the main turn has ended.
-                let busy = !self.pending.is_empty() || handing_over;
+                // prevent new input once the main turn has ended. A message
+                // the courier steered in that the turn ended before taking
+                // starts the next: until then the conversation is not free
+                // for a run, a compaction or closing.
+                let courier_held = self
+                    .submissions
+                    .values()
+                    .any(|submission| submission.courier);
+                let busy = !self.pending.is_empty() || handing_over || courier_held;
+                self.awaiting_courier = courier_held && !handing_over;
                 self.ended_interrupted = stopped;
                 self.status(
                     busy,
                     if handing_over {
                         "Claude is starting the queued messages"
+                    } else if courier_held && self.pending.is_empty() {
+                        "Claude is starting a message from another session"
                     } else if busy {
                         "Claude turn ended; decisions remain"
                     } else if stopped {
@@ -6123,7 +6231,9 @@ impl Claude {
                 // notifications. Only result settles a turn and its decisions.
                 let state = required(&frame, "state")?;
                 if let Some(id) = frame["command_uuid"].as_str() {
-                    if matches!(state, "cancelled" | "discarded")
+                    // Claude Code 2.1.325 also refuses a command outright.
+                    let dropped = matches!(state, "cancelled" | "discarded" | "refused");
+                    if dropped
                         && self
                             .tracked_compaction
                             .as_ref()
@@ -6134,20 +6244,33 @@ impl Claude {
                             "Claude discarded the compaction command".into(),
                         ));
                     }
+                    if !dropped
+                        && let Some(message) = self.submissions.get_mut(id)
+                        && message.courier
+                        && !message.admitted
+                    {
+                        // Claude Code holds the courier's message from here
+                        // on: it runs in this turn, or after it if none is
+                        // left. Only the provider's exit drops it later.
+                        message.admitted = true;
+                        self.courier_steer = Some(Ok(()));
+                    }
                     if state == "queued" {
                         if let Some(message) = self.submissions.get_mut(id) {
                             message.admitted = true;
-                            if !self.queued.iter().any(|queued| queued.id == id) {
+                            if !message.courier && !self.queued.iter().any(|queued| queued.id == id)
+                            {
                                 self.queued.push(message.input.preview.clone());
                             }
                         }
-                    } else if matches!(state, "started" | "completed" | "cancelled" | "discarded") {
+                    } else if matches!(state, "started" | "completed") || dropped {
                         if matches!(state, "started" | "completed")
                             && self.submissions.contains_key(id)
                         {
                             self.accept_user_prompt(id, &mut step);
                         }
                         if state == "started" && self.submissions.contains_key(id) {
+                            self.awaiting_courier = false;
                             self.hand_over = None;
                             self.confirm_turn_start(&mut step);
                             self.turn_carriers.observe(id);
@@ -6162,6 +6285,11 @@ impl Claude {
                         {
                             if matches!(state, "started" | "completed") {
                                 step.events.extend(items.into_iter().map(Event::Item));
+                            } else if submission.courier {
+                                // Never shown, so nothing is taken back; the
+                                // courier delivers it later.
+                                self.remember_retracted(id);
+                                self.drop_courier_steer(submission.admitted, state, &mut step);
                             } else {
                                 // A delayed replay acknowledgement must not
                                 // resurrect a message the provider discarded.
