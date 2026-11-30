@@ -340,25 +340,35 @@ impl<'a, Message> BrowserWidget<'a, Message> {
     }
 }
 
-fn is_modifier(key: keyboard::key::Named) -> bool {
-    use keyboard::key::Named;
-    matches!(
+/// Whether pressing `key`, as the layout names it without modifiers, with
+/// `modifiers` held, is direct input in the page: typing, deleting,
+/// submitting, pasting, cutting or undoing. Reading it isn't: moving the
+/// caret or the view, selecting, copying, finding, a modifier alone, or a
+/// function key.
+fn edits(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> bool {
+    use keyboard::{Key, key::Named};
+    let editing = matches!(
         key,
-        Named::Shift
-            | Named::Control
-            | Named::Alt
-            | Named::AltGraph
-            | Named::Super
-            | Named::Meta
-            | Named::Hyper
-            | Named::CapsLock
-            | Named::Fn
-            | Named::FnLock
-            | Named::NumLock
-            | Named::ScrollLock
-            | Named::Symbol
-            | Named::SymbolLock
-    )
+        Key::Named(
+            Named::Enter
+                | Named::Backspace
+                | Named::Delete
+                | Named::Paste
+                | Named::Cut
+                | Named::Undo
+                | Named::Redo
+        )
+    );
+    if modifiers.control() || modifiers.logo() {
+        return editing
+            || matches!(key, Key::Character(character)
+                if matches!(character.to_lowercase().as_str(), "v" | "x" | "z" | "y"));
+    }
+    // Space scrolls a page, so it counts as reading; iced names it as the
+    // character.
+    editing
+        || matches!(key, Key::Character(character) if character.as_str() != " ")
+        || (modifiers.shift() && matches!(key, Key::Named(Named::Insert)))
 }
 
 impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Message> {
@@ -568,6 +578,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             // The page's `key` is what the key means with the modifiers
             // held, such as "A" with Shift; iced's `key` leaves them out.
             Event::Keyboard(keyboard::Event::KeyPressed {
+                key: plain_key,
                 modified_key: key,
                 physical_key,
                 location,
@@ -592,8 +603,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 if !self.model_focused {
                     return;
                 }
-                // A modifier alone may only begin a chord or a zoom.
-                if !repeat && !matches!(key, keyboard::Key::Named(named) if is_modifier(*named)) {
+                if !repeat && edits(plain_key, *modifiers) {
                     self.publish_direct_input(shell);
                 }
                 self.send(
@@ -824,6 +834,128 @@ mod tests {
                 .pointer_capture
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn only_editing_keys_are_direct_input() {
+        use keyboard::{Key, Modifiers, key::Named};
+        let character = |c: &str| Key::Character(c.into());
+        let none = Modifiers::empty();
+        for (key, modifiers) in [
+            (character("a"), none),
+            (character("A"), Modifiers::SHIFT),
+            (character("é"), Modifiers::ALT),
+            (Key::Named(Named::Enter), none),
+            (Key::Named(Named::Backspace), none),
+            (Key::Named(Named::Backspace), Modifiers::CTRL),
+            (Key::Named(Named::Delete), none),
+            (Key::Named(Named::Paste), none),
+            (Key::Named(Named::Insert), Modifiers::SHIFT),
+            (character("v"), Modifiers::CTRL),
+            (character("V"), Modifiers::CTRL | Modifiers::SHIFT),
+            (character("x"), Modifiers::CTRL),
+            (character("z"), Modifiers::LOGO),
+            (character("y"), Modifiers::CTRL),
+        ] {
+            assert!(edits(&key, modifiers), "{key:?} with {modifiers:?}");
+        }
+        for (key, modifiers) in [
+            (character("c"), Modifiers::CTRL),
+            (character("c"), Modifiers::LOGO),
+            (character("a"), Modifiers::CTRL),
+            (character("f"), Modifiers::CTRL),
+            (character("C"), Modifiers::CTRL | Modifiers::SHIFT),
+            (Key::Named(Named::Insert), Modifiers::CTRL),
+            (Key::Named(Named::Insert), none),
+            (character(" "), none),
+            (Key::Named(Named::Tab), none),
+            (Key::Named(Named::Escape), none),
+            (Key::Named(Named::ArrowDown), none),
+            (Key::Named(Named::ArrowLeft), Modifiers::SHIFT),
+            (Key::Named(Named::PageUp), none),
+            (Key::Named(Named::PageDown), none),
+            (Key::Named(Named::Home), none),
+            (Key::Named(Named::End), Modifiers::CTRL),
+            (Key::Named(Named::F5), none),
+            (Key::Named(Named::Shift), Modifiers::SHIFT),
+            (Key::Named(Named::Control), Modifiers::CTRL),
+            (Key::Named(Named::Alt), Modifiers::ALT),
+            (Key::Unidentified, none),
+        ] {
+            assert!(!edits(&key, modifiers), "{key:?} with {modifiers:?}");
+        }
+    }
+
+    #[test]
+    fn only_edits_and_presses_in_a_page_are_direct_input() {
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        let mut widget = BrowserWidget::<&'static str>::new(&handle)
+            .model_focused(true)
+            .on_direct_input(Some("direct"));
+        let mut tree = Tree::new(&widget as &dyn Widget<&'static str, Theme, Renderer>);
+        let node = layout::Node::new(Size::new(200.0, 200.0));
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let press = |key: keyboard::Key, modifiers, repeat| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            })
+        };
+        let mut update = |widget: &mut BrowserWidget<&'static str>, event: &Event| {
+            let mut messages = Vec::new();
+            widget.update(
+                &mut tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(20.0, 20.0)),
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+            messages
+        };
+        let copy = press(
+            keyboard::Key::Character("c".into()),
+            keyboard::Modifiers::CTRL,
+            false,
+        );
+        let down = press(
+            keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            keyboard::Modifiers::empty(),
+            false,
+        );
+        let typed = press(
+            keyboard::Key::Character("c".into()),
+            keyboard::Modifiers::empty(),
+            false,
+        );
+        let held = press(
+            keyboard::Key::Character("c".into()),
+            keyboard::Modifiers::empty(),
+            true,
+        );
+        assert!(update(&mut widget, &copy).is_empty());
+        assert!(update(&mut widget, &down).is_empty());
+        assert!(update(&mut widget, &held).is_empty());
+        assert_eq!(update(&mut widget, &typed), ["direct"]);
+        let pressed = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        assert!(update(&mut widget, &pressed).contains(&"direct"));
     }
 
     #[test]
