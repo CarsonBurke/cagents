@@ -511,22 +511,20 @@ fn a_copy_of_an_agents_page_is_the_persons_and_opens_blank() {
         unreachable!()
     };
     let source = source.clone();
-    let copy_of = |app: &mut Cagents, from: &BrowserSession| {
+    let copy_of = |app: &mut Cagents, from_card: CardId, from: &BrowserSession| {
         let mut copy = from.clone();
         let card = CardId::new();
         copy.id = BrowserId::new();
-        app.copy_browser_session(card, from.id, &mut copy);
-        (card, copy)
+        app.copy_browser_session(card, from_card, from.id, &mut copy);
+        let (_, draft) = app.browser_start(card, &copy);
+        (copy, draft)
     };
 
-    let (copied, copy) = copy_of(&mut app, &source);
+    let (copy, draft) = copy_of(&mut app, card, &source);
     assert_eq!(copy.current_url.as_str(), crate::browser_agent::BLANK_PAGE);
     assert_eq!(copy.history, [copy.current_url.clone()]);
     assert_eq!(copy.history_index, 0);
-    assert_eq!(
-        app.browser_unloaded_address(copied),
-        Some(&source.current_url)
-    );
+    assert_eq!(draft.as_ref(), Some(&source.current_url));
     assert!(app.browser_agents.known.persons.contains(&copy.id));
     assert!(
         !app.browser_agents.known.persons.contains(&browser),
@@ -541,7 +539,7 @@ fn a_copy_of_an_agents_page_is_the_persons_and_opens_blank() {
         app.browser_pane_owner(card, browser),
         Owner::Agent(_)
     ));
-    let (_, reopened) = copy_of(&mut app, &source);
+    let (reopened, _) = copy_of(&mut app, card, &source);
     assert_eq!(
         reopened.current_url.as_str(),
         crate::browser_agent::BLANK_PAGE
@@ -550,9 +548,91 @@ fn a_copy_of_an_agents_page_is_the_persons_and_opens_blank() {
     // A copy of the person's own page is the page as it is.
     let mut mine = copy.clone();
     mine.current_url = Url::parse("https://example.test/mine").unwrap();
-    let (copied, kept) = copy_of(&mut app, &mine);
+    let (kept, draft) = copy_of(&mut app, CardId::new(), &mine);
     assert_eq!(kept.current_url, mine.current_url);
-    assert!(app.browser_unloaded_address(copied).is_none());
+    assert!(draft.is_none());
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn a_copy_of_a_page_whose_owner_is_unknown_opens_blank() {
+    let (mut app, card, _) = app_with_agent_page(BrowserControl::Agent);
+    // Without the daemon, nothing says whose the pane is.
+    app.workspace_model.browser_agents.clear();
+    app.browser_agents.forget_registry();
+    let CardKind::Browser(source) = &app.card_state(card).unwrap().kind else {
+        unreachable!()
+    };
+    let source = source.clone();
+    assert_eq!(app.browser_pane_owner(card, source.id), Owner::Unknown);
+    let copy_now = |app: &mut Cagents| {
+        let mut copy = source.clone();
+        copy.id = BrowserId::new();
+        app.copy_browser_session(CardId::new(), card, source.id, &mut copy);
+        copy.current_url
+    };
+    assert_eq!(
+        copy_now(&mut app).as_str(),
+        crate::browser_agent::BLANK_PAGE
+    );
+
+    // Nor once the person opened it blank: what it shows is the person's,
+    // but whose its page is is still unknown.
+    open_blank(&mut app, card);
+    let CardKind::Browser(saved) = &app.card_state(card).unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(saved.current_url, source.current_url, "nothing is saved");
+    assert_eq!(
+        copy_now(&mut app).as_str(),
+        crate::browser_agent::BLANK_PAGE
+    );
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn a_pane_opened_blank_keeps_where_the_person_went_once_it_is_known_to_be_theirs() {
+    let (mut app, card, _) = app_with_agent_page(BrowserControl::Agent);
+    app.workspace_model.browser_agents.clear();
+    app.browser_agents.forget_registry();
+    open_blank(&mut app, card);
+    let CardKind::Browser(saved) = &app.card_state(card).unwrap().kind else {
+        unreachable!()
+    };
+    let (saved, browser) = (saved.clone(), saved.id);
+    let (started, draft) = app.browser_start(card, &saved);
+    assert_eq!(
+        started.current_url.as_str(),
+        crate::browser_agent::BLANK_PAGE
+    );
+    assert_eq!(draft, Some(saved.current_url.clone()));
+    // The draft is offered once, not at every start.
+    assert_eq!(app.browser_start(card, &saved).1, None);
+
+    let inbox = Url::parse("https://person.example/inbox").unwrap();
+    app.browser_session_mut(card).unwrap().current_url = inbox.clone();
+    let CardKind::Browser(still) = &app.card_state(card).unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(still.current_url, saved.current_url);
+
+    app.browser_agents.recorded_persons(browser);
+    drop(app.settle_browser_agents());
+    let CardKind::Browser(now) = &app.card_state(card).unwrap().kind else {
+        unreachable!()
+    };
+    let now = now.clone();
+    assert_eq!(now.current_url, inbox);
+    assert_eq!(app.browser_start(card, &now).0.current_url, inbox);
+}
+
+/// Has the person open browser pane `card`, waiting for the daemon, blank.
+#[cfg(feature = "integrated-browser")]
+fn open_blank(app: &mut Cagents, card: CardId) {
+    app.cards.insert(card, CardRuntime::Loading);
+    assert_eq!(app.browser_launch(card), Launch::Wait);
+    drop(app.update_browser_agent(Action::OpenBlank { card }));
+    assert!(app.browser_agents.standing_in.contains_key(&card));
 }
 
 #[cfg(feature = "integrated-browser")]

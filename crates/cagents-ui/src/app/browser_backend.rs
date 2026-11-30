@@ -924,6 +924,22 @@ mod action_tests {
             ));
             assert!(!app.browser_waits_for_daemon(card));
             assert!(!app.browser_agents.records_persons(browser));
+            // Where the person goes from it is this run's only: the saved
+            // pane is still the page whose owner is unknown.
+            let elsewhere = Url::parse("https://person.example/inbox").unwrap();
+            drop(app.handle_browser_event(card, BrowserEvent::UrlChanged(elsewhere.clone())));
+            drop(app.handle_browser_event(
+                card,
+                BrowserEvent::HistoryChanged {
+                    entries: vec![Url::parse("about:blank").unwrap(), elsewhere.clone()],
+                    current: 1,
+                },
+            ));
+            let CardKind::Browser(saved) = &app.card_state(card).unwrap().kind else {
+                unreachable!()
+            };
+            assert_eq!(saved.current_url, address);
+            assert_eq!(saved.history, vec![address.clone()]);
 
             // The daemon comes back and lists it as an agent's: it reopens
             // in the agent's profile, at the agent's page.

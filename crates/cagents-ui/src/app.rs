@@ -7959,7 +7959,7 @@ impl Cagents {
             CardKind::Browser(session) => {
                 let source = std::mem::replace(&mut session.id, crate::model::BrowserId::new());
                 #[cfg(feature = "integrated-browser")]
-                self.copy_browser_session(card.id, source, session);
+                self.copy_browser_session(card.id, source_id, source, session);
                 #[cfg(not(feature = "integrated-browser"))]
                 let _ = source;
             }
@@ -11003,13 +11003,14 @@ impl Cagents {
                         return Task::none();
                     }
                 };
+                let (session, draft) = self.browser_start(card, &session);
                 match spawn_browser(
                     &session,
                     profile,
                     exposure == Exposure::Visible,
                     effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                     Some(factory),
-                    self.browser_unloaded_address(card),
+                    draft.as_ref(),
                 ) {
                     Ok(runtime) => {
                         self.cards
@@ -12442,6 +12443,7 @@ impl Cagents {
                                 continue;
                             }
                         };
+                        let (session, draft) = self.browser_start(card, &session);
                         match spawn_browser(
                             &session,
                             profile,
@@ -12451,7 +12453,7 @@ impl Cagents {
                                 self.settings.ui_scale,
                             ),
                             Some(factory),
-                            self.browser_unloaded_address(card),
+                            draft.as_ref(),
                         ) {
                             Ok(runtime) => {
                                 self.cards
@@ -12874,17 +12876,13 @@ impl Cagents {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.address.report_location(&url);
                 }
-                if let Some(card) = self.card_state_mut(id)
-                    && let CardKind::Browser(session) = &mut card.kind
-                {
+                if let Some(session) = self.browser_session_mut(id) {
                     session.current_url = url;
                     durable_changed = true;
                 }
             }
             BrowserEvent::HistoryChanged { entries, current } => {
-                if let Some(card) = self.card_state_mut(id)
-                    && let CardKind::Browser(session) = &mut card.kind
-                {
+                if let Some(session) = self.browser_session_mut(id) {
                     session.history = entries;
                     session.history_index = current;
                     durable_changed = true;
@@ -20721,7 +20719,6 @@ impl Cagents {
                 };
                 match url {
                     Ok(url) => {
-                        self.browser_left_unloaded(card);
                         let navigate = browser_command(
                             &self.cards,
                             card,

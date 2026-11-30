@@ -86,12 +86,19 @@ pub(super) struct State {
     /// workspace isn't saved.
     #[cfg(feature = "integrated-browser")]
     owners_file: Option<Arc<owners::Writer>>,
-    /// Browser panes that start blank, by the address their page had: a copy
-    /// of an agent's page, one reopened after it closed, or one the person
-    /// opened while it waited. Its address bar offers the address until the
-    /// person goes there or elsewhere.
+    /// The address a browser pane's address bar offers when it next starts,
+    /// in place of the page it opens blank instead of: a copy of a page that
+    /// may be an agent's, or a waiting pane the person opened blank.
     #[cfg(feature = "integrated-browser")]
     unloaded: HashMap<CardId, Url>,
+    /// Waiting panes the person opened blank rather than wait, by the
+    /// session they run in this window. Their saved session stays the page
+    /// whose owner is unknown, so a later start waits for it again, and an
+    /// agent's page reopens in the agent's profile where it was. Until the
+    /// window learns whose the page is, what the person does in the pane is
+    /// this run's only.
+    #[cfg(feature = "integrated-browser")]
+    standing_in: HashMap<CardId, crate::model::BrowserSession>,
 }
 
 /// A line under a browser pane's toolbar.
@@ -581,9 +588,15 @@ impl Cagents {
         };
         let browser = session.id;
         let owner = match self.browser_pane_owner(card, browser) {
-            // The person opened it blank rather than wait: whoever's it is,
-            // a blank page carries nothing of theirs.
-            Owner::Unknown if self.browser_agents.unloaded.contains_key(&card) => Owner::Person,
+            // The person opened it blank rather than wait: whoever's the
+            // page is, the pane runs the person's own session.
+            Owner::Unknown if self.browser_agents.standing_in.contains_key(&card) => Owner::Person,
+            // Known to be the person's from the model, which a later start
+            // without the daemon can't ask.
+            Owner::Person => {
+                self.remember_persons_browser(browser);
+                Owner::Person
+            }
             owner => owner,
         };
         let launch = launch(owner, crate::browser::separates_profiles());
@@ -597,33 +610,57 @@ impl Cagents {
         launch
     }
 
-    /// The address bar's draft for browser pane `card` as it starts: the
-    /// address of a page it opens blank in place of, if it does.
+    /// What browser pane `card`, whose saved session is `saved`, starts
+    /// with now: the session it runs, and the address its address bar
+    /// offers, once, if it opens blank in place of a page.
     #[cfg(feature = "integrated-browser")]
-    pub(super) fn browser_unloaded_address(&self, card: CardId) -> Option<&Url> {
-        self.browser_agents.unloaded.get(&card)
+    pub(super) fn browser_start(
+        &mut self,
+        card: CardId,
+        saved: &crate::model::BrowserSession,
+    ) -> (crate::model::BrowserSession, Option<Url>) {
+        let session = self
+            .browser_agents
+            .standing_in
+            .get(&card)
+            .unwrap_or(saved)
+            .clone();
+        (session, self.browser_agents.unloaded.remove(&card))
     }
 
-    /// The person went somewhere from pane `card`, so it no longer offers
-    /// the address it opened blank in place of.
+    /// The session browser pane `card` runs in this window, which its page's
+    /// reports update: its saved one, or the one it stands in with.
     #[cfg(feature = "integrated-browser")]
-    pub(super) fn browser_left_unloaded(&mut self, card: CardId) {
-        self.browser_agents.unloaded.remove(&card);
+    pub(super) fn browser_session_mut(
+        &mut self,
+        card: CardId,
+    ) -> Option<&mut crate::model::BrowserSession> {
+        if self.browser_agents.standing_in.contains_key(&card) {
+            return self.browser_agents.standing_in.get_mut(&card);
+        }
+        match &mut self.card_state_mut(card)?.kind {
+            CardKind::Browser(session) => Some(session),
+            _ => None,
+        }
     }
 
-    /// Makes new pane `card`, a copy of browser session `source` or that
-    /// session reopened, start blank if `source` was an agent's page, with
-    /// its address in the address bar. The copy is the person's, and an
-    /// agent's page never loads with the person's sign-ins on the window's
-    /// say alone. Its session must be new.
+    /// Makes new pane `card`, a copy of browser pane `source_card` showing
+    /// session `source`, or that pane reopened, start blank unless the
+    /// window knows `source` to be the person's, with its address in the
+    /// address bar. The copy is the person's, and a page that may be an
+    /// agent's never loads with the person's sign-ins on the window's say
+    /// alone. Its session must be new.
     #[cfg(feature = "integrated-browser")]
     pub(super) fn copy_browser_session(
         &mut self,
         card: CardId,
+        source_card: CardId,
         source: BrowserId,
         session: &mut crate::model::BrowserSession,
     ) {
-        if self.is_agents_browser(source) {
+        let persons = !self.browser_agents.standing_in.contains_key(&source_card)
+            && self.browser_pane_owner(source_card, source) == Owner::Person;
+        if !persons {
             let address = blank_session(session);
             self.browser_agents.unloaded.insert(card, address);
         }
@@ -642,6 +679,9 @@ impl Cagents {
     pub(super) fn settle_browser_agents(&mut self) -> (Task<Message>, Projection) {
         let mut tasks = Vec::new();
         let mut projection = Projection::Unchanged;
+        // Before an agent's page is reopened, so it reopens at its own page.
+        #[cfg(feature = "integrated-browser")]
+        self.settle_stand_ins();
         if self.browser_agents.seen != self.workspace_model.browser_agents {
             let agents = self.workspace_model.browser_agents.clone();
             self.browser_agents.labels = agents
@@ -696,6 +736,35 @@ impl Cagents {
         (task, projection)
     }
 
+    /// Ends the stand-in of each pane the person opened blank whose owner
+    /// the window now knows. An agent's goes back to its saved page, in the
+    /// agent's profile; the person's runs on, and saves what it shows.
+    #[cfg(feature = "integrated-browser")]
+    fn settle_stand_ins(&mut self) {
+        let cards: Vec<CardId> = self.browser_agents.standing_in.keys().copied().collect();
+        for card in cards {
+            let owner = match self.card_state(card).map(|state| &state.kind) {
+                Some(CardKind::Browser(session)) => self.browser_pane_owner(card, session.id),
+                _ => Owner::Person,
+            };
+            if owner == Owner::Unknown {
+                continue;
+            }
+            let live = self.browser_agents.standing_in.remove(&card);
+            self.browser_agents.unloaded.remove(&card);
+            if owner == Owner::Person
+                && let Some(live) = live
+                && let Some(CardKind::Browser(session)) =
+                    self.card_state_mut(card).map(|state| &mut state.kind)
+            {
+                *session = live;
+                let browser = session.id;
+                self.persist();
+                self.remember_persons_browser(browser);
+            }
+        }
+    }
+
     /// Closes each agent's page found running in the person's profile and
     /// opens it again in its agent's. Answers whether any was.
     #[cfg(feature = "integrated-browser")]
@@ -721,16 +790,6 @@ impl Cagents {
             if let Some(CardRuntime::Browser(browser)) = self.cards.remove(card) {
                 let _ = browser.handle.set_visible(false);
                 self.begin_browser_teardown(browser.handle);
-            }
-            // One the person opened blank rather than wait goes back to the
-            // agent's page.
-            if let Some(address) = self.browser_agents.unloaded.remove(card)
-                && let Some(CardKind::Browser(session)) =
-                    self.card_state_mut(*card).map(|state| &mut state.kind)
-            {
-                session.history = vec![address.clone()];
-                session.history_index = 0;
-                session.current_url = address;
             }
             self.cards.insert(*card, CardRuntime::Loading);
             self.lifecycle.register(
@@ -1018,9 +1077,9 @@ impl Cagents {
 
     /// Opens waiting browser pane `card` blank in the person's profile, its
     /// address in the address bar, for a person who won't wait for the
-    /// daemon. Whose the page was is still unknown, so it isn't recorded as
-    /// the person's: if the daemon later lists it as an agent's, it reopens
-    /// in the agent's profile.
+    /// daemon. Whose the page is is still unknown, so its saved session is
+    /// left as it is and the pane isn't recorded as the person's: see
+    /// [`State::standing_in`].
     #[cfg(feature = "integrated-browser")]
     fn open_waiting_browser_blank(&mut self, card: CardId) -> Task<Message> {
         if !self.browser_agents.waiting.contains_key(&card)
@@ -1028,16 +1087,15 @@ impl Cagents {
         {
             return Task::none();
         }
-        let Some(state) = self.card_state_mut(card) else {
+        let Some(CardKind::Browser(session)) = self.card_state(card).map(|state| &state.kind)
+        else {
             return Task::none();
         };
-        let CardKind::Browser(session) = &mut state.kind else {
-            return Task::none();
-        };
-        let address = blank_session(session);
+        let mut blank = session.clone();
+        let address = blank_session(&mut blank);
+        self.browser_agents.standing_in.insert(card, blank);
         self.browser_agents.unloaded.insert(card, address);
         self.browser_agents.waiting.remove(&card);
-        self.persist();
         self.lifecycle.register(
             card,
             self.exposure(card),
