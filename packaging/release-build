@@ -258,6 +258,8 @@ for product in cagents cagents-browserless; do
         grep -Fq 'sherpa-onnx' "$root/share/doc/cagents/THIRD-PARTY-NOTICES" \
             || fail "$product does not carry the helper's third-party notices"
     fi
+    grep -Fq 'libghostty-vt' "$root/share/doc/cagents/THIRD-PARTY-NOTICES" \
+        || fail "$product does not carry the terminal library's third-party notices"
     if ((bundled_editor)) && [[ $product == cagents ]]; then
         check_editor_desktop "$root/share" ceditor
         [[ $("$root/bin/ceditor" --version) == "ceditor $VERSION" ]] \
@@ -288,6 +290,8 @@ for product in cagents cagents-browserless; do
         grep -Fq 'sherpa-onnx' "$debian_root/usr/share/doc/$product/copyright" \
             || fail "the $product package does not carry the helper's third-party notices"
     fi
+    grep -Fq 'libghostty-vt' "$debian_root/usr/share/doc/$product/copyright" \
+        || fail "the $product package does not carry the terminal library's third-party notices"
 done
 
 tar -xzf "/dist/ceditor-$VERSION-$CAGENTS_RELEASE_TARGET.tar.gz" -C "$staging"
