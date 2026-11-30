@@ -812,6 +812,8 @@ fn a_steer_the_provider_refuses_is_the_couriers_to_retry_not_the_conversations_e
     );
     let state = fixture.handle.snapshot(None).unwrap();
     assert!(state.error.is_none(), "{:?}", state.error);
+    // The turn still looks steerable, so the courier tries again.
+    assert_eq!(fixture.handle.courier_entry(), Some(CourierEntry::Steer));
     assert!(fixture.steered_texts().is_empty());
     assert_eq!(fixture.provider_write_count(), 0);
     fixture.close();

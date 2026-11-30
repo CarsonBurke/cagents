@@ -25,11 +25,12 @@
 #             prompted-sender, the sender's row.
 set -euo pipefail
 
-here=$(cd -- "$(dirname -- "$0")" && pwd)
+here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+. "$here/lib/fixture-home.sh"
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
 : "${CAGENTS_EVIDENCE_TASK:?name a ready native-evidence task}"
 : "${SIDE:?set SIDE to before or after}"
-. "$here/lib/fixture-home.sh"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
 acp=$fixture/acp/agy
@@ -63,13 +64,23 @@ shot() {
     evidence shot "$1"
 }
 
-# Shoot $1 with the pointer on the sender's row, whose tooltip says how the
-# message arrived. The row is the first under the sender's prompt.
+# Shoot $1 with the pointer on the sender's row, once its tooltip says how
+# the message arrived, as text matching $2. The row is the first under the
+# sender's prompt.
 row_shot() {
-    evidence drive hover 1,1 >/dev/null
-    sleep 1
-    evidence drive hover "$row" >/dev/null
-    sleep 2
+    local tries=0
+    # The row's small status word reads unreliably, so wait on the tooltip,
+    # hovering afresh until the row is there to show it.
+    until {
+        evidence drive hover 1,1 >/dev/null
+        sleep 1
+        evidence drive hover "$row" >/dev/null
+        sleep 2
+        visible "$2"
+    }; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 10 ] || await "$2" 0
+    done
     evidence shot "$1"
 }
 
@@ -86,6 +97,21 @@ await() {
             log "not shown within ${seconds}s: $pattern"
             evidence drive observe >&2 || :
             evidence shot "debug-missing" >&2 || :
+            exit 1
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+}
+
+# Wait up to $2 seconds for the session titled $1 to be idle.
+await_idle() {
+    local waited=0
+    until evidence cli --json sessions --all |
+        jq -e --arg title "$1" 'any(.. | objects | select(.title? == $title and .state? != null); .state == "idle")' >/dev/null; do
+        if [ "$waited" -ge "$2" ]; then
+            log "$1 is not idle within ${2}s"
+            evidence cli --json sessions --all >&2 || :
             exit 1
         fi
         sleep 2
@@ -126,6 +152,20 @@ spawn() {
 evidence cli project open "$fixture/project" >/dev/null
 sleep 2
 rm -f "$config/fixture-frames.jsonl" "$config/fixture-run-once"
+# A send left for a later turn would run there.
+trap 'rm -f "$config/fixture-run-once"' EXIT
+# How each side's sender row says the message went, in its tooltip: "Went
+# into the turn they are working on", "Started their next turn" or "Arrives
+# when they are idle", matched on fragments the reader keeps together, as it
+# splits a line where it likes.
+if [ "$SIDE" = after ]; then
+    steered='into the|the turn|working on'
+    prompted='their next|next turn'
+else
+    steered='are idle|when they|Arrives'
+    # An idle agent's conversation took it as "Started a run for them".
+    prompted='are idle|when they|Arrives|run for|for them'
+fi
 # A synthetic Claude's first turn otherwise stays open after its answer.
 printf '%s\n' 3 >"$config/fixture-first-turn-seconds"
 
@@ -152,8 +192,7 @@ printf '%q send release-lead %q\n' "$cli" 'The checks passed on main; tag the re
 spawn release-notes claude 'Release notes' 'Tell the release lead the checks passed.'
 show 'Release notes'
 await 'checks passed\.$|Told the release' 90
-await '[Dd]elivered|[Qq]ueued' 20
-row_shot steered-sender
+row_shot steered-sender "$steered"
 show 'Release lead'
 if [ "$SIDE" = after ]; then
     await 'Message from' 60
@@ -163,14 +202,12 @@ fi
 shot steered-recipient
 
 log prompted
-# Release notes' turn ends a moment after its reply.
-sleep 10
+await_idle 'Release notes' 60
 printf '%s\n' 'Asked Release notes for the summary.' >"$config/fixture-reply.md"
 printf '%q send release-notes %q\n' "$cli" 'Send me the summary for the changelog.' \
     >"$config/fixture-run-once"
 spawn changelog claude 'Changelog' 'Ask Release notes for its summary.'
 show 'Changelog'
 await 'Asked Release' 90
-await '[Dd]elivered|[Qq]ueued' 20
-row_shot prompted-sender
+row_shot prompted-sender "$prompted"
 rm -f "$config/fixture-run-once"

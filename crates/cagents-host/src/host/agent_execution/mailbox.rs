@@ -346,11 +346,13 @@ fn handed_now(
     message.state = State::Delivered;
     message.to.session = Some(session);
     // The courier can choose another conversation of the lineage than the
-    // one the sender was shown.
+    // one the sender was shown, or one that started after the listing was
+    // read, which goes by the lineage's listed name.
     if let Some(member) = members.iter().find(|member| member.session.id == session) {
         delivery.recipient = Some(member.clone());
     }
     if let Some(member) = &mut delivery.recipient {
+        member.session.id = session;
         member.session.state = match entry {
             chat::runtime::CourierEntry::Steer => crate::agent::ActivityState::Working,
             chat::runtime::CourierEntry::Prompt => crate::agent::ActivityState::Idle,
@@ -3016,12 +3018,22 @@ mod tests {
     impl Delivering {
         /// `bodies` are written oldest first.
         fn new(bodies: &[&str]) -> Self {
+            Self::with(
+                bodies,
+                crate::chat::runtime::courier_tests::RequestRaceFixture::new(),
+            )
+        }
+
+        /// As [`Self::new`], for the conversation `actor` hosts.
+        fn with(
+            bodies: &[&str],
+            actor: crate::chat::runtime::courier_tests::RequestRaceFixture,
+        ) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let host = crate::host::service::test_host();
             let registry = Arc::new(Mutex::new(
                 crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
             ));
-            let actor = crate::chat::runtime::courier_tests::RequestRaceFixture::new();
             let session = TerminalId::new();
             let mut recipe = crate::model::LaunchRecipe::shell(directory.path().into()).unwrap();
             recipe.program = "/bin/cat".into();
@@ -3285,7 +3297,9 @@ mod tests {
             context: None,
         };
         let listed = member(TerminalId::new(), crate::agent::ActivityState::Idle);
-        let taker = member(fixture.session, crate::agent::ActivityState::Idle);
+        // Listed as at work, so the state each receipt shows is the one the
+        // courier found.
+        let taker = member(fixture.session, crate::agent::ActivityState::Working);
         let receipt = |members: &[Member], entry| {
             let mut delivery = Delivery {
                 sent: Sent {
@@ -3311,10 +3325,62 @@ mod tests {
         );
         assert_eq!(prompted.id, fixture.session);
         assert_eq!(prompted.state, crate::agent::ActivityState::Idle);
-        // A session the listing no longer shows still reports how it arrived.
+        // A session the listing does not show is named all the same.
         let unlisted = receipt(&[], chat::runtime::CourierEntry::Steer);
-        assert_eq!(unlisted.id, listed.session.id);
+        assert_eq!(unlisted.id, fixture.session);
         assert_eq!(unlisted.state, crate::agent::ActivityState::Working);
+    }
+
+    #[test]
+    fn a_sender_is_told_of_no_arrival_the_courier_would_not_give_or_cannot_confirm() {
+        let mut fixture = Delivering::new(&["Not now"]);
+        let message = fixture.messages[0].clone();
+        // A conversation at its usage limit is not handed it.
+        fixture.courier.0.limits.lock().unwrap().insert(
+            fixture.session,
+            Told {
+                limit: Some(UsageLimit {
+                    summary: "Claude weekly limit reached".into(),
+                    reset: None,
+                    resets_at: None,
+                }),
+                clients: BTreeSet::new(),
+            },
+        );
+        assert_eq!(
+            fixture.courier.hand_now(&fixture.host, &message).unwrap(),
+            None
+        );
+        assert_eq!(fixture.actor.prompt_count(), 0);
+        assert_eq!(fixture.states(), fixture.all(State::Pending));
+        fixture.courier.0.limits.lock().unwrap().clear();
+        // Nor is a turn steered while a window holds the person's follow-ups.
+        fixture.actor.set_state("busy");
+        fixture.actor.set_state("steerable");
+        fixture.hold_followups(true);
+        assert_eq!(
+            fixture.courier.hand_now(&fixture.host, &message).unwrap(),
+            None
+        );
+        assert!(fixture.actor.steered_texts().is_empty());
+        assert_eq!(fixture.states(), fixture.all(State::Pending));
+        fixture.actor.close();
+
+        // A provider that may have queued it without acknowledging it keeps
+        // it delivered, never to be given twice, but the sender is not told
+        // it arrived.
+        let mut fixture = Delivering::with(
+            &["Maybe"],
+            crate::chat::runtime::courier_tests::RequestRaceFixture::with_input_failure(true),
+        );
+        let message = fixture.messages[0].clone();
+        assert_eq!(
+            fixture.courier.hand_now(&fixture.host, &message).unwrap(),
+            None
+        );
+        assert_eq!(fixture.actor.prompt_count(), 1);
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        fixture.actor.close();
     }
 
     #[test]
