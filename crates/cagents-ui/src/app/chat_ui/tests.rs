@@ -1307,7 +1307,7 @@ fn followup(id: u64, text: &str, paths: &[&str]) -> Followup {
         id,
         text: text.into(),
         preview: prompt::queue_preview(text),
-        attachments: paths.iter().map(|path| Attachment::file(path)).collect(),
+        attachments: paths.iter().map(Attachment::file).collect(),
     }
 }
 
@@ -2877,7 +2877,7 @@ fn provider_drops(
     id: &str,
     removed: Option<bool>,
 ) {
-    publish(app, target, &handle, |snapshot| {
+    publish(app, target, handle, |snapshot| {
         if removed != Some(false) {
             snapshot.queued_messages.retain(|message| message.id != id);
         }
@@ -3508,7 +3508,7 @@ fn reader_waiting_at_the_start(app: &mut Cagents) -> (CardId, Target, Arc<Client
 
 /// The page asked for arrives: one more of the conversation's earliest.
 fn earlier_page_arrives(app: &mut Cagents, card: CardId, handle: &ClientHandle, unfetched: u64) {
-    republish(&handle, |snapshot| {
+    republish(handle, |snapshot| {
         snapshot.history.unfetched = Some(unfetched);
         snapshot.items.insert(
             0,
