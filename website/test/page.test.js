@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import test from "node:test";
 import { renderDownloads, SITE, VISITOR_PLATFORMS } from "../lib/downloads.js";
-import { renderLayout } from "../lib/layout.js";
+import { features } from "../lib/features.js";
+import { renderArrowLinks } from "../lib/links.js";
+import { renderSitePage } from "../lib/page.js";
 import { decodeQr } from "./qr-decode.js";
 import { PLATFORMS } from "../lib/release.js";
 import { loadScreens, renderPage, sharedThemes } from "../lib/screens.js";
@@ -10,16 +12,20 @@ import { loadScreens, renderPage, sharedThemes } from "../lib/screens.js";
 const root = new URL("../", import.meta.url);
 const repository = new URL("../", root);
 const screens = loadScreens(root);
-const source = renderLayout(readFileSync(new URL("index.html", root), "utf8"), root);
+const source = readFileSync(new URL("index.html", root), "utf8");
 // The page as built when GitHub can't be reached, and once every download is released.
-const page = renderDownloads(renderPage(source, { screens }), { release: null });
+const page = renderSitePage(source, { root, screens, release: null });
 const releaseTag = "v0.2.5";
-const released = renderDownloads(renderPage(source, { screens }), {
+const released = renderSitePage(source, {
+  root,
+  screens,
   release: {
     tag_name: releaseTag,
     assets: Object.values(PLATFORMS).map(({ asset }) => ({ name: asset })),
   },
 });
+const featurePages = Object.entries(features).map(([name, { path }]) =>
+  renderSitePage(readFileSync(new URL(`${path}index.html`, root), "utf8"), { root, screens, release: null, feature: name }));
 
 test("every screenshot has both formats in every theme it lists, at a sensible weight", () => {
   for (const [name, screen] of Object.entries(screens)) {
@@ -258,4 +264,37 @@ test("every platform the page shows content for is one the visitor can have", ()
     assert.equal(shown.length, platform === "ios" ? 0 : 1, platform);
   }
   assert.match(page, /<head>[\s\S]*<script>\(\(\) => \{\n  const detectPlatform = function detectPlatform[\s\S]*<\/head>/);
+});
+
+test("every text link is an arrow link, with the arrow drawn rather than typed", () => {
+  // Links that aren't arrow links each have a role of their own.
+  const roles = new Set(["arrow-link", "button", "shot-expand", "brand", "nav-github", "platform-link"]);
+  for (const html of [page, released, ...featurePages]) {
+    const main = html.slice(html.indexOf("<main"), html.indexOf("</main>"));
+    for (const [anchor] of main.matchAll(/<a\b[^>]*>/g)) {
+      const classes = anchor.match(/\bclass="([^"]*)"/)?.[1].split(/\s+/) ?? [];
+      assert.ok(classes.some((name) => roles.has(name)), `${anchor} has no link style`);
+    }
+    for (const [anchor, label] of main.matchAll(/<a\b[^>]*\bclass="(?:[^"]*\s)?arrow-link\b[^>]*>([\s\S]*?)<\/a>/g)) {
+      assert.match(label, /<span class="arrow-tail">[^<\s]+<svg class="arrow"/, anchor);
+    }
+    const prose = main.replace(/<svg[\s\S]*?<\/svg>|<kbd[^>]*>[^<]*<\/kbd>/g, "");
+    assert.doesNotMatch(prose, /[→↓↗›]/, "a text arrow is left in the page");
+  }
+  assert.match(released, /Privacy &amp; Security\. <a class="arrow-link" href="[^"]+">Install <span class="arrow-tail">steps<svg/,
+    "the macOS note's guide link is an arrow link");
+});
+
+test("an arrow link the build can't draw fails the build", () => {
+  assert.throws(() => renderArrowLinks(`<a class='arrow-link' href="x">Go</a>`), /can't draw the arrow/);
+  assert.throws(() => renderArrowLinks(`<a class="arrow-link" href="x"><em>Go</em></a>`), /must be text/);
+  assert.equal(renderArrowLinks(renderArrowLinks(`<a class="arrow-link" href="x">Go on</a>`)),
+    renderArrowLinks(`<a class="arrow-link" href="x">Go on</a>`), "rendering twice changes nothing");
+});
+
+test("the footer doesn't advertise the font licences, which stay beside the fonts", () => {
+  assert.doesNotMatch(page, /Open Font License|OFL\.txt/);
+  for (const file of ["OpenSans-OFL.txt", "NotoSansMono-OFL.txt"]) {
+    assert.ok(existsSync(new URL(`public/fonts/${file}`, root)), `${file} must ship with the fonts`);
+  }
 });

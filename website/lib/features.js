@@ -44,7 +44,7 @@ export function renderFeature(html, name, screens) {
     return `<figure class="feature-shot">${shot}${caption ? `<figcaption>${escapeHtml(caption)}</figcaption>` : ""}</figure>`;
   });
   const related = Object.entries(features).filter(([key]) => key !== name).map(([, page]) =>
-    `<li><a href="../${page.path}">${escapeHtml(page.label)}</a></li>`,
+    `<li><a class="arrow-link" href="../${page.path}">${escapeHtml(page.label)}</a></li>`,
   );
   const shots = figures.length > 1 ? `<div class="feature-shots">${figures.join("")}</div>` : figures[0];
   return renderPage(html.replace("<!--feature-screenshots-->", () => shots), { screens: displayed })
