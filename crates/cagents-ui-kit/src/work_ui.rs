@@ -1017,7 +1017,14 @@ impl State {
         .on_press(Action::Problems(!open));
         // The summary fades where the toolbar runs out of room, so the
         // tooltip says what pressing it shows.
-        let anchor = crate::interaction::tooltip(anchor, "Show problems");
+        let anchor = crate::interaction::tooltip(
+            anchor,
+            if open {
+                "Hide problems"
+            } else {
+                "Show problems"
+            },
+        );
         let content = open.then(|| {
             let mut sections = Vec::with_capacity(problems.len() * 2);
             for (index, problem) in problems.iter().enumerate() {

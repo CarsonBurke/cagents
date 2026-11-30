@@ -112,6 +112,28 @@ fn code_only(source: &str) -> String {
                 code[index] = b' ';
                 index += 1;
             }
+        } else if bytes[index..].starts_with(b"/*") {
+            // Rust's block comments nest, and a quote inside one is prose.
+            let mut depth = 0usize;
+            loop {
+                if bytes[index..].starts_with(b"/*") {
+                    depth += 1;
+                    code[index..index + 2].fill(b' ');
+                    index += 2;
+                } else if bytes[index..].starts_with(b"*/") {
+                    depth -= 1;
+                    code[index..index + 2].fill(b' ');
+                    index += 2;
+                } else {
+                    if bytes[index] != b'\n' {
+                        code[index] = b' ';
+                    }
+                    index += 1;
+                }
+                if depth == 0 || index >= bytes.len() {
+                    break;
+                }
+            }
         } else if let Some(hashes) = raw_string_at(bytes, index) {
             // r#"..."#: its contents may hold quotes, so it ends only at a
             // quote followed by as many hashes.
@@ -548,6 +570,11 @@ fn the_audit_sees_unnamed_glyphs_and_passes_named_ones() {
     // Shipped code after a test module is audited; the module is not.
     let after_tests = "#[cfg(test)]\nmod tests {\n    fn fixture() { widget::button::icon(x); }\n}\n\nfn shipped() -> B { widget::button::icon(x) }\n";
     assert_eq!(unnamed_controls(after_tests), [(6, "shipped".to_owned())]);
+
+    // A block comment's lone quote does not open a string.
+    let commented =
+        "/* a \" /* nested */ quote */\nfn commented() -> B { widget::button::icon(x) }\n";
+    assert_eq!(unnamed_controls(commented), [(2, "commented".to_owned())]);
 }
 
 #[test]

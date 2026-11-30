@@ -3187,12 +3187,20 @@ fn browser_chords() -> [(String, fn(CardId) -> Message); 5] {
 
 #[cfg(feature = "integrated-browser")]
 fn browser_shortcut(card: CardId, event: &keyboard::Event) -> Option<Message> {
-    browser_chords().into_iter().find_map(|(chord, message)| {
-        settings::parse_shortcut(&chord)
-            .ok()
-            .filter(|binding| crate::workspace_widget::shortcut_event_matches(*binding, event))
-            .map(|_| message(card))
-    })
+    let chords: Vec<_> = browser_chords()
+        .into_iter()
+        .filter_map(|(chord, message)| Some((settings::parse_shortcut(&chord).ok()?, message)))
+        .collect();
+    // A chord pressed as written wins over one only its shifted symbol
+    // matches, as the workspace's own dispatch prefers.
+    let matched = |matches: fn(settings::ShortcutBinding, &keyboard::Event) -> bool| {
+        chords
+            .iter()
+            .find(|(binding, _)| matches(*binding, event))
+            .map(|(_, message)| message(card))
+    };
+    matched(crate::workspace_widget::shortcut_event_matches_unmodified)
+        .or_else(|| matched(crate::workspace_widget::shortcut_event_matches))
 }
 
 /// The first native size is reported as Opened, before any resize. Both
