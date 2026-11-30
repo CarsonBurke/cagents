@@ -17,7 +17,8 @@
 #   tests/fixtures/website-scene.sh live        # each session
 #   tests/fixtures/website-scene.sh board       # or this, for the Work board
 #   tests/fixtures/website-scene.sh automations # after live, for the dialog
-#   tests/fixtures/website-scene.sh terminals   # or this, for agent terminals
+#   tests/fixtures/website-scene.sh terminals   # or this, for agent terminals,
+#   tests/fixtures/website-scene.sh terminal-agents # then this
 #
 # `prepare` seeds the website profile, writes the provider homes and switches
 # the offline forge on, so the app finds avatars as it starts, then saves the
@@ -33,9 +34,9 @@
 # card's age is counted in minutes, so it reads the same in both frames.
 # `automations` saves and enables two automations in acme-api for the
 # Automations dialog; run it after `live`, with the daemon up. `terminals`
-# writes the homes and starts agent CLIs in terminal panes: Claude Code and
-# Codex busy in billing-service, and Claude Code in acme-api stopped at a
-# permission prompt. Their turns are in
+# and then `terminal-agents` set up agent CLIs in terminal panes: Claude Code
+# and Codex busy side by side in a billing-service channel, and Claude Code in
+# acme-api stopped at a permission prompt. Their turns are in
 # website-scene/*-terminal-turns.json and stay on screen until the session ends.
 set -euo pipefail
 fixture_guard=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh
@@ -90,25 +91,32 @@ automations)
     done
     ;;
 terminals)
-    # Agent CLIs at work in terminal panes: Claude Code and Codex busy in
-    # billing-service, and Claude Code in acme-api waiting for permission to
-    # run a command. Each runs the fixture's interactive CLI with its prompt,
-    # as a person starting one would. The window adopts each terminal on its
-    # own; move the two in billing-service into the channel this prints, with
-    # the command palette's "Move pane to channel", so they sit side by side.
+    # Agent CLIs at work in terminal panes: a billing-service channel for
+    # Claude Code and Codex, and Claude Code in acme-api waiting for
+    # permission to run a command, which the window adopts on its own. Each
+    # CLI is the fixture's interactive one, started on its prompt.
     python3 -I "$scene" homes "$fixture"
+    evidence cli channel spawn --repository "$fixture/home/projects/billing-service" \
+        --title 'Cut the invoice export'"'"'s memory' >/dev/null
+    evidence cli terminal spawn --cwd "$project" -- \
+        claude 'Run the ignored webhook integration tests and fix what fails.' >/dev/null
+    ;;
+terminal-agents)
+    # After `terminals`, with that channel open and two terminals opened in it
+    # (Ctrl+Shift+T): starts Claude Code in one and Codex in the other. A
+    # terminal the window adopts is a pane of no channel, so the CLIs are
+    # typed into shells the channel already holds.
     billing=$fixture/home/projects/billing-service
-    terminal() { # directory, then the command
-        local directory=$1
-        shift
-        evidence cli terminal spawn --cwd "$directory" -- "$@" >/dev/null
+    mapfile -t shells < <(evidence cli terminal list |
+        awk -v directory="$billing" '$2 == "running" && $NF == directory && $(NF-1) == "billing-service" && $(NF-2) == "·" { print $1 }')
+    [ "${#shells[@]}" -eq 2 ] || {
+        printf 'website-scene: open exactly two terminals in the billing-service channel first (found %s)\n' "${#shells[@]}" >&2
+        exit 1
     }
-    channel=$(evidence cli --json channel spawn --repository "$billing" \
-        --title 'Cut the invoice export'"'"'s memory' | jq -er '.data.channel.id // .data.id')
-    terminal "$billing" claude 'Profile the invoice export and cut its memory use.'
-    terminal "$billing" codex 'Add a test that exports 10k invoices and checks the CSV header and totals.'
-    terminal "$project" claude 'Run the ignored webhook integration tests and fix what fails.'
-    printf '%s\n' "$channel"
+    evidence cli terminal write "${shells[0]}" \
+        "clear; exec claude 'Profile the invoice export and cut its memory use.'"$'\n' >/dev/null
+    evidence cli terminal write "${shells[1]}" \
+        "clear; exec codex 'Add a test that exports 10k invoices and checks the CSV header and totals.'"$'\n' >/dev/null
     ;;
 *)
     sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2
