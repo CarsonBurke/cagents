@@ -147,8 +147,8 @@ async fn encode_admitted(
         if !current.is_current() {
             return Ok(None);
         }
-        let _memory = DecodeAdmission::Wait
-            .reserve(&budget().decode, encode_admission(&handle))
+        let _memory = budget()
+            .admit_transient(encode_admission(&handle))
             .map_err(|_| "Image memory admission is closed.".to_owned())?;
         current.is_current().then(|| encode(&handle)).transpose()
     })

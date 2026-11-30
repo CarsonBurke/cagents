@@ -81,9 +81,9 @@ macro_rules! application_atomic {
 // `chat_ui::fold`, from when they were this module's.
 pub(super) use cagents_ui_transcript::chat_ui::patch_view;
 use cagents_ui_transcript::chat_ui::{
-    artifacts, attachment_draft, attachment_tile, draft_choice, draft_images, find, fold, hover,
-    layout, markdown, markdown_source, monospace, pull_request_links, reader_source, reasoning,
-    retained, revised, row_owners, tool_title, unloaded, virtualized,
+    artifacts, attachment_draft, attachment_tile, clipboard_image, draft_choice, draft_images,
+    find, fold, hover, layout, markdown, markdown_source, monospace, pull_request_links,
+    reader_source, reasoning, retained, revised, row_owners, tool_title, unloaded, virtualized,
 };
 mod auth_recovery;
 mod background_close;
@@ -92,7 +92,6 @@ pub(in crate::app) use background_close::shares_conversation;
 pub(in crate::app) mod blocked_recovery_tests;
 mod changes;
 mod child_navigation;
-mod clipboard_image;
 mod close_refusal;
 #[cfg(test)]
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};

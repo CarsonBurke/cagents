@@ -62,7 +62,7 @@ pub enum StagingError {
 }
 
 impl StagingError {
-    pub(super) fn message(&self) -> &str {
+    pub fn message(&self) -> &str {
         match self {
             Self::Refused(message) | Self::Failed(message) => message,
         }
@@ -85,10 +85,10 @@ fn storage_error(message: String) -> StagingError {
 
 /// What a staging worker reports while it works: in a device window, how
 /// many of the image's bytes have reached the device, of how many.
-pub(super) type Progress<'a> = &'a mut dyn FnMut(u64, u64);
+pub type Progress<'a> = &'a mut dyn FnMut(u64, u64);
 
 #[cfg(test)]
-pub(super) fn save(image: Image, max_bytes: u64) -> Result<crate::chat::Attachment, String> {
+pub fn save(image: Image, max_bytes: u64) -> Result<crate::chat::Attachment, String> {
     save_checked(
         image,
         max_bytes,
@@ -98,7 +98,7 @@ pub(super) fn save(image: Image, max_bytes: u64) -> Result<crate::chat::Attachme
     )
     .map_err(|error| error.to_string())
 }
-pub(super) fn save_active(
+pub fn save_active(
     image: Image,
     max_bytes: u64,
     provider: crate::agent::Provider,
@@ -132,7 +132,7 @@ fn save_checked(
             ));
         }
     };
-    let actual = super::images::validate_attachment(&image.bytes, max_bytes)
+    let actual = super::image_decode::validate_attachment(&image.bytes, max_bytes)
         .map_err(StagingError::Refused)?;
     if actual != expected {
         return Err(StagingError::Refused(
@@ -198,7 +198,7 @@ fn extension(format: image::ImageFormat) -> Result<&'static str, String> {
 
 /// A user-selected local image is read once, bounded, then validated and
 /// copied to immutable device-owned data. Non-image files stay provider files.
-pub(super) fn stage_file_active(
+pub fn stage_file_active(
     path: PathBuf,
     max_bytes: u64,
     provider: crate::agent::Provider,
@@ -229,8 +229,8 @@ pub(super) fn stage_file_active(
     }
     let bytes = crate::fs_safety::read_bounded(&mut file, max_bytes.min(MAX_CLIPBOARD_IMAGE_BYTES))
         .map_err(|e| StagingError::Failed(format!("Cannot read image {}: {e}", path.display())))?;
-    let actual =
-        super::images::validate_attachment(&bytes, max_bytes).map_err(StagingError::Refused)?;
+    let actual = super::image_decode::validate_attachment(&bytes, max_bytes)
+        .map_err(StagingError::Refused)?;
     let name = path
         .file_name()
         .unwrap_or(path.as_os_str())
@@ -249,7 +249,7 @@ pub(super) fn stage_file_active(
 
 /// A device can't read a file on the computer displaying its window; only
 /// images are sent to it.
-pub(super) fn remote_file_refusal(path: &Path) -> String {
+pub fn remote_file_refusal(path: &Path) -> String {
     let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
     let name = path
         .file_name()
@@ -270,7 +270,7 @@ fn cache_directory() -> Option<&'static Path> {
         .as_deref()
 }
 
-pub(super) fn prune_cache() {
+pub fn prune_cache() {
     const PRUNE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
     static LAST_PRUNE: Mutex<Option<Instant>> = Mutex::new(None);
     let Some(directory) = cache_directory().filter(|directory| directory.is_dir()) else {
@@ -286,7 +286,7 @@ pub(super) fn prune_cache() {
     *last_prune = Some(Instant::now());
 }
 
-pub(super) fn is_pasted(path: &std::path::Path) -> bool {
+pub fn is_pasted(path: &std::path::Path) -> bool {
     path.parent() == cache_directory()
         && path
             .file_name()

@@ -4,11 +4,13 @@
 pub mod artifacts;
 pub mod attachment_draft;
 pub mod attachment_tile;
+pub mod clipboard_image;
 pub mod draft_choice;
 pub mod draft_images;
 pub mod find;
 pub mod fold;
 pub mod hover;
+pub mod image_decode;
 pub mod layout;
 pub mod markdown;
 pub mod markdown_source;
