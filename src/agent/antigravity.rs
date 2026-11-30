@@ -121,7 +121,11 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     session_directory: "conversations",
     // Its terminal title has no lifecycle grammar.
     activity_from_title: |_| None,
-    identity_options: &["--conversation"],
+    // `agy` documents `--resume` and `-r` as aliases of `--conversation`. A
+    // terminal started with either still runs one named conversation, and
+    // reading the alias as an unknown option left that conversation unknown:
+    // its pane could neither resume it nor hand it to a native chat.
+    identity_options: &["--conversation", "--resume", "-r"],
     // What Antigravity exports to the commands a conversation runs: the
     // conversation, its language server and the token that server expects.
     session_environment: |name| {
