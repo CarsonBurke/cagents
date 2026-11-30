@@ -262,6 +262,7 @@ fn channel_title_only(
         && effects.removed_channels.is_empty()
         && effects.navigation_orders.is_empty()
         && effects.project_order.is_none()
+        && effects.browser_agents.is_none()
         && effects.agents.is_empty()
         && effects.removed_agents.is_empty()
         && effects.channels.iter().all(|channel| channel.id == *id)
@@ -352,6 +353,8 @@ pub(super) enum MetadataKey {
     Agent(crate::model::AgentId),
     /// The one shared order of projects.
     ProjectOrder,
+    /// The one list of agent browser panes and who controls each.
+    BrowserAgents,
 }
 
 /// What a run of shared model updates owes the window at its end, or before
@@ -1290,6 +1293,9 @@ impl Cagents {
             if newer(&MetadataKey::ProjectOrder) {
                 model.project_order = self.workspace_model.project_order.clone();
             }
+            if newer(&MetadataKey::BrowserAgents) {
+                model.browser_agents = self.workspace_model.browser_agents.clone();
+            }
             model.navigation_orders.retain(|order| {
                 !newer(&MetadataKey::Navigation(order.repository.clone()))
                     || self
@@ -1647,6 +1653,7 @@ impl Cagents {
             && effects.removed_channels.is_empty()
             && effects.navigation_orders.is_empty()
             && effects.project_order.is_none()
+            && effects.browser_agents.is_none()
             && effects.agents.is_empty()
             && effects.removed_agents.is_empty()
             && &project.repository == repository
@@ -1741,6 +1748,7 @@ impl Cagents {
             || !effects.removed_projects.is_empty()
             || !effects.navigation_orders.is_empty()
             || effects.project_order.is_some()
+            || effects.browser_agents.is_some()
             || !effects.agents.is_empty()
             || !effects.removed_agents.is_empty()
             || effects.views.len() > 1
@@ -2486,6 +2494,13 @@ impl Cagents {
             && model.project_order != order
         {
             model.project_order = order;
+            changed = true;
+        }
+        if let Some(browsers) = effects.browser_agents
+            && accepts(MetadataKey::BrowserAgents)
+            && model.browser_agents != browsers
+        {
+            model.browser_agents = browsers;
             changed = true;
         }
         for agent in effects.agents {

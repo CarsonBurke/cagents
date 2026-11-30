@@ -439,7 +439,11 @@ use crate::{
 /// Version 253 separates retained queue evidence from input a client can consume.
 /// Version 255 appends `choices_only` to a chat request's fields. An older
 /// client is sent the fields it knows and still offers a box to type in.
-pub const PROTOCOL_VERSION: u16 = 255;
+/// Version 256 appends `ClientRequest::Browser` and `ServerResponse::Browser`
+/// for the browser panes agent sessions open, and the panes' owners and
+/// control as `WorkspaceModel::browser_agents` and `EditEffects::browser_agents`.
+/// An older client is sent the model without them.
+pub const PROTOCOL_VERSION: u16 = 256;
 pub const TERMINAL_LINEAGE_PROTOCOL: u16 = 250;
 pub const TERMINAL_ID_BATCH_SIZE: usize = 8;
 /// The refusal of a retired channel-work request or workspace edit.
@@ -470,11 +474,11 @@ mod failure;
 pub use failure::{Admission, FailureClass, RetryAdvice};
 mod older_clients;
 pub use older_clients::{
-    ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, CHANNEL_CHECKOUT, CHOICES_ONLY,
-    DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS, NOT_RESUMED_NOTICES,
+    ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
+    CHOICES_ONLY, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS, NOT_RESUMED_NOTICES,
     PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS, PROJECT_ORDER, QUEUE_HOLDS, RESUMED_PANE_MOVES,
     SEND_QUEUED_NOW, SIDE_QUESTIONS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
-    WithoutTrailing, before_acp_reasoning_observations, before_choices_only,
+    WithoutTrailing, before_acp_reasoning_observations, before_browser_agents, before_choices_only,
     before_history_extents, before_project_order, before_queue_holds, before_resumed_pane_moves,
     before_send_queued_now, before_side_questions, decoding_before, decoding_from, encoding_before,
     encoding_for,
@@ -1092,6 +1096,10 @@ pub enum ClientRequest {
     ChatReadRetiredQueueAttestation {
         source: crate::chat::Session,
     },
+    /// Opens, lists, closes or hands over a browser pane an agent session
+    /// opened: see [`crate::browser_agent`]. Answered with
+    /// [`ServerResponse::Browser`].
+    Browser(crate::browser_agent::Request),
 }
 
 /// Read-only invalidations for the SSH bridge and the desktop's phone control. They do not confer window
@@ -1673,6 +1681,7 @@ pub enum ServerResponse {
     ChatListedPage(ChatInventoryPage),
     TerminalLineage(TerminalLineageEvidence),
     TerminalIdsReserved(Vec<TerminalId>),
+    Browser(crate::browser_agent::Reply),
 }
 
 /// Part of the immutable inventory captured by the first ChatList request.

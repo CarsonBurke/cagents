@@ -1,0 +1,265 @@
+//! Browser panes that agent sessions open, and who controls each.
+//!
+//! An agent session opens a browser pane with `cagents browser open`. The
+//! daemon records the pane against the session's lineage and places it
+//! directly right of the session's own pane, in that pane's view, without
+//! focusing it. The registry, not the pane descriptor a window holds, decides
+//! who controls a pane, so no window edit, clone or older client can change
+//! it. A cloned pane gets a new [`BrowserId`] and belongs to the person.
+//!
+//! The rules:
+//!
+//! - A lineage controls only the browser panes it opened, and those of the
+//!   agents it delegated to directly. A delegated agent never controls its
+//!   parent's panes, and no lineage controls another's.
+//! - Opening or closing a pane takes the caller's Full permission ceiling, as
+//!   starting a terminal does: a browser reads `file:` URLs and reaches the
+//!   network from an unsandboxed process, which a limited agent's sandbox
+//!   withholds. Listing is open to every agent session, filtered to the panes
+//!   it controls.
+//! - Each lineage's panes run in their own in-memory browser profile, so an
+//!   agent starts signed out and never shares the person's cookies or
+//!   storage. The window enforces this, keyed by [`BrowserAgent::lineage`].
+//! - The person takes a pane over by pressing or typing in it, or with its
+//!   Take over button, and returns it with "Return to NAME". Both are
+//!   [`Request::SetControl`], which only the person's connection may send;
+//!   the lineage is told of each through its mailbox.
+//! - When the agent is closed its panes stay open, inert and the person's:
+//!   [`BrowserControl::Ended`], labelled "Opened by NAME". Nothing closes them
+//!   automatically.
+//! - At most [`MAX_BROWSERS_PER_LINEAGE`] panes per lineage and
+//!   [`MAX_AGENT_BROWSERS`] across every agent are open and not ended at
+//!   once: each is a Chromium renderer of a few hundred MB.
+//! - Closing a pane, by anyone, forgets its record in the same transaction,
+//!   so it no longer lists. A pane reopened from history is the person's.
+//!
+//! Driving a pane over the DevTools protocol comes later; these records are
+//! what it will authorize against.
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::{
+    agent_execution::Lineage,
+    model::{BrowserId, CardId},
+    workspace_model::views::Scope,
+};
+
+/// The most browser panes one lineage has open and not ended at once.
+pub const MAX_BROWSERS_PER_LINEAGE: usize = 8;
+/// The most agent browser panes open and not ended at once, across every
+/// lineage.
+pub const MAX_AGENT_BROWSERS: usize = 24;
+
+/// The page an agent's pane opens when it names none.
+pub const BLANK_PAGE: &str = "about:blank";
+
+/// Who acts in an agent's browser pane now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserControl {
+    /// The lineage that opened it.
+    Agent,
+    /// The person took it over; the agent's input is refused until they
+    /// return it.
+    Person,
+    /// Its agent was closed. The pane is the person's for good; it never
+    /// returns to an agent.
+    Ended,
+}
+
+impl BrowserControl {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Person => "person",
+            Self::Ended => "ended",
+        }
+    }
+}
+
+/// One agent browser pane as the shared model publishes it, for a window's
+/// indicator and per-lineage profile. Panes the person opened have none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserAgent {
+    /// The pane's browser session, which the window's card holds as
+    /// `CardKind::Browser(BrowserSession { id, .. })`.
+    pub browser: BrowserId,
+    /// The lineage that opened it, whose in-memory profile it runs in.
+    pub lineage: Lineage,
+    /// What the indicator calls the agent: its name, or its session's title
+    /// when it has none, as it was when the pane opened.
+    pub name: String,
+    pub control: BrowserControl,
+}
+
+/// A request about agent browser panes, sent as `ClientRequest::Browser`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    /// Opens a pane at `url`, or [`BLANK_PAGE`], directly right of the
+    /// calling agent session's pane. Only an agent session with Full access
+    /// opens one; people open pages from the app. Resending the same
+    /// `operation` reports the pane it opened rather than opening another.
+    Open {
+        url: Option<Url>,
+        operation: uuid::Uuid,
+    },
+    /// The panes the caller controls; for the person, every agent's pane.
+    List,
+    /// Closes a pane the caller controls. The person may close any.
+    Close { browser: BrowserId },
+    /// A page in agent pane `opener` opened a popup at `url`. It becomes
+    /// another pane of the same lineage, right of `opener`, under the same
+    /// control and within the limits. Refused when it does not fit or the
+    /// opener is no agent's, and the window then opens the popup as an
+    /// ordinary page. Sent only by the person's window.
+    Popup {
+        opener: BrowserId,
+        url: Url,
+        operation: uuid::Uuid,
+    },
+    /// The person takes a pane over ([`BrowserControl::Person`]) or returns
+    /// it ([`BrowserControl::Agent`]). An ended pane stays ended, and no
+    /// request ends one. Sent only by the person's connection.
+    SetControl {
+        browser: BrowserId,
+        control: BrowserControl,
+    },
+}
+
+/// An agent browser pane as a reply describes it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrowserPane {
+    pub pane: CardId,
+    pub browser: BrowserId,
+    /// The view showing it: a channel, or a worktree's strip.
+    pub scope: Scope,
+    pub url: Url,
+    pub title: String,
+    pub control: BrowserControl,
+    /// The agent's name, as [`BrowserAgent::name`].
+    pub owner: String,
+    pub lineage: Lineage,
+}
+
+/// The answer to a [`Request`], sent as `ServerResponse::Browser`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Reply {
+    Opened(BrowserPane),
+    Listed(Vec<BrowserPane>),
+    /// The pane as it was before it closed.
+    Closed(BrowserPane),
+    /// The pane under its new control.
+    Controlled(BrowserPane),
+}
+
+/// Why an agent's pane may not load `url`, if it may not. Agent panes load
+/// web pages and the blank page only: a local file, the browser's own pages,
+/// DevTools or a page's source would reach beyond the web an agent drives.
+/// The window's navigation hook applies the same rule to every navigation,
+/// including redirects, scripts and popups.
+pub fn refused_url(url: &Url) -> Option<String> {
+    match url.scheme() {
+        "http" | "https" => None,
+        "about" if url.as_str() == BLANK_PAGE => None,
+        scheme => Some(format!(
+            "An agent's browser pane opens http and https pages and {BLANK_PAGE}, not {scheme}: URLs"
+        )),
+    }
+}
+
+/// The title a new agent pane shows until its page reports one: its host,
+/// as the app titles a page it opens.
+pub fn initial_title(url: &Url) -> String {
+    url.host_str()
+        .and_then(crate::names::normalize_card_name)
+        .unwrap_or_else(|| "Browser".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_panes_open_only_web_pages_and_the_blank_page() {
+        for allowed in ["https://example.com/", "http://localhost:3000/", BLANK_PAGE] {
+            assert_eq!(
+                refused_url(&Url::parse(allowed).unwrap()),
+                None,
+                "{allowed}"
+            );
+        }
+        for refused in [
+            "file:///etc/passwd",
+            "chrome://settings",
+            "devtools://devtools/bundled/inspector.html",
+            "view-source:https://example.com/",
+            "about:settings",
+            "data:text/html,hi",
+        ] {
+            assert!(
+                refused_url(&Url::parse(refused).unwrap()).is_some(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn requests_and_replies_cross_the_wire() {
+        use crate::terminal_ipc::{ClientRequest, ServerResponse};
+        let browser = BrowserId::new();
+        for request in [
+            Request::Open {
+                url: Some(Url::parse("http://localhost:3000/").unwrap()),
+                operation: uuid::Uuid::new_v4(),
+            },
+            Request::Open {
+                url: None,
+                operation: uuid::Uuid::new_v4(),
+            },
+            Request::List,
+            Request::Close { browser },
+            Request::Popup {
+                opener: browser,
+                url: Url::parse("https://example.com/login").unwrap(),
+                operation: uuid::Uuid::new_v4(),
+            },
+            Request::SetControl {
+                browser,
+                control: BrowserControl::Person,
+            },
+        ] {
+            let request = ClientRequest::Browser(request);
+            let bytes = postcard::to_allocvec(&request).unwrap();
+            assert_eq!(
+                postcard::from_bytes::<ClientRequest>(&bytes).unwrap(),
+                request
+            );
+        }
+        let pane = BrowserPane {
+            pane: CardId::new(),
+            browser,
+            scope: Scope::Channel(crate::model::ChannelId::new()),
+            url: Url::parse(BLANK_PAGE).unwrap(),
+            title: "Browser".into(),
+            control: BrowserControl::Agent,
+            owner: "scout".into(),
+            lineage: Lineage(crate::model::TerminalId::new()),
+        };
+        let response = ServerResponse::Browser(Reply::Listed(vec![pane]));
+        let bytes = postcard::to_allocvec(&response).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<ServerResponse>(&bytes).unwrap(),
+            response
+        );
+    }
+
+    #[test]
+    fn a_new_pane_is_titled_by_its_host() {
+        assert_eq!(
+            initial_title(&Url::parse("https://docs.rs/url").unwrap()),
+            "docs.rs"
+        );
+        assert_eq!(initial_title(&Url::parse(BLANK_PAGE).unwrap()), "Browser");
+    }
+}
