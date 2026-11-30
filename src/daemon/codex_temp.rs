@@ -12,7 +12,7 @@ use super::holder_registry::{Process, exited_as_absent};
 
 const PREFIX: &str = "cagents-codex-";
 const RANDOM_BYTES: usize = 6;
-pub(crate) const TEMP_ENV_KEYS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
+pub const TEMP_ENV_KEYS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
 const PROC: &str = "/proc";
 
 struct Owner {
@@ -20,7 +20,7 @@ struct Owner {
     process: Process,
 }
 
-pub(crate) struct PrivateDir {
+pub struct PrivateDir {
     directory: Option<tempfile::TempDir>,
     launched: bool,
 }
@@ -29,7 +29,7 @@ impl PrivateDir {
     /// Relative temporary directories are resolved from the provider's held
     /// launch directory. An absolute path needs no working-directory lookup.
     #[cfg(feature = "host")]
-    pub(crate) fn create_for_launch(
+    pub fn create_for_launch(
         inherited: Option<&OsStr>,
         directory: Option<&fs::File>,
         fallback: &Path,
@@ -73,17 +73,17 @@ impl PrivateDir {
         })
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         self.directory.as_ref().unwrap().path()
     }
 
     /// Call immediately after spawn, even if later launch setup can fail.
-    pub(crate) fn launched(&mut self) {
+    pub fn launched(&mut self) {
         self.launched = true;
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn close_if_unused(mut self) -> io::Result<()> {
+    pub fn close_if_unused(mut self) -> io::Result<()> {
         reclaim(self.directory.take().unwrap().keep())
     }
 
@@ -235,9 +235,17 @@ fn sweep_base(base: &Path, namespace: u64, proc: &Path) -> io::Result<()> {
 
 fn reclaim(path: PathBuf) -> io::Result<()> {
     let proc = Path::new(PROC);
-    #[cfg(all(test, target_os = "linux", feature = "host"))]
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        target_os = "linux",
+        feature = "host"
+    ))]
     let fixture = cleanup_fixture::census_root()?;
-    #[cfg(all(test, target_os = "linux", feature = "host"))]
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        target_os = "linux",
+        feature = "host"
+    ))]
     let proc = fixture.as_deref().unwrap_or(proc);
     for path in unused(proc, &HashSet::from([path]))? {
         remove(path)?;
@@ -521,8 +529,13 @@ fn unreadable_process_may_hold_references(process: &Path) -> io::Result<bool> {
     Ok(!is_exited(&status) && may_share_uid(&status))
 }
 
-#[cfg(all(test, target_os = "linux", feature = "host"))]
-pub(crate) mod cleanup_fixture {
+#[cfg(all(
+    any(test, feature = "test-support"),
+    target_os = "linux",
+    feature = "host"
+))]
+#[doc(hidden)]
+pub mod cleanup_fixture {
     use std::{
         fs, io,
         os::unix::fs::symlink,
@@ -530,13 +543,19 @@ pub(crate) mod cleanup_fixture {
         process::Command,
     };
 
-    pub(crate) const PROC_ROOT: &str = "CAGENTS_TEST_CODEX_TEMP_PROC";
+    pub const PROC_ROOT: &str = "CAGENTS_TEST_CODEX_TEMP_PROC";
 
     fn proc_root() -> Option<PathBuf> {
         std::env::var_os(PROC_ROOT).map(PathBuf::from)
     }
 
+    /// The census a test's fixture substitutes for procfs. A product built
+    /// with test support, such as the daemon integration tests run, keeps
+    /// the real one.
     pub(super) fn census_root() -> io::Result<Option<PathBuf>> {
+        if !crate::test_binary::is_test_binary() {
+            return Ok(None);
+        }
         let Some(proc) = proc_root() else {
             return Ok(None);
         };
@@ -555,7 +574,7 @@ pub(crate) mod cleanup_fixture {
     /// Run the caller with a procfs census containing only its own provider.
     /// The terminal holder reexecs this test binary and inherits the root.
     /// An unreadable or unstable production census can retain an unused path.
-    pub(crate) fn run() -> bool {
+    pub fn run() -> bool {
         if proc_root().is_some() {
             return false;
         }
@@ -571,7 +590,7 @@ pub(crate) mod cleanup_fixture {
         true
     }
 
-    pub(crate) fn include_provider(pid: i32) {
+    pub fn include_provider(pid: i32) {
         let pid = pid.to_string();
         symlink(
             Path::new(super::PROC).join(&pid),

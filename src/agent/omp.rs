@@ -85,8 +85,6 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     acp: None,
     #[cfg(feature = "host")]
     forwards_to_native_child: false,
-    #[cfg(feature = "host")]
-    create_chat: crate::chat::protocol::omp::create,
 };
 
 fn session_root(launch: &LaunchRecipe, home: &Path) -> Option<PathBuf> {

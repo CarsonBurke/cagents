@@ -2,10 +2,10 @@
 //! an original positional prompt. Constructors still validate transport values.
 use super::{Provider, Session};
 
-pub(super) const CODEX_REASONING_EFFORT_KEY: &str = "model_reasoning_effort";
+pub const CODEX_REASONING_EFFORT_KEY: &str = "model_reasoning_effort";
 
 /// The only Codex config override with an equivalent native fresh-thread field.
-pub(crate) fn codex_config_effort(value: &str) -> Option<&str> {
+pub fn codex_config_effort(value: &str) -> Option<&str> {
     value
         .strip_prefix(CODEX_REASONING_EFFORT_KEY)
         .and_then(|rest| rest.strip_prefix('='))
@@ -19,7 +19,7 @@ pub(crate) fn codex_config_effort(value: &str) -> Option<&str> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ArgumentArity {
+pub enum ArgumentArity {
     Switch,
     Value,
     Values,
@@ -27,7 +27,7 @@ pub(crate) enum ArgumentArity {
 
 /// Shared with the native Claude constructor so selector-looking option values
 /// are consumed as data in both paths. Transport branches keep their own checks.
-pub(crate) fn claude_arity(flag: &str) -> Option<ArgumentArity> {
+pub fn claude_arity(flag: &str) -> Option<ArgumentArity> {
     use ArgumentArity::*;
     Some(match flag {
         "--model"

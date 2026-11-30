@@ -283,10 +283,10 @@ fn title(title: &str) -> String {
 const OPENING: &str = "[cagents ";
 /// Legacy wire capability older daemons use to decide who verifies seals.
 #[cfg(feature = "host")]
-pub(crate) const FRAMES_CAPABILITY: &str = "mailbox-frames-3";
+pub const FRAMES_CAPABILITY: &str = "mailbox-frames-3";
 /// Retained helpers with this capability accept evidence alongside input.
 #[cfg(feature = "host")]
-pub(crate) const EVIDENCE_CAPABILITY: &str = "mailbox-digests-1";
+pub const EVIDENCE_CAPABILITY: &str = "mailbox-digests-1";
 const SEAL: &str = " · seal ";
 /// What separates the sealed frames of a prompt that hands over several
 /// messages at once.
@@ -872,7 +872,7 @@ impl std::fmt::Debug for Recognizer {
 /// channel. Never store in discovery, process environment, journals or logs.
 #[cfg(feature = "host")]
 #[derive(Serialize, Deserialize)]
-pub(crate) struct RetainedRecognition([u8; 32]);
+pub struct RetainedRecognition([u8; 32]);
 
 #[cfg(feature = "host")]
 impl std::fmt::Debug for RetainedRecognition {
@@ -883,7 +883,7 @@ impl std::fmt::Debug for RetainedRecognition {
 
 #[cfg(feature = "host")]
 impl RetainedRecognition {
-    pub(crate) fn into_recognizer(self, recipients: Vec<TerminalId>) -> Recognizer {
+    pub fn into_recognizer(self, recipients: Vec<TerminalId>) -> Recognizer {
         Recognizer {
             key: self.0,
             evidence: Evidence::Retained {
@@ -929,7 +929,7 @@ impl Recognizer {
         self
     }
 
-    pub(crate) fn delivery_replay(&self) -> Result<DeliveryReplay, String> {
+    pub fn delivery_replay(&self) -> Result<DeliveryReplay, String> {
         match &self.evidence {
             Evidence::Durable(lookup) => lookup.replay(),
             Evidence::LegacyOnly | Evidence::Retained { .. } => Ok(DeliveryReplay::default()),
@@ -938,7 +938,7 @@ impl Recognizer {
 
     /// Set by authenticated bootstrap history or a retained input admitted
     /// by its adapter. The provider gets only the text.
-    pub(crate) fn record_retained(&self, evidence: impl IntoIterator<Item = FrameEvidence>) {
+    pub fn record_retained(&self, evidence: impl IntoIterator<Item = FrameEvidence>) {
         if let Evidence::Retained { frames, .. } = &self.evidence {
             frames.lock().unwrap_or_else(|p| p.into_inner()).extend(
                 evidence
@@ -949,7 +949,7 @@ impl Recognizer {
     }
 
     /// Delegate legacy verification to the trusted retained actor.
-    pub(crate) fn delegate_to_retained_owner(&self) -> RetainedRecognition {
+    pub fn delegate_to_retained_owner(&self) -> RetainedRecognition {
         RetainedRecognition(self.key)
     }
 
@@ -1017,7 +1017,7 @@ impl Recognizer {
     /// Opens the frames among `snapshot`'s items, copying only those it
     /// opens. An opened message keeps no copy source, as one a current
     /// helper opens has none: its source would copy the frame back.
-    pub(crate) fn recognize_snapshot(&self, snapshot: &mut crate::chat::Snapshot) {
+    pub fn recognize_snapshot(&self, snapshot: &mut crate::chat::Snapshot) {
         for (index, item) in snapshot.items.iter_mut().enumerate() {
             if let Some(opened) = self.recognized(item) {
                 *item = std::sync::Arc::new(opened);
@@ -1031,7 +1031,7 @@ impl Recognizer {
     /// As [`Self::recognize_snapshot`], for a transcript read or its update
     /// on its way to a window. One still encoded is decoded only if its bytes hold a frame's
     /// opening at all, and passes as it came if it does not decode.
-    pub(crate) fn recognize_presentation(
+    pub fn recognize_presentation(
         &self,
         response: crate::terminal_ipc::PreparedResponse,
     ) -> crate::terminal_ipc::PreparedResponse {

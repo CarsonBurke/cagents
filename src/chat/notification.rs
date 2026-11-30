@@ -22,12 +22,12 @@ impl Preview {
     /// A decoder has just proved this buffered context belongs to the start
     /// in the same step. Consume exactly that reset, then resume normal turn
     /// boundaries; a later acknowledgement must not restore this older copy.
-    pub(super) fn at_observed_start(mut self) -> Self {
+    pub fn at_observed_start(mut self) -> Self {
         self.keep_at_start = true;
         self
     }
 
-    pub(super) fn observe(&mut self, event: &Event) {
+    pub fn observe(&mut self, event: &Event) {
         match event {
             Event::TurnStarted if std::mem::take(&mut self.keep_at_start) => {}
             Event::TurnStarted => {
@@ -148,7 +148,7 @@ fn bounded(text: &str, bytes: usize) -> String {
 /// Bounded source metadata captured under the model lock; projection and
 /// formatting run after releasing it, independently of transcript storage.
 #[cfg(feature = "host")]
-pub(crate) struct FrameContext {
+pub struct FrameContext {
     session_id: Option<String>,
     conversation: String,
     error: String,
@@ -289,7 +289,7 @@ impl Snapshot {
     /// Stream the actionable request metadata into a fixed-size fingerprint.
     /// Do not truncate identity, clone its payload, or include secret answers
     /// and unrelated streaming/output changes while waiting.
-    pub(crate) fn waiting_fingerprint(&self) -> Option<String> {
+    pub fn waiting_fingerprint(&self) -> Option<String> {
         use sha2::{Digest, Sha256};
         let request = self.requests.first()?;
         let mut digest = Sha256::new();
@@ -336,7 +336,7 @@ impl Snapshot {
         Some(format!("{:x}", digest.finalize()))
     }
 
-    pub(crate) fn notification_content(&self, kind: Kind) -> Content {
+    pub fn notification_content(&self, kind: Kind) -> Content {
         let mut content = Content {
             conversation: self
                 .notification_preview

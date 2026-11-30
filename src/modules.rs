@@ -24,7 +24,8 @@ pub mod search_match;
 // Workspace fixtures share this support. Dependency builds use only part of it.
 #[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) mod test_fixture;
+#[doc(hidden)]
+pub mod test_fixture;
 
 pub mod account;
 pub mod agent;
@@ -40,7 +41,7 @@ pub mod daemon;
 pub mod daemon_health;
 #[doc(hidden)]
 pub mod descriptor;
-pub(crate) mod descriptor_frame;
+pub mod descriptor_frame;
 /// The daemon's open-descriptor limit, which the processes it starts never inherit.
 #[cfg(feature = "host")]
 pub mod descriptor_limit;
@@ -73,7 +74,7 @@ pub mod fixture_workspace;
 pub mod flock;
 pub mod fs_safety;
 /// Watches on open files that wake only the subscribers of the changed inode.
-pub(crate) mod fs_watch;
+pub mod fs_watch;
 pub mod git_marker;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod git_watch;
@@ -99,7 +100,7 @@ pub mod notifications;
 pub mod performance;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod persistence;
-pub(crate) mod pinned_process;
+pub mod pinned_process;
 pub mod process;
 pub mod project_location;
 pub mod project_sessions;

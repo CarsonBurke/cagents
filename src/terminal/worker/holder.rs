@@ -3208,7 +3208,7 @@ mod tests {
         )
         .unwrap();
         assert!(held.child.unreaped());
-        crate::daemon::process_scope::tests::assert_separate(
+        crate::daemon::process_scope::test_support::assert_separate(
             holder_pid(&held),
             held.child.pid() as u32,
         );
@@ -3637,7 +3637,7 @@ mod tests {
             )
             .unwrap();
             read_until(&held.master, "ready");
-            crate::daemon::process_scope::tests::assert_separate(
+            crate::daemon::process_scope::test_support::assert_separate(
                 holder_pid(&held),
                 held.child.pid() as u32,
             );

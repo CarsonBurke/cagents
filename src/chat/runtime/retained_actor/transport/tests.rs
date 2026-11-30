@@ -131,7 +131,8 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
             !marker.exists(),
             "enrollment must precede provider creation"
         );
-        let error = crate::daemon::process_scope::tests::rejected_scope_request().unwrap_err();
+        let error =
+            crate::daemon::process_scope::test_support::rejected_scope_request().unwrap_err();
         assert_eq!(
             error.to_string(),
             "user scope request failed: exit status: 1"
@@ -430,7 +431,7 @@ fn an_ordinary_close_leaves_what_the_provider_leaves() {
     if crate::retained_fixture::run_isolated() {
         return;
     }
-    use crate::daemon::owned_children::tests as children;
+    use crate::daemon::owned_children::test_support as children;
     // This isolated process stands in for the helper, which owns its
     // provider through a registration and adopts what the provider's
     // commands detach.
@@ -1182,7 +1183,7 @@ fn helper_restores_descriptor_seal_before_any_provider_exec() {
         .unwrap();
     let mut spec = ProcessSpec::from(&source.launch.recipe);
     spec.execution = Some(context.clone());
-    let limit = crate::descriptor_limit::tests::raise_with_fixture_limit();
+    let limit = crate::descriptor_limit::test_support::raise_with_fixture_limit();
     // This execs the real retained-helper entry and its real provider
     // spawning path. Omitting the entry seal leaks both inherited FDs.
     let actor = RemoteActor::spawn(spec, source, prepared, BTreeMap::new(), |_| {}).unwrap();
@@ -1198,12 +1199,12 @@ fn helper_restores_descriptor_seal_before_any_provider_exec() {
     actor.commit_installation().unwrap();
     let provider = actor.state().provider_process.clone().unwrap();
     assert!(provider.is_current());
-    crate::descriptor_limit::tests::assert_process_limit(provider.pid as u32, &limit);
-    crate::descriptor_limit::tests::assert_process_limit(
+    crate::descriptor_limit::test_support::assert_process_limit(provider.pid as u32, &limit);
+    crate::descriptor_limit::test_support::assert_process_limit(
         actor.native_holder_record().holder.pid as u32,
         &limit,
     );
-    crate::descriptor_limit::tests::assert_daemon_limit_remains_raised(&limit);
+    crate::descriptor_limit::test_support::assert_daemon_limit_remains_raised(&limit);
     let inherited = std::fs::read_dir(format!("/proc/{}/fd", provider.pid))
         .unwrap()
         .filter_map(|entry| {

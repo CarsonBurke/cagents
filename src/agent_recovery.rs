@@ -14,7 +14,7 @@ const MAX_HINT_BYTES: usize = 16 * 1024;
 const MAX_ARGV_BYTES: usize = 8 * 1024;
 #[cfg(feature = "host")]
 const MAX_OBSERVED_ARGV_BYTES: usize =
-    MAX_ARGV_BYTES + crate::chat::protocol::claude::MAX_INLINE_ATTRIBUTION + 16;
+    MAX_ARGV_BYTES + crate::agent::claude::attribution::MAX_INLINE_ATTRIBUTION + 16;
 
 /// Host-only activity evidence, separate from normalized recovery authority.
 #[cfg(feature = "host")]
@@ -286,7 +286,7 @@ pub(crate) const CLAUDE_ATTRIBUTION_OVERLAY: &str = "CAGENTS_CLAUDE_ATTRIBUTION_
 
 #[cfg(feature = "host")]
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct ClaudeAttributionOverlay {
+pub struct ClaudeAttributionOverlay {
     pub position: usize,
     pub argument: String,
     pub original: Vec<String>,
@@ -298,11 +298,14 @@ pub(crate) struct ClaudeAttributionOverlay {
 pub(crate) fn claude_attribution_overlay(
     launch: &LaunchRecipe,
 ) -> Option<ClaudeAttributionOverlay> {
-    claude_attribution_overlay_with(launch, crate::chat::protocol::claude::managed_attribution)
+    claude_attribution_overlay_with(
+        launch,
+        crate::agent::claude::attribution::managed_attribution,
+    )
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn claude_attribution_overlay_with(
+pub fn claude_attribution_overlay_with(
     launch: &LaunchRecipe,
     attribution: impl FnOnce(&LaunchRecipe, &str) -> Option<serde_json::Value>,
 ) -> Option<ClaudeAttributionOverlay> {
@@ -344,10 +347,10 @@ pub(crate) fn claude_attribution_overlay_with(
     if launch_argv_bytes(launch) > MAX_ARGV_BYTES {
         return None;
     }
-    let value = crate::chat::protocol::claude::launch_attribution_argument(
+    let value = crate::agent::claude::attribution::launch_attribution_argument(
         explicit.map(|(_, _, value)| value),
         || attribution(&recipe, sources),
-        crate::chat::protocol::claude::prepare_terminal_attribution_directory,
+        crate::agent::claude::attribution::prepare_terminal_attribution_directory,
     )?;
     Some(ClaudeAttributionOverlay {
         position,
@@ -389,7 +392,8 @@ fn restore_claude_attribution(launch: &mut LaunchRecipe, environment: &[u8]) {
         [flag, value] if flag == "--settings" => Some(value.as_str()),
         _ => return,
     };
-    let Some(value) = crate::chat::protocol::claude::decode_attribution_argument(&overlay.argument)
+    let Some(value) =
+        crate::agent::claude::attribution::decode_attribution_argument(&overlay.argument)
     else {
         return;
     };
@@ -399,7 +403,8 @@ fn restore_claude_attribution(launch: &mut LaunchRecipe, environment: &[u8]) {
     else {
         return;
     };
-    let expected = crate::chat::protocol::claude::attribution_settings(inline, || Some(generated));
+    let expected =
+        crate::agent::claude::attribution::attribution_settings(inline, || Some(generated));
     if expected.as_deref() == Some(value.as_str()) {
         // An interpreter, when present, owns argv[1]. The recorded
         // position is relative to the provider's own arguments.

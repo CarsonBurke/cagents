@@ -29,9 +29,9 @@
 use std::{io, path::PathBuf};
 
 #[cfg(all(target_os = "macos", feature = "host"))]
-pub(crate) use darwin::own_code_address;
+pub use darwin::own_code_address;
 #[cfg(target_os = "macos")]
-pub(crate) use darwin::{mapped_executable_identity, mapped_region_identity};
+pub use darwin::{mapped_executable_identity, mapped_region_identity};
 
 /// The installed executable this process runs, with every symlink resolved.
 /// See the module documentation for how this differs from [`own_image`].
@@ -45,7 +45,7 @@ pub fn current_executable() -> io::Result<PathBuf> {
 /// This process's command line, one entry per argument, the program name
 /// first. Safe to call from an initializer that runs before `main`.
 #[cfg(feature = "host")]
-pub(crate) fn command_line() -> Option<Vec<Vec<u8>>> {
+pub fn command_line() -> Option<Vec<Vec<u8>>> {
     #[cfg(target_os = "linux")]
     {
         let mut arguments: Vec<Vec<u8>> = std::fs::read("/proc/self/cmdline")
@@ -69,14 +69,14 @@ pub(crate) fn command_line() -> Option<Vec<Vec<u8>>> {
 /// lives. Keep it until the spawn that uses it has returned: the kernel has
 /// then executed it.
 #[cfg(any(feature = "host", feature = "ui"))]
-pub(crate) struct OwnImage {
+pub struct OwnImage {
     #[cfg(target_os = "macos")]
     path: PathBuf,
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
 impl OwnImage {
-    pub(crate) fn path(&self) -> &std::path::Path {
+    pub fn path(&self) -> &std::path::Path {
         #[cfg(target_os = "linux")]
         return std::path::Path::new("/proc/self/exe");
         #[cfg(target_os = "macos")]
@@ -101,7 +101,7 @@ impl Drop for OwnImage {
 /// Refused on Darwin when the installed file was replaced before this
 /// process first pinned its image; [`pin_own_image`] early avoids that.
 #[cfg(any(feature = "host", feature = "ui"))]
-pub(crate) fn own_image() -> io::Result<OwnImage> {
+pub fn own_image() -> io::Result<OwnImage> {
     #[cfg(target_os = "linux")]
     return Ok(OwnImage {});
     #[cfg(target_os = "macos")]
@@ -214,7 +214,7 @@ mod darwin {
         }
     }
 
-    pub(crate) fn mapped_region_identity(pid: u32, address: u64) -> io::Result<(u64, u64)> {
+    pub fn mapped_region_identity(pid: u32, address: u64) -> io::Result<(u64, u64)> {
         let info = region_with_path(pid, address)?;
         // The kernel answers the region at or after the address.
         let inside = address
@@ -228,7 +228,7 @@ mod darwin {
     /// Find the vnode backing the named executable's code. A serving legacy
     /// daemon does not report a code address, but libproc describes its
     /// mapped regions without attaching to the process or modifying it.
-    pub(crate) fn mapped_executable_identity(
+    pub fn mapped_executable_identity(
         pid: u32,
         executable: &std::path::Path,
     ) -> io::Result<(u64, u64)> {
@@ -278,7 +278,7 @@ mod darwin {
     #[cfg(all(feature = "host", test))]
     pub(super) use image::mapped_identity;
     #[cfg(feature = "host")]
-    pub(crate) use image::own_code_address;
+    pub use image::own_code_address;
     #[cfg(any(feature = "host", feature = "ui"))]
     pub(super) use image::{clone_image, pinned_image};
 
@@ -308,7 +308,7 @@ mod darwin {
             super::mapped_region_identity(std::process::id(), own_code_address())
         }
 
-        pub(crate) fn own_code_address() -> u64 {
+        pub fn own_code_address() -> u64 {
             mapped_identity as fn() -> io::Result<(u64, u64)> as usize as u64
         }
 

@@ -34,7 +34,7 @@ fn owned() -> MutexGuard<'static, BTreeMap<u32, usize>> {
 /// Reserves a child's wait status for its owner. Drop it only after that
 /// owner's final wait, or once the owner abandons the child unreaped.
 #[must_use = "dropping the registration lets the orphan sweep reap this child"]
-pub(crate) struct Registration(u32);
+pub struct Registration(u32);
 
 impl Drop for Registration {
     fn drop(&mut self) {
@@ -52,7 +52,7 @@ impl Drop for Registration {
 /// registration complete while the caller shares the gate the sweep takes
 /// exclusively, so even a child that exits immediately is never reaped by
 /// [`reap_exited`].
-pub(crate) fn spawn_owned(command: &mut Command) -> io::Result<(Child, Registration)> {
+pub fn spawn_owned(command: &mut Command) -> io::Result<(Child, Registration)> {
     // On Linux a sweeper waits for orphans on a signalfd, so its threads
     // block SIGCHLD. Its children must not inherit that: a provider would
     // never hear that its own tools exited. Darwin's kqueue blocks nothing,
@@ -74,7 +74,7 @@ pub(crate) fn spawn_owned(command: &mut Command) -> io::Result<(Child, Registrat
 
 /// Start a watched provider under the same sole-reaper registration gate.
 #[cfg(target_os = "macos")]
-pub(crate) fn spawn_tracked(
+pub fn spawn_tracked(
     command: Command,
 ) -> io::Result<(Child, Registration, super::descendants::Tracker)> {
     let _gate = GATE.read().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -93,28 +93,28 @@ fn register(child: &Child) -> Registration {
 
 /// Whether this process reaps unregistered children. A process that does must
 /// spawn every child it waits for through [`spawn_owned`].
-pub(crate) fn sweeping() -> bool {
+pub fn sweeping() -> bool {
     SWEEPING.load(Ordering::Acquire)
 }
 
 /// Declares, before any child is spawned, that this process will sweep.
-pub(crate) fn become_sweeper() {
+pub fn become_sweeper() {
     SWEEPING.store(true, Ordering::Release);
 }
 
 /// Outcome of one bounded sweep.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Sweep {
-    pub(crate) reaped: usize,
+pub struct Sweep {
+    pub reaped: usize,
     /// More exited children may remain because the pass reached its limit.
-    pub(crate) truncated: bool,
+    pub truncated: bool,
 }
 
 /// Reaps at most `limit` children that have already exited and are not
 /// registered by an in-process owner. Live children are never signalled or
 /// otherwise touched. Only a subreaper whose every waited child is spawned
 /// through [`spawn_owned`] may call this.
-pub(crate) fn reap_exited(limit: usize) -> io::Result<Sweep> {
+pub fn reap_exited(limit: usize) -> io::Result<Sweep> {
     become_sweeper();
     let children = super::owned_children::direct_children()?;
     let _gate = GATE

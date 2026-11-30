@@ -81,7 +81,7 @@ const DEPTH: usize = 64;
 
 /// A provider's cgroup, kept open so its OOM mark stays readable after
 /// systemd removes it, and the sweeper that keeps its commands apart.
-pub(crate) struct ProviderScope {
+pub struct ProviderScope {
     provider: fs::File,
     /// Where the leaves go, once the scope is divided.
     layout: Option<Layout>,
@@ -142,7 +142,7 @@ impl ProviderScope {
     /// of its own. `kept` are other processes that stay with the provider,
     /// such as the holder that started it. Does nothing to an undivided
     /// scope or once started.
-    pub(crate) fn keep_commands_apart(
+    pub fn keep_commands_apart(
         &mut self,
         root: u32,
         kept: Vec<u32>,
@@ -172,14 +172,14 @@ impl ProviderScope {
 
     /// Whether memory exhaustion ended the provider's own processes. Call
     /// after the provider has exited; oomd marks a cgroup before killing it.
-    pub(crate) fn provider_killer(&self) -> Option<Killer> {
+    pub fn provider_killer(&self) -> Option<Killer> {
         killer(&self.provider)
     }
 
     /// The owner will [`Self::poke`] on all of the provider's output and on
     /// the input it sends, so a quiet provider is not about to start a
     /// command and sweeps may slow while it stays quiet.
-    pub(crate) fn reports_activity(&self) {
+    pub fn reports_activity(&self) {
         if let Some(sweeper) = &self.sweeper {
             sweeper
                 .shared
@@ -189,14 +189,14 @@ impl ProviderScope {
     }
 
     /// The provider reported activity: it may be about to start a command.
-    pub(crate) fn poke(&self) {
+    pub fn poke(&self) {
         if let Some(sweeper) = &self.sweeper {
             sweeper.poke();
         }
     }
 
     /// Commands that memory exhaustion stopped since the last call.
-    pub(crate) fn take_command_stops(&self) -> Vec<CommandStop> {
+    pub fn take_command_stops(&self) -> Vec<CommandStop> {
         self.sweeper
             .as_ref()
             .map(|sweeper| {
@@ -212,7 +212,7 @@ impl ProviderScope {
     }
 
     /// Whether the provider's commands are kept in cgroups of their own.
-    pub(crate) fn keeps_commands_apart(&self) -> bool {
+    pub fn keeps_commands_apart(&self) -> bool {
         self.sweeper.is_some()
     }
 
@@ -222,7 +222,7 @@ impl ProviderScope {
     /// outlives the provider's group signal, so it would run on, holding its
     /// memory, while the chat reads it as stopped. An undivided scope is left
     /// to systemd, as before.
-    pub(crate) fn end(&mut self) -> io::Result<()> {
+    pub fn end(&mut self) -> io::Result<()> {
         // Stop moving processes before the scope ends under the sweeper.
         self.sweeper = None;
         let Some(layout) = &self.layout else {

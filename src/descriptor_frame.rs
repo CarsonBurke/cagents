@@ -42,7 +42,7 @@ const CONTROL_WORDS: usize = 256;
 const SCM_PIDFD: libc::c_int = 0x04;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum FrameByteOrder {
+pub enum FrameByteOrder {
     LittleEndian,
     #[cfg(any(feature = "host", test))]
     BigEndian,
@@ -115,7 +115,7 @@ impl Write for BoundedJson {
     }
 }
 
-pub(crate) fn send_json_with_fds_until(
+pub fn send_json_with_fds_until(
     control: &UnixStream,
     value: &impl Serialize,
     descriptors: &[BorrowedFd<'_>],
@@ -338,7 +338,7 @@ fn receive_part(
     }
 }
 
-pub(crate) fn receive_json_with_fds_until<T: DeserializeOwned>(
+pub fn receive_json_with_fds_until<T: DeserializeOwned>(
     control: &UnixStream,
     deadline: Instant,
     max_frame: usize,

@@ -44,7 +44,7 @@ struct Disposition {
     semantic_drained: bool,
 }
 
-pub(crate) struct ActorJournalRetention {
+pub struct ActorJournalRetention {
     directory: PathBuf,
     identity: Identity,
 }
@@ -52,7 +52,7 @@ pub(crate) struct ActorJournalRetention {
 impl ActorJournalRetention {
     /// Called after exclusive journal creation, before SQLite initialization or
     /// actor startup. Any failure/partial file defaults to preservation.
-    pub(crate) fn create(directory: &Path, journal: &File) -> io::Result<Self> {
+    pub fn create(directory: &Path, journal: &File) -> io::Result<Self> {
         crate::secure_file::validate_owned_directory(directory)?;
         let metadata = journal.metadata()?;
         let identity = Identity {
@@ -78,7 +78,7 @@ impl ActorJournalRetention {
     /// the cache. The retiring helper calls this from its single request
     /// loop, where each fsync can take seconds on a disk-backed runtime
     /// directory and expire its `retire` request (#2180).
-    pub(crate) fn allow_removal(&self) -> io::Result<()> {
+    pub fn allow_removal(&self) -> io::Result<()> {
         self.allow_removal_with(|temporary, disposition| fs::rename(temporary, disposition))
     }
 

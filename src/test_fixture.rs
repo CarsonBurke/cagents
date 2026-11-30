@@ -13,7 +13,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-pub(crate) fn tempdir() -> io::Result<tempfile::TempDir> {
+pub fn tempdir() -> io::Result<tempfile::TempDir> {
     tempdir_with_prefix("cagents-test-")
 }
 

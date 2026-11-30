@@ -77,8 +77,6 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     acp: None,
     #[cfg(feature = "host")]
     forwards_to_native_child: true,
-    #[cfg(feature = "host")]
-    create_chat: crate::chat::protocol::codex::create,
 };
 
 /// Directory entries a rollout search visits before giving up.

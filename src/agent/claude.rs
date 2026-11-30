@@ -3,6 +3,9 @@ use super::{Provider, ProviderAdapter};
 use std::path::Path;
 use std::path::PathBuf;
 
+#[cfg(feature = "host")]
+pub mod attribution;
+
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Claude,
     executable: "claude",
@@ -94,8 +97,6 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     acp: None,
     #[cfg(feature = "host")]
     forwards_to_native_child: false,
-    #[cfg(feature = "host")]
-    create_chat: crate::chat::protocol::claude::create,
 };
 
 /// Claude Code's project key for a working directory, as its
@@ -180,7 +181,7 @@ impl TranscriptLookup {
 /// [`transcript`] refuses, such as a symlink. Claude Code resumes from any
 /// file it finds there; with none, it has nothing to resume.
 #[cfg(feature = "host")]
-pub(crate) fn transcript_exists(config: &Path, cwd: &Path, id: &str) -> bool {
+pub fn transcript_exists(config: &Path, cwd: &Path, id: &str) -> bool {
     let Ok(lookup) = TranscriptLookup::new(cwd, id) else {
         return false;
     };
@@ -331,7 +332,7 @@ pub fn transcript_for_start(
 #[cfg(any(feature = "ui", feature = "host"))]
 /// Whether a user message is Claude Code's record that the person stopped
 /// the turn, which it adds as though the person had written it.
-pub(crate) fn stop_record(message: &serde_json::Value) -> bool {
+pub fn stop_record(message: &serde_json::Value) -> bool {
     let text = match &message["content"] {
         serde_json::Value::String(text) => text.as_str(),
         serde_json::Value::Array(blocks) => match blocks.as_slice() {
@@ -401,7 +402,7 @@ pub(crate) fn root_input(value: &serde_json::Value) -> bool {
 #[cfg(any(feature = "ui", feature = "host"))]
 /// `content` after the `Another Claude session sent a message:` line the
 /// harness introduces a peer's envelope with, where there is one.
-pub(crate) fn without_preface(content: &str) -> &str {
+pub fn without_preface(content: &str) -> &str {
     match content.split_once('\n') {
         Some((preface, rest))
             if preface.starts_with("Another Claude session sent a message")
@@ -417,7 +418,7 @@ pub(crate) fn without_preface(content: &str) -> &str {
 /// Splits an element whose opening tag is a line of its own into its
 /// attributes, its body and whatever follows its closing tag, which must
 /// also stand on a line of its own. `content` starts at the opening tag.
-pub(crate) fn element<'a>(content: &'a str, tag: &str) -> Option<(&'a str, &'a str, &'a str)> {
+pub fn element<'a>(content: &'a str, tag: &str) -> Option<(&'a str, &'a str, &'a str)> {
     let (open, rest) = content.split_once('\n')?;
     let attributes = open
         .strip_prefix('<')?
@@ -466,7 +467,7 @@ fn claude_context_only(mut text: &str) -> bool {
 #[cfg(any(feature = "ui", feature = "host"))]
 /// Whether `text` is wholly one of the notes Claude Code writes for the
 /// model alone.
-pub(crate) fn model_only_note(text: &str) -> bool {
+pub fn model_only_note(text: &str) -> bool {
     let text = text.trim();
     let wrapped = |tag: &str| {
         let mut rest = text;

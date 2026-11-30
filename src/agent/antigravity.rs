@@ -7,8 +7,8 @@ use super::{Provider, ProviderAdapter};
 /// desktop keyring. With it set, `agy` never consults the keyring, so a
 /// keyring left locked by a headless boot cannot sign it out. See
 /// [`crate::account::credential_storage`].
-pub(crate) const FILE_TOKEN_STORAGE: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
-pub(crate) const FILE_TOKEN_STORAGE_ON: &str = "1";
+pub const FILE_TOKEN_STORAGE: &str = "AGY_CLI_FORCE_FILE_TOKEN_STORAGE";
+pub const FILE_TOKEN_STORAGE_ON: &str = "1";
 
 /// The earliest Antigravity known to honour [`FILE_TOKEN_STORAGE`]: 1.5.18
 /// does, and 1.5.15 has no such variable. 1.5.16 and 1.5.17 were not
@@ -50,7 +50,7 @@ pub(crate) fn sign_in_advice(version: Option<&str>) -> String {
 /// What a conversation that Antigravity refused for want of a sign-in tells
 /// the reader to do, given the version its ACP server reported.
 #[cfg(any(feature = "host", test))]
-pub(crate) fn chat_sign_in_advice(version: Option<&str>) -> String {
+pub fn chat_sign_in_advice(version: Option<&str>) -> String {
     keyring_advice(version).unwrap_or_else(|| {
         format!("sign in to Antigravity from cagents, then try again. {FILE_SIGN_IN}")
     })
@@ -80,7 +80,7 @@ pub(crate) const KEYRING_SIGN_IN: &str = "keeps its sign-in in the desktop keyri
 /// own words: "Ask before edits and commands", "Approve file edits in the
 /// workspace without asking", "Approve edits and safe commands; ask before
 /// irreversible actions" and "Plan carefully before executing a task".
-pub(crate) const MODES: &[(&str, &str)] = &[
+pub const MODES: &[(&str, &str)] = &[
     ("default", "default"),
     ("accept-edits", "acceptEdits"),
     ("auto", "auto"),
@@ -169,13 +169,6 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     }),
     #[cfg(feature = "host")]
     forwards_to_native_child: false,
-    #[cfg(feature = "host")]
-    create_chat: |launch| {
-        crate::chat::protocol::acp::create(
-            &crate::chat::protocol::acp::antigravity::PROFILE,
-            launch,
-        )
-    },
 };
 
 #[cfg(test)]

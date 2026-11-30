@@ -126,14 +126,10 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     }),
     #[cfg(feature = "host")]
     forwards_to_native_child: false,
-    #[cfg(feature = "host")]
-    create_chat: |launch| {
-        crate::chat::protocol::acp::create(&crate::chat::protocol::acp::muse::PROFILE, launch)
-    },
 };
 
 /// Muse's ACP mode identifiers paired with their cagents names.
-pub(crate) const SESSION_MODES: &[(&str, &str)] = &[
+pub const SESSION_MODES: &[(&str, &str)] = &[
     ("promptUnmatched", "manual"),
     ("onRequest", "auto"),
     ("denyUnmatched", "dontAsk"),
@@ -142,7 +138,7 @@ pub(crate) const SESSION_MODES: &[(&str, &str)] = &[
 
 /// Resolve a terminal spelling, an ACP identifier, or a cagents mode name
 /// to the cagents name used to translate between launch surfaces.
-pub(crate) fn approval_meaning(mode: &str) -> Option<&'static str> {
+pub fn approval_meaning(mode: &str) -> Option<&'static str> {
     let mode = ADAPTER.acp?.mode_meaning(mode);
     SESSION_MODES
         .iter()
