@@ -490,7 +490,7 @@ mod tests {
     fn a_copy_superseded_after_encoding_never_reaches_the_clipboard() {
         let _context = text_copy::isolated_context();
         let intent = text_copy::Intent::begin();
-        let task = intent.write_data(Png(vec![1, 2, 3].into()));
+        let task: Task<Message> = intent.write_data(Png(vec![1, 2, 3].into()));
         text_copy::invalidate();
         let effects = iced::futures::executor::block_on(async {
             use iced::futures::StreamExt;
