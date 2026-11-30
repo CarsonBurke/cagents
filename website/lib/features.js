@@ -34,6 +34,22 @@ export const features = {
     ],
     docs: { href: `${DOCS}user-guide.md#native-agent-chat`, label: "Read the chat guide" },
   },
+  terminals: {
+    path: "terminals/",
+    name: "Terminals",
+    summary: "Agent CLIs and your shell in real terminals that outlive the window",
+    group: "Agents",
+    icon: "terminal",
+    title: "Terminals for Claude Code, Codex and your shell · cagents",
+    description: "Run Claude Code, Codex and any shell in real terminals. See which agents are working or waiting, switch a session to chat, and keep it running after the window closes.",
+    screenshot: "terminals",
+    highlights: [
+      "Working and waiting status for each agent",
+      "Switch a session to native chat and back",
+      "Sessions keep running when the window closes",
+    ],
+    docs: { href: `${DOCS}user-guide.md#terminals-and-agent-status`, label: "Read the terminal guide" },
+  },
   accounts: {
     path: "accounts/",
     name: "Accounts and usage",
@@ -49,6 +65,70 @@ export const features = {
       "Pin an account to a conversation or a project",
     ],
     docs: { href: `${DOCS}account-configuration.md`, label: "Set up your accounts" },
+  },
+  devices: {
+    path: "devices/",
+    name: "Remote devices",
+    summary: "Run terminals and agents on another machine over SSH",
+    group: "Agents",
+    icon: "devices",
+    title: "Run coding agents on a remote machine over SSH · cagents",
+    description: "Connect cagents to a Linux server or a Mac over SSH. Terminals and agent chats run there and keep going when you disconnect, with no open ports or copied credentials.",
+    screenshot: "devices",
+    highlights: [
+      "Ordinary SSH, with no open ports",
+      "Agents keep running when you disconnect",
+      "The device's CPU, memory and disk in the status bar",
+    ],
+    docs: { href: `${DOCS}devices.md`, label: "Set up a device" },
+  },
+  cli: {
+    path: "cli/",
+    name: "Command line and automations",
+    summary: "Spawn, script and schedule agents without opening a window",
+    group: "Agents",
+    icon: "cli",
+    title: "Run coding agents from the command line · cagents",
+    description: "Spawn Claude Code, Codex and other agents from scripts with cagents agent spawn, let agents delegate within their own permissions, and schedule prompts as automations.",
+    screenshot: "cli",
+    highlights: [
+      "Spawn, wait, send and answer from scripts",
+      "Agents delegate without gaining permissions",
+      "Scheduled automations that run with no window open",
+    ],
+    docs: { href: `${DOCS}agent-execution.md`, label: "Read the CLI guide" },
+  },
+  worktrees: {
+    path: "worktrees/",
+    name: "Worktrees and Work board",
+    summary: "A Git worktree per task, and a board of every branch in progress",
+    group: "Code",
+    icon: "worktrees",
+    title: "Git worktrees for parallel coding agents · cagents",
+    description: "Give each coding agent its own Git worktree, from a branch or a Linear issue. The Work board tracks the branches in progress, and removal stops before it would lose uncommitted changes or commits.",
+    screenshot: "worktrees",
+    highlights: [
+      "Create one from a branch name or a Linear issue",
+      "Branches in progress on one board, from first commit to merged",
+      "Removal stops before it would lose uncommitted work",
+    ],
+    docs: { href: `${DOCS}user-guide.md#work-board`, label: "Read the worktrees guide" },
+  },
+  review: {
+    path: "review/",
+    name: "Code review",
+    summary: "Review pull requests and stage your own changes by the hunk",
+    group: "Code",
+    icon: "review",
+    title: "Review GitHub pull requests beside your coding agents · cagents",
+    description: "Review GitHub pull requests in cagents, with viewed marks that sync to GitHub and comments in your draft review, and stage your own changes file by file or change by change.",
+    screenshot: "pr-review",
+    highlights: [
+      "Viewed marks that sync with GitHub, comments in your draft review",
+      "See which pull requests need your review",
+      "Stage a file or a single change, and commit",
+    ],
+    docs: { href: `${DOCS}user-guide.md#pull-request-review`, label: "Read the review guide" },
   },
   ceditor: {
     path: "ceditor/",
@@ -73,14 +153,16 @@ export const HUB = {
   path: "features/",
   name: "Features",
   title: "Features · cagents, the desktop app for coding agents",
-  description: "What cagents does: native chat for Claude Code, Codex and other agents, several accounts side by side, and an editor, in one desktop app.",
+  description: "What cagents does: native chat and terminals for Claude Code, Codex and more, several accounts, Git worktrees, code review, an editor and remote machines.",
 };
 
-// Related pages: the others in the page's group first, then the rest.
+// Related pages: three others, from the page's own group first, in menu order.
+const RELATED = 3;
+
 function related(name) {
   const others = Object.entries(features).filter(([key]) => key !== name);
   const group = features[name].group;
-  return [...others.filter(([, page]) => page.group === group), ...others.filter(([, page]) => page.group !== group)];
+  return [...others.filter(([, page]) => page.group === group), ...others.filter(([, page]) => page.group !== group)].slice(0, RELATED);
 }
 
 // A card for a page. Its heading's link covers the card, so the card is one

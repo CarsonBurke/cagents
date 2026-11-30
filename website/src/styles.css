@@ -212,6 +212,8 @@ pre {
 :not(pre) > code,
 kbd {
   padding: 0.1em 0.4em;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
   border: 1px solid var(--line-strong);
   border-radius: 5px;
   background: var(--surface-raised);
@@ -220,6 +222,11 @@ kbd {
 
 kbd {
   border-bottom-width: 2px;
+  white-space: nowrap;
+}
+
+/* A hyphenated word in inline code; see keepFlagsWhole in lib/html.js. */
+.nowrap {
   white-space: nowrap;
 }
 
@@ -810,6 +817,11 @@ html:has(.nav-sheet[open]) {
   width: 100%;
 }
 
+/* renderPage sets --natural-width, the capture's size at the app's scale. */
+.shot {
+  max-width: var(--natural-width, none);
+}
+
 .stage {
   display: grid;
   place-items: center;
@@ -830,6 +842,99 @@ html:has(.nav-sheet[open]) {
 
 .feature-list > .feature:nth-child(even) .stage {
   padding: clamp(1rem, 3vw, 2.25rem);
+}
+
+/* One session as chat and as terminal, switched in place. */
+.compare {
+  display: grid;
+  justify-items: center;
+  gap: 1rem;
+  width: 100%;
+  margin: 0;
+}
+
+.compare-switch {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+}
+
+.compare-switch[hidden] {
+  display: none;
+}
+
+/* With scripts, the switch's space is kept from the first paint, so the
+   frame doesn't move when main.js shows it. */
+:root.js .compare-switch[hidden] {
+  display: inline-flex;
+  visibility: hidden;
+}
+
+.compare-switch button {
+  min-width: 6.5rem;
+  padding: 0.4rem 1rem;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.compare-switch button:hover {
+  color: var(--text);
+}
+
+/* Quieter than a button, so it doesn't compete with the page's action. */
+.compare-switch button[aria-pressed="true"] {
+  background: var(--surface-raised);
+  box-shadow: 0 0 0 1px var(--line-strong) inset;
+  color: var(--text);
+}
+
+.compare-switch button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.compare-views {
+  display: grid;
+  gap: clamp(1rem, 2.5vw, 1.5rem);
+  align-items: start;
+  width: 100%;
+}
+
+/* The views share one cell. Before main.js runs, the first shows, so the
+   page doesn't paint them stacked and then collapse. */
+:root.js .compare .compare-view,
+.compare.switchable .compare-view {
+  grid-area: 1 / 1;
+  transition: opacity 0.25s ease, visibility 0.25s;
+}
+
+:root.js .compare:not(.switchable) .compare-view + .compare-view,
+.compare.switchable .compare-view:not([data-shown]) {
+  opacity: 0;
+  visibility: hidden;
+}
+
+.compare figcaption {
+  max-width: 40rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+  text-align: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root.js .compare .compare-view,
+  .compare.switchable .compare-view {
+    transition: none;
+  }
 }
 
 /* Screenshot viewer */
@@ -1242,12 +1347,12 @@ main > .section:has(+ .closing) {
 }
 
 .page-hero .shot-hero {
-  max-width: 44rem;
+  max-width: min(44rem, var(--natural-width, 44rem));
   margin: 0 auto;
 }
 
 .page-hero.wide .shot-hero {
-  max-width: none;
+  max-width: var(--natural-width, none);
 }
 
 .breadcrumb ol {
@@ -1447,6 +1552,12 @@ main > .section:has(+ .closing) {
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+/* Related pages are a short row: let its cards share the full width
+   rather than leave an empty column beside them. */
+.related .feature-cards {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
 }
 
 .feature-cards.large {

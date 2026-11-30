@@ -85,15 +85,47 @@ export function sharedThemes(names, screens) {
   return themes;
 }
 
+// One session shown two ways, chat and terminal, in the same frame, with a
+// switch between them. Without scripts both captures show, one above the other.
+const VIEWS = [["chat", "Chat"], ["terminal", "Terminal"]];
+
+export function compareHtml(names, screens, themes) {
+  const buttons = VIEWS.map(([view, label], index) =>
+    `<button type="button" data-view="${view}" aria-pressed="${index === 0}">${label}</button>`);
+  const views = names.map((name, index) =>
+    `<div class="compare-view shot pane" data-view="${VIEWS[index][0]}">${pictureHtml({ ...screens[name], themes })}</div>`);
+  return `<div class="compare-switch" role="group" aria-label="Show the session in" hidden>${buttons.join("")}</div><div class="compare-views">${views.join("")}</div>`;
+}
+
+// Captures are taken at twice the app's scale. A frame never grows past the
+// capture's own size, so a small capture such as a menu stays sharp instead
+// of being stretched to fill its column.
+const CAPTURE_SCALE = 2;
+const FRAMED = /<figure\b([^>]*(?<![-\w])class="(?:[^"]*\s)?shot(?:\s[^"]*)?"[^>]*)>(\s*)(?=<!--screenshot:([a-z0-9-]+?)(?::eager)?-->)/g;
+
+// Adds the capture's natural width to a figure's own style, if it has one.
+function withNaturalWidth(attributes, width) {
+  const property = `--natural-width: ${width}px`;
+  const style = /(?<![-\w])style="([^"]*)"/;
+  return style.test(attributes)
+    ? attributes.replace(style, (_, existing) => `style="${existing.replace(/;?\s*$/, "; ")}${property}"`)
+    : `${attributes} style="${property}"`;
+}
+
 export function renderPage(html, { screens }) {
-  const marker = /<!--screenshot:([a-z0-9-]+)(:eager)?-->/g;
-  const names = [...html.matchAll(marker)].map(([, name]) => name);
+  const marker = /<!--screenshot:([a-z0-9-]+?)(:eager)?-->/g;
+  const compare = /<!--compare:([a-z0-9-]+?):([a-z0-9-]+?)-->/g;
+  const names = [
+    ...[...html.matchAll(marker)].map(([, name]) => name),
+    ...[...html.matchAll(compare)].flatMap(([, chat, terminal]) => [chat, terminal]),
+  ];
   for (const name of names) {
     if (!screens[name]) throw new Error(`the page names screenshot ${name}, which screens.json does not list`);
   }
   if (!names.length) return html;
   const themes = sharedThemes(names, screens);
-  return html.replace(marker, (_, name, eager) =>
-    pictureHtml({ ...screens[name], themes }, { eager: Boolean(eager) }),
-  );
+  return html
+    .replace(FRAMED, (_, attributes, space, name) => `<figure${withNaturalWidth(attributes, screens[name].width / CAPTURE_SCALE)}>${space}`)
+    .replace(compare, (_, chat, terminal) => compareHtml([chat, terminal], screens, themes))
+    .replace(marker, (_, name, eager) => pictureHtml({ ...screens[name], themes }, { eager: Boolean(eager) }));
 }

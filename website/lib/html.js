@@ -16,3 +16,11 @@ function decodeReference(reference, name) {
 // character reference it doesn't know fails rather than leaking into text.
 export const plainText = (html) =>
   String(html).replace(/<[^>]*>/g, "").replace(/&(#x[\da-f]+|#\d+|\w+);/gi, decodeReference).replace(/\s+/g, " ").trim();
+
+// Browsers may break a line after any hyphen, which splits a command's flag
+// as `--` and `model`. Inline code keeps each hyphenated word whole, and still
+// wraps between words, so a long command fits a phone.
+export const keepFlagsWhole = (html) =>
+  String(html).replace(/<code(\s[^>]*)?>([^<]*)<\/code>/g, (code, attributes = "", text) =>
+    text.includes("-") ? `<code${attributes}>${text.replace(/\S*-\S*/g, (word) => `<span class="nowrap">${word}</span>`)}</code>` : code,
+  );

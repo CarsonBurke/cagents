@@ -2,6 +2,7 @@
 // tests both render pages through this, so they check what visitors get.
 import { renderDownloads } from "./downloads.js";
 import { featureCard, features, renderFeature, renderHub } from "./features.js";
+import { keepFlagsWhole } from "./html.js";
 import { renderLayout } from "./layout.js";
 import { renderArrowLinks } from "./links.js";
 import { renderReleasesPage } from "./releases.js";
@@ -23,5 +24,5 @@ export function renderSitePage(html, { root, screens, release, releases, page = 
   const feature = features[page] ? page : undefined;
   const layout = renderLayout(html, root, { feature, home: page === "home" });
   const rendered = feature ? renderFeature(layout, feature, screens) : renderers[page](layout, { screens, release, releases });
-  return renderArrowLinks(renderDownloads(rendered, { release }));
+  return keepFlagsWhole(renderArrowLinks(renderDownloads(rendered, { release })));
 }
