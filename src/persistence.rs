@@ -9004,6 +9004,96 @@ mod tests {
         );
     }
 
+    /// The panes an ownership transfer moves commit together: when storage
+    /// refuses the canonical pane, the transfer and the rest of the window
+    /// are refused with it rather than committing an owner whose pane still
+    /// holds another terminal.
+    #[test]
+    fn an_ownership_transfer_is_refused_with_its_canonical_pane() {
+        let directory = tempdir().unwrap();
+        let boot_id = boot("adoption");
+        let store =
+            StateStore::open(directory.path().join("state.sqlite3"), boot_id.clone()).unwrap();
+        let mut state = workspace_with_terminal(&boot_id);
+        let alias = state.cards[0].id;
+        let CardKind::Terminal(session) = state.cards[0].kind.clone() else {
+            unreachable!()
+        };
+        // The canonical pane is already stored as a chat, which storage
+        // refuses to turn into a terminal it never ran.
+        let mut pane = state.cards[0].clone();
+        pane.id = CardId::new();
+        pane.kind = CardKind::Chat(crate::chat::Session {
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            id: TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe {
+                    program: "claude".into(),
+                    arguments: Vec::new(),
+                    ..session.launch.clone()
+                },
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+        });
+        let canonical = pane.id;
+        state.cards.push(pane);
+        let mut lane = SaveLane::default();
+        lane.save(&store, &state).unwrap();
+
+        state.cards[0].existence = Existence::Closed {
+            tombstone: Tombstone {
+                operation_id: None,
+                closed_at_unix_ms: 1,
+                reason: Some("adopted".into()),
+            },
+        };
+        state.cards[1].kind = CardKind::Terminal(session.clone());
+        state.focused = Some(canonical);
+        let adoption = TerminalPaneAdoption {
+            alias,
+            canonical,
+            terminal: session.id,
+        };
+        let refused = store
+            .save_workspace_with_terminal_adoptions(
+                &state,
+                SnapshotBase {
+                    workspace: lane.workspace,
+                    cards: &lane.cards,
+                },
+                &[adoption],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&refused, StoreError::Card { card, .. } if *card == canonical),
+            "{refused:?}"
+        );
+        let owner: String = store
+            .lock_inner()
+            .unwrap()
+            .connection
+            .query_row(
+                "SELECT card_id FROM terminal_recipes WHERE terminal_id=?1",
+                [session.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, alias.to_string());
+        assert!(
+            store
+                .load_card(alias, None)
+                .unwrap()
+                .unwrap()
+                .existence
+                .is_open()
+        );
+    }
+
     /// A restoration whose pane no longer holds its terminal has nothing left
     /// to restore. The window saves without it rather than being refused.
     #[test]
@@ -16582,6 +16672,12 @@ mod tests {
                 StoreError::InvalidState(_)
             ));
             assert_eq!(stored_card_row(&store, card), original);
+            assert!(
+                store
+                    .load_transcript_metadata(terminal.id)
+                    .unwrap()
+                    .is_none()
+            );
             set_path(&metadata.path);
             let base = store.stored_generations(workspace.id).unwrap();
             let snapshot_base = SnapshotBase {
