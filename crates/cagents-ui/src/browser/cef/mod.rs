@@ -649,6 +649,11 @@ impl Client {
                 Some(surface) => released = surface.frame(pool, buffer, content, damage),
                 None => released.push((pool, buffer)),
             },
+            // A page's address the host had to cut short isn't one to show,
+            // save or reopen; the pane keeps the last whole one.
+            Event::Address { url, .. } if wire::clipped(&url, wire::MAX_URL) => {
+                tracing::debug!(bytes = url.len(), "ignored a clipped page address");
+            }
             Event::Address { url, .. } => {
                 if let Ok(url) = Url::parse(&url) {
                     card.restore.url = url.clone();
@@ -666,14 +671,30 @@ impl Client {
             Event::History {
                 entries, current, ..
             } => {
-                let entries: Vec<Url> = entries
-                    .iter()
-                    .filter_map(|entry| Url::parse(entry).ok())
-                    .collect();
-                if !entries.is_empty() {
-                    card.restore.history_index = current.min(entries.len() - 1);
-                    card.restore.url = entries[card.restore.history_index].clone();
-                    card.restore.history = entries;
+                // Entries that were cut short or don't parse are left out,
+                // and the index follows the current entry.
+                let mut kept = Vec::with_capacity(entries.len());
+                let mut index = None;
+                let mut current_kept = false;
+                for (position, entry) in entries.iter().enumerate() {
+                    if wire::clipped(entry, wire::MAX_URL) {
+                        continue;
+                    }
+                    let Ok(url) = Url::parse(entry) else {
+                        continue;
+                    };
+                    if position <= current {
+                        index = Some(kept.len());
+                        current_kept = position == current;
+                    }
+                    kept.push(url);
+                }
+                if let Some(index) = index {
+                    card.restore.history_index = index;
+                    if current_kept {
+                        card.restore.url = kept[index].clone();
+                    }
+                    card.restore.history = kept;
                     crate::model::trim_browser_history(
                         &mut card.restore.history,
                         &mut card.restore.history_index,

@@ -31,8 +31,8 @@ pub const MAX_URL: usize = 16 * 1024;
 /// The longest title, reason or message a message carries.
 pub const MAX_TEXT: usize = 2 * 1024;
 
-/// The most bytes of addresses an [`Event::History`] carries. The entries
-/// farthest from the current one are left out first.
+/// The most bytes of addresses, as JSON, an [`Event::History`] carries. The
+/// entries farthest from the current one are left out first.
 pub const MAX_HISTORY: usize = 40 * 1024;
 
 /// The most descriptors one message carries: one per DMA-BUF plane.
@@ -247,6 +247,12 @@ pub fn clip(text: &mut String, max: usize) {
     text.push('…');
 }
 
+/// Whether `clip` cut `text`. Addresses mark it unambiguously: a URL spells
+/// non-ASCII characters in percent escapes, never as an ellipsis.
+pub fn clipped(text: &str, max: usize) -> bool {
+    text.len() > max.saturating_sub('…'.len_utf8() + 4) && text.ends_with('…')
+}
+
 /// Clips each entry to [`MAX_URL`] and leaves out the entries farthest from
 /// `current` until the rest fit [`MAX_HISTORY`], keeping `current` on the
 /// same entry.
@@ -255,7 +261,10 @@ fn bound_history(entries: &mut Vec<String>, current: &mut usize) {
         clip(entry, MAX_URL);
     }
     *current = (*current).min(entries.len().saturating_sub(1));
-    let mut total: usize = entries.iter().map(String::len).sum();
+    // JSON escapes can double an entry's size, so count them.
+    let encoded =
+        |entry: &String| serde_json::to_string(entry).map_or(entry.len() * 6, |json| json.len());
+    let mut total: usize = entries.iter().map(encoded).sum();
     while total > MAX_HISTORY && entries.len() > 1 {
         let behind = *current;
         let ahead = entries.len() - 1 - *current;
@@ -265,7 +274,7 @@ fn bound_history(entries: &mut Vec<String>, current: &mut usize) {
         } else {
             entries.pop().unwrap_or_default()
         };
-        total -= left_out.len();
+        total -= encoded(&left_out);
     }
 }
 
@@ -365,7 +374,7 @@ mod tests {
 
     #[test]
     fn every_bounded_event_fits_one_message() {
-        let huge = format!("data:text/plain,{}", "a".repeat(2 * 1024 * 1024));
+        let huge = format!("data:text/plain,{}", "\\\"".repeat(1024 * 1024));
         let events = [
             Event::Address {
                 pane: PaneId(1),
@@ -420,6 +429,15 @@ mod tests {
             unreachable!()
         };
         assert!(kept.iter().map(String::len).sum::<usize>() <= MAX_HISTORY);
+        assert!(clipped(
+            &{
+                let mut long = entries[0].repeat(5);
+                clip(&mut long, MAX_URL);
+                long
+            },
+            MAX_URL
+        ));
+        assert!(!clipped(&entries[0], MAX_URL));
         assert_eq!(kept[current], entries[40]);
         // What is kept is one run around the current entry, about as far
         // back as forward.
