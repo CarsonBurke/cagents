@@ -55,12 +55,23 @@ enum Kind {
         max: Option<f64>,
     },
     Boolean,
-    One(Vec<String>),
+    One(Vec<Offer>),
     Many {
-        choices: Vec<String>,
+        choices: Vec<Offer>,
         min: Option<u64>,
         max: Option<u64>,
     },
+}
+
+/// One of a choice field's answers: the identifier the reader's choice is
+/// known by, and the value the agent named it by. The reader's choice is
+/// known by its label, so that typing an answer can only pick a choice by
+/// saying what it says: Antigravity names its choices `1`, `2` and `3`, and
+/// a typed "2" is an answer of its own, not the second choice.
+#[derive(Debug)]
+struct Offer {
+    shown: String,
+    value: String,
 }
 
 /// Reads `schema` as a form, and the fields the reader is shown for it.
@@ -195,9 +206,8 @@ fn field(id: &str, property: &Value) -> Result<(Field, Kind), String> {
     };
     let (choices, kind, multiple) = match kind {
         "string" if property.get("enum").is_some() || property.get("oneOf").is_some() => {
-            let choices = choices(id, property)?;
-            let ids = choices.iter().map(|choice| choice.id.clone()).collect();
-            (choices, Kind::One(ids), false)
+            let (choices, offers) = choices(id, property)?;
+            (choices, Kind::One(offers), false)
         }
         "string" => (
             Vec::new(),
@@ -233,12 +243,11 @@ fn field(id: &str, property: &Value) -> Result<(Field, Kind), String> {
                     "the form's field {id} is a list of something other than choices"
                 ));
             }
-            let choices = choices(id, items)?;
-            let ids = choices.iter().map(|choice| choice.id.clone()).collect();
+            let (choices, offers) = choices(id, items)?;
             (
                 choices,
                 Kind::Many {
-                    choices: ids,
+                    choices: offers,
                     min: count("minItems")?,
                     max: count("maxItems")?,
                 },
@@ -277,8 +286,13 @@ fn field(id: &str, property: &Value) -> Result<(Field, Kind), String> {
 
 /// The answers a one-of field or a list's items offer: a titled `oneOf` or
 /// `anyOf` of constants, or an `enum`, perhaps with legacy `enumNames`.
-fn choices(id: &str, schema: &Value) -> Result<Vec<Choice>, String> {
+fn choices(id: &str, schema: &Value) -> Result<(Vec<Choice>, Vec<Offer>), String> {
     let malformed = || format!("the form's field {id} has unreadable choices");
+    if schema.get("enum").is_some()
+        && (schema.get("oneOf").is_some() || schema.get("anyOf").is_some())
+    {
+        return Err(malformed());
+    }
     let choices: Vec<Choice> = if let Some(values) = schema.get("enum") {
         let names = schema.get("enumNames").and_then(Value::as_array);
         values
@@ -313,11 +327,43 @@ fn choices(id: &str, schema: &Value) -> Result<Vec<Choice>, String> {
             })
             .collect::<Result<_, String>>()?
     };
-    let distinct: BTreeSet<&str> = choices.iter().map(|choice| choice.id.as_str()).collect();
-    if choices.is_empty() || choices.len() > MAX_CHOICES || distinct.len() != choices.len() {
+
+    // An answer is read trimmed, so a value only blanks set apart cannot be
+    // told from another, or chosen at all.
+    if choices.is_empty()
+        || choices.len() > MAX_CHOICES
+        || choices.iter().any(|choice| choice.id.trim() != choice.id)
+        || !distinct(choices.iter().map(|choice| choice.id.as_str()))
+    {
         return Err(malformed());
     }
-    Ok(choices)
+    // Known by its label where every label is its own, else by its value.
+    let by_label = distinct(choices.iter().map(|choice| choice.label.trim()));
+    Ok(choices
+        .into_iter()
+        .map(|mut choice| {
+            let value = std::mem::take(&mut choice.id);
+            choice.label = choice.label.trim().to_owned();
+            choice.id = if by_label {
+                choice.label.clone()
+            } else {
+                value.clone()
+            };
+            let offer = Offer {
+                shown: choice.id.clone(),
+                value,
+            };
+            (choice, offer)
+        })
+        .unzip())
+}
+
+/// Whether every name is given and none twice.
+fn distinct<'a>(names: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut seen = BTreeSet::new();
+    names
+        .into_iter()
+        .all(|name| !name.is_empty() && seen.insert(name))
 }
 
 fn choice(id: &str, label: &str) -> Choice {
@@ -364,7 +410,18 @@ impl Form {
     pub fn summary(&self, content: &Value, labels: &[Field]) -> String {
         let mut lines = Vec::new();
         for (field, shown) in self.fields.iter().zip(labels) {
-            let label = |id: &str| {
+            let offers: &[Offer] = match &field.kind {
+                Kind::One(offers)
+                | Kind::Many {
+                    choices: offers, ..
+                } => offers,
+                _ => &[],
+            };
+            let label = |value: &str| {
+                let id = offers
+                    .iter()
+                    .find(|offer| offer.value == value)
+                    .map_or(value, |offer| offer.shown.as_str());
                 shown
                     .choices
                     .iter()
@@ -417,11 +474,11 @@ impl FormField {
     /// given leaves the field out, which only a required one refuses.
     fn answer(&self, values: &[&str], content: &mut Map<String, Value>) -> Result<(), String> {
         let name = self.label_or_id();
-        let typed = |values: &[&str], choices: &[String]| -> Result<Option<String>, String> {
+        let typed = |values: &[&str], choices: &[Offer]| -> Result<Option<String>, String> {
             let typed: Vec<&str> = values
                 .iter()
                 .copied()
-                .filter(|value| !choices.iter().any(|choice| choice == value))
+                .filter(|value| !choices.iter().any(|offer| offer.shown == *value))
                 .collect();
             match (typed.as_slice(), &self.write_in) {
                 ([], _) => Ok(None),
@@ -468,7 +525,11 @@ impl FormField {
                                 }
                             )
                         })?;
-                    if min.is_some_and(|min| number < min) || max.is_some_and(|max| number > max) {
+                    // Past 2^53 a whole number is no longer exact.
+                    if min.is_some_and(|min| number < min)
+                        || max.is_some_and(|max| number > max)
+                        || (*integer && number.abs() > 9_007_199_254_740_992.0)
+                    {
                         return Err(format!("The answer to “{name}” is out of range."));
                     }
                     content.insert(
@@ -495,8 +556,12 @@ impl FormField {
             Kind::One(choices) => {
                 let chosen: Vec<&str> = values
                     .iter()
-                    .copied()
-                    .filter(|value| choices.iter().any(|choice| choice == value))
+                    .filter_map(|value| {
+                        choices
+                            .iter()
+                            .find(|offer| offer.shown == *value)
+                            .map(|offer| offer.value.as_str())
+                    })
                     .collect();
                 let typed = typed(values, choices)?;
                 match chosen.as_slice() {
@@ -513,8 +578,12 @@ impl FormField {
             Kind::Many { choices, min, max } => {
                 let chosen: Vec<&str> = values
                     .iter()
-                    .copied()
-                    .filter(|value| choices.iter().any(|choice| choice == value))
+                    .filter_map(|value| {
+                        choices
+                            .iter()
+                            .find(|offer| offer.shown == *value)
+                            .map(|offer| offer.value.as_str())
+                    })
                     .collect();
                 let typed = typed(values, choices)?;
                 let count = chosen.len() as u64;
@@ -590,7 +659,11 @@ mod tests {
                 .iter()
                 .map(|choice| (choice.id.as_str(), choice.label.as_str()))
                 .collect::<Vec<_>>(),
-            [("1", "(Recommended) green"), ("2", "red"), ("3", "blue")]
+            [
+                ("(Recommended) green", "(Recommended) green"),
+                ("red", "red"),
+                ("blue", "blue")
+            ]
         );
         assert_eq!(fields[1].description, "Which platforms to target?");
         assert!(fields[1].multiple);
@@ -601,7 +674,10 @@ mod tests {
     fn choices_and_typed_answers_go_back_as_the_agent_named_them() {
         let (form, fields) = form(&antigravity()).unwrap();
         let content = form
-            .content(&[answer("q1", &["1"]), answer("q2", &["1", "2"])])
+            .content(&[
+                answer("q1", &["(Recommended) green"]),
+                answer("q2", &["linux", "mac"]),
+            ])
             .unwrap();
         assert_eq!(content, json!({"q1": "1", "q2": ["1", "2"]}));
         assert_eq!(
@@ -610,11 +686,20 @@ mod tests {
         );
         // A typed answer in place of a choice, as recorded with 1.5.20.
         let content = form
-            .content(&[answer("q1", &[" purple "]), answer("q2", &["3", "bsd"])])
+            .content(&[
+                answer("q1", &[" purple "]),
+                answer("q2", &["windows", "bsd"]),
+            ])
             .unwrap();
         assert_eq!(
             content,
             json!({"q1_other": "purple", "q2": ["3"], "q2_other": "bsd"})
+        );
+        // A typed "2" is the reader's own answer, not the agent's choice 2.
+        assert_eq!(
+            form.content(&[answer("q1", &["2"]), answer("q2", &["1"])])
+                .unwrap(),
+            json!({"q1_other": "2", "q2_other": "1"})
         );
         // Nothing answered leaves the question out; nothing is required.
         let content = form
@@ -631,11 +716,11 @@ mod tests {
     fn answers_the_form_cannot_take_are_refused() {
         let (form, _) = form(&antigravity()).unwrap();
         for answers in [
-            vec![answer("q1", &["1", "2"])],
+            vec![answer("q1", &["red", "blue"])],
             vec![answer("q1", &["purple", "violet"])],
             vec![answer("q1_other", &["purple"])],
             vec![answer("q3", &["1"])],
-            vec![answer("q1", &["1"]), answer("q1", &["2"])],
+            vec![answer("q1", &["red"]), answer("q1", &["blue"])],
         ] {
             assert!(form.content(&answers).is_err(), "{answers:?}");
         }
@@ -672,7 +757,7 @@ mod tests {
                 answer("count", &["2"]),
                 answer("ratio", &["0.5"]),
                 answer("loud", &["true"]),
-                answer("tone", &["dry"]),
+                answer("tone", &["Dry"]),
             ])
             .unwrap();
         assert_eq!(
@@ -708,6 +793,9 @@ mod tests {
             json!({"type": "object", "properties": {"x": {"type": "array", "items": {"type": "number"}}}}),
             json!({"type": "object", "properties": {"x": {"type": "string", "enum": [1, 2]}}}),
             json!({"type": "object", "properties": {"x": {"type": "string", "enum": ["a", "a"]}}}),
+            json!({"type": "object", "properties": {"x": {"type": "string", "enum": ["a", " b"]}}}),
+            json!({"type": "object", "properties": {"x": {"type": "string", "enum": ["a"],
+                   "oneOf": [{"const": "b"}]}}}),
             json!({"type": "object", "properties": {"x": {"type": "string"}}, "required": ["y"]}),
             json!({"type": "object", "properties": {}}),
             json!({"type": "object", "properties": {"x": {"type": "string"}},

@@ -5936,11 +5936,11 @@ fn an_acp_agent_works_answers_stops_and_resumes_through_the_real_pipe() {
             answers: vec![
                 super::super::Answer {
                     field: "q1".into(),
-                    values: vec!["2".into()],
+                    values: vec!["Copy them from the build host over SSH".into()],
                 },
                 super::super::Answer {
                     field: "q2".into(),
-                    values: vec!["1".into(), "3".into(), "DIA".into()],
+                    values: vec!["SPY".into(), "IWM".into(), "DIA".into()],
                 },
             ],
         })

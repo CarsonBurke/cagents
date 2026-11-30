@@ -4885,7 +4885,7 @@ fn antigravity_questions_are_a_question_card_answered_as_the_form_it_asked() {
             action: "accept".into(),
             answers: vec![chat::Answer {
                 field: "q1".into(),
-                values: vec!["1".into(), "2".into()],
+                values: vec!["red".into(), "blue".into()],
             }],
         })
         .is_err()
@@ -4901,7 +4901,7 @@ fn antigravity_questions_are_a_question_card_answered_as_the_form_it_asked() {
                 },
                 chat::Answer {
                     field: "q2".into(),
-                    values: vec!["1".into(), "3".into()],
+                    values: vec!["linux".into(), "windows".into()],
                 },
             ],
         })

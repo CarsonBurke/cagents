@@ -1644,6 +1644,8 @@ impl Acp {
                 .push(rpc::result(rpc, json!({"action": "cancel"})));
             return;
         }
+        // Asking is work of the turn's, not a wait on background commands.
+        self.at_work(&mut step.events);
         let message = params["message"].as_str().unwrap_or_default().trim();
         let (asks, fields, actions, description) =
             match elicitation::form(&params["requestedSchema"]) {
