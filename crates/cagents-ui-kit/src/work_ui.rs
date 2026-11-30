@@ -17,7 +17,10 @@ use crate::{
     agent::ActivityState,
     design::{self, space},
     model::{HostSessionProof, TerminalId},
-    ui_controls::{Close, Icon, icon_button, owned, placeholder, popover, popover_item},
+    ui_controls::{
+        Close, Icon, icon_button, owned, placeholder, popover, popover_item,
+        search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
+    },
     work::{ActivitySource, Board, Column, Forge, Item, ItemKey, PullRequestState},
 };
 
@@ -98,8 +101,10 @@ pub const PROBLEMS_CONTROL_ID: &str = "work.problems";
 pub const FILTER_TOGGLE_ID: &str = "work.filter.toggle";
 /// The card filter's field, while it is open.
 pub const FILTER_ID: &str = "work.filter";
-/// The widest the open card filter grows; a narrower pane gives it less.
-const FILTER_WIDTH: f32 = 280.0;
+const FILTER: SearchIds = SearchIds {
+    button: FILTER_TOGGLE_ID,
+    field: FILTER_ID,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Layout {
@@ -206,17 +211,8 @@ pub enum Action {
     Dismiss(widget::Id),
     /// Shows one project, by repository, or all of them.
     Scope(Option<PathBuf>),
-    Query(String),
-    /// Opens the card filter from its search button or Find in pane, and
-    /// gives it the keyboard.
-    OpenFilter,
-    /// The keyboard or a click left the filter: an empty one folds back
-    /// into its button, one holding text stays open.
-    FilterLeft,
-    /// Escape in the filter: clears it and folds it back into its button.
-    CloseFilter,
-    /// The filter's clear control: empties it and keeps it open, focused.
-    ClearFilter,
+    /// The card filter; [`SearchEvent::Open`] is also Find in pane.
+    Filter(SearchEvent),
     Layout(Layout),
     /// Rescans every project and polls GitHub now.
     Refresh,
@@ -295,10 +291,7 @@ pub struct State {
     scope_menu: bool,
     /// Whether the details of what the board could not read are open.
     problems_open: bool,
-    query: String,
-    /// Whether the card filter is open though it may be empty, because the
-    /// user just opened it. One holding text is open regardless.
-    filter_open: bool,
+    filter: SearchToggle,
     layout: Layout,
     /// The board layout last shown, which the board returns to from
     /// [`Layout::Worktrees`].
@@ -374,7 +367,7 @@ impl State {
     /// the board, and with it the blur that would fold it, so fold it here.
     fn fold_filter_off_board(&mut self) {
         if !self.layout.is_board() {
-            self.filter_open = false;
+            self.filter.fold();
         }
     }
 
@@ -500,40 +493,16 @@ impl State {
                 self.problems_open = false;
                 None
             }
-            Action::Query(query) => {
-                self.query = query;
-                None
-            }
-            Action::OpenFilter => {
-                // As the button is, the shortcut is inert until there are
-                // cards to filter.
-                self.board.as_ref()?;
-                self.filter_open = true;
-                self.menu = None;
-                self.scope_menu = false;
-                self.problems_open = false;
-                Some(Effect::Focus(widget::Id::new(FILTER_ID)))
-            }
-            Action::FilterLeft => {
-                // Text keeps the field shown; without it, nothing does.
-                self.filter_open = false;
-                if self.query.trim().is_empty() {
-                    self.query.clear();
+            Action::Filter(event) => {
+                if event == SearchEvent::Open {
+                    // As the button is, Find is inert until there are cards
+                    // to filter, and the filter takes over from any menu.
+                    self.board.as_ref()?;
+                    self.menu = None;
+                    self.scope_menu = false;
+                    self.problems_open = false;
                 }
-                None
-            }
-            Action::ClearFilter => {
-                // The field stays open and takes focus, ready for new text,
-                // rather than folding away under the pointer.
-                self.query.clear();
-                self.filter_open = true;
-                Some(Effect::Focus(widget::Id::new(FILTER_ID)))
-            }
-            Action::CloseFilter => {
-                let open = self.filter_shown();
-                self.query.clear();
-                self.filter_open = false;
-                open.then(|| Effect::Focus(widget::Id::new(FILTER_TOGGLE_ID)))
+                self.filter.update(event, FILTER).map(Effect::Focus)
             }
             Action::Layout(layout) => {
                 self.layout = layout;
@@ -765,7 +734,7 @@ impl State {
     /// The cards in scope that match the query, newest activity first as of
     /// the last sort.
     fn visible(&self) -> impl Iterator<Item = &Item> {
-        let query = self.query.trim().to_lowercase();
+        let query = self.filter.query().trim().to_lowercase();
         self.board
             .iter()
             .flat_map(|board| {
@@ -786,7 +755,7 @@ impl State {
     /// while the user has it open, and whenever it holds text, so a filter
     /// hiding cards is never out of sight.
     pub fn filter_shown(&self) -> bool {
-        self.filter_open || !self.query.is_empty()
+        self.filter.shown()
     }
 
     /// The pane. `shortcuts` name the chord that opens the card filter.
@@ -870,12 +839,24 @@ impl State {
                 .on_press_maybe(self.board.is_some().then_some(Action::Refresh))
                 .into()
         };
-        let mut toolbar = vec![design::title("Work").into(), self.scope_picker()];
-        toolbar.extend(self.filter(shortcuts));
-        toolbar.extend([layout, refresh]);
-        let toolbar = widget::row::with_children(toolbar)
-            .spacing(space::S)
-            .align_y(Alignment::Center);
+        // The filter is the toolbar's one flexible element, between the
+        // picker and the layout switch.
+        let filter = self.filter.view(
+            FILTER,
+            "Filter cards",
+            self.board.is_some(),
+            shortcuts,
+            Action::Filter,
+        );
+        let toolbar = widget::row::with_children(vec![
+            design::title("Work").into(),
+            self.scope_picker(),
+            filter,
+            layout,
+            refresh,
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center);
         let mut header = widget::column::with_children(vec![toolbar.into()]).spacing(space::XS);
         if let Some(status) = self.status() {
             header = header.push(status);
@@ -884,44 +865,6 @@ impl State {
             .padding(Padding::from([space::S, space::L]))
             .width(Length::Fill)
             .into()
-    }
-
-    /// The card filter: a search button naming its chord, which opens in
-    /// place into the app's search field. The field takes the room
-    /// between the picker and the layout switch, up to [`FILTER_WIDTH`], so
-    /// opening it moves nothing else. Escape clears and closes it; leaving
-    /// it closes it only while it is empty. With the space before it, it
-    /// is the toolbar's one flexible element.
-    fn filter<'a>(
-        &'a self,
-        shortcuts: &'a crate::settings::KeyboardShortcuts,
-    ) -> Vec<Element<'a, Action>> {
-        if !self.filter_shown() {
-            let open = icon_button(Icon::Search, "Filter cards")
-                .shortcut(
-                    crate::workspace_widget::GlobalShortcut::FindInPane,
-                    shortcuts,
-                )
-                .id(widget::Id::new(FILTER_TOGGLE_ID))
-                .on_press_maybe(self.board.is_some().then_some(Action::OpenFilter));
-            return vec![widget::Space::new().width(Length::Fill).into(), open.into()];
-        }
-        let mut field = crate::ui_controls::field::search("Filter cards", &self.query)
-            .id(widget::Id::new(FILTER_ID))
-            .on_input(Action::Query)
-            .on_focus(Action::OpenFilter)
-            .on_unfocus(Action::FilterLeft)
-            .width(Length::Fill);
-        if !self.query.is_empty() {
-            field = field.trailing_icon(crate::ui_controls::field::clear(Action::ClearFilter));
-        }
-        let field = crate::interaction::focused_escape(field, || Action::CloseFilter);
-        vec![
-            widget::container(widget::container(field).max_width(FILTER_WIDTH))
-                .align_x(Alignment::End)
-                .width(Length::Fill)
-                .into(),
-        ]
     }
 
     /// The scope's name, opening the list of projects with their card counts.
@@ -1307,7 +1250,7 @@ impl State {
     }
 
     fn no_match(&self) -> Element<'_, Action> {
-        if self.query.trim().is_empty() {
+        if self.filter.query().trim().is_empty() {
             placeholder("No work in progress")
                 .icon(Icon::Branch.handle())
                 .detail("Worktrees, branches with commits and your open pull requests appear here.")
@@ -1317,7 +1260,7 @@ impl State {
                 .icon(Icon::Search.handle())
                 .detail(format!(
                     "Nothing in scope mentions “{}”.",
-                    self.query.trim()
+                    self.filter.query().trim()
                 ))
                 .into()
         }
@@ -2986,14 +2929,14 @@ mod tests {
             1,
             board(vec![item("feat/board", "cagents"), reviewed]),
         );
-        state.update(Action::Query("REDIRECT".into()));
+        state.update(Action::Filter(SearchEvent::Input("REDIRECT".into())));
         assert_eq!(
             state.visible().map(Item::label).collect::<Vec<_>>(),
             ["fix/login"]
         );
-        state.update(Action::Query("#42".into()));
+        state.update(Action::Filter(SearchEvent::Input("#42".into())));
         assert_eq!(state.visible().count(), 1);
-        state.update(Action::Query(String::new()));
+        state.update(Action::Filter(SearchEvent::Input(String::new())));
         state.update(Action::Scope(Some(PathBuf::from("/repos/cagents/.git"))));
         assert_eq!(
             state.visible().map(Item::label).collect::<Vec<_>>(),
@@ -3005,43 +2948,12 @@ mod tests {
 
     /// Each focusable control the header lays out `width` wide, by id.
     fn header_controls(state: &State, width: f32) -> HashMap<String, iced::Rectangle> {
-        use cosmic::iced::advanced::widget::{Id, Operation, Tree, operation::Focusable};
-        use cosmic::iced::advanced::{Layout, layout};
-        struct Controls<'a>(&'a mut HashMap<String, iced::Rectangle>);
-        impl Operation for Controls<'_> {
-            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-                operate(self);
-            }
-            fn focusable(
-                &mut self,
-                id: Option<&Id>,
-                bounds: iced::Rectangle,
-                _: &mut dyn Focusable,
-            ) {
-                for name in [FILTER_ID, FILTER_TOGGLE_ID, SCOPE_CONTROL_ID] {
-                    if id == Some(&Id::new(name)) {
-                        self.0.insert(name.to_owned(), bounds);
-                    }
-                }
-            }
-        }
         let shortcuts = crate::settings::KeyboardShortcuts::default();
-        let mut element = state.header(&shortcuts);
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 200.0)),
-        );
-        let mut controls = HashMap::new();
-        element.as_widget_mut().operate(
-            &mut tree,
-            Layout::new(&node),
-            &renderer,
-            &mut Controls(&mut controls),
-        );
-        controls
+        crate::ui_controls::search_toggle::focusable_bounds(
+            state.header(&shortcuts),
+            width,
+            &[FILTER_ID, FILTER_TOGGLE_ID, SCOPE_CONTROL_ID],
+        )
     }
 
     #[test]
@@ -3049,7 +2961,7 @@ mod tests {
         let focuses = |effect: Option<Effect>, name: &'static str| matches!(effect, Some(Effect::Focus(id)) if id == widget::Id::new(name));
         let mut state = State::default();
         // Before there are cards, the shortcut is as inert as the button.
-        assert!(state.update(Action::OpenFilter).is_none());
+        assert!(state.update(Action::Filter(SearchEvent::Open)).is_none());
         assert!(!state.filter_shown());
         watched(
             &mut state,
@@ -3065,18 +2977,21 @@ mod tests {
         assert!(!controls.contains_key(FILTER_ID));
 
         // Opening it gives the field the keyboard; leaving it empty folds it.
-        assert!(focuses(state.update(Action::OpenFilter), FILTER_ID));
+        assert!(focuses(
+            state.update(Action::Filter(SearchEvent::Open)),
+            FILTER_ID
+        ));
         let controls = header_controls(&state, 1200.0);
         assert!(controls.contains_key(FILTER_ID));
         assert!(!controls.contains_key(FILTER_TOGGLE_ID));
-        assert!(state.update(Action::FilterLeft).is_none());
+        assert!(state.update(Action::Filter(SearchEvent::Left)).is_none());
         assert!(!header_controls(&state, 1200.0).contains_key(FILTER_ID));
 
         // Text keeps it open after the keyboard leaves, so a filter hiding
         // cards never hides itself.
-        state.update(Action::OpenFilter);
-        state.update(Action::Query("login".into()));
-        state.update(Action::FilterLeft);
+        state.update(Action::Filter(SearchEvent::Open));
+        state.update(Action::Filter(SearchEvent::Input("login".into())));
+        state.update(Action::Filter(SearchEvent::Left));
         assert!(header_controls(&state, 1200.0).contains_key(FILTER_ID));
         assert_eq!(
             state.visible().map(Item::label).collect::<Vec<_>>(),
@@ -3085,46 +3000,52 @@ mod tests {
         // Emptied by its clear control, it stays open and takes the
         // keyboard, so the control does not vanish from under the pointer
         // with the focus.
-        assert!(focuses(state.update(Action::ClearFilter), FILTER_ID));
-        assert!(state.query.is_empty());
+        assert!(focuses(
+            state.update(Action::Filter(SearchEvent::Clear)),
+            FILTER_ID
+        ));
+        assert!(state.filter.query().is_empty());
         assert!(header_controls(&state, 1200.0).contains_key(FILTER_ID));
-        state.update(Action::FilterLeft);
+        state.update(Action::Filter(SearchEvent::Left));
         assert!(header_controls(&state, 1200.0).contains_key(FILTER_TOGGLE_ID));
 
         // An empty field the checkouts replaced, with no blur to fold it, is
         // folded on the way back to the board.
-        state.update(Action::OpenFilter);
+        state.update(Action::Filter(SearchEvent::Open));
         state.update(Action::Layout(Layout::Worktrees));
         state.update(Action::Layout(Layout::Board));
         assert!(!state.filter_shown());
-        state.update(Action::OpenFilter);
+        state.update(Action::Filter(SearchEvent::Open));
         state.show(true);
         state.show(false);
         assert!(!state.filter_shown());
 
         // Escape clears and folds it, and the keyboard returns to its button.
-        state.update(Action::OpenFilter);
-        state.update(Action::Query("board".into()));
-        assert!(focuses(state.update(Action::CloseFilter), FILTER_TOGGLE_ID));
-        assert!(state.query.is_empty());
+        state.update(Action::Filter(SearchEvent::Open));
+        state.update(Action::Filter(SearchEvent::Input("board".into())));
+        assert!(focuses(
+            state.update(Action::Filter(SearchEvent::Close)),
+            FILTER_TOGGLE_ID
+        ));
+        assert!(state.filter.query().is_empty());
         assert_eq!(state.visible().count(), 2);
         assert!(header_controls(&state, 1200.0).contains_key(FILTER_TOGGLE_ID));
         // A second Escape, with nothing open, moves nothing.
-        assert!(state.update(Action::CloseFilter).is_none());
+        assert!(state.update(Action::Filter(SearchEvent::Close)).is_none());
     }
 
     #[test]
     fn the_open_filter_takes_only_its_width_beside_the_picker_in_any_pane() {
         let mut state = State::default();
         watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
-        state.update(Action::OpenFilter);
+        state.update(Action::Filter(SearchEvent::Open));
         // Down to the narrowest pane a card is given.
         for width in [1600.0, 720.0, 540.0, 360.0] {
             let controls = header_controls(&state, width);
             let field = controls[FILTER_ID];
             let picker = controls[SCOPE_CONTROL_ID];
             assert!(
-                field.width <= FILTER_WIDTH + 0.5,
+                field.width <= crate::ui_controls::search_toggle::WIDTH + 0.5,
                 "{width}: the field stays a filter's width: {field:?}"
             );
             assert!(
@@ -3141,9 +3062,9 @@ mod tests {
             );
         }
         // Wide, it ends where the button it opened from ended.
-        state.update(Action::FilterLeft);
+        state.update(Action::Filter(SearchEvent::Left));
         let button = header_controls(&state, 1600.0)[FILTER_TOGGLE_ID];
-        state.update(Action::OpenFilter);
+        state.update(Action::Filter(SearchEvent::Open));
         let field = header_controls(&state, 1600.0)[FILTER_ID];
         assert!(
             (field.x + field.width - (button.x + button.width)).abs() < 0.5,
@@ -3741,9 +3662,9 @@ mod tests {
                 .unwrap()
                 .starts_with("Detached HEAD at 4af0965\n")
         );
-        state.update(Action::Query("detached".into()));
+        state.update(Action::Filter(SearchEvent::Input("detached".into())));
         assert_eq!(state.visible().count(), 1);
-        state.update(Action::Query("207".into()));
+        state.update(Action::Filter(SearchEvent::Input("207".into())));
         assert_eq!(state.visible().count(), 1);
         // With an agent at work its glyph says so, and its name still says
         // it is detached.

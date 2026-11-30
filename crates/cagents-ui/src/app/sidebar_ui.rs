@@ -404,6 +404,7 @@ impl Cagents {
             SidebarAction::OpenAutomations => self.open_automations(),
             SidebarAction::OpenWork => {
                 self.work_ui.show(false);
+                self.worktrees_ui.fold_filter();
                 self.open_utility_card(CardKind::Work)
             }
             // The handle clamps to its own rendered bounds, and the

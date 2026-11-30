@@ -13,6 +13,7 @@ mod fade_text;
 pub use fade_text::{FadeEdge, FadeText, fade_text, file_label};
 pub mod field;
 mod find_options;
+pub mod search_toggle;
 pub use find_options::{FindOption, find_options};
 mod gauge;
 pub mod hover_reveal;

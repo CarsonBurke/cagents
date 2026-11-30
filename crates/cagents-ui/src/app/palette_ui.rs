@@ -1526,13 +1526,11 @@ impl Cagents {
                         .map(cosmic::Action::App);
                 }
                 if self.work_card_focused() {
+                    let open = crate::ui_controls::search_toggle::Event::Open;
                     return if self.work_ui.shows_worktrees() {
-                        iced::widget::operation::focus(widget::Id::new(
-                            crate::worktrees_ui::FILTER_ID,
-                        ))
-                        .map(cosmic::Action::App)
+                        self.update_worktrees_ui(crate::worktrees_ui::Action::Filter(open))
                     } else {
-                        self.update_work_ui(crate::work_ui::Action::OpenFilter)
+                        self.update_work_ui(crate::work_ui::Action::Filter(open))
                     };
                 }
                 match self.focused_editable_repository_card() {

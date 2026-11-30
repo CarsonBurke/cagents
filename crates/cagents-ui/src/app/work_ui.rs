@@ -27,7 +27,13 @@ impl Cagents {
     }
 
     pub(super) fn update_work_ui(&mut self, action: Action) -> Task<Message> {
-        let Some(effect) = self.work_ui.update(action) else {
+        let effect = self.work_ui.update(action);
+        if !self.work_ui.shows_worktrees() {
+            // The board replaced the checkouts' filter field, and the blur
+            // that would have folded it empty.
+            self.worktrees_ui.fold_filter();
+        }
+        let Some(effect) = effect else {
             return Task::none();
         };
         match effect {

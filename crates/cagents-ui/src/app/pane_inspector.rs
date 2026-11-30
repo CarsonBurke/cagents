@@ -1045,8 +1045,15 @@ impl Cagents {
 
     /// The toggle of the pane's inspector. It is mounted once per pane, so
     /// it keeps its identity, its focus and its tooltip whether it floats
-    /// over the pane's content or sits in the open inspector.
-    pub(super) fn pane_inspector_toggle(&self, card: CardId, open: bool) -> Element<'_, Message> {
+    /// over the pane's content or sits in the open inspector. `compact`
+    /// draws it at the size of the controls on a section header, where it
+    /// sits when no activity row leads the inspector.
+    pub(super) fn pane_inspector_toggle(
+        &self,
+        card: CardId,
+        open: bool,
+        compact: bool,
+    ) -> Element<'_, Message> {
         let label = workspace_widget::shortcut_tooltip(
             workspace_widget::GlobalShortcut::ToggleInspector,
             &self.settings.keyboard_shortcuts,
@@ -1058,6 +1065,9 @@ impl Cagents {
             .id(id);
         if open {
             toggle = toggle.tone(design::Tone::Themed(design::accent_color));
+        }
+        if compact {
+            toggle = toggle.compact();
         }
         toggle.into()
     }
@@ -1102,7 +1112,7 @@ impl Cagents {
             None if toolbar_hosts_toggle => (space(), no_splitter(), space()),
             None => {
                 let toggle = widget::container(
-                    widget::container(self.pane_inspector_toggle(card, false))
+                    widget::container(self.pane_inspector_toggle(card, false, false))
                         .class(cosmic::theme::Container::custom(floating_toggle_style)),
                 )
                 .padding(TOGGLE_INSET)
@@ -1185,8 +1195,9 @@ impl Cagents {
     /// The open inspector: a rule against the pane's content, then the
     /// pane's sections, the first of which carries the toggle.
     fn pane_inspector_panel(&self, card: CardId, width: f32, open: bool) -> Element<'_, Message> {
-        let sections =
-            self.context_sections_view(card, width, self.pane_inspector_toggle(card, open));
+        let sections = self.context_sections_view(card, width, |compact| {
+            self.pane_inspector_toggle(card, open, compact)
+        });
         let overlay = open
             && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
             && !self.modal_is_open();
@@ -2352,27 +2363,46 @@ mod tests {
             );
             let toggle = toggle_bounds(&app, card, size);
             let (panel, controls) = panel_and_controls(&app, card, size);
-            assert_eq!(
-                (toggle.width, toggle.height),
-                (design::PRIMARY_CONTROL_SIZE, design::PRIMARY_CONTROL_SIZE),
-                "activity {activity}: the toggle keeps its size wherever it sits"
-            );
+            // The other controls on the toggle's line in the panel, widest
+            // first.
+            let mut line: Vec<iced::Rectangle> = controls
+                .iter()
+                .filter(|(id, bounds)| {
+                    id.as_ref() != Some(&app.pane_inspector_toggle_id(card))
+                        && bounds.x >= panel.x
+                        && bounds.y < toggle.y + toggle.height
+                        && toggle.y < bounds.y + bounds.height
+                })
+                .map(|(_, bounds)| *bounds)
+                .collect();
+            line.sort_by(|a, b| b.width.total_cmp(&a.width));
             let row = if activity {
-                // The block's row spans the pane header's height.
+                // A toolbar control on a row the pane header's height.
+                assert_eq!(
+                    (toggle.width, toggle.height),
+                    (design::PRIMARY_CONTROL_SIZE, design::PRIMARY_CONTROL_SIZE),
+                    "the toggle is a toolbar control on the activity row"
+                );
                 (panel.y, design::HEADER_CONTENT_HEIGHT)
             } else {
-                // The section's disclosure: the widest control on the
-                // toggle's line.
-                let header = controls
-                    .iter()
-                    .filter(|(id, bounds)| {
-                        id.as_ref() != Some(&app.pane_inspector_toggle_id(card))
-                            && bounds.y < toggle.y + toggle.height
-                            && toggle.y < bounds.y + bounds.height
-                    })
-                    .map(|(_, bounds)| *bounds)
-                    .max_by(|a, b| a.width.total_cmp(&b.width))
+                // On a section header, it is the size of the header's own
+                // controls; the widest control on the line is the section's
+                // disclosure, which spans the header's row.
+                assert_eq!(
+                    (toggle.width, toggle.height),
+                    (design::COMPACT_CONTROL_SIZE, design::COMPACT_CONTROL_SIZE),
+                    "the toggle matches a section header's controls"
+                );
+                let (header, others) = line
+                    .split_first()
                     .expect("the first section's header shares the toggle's line");
+                for other in others {
+                    assert_eq!(
+                        (other.width, other.height),
+                        (toggle.width, toggle.height),
+                        "{other:?} beside the toggle {toggle:?}"
+                    );
+                }
                 (header.y, header.height)
             };
             let row_centre = row.0 + row.1 / 2.0;
