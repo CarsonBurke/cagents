@@ -418,6 +418,90 @@ pub(crate) fn focuses<T>(task: iced::Task<T>, control: &widget::Id) -> bool {
     asked.0 && !other.0
 }
 
+/// Focus `control` and scroll the scrollable `list` it sits in by the least
+/// that shows it whole, as the arrow keys walking a popover's list do:
+/// focusing alone would leave the keyboard on a row scrolled out of sight.
+/// Unlike [`crate::interaction::reveal_list_selection`], it measures the
+/// focused row, so its rows need not share a height.
+pub fn focus_and_reveal<T: Send + 'static>(control: widget::Id, list: widget::Id) -> iced::Task<T> {
+    use iced::advanced::widget::{Operation, operation};
+    use iced::{Rectangle, Vector};
+    struct Focus {
+        control: widget::Id,
+        list: widget::Id,
+        bounds: Option<Rectangle>,
+    }
+    impl<T: 'static> Operation<T> for Focus {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if id == Some(&self.control) {
+                state.focus();
+                self.bounds = Some(bounds);
+            } else {
+                state.unfocus();
+            }
+        }
+        fn finish(&self) -> operation::Outcome<T> {
+            self.bounds.map_or(operation::Outcome::None, |bounds| {
+                operation::Outcome::Chain(Box::new(Reveal {
+                    list: self.list.clone(),
+                    bounds,
+                }))
+            })
+        }
+    }
+    struct Reveal {
+        list: widget::Id,
+        bounds: Rectangle,
+    }
+    impl<T> Operation<T> for Reveal {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: Rectangle,
+            content: Rectangle,
+            translation: Vector,
+            state: &mut dyn operation::Scrollable,
+        ) {
+            if id != Some(&self.list) {
+                return;
+            }
+            // A scrollable lays its children out unshifted, so this is the
+            // row's place in the content. A control outside the list, such
+            // as a search field above it, leaves the list where it is.
+            let top = self.bounds.y - bounds.y;
+            if top < 0.0 || top >= content.height {
+                return;
+            }
+            state.scroll_to(operation::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(crate::interaction::selection_offset(
+                    top,
+                    self.bounds.height,
+                    bounds.height,
+                    content.height,
+                    translation.y,
+                )),
+            });
+        }
+    }
+    iced::advanced::widget::operate(Focus {
+        control,
+        list,
+        bounds: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,88 +850,3 @@ mod tests {
         assert!(!focuses(iced::Task::<()>::none(), &opener));
     }
 }
-
-/// Focus `control` and scroll the scrollable `list` it sits in by the least
-/// that shows it whole, as the arrow keys walking a popover's list do:
-/// focusing alone would leave the keyboard on a row scrolled out of sight.
-/// Unlike [`crate::interaction::reveal_list_selection`], it measures the
-/// focused row, so its rows need not share a height.
-pub fn focus_and_reveal<T: Send + 'static>(control: widget::Id, list: widget::Id) -> iced::Task<T> {
-    use iced::advanced::widget::{Operation, operation};
-    use iced::{Rectangle, Vector};
-    struct Focus {
-        control: widget::Id,
-        list: widget::Id,
-        bounds: Option<Rectangle>,
-    }
-    impl<T: 'static> Operation<T> for Focus {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
-            visit(self);
-        }
-        fn focusable(
-            &mut self,
-            id: Option<&widget::Id>,
-            bounds: Rectangle,
-            state: &mut dyn operation::Focusable,
-        ) {
-            if id == Some(&self.control) {
-                state.focus();
-                self.bounds = Some(bounds);
-            } else {
-                state.unfocus();
-            }
-        }
-        fn finish(&self) -> operation::Outcome<T> {
-            self.bounds.map_or(operation::Outcome::None, |bounds| {
-                operation::Outcome::Chain(Box::new(Reveal {
-                    list: self.list.clone(),
-                    bounds,
-                }))
-            })
-        }
-    }
-    struct Reveal {
-        list: widget::Id,
-        bounds: Rectangle,
-    }
-    impl<T> Operation<T> for Reveal {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
-            visit(self);
-        }
-        fn scrollable(
-            &mut self,
-            id: Option<&widget::Id>,
-            bounds: Rectangle,
-            content: Rectangle,
-            translation: Vector,
-            state: &mut dyn operation::Scrollable,
-        ) {
-            if id != Some(&self.list) {
-                return;
-            }
-            // A scrollable lays its children out unshifted, so this is the
-            // row's place in the content. A control outside the list, such
-            // as a search field above it, leaves the list where it is.
-            let top = self.bounds.y - bounds.y;
-            if top < 0.0 || top >= content.height {
-                return;
-            }
-            state.scroll_to(operation::scrollable::AbsoluteOffset {
-                x: None,
-                y: Some(crate::interaction::selection_offset(
-                    top,
-                    self.bounds.height,
-                    bounds.height,
-                    content.height,
-                    translation.y,
-                )),
-            });
-        }
-    }
-    iced::advanced::widget::operate(Focus {
-        control,
-        list,
-        bounds: None,
-    })
-}
-
