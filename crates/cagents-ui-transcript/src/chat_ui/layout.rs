@@ -1,8 +1,10 @@
 //! One reading column, determined by available space rather than its contents.
-use super::*;
+use crate::design::{self, space};
+use cosmic::Element;
+use cosmic::iced::{self, Length};
 
 /// The conversation's readable width, including its symmetric inset.
-pub(in crate::app) const READING_COLUMN: f32 = design::READABLE_MEASURE + 2.0 * step::GAP_M;
+pub const READING_COLUMN: f32 = design::READABLE_MEASURE + 2.0 * space::M;
 
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
@@ -10,7 +12,7 @@ use iced::advanced::{
 };
 use iced::{Event, Point, Rectangle, Size, Vector};
 
-pub(super) fn pane<'a>(
+pub fn pane<'a, Message: 'a>(
     body: Element<'a, Message>,
     footer: Element<'a, Message>,
 ) -> Element<'a, Message> {
@@ -19,11 +21,11 @@ pub(super) fn pane<'a>(
     })
 }
 
-struct Pane<'a> {
+struct Pane<'a, Message> {
     children: [Element<'a, Message>; 2],
 }
 
-impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Pane<'_> {
+impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Pane<'_, Message> {
     fn children(&self) -> Vec<Tree> {
         self.children.iter().map(Tree::new).collect()
     }
@@ -55,7 +57,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Pane<'_> {
             renderer,
             &layout::Limits::new(Size::ZERO, Size::new(width, limits.max().height)),
         );
-        let body_height = (limits.max().height - footer.size().height - step::GAP_S).max(0.0);
+        let body_height = (limits.max().height - footer.size().height - space::S).max(0.0);
         let body = self.children[0].as_widget_mut().layout(
             &mut tree.children[0],
             renderer,
@@ -64,11 +66,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Pane<'_> {
         let size = limits.resolve(
             Length::Fill,
             Length::Fill,
-            Size::new(pane, body_height + step::GAP_S + footer.size().height),
+            Size::new(pane, body_height + space::S + footer.size().height),
         );
         footer.move_to_mut(Point::new(
             (size.width - width) / 2.0,
-            body_height + step::GAP_S,
+            body_height + space::S,
         ));
         layout::Node::with_children(size, vec![body, footer])
     }
@@ -245,10 +247,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Pane<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cosmic::widget;
+
+    type Message = ();
 
     #[test]
     fn contents_do_not_change_the_reading_column_and_the_body_spans_the_pane() {
-        let renderer = crate::app::tests::headless_renderer();
+        let renderer = crate::tests::headless_renderer();
         for available in [280.0_f32, 600.0, 956.0, 1440.0] {
             let expected = available.min(READING_COLUMN);
             for footer_width in [0.0, 150.25, 900.0, 3000.0] {
@@ -258,7 +263,7 @@ mod tests {
                 ])
                 .spacing(10)
                 .into();
-                let mut element = pane(
+                let mut element = pane::<Message>(
                     widget::Space::new()
                         .width(Length::Fill)
                         .height(Length::Fill)

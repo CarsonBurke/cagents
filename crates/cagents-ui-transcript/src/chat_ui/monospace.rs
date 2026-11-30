@@ -163,7 +163,7 @@ mod tests {
     /// family is the text the generic family draws.
     #[test]
     fn a_named_family_shapes_the_glyphs_the_generic_one_does() {
-        let _renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let _renderer = crate::tests::headless_renderer();
         let code = "fn fold(input: &[u8]) -> u32 {\n    let mut total = 0u32; // carry\n    \
                     total = (total >> 16) + (total & 0xffff);\n    total != 0 && a <= b\n}\n";
         let tabbed = "func main() {\n\tx := 1\t// one\n\t\treturn x\n}\n";
@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn only_the_generic_monospace_faces_and_plain_ascii_are_renamed() {
-        let _renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let _renderer = crate::tests::headless_renderer();
         for font in [
             Font::default(),
             Font::with_name("Noto Sans Mono"),

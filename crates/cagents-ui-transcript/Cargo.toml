@@ -11,8 +11,9 @@ publish = false
 workspace = true
 
 # The chat pane's rendering leaves: Markdown and the transcript's other text,
-# tool titles, patches, folds and hovers, and the composer's attachments. They
-# name neither the application's state nor its messages, so they build beneath
+# tool titles, patches, folds and hovers, the composer's attachments, and the
+# transcript's virtualized column, retained rows and reading column. They name
+# neither the application's state nor its messages, so they build beneath
 # the application (`cagents-ui`) and beside the kit: editing them, or running
 # their tests, compiles neither the application nor its test harness, and
 # editing the application does not recheck them. Never Ghostty or Servo.
