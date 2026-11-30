@@ -172,7 +172,7 @@ fn the_window_knows_owners_through_the_newest_model_or_edge() {
 
 #[test]
 fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
-    let agent = indicator("Ada", BrowserControl::Agent);
+    let agent = indicator("Ada", BrowserControl::Agent, true);
     assert_eq!(agent.chip, "Ada");
     assert!(
         agent
@@ -187,7 +187,7 @@ fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
             control: BrowserControl::Person,
         })
     );
-    let person = indicator("Ada", BrowserControl::Person);
+    let person = indicator("Ada", BrowserControl::Person, true);
     assert!(person.tip.contains("you have taken it over"));
     assert_eq!(
         person.action,
@@ -197,14 +197,30 @@ fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
             control: BrowserControl::Agent,
         })
     );
-    let ended = indicator("Ada", BrowserControl::Ended);
+    let ended = indicator("Ada", BrowserControl::Ended, true);
     assert_eq!(ended.action, None);
     assert!(ended.tip.contains("has ended"));
     // The chip stays short; the tooltip keeps the whole name.
     let long = "a".repeat(INDICATOR_NAME + 5);
-    let shortened = indicator(&long, BrowserControl::Agent);
+    let shortened = indicator(&long, BrowserControl::Agent, true);
     assert_eq!(shortened.chip, format!("{}…", "a".repeat(INDICATOR_NAME)));
     assert!(shortened.tip.starts_with(&long));
+}
+
+#[test]
+fn where_agents_pages_cannot_run_the_indicator_only_names_the_agent() {
+    for control in [BrowserControl::Agent, BrowserControl::Person] {
+        let shown = indicator("Ada", control, false);
+        assert_eq!(shown.chip, "Ada");
+        assert_eq!(shown.action, None);
+        assert!(shown.tip.starts_with("Ada opened this page."));
+        assert!(!shown.tip.contains("Take over"));
+    }
+    assert!(
+        indicator("Ada", BrowserControl::Ended, false)
+            .tip
+            .contains("has ended")
+    );
 }
 
 #[cfg(feature = "integrated-browser")]

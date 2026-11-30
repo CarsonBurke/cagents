@@ -221,9 +221,9 @@ pub(super) fn launch(owner: Owner, separates_profiles: bool) -> Launch {
     }
 }
 
-/// What the indicator says for a pane under `control`: a chip with its
-/// agent's name, the sentence its tooltip carries, and the hand-over its
-/// button offers.
+/// What the indicator says for a pane under `control`, in a window that does
+/// or doesn't run agents' pages: a chip with its agent's name, the sentence
+/// its tooltip carries, and the hand-over its button offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Indicator {
     pub chip: String,
@@ -243,12 +243,21 @@ pub(super) struct HandOver {
 /// The longest agent name the chip shows whole.
 const INDICATOR_NAME: usize = 16;
 
-pub(super) fn indicator(name: &str, control: BrowserControl) -> Indicator {
+pub(super) fn indicator(name: &str, control: BrowserControl, runs: bool) -> Indicator {
     let mut chip: String = name.chars().take(INDICATOR_NAME).collect();
     if name.chars().nth(INDICATOR_NAME).is_some() {
         chip.push('…');
     }
     match control {
+        // Nothing runs the page here, so neither of them can use it and
+        // there is nothing to hand over.
+        BrowserControl::Agent | BrowserControl::Person if !runs => Indicator {
+            chip,
+            tip: format!(
+                "{name} opened this page. An agent's page opens only in the Chromium engine."
+            ),
+            action: None,
+        },
         BrowserControl::Agent => Indicator {
             chip,
             tip: format!(
@@ -277,6 +286,15 @@ pub(super) fn indicator(name: &str, control: BrowserControl) -> Indicator {
             action: None,
         },
     }
+}
+
+/// Whether this window runs agents' pages. Browserless, nothing runs a page;
+/// Servo has no profile apart from the person's to run one in.
+fn runs_agents_pages() -> bool {
+    #[cfg(feature = "integrated-browser")]
+    return crate::browser::separates_profiles();
+    #[cfg(not(feature = "integrated-browser"))]
+    false
 }
 
 /// How long the notice of a blocked popup stays under the toolbar.
@@ -807,7 +825,8 @@ impl Cagents {
         browser: BrowserId,
     ) -> Option<Element<'a, Message>> {
         let agent = self.browser_agent(browser)?;
-        let Indicator { chip, tip, action } = indicator(&agent.name, agent.control);
+        let Indicator { chip, tip, action } =
+            indicator(&agent.name, agent.control, runs_agents_pages());
         let tone = match agent.control {
             BrowserControl::Agent => design::Tone::Themed(design::accent_color),
             BrowserControl::Person | BrowserControl::Ended => {
@@ -842,13 +861,11 @@ impl Cagents {
             }
         }));
         let mut row = vec![crate::interaction::tooltip_above(chip, tip)];
-        // Browserless, nothing runs the page, so nothing is handed over.
-        if cfg!(feature = "integrated-browser")
-            && let Some(HandOver {
-                label,
-                name,
-                control,
-            }) = action
+        if let Some(HandOver {
+            label,
+            name,
+            control,
+        }) = action
         {
             let pending = self.browser_agents.requested.contains_key(&browser);
             row.push(
