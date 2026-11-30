@@ -1093,6 +1093,137 @@ class ScaleSeed(unittest.TestCase):
             self.assertEqual(json.loads((root/'scale-seed.json').read_text())['codex'], 2)
 
 
+class QueuedWork(unittest.TestCase):
+    """Work queued behind a running turn, measured from the fake's own records."""
+    NEW = "0.2.6+local.bbbbbbbbb"
+    OLD = "0.2.6+local.aaaaaaaaa"
+
+    def setUp(self):
+        import rehearse_update_queued as queued
+        self.queued = queued
+
+    def daemon(self, version):
+        return [{"pid": 7, "executable": "/usr/bin/bash"},
+                {"pid": 5, "executable": f"/r/home/.local/share/cagents-install/versions/{version}/bin/cagentsd"}]
+
+    def work(self, *kinds):
+        return {"agent": "chat-alpha", "agent_id": "agent", "items": [
+            {"kind": kind, "token": f"T{index}", "run": f"run-{index}"} for index, kind in enumerate(kinds)]}
+
+    def turn(self, at, token, version, *, pid=40, turn=2, event="started"):
+        return {"event": event, "time": at, "pid": pid, "turn": turn, "session": "s",
+                "ancestors": self.daemon(version), "prompts": [f"Queued prompt: {token}"] if token else []}
+
+    PHASES = [{"time": 0, "phase": "AwaitingConfirmation"}, {"time": 10, "phase": "WaitingForIdle"},
+              {"time": 20, "phase": "ClosingWindows"}, {"time": 40, "phase": "Complete"}]
+
+    def assess(self, work, turns, phases=PHASES, **options):
+        counts = {item["token"]: sum(item["token"] in p for row in turns if row["event"] == "started"
+                                     for p in row["prompts"]) for item in work["items"]}
+        outcomes = {item["run"]: "succeeded" for item in work["items"]}
+        return self.queued.assess(work, turns, counts, phases, new_version=self.NEW,
+                                  outcomes=outcomes, **options)
+
+    def test_the_message_goes_after_the_first_prompt(self):
+        self.assertEqual(self.queued.queue_order(3), [("prompt", 1), ("message", 1), ("prompt", 2), ("prompt", 3)])
+        self.assertEqual(self.queued.queue_order(0), [("message", 1)])
+
+    def test_run_ids_come_from_an_agent_send_or_a_message_handed_as_a_run(self):
+        self.assertEqual(self.queued.run_id({"data": {"run": {"id": "r1"}, "start": {"Queued": {"behind": "r0"}}}}), "r1")
+        self.assertEqual(self.queued.run_id({"data": {"agent": {"Run": {"agent": "a", "run": "r2", "start": {}}}}}), "r2")
+        self.assertIsNone(self.queued.run_id({"data": {"agent": {"Waiting": {"agent": "a", "behind": None}}}}))
+
+    def test_work_delivered_once_in_order_on_new_passes(self):
+        work = self.work("prompt", "message", "prompt")
+        turns = [self.turn(30 + n, f"T{n}", self.NEW, turn=n + 2) for n in range(3)]
+        result, errors = self.assess(work, turns)
+        self.assertEqual(errors, [])
+        self.assertTrue(result["in_order"])
+        self.assertEqual((result["on_new"], result["before_confirmation"], result["drain_seconds"]), (3, 0, 10))
+
+    def test_a_duplicate_a_missing_item_or_a_reordering_fails(self):
+        work = self.work("prompt", "message", "prompt")
+        turns = [self.turn(30, "T1", self.NEW), self.turn(31, "T0", self.NEW), self.turn(32, "T0", self.NEW)]
+        _, errors = self.assess(work, turns)
+        text = "\n".join(errors)
+        self.assertIn("T0 (prompt) started 2 times", text)
+        self.assertIn("T2 (prompt) never reached the provider", text)
+        self.assertIn("appears in 2 transcript prompts", text)
+        work = self.work("prompt", "message")
+        _, errors = self.assess(work, [self.turn(30, "T1", self.NEW), self.turn(31, "T0", self.NEW)])
+        self.assertTrue(any("out of order" in error for error in errors), errors)
+
+    def test_work_started_on_old_after_confirmation_or_a_failed_run_fails(self):
+        work = self.work("prompt")
+        _, errors = self.assess(work, [self.turn(12, "T0", self.OLD)])
+        self.assertTrue(any(f"on {self.OLD}, not NEW" in error for error in errors), errors)
+        # Before confirmation, OLD may take queued work as usual.
+        _, errors = self.assess(work, [self.turn(5, "T0", self.OLD)])
+        self.assertEqual(errors, [])
+        turns = [self.turn(30, "T0", self.NEW)]
+        counts = {"T0": 1}
+        _, errors = self.queued.assess(work, turns, counts, self.PHASES, new_version=self.NEW,
+                                       outcomes={"run-0": "cancelled"})
+        self.assertIn("ended cancelled, not succeeded", errors[0])
+
+    def test_wait_for_idle_must_leave_work_for_new_and_drain_within_one_turn(self):
+        work = self.work("prompt", "prompt", "held")
+        running = [self.turn(2, None, self.OLD, pid=9, turn=1),
+                   self.turn(18, None, self.OLD, pid=9, turn=1, event="succeeded")]
+        turns = running + [self.turn(30, "T0", self.NEW), self.turn(31, "T1", self.NEW), self.turn(32, "T2", self.NEW)]
+        result, errors = self.assess(work, turns, turn_seconds=20, wait_for_idle=True)
+        self.assertEqual(errors, [])
+        self.assertEqual(result["running_at_confirmation"],
+                         [{"session": "s", "turn": 1, "pid": 9, "ended": "succeeded", "remaining_seconds": 8}])
+        # A drain past one turn and the update's own work fails.
+        slow = [*self.PHASES[:2], {"time": 50, "phase": "ClosingWindows"}]
+        _, errors = self.assess(work, turns, slow, turn_seconds=20, wait_for_idle=True)
+        self.assertTrue(any("drained for 40s" in error for error in errors), errors)
+        # Everything but the prompt sent during the drain ran before it.
+        early = running + [self.turn(3, "T0", self.OLD), self.turn(5, "T1", self.OLD), self.turn(30, "T2", self.NEW)]
+        _, errors = self.assess(work, early, turn_seconds=20, wait_for_idle=True)
+        self.assertTrue(any("case-invalid" in error for error in errors), errors)
+
+    def test_transcripts_must_stay_unchanged_prefixes(self):
+        with tempfile.TemporaryDirectory(prefix="ru-transcripts-", dir="/var/tmp") as temporary:
+            root = Path(temporary)
+            base = root / "home/.claude/projects/p"
+            base.mkdir(parents=True)
+            (base / "kept.jsonl").write_text("a\n")
+            (base / "rewritten.jsonl").write_text("b\n")
+            (base / "removed.jsonl").write_text("c\n")
+            before = self.queued.snapshot_transcripts(root, root / "before.json")
+            (base / "kept.jsonl").write_text("a\nmore\n")
+            (base / "rewritten.jsonl").write_text("B\n")
+            (base / "removed.jsonl").unlink()
+            rows, errors = self.queued.verify_transcripts(root, before, root / "after.json")
+            self.assertTrue(rows["p/kept.jsonl"]["prefix_intact"])
+            self.assertEqual(sorted(errors), ["transcript p/removed.jsonl disappeared after the update",
+                                              "transcript p/rewritten.jsonl changed what it held before the update"])
+
+    def test_comparison_accepts_an_agent_going_on_to_its_queued_runs_only(self):
+        before, after = snapshot(), snapshot()
+        before["agents"]["agent"]["run"] = "original"
+        after["agents"]["agent"]["run"] = "run-1"
+        after["queued_work"] = {"agent_id": "agent", "items": [{"run": "run-1"}]}
+        changes = [c for c in records.compare(before, after) if c["kind"] == "agents" and c["change"] == "run"]
+        self.assertEqual([(c["regression"], c.get("disposition")) for c in changes],
+                         [(False, "queued work the agent took")])
+        after["agents"]["agent"]["run"] = "elsewhere"
+        changes = [c for c in records.compare(before, after) if c["kind"] == "agents" and c["change"] == "run"]
+        self.assertTrue(changes[0]["regression"])
+
+    def test_queue_options_reach_the_seed_command(self):
+        import argparse
+        spec = importlib.util.spec_from_file_location('rehearsal_queue', REPOSITORY/'scripts/rehearse_update_run.py')
+        scenario = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scenario)
+        parser = argparse.ArgumentParser()
+        scenario.seed_options(parser)
+        args = parser.parse_args(['--queue-behind', '3', '--turn-seconds', '20'])
+        self.assertEqual(parser.parse_args(scenario.seed_flags(args)), args)
+
+
 class AgentRecords(unittest.TestCase):
     def test_a_record_read_by_id_must_still_be_open(self):
         spec = importlib.util.spec_from_file_location('rehearsal_agents', REPOSITORY/'scripts/rehearse_update_run.py')

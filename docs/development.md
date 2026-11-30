@@ -3401,6 +3401,40 @@ starts at once, so seeding 120 chats takes several minutes; it therefore cannot
 be combined with the working or natural-idle cases, whose Codex turn would end
 first. `scale-seed.json` records the counts and seeding time.
 
+Use `--queue-behind N` to rehearse work waiting behind a running turn. Once
+the seed is verified, it sends `chat-alpha`, whose first turn is still running,
+N prompts with `agent send` and, after the first of them, one message with
+`send`. Each holds a unique token. `--send-while-draining` also sends one
+prompt the first time the confirmed update waits for turns to finish, which
+the update must hold for NEW. Use `--turn-seconds SECONDS` to have every fake
+Claude turn end by itself after that long, the first included, so a queue keeps
+the agent working. The seed writes it to `home/.claude/fixture-turn-seconds`.
+Without it, the first turn runs until the update interrupts it.
+
+The Claude fake appends each turn's start and end to
+`home/.claude/fixture-turns.jsonl`. Each line names the time, the provider's
+process, the executables above it (the serving `cagentsd` among them) and the
+prompts it took. After the update, the scenario waits for every queued run on
+NEW and writes `records/after/queued-work.json`. The run fails if an item
+started more than once or never, appears in the transcripts other than once,
+started out of the order it was sent, or started after confirmation on any
+daemon but NEW. It also fails if a run ended other than succeeded, or if an
+update transcript line calls work lost or not sent. With
+`--upgrade-arg=--wait-for-idle` and `--turn-seconds`, at least one queued item
+must have been left for NEW. The drain, from confirmation to closing windows,
+must also take no longer than one turn plus 15 seconds. The update's phases
+and their times are in `logs/update-phases.json`, and the report's "Queued
+work" section lists the key numbers. In every scenario, each Claude transcript
+recorded in `records/before/transcripts.json` must be an unchanged prefix of
+itself afterwards (`records/after/transcripts.json`).
+
+`--hold-modifier` presses the private New terminal shortcut twice before the
+baseline record. The first terminal it opens sees the shortcut's modifiers go
+down, then loses focus to the second before they come up, so its view never
+releases them (#5564). `held-modifier.json` names both terminals. The CLI
+cannot show whether the hold took: an OLD without the fix refuses the update
+with "Terminal input or control is still pending".
+
 Use `--codex-pause 90` to keep the offline Codex turn active at the update
 prompt. `--codex-never-confirm-interrupt` acknowledges interruption without a
 completion receipt; `--codex-never-confirm-close` retains the connection to
