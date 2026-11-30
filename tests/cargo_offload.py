@@ -14,6 +14,7 @@ import contextlib
 import fcntl
 import io
 import json
+import marshal
 import os
 import pwd
 import resource
@@ -1258,6 +1259,28 @@ fn bounded_allocation() {
         self.assertEqual(sent(), ["1 to send", "0 to send"])
         result = self.gate_run("run", "--quiet", env=env)
         self.assertEqual((result.returncode, result.stdout), (0, "edited\n"), result.stderr)
+
+    def test_a_slot_records_what_it_built_from_which_sources(self):
+        env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_SLOTS": "1", "CAGENTS_BUILD_TRACE": "1"}
+
+        def distance(*arguments):
+            result = self.gate_run(*arguments, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return [line.rpartition(" at distance ")[2] for line in result.stderr.splitlines()
+                    if " at distance " in line]
+
+        # A new slot has built nothing; then it has built this command from
+        # these sources, and a test build only once that has run.
+        self.assertEqual(distance("build"), ["None"])
+        self.assertEqual(distance("build"), ["0"])
+        unbuilt = distance("test", "--no-run")
+        self.assertNotEqual(unbuilt, ["0"])
+        self.assertEqual(distance("test", "--no-run"), ["0"])
+        (self.crate / "src/main.rs").write_text('fn main() { println!("edited"); }\n')
+        self.assertEqual(distance("build"), [str(offload.group_weight("src:"))])
+        slot = self.host_home / ".cache/cagents-offload/crate/slot-0"
+        self.assertTrue((slot / "synced-tree").is_file())
+        self.assertTrue((slot / "built-at").is_file())
 
     def test_a_slot_synced_by_modification_time_rebuilds_its_sources_once(self):
         env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_SLOTS": "1"}
@@ -2753,9 +2776,12 @@ class RemoteRun(unittest.TestCase):
             self.scope = scope
             yield scope.name
 
-    def lease(self, base, *, slots=2, build="", slot_disk=0, floor=0, budget=""):
+    def lease(self, base, *, slots=2, build="", slot_disk=0, floor=0, budget="", compiles="",
+              tree=None):
+        encoded = "" if tree is None else base64.b64encode(zlib.compress(json.dumps(tree).encode())).decode()
         lease = self.agent(
-            self.scope, "lease", base, str(slots), "key", str(floor), "", build, str(budget),
+            self.scope, "lease", base, str(slots), "key", str(floor), "", build, str(budget), "",
+            compiles, encoded,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
             env={"CAGENTS_OFFLOAD_SLOT_DISK_BYTES": str(slot_disk)})
         return lease, offload.Lines(lease.stdout)
@@ -2842,6 +2868,54 @@ class RemoteRun(unittest.TestCase):
             records = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
             self.assertEqual([(record["slot"], record["own"], record["previous"]) for record in records],
                              [(1, False, "checkout-1"), (1, True, "key")])
+
+    def slot_synced(self, base, index, tree, built=None, compiles="check"):
+        """Records slot `index`'s sources as groups `tree`, each written an
+        hour ago, and that it built `compiles` `built` seconds ago."""
+        slot = Path(base, f"slot-{index}")
+        written = time.time() - 3600
+        with open(slot / "synced-tree", "wb") as file:
+            marshal.dump({group: (digest, written) for group, digest in tree.items()}, file)
+        if built is not None:
+            with open(slot / "built-at", "wb") as file:
+                marshal.dump({compiles: time.time() - built}, file)
+
+    def test_without_its_own_slot_a_lease_takes_the_one_nearest_its_sources(self):
+        mine = {"lockfile": "a", "src:": "a", "src:crates/x": "a", "tests:": "a", "other:": "a"}
+        with self.slots() as base:
+            # Slot 0, leased longest ago, differs in the lockfile; slot 1 in
+            # the root package's tests and other files; slot 2 in a crate's
+            # library, and slot 3 in nothing but was never told this command
+            # built; slot 4, nearest by its record, was since copied to by a
+            # gate that keeps none.
+            for index, age in ((0, 7200), (1, 60), (2, 600), (3, 3600), (4, 5000)):
+                self.slot_leased(base, index, f"checkout-{index}", age)
+            self.slot_synced(base, 0, {**mine, "lockfile": "b"}, built=60)
+            self.slot_synced(base, 1, {**mine, "tests:": "b", "other:": "b"}, built=60)
+            self.slot_synced(base, 2, {**mine, "src:crates/x": "b"}, built=60)
+            self.slot_synced(base, 3, mine)
+            self.slot_synced(base, 4, mine, built=60)
+            os.utime(Path(base, "slot-4", "synced-tree"), (time.time() - 6000,) * 2)
+            lease, lines = self.lease(base, slots=5, compiles="check", tree=mine)
+            leased = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+            self.assertEqual((leased["index"], leased["distance"]), (1, 21))
+            # Its sources compared and sealed for the command, which then
+            # built: the slot records when.
+            Path(base, "slot-1", "sources-sealed").write_text(f"{leased['generation']} 1")
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            with open(Path(base, "slot-1", "built-at"), "rb") as file:
+                self.assertAlmostEqual(marshal.load(file)["check"], time.time(), delta=30)
+            record = json.loads(Path(base, "leases.log").read_text().splitlines()[-1])
+            self.assertEqual((record["slot"], record["own"], record["distance"]), (1, False, 21))
+            # A command no slot has built is as far from each whose record
+            # holds, and those go by when they were leased, before slot 4.
+            for index in range(5):
+                self.slot_leased(base, index, f"checkout-{index}", 60 * (index + 1))
+            lease, lines = self.lease(base, slots=5, compiles="test", tree=mine)
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 3)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
 
     def test_of_its_own_slots_a_checkout_takes_the_one_it_used_last(self):
         with self.slots() as base:
@@ -3877,6 +3951,61 @@ class Sources(unittest.TestCase):
             left = sorted(str(path.relative_to(slot / "src")) for path in (slot / "src").rglob("*"))
             self.assertEqual(left, ["added.rs", "edited.rs", "link", "same.rs", "script", "target",
                                     "target/debug", "target/debug/x"])
+
+    def test_files_group_by_what_a_change_in_them_builds_again(self):
+        packages = {b"", b"crates/x", b"vendor/y", b"vendor/y/inner"}
+        for name, group in ((b"rust-toolchain.toml", "toolchain"), (b"Cargo.lock", "lockfile"),
+                            (b".cargo/config.toml", "settings"), (b"Cargo.toml", "manifest:"),
+                            (b"src/lib.rs", "src:"), (b"build.rs", "src:"),
+                            (b"tests/contracts/main.rs", "tests:"), (b"docs/a.md", "other:"),
+                            (b"tests", "other:"), (b"crates/x/src/main.rs", "src:crates/x"),
+                            (b"crates/x/benches/a.rs", "benches:crates/x"),
+                            (b"vendor/y/inner/src/lib.rs", "src:vendor/y/inner"),
+                            (b"vendor/y/README.md", "other:vendor/y")):
+            with self.subTest(name=name):
+                self.assertEqual(offload.source_group(name, packages), group)
+        self.assertEqual(offload.source_group(b"lib.rs", set()), "other:")
+        # The shared packages weigh more than a crate's, and a crate's
+        # library more than every test.
+        weights = [offload.group_weight(group) for group in
+                   ("toolchain", "lockfile", "src:vendor/y", "src:crates/x", "tests:", "other:")]
+        self.assertEqual(weights, sorted(weights, reverse=True))
+        groups = offload.source_groups({b"Cargo.toml": "m", b"src/a.rs": "1", b"src/b.rs": "2",
+                                        b"gone.rs": None})
+        self.assertEqual(set(groups), {"manifest:", "src:"})
+        self.assertNotEqual(groups["src:"], offload.source_groups(
+            {b"Cargo.toml": "m", b"src/a.rs": "1", b"src/b.rs": "3"})["src:"])
+
+    def test_the_slot_records_its_sources_groups_and_when_each_was_written(self):
+        with FixtureDirectory() as scope:
+            here, slot = Path(scope.name, "here"), Path(scope.name, "slot")
+            for name in ("Cargo.toml", "src/lib.rs", "tests/a/main.rs"):
+                self.write(here / name, name)
+                self.write(slot / "src" / name, name)
+            names = [b"Cargo.toml", b"src/lib.rs", b"tests/a/main.rs"]
+            agent = agent_scope()
+            (slot / "owner").write_text("key\n")
+            os.utime(slot / "owner", (time.time() - 60,) * 2)
+            self.assertEqual(self.sources(slot, self.local_digests(here, names)).stdout, b"sealed\n")
+            first = agent["read_record"](str(slot / "synced-tree"))
+            self.assertEqual(set(first), {"manifest:", "src:", "tests:"})
+            self.assertIsNotNone(agent["synced_tree"](str(slot)))
+            time.sleep(0.05)
+            self.write(here / "src/lib.rs", "edited")
+            shutil.copy2(here / "src/lib.rs", slot / "src/src/lib.rs")
+            self.assertEqual(self.sources(slot, self.local_digests(here, names)).stdout, b"sealed\n")
+            second = agent["read_record"](str(slot / "synced-tree"))
+            self.assertEqual(second["tests:"], first["tests:"])
+            self.assertGreater(second["src:"][1], first["src:"][1])
+            # Built before the edit, the slot has the library to build again.
+            built = (first["src:"][1] + second["src:"][1]) / 2
+            mine = {group: entry[0] for group, entry in second.items()}
+            self.assertEqual(offload.tree_distance(mine, second, built), offload.group_weight("src:"))
+            self.assertEqual(offload.tree_distance(mine, second, time.time()), 0)
+            # A lease since that no gate keeping the record followed leaves
+            # the slot's sources unknown.
+            os.utime(slot / "owner")
+            self.assertIsNone(agent["synced_tree"](str(slot)))
 
     def test_a_kept_digest_is_not_trusted_once_the_file_is_written_again(self):
         with FixtureDirectory() as scope:

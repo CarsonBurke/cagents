@@ -1298,7 +1298,15 @@ is left to compile. A
 build copies the
 checkout's tracked and untracked, not ignored, files into a free slot and
 removes the slot's other files. It prefers the slot this worktree used last,
-then one another worktree has built in, the one leased least lately. When each
+then one another worktree has built in: the one with least to compile again
+for this worktree's sources and Cargo command, then the one leased least
+lately. Each slot records its sources by group, such as a package's library,
+its tests, the lockfile or the toolchain, with when each was written there
+(`synced-tree`), and when it last built each Cargo command (`built-at`). A
+group that differs from this worktree's, or was written since the slot built
+the command, counts by how much a change in it rebuilds: the lockfile, a
+manifest or the root and vendored packages' libraries far more than a test or
+a document. A slot that never built the command counts every group. When each
 of the worktree's own slots is busy, as with another of its commands, the
 build waits for one, outside the queue, while the time that command is
 expected still to take is less than what moving costs: the host records how
@@ -1309,8 +1317,8 @@ that moved to another worktree's slot with those that stayed, and the holder
 with recent leases of its kind that had lasted as long. It starts waiting
 only when another worktree's slot is free, and otherwise keeps its place in
 line. It says so, and until the record has enough of both it does not wait.
-`leases.log` records each lease, whether it found the worktree's own slot and
-how long it waited for it. A slot's checkout path never changes,
+`leases.log` records each lease, whether it found the worktree's own slot,
+how long it waited for it and how far the slot was by that measure. A slot's checkout path never changes,
 so a worktree reuses what any other built in that slot and recompiles only
 what differs. Files are copied when their content differs, and a copied file
 gets the time it arrives: Cargo judges the checkout's crates, including the
