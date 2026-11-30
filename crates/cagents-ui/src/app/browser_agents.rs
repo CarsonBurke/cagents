@@ -642,6 +642,15 @@ impl Cagents {
                 control,
                 result,
             } => {
+                // Granted: the model already shows it, or its edge will.
+                if result.is_ok()
+                    && self.browser_agent(browser).is_none_or(|agent| {
+                        agent.control == control || agent.control == BrowserControl::Ended
+                    })
+                    && self.browser_agents.requested.get(&browser) == Some(&control)
+                {
+                    self.browser_agents.requested.remove(&browser);
+                }
                 if let Err(message) = result {
                     if self.browser_agents.requested.get(&browser) == Some(&control) {
                         self.browser_agents.requested.remove(&browser);

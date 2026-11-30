@@ -298,6 +298,21 @@ fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
     drop(app.settle_browser_agents());
     assert!(app.browser_agents.requested.is_empty());
 
+    // Granted once the model already shows it: the answer clears it, since
+    // no later edge would.
+    drop(app.update_browser_agent(Action::SetControl {
+        browser,
+        control: BrowserControl::Agent,
+    }));
+    app.workspace_model.browser_agents[0].control = BrowserControl::Agent;
+    app.browser_agents.seen = app.workspace_model.browser_agents.clone();
+    drop(app.update_browser_agent(Action::ControlSet {
+        browser,
+        control: BrowserControl::Agent,
+        result: Ok(()),
+    }));
+    assert!(app.browser_agents.requested.is_empty());
+
     let (mut app, _, browser) = app_with_agent_page(BrowserControl::Ended);
     drop(app.update_browser_agent(Action::SetControl {
         browser,
