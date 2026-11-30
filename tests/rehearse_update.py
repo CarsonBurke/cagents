@@ -1149,6 +1149,19 @@ class QueuedWork(unittest.TestCase):
         self.assertTrue(result["in_order"])
         self.assertEqual((result["on_new"], result["before_confirmation"], result["drain_seconds"]), (3, 0, 10))
 
+    def test_prompts_one_turn_takes_together_keep_their_order(self):
+        # Tokens sorted as text would put T10 before T9.
+        work = {"agent": "chat-alpha", "agent_id": "agent", "items": [
+            {"kind": "prompt", "token": token, "run": f"run-{token}"} for token in ("T9", "T10")]}
+        turn = self.turn(30, None, self.NEW)
+        turn["prompts"] = ["Queued prompt: T9", "Queued prompt: T10"]
+        result, errors = self.assess(work, [turn])
+        self.assertEqual(errors, [])
+        self.assertTrue(result["in_order"])
+        turn["prompts"].reverse()
+        result, errors = self.assess(work, [turn])
+        self.assertFalse(result["in_order"])
+
     def test_a_duplicate_a_missing_item_or_a_reordering_fails(self):
         work = self.work("prompt", "message", "prompt")
         turns = [self.turn(30, "T1", self.NEW), self.turn(31, "T0", self.NEW), self.turn(32, "T0", self.NEW)]

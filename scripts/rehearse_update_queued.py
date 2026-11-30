@@ -221,7 +221,9 @@ def assess(work, turns, counts, phases, *, new_version, turn_seconds=None, wait_
             start = found[0]
             row.update(started_at=start['time'], provider_pid=start['pid'], daemon=daemon_version(start),
                        before_confirmation=confirmed is not None and start['time'] < confirmed)
-            order.append((start['time'], item['token']))
+            # Prompts one turn took together keep the order the turn read them in.
+            position = next(index for index, prompt in enumerate(start['prompts']) if item['token'] in prompt)
+            order.append((start['time'], position, item['token']))
             if not row['before_confirmation'] and row['daemon'] != new_version:
                 errors.append(f'queued work: {item["token"]} started after the update was confirmed on '
                               f'{row["daemon"] or "an unidentified daemon"}, not NEW {new_version}')
@@ -234,8 +236,8 @@ def assess(work, turns, counts, phases, *, new_version, turn_seconds=None, wait_
         if item.get('run') and outcomes is not None and str(row['outcome']).lower() != 'succeeded':
             errors.append(f'queued work: run {item["run"]} for {item["token"]} ended {row["outcome"]}, not succeeded')
         result['items'].append(row)
-    sent = [item['token'] for item in work['items'] if item['token'] in {token for _, token in order}]
-    started = [token for _, token in sorted(order)]
+    sent = [item['token'] for item in work['items'] if item['token'] in {token for *_, token in order}]
+    started = [token for *_, token in sorted(order)]
     result['in_order'] = started == sent
     if not result['in_order']:
         errors.append(f'queued work: started out of order: {started}, sent as {sent}')
