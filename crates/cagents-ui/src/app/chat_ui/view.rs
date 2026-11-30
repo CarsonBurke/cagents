@@ -6248,6 +6248,7 @@ impl Runtime {
                         .id(card_control_id(target.card, super::ACCOUNT_SEARCH_CONTROL))
                         .width(Length::Fill)
                         .on_input(move |query| action(Action::AccountQuery(target, query)))
+                        .on_focus(action(Action::SearchFocused(target)))
                         .on_submit_maybe(top.clone().map(|choice| move |_: String| choice.clone()))
                         .into(),
                 );
@@ -6322,11 +6323,12 @@ impl Runtime {
                 // field above it and Manage below stay in place.
                 rows.push(
                     widget::container(crate::interaction::overflow_fade_y(
-                        widget::scrollable(
+                        widget::scrollable(crate::interaction::type_to_search(
                             widget::column::with_children(listed.collect::<Vec<_>>())
                                 .spacing(space::XXS)
                                 .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                        )
+                            move |text| action(Action::SearchType(target, text)),
+                        ))
                         .id(card_control_id(target.card, super::ACCOUNT_LIST))
                         .direction(iced::widget::scrollable::Direction::Vertical(
                             design::scrollbar(),
@@ -10257,10 +10259,11 @@ fn model_list<'a>(
         // The popover's own frame inset stays; a model passing it fades into
         // the popover rather than being cut at the inset.
         widget::container(crate::interaction::overflow_fade_y(
-            widget::scrollable(
+            widget::scrollable(crate::interaction::type_to_search(
                 widget::column::with_children(rows)
                     .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-            )
+                move |text| action(Action::SearchType(target, text)),
+            ))
             .id(card_control_id(target.card, MODEL_LIST))
             .direction(iced::widget::scrollable::Direction::Vertical(
                 design::scrollbar(),

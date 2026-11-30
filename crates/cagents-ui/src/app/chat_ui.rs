@@ -556,8 +556,13 @@ pub enum Action {
     /// subagents the strip counts.
     SubagentChooser(Target, child_navigation::Section),
     SubagentQuery(Target, String),
-    /// Text typed on one of the chooser's rows, which goes on searching.
-    SubagentType(Target, String),
+    /// Text typed on one of an open picker's rows, which goes on searching
+    /// in that picker's field: the subagent chooser's, the model picker's or
+    /// the account picker's.
+    SearchType(Target, String),
+    /// The account picker's search took focus by a click, so the arrows'
+    /// walk starts again from it.
+    SearchFocused(Target),
     /// The chooser's list moved to this offset, in a viewport this tall.
     SubagentScroll(Target, f32, f32),
     /// The pointer came over the strip of subagent tabs, or left it.
@@ -1140,7 +1145,8 @@ impl Action {
             Self::SubagentPicker(..) => "SubagentPicker",
             Self::SubagentChooser(..) => "SubagentChooser",
             Self::SubagentQuery(..) => "SubagentQuery",
-            Self::SubagentType(..) => "SubagentType",
+            Self::SearchType(..) => "SearchType",
+            Self::SearchFocused(..) => "SearchFocused",
             Self::SubagentScroll(..) => "SubagentScroll",
             Self::SubagentStripHover(..) => "SubagentStripHover",
             Self::ToggleFailure(..) => "ToggleFailure",
@@ -19478,18 +19484,39 @@ impl Cagents {
                     .map(cosmic::Action::App);
                 }
             }
-            Action::SubagentType(target, text) => {
-                if let Some(query) = self
-                    .chat_runtime_mut(target)
-                    .and_then(|runtime| runtime.child_picker.as_ref())
-                    .map(|picker| format!("{}{text}", picker.query))
+            Action::SearchType(target, text) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                let extended = |query: &str| format!("{query}{text}");
+                let query = if let Some(picker) = runtime.child_picker.as_ref() {
+                    Action::SubagentQuery(target, extended(&picker.query))
+                } else if let Some(picker) = runtime.model_picker.as_ref() {
+                    Action::ModelQuery(target, extended(&picker.query))
+                } else if let Some(query) = runtime
+                    .account_query
+                    .as_deref()
+                    .filter(|_| runtime.account_picker)
                 {
-                    let search = card_control_id(target.card, "chat-subagent-search");
-                    return Task::batch([
-                        self.handle_chat_ui(Action::SubagentQuery(target, query)),
-                        widget::text_input::focus(search.clone()).map(cosmic::Action::App),
-                        widget::text_input::move_cursor_to_end(search).map(cosmic::Action::App),
-                    ]);
+                    Action::AccountQuery(target, extended(query))
+                } else {
+                    return Task::none();
+                };
+                // The keyboard goes back to the field it typed into, with its
+                // cursor after the new text, so the next letters land there.
+                let search = card_control_id(target.card, runtime.focus_control());
+                runtime.picker_focus = 0;
+                return Task::batch([
+                    self.handle_chat_ui(query),
+                    widget::text_input::focus(search.clone()).map(cosmic::Action::App),
+                    widget::text_input::move_cursor_to_end(search).map(cosmic::Action::App),
+                ]);
+            }
+            Action::SearchFocused(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && runtime.account_picker
+                {
+                    runtime.picker_focus = 0;
                 }
             }
             Action::SubagentStripHover(target, over) => {

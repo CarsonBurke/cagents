@@ -7477,6 +7477,85 @@ fn a_long_account_choice_searches_and_walks_its_matches() {
     assert_eq!(chat_runtime(&app, card).account_query.as_deref(), Some(""));
 }
 
+/// Letters typed while a result row has focus go on searching in the
+/// picker's field, and clicking back into the field starts the arrows' walk
+/// from it again, in the account picker and the model picker alike (#5618).
+#[test]
+fn typing_on_a_picker_row_searches_and_a_clicked_search_restarts_the_walk() {
+    use crate::workspace_widget::GlobalShortcut;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    for (key, label) in ["Work", "Side project", "Team billing", "Projects"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = app
+            .account_ui
+            .add_managed_fixture(Provider::Codex, 5000 + key as u128);
+        app.account_ui.set_fixture_label(&id, Some(label));
+    }
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    drop(app.open_chat_control(GlobalShortcut::ChatAccount));
+    let down = permission_key(
+        keyboard::key::Named::ArrowDown,
+        keyboard::Modifiers::empty(),
+    );
+    assert!(app.chat_picker_key(&down).is_some());
+    assert!(app.chat_picker_key(&down).is_some());
+    assert_eq!(chat_runtime(&app, card).picker_focus, 2);
+
+    let search = card_control_id(card, ACCOUNT_SEARCH_CONTROL);
+    let typed = app.handle_chat_ui(Action::SearchType(target, "te".into()));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.account_query.as_deref(), Some("te"));
+    assert_eq!(
+        runtime.picker_focus, 0,
+        "the walk starts again from the search"
+    );
+    assert_eq!(
+        task_focuses(typed, &search),
+        (true, false),
+        "the keyboard goes back to the search"
+    );
+    drop(app.handle_chat_ui(Action::SearchType(target, "am".into())));
+    assert_eq!(
+        chat_runtime(&app, card).account_query.as_deref(),
+        Some("team"),
+        "later letters follow on"
+    );
+
+    // Arrowing into the list, then clicking the search, leaves the next Down
+    // on the first match rather than past it.
+    drop(app.handle_chat_ui(Action::AccountQuery(target, String::new())));
+    assert!(app.chat_picker_key(&down).is_some());
+    assert!(app.chat_picker_key(&down).is_some());
+    drop(app.handle_chat_ui(Action::SearchFocused(target)));
+    assert_eq!(chat_runtime(&app, card).picker_focus, 0);
+    assert!(app.chat_picker_key(&down).is_some());
+    assert_eq!(chat_runtime(&app, card).picker_focus, 1);
+
+    // The model picker's rows search its own field.
+    drop(app.handle_chat_ui(Action::AccountPicker(target, false)));
+    drop(app.handle_chat_ui(Action::ModelPicker(target, true)));
+    let typed = app.handle_chat_ui(Action::SearchType(target, "op".into()));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime
+            .model_picker
+            .as_ref()
+            .map(|picker| picker.query.as_str()),
+        Some("op")
+    );
+    assert_eq!(
+        runtime.account_query, None,
+        "the closed picker is untouched"
+    );
+    assert_eq!(
+        task_focuses(typed, &card_control_id(card, "chat-model-search")),
+        (true, false)
+    );
+}
+
 /// A handful of accounts reads at a glance, with no search before it.
 #[test]
 fn a_short_account_choice_has_no_search() {

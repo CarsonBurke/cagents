@@ -1026,21 +1026,9 @@ impl Runtime {
             ));
         }
         // A letter typed on a row goes on searching, as it would in the field.
-        let list = crate::interaction::focused_key(
+        let list = crate::interaction::type_to_search(
             crate::interaction::keyed_list_rows(list),
-            move |event| match event {
-                iced::keyboard::Event::KeyPressed {
-                    text: Some(text),
-                    modifiers,
-                    ..
-                } if !(modifiers.control() || modifiers.alt() || modifiers.logo())
-                    && text.chars().all(|letter| !letter.is_control())
-                    && !text.trim().is_empty() =>
-                {
-                    Some(action(Action::SubagentType(target, text.to_string())))
-                }
-                _ => None,
-            },
+            move |text| action(Action::SearchType(target, text)),
         );
         let header = widget::column::with_children(vec![
             widget::row::with_children(vec![

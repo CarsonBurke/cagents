@@ -101,6 +101,37 @@ pub fn focused_key<'a, Message: 'a>(
     .into()
 }
 
+/// The text a key press types, or `None` for a chord with Ctrl, Alt or
+/// Super, a control key, or a blank: Space presses the focused row.
+pub fn typed_text(event: &cosmic::iced::keyboard::Event) -> Option<&str> {
+    match event {
+        cosmic::iced::keyboard::Event::KeyPressed {
+            text: Some(text),
+            modifiers,
+            ..
+        } if !(modifiers.control() || modifiers.alt() || modifiers.logo())
+            && !text.chars().any(char::is_control)
+            && !text.trim().is_empty() =>
+        {
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
+/// A picker's result rows, on which typing goes on searching: a letter typed
+/// while a row has focus becomes `on_type(letter)`, for the picker to add to
+/// its search field's query, as a palette does. Keep the field itself outside
+/// `rows`, so it edits its own query where its cursor is.
+pub fn type_to_search<'a, Message: 'a>(
+    rows: impl Into<Element<'a, Message>>,
+    on_type: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    focused_key(rows, move |event| {
+        typed_text(event).map(|text| on_type(text.to_owned()))
+    })
+}
+
 /// Answer a key that nothing inside `content` claimed, wherever focus is. An
 /// open context menu claims the Escape that closes it, for example, so only a
 /// second Escape reaches the surface around it. Unlike an application-wide key
@@ -4452,6 +4483,83 @@ mod tests {
             [100, 1, 2],
             "editing keys keep search focus; Down moves to results"
         );
+    }
+
+    /// A letter typed while a picker's row has focus goes on searching, and
+    /// a chord, a control key or Space (which presses the row) does not.
+    #[test]
+    fn typing_on_a_focused_result_row_goes_to_the_search() {
+        use cosmic::iced::{advanced::clipboard, keyboard};
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let row = Id::from("picker.row");
+        let mut element: Element<'_, String> = type_to_search(
+            widget::column::with_children(vec![
+                widget::button::custom(widget::text("First"))
+                    .id(row.clone())
+                    .on_press("pressed".to_owned())
+                    .into(),
+            ]),
+            |text| format!("typed {text}"),
+        );
+        let mut tree = Tree::new(&element);
+        let bounds = Rectangle::with_size(Size::new(260.0, 120.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let mut published = Vec::new();
+        let mut press = |element: &mut Element<'_, String>,
+                         tree: &mut Tree,
+                         text: &str,
+                         modifiers: keyboard::Modifiers| {
+            let key = keyboard::Key::Character(text.into());
+            element.as_widget_mut().update(
+                tree,
+                &Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key.clone(),
+                    modified_key: key,
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers,
+                    text: Some(text.into()),
+                    repeat: false,
+                }),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut published),
+                &bounds,
+            );
+        };
+        // Nothing is focused yet, so a letter is not the list's.
+        press(&mut element, &mut tree, "w", keyboard::Modifiers::empty());
+
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(row),
+        );
+        for (text, modifiers) in [
+            ("w", keyboard::Modifiers::empty()),
+            ("O", keyboard::Modifiers::SHIFT),
+            ("a", keyboard::Modifiers::CTRL),
+            ("x", keyboard::Modifiers::ALT),
+            (" ", keyboard::Modifiers::empty()),
+            ("\u{8}", keyboard::Modifiers::empty()),
+        ] {
+            press(&mut element, &mut tree, text, modifiers);
+        }
+        // Space is left to the row it would press.
+        let typed: Vec<_> = published
+            .iter()
+            .filter(|message| message.starts_with("typed"))
+            .collect();
+        assert_eq!(typed, ["typed w", "typed O"]);
     }
 
     #[test]
