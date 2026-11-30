@@ -437,7 +437,9 @@ use crate::{
 /// Version 251 lets windows reserve IDs before saving fresh shell recipes.
 /// Version 252 lets an owner continue or close an agent against an exact interruption.
 /// Version 253 separates retained queue evidence from input a client can consume.
-pub const PROTOCOL_VERSION: u16 = 253;
+/// Version 255 appends `choices_only` to a chat request's fields. An older
+/// client is sent the fields it knows and still offers a box to type in.
+pub const PROTOCOL_VERSION: u16 = 255;
 pub const TERMINAL_LINEAGE_PROTOCOL: u16 = 250;
 pub const TERMINAL_ID_BATCH_SIZE: usize = 8;
 /// The refusal of a retired channel-work request or workspace edit.
@@ -468,13 +470,14 @@ mod failure;
 pub use failure::{Admission, FailureClass, RetryAdvice};
 mod older_clients;
 pub use older_clients::{
-    ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, CHANNEL_CHECKOUT, DRAFT_MODEL_IN_LAUNCH,
-    ENDED_TOOL_STATUS, HISTORY_EXTENTS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN,
-    PLAN_AND_RESET_READINGS, PROJECT_ORDER, QUEUE_HOLDS, RESUMED_PANE_MOVES, SEND_QUEUED_NOW,
-    SIDE_QUESTIONS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WithoutTrailing,
-    before_acp_reasoning_observations, before_history_extents, before_project_order,
-    before_queue_holds, before_resumed_pane_moves, before_send_queued_now, before_side_questions,
-    decoding_before, decoding_from, encoding_before, encoding_for,
+    ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, CHANNEL_CHECKOUT, CHOICES_ONLY,
+    DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS, NOT_RESUMED_NOTICES,
+    PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS, PROJECT_ORDER, QUEUE_HOLDS, RESUMED_PANE_MOVES,
+    SEND_QUEUED_NOW, SIDE_QUESTIONS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
+    WithoutTrailing, before_acp_reasoning_observations, before_choices_only,
+    before_history_extents, before_project_order, before_queue_holds, before_resumed_pane_moves,
+    before_send_queued_now, before_side_questions, decoding_before, decoding_from, encoding_before,
+    encoding_for,
 };
 pub use older_clients::{OlderClient, is_cli_peer, older_client};
 

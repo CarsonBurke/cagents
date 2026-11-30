@@ -178,6 +178,7 @@ fn an_answer_must_choose_an_offered_action_and_known_fields() {
                     multiple: false,
                     secret: false,
                     initial: String::new(),
+                    choices_only: false,
                 },
                 chat::Field {
                     id: "note".into(),
@@ -187,6 +188,7 @@ fn an_answer_must_choose_an_offered_action_and_known_fields() {
                     multiple: false,
                     secret: false,
                     initial: String::new(),
+                    choices_only: false,
                 },
             ],
             actions: vec![chat::Choice {

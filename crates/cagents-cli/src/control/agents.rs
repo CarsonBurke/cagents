@@ -3819,6 +3819,7 @@ mod tests {
                 multiple: true,
                 secret: false,
                 initial: String::new(),
+                choices_only: false,
             }],
             actions: vec![choice("submit", "Submit"), choice("deny", "deny")],
         };
@@ -3827,7 +3828,7 @@ mod tests {
             "Input requested: Which branch?\n\
              Pick the base.\n\
              Field base (Base): Where it lands\n\
-             Choices: main (Main branch).\n\
+             Choices: main (Main branch). Or an answer of your own.\n\
              Several values allowed.\n\
              Actions: submit (Submit); deny\n\
              Use /answer request-1 ACTION [{\"field\":\"base\",\"values\":[\"VALUE\"]}]"
@@ -3852,6 +3853,12 @@ mod tests {
         );
         assert!(text.contains("Field base: Where it lands"), "{text}");
         assert!(text.contains("\nCurrently: main."), "{text}");
+        request.fields[0].choices_only = true;
+        let text = console_request(&request);
+        assert!(
+            text.contains("Choices: main (Main branch).\n"),
+            "only the choices are offered: {text}"
+        );
         request.fields[0].secret = true;
         let text = console_request(&request);
         assert!(text.contains("this console shows what you type"), "{text}");
@@ -5640,6 +5647,9 @@ fn console_request(request: &cagents::chat::Request) -> String {
         }
         if !field.choices.is_empty() {
             let _ = write!(text, "\nChoices: {}.", choices(&field.choices));
+            if !field.choices_only {
+                text.push_str(" Or an answer of your own.");
+            }
         }
         if field.multiple {
             text.push_str("\nSeveral values allowed.");

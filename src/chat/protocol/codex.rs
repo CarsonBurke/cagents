@@ -2593,6 +2593,9 @@ impl Codex {
                         multiple: false,
                         secret: question["isSecret"].as_bool().unwrap_or(false),
                         initial: String::new(),
+                        // Codex takes a typed answer beside the options only
+                        // when the question says so.
+                        choices_only: !question["isOther"].as_bool().unwrap_or(false),
                     });
                 }
                 actions.insert("submit".into(), Value::Null);
@@ -6132,6 +6135,8 @@ fn elicitation_fields(schema: &Value) -> Result<Vec<Field>, String> {
             choices,
             multiple: false,
             secret: false,
+            // An elicitation's enum or yes/no takes nothing but its values.
+            choices_only: true,
             initial: property["default"]
                 .as_str()
                 .map(str::to_owned)

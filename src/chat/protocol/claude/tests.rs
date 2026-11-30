@@ -3616,6 +3616,10 @@ fn questions_use_exact_question_keys_and_string_multiselect() {
     assert_eq!(request.title, "Claude questions");
     assert!(!request.description.contains("```"));
     assert_eq!(request.fields[0].label, "Which sections?");
+    assert!(
+        !request.fields[0].choices_only,
+        "Claude takes an answer of the reader's own beside the options"
+    );
     assert_eq!(
         request
             .actions

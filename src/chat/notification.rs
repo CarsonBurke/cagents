@@ -396,6 +396,7 @@ mod tests {
                         multiple: false,
                         secret: false,
                         initial: "PRIVATE_ANSWER".into(),
+                        choices_only: false,
                     },
                     Field {
                         id: "secret".into(),
@@ -405,6 +406,7 @@ mod tests {
                         multiple: false,
                         secret: true,
                         initial: "PRIVATE_SECRET".into(),
+                        choices_only: false,
                     },
                 ],
                 actions: vec![],

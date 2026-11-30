@@ -7446,6 +7446,10 @@ fn question_and_elicitation_kinds_preserve_their_exact_reply_contracts() {
     assert!(
         matches!(&questions.events[0], Event::Request(request) if request.kind == chat::RequestKind::Question && request.actions[0].id == "submit")
     );
+    // A question that is not `isOther` takes only its options.
+    assert!(
+        matches!(&questions.events[0], Event::Request(request) if request.fields[0].choices_only)
+    );
     let submitted = adapter
         .command(Command::Answer {
             request_id: rpc_id(&json!("question-kind")).unwrap(),

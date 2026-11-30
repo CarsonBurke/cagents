@@ -42,6 +42,8 @@ word:
               does: a form (`elicitation/create`) to a client that offers
               forms, otherwise numbered prose in the chat, ending the turn;
               `questions` adds a second one that takes any of its answers
+  form        asks for a plain MCP form: one of fixed choices, and yes or
+              no, neither of which takes typed text
   refuse      ends the turn with the `refusal` stop reason
   auth        refuses the prompt until the user signs in
   allowance   refuses the prompt as a login with no usage allowance
@@ -793,6 +795,8 @@ class Agent:
             session.update({"sessionUpdate": "config_option_update",
                             "configOptions": session.config_options()}, record=False)
             self.say(session, f"Switched to {session.mode}.")
+        elif "form" in words:
+            stop = self.form(session)
         elif "question" in words or "questions" in words:
             stop = self.question(session, both="questions" in words)
         elif "title" in words:
@@ -1076,6 +1080,35 @@ class Agent:
                 words.append(content[f"q{index}_other"])
             chosen.append(", ".join(words) or "no answer")
         self.say(session, "You chose: " + "; ".join(chosen) + ".")
+        return "end_turn"
+
+    def form(self, session):
+        """A plain MCP form, as an agent passes on from a server: fixed
+        choices and a yes/no, with no field to type an answer of one's own."""
+        if not self.forms:
+            self.say(session, "I need a form to ask where to deploy.")
+            return "end_turn"
+        asked = self.call("elicitation/create", {
+            "sessionId": session.id, "mode": "form",
+            "message": "Choose where the build goes.",
+            "requestedSchema": {"type": "object", "required": ["target"], "properties": {
+                "target": {"type": "string", "title": "Environment",
+                           "description": "Where should I deploy the build?",
+                           "oneOf": [{"const": "staging", "title": "Staging"},
+                                     {"const": "production", "title": "Production"}]},
+                "migrate": {"type": "boolean", "title": "Migrations",
+                            "description": "Run the database migrations first?",
+                            "default": True}}}})
+        answer = self.wait_response(asked, session, deadline=600) or {}
+        result = answer.get("result") or {}
+        if session.id in self.cancelled or result.get("action") == "cancel":
+            return "cancelled"
+        if result.get("action") != "accept":
+            self.say(session, "You skipped the form, so I won't deploy.")
+            return "end_turn"
+        content = result.get("content") or {}
+        self.say(session, f"Deploying to {content.get('target')}"
+                          + (", after the migrations." if content.get("migrate") else ", without migrations."))
         return "end_turn"
 
     def hold(self, session):

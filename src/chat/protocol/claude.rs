@@ -8421,6 +8421,9 @@ fn question_fields(input: &Value) -> Result<Vec<Field>, String> {
             multiple: question["multiSelect"].as_bool().unwrap_or(false),
             secret: false,
             initial: String::new(),
+            // Claude Code offers every AskUserQuestion an answer of the
+            // reader's own beside its options.
+            choices_only: false,
         });
     }
     Ok(fields)
@@ -11370,6 +11373,8 @@ fn elicitation_fields(schema: &Value) -> Result<Vec<Field>, String> {
             multiple: kind == "array",
             secret: false,
             initial: property["default"].as_str().unwrap_or("").into(),
+            // An elicitation's enum or yes/no takes nothing but its values.
+            choices_only: true,
         });
     }
     Ok(fields)

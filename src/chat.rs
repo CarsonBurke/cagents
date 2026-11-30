@@ -3946,6 +3946,7 @@ pub struct Choice {
     pub description: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Field {
     pub id: String,
     pub label: String,
@@ -3954,6 +3955,31 @@ pub struct Field {
     pub multiple: bool,
     pub secret: bool,
     pub initial: String,
+    /// The answer is one of `choices` (or, when `multiple`, some of them)
+    /// and nothing else, so the reader is offered no box to type one in.
+    /// A field without choices takes typed text whatever this says.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_choices_only"
+    )]
+    pub choices_only: bool,
+}
+
+/// Omit the choices-only flag from a client before the protocol that added it.
+impl Serialize for Field {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+/// A field from a source before the choices-only flag takes typed text.
+impl<'de> Deserialize<'de> for Field {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if crate::terminal_ipc::decoding_before(crate::terminal_ipc::CHOICES_ONLY) {
+            return Self::deserialize(crate::terminal_ipc::WithoutTrailing::new(deserializer, 1));
+        }
+        Self::deserialize(deserializer)
+    }
 }
 /// What the provider is asking the reader to do, independent of its RPC envelope.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

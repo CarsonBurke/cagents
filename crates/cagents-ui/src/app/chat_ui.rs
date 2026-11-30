@@ -8223,7 +8223,14 @@ impl Runtime {
                 self.answers
                     .entry((request.id.clone(), field.id.clone()))
                     .or_insert_with(|| {
-                        if field.initial.is_empty() {
+                        // A preset a choices-only field would refuse is not
+                        // shown as an answer the reader could not have given.
+                        let refused = field.choices_only
+                            && !field
+                                .choices
+                                .iter()
+                                .any(|choice| choice.id == field.initial);
+                        if field.initial.is_empty() || refused {
                             Vec::new()
                         } else {
                             vec![field.initial.clone()]
@@ -20402,6 +20409,10 @@ impl Cagents {
                         } else {
                             values.push(value);
                         }
+                    } else if schema.choices_only && values.as_slice() == [value.as_str()] {
+                        // With no box to empty, choosing the answer again is
+                        // how the reader takes it back.
+                        values.clear();
                     } else {
                         *values = vec![value];
                     }

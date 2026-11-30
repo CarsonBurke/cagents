@@ -6101,6 +6101,7 @@ fn busy_chat_snapshot() -> crate::chat::Snapshot {
                 multiple: false,
                 secret: false,
                 initial: String::new(),
+                choices_only: false,
             }],
             actions: vec![
                 Choice {
