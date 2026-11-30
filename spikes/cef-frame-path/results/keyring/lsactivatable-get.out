@@ -1,0 +1,2 @@
+SPIKE_RESULT {"browsers_created":1,"closed_before_shutdown":0,"cookie_found":false,"cookie_ms":30006.0,"cookie_response":null,"initialize_ms":533.0,"inproc":{"agent_attached":1,"agent_detached":0,"console_sample":[],"console_seen":0,"events":{},"failures":{},"foreign_responses":0,"max_response_bytes":{},"rtt_ms":{},"unanswered":1,"unparsed":0},"label":"lsactivatable-get","load_ms":675.0,"loaded":true,"mode":"cookie-get","panes":1,"port":0}
+SPIKE_SHUTDOWN {"label":"lsactivatable-get","shutdown_ms":118}

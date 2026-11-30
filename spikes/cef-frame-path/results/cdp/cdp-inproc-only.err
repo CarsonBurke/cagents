@@ -1,0 +1,15 @@
+
+DevTools listening on ws://127.0.0.1:9333/devtools/browser/dfda75fd-7d50-4426-84aa-143bd41acac6
+[1176078:1176157:1129/231609.269229:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.Get: object_path= /org/freedesktop/portal/desktop: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.GlobalShortcuts”
+[1176078:1176157:1129/231609.269335:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.Get: object_path= /org/freedesktop/portal/desktop: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.Settings”
+[cdp] 2 panes loaded=true after 355 ms
+[cdp] attached and probed
+[1176210:1176210:1129/231609.640695:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+[1176078:1176157:1129/231610.809225:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.Get: object_path= /org/freedesktop/portal/desktop: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.Notification”
+[cdp] drive phase ended after 15.0 s
+[1176078:1176157:1129/231630.894652:ERROR:content/browser/devtools/devtools_http_handler.cc:862] Rejected an incoming WebSocket connection from the null origin. Use the command line flag --remote-allow-origins=null to allow connections from this origin or --remote-allow-origins=* to allow all origins.
+[cdp] measurement done; closing 2 browsers
+[cdp] closed 2; shutting down
+[1176078:1176157:1129/231633.185360:ERROR:content/browser/gpu/gpu_process_host.cc:1042] GPU process exited unexpectedly: exit_code=133
+/var/tmp/cagents-5557-spike/proto/target/release/cdp-pw: line 25: 1176078 Trace/breakpoint trap   (core dumped) "$here/cdp" "$@"
+[1183180:1183180:0100/000000.019882:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan

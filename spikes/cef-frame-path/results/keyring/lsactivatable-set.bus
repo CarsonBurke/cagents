@@ -1,0 +1,3 @@
+bus=activatable address=unix:path=/tmp/dbus-w3P6NoZckk,guid=5ce156b3b7b9964f9f6289c36b0d2410
+wall_s=33.029747076 status=0
+started: /usr/bin/gnome-keyring-daemon --start --foreground --components=secrets 

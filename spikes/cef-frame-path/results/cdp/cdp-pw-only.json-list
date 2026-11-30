@@ -1,0 +1,25 @@
+[ {
+   "description": "",
+   "devtoolsFrontendUrl": "https://chrome-devtools-frontend.appspot.com/serve_rev/@1de57fa19722fa6d6841d4f596c394d015580656/inspector.html?ws=127.0.0.1:9333/devtools/page/52BB3641EF9294FD2DDC7C47C0B05848",
+   "id": "52BB3641EF9294FD2DDC7C47C0B05848",
+   "title": "cdp b",
+   "type": "page",
+   "url": "file:///var/tmp/cagents-5557-spike/proto/pages/cdp.html#b",
+   "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/page/52BB3641EF9294FD2DDC7C47C0B05848"
+}, {
+   "description": "",
+   "devtoolsFrontendUrl": "https://chrome-devtools-frontend.appspot.com/serve_rev/@1de57fa19722fa6d6841d4f596c394d015580656/inspector.html?ws=127.0.0.1:9333/devtools/page/43F527F1C64B261ECEF1EE2D66497339",
+   "id": "43F527F1C64B261ECEF1EE2D66497339",
+   "title": "cdp a",
+   "type": "page",
+   "url": "file:///var/tmp/cagents-5557-spike/proto/pages/cdp.html#a",
+   "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/page/43F527F1C64B261ECEF1EE2D66497339"
+}, {
+   "description": "",
+   "devtoolsFrontendUrl": "https://chrome-devtools-frontend.appspot.com/serve_rev/@1de57fa19722fa6d6841d4f596c394d015580656/worker_app.html?ws=127.0.0.1:9333/devtools/page/8FBC828369485C59FB7B67FC5AAD999B",
+   "id": "8FBC828369485C59FB7B67FC5AAD999B",
+   "title": "Service Worker chrome-extension://admccjkmockfdflocgggjfgdacdodkdf/background.js",
+   "type": "service_worker",
+   "url": "chrome-extension://admccjkmockfdflocgggjfgdacdodkdf/background.js",
+   "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/page/8FBC828369485C59FB7B67FC5AAD999B"
+} ]

@@ -1,0 +1,12 @@
+
+DevTools listening on ws://127.0.0.1:9333/devtools/browser/81438ec4-93fb-48db-9093-397b8d0dc37e
+[1212903:1212969:1129/231832.819606:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.Get: object_path= /org/freedesktop/portal/desktop: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.GlobalShortcuts”
+[1212903:1212969:1129/231832.819707:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.Get: object_path= /org/freedesktop/portal/desktop: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.Settings”
+[cdp] 2 panes loaded=true after 354 ms
+[cdp] attached and probed
+[1213042:1213042:1129/231833.229962:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+[cdp] drive phase ended after 3.0 s
+[1212903:1212969:1129/231842.495100:ERROR:content/browser/devtools/devtools_http_handler.cc:862] Rejected an incoming WebSocket connection from the null origin. Use the command line flag --remote-allow-origins=null to allow connections from this origin or --remote-allow-origins=* to allow all origins.
+[cdp] measurement done; closing 2 browsers
+[cdp] closed 2; shutting down
+/var/tmp/cagents-5557-spike/proto/target/release/cdp-pw: line 25: 1212903 Trace/breakpoint trap   (core dumped) "$here/cdp" "$@"

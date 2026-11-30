@@ -1,0 +1,26 @@
+<!doctype html><html><head><meta charset="utf-8"><title>cdp</title>
+<style>
+html,body{margin:0;background:#f4f4f4;font:20px sans-serif}
+#btn{position:absolute;left:40px;top:40px;width:200px;height:60px;font:20px sans-serif}
+#inp{position:absolute;left:40px;top:140px;width:500px;height:40px;font:20px monospace;box-sizing:border-box}
+#out{position:absolute;left:40px;top:220px;margin:0}
+#spin{position:absolute;left:700px;top:40px;width:80px;height:80px;background:#68c}
+</style></head><body>
+<button id=btn>Click me</button>
+<input id=inp aria-label="Text">
+<p id=out>clicks 0</p>
+<div id=spin aria-hidden=true></div>
+<script>
+// A pane an agent drives while the user watches: a button, a field and a
+// continuously animating square so frames keep flowing.
+window.__clicks = 0;
+const pane = location.hash.slice(1) || 'a';
+document.title = 'cdp ' + pane;
+document.getElementById('btn').addEventListener('click', () => {
+  window.__clicks++;
+  document.getElementById('out').textContent = 'clicks ' + window.__clicks;
+  console.log('click ' + pane + ' ' + window.__clicks);
+});
+const spin = document.getElementById('spin');
+(function frame(t) { spin.style.transform = 'rotate(' + (t / 8 % 360) + 'deg)'; requestAnimationFrame(frame); })(0);
+</script></body></html>

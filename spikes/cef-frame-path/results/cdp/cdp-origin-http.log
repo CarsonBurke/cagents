@@ -1,0 +1,5 @@
+127.0.0.1 - - [29/Nov/2026 23:18:03] "GET /cdp.html HTTP/1.1" 200 -
+127.0.0.1 - - [29/Nov/2026 23:18:03] code 404, message File not found
+127.0.0.1 - - [29/Nov/2026 23:18:03] "GET /favicon.ico HTTP/1.1" 404 -
+127.0.0.1 - - [29/Nov/2026 23:18:03] code 404, message File not found
+127.0.0.1 - - [29/Nov/2026 23:18:03] "GET /favicon.ico HTTP/1.1" 404 -

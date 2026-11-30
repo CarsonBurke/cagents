@@ -1,0 +1,4 @@
+[1271612:1271612:1129/232129.810158:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+[cdp] 1 panes loaded=true after 1681 ms
+[cdp] measurement done; closing 1 browsers
+[cdp] closed 1; shutting down

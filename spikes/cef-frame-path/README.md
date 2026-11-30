@@ -275,3 +275,171 @@ again, so these intervals are upper bounds on the safe window. The source is
 only guaranteed inside the callback, as CEF documents. In the unheld async
 runs the blit completed within 1.4-2.6 ms of submission at worst, except one
 5.6 ms outlier while scrolling, but nothing enforces that.
+
+## Agents over CDP (`src/bin/cdp.rs`, `results/cdp/`, item 6)
+
+`src/bin/cdp.rs` opens two windowless panes on `pages/cdp.html` (a button
+that counts clicks and logs to the console, a text input, a spinning element
+driven by `requestAnimationFrame`) with `remote_debugging_port` set. It
+attaches an in-process DevTools observer to each pane
+(`AddDevToolsMessageObserver`, `SendDevToolsMessage`), which is how an
+app-owned agent tool would talk to a pane. After a 4 s paint baseline it
+writes a ready file. `wrappers/cdp-pw` then runs Playwright 1.65.1
+(`connectOverCDP`, `wrappers/pw.cjs`) against the port, while the binary keeps
+driving the first pane in-process: `Runtime.evaluate` at 20 Hz and
+`Page.captureScreenshot` every 2 s. Playwright drives the same pane for 15 s:
+click, fill, evaluate, a screenshot every fifth iteration, one
+`ariaSnapshot` and one reload. Afterwards Playwright tries `newPage`,
+`newContext` and a raw `Target.createTarget`, and in two runs closes the
+browser; the in-process side then injects a probe of the debugging port into
+the second pane (`Runtime.evaluate`, so it runs with the page's origin) and
+sends its own `Target.createTarget`.
+
+```sh
+SPIKE_EXE=$PWD/target/release/cdp-pw ./session.sh 1920 1080 scenarios/cdp.txt /var/tmp/out/cdp
+SPIKE_EXE=$PWD/target/release/cdp-pw ./session.sh 1920 1080 scenarios/cdp-origin.txt /var/tmp/out/cdp
+```
+
+`cdp-pw`, `pw.cjs` and `cdp-bus` must be copied next to the binary. The
+scenarios point at a local `playwright-core` (1.65.1); set `PW_NODE` if node is
+not on `PATH`. All runs used KWin
+(virtual), Wayland ozone and 1280x800 panes; one run per configuration, two
+for the concurrent case.
+
+| Playwright on pane A, p50 / p95 | Both clients | Playwright alone |
+|---|---|---|
+| click | 42-55 / 57-86 ms | 48 / 70 ms |
+| fill | 9-16 / 16-34 ms | 13 / 21 ms |
+| evaluate | 1.6-2.5 / 3.9-7.9 ms | 2.0 / 6.9 ms |
+| screenshot | 111-137 / 134-180 ms | 127 / 164 ms |
+
+| In-process on pane A | Both clients | In-process alone |
+|---|---|---|
+| `Runtime.evaluate` p50 / p95 / p99 | 0.44-0.68 / 2.1-6.9 / 9.9-21.7 ms | 0.47 / 3.1 / 16.7 ms |
+
+In-process round trips are timed from when the request runs on CEF's UI
+thread, so they leave out any wait for that thread. They include two
+evaluates on the second pane per run. In "Playwright alone" the in-process
+session stayed attached with `Runtime` and `Page` enabled; only its driving
+was off.
+| `Page.captureScreenshot` p50 | 99-134 ms (n=9) | 110 ms (n=8) |
+
+| Pane A paint interval | p99 baseline | p99 driven | Intervals over 25 ms |
+|---|---|---|---|
+| both clients | 17.9-35.2 ms | 34.0-49.1 ms | 55-70 of about 1060 |
+| Playwright alone | 33.1 ms | 38.1 ms | 47 of 1056 |
+| in-process alone | 24.4 ms | 31.2 ms | 19 of 895 |
+
+Paint rows are pane A only. The baselines (4 s, about 240 intervals) vary
+run to run as much as the driven p99 does, so read them as "driving adds
+occasional late frames", not as a precise cost; nothing lines late frames up
+with particular commands. The frame rate stayed at 58.6-59.8 fps in these
+runs (57.1 in `pw-close`, 48.7 in `pw-rawclose`); maximum intervals were
+109-260 ms, the 109 ms one with no Playwright at all.
+
+- Both sessions coexist. The in-process observer got only its own responses
+  (no foreign responses, no failures), the same number of console events
+  as Playwright (190 and 139), and its last
+  evaluate read the click count and input value Playwright had just set. The
+  second pane's click count stayed 0.
+- Playwright connected in 44-102 ms. `/json/list` lists every pane and
+  CEF's internal extension service worker. `Target.getTargets` from a pane's
+  own in-process session lists every pane (and the service worker in 7 of 10
+  runs), so a pane's session can see the other panes (attaching to them was
+  not tried); from Playwright's browser session it also lists `browser_ui`
+  targets. `Browser.getVersion` works from a page session.
+- The port listens on 127.0.0.1 only (`*.listen`), with no authentication:
+  any local process can drive every pane. From a page (file:// and
+  http://127.0.0.1 origins), `fetch` of `/json/version` fails CORS (the
+  request may still reach the port), a `no-cors` request is sent with an
+  opaque response, and a WebSocket to the port is refused: CEF logs
+  "Rejected an incoming WebSocket connection from the null origin" (and
+  from `http://127.0.0.1:8765`) because `--remote-allow-origins` is unset.
+  So the port is a local-process problem, not a web-page one, in these
+  runs.
+- `Target.createTarget` from either session returns a target ID and lists an
+  `about:blank` page, but CEF creates no browser for it (`OnAfterCreated`
+  was not called before teardown, so the app cannot show or close it). Every
+  run that created one crashed with SIGTRAP after closing its panes, during
+  `CefShutdown` (no backtrace taken); `cdp-shut-nocreate`, the same as
+  `cdp-shut-noport` without it, shut down in 50 ms. That is one pair, but
+  it held in all 9 runs with a created target. Playwright's `newPage` fails
+  (`Cannot read properties of undefined (reading '_page')`); `newContext`
+  succeeds.
+- Playwright's `browser.close()` over `connectOverCDP` disconnects in 13 ms
+  and closes nothing. A raw `Browser.close` returns ok in 5 ms and CEF calls
+  no `OnBeforeClose`, but the app's own in-process sessions get
+  `Inspector.detached` and stop answering: 21 pane A evaluates, the pane B
+  read and the page probe went unanswered. A later browser-level
+  `Target.createTarget` was still answered. So an external client can cut
+  the app's agent sessions off while the panes stay up.
+
+## Password store (`wrappers/cdp-bus`, `results/keyring/`)
+
+Does `--password-store=gnome-libsecret` work under niri without hanging when
+no keyring daemon is running? `CDP_MODE=cookie-set` writes a persistent
+cookie through the in-process DevTools session (`Network.setCookie`), flushes
+the cookie store and exits; `cookie-get`, in a second process on the same
+profile, reads it back. `wrappers/cdp-bus` gives each case its own session
+bus, `XDG_RUNTIME_DIR` and keyring directory, so the user's own
+gnome-keyring is never reached:
+
+- `none`: no session bus at all;
+- `empty`: a private bus with no activatable services, so nothing can
+  provide `org.freedesktop.secrets` (a desktop without a keyring);
+- `activatable`: a private bus with the system's service files, so
+  gnome-keyring 48 is D-Bus activated on demand, with no login keyring yet;
+- `unlocked`: as `activatable`, with a login keyring created and unlocked
+  first, as PAM does at login.
+
+```sh
+SPIKE_NIRI_SCALE=1 SPIKE_EXE=$PWD/target/release/cdp-bus ./session.sh 1920 1080 scenarios/keyring.txt /var/tmp/out/keyring
+```
+
+All ran in nested niri on fw16 (libsecret 0.21.7, gnome-keyring 48), one
+run per case.
+`oscrypt.txt` has Chromium's key-provider status for each run and the
+stored cookie's encryption prefix: `v10` is Chromium's built-in key, the same
+as `basic`; `v11` uses a key kept in the Secret Service.
+
+| Case | Initialize | Cookie write / read | Read back | Stored as |
+|---|---|---|---|---|
+| `basic` (empty bus) | 202-1413 ms | 11 / 10 ms | yes | `v10` |
+| libsecret, no bus | 186-446 ms | 141 / 10 ms | yes | `v10` |
+| libsecret, empty bus | 400-486 ms | 339 / 10 ms | yes | `v10` |
+| libsecret, activatable, no login keyring | 533-663 ms | no reply in 30 s / no reply in 30 s | no | nothing written |
+| libsecret, unlocked login keyring | 333-393 ms | 1582 / 71 ms | yes | `v11` |
+
+- No case hung at startup: initialize, page load and `CefShutdown`
+  (70-227 ms, except one 4.5 s outlier in the first `basic` run) behaved the
+  same in every case.
+- Cookie times include a 10 ms polling floor and the hop to the UI thread;
+  the write time covers `Network.setCookie` only, not the flush after it.
+- With no Secret Service, Chromium falls back to its built-in key (`v10`)
+  without telling the app: it shows only in the verbose log and an
+  `OSCrypt` histogram, and CEF has no callback for it that we know of. The
+  first cookie write was 130-330 ms slower than with `basic`.
+- With gnome-keyring activatable but no login keyring (a niri session whose
+  PAM setup does not unlock one), gnome-keyring shows "Choose password for new
+  keyring" (`lsactivatable-*.webp`, taken 10 s in) and the cookie write,
+  and the read in the next launch, got no reply within the spike's 30 s
+  limit. The next launch prompted again (the harness stops the daemon
+  between runs, as a logout would). The browser process itself kept running
+  and shut down normally. Whether page loads that need cookies stall too
+  was not measured.
+  (The two dots in the password field are the session harness's input-method
+  client committing text; nobody typed them.)
+- With an unlocked keyring the first write took 1.6 s and the read in a
+  fresh process 71 ms; the cause of the slow write was not traced.
+- KWallet was not tested.
+
+So the planned default (the OS keyring, with a visible basic fallback)
+needs the app to decide before `CefInitialize`, not just pass the switch:
+ask the session bus whether `org.freedesktop.secrets` is owned or
+activatable and whether its `default` alias points at a collection
+(`ReadAlias`; and its `Locked` property), pick `gnome-libsecret` or
+`kwallet6`, and otherwise pass `basic` and show that cookies have basic
+protection. Those Secret Service calls should not prompt, but the spike did
+not try them. In these runs, leaving the choice to Chromium worked only
+with an unlocked keyring; otherwise it fell back silently or blocked cookies
+behind a system dialog.

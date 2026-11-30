@@ -1,0 +1,5 @@
+bus=unlocked address=unix:path=/tmp/dbus-RF2P6FU8Ie,guid=e8ba113c0158d16f94a83e7b6b0d2459
+wall_s=.772748091 status=0
+started: gnome-keyring-daemon --unlock --components=secrets 
+login.keyring
+user.keystore

@@ -1,0 +1,3 @@
+bus=empty address=unix:path=/var/tmp/cagents-5557-spike/proto/out/keyring/basic-keyring/runtime/dbus-Vi3Q3kWyiQ,guid=4e636b2c16e54f146013c6426b0d23f8
+wall_s=8.266538816 status=0
+ls: cannot access '/var/tmp/cagents-5557-spike/proto/out/keyring/basic-keyring/data/keyrings': No such file or directory

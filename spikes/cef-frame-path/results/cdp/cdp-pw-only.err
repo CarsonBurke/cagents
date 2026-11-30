@@ -1,0 +1,13 @@
+
+DevTools listening on ws://127.0.0.1:9333/devtools/browser/1eb61e16-d230-4615-91bf-1a9da2cd56ef
+[1152028:1152258:1129/231540.564067:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.Get: object_path= /org/freedesktop/portal/desktop: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.GlobalShortcuts”
+[1152028:1152258:1129/231540.564124:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.Get: object_path= /org/freedesktop/portal/desktop: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.Settings”
+[cdp] 2 panes loaded=true after 531 ms
+[cdp] attached and probed
+[1152376:1152376:1129/231541.057329:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+[cdp] drive phase ended after 17.7 s
+[1152028:1152258:1129/231604.889862:ERROR:content/browser/devtools/devtools_http_handler.cc:862] Rejected an incoming WebSocket connection from the null origin. Use the command line flag --remote-allow-origins=null to allow connections from this origin or --remote-allow-origins=* to allow all origins.
+[1152028:1152258:1129/231605.817307:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.Get: object_path= /org/freedesktop/portal/desktop: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.Notification”
+[cdp] measurement done; closing 2 browsers
+[cdp] closed 2; shutting down
+/var/tmp/cagents-5557-spike/proto/target/release/cdp-pw: line 25: 1152028 Trace/breakpoint trap   (core dumped) "$here/cdp" "$@"

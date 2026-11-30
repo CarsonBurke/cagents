@@ -1,0 +1,26 @@
+[1276704:1276742:1129/232140.107520:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276742:1129/232140.133147:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276742:1129/232140.133184:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276757:1129/232140.134151:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276757:1129/232140.134231:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276757:1129/232140.134264:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276742:1129/232140.147455:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276742:1129/232140.190498:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276734:1129/232140.201261:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[1276704:1276742:1129/232140.201396:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276734:1129/232140.201407:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[1276704:1276742:1129/232140.201559:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276734:1129/232140.201726:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[1276704:1276734:1129/232140.206154:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[1276704:1276734:1129/232140.207479:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[1276704:1276734:1129/232140.207777:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[1276704:1276742:1129/232140.208937:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276734:1129/232140.221848:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[1276704:1276742:1129/232140.222620:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276734:1129/232140.224334:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[1276704:1276742:1129/232140.224502:ERROR:dbus/bus.cc:405] Failed to connect to the bus: Failed to connect to socket /var/tmp/cagents-5557-spike/proto/out/keyring/lsnone-keyring/runtime/no-such-bus: No such file or directory
+[1276704:1276734:1129/232140.225228:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.NameHasOwner: object_path= /org/freedesktop/DBus: unknown error type: 
+[cdp] 1 panes loaded=true after 247 ms
+[1276769:1276769:1129/232140.351820:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+[cdp] measurement done; closing 1 browsers
+[cdp] closed 1; shutting down

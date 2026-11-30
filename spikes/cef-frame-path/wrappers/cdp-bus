@@ -1,0 +1,55 @@
+#!/bin/bash
+# Password-store check: runs the cdp spike binary (CDP_MODE=cookie-set or
+# cookie-get) against the session bus CDP_BUS selects. Each case gets its own
+# bus, runtime directory and keyring directory, named by CDP_PROFILE so a
+# cookie-set run and the cookie-get run after it share the keyring:
+#   none        no reachable session bus;
+#   empty       a private bus with no activatable services, so no Secret
+#               Service can appear (a desktop without a keyring);
+#   activatable a private session bus with the system's service files, so
+#               gnome-keyring is D-Bus activated, with no login keyring yet;
+#   unlocked    as activatable, with a login keyring created and unlocked
+#               first (what PAM does at login).
+# Records the keyring daemons it saw and kills the ones it started.
+here=$(dirname "$0")
+profile=${CDP_PROFILE:-$SPIKE_LABEL}
+base=$SPIKE_OUT/$profile-keyring
+mkdir -p -m 700 "$base/runtime" "$base/data"
+keyrings() { pgrep -f 'gnome-keyring-daemon|kwalletd|ksecretd' | sort; }
+keyrings >"$SPIKE_OUT/$SPIKE_LABEL.keyring-before"
+# Keep the compositor reachable after moving XDG_RUNTIME_DIR.
+case $WAYLAND_DISPLAY in /*) ;; ?*) export WAYLAND_DISPLAY=$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY ;; esac
+export XDG_RUNTIME_DIR=$base/runtime XDG_DATA_HOME=$base/data
+bus_pid=
+case ${CDP_BUS:-none} in
+    none) export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/no-such-bus ;;
+    empty | activatable | unlocked)
+        if [ "$CDP_BUS" = empty ]; then
+            conf=$base/bus.conf
+            cat >"$conf" <<CONF
+<busconfig><type>session</type><listen>unix:dir=$XDG_RUNTIME_DIR</listen>
+<policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>
+CONF
+            busarg=--config-file=$conf
+        else
+            busarg=--session
+        fi
+        out=$(dbus-daemon "$busarg" --fork --print-address=1 --print-pid=1)
+        export DBUS_SESSION_BUS_ADDRESS=$(sed -n 1p <<<"$out")
+        bus_pid=$(sed -n 2p <<<"$out")
+        if [ "$CDP_BUS" = unlocked ]; then
+            printf spike | gnome-keyring-daemon --unlock --components=secrets >"$base/unlock.env" 2>"$base/unlock.err"
+        fi ;;
+esac
+echo "bus=${CDP_BUS:-none} address=$DBUS_SESSION_BUS_ADDRESS" >"$SPIKE_OUT/$SPIKE_LABEL.bus"
+if [ -n "${CDP_SNAP:-}" ]; then (sleep "${CDP_SNAP}"; grim "$SPIKE_OUT/$SPIKE_LABEL.png" 2>/dev/null) & fi
+start=$(date +%s.%N)
+"$here/cdp" "$@"
+status=$?
+echo "wall_s=$(echo "$(date +%s.%N) - $start" | bc) status=$status" >>"$SPIKE_OUT/$SPIKE_LABEL.bus"
+keyrings >"$SPIKE_OUT/$SPIKE_LABEL.keyring-after"
+started=$(comm -13 "$SPIKE_OUT/$SPIKE_LABEL.keyring-before" "$SPIKE_OUT/$SPIKE_LABEL.keyring-after")
+for p in $started; do echo "started: $(tr '\0' ' ' </proc/$p/cmdline 2>/dev/null)" >>"$SPIKE_OUT/$SPIKE_LABEL.bus"; done
+ls "$XDG_DATA_HOME/keyrings" >>"$SPIKE_OUT/$SPIKE_LABEL.bus" 2>&1
+kill $started $bus_pid 2>/dev/null
+exit $status

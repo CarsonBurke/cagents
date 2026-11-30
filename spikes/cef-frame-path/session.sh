@@ -95,7 +95,7 @@ print(m["width"], m["height"])' "$out/niri-outputs.json")
     Xwayland "$display" -rootless -noreset >"$out/xwayland.log" 2>&1 &
     xwayland_pid=$!
     export DISPLAY=$display
-    "$exe" --spike-input-method-v2 &
+    "${SPIKE_IM_EXE:-$here/target/release/cef-frame-path}" --spike-input-method-v2 &
     im_pid=$!
     sleep 1
     trap 'kill $im_pid $xwayland_pid 2>/dev/null; niri msg action quit --skip-confirmation 2>/dev/null; sleep 0.5; kill $niri_pid 2>/dev/null' EXIT

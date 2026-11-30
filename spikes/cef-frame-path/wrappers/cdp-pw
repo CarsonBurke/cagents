@@ -1,0 +1,25 @@
+#!/bin/bash
+# Runs the cdp spike binary and, once it reports ready, Playwright against its
+# remote debugging port (wrappers/pw.cjs). PW=0 skips the external client.
+# Needs PW_MODULE (playwright-core path); PW_NODE picks the node binary.
+here=$(dirname "$0")
+# CDP_HTTP=PORT serves pages/ over http://127.0.0.1:PORT so panes have a web
+# origin (set CDP_PAGE to match).
+if [ -n "${CDP_HTTP:-}" ]; then
+    /usr/bin/python3 -I -m http.server "$CDP_HTTP" --bind 127.0.0.1 -d "$here/../../pages" >"$SPIKE_OUT/$SPIKE_LABEL-http.log" 2>&1 &
+    http_pid=$!
+    trap 'kill $http_pid 2>/dev/null' EXIT
+    sleep 0.5
+fi
+"$here/cdp" "$@" &
+pid=$!
+ready=$SPIKE_OUT/$SPIKE_LABEL.ready
+for _ in $(seq 600); do [ -e "$ready" ] && break; kill -0 $pid 2>/dev/null || break; sleep 0.1; done
+if [ -e "$ready" ] && [ "${PW:-1}" = 1 ]; then
+    port=$(cat "$ready")
+    ss -ltnH "sport = :$port" >"$SPIKE_OUT/$SPIKE_LABEL.listen"
+    curl -s "http://127.0.0.1:$port/json/list" >"$SPIKE_OUT/$SPIKE_LABEL.json-list"
+    CDP_PORT=$port PW_OUT=$SPIKE_OUT/$SPIKE_LABEL-pw.json timeout 120 "${PW_NODE:-node}" "$here/pw.cjs" >"$SPIKE_OUT/$SPIKE_LABEL-pw.log" 2>&1
+    touch "$SPIKE_OUT/$SPIKE_LABEL.pw-done"
+fi
+wait $pid

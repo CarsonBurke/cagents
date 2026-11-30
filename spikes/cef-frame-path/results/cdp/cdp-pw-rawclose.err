@@ -1,0 +1,11 @@
+
+DevTools listening on ws://127.0.0.1:9333/devtools/browser/10039762-f784-439a-aa78-d35eb88e647e
+[1192602:1192666:1129/231724.134703:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.Get: object_path= /org/freedesktop/portal/desktop: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.GlobalShortcuts”
+[1192602:1192666:1129/231724.134998:ERROR:dbus/object_proxy.cc:572] Failed to call method: org.freedesktop.DBus.Properties.Get: object_path= /org/freedesktop/portal/desktop: org.freedesktop.DBus.Error.InvalidArgs: No such interface “org.freedesktop.portal.Settings”
+[cdp] 2 panes loaded=true after 558 ms
+[cdp] attached and probed
+[1192718:1192718:1129/231724.653012:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+[cdp] drive phase ended after 7.3 s
+[cdp] measurement done; closing 2 browsers
+[cdp] closed 2; shutting down
+/var/tmp/cagents-5557-spike/proto/target/release/cdp-pw: line 25: 1192602 Trace/breakpoint trap   (core dumped) "$here/cdp" "$@"

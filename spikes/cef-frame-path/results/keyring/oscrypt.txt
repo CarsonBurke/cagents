@@ -1,0 +1,22 @@
+# OSCrypt init-status histograms from each run's CEF log (--log-severity=verbose)
+basic-get: OSCrypt.FreedesktopSecretKeyProvider.InitStatus recorded 1 samples, mean = 11.0;
+basic-set: OSCrypt.FreedesktopSecretKeyProvider.InitStatus recorded 1 samples, mean = 11.0;
+lsactivatable-get: 
+lsactivatable-set: 
+lsempty-get: OSCrypt.FreedesktopSecretKeyProvider.InitStatus recorded 1 samples, mean = 6.0;OSCrypt.SecretPortalKeyProvider.InitStatus recorded 1 samples, mean = 1.0;
+lsempty-set: OSCrypt.FreedesktopSecretKeyProvider.InitStatus recorded 1 samples, mean = 6.0;OSCrypt.SecretPortalKeyProvider.InitStatus recorded 1 samples, mean = 1.0;
+lsnone-get: OSCrypt.FreedesktopSecretKeyProvider.InitStatus recorded 1 samples, mean = 6.0;OSCrypt.SecretPortalKeyProvider.InitStatus recorded 1 samples, mean = 1.0;
+lsnone-set: OSCrypt.FreedesktopSecretKeyProvider.InitStatus recorded 1 samples, mean = 6.0;OSCrypt.SecretPortalKeyProvider.InitStatus recorded 1 samples, mean = 1.0;
+lsunlocked-get: OSCrypt.FreedesktopSecretKeyProvider.InitStatus recorded 1 samples, mean = 0.0;OSCrypt.SecretPortalKeyProvider.InitStatus recorded 1 samples, mean = 1.0;
+lsunlocked-set: OSCrypt.FreedesktopSecretKeyProvider.InitStatus recorded 1 samples, mean = 0.0;OSCrypt.SecretPortalKeyProvider.InitStatus recorded 1 samples, mean = 1.0;
+
+# encrypted_value prefix of the spike cookie in Default/Cookies after the get run
+basic [('spike', 'v10')]
+lsnone [('spike', 'v10')]
+lsempty [('spike', 'v10')]
+lsactivatable: no Cookies file (nothing was ever written)
+lsunlocked [('spike', 'v11')]
+
+# keyring files
+lsactivatable: 
+lsunlocked: login.keyring user.keystore 
