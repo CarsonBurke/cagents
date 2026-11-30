@@ -766,3 +766,107 @@ mod tests {
         assert!(!focuses(iced::Task::<()>::none(), &opener));
     }
 }
+
+/// Focus `control` and scroll the scrollable `list` it sits in by the least
+/// that shows it whole, as the arrow keys walking a popover's list do:
+/// focusing alone would leave the keyboard on a row scrolled out of sight.
+pub fn focus_and_reveal<T: Send + 'static>(control: widget::Id, list: widget::Id) -> iced::Task<T> {
+    use iced::advanced::widget::{Operation, operation};
+    use iced::{Rectangle, Vector};
+    struct Focus {
+        control: widget::Id,
+        list: widget::Id,
+        bounds: Option<Rectangle>,
+    }
+    impl<T: 'static> Operation<T> for Focus {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if id == Some(&self.control) {
+                state.focus();
+                self.bounds = Some(bounds);
+            } else {
+                state.unfocus();
+            }
+        }
+        fn finish(&self) -> operation::Outcome<T> {
+            self.bounds.map_or(operation::Outcome::None, |bounds| {
+                operation::Outcome::Chain(Box::new(Reveal {
+                    list: self.list.clone(),
+                    bounds,
+                }))
+            })
+        }
+    }
+    struct Reveal {
+        list: widget::Id,
+        bounds: Rectangle,
+    }
+    impl<T> Operation<T> for Reveal {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            visit(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: Rectangle,
+            content: Rectangle,
+            translation: Vector,
+            state: &mut dyn operation::Scrollable,
+        ) {
+            if id != Some(&self.list) {
+                return;
+            }
+            let delta = reveal_delta(
+                self.bounds.y - translation.y - bounds.y,
+                self.bounds.height,
+                bounds.height,
+            );
+            if delta.abs() > 0.01 {
+                state.scroll_by(
+                    operation::scrollable::AbsoluteOffset { x: 0.0, y: delta },
+                    bounds,
+                    content,
+                );
+            }
+        }
+    }
+    iced::advanced::widget::operate(Focus {
+        control,
+        list,
+        bounds: None,
+    })
+}
+
+/// How far to scroll a viewport `viewport` tall to show a row `height` tall
+/// whose top is `top` below the viewport's: none while it shows whole, and
+/// otherwise just enough, clear of the fade at the edge it passed.
+fn reveal_delta(top: f32, height: f32, viewport: f32) -> f32 {
+    let margin = crate::interaction::OVERFLOW_FADE.min(((viewport - height) / 2.0).max(0.0));
+    if top - margin < 0.0 {
+        top - margin
+    } else if top + height + margin > viewport {
+        top + height + margin - viewport
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::reveal_delta;
+
+    #[test]
+    fn a_row_in_view_stays_and_one_beyond_an_edge_scrolls_just_into_view() {
+        let margin = crate::interaction::OVERFLOW_FADE.min(100.0);
+        assert_eq!(reveal_delta(50.0, 30.0, 300.0), 0.0);
+        assert_eq!(reveal_delta(290.0, 30.0, 300.0), 20.0 + margin);
+        assert_eq!(reveal_delta(-40.0, 30.0, 300.0), -40.0 - margin);
+    }
+}

@@ -6230,70 +6230,129 @@ impl Runtime {
         };
         let anchor = crate::interaction::tooltip_above(anchor, usage(tip));
         let choices = open.then(|| {
-            widget::column::with_children(
-                accounts
-                    .choices
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, choice)| {
-                        let mut row: Vec<Element<'a, Message>> = Vec::new();
-                        match choice.usage_fraction {
-                            Some(fraction) => row.push(crate::ui_controls::budget_radial_toned(
-                                fraction,
-                                choice.tone.ring_tone(),
-                            )),
-                            None => row.push(
-                                iced::widget::Space::new()
-                                    .width(design::RADIAL_GAUGE_SIZE)
-                                    .into(),
-                            ),
-                        }
-                        let mut text: Vec<Element<'a, Message>> =
-                            vec![crate::ui_controls::fade_text(choice.label).into()];
-                        if !choice.detail.is_empty() {
-                            text.push(
-                                design::caption(choice.detail)
-                                    .class(choice.tone.text_class())
-                                    .into(),
-                            );
-                        }
-                        row.push(
-                            widget::column::with_children(text)
-                                .spacing(1)
-                                .width(Length::Fill)
+            // Past a handful, the accounts are quicker named than found: a
+            // search leads the list, takes the keyboard as it opens, and
+            // narrows the list as it is typed into.
+            let query = self.account_query.as_deref();
+            let found = super::matching_accounts(accounts.choices, query.unwrap_or_default());
+            // Only a search has a best match, which Enter takes; Enter in an
+            // empty one would choose whichever account is listed first.
+            let top = query
+                .filter(|query| !query.trim().is_empty())
+                .and(found.first())
+                .map(|(_, choice)| action(Action::ChooseAccount(target, choice.id.clone())));
+            let mut rows: Vec<Element<'a, Message>> = Vec::with_capacity(found.len() + 3);
+            if let Some(query) = query {
+                rows.push(
+                    crate::ui_controls::field::search("Search accounts", query)
+                        .id(card_control_id(target.card, super::ACCOUNT_SEARCH_CONTROL))
+                        .width(Length::Fill)
+                        .on_input(move |query| action(Action::AccountQuery(target, query)))
+                        .on_submit_maybe(top.clone().map(|choice| move |_: String| choice.clone()))
+                        .into(),
+                );
+                if found.is_empty() {
+                    rows.push(
+                        widget::container(
+                            design::caption("No account matches that.")
+                                .class(cosmic::theme::Text::Custom(design::muted_text)),
+                        )
+                        .padding([step::GAP_XS, step::GAP_S])
+                        .into(),
+                    );
+                }
+            }
+            let submits = top.is_some();
+            let listed = found
+                .into_iter()
+                .enumerate()
+                .map(|(rank, (index, choice))| {
+                    let mut row: Vec<Element<'a, Message>> = Vec::new();
+                    match choice.usage_fraction {
+                        Some(fraction) => row.push(crate::ui_controls::budget_radial_toned(
+                            fraction,
+                            choice.tone.ring_tone(),
+                        )),
+                        None => row.push(
+                            iced::widget::Space::new()
+                                .width(design::RADIAL_GAUGE_SIZE)
+                                .into(),
+                        ),
+                    }
+                    let mut text: Vec<Element<'a, Message>> =
+                        vec![crate::ui_controls::fade_text(choice.label).into()];
+                    if !choice.detail.is_empty() {
+                        text.push(
+                            design::caption(choice.detail)
+                                .class(choice.tone.text_class())
                                 .into(),
                         );
-                        widget::button::custom(
-                            widget::row::with_children(row)
-                                .spacing(step::GAP_S)
-                                .align_y(Alignment::Center),
-                        )
-                        .name(choice.label)
-                        .id(card_control_id(
-                            target.card,
-                            &format!("chat-account-choice-{index}"),
-                        ))
-                        .selected(choice.selected)
-                        .class(crate::ui_controls::control_style(choice.selected, None))
-                        .padding([step::GAP_XS, step::GAP_S])
-                        .width(Length::Fill)
-                        .on_press(action(Action::ChooseAccount(target, choice.id.clone())))
-                        .into()
-                    })
-                    .chain(std::iter::once(
-                        widget::button::custom(design::caption("Manage accounts…"))
-                            .id(card_control_id(target.card, "chat-manage-accounts"))
-                            .class(crate::ui_controls::control_style(false, None))
-                            .padding([step::GAP_XS, step::GAP_S])
+                    }
+                    row.push(
+                        widget::column::with_children(text)
+                            .spacing(1)
                             .width(Length::Fill)
-                            .on_press(Message::AccountUi(crate::app::account_ui::Action::OpenPane))
                             .into(),
+                    );
+                    // The row Enter takes shows its key, as the search's answer.
+                    if submits && rank == 0 {
+                        row.push(crate::interaction::key_caps(
+                            &crate::interaction::KeyChord::new("Enter"),
+                        ));
+                    }
+                    widget::button::custom(
+                        widget::row::with_children(row)
+                            .spacing(step::GAP_S)
+                            .align_y(Alignment::Center),
+                    )
+                    .name(choice.label)
+                    .id(card_control_id(
+                        target.card,
+                        &format!("chat-account-choice-{index}"),
                     ))
-                    .collect::<Vec<_>>(),
-            )
-            .spacing(space::XXS)
-            .width(design::MODEL_POPUP_WIDTH)
-            .into()
+                    .selected(choice.selected)
+                    .class(crate::ui_controls::control_style(choice.selected, None))
+                    .padding([step::GAP_XS, step::GAP_S])
+                    .width(Length::Fill)
+                    .on_press(action(Action::ChooseAccount(target, choice.id.clone())))
+                    .into()
+                });
+            if query.is_some() {
+                // Beside a search, the list can be long enough to scroll; the
+                // field above it and Manage below stay in place.
+                rows.push(
+                    widget::container(crate::interaction::overflow_fade_y(
+                        widget::scrollable(
+                            widget::column::with_children(listed.collect::<Vec<_>>())
+                                .spacing(space::XXS)
+                                .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                        )
+                        .id(card_control_id(target.card, super::ACCOUNT_LIST))
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            design::scrollbar(),
+                        ))
+                        .height(Length::Shrink),
+                        design::component_base,
+                    ))
+                    .max_height(design::MODEL_POPUP_CEILING)
+                    .into(),
+                );
+            } else {
+                rows.extend(listed);
+            }
+            rows.push(
+                widget::button::custom(design::caption("Manage accounts…"))
+                    .id(card_control_id(target.card, "chat-manage-accounts"))
+                    .class(crate::ui_controls::control_style(false, None))
+                    .padding([step::GAP_XS, step::GAP_S])
+                    .width(Length::Fill)
+                    .on_press(Message::AccountUi(crate::app::account_ui::Action::OpenPane))
+                    .into(),
+            );
+            widget::column::with_children(rows)
+                .spacing(space::XXS)
+                .width(design::MODEL_POPUP_WIDTH)
+                .into()
         });
         crate::ui_controls::popover(
             anchor,
