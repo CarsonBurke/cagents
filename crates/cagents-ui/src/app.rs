@@ -5574,6 +5574,8 @@ pub enum Message {
     #[cfg(feature = "integrated-browser")]
     BrowserEvent {
         card: CardId,
+        /// The profile of the runtime that reported it.
+        profile: Option<crate::browser::Profile>,
         event: BrowserEvent,
     },
     #[cfg(feature = "integrated-browser")]
@@ -10448,6 +10450,10 @@ impl Cagents {
         {
             return CaptionSource::Directory(Cow::Borrowed(directory));
         }
+        #[cfg(feature = "integrated-browser")]
+        if let Some(session) = self.browser_stand_in(card.id) {
+            return CaptionSource::Location(Cow::Borrowed(&session.current_url));
+        }
         match &card.kind {
             CardKind::Terminal(session) if self.relaunched_terminals.contains(&session.id) => {
                 CaptionSource::Relaunched(Cow::Borrowed(&session.launch.working_directory))
@@ -11003,7 +11009,7 @@ impl Cagents {
                         return Task::none();
                     }
                 };
-                let (session, draft) = self.browser_start(card, &session);
+                let (session, draft) = self.browser_start(card, &session, profile.as_ref());
                 match spawn_browser(
                     &session,
                     profile,
@@ -11013,6 +11019,7 @@ impl Cagents {
                     draft.as_ref(),
                 ) {
                     Ok(runtime) => {
+                        self.browser_started(card);
                         self.cards
                             .insert(card, CardRuntime::Browser(Box::new(runtime)));
                     }
@@ -12443,7 +12450,7 @@ impl Cagents {
                                 continue;
                             }
                         };
-                        let (session, draft) = self.browser_start(card, &session);
+                        let (session, draft) = self.browser_start(card, &session, profile.as_ref());
                         match spawn_browser(
                             &session,
                             profile,
@@ -12456,6 +12463,7 @@ impl Cagents {
                             draft.as_ref(),
                         ) {
                             Ok(runtime) => {
+                                self.browser_started(card);
                                 self.cards
                                     .insert(card, CardRuntime::Browser(Box::new(runtime)));
                                 deferred_browser_started = true;
@@ -12888,7 +12896,9 @@ impl Cagents {
                     durable_changed = true;
                 }
             }
-            BrowserEvent::TitleChanged(Some(title)) => {
+            // A pane standing in shows the person's page under a saved
+            // card that may be an agent's, so its title isn't saved.
+            BrowserEvent::TitleChanged(Some(title)) if self.browser_stand_in(id).is_none() => {
                 durable_changed |= self.apply_reported_title(id, title);
             }
             BrowserEvent::InputMethod(ime) => {
@@ -13033,7 +13043,7 @@ impl Cagents {
                     browser.load_state = (!state.eq_ignore_ascii_case("complete")).then_some(state);
                 }
             }
-            BrowserEvent::FocusChanged(_) | BrowserEvent::TitleChanged(None) => {}
+            BrowserEvent::FocusChanged(_) | BrowserEvent::TitleChanged(_) => {}
         }
         if durable_changed {
             self.persist();
@@ -13093,6 +13103,9 @@ impl Cagents {
             _ => None,
         };
         let browser_session = card.and_then(|card| match &card.kind {
+            #[cfg(feature = "integrated-browser")]
+            CardKind::Browser(session) => Some(self.browser_stand_in(id).unwrap_or(session)),
+            #[cfg(not(feature = "integrated-browser"))]
             CardKind::Browser(session) => Some(session),
             _ => None,
         });
@@ -18071,8 +18084,12 @@ impl Application for Cagents {
                     browser
                         .handle
                         .subscription()
-                        .with(card)
-                        .map(|(card, event)| Message::BrowserEvent { card, event }),
+                        .with((card, browser.profile.clone()))
+                        .map(|((card, profile), event)| Message::BrowserEvent {
+                            card,
+                            profile,
+                            event,
+                        }),
                 );
             }
         }
@@ -20745,7 +20762,16 @@ impl Cagents {
                 }
             }
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserEvent { card, event } => self.handle_browser_event(card, event),
+            Message::BrowserEvent {
+                card,
+                profile,
+                event,
+            } => {
+                if self.browser_event_is_stale(card, profile.as_ref(), &event) {
+                    return Task::none();
+                }
+                self.handle_browser_event(card, event)
+            }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserImport(action) => self.update_browser_import(action),
             Message::BrowserAgent(action) => self.update_browser_agent(action),

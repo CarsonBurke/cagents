@@ -611,21 +611,66 @@ impl Cagents {
     }
 
     /// What browser pane `card`, whose saved session is `saved`, starts
-    /// with now: the session it runs, and the address its address bar
-    /// offers, once, if it opens blank in place of a page.
+    /// with now in `profile`: the session it runs, and the address its
+    /// address bar offers if it opens blank in place of a page. Only the
+    /// person's profile runs a stand-in's session.
     #[cfg(feature = "integrated-browser")]
     pub(super) fn browser_start(
-        &mut self,
+        &self,
         card: CardId,
         saved: &crate::model::BrowserSession,
+        profile: Option<&crate::browser::Profile>,
     ) -> (crate::model::BrowserSession, Option<Url>) {
-        let session = self
-            .browser_agents
-            .standing_in
-            .get(&card)
-            .unwrap_or(saved)
-            .clone();
-        (session, self.browser_agents.unloaded.remove(&card))
+        if profile.is_some() {
+            return (saved.clone(), None);
+        }
+        let session = self.browser_stand_in(card).unwrap_or(saved).clone();
+        (session, self.browser_agents.unloaded.get(&card).cloned())
+    }
+
+    /// Browser pane `card` started: its address bar has offered its draft.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn browser_started(&mut self, card: CardId) {
+        self.browser_agents.unloaded.remove(&card);
+    }
+
+    /// The session browser pane `card` runs in place of its saved one while
+    /// it stands in: see [`State::standing_in`].
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn browser_stand_in(&self, card: CardId) -> Option<&crate::model::BrowserSession> {
+        self.browser_agents.standing_in.get(&card)
+    }
+
+    /// Whether `event`, from browser pane `card`'s runtime in `profile`,
+    /// comes from a runtime the pane no longer runs, in a profile other than
+    /// its owner's now: one closed as an agent's page found running in the
+    /// person's profile, whose last reports may still be on their way. What
+    /// it reports of its page isn't the pane's to save.
+    #[cfg(feature = "integrated-browser")]
+    pub(super) fn browser_event_is_stale(
+        &self,
+        card: CardId,
+        profile: Option<&crate::browser::Profile>,
+        event: &crate::browser::BrowserEvent,
+    ) -> bool {
+        use crate::browser::BrowserEvent;
+        if !matches!(
+            event,
+            BrowserEvent::UrlChanged(_)
+                | BrowserEvent::HistoryChanged { .. }
+                | BrowserEvent::TitleChanged(_)
+        ) {
+            return false;
+        }
+        let Some(CardKind::Browser(session)) = self.card_state(card).map(|state| &state.kind)
+        else {
+            return true;
+        };
+        let owners = match self.browser_pane_owner(card, session.id) {
+            Owner::Unknown if self.browser_agents.standing_in.contains_key(&card) => Owner::Person,
+            owner => owner,
+        };
+        launch(owners, crate::browser::separates_profiles()) != Launch::Open(profile.cloned())
     }
 
     /// The session browser pane `card` runs in this window, which its page's
@@ -743,16 +788,20 @@ impl Cagents {
     fn settle_stand_ins(&mut self) {
         let cards: Vec<CardId> = self.browser_agents.standing_in.keys().copied().collect();
         for card in cards {
-            let owner = match self.card_state(card).map(|state| &state.kind) {
-                Some(CardKind::Browser(session)) => self.browser_pane_owner(card, session.id),
-                _ => Owner::Person,
+            // A closed pane's stand-in goes with it: reopened, it is a copy.
+            let owner = match self.card_state(card) {
+                Some(state) if state.existence.is_open() => match &state.kind {
+                    CardKind::Browser(session) => Some(self.browser_pane_owner(card, session.id)),
+                    _ => None,
+                },
+                _ => None,
             };
-            if owner == Owner::Unknown {
+            if owner == Some(Owner::Unknown) {
                 continue;
             }
             let live = self.browser_agents.standing_in.remove(&card);
             self.browser_agents.unloaded.remove(&card);
-            if owner == Owner::Person
+            if owner == Some(Owner::Person)
                 && let Some(live) = live
                 && let Some(CardKind::Browser(session)) =
                     self.card_state_mut(card).map(|state| &mut state.kind)

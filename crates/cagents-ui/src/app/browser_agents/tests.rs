@@ -516,7 +516,7 @@ fn a_copy_of_an_agents_page_is_the_persons_and_opens_blank() {
         let card = CardId::new();
         copy.id = BrowserId::new();
         app.copy_browser_session(card, from_card, from.id, &mut copy);
-        let (_, draft) = app.browser_start(card, &copy);
+        let (_, draft) = app.browser_start(card, &copy, None);
         (copy, draft)
     };
 
@@ -600,14 +600,30 @@ fn a_pane_opened_blank_keeps_where_the_person_went_once_it_is_known_to_be_theirs
         unreachable!()
     };
     let (saved, browser) = (saved.clone(), saved.id);
-    let (started, draft) = app.browser_start(card, &saved);
+    let (started, draft) = app.browser_start(card, &saved, None);
     assert_eq!(
         started.current_url.as_str(),
         crate::browser_agent::BLANK_PAGE
     );
     assert_eq!(draft, Some(saved.current_url.clone()));
-    // The draft is offered once, not at every start.
-    assert_eq!(app.browser_start(card, &saved).1, None);
+    // Only the person's profile runs the stand-in.
+    let elsewhere = profile(lineage()).unwrap();
+    let (agents, draft) = app.browser_start(card, &saved, Some(&elsewhere));
+    assert_eq!(
+        (agents.current_url, draft),
+        (saved.current_url.clone(), None)
+    );
+    // The draft is offered until a start succeeds, not at every start.
+    assert!(app.browser_start(card, &saved, None).1.is_some());
+    app.browser_started(card);
+    assert_eq!(app.browser_start(card, &saved, None).1, None);
+
+    // Its page's title is the person's page's, which the card doesn't save.
+    drop(app.handle_browser_event(
+        card,
+        crate::browser::BrowserEvent::TitleChanged(Some("Inbox (3)".into())),
+    ));
+    assert_ne!(app.card_state(card).unwrap().title, "Inbox (3)");
 
     let inbox = Url::parse("https://person.example/inbox").unwrap();
     app.browser_session_mut(card).unwrap().current_url = inbox.clone();
@@ -623,7 +639,31 @@ fn a_pane_opened_blank_keeps_where_the_person_went_once_it_is_known_to_be_theirs
     };
     let now = now.clone();
     assert_eq!(now.current_url, inbox);
-    assert_eq!(app.browser_start(card, &now).0.current_url, inbox);
+    assert_eq!(app.browser_start(card, &now, None).0.current_url, inbox);
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn a_page_reported_from_another_profile_than_its_owners_is_not_saved() {
+    use crate::browser::BrowserEvent;
+    crate::browser::assume_profiles_separate(Some(true));
+    let (mut app, card, _) = app_with_agent_page(BrowserControl::Agent);
+    drop(app.settle_browser_agents());
+    let agents = app.workspace_model.browser_agents[0].lineage;
+    let url = BrowserEvent::UrlChanged(Url::parse("https://person.example/").unwrap());
+    // Its last reports from the person's profile, where it ran before the
+    // window knew it was the agent's.
+    assert!(app.browser_event_is_stale(card, None, &url));
+    assert!(!app.browser_event_is_stale(card, profile(agents).as_ref(), &url));
+    let other = profile(lineage());
+    assert!(app.browser_event_is_stale(card, other.as_ref(), &url));
+    // What doesn't report the page is never stale.
+    assert!(!app.browser_event_is_stale(
+        card,
+        None,
+        &BrowserEvent::LifecycleChanged(crate::browser::BrowserLifecycle::Visible)
+    ));
+    crate::browser::assume_profiles_separate(None);
 }
 
 /// Has the person open browser pane `card`, waiting for the daemon, blank.
