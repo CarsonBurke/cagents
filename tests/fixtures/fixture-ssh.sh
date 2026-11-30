@@ -36,7 +36,7 @@ if [ -z "$host_ok" ] || [ ! -d "$device" ]; then
 fi
 # An `unreachable` file beside the device's home drops it off the network
 # from the next connection on, as a sleeping or disconnected computer would.
-if [ -e "$device/unreachable" ]; then
+if [ -e "$device/unreachable" ] || [ -e "$device/drop" ]; then
     echo "ssh: connect to host $host port 22: Connection refused" >&2
     exit 255
 fi
@@ -93,7 +93,7 @@ chmod 700 "$runtime"
 
 # A slow link: `link-bytes-per-second` beside the device's home paces what
 # this computer sends it, so a transfer's progress can be seen.
-rate=
+rate=0
 if [ -f "$device/link-bytes-per-second" ]; then
     rate=$(cat "$device/link-bytes-per-second")
     case $rate in
@@ -101,36 +101,98 @@ if [ -f "$device/link-bytes-per-second" ]; then
     esac
 fi
 
-login() {
-    exec env -i \
-        HOME="$home" \
-        USER="${USER:-fixture}" LOGNAME="${LOGNAME:-fixture}" \
-        SHELL=/bin/sh \
-        LANG="${LANG:-C.UTF-8}" \
-        PATH="$products:$fixture/bin:/usr/local/bin:/usr/bin:/bin" \
-        XDG_DATA_HOME="$data" \
-        XDG_CONFIG_HOME="$config" \
-        XDG_CACHE_HOME="$cache" \
-        XDG_STATE_HOME="$state" \
-        XDG_RUNTIME_DIR="$runtime" \
-        CLAUDE_CONFIG_DIR="$claude" \
-        CODEX_HOME="$codex" \
-        CAGENTS_FIXTURE_DEVICE_OF="$fixture" \
-        "$@"
-}
+# The link between the two, as this ssh carries it. Beside the device's home,
+# `freeze` stops it carrying anything either way while the file exists, as a
+# link that silently drops packets would; `drop` ends it at once, as a cut
+# link does once SSH notices. Both apply to connections already open, so a
+# session the window keeps open can be lost; `drop` also refuses new ones.
+# The relay ends when this computer closes the stream, as ssh's would.
+exec env CAGENTS_FIXTURE_DEVICE_OF="$fixture" /usr/bin/python3 -I -c '
+import os, select, signal, subprocess, sys, time
 
-if [ -z "$rate" ]; then
-    login /bin/sh -c "$*"
-fi
-# The pacer ends when this computer closes the stream, as ssh's would.
-CAGENTS_FIXTURE_DEVICE_OF=$fixture /usr/bin/python3 -I -c '
-import os, sys, time
-rate = int(sys.argv[1])
-step = max(1, min(rate // 10, 65536))
-try:
-    while chunk := os.read(0, step):
-        os.write(1, chunk)
-        time.sleep(len(chunk) / rate)
-except BrokenPipeError:
-    pass
-' "$rate" | login /bin/sh -c "$*"
+device, host, rate = sys.argv[1], sys.argv[2], int(sys.argv[3])
+child = subprocess.Popen(sys.argv[4:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+to_device, from_device = child.stdin.fileno(), child.stdout.fileno()
+for fd in (0, 1, to_device, from_device):
+    os.set_blocking(fd, False)
+# What each side has sent and the other has yet to take.
+outbound, inbound = bytearray(), bytearray()
+reading, answering = True, True
+LIMIT = 256 * 1024
+started, paced = time.monotonic(), 0
+
+def knob(name):
+    return os.path.exists(os.path.join(device, name))
+
+def lost():
+    child.send_signal(signal.SIGHUP)
+    sys.stderr.write(f"Connection to {host} closed by remote host.\n")
+    sys.stderr.flush()
+    os._exit(255)
+
+while True:
+    if knob("drop"):
+        lost()
+    frozen = knob("freeze")
+    allowance = len(outbound)
+    if rate:
+        allowance = min(allowance, int((time.monotonic() - started) * rate) - paced)
+    wanted = []
+    if not frozen:
+        if reading and len(outbound) < LIMIT:
+            wanted.append((0, select.POLLIN))
+        if allowance > 0:
+            wanted.append((to_device, select.POLLOUT))
+        if answering and len(inbound) < LIMIT:
+            wanted.append((from_device, select.POLLIN))
+        if inbound:
+            wanted.append((1, select.POLLOUT))
+    poller = select.poll()
+    for fd, events in wanted:
+        poller.register(fd, events)
+    for fd, events in poller.poll(200 if frozen or not rate or allowance > 0 or not outbound else 20):
+        try:
+            if fd == 0:
+                chunk = os.read(0, 65536)
+                outbound += chunk
+                reading = bool(chunk)
+            elif fd == to_device:
+                sent = os.write(to_device, outbound[:max(allowance, 0)])
+                del outbound[:sent]
+                paced += sent
+            elif fd == from_device:
+                chunk = os.read(from_device, 65536)
+                inbound += chunk
+                answering = bool(chunk)
+            elif fd == 1:
+                del inbound[:os.write(1, inbound)]
+        except BlockingIOError:
+            pass
+        except (BrokenPipeError, ConnectionResetError):
+            if fd in (1, 0):
+                # This computer went away: so does the session.
+                child.send_signal(signal.SIGHUP)
+                child.wait()
+                os._exit(255)
+            reading, outbound = False, bytearray()
+    if not reading and not outbound and not child.stdin.closed:
+        child.stdin.close()
+    if not answering and not inbound:
+        break
+code = child.wait()
+os._exit(code if code >= 0 else 255)
+' "$device" "$host" "$rate" env -i \
+    HOME="$home" \
+    USER="${USER:-fixture}" LOGNAME="${LOGNAME:-fixture}" \
+    SHELL=/bin/sh \
+    LANG="${LANG:-C.UTF-8}" \
+    PATH="$products:$fixture/bin:/usr/local/bin:/usr/bin:/bin" \
+    XDG_DATA_HOME="$data" \
+    XDG_CONFIG_HOME="$config" \
+    XDG_CACHE_HOME="$cache" \
+    XDG_STATE_HOME="$state" \
+    XDG_RUNTIME_DIR="$runtime" \
+    CLAUDE_CONFIG_DIR="$claude" \
+    CODEX_HOME="$codex" \
+    CAGENTS_FIXTURE_DEVICE_OF="$fixture" \
+    /bin/sh -c "$*"

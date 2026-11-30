@@ -354,8 +354,9 @@ from an empty environment, with the device's own `home/`, XDG directories and
 a private runtime directory under the session's, and with the matched
 `cagents` of the window that ran it first on `PATH`. A device window therefore
 starts and reaches a second daemon, with its own state and image store, over
-the same `cagents daemon bridge` a real device uses. Multiplexing options are
-accepted and every stream runs on its own.
+the same `cagents daemon bridge` a real device uses. OpenSSH multiplexing
+options are accepted and every SSH stream runs on its own; a window carries
+its daemon connections over one such stream, as it does with a real device.
 
 Save a profile whose host is `fixture-device` and whose command is the default
 `cagents`, through **Connect to a device…** or in the fixture's
@@ -374,6 +375,11 @@ over a 3 MiB image. Remove the file for full speed.
 To lose the device, create `devices/fixture-device/unreachable`: from the next
 connection on, `ssh` refuses it as it would a computer gone off the network,
 while connections already open keep working. Remove the file to bring it back.
+A window keeps its connection to the device open, so to lose a device the
+window is using, also create `drop`: it ends every open connection at once, as
+a cut link does once SSH notices, and refuses new ones while it exists.
+`freeze` instead stops open connections carrying anything either way until it
+is removed, as a link that silently drops packets would.
 
 Processes the device starts carry `CAGENTS_FIXTURE_DEVICE_OF`, so `stop`
 reaps its daemon with the session's.

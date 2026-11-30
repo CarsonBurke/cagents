@@ -389,6 +389,10 @@ pub enum DaemonCommand {
         /// the forced command of a one-time pairing key (docs/mobile-api.md).
         #[arg(long, value_name = "DIRECTORY")]
         pair: Option<PathBuf>,
+        /// Carry every daemon connection of the computer that started this
+        /// over this one session, in cagents' own frames.
+        #[arg(long, conflicts_with_all = ["mobile", "pair"])]
+        multiplex: bool,
     },
     /// Start the daemon if it is not already running.
     Start,

@@ -742,7 +742,7 @@ set -eu
 last=''
 for arg do last=$arg; done
 case "$last" in
-    *' --no-start daemon bridge')
+    *' --no-start daemon bridge'*)
         printf "%s\n" "error: unexpected argument '--no-start' found" "Usage: cagents [COMMAND]" >&2
         exit 2 ;;
     *) exit 99 ;;
@@ -770,6 +770,56 @@ esac
         "{reply}"
     );
     assert!(!fixture.root.path().join("spawned").exists());
+}
+
+/// A device whose cagents predates multiplexing answers through a stream per
+/// connection, as it did before.
+#[test]
+fn a_device_cli_without_multiplexing_still_answers() {
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    configure_remote_fixture(&fixture, false);
+    fs::write(
+        fixture.root.path().join("bin/ssh"),
+        r#"#!/bin/sh
+set -eu
+last=''
+for arg do last=$arg; done
+printf '%s\n' "$last" >> "$HOME/../ssh-calls"
+case "$last" in
+    *' daemon bridge --multiplex')
+        printf "%s\n" "error: unexpected argument '--multiplex' found" "Usage: cagents daemon bridge [OPTIONS]" >&2
+        exit 2 ;;
+esac
+exec /bin/sh -c "$last"
+"#,
+    )
+    .unwrap();
+    let path = format!(
+        "{}:/usr/bin:/bin",
+        fixture.root.path().join("bin").display()
+    );
+    let output = fixture.run(
+        fixture
+            .command(&["--device", "fixture", "daemon", "status", "--no-start"])
+            .env("PATH", path),
+    );
+    assert!(output.success, "{output:?}");
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["data"]["running"], false, "{value}");
+    let calls = fs::read_to_string(fixture.root.path().join("ssh-calls")).unwrap();
+    assert!(
+        calls
+            .lines()
+            .any(|line| line.ends_with(" daemon bridge --multiplex")),
+        "{calls}"
+    );
+    assert!(
+        calls.lines().any(|line| line.ends_with(" daemon bridge")),
+        "{calls}"
+    );
 }
 
 #[test]
