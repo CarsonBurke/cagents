@@ -1430,12 +1430,12 @@ fn global_shortcuts_match_configured_chords_and_repeat_presses() {
     for repeat in [false, true] {
         assert_eq!(
             global_shortcut(
-                &key_press("A", Code::KeyA, keyboard::Modifiers::ALT, repeat),
+                &key_press("B", Code::KeyB, keyboard::Modifiers::ALT, repeat),
                 &shortcuts,
                 FocusedPane::Other,
             ),
             None,
-            "Alt+A must be forwarded on initial and repeated key presses"
+            "an unbound Alt+B, a shell's backward-word, must be forwarded on initial and repeated key presses"
         );
     }
 
@@ -3588,7 +3588,14 @@ fn every_shortcut_descriptor_has_a_unique_configurable_binding() {
     for descriptor in GLOBAL_SHORTCUT_DESCRIPTORS {
         assert!(!descriptor.label.is_empty());
         let keys = shortcut_keys(descriptor.action, &shortcuts);
-        assert!(!keys.is_empty());
+        // Showing or hiding checkouts changes a lasting preference, so it
+        // is the one action left for the user to bind.
+        assert_eq!(
+            keys.is_empty(),
+            descriptor.action == GlobalShortcut::ToggleCheckouts,
+            "{} is bound by default exactly when it should be",
+            descriptor.label
+        );
         for chord in keys {
             assert!(parse_shortcut(chord).is_ok());
             // Distinct across every action, not merely within one, or a

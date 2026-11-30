@@ -5691,6 +5691,10 @@ next_column = ["Alt+W", "Alt+Right"]
             let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
             document.insert("shortcut_defaults_revision".into(), 5.into());
             let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            // A revision-5 table predates the sidebar's actions.
+            for action in ["filter_attention", "open_project", "toggle_checkouts"] {
+                shortcuts.remove(action);
+            }
             shortcuts.insert("chat_model".into(), model.into());
             shortcuts.insert("chat_permissions".into(), permissions.into());
             shortcuts.insert("new_terminal".into(), vec![occupied].into());
