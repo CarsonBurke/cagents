@@ -1,5 +1,6 @@
-//! An agent's form for the reader to fill in: ACP's `elicitation/create` in
-//! `form` mode, which cagents offers with `clientCapabilities.elicitation`.
+//! An agent's form for the reader to fill in: an MCP elicitation in `form`
+//! mode, as ACP's `elicitation/create`, Claude's `elicitation` control
+//! request and Codex's `mcpServer/elicitation/request` carry it.
 //!
 //! The form is MCP's restricted schema: a flat object of text, number,
 //! yes/no, one-of and any-of fields. Antigravity 1.5.20 asks its
@@ -7,7 +8,7 @@
 //! titled `oneOf` (one answer) or an `array` of titled `anyOf` items (any
 //! that apply), beside an optional free-text `qN_other`. A client that does
 //! not offer forms gets the same questions as numbered prose in the chat
-//! instead, and the turn ends there, which is what the reader saw before.
+//! instead, and the turn ends there.
 //!
 //! A choice field's free-text companion is shown as that question's own
 //! typed answer, as the question cards of other providers take one, rather
@@ -139,8 +140,19 @@ pub(super) fn counts_questions(message: &str) -> bool {
         })
 }
 
+/// Whose form it is, which decides how its fields are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Dialect {
+    /// An ACP agent's, Antigravity's among them: a choice field's optional
+    /// `_other` companion is that question's typed answer.
+    Acp,
+    /// Any other MCP server's: each property is a question of its own,
+    /// whatever it is named.
+    Mcp,
+}
+
 /// Reads `schema` as a form, and the fields the reader is shown for it.
-pub(super) fn form(schema: &Value) -> Result<(Form, Vec<Field>), String> {
+pub(super) fn form(schema: &Value, dialect: Dialect) -> Result<(Form, Vec<Field>), String> {
     let object = schema.as_object().ok_or("the form is not an object")?;
     if schema["type"].as_str() != Some("object") {
         return Err("the form is not an object".into());
@@ -148,17 +160,26 @@ pub(super) fn form(schema: &Value) -> Result<(Form, Vec<Field>), String> {
     if let Some(key) = object.keys().find(|key| {
         !matches!(
             key.as_str(),
-            "type" | "properties" | "required" | "title" | "description" | "$schema"
+            "type"
+                | "properties"
+                | "required"
+                | "additionalProperties"
+                | "title"
+                | "description"
+                | "$schema"
         )
     }) {
         return Err(format!("the form says {key:?}, which cagents cannot check"));
     }
-    let properties = schema["properties"]
-        .as_object()
-        .ok_or("the form has no fields")?;
-    if properties.is_empty() {
-        return Err("the form has no fields".into());
-    }
+    // A form without fields only asks to go ahead, as an MCP tool call's
+    // approval may: it is accepted with empty content.
+    let empty = Map::new();
+    let properties = match &schema["properties"] {
+        Value::Null => &empty,
+        properties => properties
+            .as_object()
+            .ok_or("the form's fields are not an object")?,
+    };
     if properties.len() > MAX_FIELDS {
         return Err(format!(
             "the form has {} fields, more than cagents shows",
@@ -186,6 +207,7 @@ pub(super) fn form(schema: &Value) -> Result<(Form, Vec<Field>), String> {
     // A choice field's optional free-text companion is its typed answer.
     let write_ins: BTreeSet<&str> = parsed
         .iter()
+        .filter(|_| dialect == Dialect::Acp)
         .filter_map(|(id, property, (_, kind))| {
             let base = id.strip_suffix(WRITE_IN)?;
             let chooses = parsed.iter().any(|(other, _, (_, kind))| {
@@ -217,7 +239,13 @@ pub(super) fn form(schema: &Value) -> Result<(Form, Vec<Field>), String> {
         view.choices_only = !view.choices.is_empty() && write_in.is_none();
         fields.push(FormField {
             id: id.to_owned(),
-            label: view.description.clone(),
+            // Named in an error by its header, or by its question when that
+            // is all it has.
+            label: if view.label.is_empty() {
+                view.description.clone()
+            } else {
+                view.label.clone()
+            },
             kind,
             write_in,
         });
@@ -487,7 +515,12 @@ impl Form {
                 .collect();
             field.answer(&values, &mut content)?;
             if self.required.contains(&field.id) && !content.contains_key(&field.id) {
-                return Err(format!("Answer “{}” first.", field.label_or_id()));
+                // A list that may be empty is answered by choosing none of
+                // it; anything else must be answered.
+                if !matches!(field.kind, Kind::Many { min, .. } if min.unwrap_or(0) == 0) {
+                    return Err(format!("Answer “{}” first.", field.label_or_id()));
+                }
+                content.insert(field.id.clone(), json!([]));
             }
         }
         Ok(Value::Object(content))
@@ -775,7 +808,7 @@ mod tests {
 
     #[test]
     fn antigravity_questions_are_choices_with_their_own_typed_answer() {
-        let (_, fields) = form(&antigravity()).unwrap();
+        let (_, fields) = form(&antigravity(), Dialect::Acp).unwrap();
         assert_eq!(fields.len(), 2, "a write-in is not a question of its own");
         assert_eq!(fields[0].id, "q1");
         assert_eq!(fields[0].description, "Which color should the logo use?");
@@ -804,7 +837,7 @@ mod tests {
 
     #[test]
     fn choices_and_typed_answers_go_back_as_the_agent_named_them() {
-        let (form, fields) = form(&antigravity()).unwrap();
+        let (form, fields) = form(&antigravity(), Dialect::Acp).unwrap();
         let content = form
             .content(&[
                 answer("q1", &["(Recommended) green"]),
@@ -846,7 +879,7 @@ mod tests {
 
     #[test]
     fn answers_the_form_cannot_take_are_refused() {
-        let (form, _) = form(&antigravity()).unwrap();
+        let (form, _) = form(&antigravity(), Dialect::Acp).unwrap();
         for answers in [
             vec![answer("q1", &["red", "blue"])],
             vec![answer("q1", &["purple", "violet"])],
@@ -869,7 +902,7 @@ mod tests {
             "tone": {"type": "string", "enum": ["warm", "dry"], "enumNames": ["Warm", "Dry"],
                      "default": "dry"},
             "tone_other": {"type": "string", "minLength": 1}}});
-        let (form, fields) = form(&schema).unwrap();
+        let (form, fields) = form(&schema, Dialect::Acp).unwrap();
         let by_id = |id: &str| fields.iter().find(|field| field.id == id).unwrap();
         assert_eq!(
             (
@@ -935,13 +968,77 @@ mod tests {
             json!({"type": "object", "properties": {"x": {"type": "string", "enum": ["a"],
                    "oneOf": [{"const": "b"}]}}}),
             json!({"type": "object", "properties": {"x": {"type": "string"}}, "required": ["y"]}),
-            json!({"type": "object", "properties": {}}),
             json!({"type": "object", "properties": {"x": {"type": "string"}},
                    "additionalProperties": false, "allOf": []}),
             json!({"type": "array"}),
         ] {
-            assert!(form(&schema).is_err(), "{schema}");
+            assert!(form(&schema, Dialect::Acp).is_err(), "{schema}");
         }
+    }
+
+    #[test]
+    fn a_form_without_fields_only_asks_to_go_ahead() {
+        for schema in [
+            json!({"type": "object", "properties": {}}),
+            json!({"type": "object"}),
+        ] {
+            let (form, fields) = form(&schema, Dialect::Mcp).unwrap();
+            assert!(fields.is_empty(), "{schema}");
+            assert_eq!(form.content(&[]).unwrap(), json!({}));
+            assert!(form.content(&[answer("x", &["1"])]).is_err());
+        }
+    }
+
+    #[test]
+    fn only_an_acp_agent_s_other_property_is_a_typed_answer() {
+        let (form, fields) = form(&antigravity(), Dialect::Mcp).unwrap();
+        assert_eq!(
+            fields
+                .iter()
+                .map(|field| field.id.as_str())
+                .collect::<Vec<_>>(),
+            ["q1", "q1_other", "q2", "q2_other"]
+        );
+        assert!(fields[0].choices_only && fields[2].choices_only);
+        assert!(form.content(&[answer("q1", &["purple"])]).is_err());
+        assert_eq!(
+            form.content(&[answer("q1_other", &["purple"])]).unwrap(),
+            json!({"q1_other": "purple"})
+        );
+    }
+
+    #[test]
+    fn an_error_names_the_field_as_the_reader_sees_it() {
+        let schema = json!({"type": "object", "required": ["a", "b", "c"], "properties": {
+            "a": {"type": "string", "title": "Name", "description": "Who to greet"},
+            "b": {"type": "string", "title": "Where to?"},
+            "c": {"type": "string"}}});
+        let (form, _) = form(&schema, Dialect::Mcp).unwrap();
+        let fill = |a: &[&str], b: &[&str]| [answer("a", a), answer("b", b)];
+        assert_eq!(
+            form.content(&fill(&[], &[])).unwrap_err(),
+            "Answer “Name” first."
+        );
+        assert_eq!(
+            form.content(&fill(&["Ada"], &[])).unwrap_err(),
+            "Answer “Where to?” first."
+        );
+        assert_eq!(
+            form.content(&fill(&["Ada"], &["Home"])).unwrap_err(),
+            "Answer “c” first."
+        );
+    }
+
+    #[test]
+    fn a_yes_or_no_default_starts_chosen_and_is_recorded_as_said() {
+        let schema = json!({"type": "object", "properties": {
+            "loud": {"type": "boolean", "title": "Shout?", "default": true}}});
+        let (form, fields) = form(&schema, Dialect::Mcp).unwrap();
+        assert_eq!(fields[0].initial, "true");
+        assert!(fields[0].choices.iter().any(|choice| choice.id == "true"));
+        let content = form.content(&[answer("loud", &["true"])]).unwrap();
+        assert_eq!(content, json!({"loud": true}));
+        assert_eq!(form.summary(&content, &fields), "Shout?\nAnswered: Yes");
     }
 
     #[test]
@@ -949,13 +1046,24 @@ mod tests {
         let schema = json!({"type": "object", "properties": {
             "pick": {"type": "array", "minItems": 1, "maxItems": 2,
                      "items": {"type": "string", "enum": ["a", "b", "c"]}}}});
-        let (form, _) = form(&schema).unwrap();
+        let (form, _) = form(&schema, Dialect::Acp).unwrap();
         assert_eq!(
             form.content(&[answer("pick", &["a", "c"])]).unwrap(),
             json!({"pick": ["a", "c"]})
         );
         assert!(form.content(&[answer("pick", &["a", "b", "c"])]).is_err());
         assert_eq!(form.content(&[]).unwrap(), json!({}));
+        // A list the form requires may be answered by choosing none of it,
+        // unless it says how many to choose.
+        let required = |min: u64| {
+            json!({"type": "object", "required": ["pick"], "properties": {
+                "pick": {"type": "array", "minItems": min,
+                         "items": {"type": "string", "enum": ["a", "b"]}}}})
+        };
+        let (none, _) = super::form(&required(0), Dialect::Acp).unwrap();
+        assert_eq!(none.content(&[]).unwrap(), json!({"pick": []}));
+        let (some, _) = super::form(&required(1), Dialect::Acp).unwrap();
+        assert!(some.content(&[]).is_err());
         // A choice also typed out is still one answer.
         assert_eq!(
             form.content(&[answer("pick", &["b", "b"])]).unwrap(),
@@ -970,7 +1078,7 @@ mod tests {
             "site": {"type": "string", "format": "uri"},
             "day": {"type": "string", "format": "date"},
             "at": {"type": "string", "format": "date-time"}}});
-        let (form, _) = form(&schema).unwrap();
+        let (form, _) = form(&schema, Dialect::Acp).unwrap();
         let answers = |email: &str, site: &str, day: &str, at: &str| {
             [
                 answer("email", &[email]),

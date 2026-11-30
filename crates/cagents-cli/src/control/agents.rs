@@ -2305,7 +2305,13 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
         let actions: Vec<_> = request.actions.iter().map(|a| a.id.as_str()).collect();
         lines.push(format!("  actions: {}", actions.join(", ")));
         for field in &request.fields {
-            let mut line = format!("  --field {}=…  {}", field.id, field.label);
+            // A field with no header is named by its question.
+            let label = if field.label.is_empty() {
+                &field.description
+            } else {
+                &field.label
+            };
+            let mut line = format!("  --field {}=…  {}", field.id, label.trim());
             if !field.choices.is_empty() {
                 let choices: Vec<_> = field.choices.iter().map(|c| c.id.as_str()).collect();
                 line.push_str(&format!(" (one of {}", choices.join(", ")));

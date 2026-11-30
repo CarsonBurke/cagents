@@ -147,7 +147,9 @@ pub enum AgentCommand {
         request: String,
         /// One of the request's actions, such as allow or submit.
         action: String,
-        /// A field's value; repeat for several fields or values.
+        /// A field's value; repeat for several fields or values. A choice is
+        /// given as `requests` lists it, which is usually its label rather
+        /// than the value the agent is sent.
         #[arg(long = "field", value_name = "FIELD=VALUE")]
         fields: Vec<String>,
     },

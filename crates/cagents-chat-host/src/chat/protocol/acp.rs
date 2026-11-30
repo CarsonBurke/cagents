@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 pub mod antigravity;
 mod config;
-mod elicitation;
+use super::elicitation;
 mod history;
 pub mod muse;
 mod prompt;
@@ -1681,7 +1681,7 @@ impl Acp {
         self.at_work(&mut step.events);
         let message = params["message"].as_str().unwrap_or_default().trim();
         let (asks, fields, actions, description) =
-            match elicitation::form(&params["requestedSchema"]) {
+            match elicitation::form(&params["requestedSchema"], elicitation::Dialect::Acp) {
                 Ok((form, fields)) => {
                     let actions = vec![
                         Choice {

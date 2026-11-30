@@ -7478,6 +7478,141 @@ fn question_and_elicitation_kinds_preserve_their_exact_reply_contracts() {
     }
 }
 
+/// An MCP elicitation as Codex sends it, asking with `schema`.
+fn mcp_elicitation(id: &str, schema: Value) -> Value {
+    json!({"id":id,"method":"mcpServer/elicitation/request","params":{"threadId":"thread-exact","turnId":"turn","serverName":"fixture","mode":"form","message":"Allow the fixture MCP server to run tool \"deploy\"?","requestedSchema":schema}})
+}
+
+fn mcp_accept(id: &str, answers: Vec<(&str, Vec<&str>)>) -> Command {
+    Command::Answer {
+        request_id: rpc_id(&json!(id)).unwrap(),
+        action: "accept".into(),
+        answers: answers
+            .into_iter()
+            .map(|(field, values)| Answer {
+                field: field.into(),
+                values: values.into_iter().map(str::to_owned).collect(),
+            })
+            .collect(),
+    }
+}
+
+fn offered(step: &Step) -> Option<&chat::Request> {
+    step.events.iter().find_map(|event| match event {
+        Event::Request(request) => Some(request),
+        _ => None,
+    })
+}
+
+#[test]
+fn an_mcp_tool_approval_without_fields_is_accepted_with_empty_content() {
+    // Codex asks to approve an MCP tool call with a form of no fields, its
+    // terms in `_meta`, as codex 0.172 does; a form may also leave its
+    // fields out altogether.
+    for schema in [
+        json!({"type":"object","properties":{}}),
+        json!({"type":"object"}),
+    ] {
+        let mut adapter = adapter();
+        let mut frame = mcp_elicitation("approve", schema.clone());
+        frame["params"]["_meta"] = json!({"codex_approval_kind":"mcp_tool_call","persist":["session","always"],"tool_title":"Deploy"});
+        let step = adapter.receive(frame).unwrap();
+        let request = offered(&step).unwrap();
+        assert!(request.fields.is_empty(), "{schema}");
+        assert!(request.actions.iter().any(|action| action.id == "accept"));
+        let step = adapter.command(mcp_accept("approve", vec![])).unwrap();
+        assert_eq!(
+            step.writes[0]["result"],
+            json!({"action":"accept","content":{}})
+        );
+    }
+}
+
+#[test]
+fn an_mcp_choice_is_answered_by_its_label_and_sent_as_its_value() {
+    let mut adapter = adapter();
+    let schema = json!({"type":"object","required":["tone"],"properties":{
+        "tone":{"type":"string","title":"Tone","enum":["warm","dry"],"enumNames":["Warm","Dry"]},
+        "loud":{"type":"boolean","title":"Shout?","default":true},
+        "tone_other":{"type":"string"}}});
+    let step = adapter
+        .receive(mcp_elicitation("e1", schema.clone()))
+        .unwrap();
+    let fields = &offered(&step).unwrap().fields;
+    let by_id = |id: &str| fields.iter().find(|field| field.id == id).unwrap();
+    assert_eq!(
+        by_id("tone")
+            .choices
+            .iter()
+            .map(|choice| (choice.id.as_str(), choice.label.as_str()))
+            .collect::<Vec<_>>(),
+        [("Warm", "Warm"), ("Dry", "Dry")]
+    );
+    assert!(by_id("tone").choices_only);
+    // A yes-or-no default starts chosen.
+    assert_eq!(by_id("loud").initial, "true");
+    // A plain MCP server's `_other` property is a question of its own.
+    assert!(!by_id("tone_other").choices_only);
+    // The value is no answer where the label differs, and the error names
+    // the field by its title.
+    assert_eq!(
+        adapter
+            .command(mcp_accept("e1", vec![("tone", vec!["dry"])]))
+            .unwrap_err(),
+        "Choose one of the answers to “Tone”."
+    );
+    let step = adapter
+        .command(mcp_accept(
+            "e1",
+            vec![
+                ("tone", vec!["Dry"]),
+                ("loud", vec!["true"]),
+                ("tone_other", vec!["sharp"]),
+            ],
+        ))
+        .unwrap();
+    assert_eq!(
+        step.writes[0]["result"],
+        json!({"action":"accept","content":{"tone":"dry","loud":true,"tone_other":"sharp"}})
+    );
+}
+
+#[test]
+fn an_mcp_form_cagents_cannot_check_offers_only_decline_and_cancel() {
+    // Choices that are not text, and values only blanks set apart, were once
+    // offered; they are now refused rather than answered with the wrong kind
+    // or a value no answer can pick. A rule cagents cannot check still is.
+    for (index, property) in [
+        json!({"type":"integer","enum":[1,2]}),
+        json!({"type":"boolean","enum":[true]}),
+        json!({"type":"string","enum":["a"," a"]}),
+        json!({"type":"string","pattern":"a+"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut adapter = adapter();
+        let id = format!("e{index}");
+        let step = adapter
+            .receive(mcp_elicitation(
+                &id,
+                json!({"type":"object","properties":{"x":property}}),
+            ))
+            .unwrap();
+        let request = offered(&step).unwrap();
+        assert!(
+            !request.actions.iter().any(|action| action.id == "accept"),
+            "{property}"
+        );
+        assert!(
+            request
+                .description
+                .contains("Cannot safely render this form")
+        );
+        assert!(adapter.command(mcp_accept(&id, vec![])).is_err());
+    }
+}
+
 #[test]
 fn elicitation_omits_blank_optional_fields_and_rejects_blank_required_ones() {
     let mut adapter = adapter();
@@ -7500,12 +7635,15 @@ fn elicitation_omits_blank_optional_fields_and_rejects_blank_required_ones() {
         let error = adapter
             .command(accept("e1", vec![("query", blank), ("limit", vec![])]))
             .unwrap_err();
-        assert_eq!(error, "Missing answer for query");
+        assert_eq!(error, "Answer “query” first.");
     }
     // Skipping a blank answer must not hide a duplicate or unknown field.
     for (field, expected) in [
-        ("limit", "Duplicate answer for limit"),
-        ("unknown", "Unknown form field"),
+        ("limit", "A question was answered twice."),
+        (
+            "unknown",
+            "That answer is to a question this form does not ask.",
+        ),
     ] {
         let error = adapter
             .command(accept(
