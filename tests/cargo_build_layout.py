@@ -225,6 +225,20 @@ class CargoBuildLayout(unittest.TestCase):
         self.write(self.build / "debug/deps/rmeta-other/full.rmeta")
         self.assert_unknown(self.directories.profile("debug", allow_unfingerprinted=True))
 
+    def test_an_examples_outputs_belong_to_its_unit_and_the_uplifted_copy_to_none(self):
+        unit_hash = "0123456789abcdef"
+        fingerprint = self.write(self.build / f"debug/.fingerprint/some-crate-{unit_hash}/example-demo").parent
+        executable = self.write(self.build / f"debug/examples/demo-{unit_hash}")
+        listed = self.write(self.build / f"debug/examples/demo-{unit_hash}.d")
+        self.write(self.build / "debug/examples/demo")
+        self.write(self.build / "debug/examples/other-fedcba9876543210")
+        (self.build / "debug/examples/rmetaAb12Cd").mkdir()
+        for allow in (False, True):
+            with self.subTest(allow_unfingerprinted=allow):
+                profile = self.directories.profile("debug", allow_unfingerprinted=allow)
+                self.assertEqual([unit.parts for unit in profile.units], [(fingerprint, executable, listed)])
+                self.assertEqual(profile.units[0].dependency_lists, (listed,))
+
     def test_evicted_and_unfinished_units_do_not_hide_active_fingerprints(self):
         fingerprint, _, _, _ = self.modern()
         self.build.joinpath("debug/build/evicted").mkdir()

@@ -21,6 +21,7 @@ import sys
 
 UNIT_HASH = re.compile(r"[0-9a-f]{16}")
 LEGACY_UNIT = re.compile(r"(.+)-([0-9a-f]+)")
+EXAMPLE_OUTPUT = re.compile(r"(.+)-([0-9a-f]{16})")
 HASHED_LIBRARY = re.compile(r"lib.+-[0-9a-f]{16}\.(rlib|rmeta)")
 # The scratch directory rustc writes crate metadata through beside its output
 # (tempfile's "rmeta" prefix and six random letters or digits). One whose
@@ -275,6 +276,14 @@ class BuildProfile:
                 elif output.suffix == ".d":
                     dependencies.append(output)
                 probe = probe or output
+            # An example's executable and dependency list, named after its
+            # unit; the uplifted copy beside them, and anything else there,
+            # belongs to no unit.
+            for output in _entries(build / "examples", parents_checked=True):
+                match = EXAMPLE_OUTPUT.fullmatch(output.name.split(".", 1)[0])
+                matching = legacy_hashes.get(match[2], ()) if match else ()
+                if len(matching) == 1 and stat.S_ISREG(output.lstat().st_mode):
+                    outputs[matching[0]].append(output)
 
             modern = False
             legacy_script_outputs = {}
@@ -343,7 +352,8 @@ class BuildProfile:
                 unit_outputs = outputs[package, unit_hash]
                 parts = (fingerprint, *unit_outputs)
                 unit_dependencies = tuple(path for path in unit_outputs
-                                          if path.parent == build / "deps" and path.suffix == ".d")
+                                          if path.parent in (build / "deps", build / "examples")
+                                          and path.suffix == ".d")
                 units.append(ArtifactUnit(package, unit_hash, fingerprint, parts,
                                           unit_dependencies, legacy_script_outputs.get((package, unit_hash), ())))
 

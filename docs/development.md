@@ -1417,7 +1417,7 @@ dated by its fingerprint and its outputs: a build dependency's rlib or a
 compiled build script is read only when it is rebuilt, so judged alone it
 would look unused in a lane that builds daily. In Cargo's layout up to 1.99,
 a stale unit's `.fingerprint/<package>-<hash>` goes first, then its
-`deps/<crate>-<hash>` files and `build/<package>-<hash>` directory, so a unit
+`deps/<crate>-<hash>` and `examples/<example>-<hash>` files and `build/<package>-<hash>` directory, so a unit
 moved out only in part is rebuilt. From 1.100, a unit is one
 `build/<package>/<hash>/` directory holding its fingerprint and outputs, and
 goes in one rename. It skips this where the file system keeps no access times. Below twice the host's floor, the larger of
