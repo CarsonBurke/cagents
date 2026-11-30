@@ -770,10 +770,12 @@ mod tests {
 
     /// A source that can suspend an agent's run for the update is asked to,
     /// so the prompts queued behind the run stay queued; an owner's
-    /// interrupt, which withdraws them, is never sent.
+    /// interrupt, which withdraws them, is never sent. The current protocol
+    /// stands for such a source: the protocol that introduced suspension stops
+    /// being a source once a later intermediate protocol retires it.
     #[test]
     fn a_suspending_source_stops_agent_runs_for_the_update_and_keeps_their_queue() {
-        assert_quiescence_at(false, true, crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL);
+        assert_quiescence_at(false, true, crate::terminal_ipc::PROTOCOL_VERSION);
     }
 
     fn assert_quiescence(known_blocked: bool, queued: bool) {
