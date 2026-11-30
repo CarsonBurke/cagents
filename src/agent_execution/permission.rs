@@ -1772,7 +1772,8 @@ mod tests {
         }
 
         // An Antigravity lead that skips permissions starts any Antigravity
-        // mode, but its bypass is a switch, so an omitted one is pinned.
+        // mode, but its bypass is a switch, so an omitted one is pinned to
+        // the mode where nothing asks that a mode can name.
         let bypass = Ceiling::launched(&recipe("agy", &["--dangerously-skip-permissions"]));
         assert!(bypass.may_approve());
         assert_eq!(
@@ -1781,7 +1782,7 @@ mod tests {
         );
         assert_eq!(
             bypass.child(Provider::Antigravity, None).as_deref(),
-            Ok("acceptEdits")
+            Ok("auto")
         );
         assert_eq!(
             bypass
