@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) struct Tracker {
+pub struct Tracker {
     queue: OwnedFd,
     root: Process,
     tracked: BTreeMap<i32, Process>,
@@ -28,7 +28,7 @@ pub(crate) struct Tracker {
 }
 
 impl Tracker {
-    pub(crate) fn fd(&self) -> RawFd {
+    pub fn fd(&self) -> RawFd {
         self.queue.as_raw_fd()
     }
 
@@ -205,7 +205,7 @@ impl Tracker {
 
     /// A control or child wake can give us a pending fork to inspect. Idle
     /// service does not scan the process table without an observed fork.
-    pub(crate) fn observe(&mut self) -> io::Result<()> {
+    pub fn observe(&mut self) -> io::Result<()> {
         if self.events()? {
             self.capture().inspect_err(|_| self.lost_coverage = true)?;
         }
@@ -328,7 +328,7 @@ impl Tracker {
         failure.map_or(Ok(!live), Err)
     }
 
-    pub(crate) fn stop_known(&mut self, timeout: Duration) -> io::Result<()> {
+    pub fn stop_known(&mut self, timeout: Duration) -> io::Result<()> {
         let deadline = Instant::now() + timeout;
         while !self.stop()? {
             if Instant::now() >= deadline {
@@ -341,13 +341,13 @@ impl Tracker {
         Ok(())
     }
 
-    pub(crate) fn mark_incomplete(&mut self) {
+    pub fn mark_incomplete(&mut self) {
         self.lost_coverage = true;
     }
 
     /// Called only after the owner has reaped the root. Observation of all
     /// known exits is weaker than a watch that saw no fork the entire time.
-    pub(crate) fn prove_empty(&mut self) -> bool {
+    pub fn prove_empty(&mut self) -> bool {
         self.events().is_ok() && self.observed_no_fork_exit()
     }
 

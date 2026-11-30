@@ -72,7 +72,7 @@ const MIN_PROMPT_TOKENS: u64 = 4096;
 /// Folds evidence into [`Activity`] for one conversation.
 #[cfg(feature = "host")]
 #[derive(Debug, Default)]
-pub(crate) struct Tracker {
+pub struct Tracker {
     activity: Activity,
     /// When the latest request started, until the provider reports
     /// something of it.
@@ -98,7 +98,7 @@ impl Tracker {
 
     /// Records `evidence` observed at `now`, in Unix milliseconds, and says
     /// whether the activity changed.
-    pub(crate) fn observe(&mut self, evidence: Evidence, now: u64) -> bool {
+    pub fn observe(&mut self, evidence: Evidence, now: u64) -> bool {
         match evidence {
             Evidence::Request => {
                 // A request that failed unreported, such as one a usage
@@ -159,7 +159,7 @@ impl Tracker {
         }
     }
 
-    pub(crate) fn activity(&self) -> Activity {
+    pub fn activity(&self) -> Activity {
         self.activity.clone()
     }
 
@@ -168,7 +168,7 @@ impl Tracker {
     /// measures nothing about the earlier model's. Only the model is
     /// compared: OpenAI caches across reasoning efforts, and Claude's
     /// estimate rests on the lifetime it reports, not on measurement.
-    pub(crate) fn model(&mut self, model: Option<&str>) {
+    pub fn model(&mut self, model: Option<&str>) {
         let Some(model) = model else {
             // A provider may briefly not know, as Codex doesn't while a
             // selection waits on its reply. Should a turn's reading beat

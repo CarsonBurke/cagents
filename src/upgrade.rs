@@ -2203,7 +2203,7 @@ pub mod handoff {
         /// Observe existing authority without repairing its permissions.
         /// A holder making a release decision must not promote previously
         /// untrusted storage into private evidence.
-        pub(crate) fn observe_existing() -> Result<Option<Self>, String> {
+        pub fn observe_existing() -> Result<Option<Self>, String> {
             Self::observe_directory(&Self::directory()?)
         }
 

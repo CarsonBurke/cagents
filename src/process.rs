@@ -11,12 +11,12 @@ mod poll;
 pub mod table;
 
 #[cfg(feature = "host")]
-pub(crate) use image::command_line;
+pub use image::command_line;
 pub use image::current_executable;
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub(crate) use image::own_code_address;
 #[cfg(any(feature = "host", feature = "ui"))]
-pub(crate) use image::own_image;
+pub use image::own_image;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub use image::pin_own_image;
 #[cfg(target_os = "macos")]
@@ -181,7 +181,7 @@ pub fn account_process_holding(
 /// Names this process for `ps` and `top`. Darwin names a process after its
 /// executable image and offers no way to rename it, so there this does nothing.
 #[cfg(feature = "host")]
-pub(crate) fn set_name(name: &std::ffi::CStr) {
+pub fn set_name(name: &std::ffi::CStr) {
     #[cfg(target_os = "linux")]
     // SAFETY: the name is NUL-terminated and outlives the call.
     unsafe {

@@ -53,7 +53,7 @@ struct State {
 }
 
 /// The process's file watch service.
-pub(crate) struct FileWatches {
+pub struct FileWatches {
     kernel: kernel::Kernel,
     /// `None` once the reader has failed, which ends every watch.
     state: Mutex<Option<State>>,
@@ -61,7 +61,7 @@ pub(crate) struct FileWatches {
 
 impl FileWatches {
     /// The process-wide service, started on first use.
-    pub(crate) fn shared() -> Option<Arc<Self>> {
+    pub fn shared() -> Option<Arc<Self>> {
         static SERVICE: Mutex<Option<Arc<FileWatches>>> = Mutex::new(None);
         let mut service = SERVICE.lock().unwrap_or_else(|error| error.into_inner());
         if let Some(service) = service.as_ref() {
@@ -89,7 +89,7 @@ impl FileWatches {
     }
 
     /// Watches the inode `file` names. The caller may close `file` afterwards.
-    pub(crate) fn watch(self: &Arc<Self>, file: &File) -> Option<FileWatch> {
+    pub fn watch(self: &Arc<Self>, file: &File) -> Option<FileWatch> {
         let wake = crate::descriptor::wake().ok()?;
         let mut state = self.lock();
         let State {
@@ -171,7 +171,7 @@ fn signal(wake: &OwnedFd) {
 
 /// One subscriber's watch. Its descriptor becomes readable once the watched
 /// inode changes, and stays readable; drop the watch to discard the edge.
-pub(crate) struct FileWatch {
+pub struct FileWatch {
     service: Arc<FileWatches>,
     id: kernel::Id,
     wake: crate::descriptor::Wake,

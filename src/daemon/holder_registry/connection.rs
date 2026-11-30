@@ -22,7 +22,7 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
         })
 }
 
-pub(crate) fn connect_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+pub fn connect_until(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     super::with_socket_address(path, |address| {
         let bytes = address.as_os_str().as_bytes();
         // with_socket_address also handles long filesystem paths through its

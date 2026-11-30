@@ -175,7 +175,7 @@ fn validate_owned_regular_file(path: &Path, metadata: &fs::Metadata) -> io::Resu
     Ok(())
 }
 
-pub(crate) fn migrate_existing_private_file(path: &Path) -> io::Result<bool> {
+pub fn migrate_existing_private_file(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {

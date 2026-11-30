@@ -4,13 +4,13 @@ use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub(crate) mod claude;
+pub mod claude;
 // The window reads a conversation's opening to name its channel; the daemon
 // reads whole transcripts to resume and observe them.
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use claude::transcript as claude_transcript;
 #[cfg(feature = "host")]
-pub(crate) use claude::transcript_exists as claude_transcript_exists;
+pub use claude::transcript_exists as claude_transcript_exists;
 #[cfg(feature = "host")]
 pub use claude::{
     TranscriptError as ClaudeTranscriptError, transcript_for_start as claude_transcript_for_start,
@@ -20,12 +20,12 @@ mod codex;
 pub use codex::archived_rollout as codex_archived_rollout;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use codex::rollout as codex_rollout;
-pub(crate) mod antigravity;
+pub mod antigravity;
 #[cfg(feature = "host")]
-pub(crate) use antigravity::MODES as ANTIGRAVITY_MODES;
-pub(crate) mod muse;
+pub use antigravity::MODES as ANTIGRAVITY_MODES;
+pub mod muse;
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) use muse::offers_model as muse_offers_model;
+pub use muse::offers_model as muse_offers_model;
 mod omp;
 
 #[cfg(feature = "host")]
@@ -249,16 +249,6 @@ struct ProviderAdapter {
     acp: Option<Acp>,
     #[cfg(feature = "host")]
     forwards_to_native_child: bool,
-    #[cfg(feature = "host")]
-    create_chat: fn(
-        &crate::chat::Launch,
-    ) -> Result<
-        (
-            crate::chat::protocol::ProcessSpec,
-            Box<dyn crate::chat::protocol::Adapter>,
-        ),
-        String,
-    >,
 }
 
 /// How a provider that serves the Agent Client Protocol spells its session
@@ -656,7 +646,7 @@ impl Provider {
         self.adapter().resume_precedes_options
     }
 
-    pub(crate) fn append_resume(self, arguments: &mut Vec<String>, id: String) {
+    pub fn append_resume(self, arguments: &mut Vec<String>, id: String) {
         let resume = [self.resume_flag().into(), id];
         if self.resume_precedes_options() {
             arguments.splice(0..0, resume);
@@ -779,20 +769,6 @@ impl Provider {
             return None;
         }
         Some(label)
-    }
-
-    #[cfg(feature = "host")]
-    pub(crate) fn create_chat(
-        self,
-        launch: &crate::chat::Launch,
-    ) -> Result<
-        (
-            crate::chat::protocol::ProcessSpec,
-            Box<dyn crate::chat::protocol::Adapter>,
-        ),
-        String,
-    > {
-        (self.adapter().create_chat)(launch)
     }
 }
 

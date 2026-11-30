@@ -19,7 +19,7 @@ use std::{
 
 /// Validate an inherited number before taking ownership as a UnixStream.
 #[cfg(feature = "host")]
-pub(crate) fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
+pub fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
     fn option(fd: RawFd, name: libc::c_int) -> io::Result<libc::c_int> {
         let mut value = 0;
         let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -70,7 +70,7 @@ pub(crate) fn validate_connected_unix_stream(fd: RawFd) -> io::Result<()> {
 
 /// Wait for descriptor activity without changing the file description. Report
 /// hangup or pending errors as activity so the caller can read the actual result.
-pub(crate) fn wait_for_activity(
+pub fn wait_for_activity(
     descriptor: BorrowedFd<'_>,
     events: libc::c_short,
     deadline: Option<Instant>,
@@ -200,7 +200,7 @@ pub(crate) fn pipe(nonblocking: bool) -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 /// A close-on-exec Unix-domain socket of `kind`, optionally nonblocking.
-pub(crate) fn unix_socket(kind: libc::c_int, nonblocking: bool) -> io::Result<OwnedFd> {
+pub fn unix_socket(kind: libc::c_int, nonblocking: bool) -> io::Result<OwnedFd> {
     #[cfg(target_os = "linux")]
     let kind = kind | libc::SOCK_CLOEXEC | if nonblocking { libc::SOCK_NONBLOCK } else { 0 };
     // SAFETY: socket takes scalar arguments and returns a new descriptor.
@@ -255,8 +255,8 @@ pub(crate) const REFUSAL_WINDOW: std::time::Duration = std::time::Duration::from
 /// A listen backlog that admits exactly one pending connection, so a test can
 /// fill it with one. Linux admits one more than the backlog; XNU admits the
 /// backlog itself, and replaces a backlog of 0 with its default.
-#[cfg(test)]
-pub(crate) const ONE_PENDING_BACKLOG: libc::c_int = if cfg!(target_os = "macos") { 1 } else { 0 };
+#[cfg(any(test, feature = "test-support"))]
+pub const ONE_PENDING_BACKLOG: libc::c_int = if cfg!(target_os = "macos") { 1 } else { 0 };
 
 /// Connects a Unix-domain stream to `path`; see [`keep_options_after_shutdown`].
 pub(crate) fn connect(path: &std::path::Path) -> io::Result<UnixStream> {
@@ -570,7 +570,7 @@ pub(crate) fn wake() -> io::Result<Wake> {
     })
 }
 
-pub(crate) fn set_read_timeout_or_hangup(
+pub fn set_read_timeout_or_hangup(
     stream: &UnixStream,
     timeout: Option<std::time::Duration>,
 ) -> io::Result<()> {

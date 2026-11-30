@@ -1133,7 +1133,7 @@ pub fn authorize_spawn(
 
 /// Commands have already selected their explicit provider home. Inspect only
 /// those non-secret path overrides; inherited credentials are never collected.
-pub(crate) fn authorize_command(
+pub fn authorize_command(
     command: &std::process::Command,
 ) -> Result<Option<LaunchAccountLease>, LaunchAccountError> {
     authorize_command_for(command, None)

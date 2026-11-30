@@ -16,11 +16,12 @@ mod unsupported;
 use unsupported as backend;
 
 pub use backend::collect_empty_scopes;
-#[cfg(test)]
-pub(crate) use backend::tests;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use backend::test_support;
 #[cfg(target_os = "linux")]
-pub(crate) use backend::{HostedScope, confirm_session_scope, in_session_scope};
-pub(crate) use backend::{
+pub use backend::{HostedScope, confirm_session_scope, in_session_scope};
+pub use backend::{
     ProviderScope, enroll_current_process, enroll_dividing_holder, enroll_hosted_holder,
     warn_if_shared,
 };
@@ -29,7 +30,7 @@ pub(crate) use backend::{
 // Only a Linux scope reports one; elsewhere callers still read the type.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Killer {
+pub enum Killer {
     /// systemd-oomd, because the system's memory, swap or memory pressure
     /// passed its limits.
     Oomd,
@@ -40,8 +41,8 @@ pub(crate) enum Killer {
 /// A command that memory exhaustion stopped while its provider kept running.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CommandStop {
-    pub(crate) killer: Killer,
+pub struct CommandStop {
+    pub killer: Killer,
     /// Processes ended, when the killer reports it.
-    pub(crate) processes: Option<u64>,
+    pub processes: Option<u64>,
 }

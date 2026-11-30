@@ -7,7 +7,7 @@ pub mod acp_levels;
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub mod coordination;
 pub mod failure;
-pub(crate) mod fresh;
+pub mod fresh;
 pub mod notification;
 pub mod presentation;
 pub mod pricing;
@@ -16,13 +16,12 @@ pub mod prompt_cache;
 pub mod readable;
 
 /// Grace periods shared with clients that must wait for confirmed teardown.
-pub(crate) const INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-pub(crate) const TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+pub const INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Time for each frame of a native holder's startup exchange.
 #[cfg(any(feature = "host", target_os = "macos", test))]
-pub(crate) const NATIVE_HOLDER_START_IO_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(30);
+pub const NATIVE_HOLDER_START_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[cfg(feature = "host")]
 pub(crate) mod claude_metadata;
@@ -47,7 +46,7 @@ pub use work_hold::{Held, HeldSubagent, WorkHold};
 /// Whether answering a request with `action` turns its work down rather than
 /// authorizing it.
 #[cfg(feature = "host")]
-pub(crate) fn declines(action: &str) -> bool {
+pub fn declines(action: &str) -> bool {
     matches!(action, "deny" | "decline" | "reject" | "cancel" | "abort")
 }
 
@@ -1209,7 +1208,10 @@ pub const MAX_INLINE_IMAGE_URL_BYTES: usize = (MAX_INLINE_IMAGE_BYTES.div_ceil(3
 /// into a conversation's private cache (`chat-<uuid>/image-<sha256>.<ext>`).
 /// Such a file lives only as long as that cache, so it is no path to hand to
 /// anyone else.
-#[cfg(any(feature = "ui", all(test, feature = "host")))]
+#[cfg(any(
+    feature = "ui",
+    all(any(test, feature = "test-support"), feature = "host")
+))]
 pub fn is_cached_inline_image(path: &std::path::Path) -> bool {
     let name = |part: Option<&std::ffi::OsStr>, prefix: &str| {
         part.and_then(|part| part.to_str())
@@ -1492,7 +1494,7 @@ pub fn is_unstarted_resume_successor(session: &Session) -> bool {
 }
 
 /// The opaque conversation ID accepted by ACP's session/load.
-pub(crate) fn valid_acp_session_id(id: &str) -> bool {
+pub fn valid_acp_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256 && !id.contains(char::is_control)
 }
 
@@ -2461,7 +2463,7 @@ impl Subagent {
 /// Route transcript content without letting child status, identity or usage
 /// overwrite the parent conversation. Adapters keep independent child state.
 #[cfg(feature = "host")]
-pub(crate) fn child_events(id: &str, events: Vec<Event>) -> Vec<Event> {
+pub fn child_events(id: &str, events: Vec<Event>) -> Vec<Event> {
     events
         .into_iter()
         .flat_map(|event| match event {
@@ -3073,7 +3075,7 @@ impl SideAnswer {
         .bounded()
     }
 
-    fn bounded(mut self) -> Self {
+    pub fn bounded(mut self) -> Self {
         self.outcome = match self.outcome {
             SideOutcome::Answered(text) if text.len() > Self::MAX_TEXT_BYTES => {
                 SideOutcome::Failed("This side answer exceeds the size limit.".into())
@@ -3316,7 +3318,7 @@ pub struct FileChange {
 
 #[cfg(feature = "host")]
 impl FileChange {
-    pub(crate) fn confirm(&mut self, updated: bool, diff: Option<String>) -> bool {
+    pub fn confirm(&mut self, updated: bool, diff: Option<String>) -> bool {
         let kind_changed = updated && self.kind != ChangeKind::Updated;
         if kind_changed {
             self.kind = ChangeKind::Updated;
@@ -3833,7 +3835,7 @@ impl Item {
 
     /// Settle an existing tool row using the authoritative parts of its result.
     #[cfg(feature = "host")]
-    pub(crate) fn settle_tool(
+    pub fn settle_tool(
         &mut self,
         status: ToolStatus,
         exit_code: Option<i32>,
@@ -4706,7 +4708,7 @@ impl OpeningTitle {
         !matches!(self, Self::Prompt(_))
     }
 
-    pub(crate) fn from_text(text: &str) -> Option<Self> {
+    pub fn from_text(text: &str) -> Option<Self> {
         let text = text.trim();
         if text.is_empty() || mailbox_prompt(text) {
             return None;
@@ -4723,7 +4725,7 @@ impl OpeningTitle {
         Some(title)
     }
 
-    pub(crate) fn observe(current: &mut Option<Self>, item: &Item) {
+    pub fn observe(current: &mut Option<Self>, item: &Item) {
         if item.role != Role::User || current.as_ref().is_some_and(|title| !title.provisional()) {
             return;
         }
@@ -6118,7 +6120,7 @@ fn claude_project_setting(
 }
 
 #[cfg(feature = "host")]
-fn managed_claude_attribution(
+pub fn managed_claude_attribution(
     recipe: &LaunchRecipe,
     homes: &crate::account::home::Homes,
     system_home: &std::path::Path,

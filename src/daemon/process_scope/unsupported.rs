@@ -12,10 +12,10 @@ use super::{CommandStop, Killer};
 
 /// A provider's OOM selection unit, which this system never gives: no value
 /// exists, so each method is unreachable.
-pub(crate) enum ProviderScope {}
+pub enum ProviderScope {}
 
 impl ProviderScope {
-    pub(crate) fn keep_commands_apart(
+    pub fn keep_commands_apart(
         &mut self,
         _root: u32,
         _kept: Vec<u32>,
@@ -24,40 +24,40 @@ impl ProviderScope {
         match *self {}
     }
 
-    pub(crate) fn provider_killer(&self) -> Option<Killer> {
+    pub fn provider_killer(&self) -> Option<Killer> {
         match *self {}
     }
 
-    pub(crate) fn reports_activity(&self) {
+    pub fn reports_activity(&self) {
         match *self {}
     }
 
-    pub(crate) fn poke(&self) {
+    pub fn poke(&self) {
         match *self {}
     }
 
-    pub(crate) fn take_command_stops(&self) -> Vec<CommandStop> {
+    pub fn take_command_stops(&self) -> Vec<CommandStop> {
         match *self {}
     }
 
-    pub(crate) fn keeps_commands_apart(&self) -> bool {
+    pub fn keeps_commands_apart(&self) -> bool {
         match *self {}
     }
 
-    pub(crate) fn end(&mut self) -> io::Result<()> {
+    pub fn end(&mut self) -> io::Result<()> {
         match *self {}
     }
 }
 
-pub(crate) fn enroll_current_process() -> io::Result<()> {
+pub fn enroll_current_process() -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn enroll_hosted_holder() -> io::Result<()> {
+pub fn enroll_hosted_holder() -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn enroll_dividing_holder() -> io::Result<Option<ProviderScope>> {
+pub fn enroll_dividing_holder() -> io::Result<Option<ProviderScope>> {
     Ok(None)
 }
 
@@ -68,26 +68,34 @@ pub fn collect_empty_scopes() -> io::Result<usize> {
 
 /// A provider always shares its commands' memory fate here, which is no
 /// degradation to report.
-pub(crate) fn warn_if_shared(_holder: u32, _root: u32) {}
+pub fn warn_if_shared(_holder: u32, _root: u32) {}
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Scope outcomes for tests of the owners that enroll their processes.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support {
     use std::{io, os::unix::process::ExitStatusExt, process::ExitStatus};
 
     /// Isolation is never available, so it is reported unqualified, as the
     /// Linux backend reports it without an OS user manager.
-    pub(crate) fn assert_separate(_holder: u32, _root: u32) {
+    pub fn assert_separate(_holder: u32, _root: u32) {
         eprintln!("scope isolation unqualified: no OOM selection unit on this system");
     }
 
     /// An enrollment failure as the Linux backend reports a refused request,
     /// for owners that test the launch path an enrollment error takes.
-    pub(crate) fn rejected_scope_request() -> io::Result<()> {
+    pub fn rejected_scope_request() -> io::Result<()> {
         Err(io::Error::other(format!(
             "user scope request failed: {}",
             ExitStatus::from_raw(1 << 8)
         )))
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::rejected_scope_request;
+    use std::io;
 
     #[test]
     fn every_enrollment_keeps_the_existing_launch() {

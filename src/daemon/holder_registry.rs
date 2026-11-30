@@ -15,7 +15,7 @@ use crate::model::{BootId, TerminalId};
 #[cfg(feature = "host")]
 mod connection;
 #[cfg(feature = "host")]
-pub(crate) use connection::connect_until;
+pub use connection::connect_until;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
@@ -84,7 +84,7 @@ impl Process {
     /// [`Self::is_current`] still counts. A process that cannot be inspected
     /// counts as exited.
     #[cfg(all(feature = "host", target_os = "linux"))]
-    pub(crate) fn exited(&self) -> bool {
+    pub fn exited(&self) -> bool {
         let Ok(stat) = fs::read(format!("/proc/{}/stat", self.pid)) else {
             return true;
         };
@@ -101,7 +101,7 @@ impl Process {
     /// As on Linux. A pin refuses a process that has already exited, a zombie
     /// included, and the start ticks tell a later process holding the pid.
     #[cfg(all(feature = "host", target_os = "macos"))]
-    pub(crate) fn exited(&self) -> bool {
+    pub fn exited(&self) -> bool {
         u32::try_from(self.pid)
             .ok()
             .and_then(|pid| crate::pinned_process::PinnedProcess::open(pid).ok())
@@ -271,7 +271,7 @@ impl OriginalRole {
         }))
     }
 
-    pub(crate) fn matches(&self, record: &Record, proof: &crate::model::HostSessionProof) -> bool {
+    pub fn matches(&self, record: &Record, proof: &crate::model::HostSessionProof) -> bool {
         self.application == crate::instance::APPLICATION_ID && self.matches_original(record, proof)
     }
 
@@ -311,12 +311,12 @@ pub fn bind(path: &Path) -> io::Result<std::os::unix::net::UnixListener> {
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn connect(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
+pub fn connect(path: &Path) -> io::Result<std::os::unix::net::UnixStream> {
     with_socket_address(path, crate::descriptor::connect)
 }
 
 impl Record {
-    pub(crate) fn is_outdated(&self) -> bool {
+    pub fn is_outdated(&self) -> bool {
         self.build.as_ref().is_none_or(|build| {
             build.version != crate::version()
                 || (self.kind == Kind::Native
@@ -329,7 +329,7 @@ impl Record {
 
     /// A diagnostic snapshot, never process-control authority. Verify the
     /// holder's start identity both before and after scanning its direct children.
-    pub(crate) fn zombie_children(&self) -> io::Result<usize> {
+    pub fn zombie_children(&self) -> io::Result<usize> {
         if !self.holder.is_current() {
             return Err(io::Error::other("holder process identity changed"));
         }
@@ -514,7 +514,7 @@ pub fn retirement_pending(expected: &Record) -> io::Result<bool> {
 }
 
 #[cfg(feature = "host")]
-pub(crate) fn retirement_pending_in(directory: &Path, expected: &Record) -> io::Result<bool> {
+pub fn retirement_pending_in(directory: &Path, expected: &Record) -> io::Result<bool> {
     let path = expected.path(directory);
     let file = match OpenOptions::new()
         .read(true)

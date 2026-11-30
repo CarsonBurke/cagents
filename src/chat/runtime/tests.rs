@@ -7131,7 +7131,7 @@ fn direct_provider_scope_preserves_pipes_and_process_group() {
         .unwrap()
         .unwrap();
     let pid = provider.child.id();
-    crate::daemon::process_scope::tests::assert_separate(pid, pid);
+    crate::daemon::process_scope::test_support::assert_separate(pid, pid);
     // SAFETY: querying our unreaped child, never changing its process group.
     assert_eq!(unsafe { libc::getpgid(pid as i32) }, pid as i32);
     provider

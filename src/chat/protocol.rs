@@ -609,10 +609,19 @@ impl QueuedInput {
 }
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
-    launch
-        .provider
-        .create_chat(launch)
-        .map(|created| pinned(launch, created))
+    create_chat(launch).map(|created| pinned(launch, created))
+}
+
+/// The provider's own adapter for `launch`, before the launch's pins apply.
+fn create_chat(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    use crate::agent::Provider;
+    match launch.provider {
+        Provider::Omp => omp::create(launch),
+        Provider::Claude => claude::create(launch),
+        Provider::Codex => codex::create(launch),
+        Provider::Antigravity => acp::create(&acp::antigravity::PROFILE, launch),
+        Provider::Muse => acp::create(&acp::muse::PROFILE, launch),
+    }
 }
 
 /// Prepare a native writer from the live terminal's observed launch. If ACP
@@ -761,6 +770,9 @@ pub fn align_resume_identity(launch: &mut Launch) -> Result<(), String> {
         }
     }
 }
+
+#[cfg(test)]
+mod fixture_workspace_tests;
 
 #[cfg(test)]
 mod launch_tests {

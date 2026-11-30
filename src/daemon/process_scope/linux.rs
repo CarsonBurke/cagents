@@ -14,7 +14,7 @@ use std::{
 
 mod manager;
 mod workload;
-pub(crate) use workload::ProviderScope;
+pub use workload::ProviderScope;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(10);
@@ -314,10 +314,10 @@ fn with_verified_manager<T>(
 /// A hosted launch for which scope membership is required. Retain the proof
 /// through enrollment so manager loss cannot turn a required launch into a
 /// fallback between the capability check and the scope request.
-pub(crate) struct HostedScope(ManagerNamespace);
+pub struct HostedScope(ManagerNamespace);
 
 impl HostedScope {
-    pub(crate) fn for_launch() -> io::Result<Option<Self>> {
+    pub fn for_launch() -> io::Result<Option<Self>> {
         if !workload::unified_hierarchy()? {
             return Ok(None);
         }
@@ -351,7 +351,7 @@ impl HostedScope {
     /// Enroll a holder or the trusted stage of a direct provider. Splitting
     /// the scope is for OOM isolation. It can fail as long as the process
     /// still belongs to the confirmed session scope.
-    pub(crate) fn enroll_divided(self, pid: u32) -> io::Result<(String, Option<ProviderScope>)> {
+    pub fn enroll_divided(self, pid: u32) -> io::Result<(String, Option<ProviderScope>)> {
         let enrolled = self.enroll(pid, true)?;
         let scope = &enrolled.membership;
         let divided = if enrolled.delegated {
@@ -381,7 +381,7 @@ impl HostedScope {
     }
 }
 
-pub(crate) fn enroll_hosted_holder() -> io::Result<()> {
+pub fn enroll_hosted_holder() -> io::Result<()> {
     if let Some(scope) = HostedScope::for_launch()? {
         scope.enroll(std::process::id(), false)?;
     }
@@ -389,7 +389,7 @@ pub(crate) fn enroll_hosted_holder() -> io::Result<()> {
 }
 
 /// Optional isolation for the standby daemon, which launches no payload.
-pub(crate) fn enroll_current_process() -> io::Result<()> {
+pub fn enroll_current_process() -> io::Result<()> {
     if !manager_available() {
         return Ok(());
     }
@@ -410,7 +410,7 @@ struct Enrolled {
 /// the provider begins in the holder's leaf and its commands can be kept
 /// apart once it runs (see [`ProviderScope::keep_commands_apart`]). The
 /// existing launch stays when no user manager or division is available.
-pub(crate) fn enroll_dividing_holder() -> io::Result<Option<ProviderScope>> {
+pub fn enroll_dividing_holder() -> io::Result<Option<ProviderScope>> {
     let Some(scope) = HostedScope::for_launch()? else {
         return Ok(None);
     };
@@ -659,14 +659,14 @@ fn session_scope(membership: &str) -> Option<&str> {
         .then_some(scope)
 }
 
-pub(crate) fn in_session_scope(pid: u32) -> io::Result<bool> {
+pub fn in_session_scope(pid: u32) -> io::Result<bool> {
     Ok(fs::read_to_string(format!("/proc/{pid}/cgroup"))?
         .lines()
         .filter_map(|line| line.strip_prefix("0::"))
         .any(|membership| session_scope(membership).is_some()))
 }
 
-pub(crate) fn confirm_session_scope(pid: u32, expected: &str) -> io::Result<()> {
+pub fn confirm_session_scope(pid: u32, expected: &str) -> io::Result<()> {
     let membership = cgroup(pid).map_err(|error| {
         io::Error::new(
             error.kind(),
@@ -684,7 +684,7 @@ pub(crate) fn confirm_session_scope(pid: u32, expected: &str) -> io::Result<()> 
 /// Holder constructors have no tracing subscriber. Their daemon checks the
 /// holder and payload after startup. A retained actor can own a direct
 /// provider in a separate session scope.
-pub(crate) fn warn_if_shared(holder: u32, root: u32) {
+pub fn warn_if_shared(holder: u32, root: u32) {
     if !manager_available() {
         return;
     }
@@ -706,8 +706,76 @@ pub(crate) fn warn_if_shared(holder: u32, root: u32) {
     }
 }
 
+/// Scope outcomes for tests of the owners that enroll their processes.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support {
+    use super::*;
+
+    pub fn rejected_scope_request() -> io::Result<()> {
+        enroll_with(
+            Command::new("false"),
+            "fixture.scope",
+            Duration::from_secs(1),
+            || panic!("failed request must not verify membership"),
+        )
+        .map(drop)
+    }
+
+    pub fn assert_separate(holder: u32, root: u32) {
+        if HostedScope::for_launch().unwrap().is_none() {
+            eprintln!("scope isolation unqualified: no provable Linux user scope");
+            return;
+        }
+        let owner = cgroup(holder).unwrap();
+        assert_ne!(owner, cgroup(std::process::id()).unwrap());
+        assert_eq!(owner, cgroup(root).unwrap());
+        assert!(session_scope(&owner).is_some(), "{owner}");
+    }
+
+    /// Each process `root` started has left its divided provider leaf for a
+    /// command leaf of the same scope.
+    pub fn assert_commands_apart(root: u32) {
+        let provider = cgroup(root).unwrap();
+        let Some(scope) = provider.strip_suffix("/provider") else {
+            eprintln!("command cgroups unqualified: provider scope undivided ({provider})");
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let children = loop {
+            let children = std::fs::read_to_string(format!("/proc/{root}/task/{root}/children"))
+                .unwrap()
+                .split_whitespace()
+                .map(|pid| pid.parse::<u32>().unwrap())
+                .collect::<Vec<_>>();
+            if !children.is_empty() {
+                break children;
+            }
+            assert!(Instant::now() < deadline, "the provider started no command");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        for child in children {
+            loop {
+                let leaf = cgroup(child).unwrap();
+                if leaf
+                    .strip_prefix(scope)
+                    .and_then(|name| name.strip_prefix("/command-"))
+                    .is_some()
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "command {child} stayed in {leaf}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     thread_local! {
@@ -1134,17 +1202,8 @@ pub(crate) mod tests {
 
     #[test]
     fn rejected_scope_request_provides_no_membership() {
-        let error = rejected_scope_request().unwrap_err();
+        let error = super::test_support::rejected_scope_request().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Other);
-    }
-    pub(crate) fn rejected_scope_request() -> io::Result<()> {
-        enroll_with(
-            Command::new("false"),
-            "fixture.scope",
-            Duration::from_secs(1),
-            || panic!("failed request must not verify membership"),
-        )
-        .map(drop)
     }
     #[test]
     fn successful_request_requires_exact_confirmed_membership() {
@@ -1195,57 +1254,6 @@ pub(crate) mod tests {
             .expect("scope helper exited before the deadline");
         assert_eq!(status.code(), Some(23));
         assert!(crate::pinned_process::PinnedChild::of_pid(pid).is_err());
-    }
-
-    pub(crate) fn assert_separate(holder: u32, root: u32) {
-        if HostedScope::for_launch().unwrap().is_none() {
-            eprintln!("scope isolation unqualified: no provable Linux user scope");
-            return;
-        }
-        let owner = cgroup(holder).unwrap();
-        assert_ne!(owner, cgroup(std::process::id()).unwrap());
-        assert_eq!(owner, cgroup(root).unwrap());
-        assert!(session_scope(&owner).is_some(), "{owner}");
-    }
-
-    /// Each process `root` started has left its divided provider leaf for a
-    /// command leaf of the same scope.
-    pub(crate) fn assert_commands_apart(root: u32) {
-        let provider = cgroup(root).unwrap();
-        let Some(scope) = provider.strip_suffix("/provider") else {
-            eprintln!("command cgroups unqualified: provider scope undivided ({provider})");
-            return;
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let children = loop {
-            let children = std::fs::read_to_string(format!("/proc/{root}/task/{root}/children"))
-                .unwrap()
-                .split_whitespace()
-                .map(|pid| pid.parse::<u32>().unwrap())
-                .collect::<Vec<_>>();
-            if !children.is_empty() {
-                break children;
-            }
-            assert!(Instant::now() < deadline, "the provider started no command");
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        for child in children {
-            loop {
-                let leaf = cgroup(child).unwrap();
-                if leaf
-                    .strip_prefix(scope)
-                    .and_then(|name| name.strip_prefix("/command-"))
-                    .is_some()
-                {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "command {child} stayed in {leaf}"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
     }
 
     #[test]

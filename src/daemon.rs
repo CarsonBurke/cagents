@@ -1,11 +1,11 @@
 #[cfg(feature = "host")]
-pub(crate) mod adopted_orphans;
+pub mod adopted_orphans;
 #[cfg(feature = "host")]
-pub(crate) mod child_events;
+pub mod child_events;
 #[cfg(feature = "host")]
 pub mod child_reaper;
 #[cfg(all(feature = "host", target_os = "macos"))]
-pub(crate) mod descendants;
+pub mod descendants;
 /// The exact-process pin the daemon waits on and signals, which no process
 /// that later takes its pid can stand in for.
 pub use crate::pinned_process::PinnedProcess;
@@ -816,7 +816,7 @@ impl ShutdownTarget {
     }
 }
 
-pub(crate) fn lease_owner_process(
+pub fn lease_owner_process(
     lock_path: &Path,
     proof: &HostSessionProof,
 ) -> Result<(u32, PinnedProcess), PlatformError> {

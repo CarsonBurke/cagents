@@ -121,13 +121,15 @@ fn current() -> Option<libc::rlimit> {
     (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0).then_some(limit)
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+/// Descriptor-limit assertions for tests of the processes the daemon starts.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support {
     use super::*;
 
     /// Call only in a private subprocess: both the limit and INHERITED belong
     /// to the process, rather than to the current test thread.
-    pub(crate) fn raise_with_fixture_limit() -> libc::rlimit {
+    pub fn raise_with_fixture_limit() -> libc::rlimit {
         let mut limit = current().unwrap();
         assert!(
             limit.rlim_max > 64,
@@ -141,7 +143,7 @@ pub(crate) mod tests {
         limit
     }
 
-    pub(crate) fn assert_daemon_limit_remains_raised(original: &libc::rlimit) {
+    pub fn assert_daemon_limit_remains_raised(original: &libc::rlimit) {
         let raised = current().unwrap();
         assert_eq!(raised.rlim_cur, ceiling(original.rlim_max));
         assert_eq!(libc::rlim_t::try_from(highest()).unwrap(), raised.rlim_cur);
@@ -149,7 +151,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn assert_process_limit(pid: u32, expected: &libc::rlimit) {
+    pub fn assert_process_limit(pid: u32, expected: &libc::rlimit) {
         let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
         let mut fields = limits
             .lines()
@@ -174,6 +176,12 @@ pub(crate) mod tests {
             "process {pid} must retain the incoming hard descriptor limit"
         );
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
 
     #[test]
     fn children_start_with_the_limit_the_daemon_was_given() {

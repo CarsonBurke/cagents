@@ -1,7 +1,7 @@
 use super::CostEstimate;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Tokens {
+pub struct Tokens {
     pub input: u64,
     pub cached_input: u64,
     pub cache_write_input: u64,
@@ -95,7 +95,7 @@ fn cost(tokens: Tokens, rates: Rates) -> Option<u128> {
 /// Cumulative usage notifications may repeat; charge only their increments at
 /// the model/tier that ran that request. Never reprice earlier turns on a toggle.
 #[derive(Debug, Default)]
-pub(crate) struct CostTracker {
+pub struct CostTracker {
     previous: Option<Tokens>,
     units: u128,
     priced: bool,

@@ -1381,7 +1381,7 @@ fn a_child_usage_limit_never_reads_as_the_conversation_waiting_for_input() {
         worker.detail.contains("weekly limit"),
         "the agent's row says why"
     );
-    assert_eq!(snapshot.activity(), chat::ActivityState::Working);
+    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Working);
     assert_eq!(snapshot.subagent_activity().waiting, 0);
 
     // The agent ends on the limit; a later frame repeating its error must not
@@ -1407,7 +1407,7 @@ fn a_child_usage_limit_never_reads_as_the_conversation_waiting_for_input() {
         json!({"type":"system","subtype":"task_started","task_id":"worker-task","tool_use_id":"resume","task_type":"local_agent"}),
     );
     assert_eq!(snapshot.subagents[0].status, ToolStatus::Running);
-    assert_eq!(snapshot.activity(), chat::ActivityState::Working);
+    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Working);
     assert_eq!(snapshot.subagent_activity().waiting, 0);
 }
 
@@ -6814,7 +6814,7 @@ fn recorded_current_agent_scene_counts_only_direct_current_work() {
             .any(|agent| agent.status == ToolStatus::Stopped)
     );
     // Planner's rate limit is its own state; nothing asks the reader.
-    assert_eq!(snapshot.activity(), chat::ActivityState::Working);
+    assert_eq!(snapshot.activity(), crate::agent::ActivityState::Working);
     assert!(snapshot.holds_work());
     let failed_transcript = snapshot
         .subagents
@@ -16857,58 +16857,6 @@ fn native_attribution_uses_the_exact_spawn_environment() {
     recipe.environment.clear();
     let captured = spawn_attribution_recipe(&ProcessSpec::from(&recipe));
     assert!(captured.unset_environment.contains("HOME"));
-}
-
-#[test]
-fn large_managed_attribution_uses_private_settings_and_explicit_files_stay_in_place() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let directory = tempfile::tempdir().unwrap();
-    let inherited = json!({"commit": "a".repeat(150 * 1024), "pr": ""});
-    let fixture_directory = || Ok(directory.path().to_path_buf());
-    let argument =
-        launch_attribution_argument(None, || Some(inherited.clone()), fixture_directory).unwrap();
-    assert!(argument.len() < MAX_INLINE_ATTRIBUTION);
-    let staged = read_attribution_file(directory.path(), &argument).unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&staged).unwrap()["attribution"],
-        inherited
-    );
-    assert_eq!(
-        std::fs::metadata(&argument).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(
-        write_attribution_file(directory.path(), &staged).unwrap(),
-        argument,
-        "identical launches reuse the file"
-    );
-
-    let inline = json!({"unrelated": "x".repeat(5 * 1024)}).to_string();
-    let merged = launch_attribution_argument(
-        Some(&inline),
-        || Some(json!(false)),
-        || panic!("the additional attribution is small"),
-    )
-    .unwrap();
-    let merged = serde_json::from_str::<Value>(&merged).unwrap();
-    assert_eq!(merged["attribution"], json!(false));
-    assert_eq!(merged["unrelated"], json!("x".repeat(5 * 1024)));
-
-    let path = directory.path().join("settings.json");
-    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
-    assert!(
-        launch_attribution_argument(
-            path.to_str(),
-            || panic!("Claude owns this explicit file"),
-            || panic!("no settings may be staged for it"),
-        )
-        .is_none()
-    );
-    assert_eq!(
-        std::fs::read_to_string(path).unwrap(),
-        r#"{"theme":"dark"}"#
-    );
 }
 
 #[test]

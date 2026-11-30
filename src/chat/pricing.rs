@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "host")]
 mod tracker;
 #[cfg(feature = "host")]
-pub(crate) use tracker::{CostTracker, Tokens};
+pub use tracker::{CostTracker, Tokens};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostEstimate {

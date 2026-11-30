@@ -133,7 +133,7 @@ pub fn peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
 /// Returns the underlying error when the socket cannot be queried, and
 /// `InvalidData` when the kernel's answer is not the expected record.
 #[cfg(target_os = "macos")]
-pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     /// `XUCRED_VERSION` from `<sys/ucred.h>`.
     const XUCRED_VERSION: libc::c_uint = 0;
     // SAFETY: all-zero bytes are a valid `xucred`, which getsockopt overwrites.
@@ -170,7 +170,7 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 ///
 /// As [`peer_credentials`].
 #[cfg(all(target_os = "linux", feature = "host"))]
-pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     peer_credentials(stream).map(|credentials| credentials.uid)
 }
 
@@ -180,7 +180,7 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 /// changes it; Darwin names the last process to use the end, which is then
 /// `recipient`.
 #[cfg(feature = "host")]
-pub(crate) fn handed_end_peer<T>(creator: T, recipient: T) -> T {
+pub fn handed_end_peer<T>(creator: T, recipient: T) -> T {
     #[cfg(target_os = "linux")]
     {
         let _ = recipient;
@@ -205,7 +205,7 @@ impl PinnedProcess {
     /// The caller has already read the peer credentials from this socket.
     /// Older Linux and Darwin resolve the peer's numeric PID instead.
     #[cfg(feature = "host")]
-    pub(crate) fn socket_peer(stream: &UnixStream, pid: u32) -> io::Result<Self> {
+    pub fn socket_peer(stream: &UnixStream, pid: u32) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         {
             let mut fd: libc::c_int = -1;
@@ -262,7 +262,7 @@ impl PinnedProcess {
     /// # Errors
     ///
     /// As [`open`](Self::open), except that an unreaped zombie is pinned.
-    pub(crate) fn open_unreaped(pid: u32) -> io::Result<Self> {
+    pub fn open_unreaped(pid: u32) -> io::Result<Self> {
         if pid <= 1 || libc::pid_t::try_from(pid).is_err() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
         }
@@ -337,7 +337,7 @@ impl PinnedProcess {
     /// exited, and from then on for as long as the pin lives, whether or not
     /// anything has looked at it. It is only ever polled: reading it, or
     /// anything else, would consume what it reports.
-    pub(crate) fn exit_readiness(&self) -> BorrowedFd<'_> {
+    pub fn exit_readiness(&self) -> BorrowedFd<'_> {
         self.pin.descriptor().as_fd()
     }
 
@@ -348,7 +348,7 @@ impl PinnedProcess {
     ///
     /// Returns the underlying error when the pin cannot be queried.
     #[cfg(feature = "host")]
-    pub(crate) fn reaped(&self) -> io::Result<bool> {
+    pub fn reaped(&self) -> io::Result<bool> {
         self.pin.reaped(self.pid)
     }
 
@@ -372,7 +372,7 @@ impl PinnedProcess {
     /// # Errors
     ///
     /// Returns the underlying error when the pin cannot be waited on.
-    pub(crate) fn wait_for_exit(&self, timeout: Duration) -> io::Result<bool> {
+    pub fn wait_for_exit(&self, timeout: Duration) -> io::Result<bool> {
         self.wait_for_exit_until(std::time::Instant::now() + timeout)
     }
 
@@ -451,7 +451,7 @@ impl PinnedProcess {
     }
 
     #[cfg(all(target_os = "macos", feature = "host"))]
-    pub(crate) fn parent_pid(&self) -> io::Result<u32> {
+    pub fn parent_pid(&self) -> io::Result<u32> {
         self.while_running(imp::bsd_info(self.pid).map(|info| info.pbi_ppid))
     }
 
@@ -509,7 +509,7 @@ impl PinnedProcess {
     /// When the pinned process started, in `mach_absolute_time` ticks since
     /// boot: with the pid, an identity no later process can share.
     #[cfg(target_os = "macos")]
-    pub(crate) fn started_ticks(&self) -> u64 {
+    pub fn started_ticks(&self) -> u64 {
         self.pin.started_ticks()
     }
 
@@ -584,7 +584,7 @@ impl PinnedChild {
 
     /// The pin as a process pin, for what does not depend on the child being
     /// this process's own.
-    pub(crate) fn process(&self) -> &PinnedProcess {
+    pub fn process(&self) -> &PinnedProcess {
         &self.process
     }
 
@@ -614,7 +614,7 @@ impl PinnedChild {
     ///
     /// Returns the underlying error for any failure other than the child
     /// being gone.
-    pub(crate) fn signal(&self, signal: libc::c_int) -> io::Result<bool> {
+    pub fn signal(&self, signal: libc::c_int) -> io::Result<bool> {
         self.process.signal(signal)
     }
 
@@ -625,7 +625,7 @@ impl PinnedChild {
     /// # Errors
     ///
     /// Returns the underlying error when the status cannot be read.
-    pub(crate) fn exit_status(&self, flags: libc::c_int) -> io::Result<Option<ExitStatus>> {
+    pub fn exit_status(&self, flags: libc::c_int) -> io::Result<Option<ExitStatus>> {
         crate::process::identity::child_exit_status(
             self.process.pin.descriptor(),
             self.pid(),
@@ -732,7 +732,7 @@ pub(crate) fn children_of(pid: u32) -> io::Result<Vec<u32>> {
 /// Returns `NotFound` when no process holds `pid`, and the underlying error
 /// for every other failure.
 #[cfg(target_os = "macos")]
-pub(crate) fn started_ticks_of(pid: u32) -> io::Result<u64> {
+pub fn started_ticks_of(pid: u32) -> io::Result<u64> {
     imp::start_of(pid).map(imp::Start::ticks)
 }
 

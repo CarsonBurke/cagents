@@ -2961,7 +2961,7 @@ exec /bin/sleep 60
         let paths = crate::daemon::RuntimePaths::discover().unwrap();
         let first = source.proof.clone().unwrap();
         let lease = crate::daemon::HostLease::acquire(&paths, &first).unwrap();
-        let limit = crate::descriptor_limit::tests::raise_with_fixture_limit();
+        let limit = crate::descriptor_limit::test_support::raise_with_fixture_limit();
         let mut holder = spawn(spec.clone(), source.clone()).unwrap();
         assert!(
             context.outcome() == LaunchOutcome::Uncertain,
@@ -2993,10 +2993,13 @@ exec /bin/sleep 60
         }
         assert_eq!(std::fs::metadata(temp).unwrap().mode() & 0o777, 0o700);
         std::fs::create_dir(temp.join(".git")).unwrap();
-        crate::descriptor_limit::tests::assert_process_limit(record.root.pid as u32, &limit);
-        crate::descriptor_limit::tests::assert_process_limit(record.holder.pid as u32, &limit);
-        crate::descriptor_limit::tests::assert_daemon_limit_remains_raised(&limit);
-        crate::daemon::process_scope::tests::assert_separate(
+        crate::descriptor_limit::test_support::assert_process_limit(record.root.pid as u32, &limit);
+        crate::descriptor_limit::test_support::assert_process_limit(
+            record.holder.pid as u32,
+            &limit,
+        );
+        crate::descriptor_limit::test_support::assert_daemon_limit_remains_raised(&limit);
+        crate::daemon::process_scope::test_support::assert_separate(
             record.holder.pid as u32,
             record.root.pid as u32,
         );
@@ -3024,7 +3027,7 @@ exec /bin/sleep 60
             )
             .unwrap();
         // The confirmed server's commands get cgroups of their own.
-        crate::daemon::process_scope::tests::assert_commands_apart(record.root.pid as u32);
+        crate::daemon::process_scope::test_support::assert_commands_apart(record.root.pid as u32);
         holder.preserve();
         drop(lease);
         let mut successor = first;
@@ -4045,8 +4048,9 @@ exec /bin/sleep 60
         let context = std::sync::Arc::new(crate::chat::protocol::ExecutionContext::new(Some(
             std::sync::Arc::new(std::fs::File::open(working.path()).unwrap()),
         )));
-        let fixture =
-            crate::daemon::owned_children::tests::provider_with_detached_work(working.path());
+        let fixture = crate::daemon::owned_children::test_support::provider_with_detached_work(
+            working.path(),
+        );
         let spec = ProcessSpec {
             stdout_noise: None,
             followed: false,
@@ -4069,8 +4073,10 @@ exec /bin/sleep 60
         context.installed();
         assert!(holder.sparing_release);
         let holder_pid = holder.identity.record.holder.pid;
-        let work =
-            crate::daemon::owned_children::tests::detached_work_under(working.path(), holder_pid);
+        let work = crate::daemon::owned_children::test_support::detached_work_under(
+            working.path(),
+            holder_pid,
+        );
         let (detached, running, left) = (work.detached, work.running, work.left);
         let detached = Process::read(detached).unwrap();
         let running = Process::read(running).unwrap();
@@ -4089,7 +4095,8 @@ exec /bin/sleep 60
         );
         assert!(
             [&detached, &left].into_iter().all(|process| {
-                process.is_current() && crate::daemon::owned_children::tests::alive(process.pid)
+                process.is_current()
+                    && crate::daemon::owned_children::test_support::alive(process.pid)
             }),
             "what the provider leaves running keeps running"
         );

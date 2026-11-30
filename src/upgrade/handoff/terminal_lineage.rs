@@ -251,7 +251,7 @@ impl Store {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn append_native_source(
+    pub fn append_native_source(
         &self,
         head: Option<String>,
         source: &chat::Session,
@@ -263,7 +263,7 @@ impl Store {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn visit_native_sources(
+    pub fn visit_native_sources(
         head: &str,
         visit: impl FnMut(chat::Session) -> bool,
     ) -> Result<(), String> {

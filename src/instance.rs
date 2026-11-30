@@ -347,7 +347,7 @@ impl Drop for OwnedLock {
     }
 }
 
-pub(crate) fn owned_lock(path: &Path, operation: i32) -> io::Result<OwnedLock> {
+pub fn owned_lock(path: &Path, operation: i32) -> io::Result<OwnedLock> {
     owned_file_lock(open_owned_lock(path)?, operation)
 }
 
