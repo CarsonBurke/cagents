@@ -717,6 +717,8 @@ impl Cagents {
         }
         self.pane_follow_focus_regained();
         self.device_source_activity(true);
+        // Someone is back to look: a project the device lost is read now.
+        self.device_ui.probe.wake(Instant::now());
         Task::batch([
             // A request that arrived while away is offered on return.
             self.read_owed_automation_requests(),
