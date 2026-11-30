@@ -13218,12 +13218,22 @@ impl Cagents {
                     ]
                     .into_iter()
                     .chain(agent_indicator)
-                    .chain([
-                        crate::ui_controls::button::secondary("Open in system browser")
-                            .id(card_control_id(id, "browser.system"))
-                            .on_press(Message::OpenBrowserInSystem(id))
-                            .into(),
-                    ])
+                    .chain([{
+                        let system =
+                            crate::ui_controls::button::secondary("Open in system browser")
+                                .id(card_control_id(id, "browser.system"))
+                                .on_press(Message::OpenBrowserInSystem(id));
+                        // The agent's page leaves its own profile for the
+                        // person's browser, where the person's sign-ins are.
+                        if agent_page {
+                            crate::interaction::tooltip_above(
+                                system,
+                                "Opens this page in your own browser, with your sign-ins",
+                            )
+                        } else {
+                            system.into()
+                        }
+                    }])
                     // Logins go to the person's profile, which an agent's
                     // page doesn't use.
                     .chain((!agent_page).then(|| {

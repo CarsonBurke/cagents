@@ -169,7 +169,7 @@ fn the_window_knows_owners_through_the_newest_model_or_edge() {
 
 #[test]
 fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
-    let agent = indicator("Ada", BrowserControl::Agent, true);
+    let agent = indicator("Ada", BrowserControl::Agent, AgentPages::Run);
     assert_eq!(agent.chip, "Ada");
     assert!(
         agent
@@ -184,7 +184,7 @@ fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
             control: BrowserControl::Person,
         })
     );
-    let person = indicator("Ada", BrowserControl::Person, true);
+    let person = indicator("Ada", BrowserControl::Person, AgentPages::Run);
     assert!(person.tip.contains("you took it over"));
     assert_eq!(
         person.action,
@@ -194,30 +194,40 @@ fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
             control: BrowserControl::Agent,
         })
     );
-    let ended = indicator("Ada", BrowserControl::Ended, true);
+    let ended = indicator("Ada", BrowserControl::Ended, AgentPages::Run);
     assert_eq!(ended.action, None);
     assert!(ended.tip.contains("has ended"));
     // The chip stays short; the tooltip keeps the whole name.
     let long = "a".repeat(INDICATOR_NAME + 5);
-    let shortened = indicator(&long, BrowserControl::Agent, true);
+    let shortened = indicator(&long, BrowserControl::Agent, AgentPages::Run);
     assert_eq!(shortened.chip, format!("{}…", "a".repeat(INDICATOR_NAME)));
     assert!(shortened.tip.starts_with(&long));
 }
 
 #[test]
 fn where_agents_pages_cannot_run_the_indicator_only_names_the_agent() {
-    for control in [BrowserControl::Agent, BrowserControl::Person] {
-        let shown = indicator("Ada", control, false);
-        assert_eq!(shown.chip, "Ada");
-        assert_eq!(shown.action, None);
-        assert!(shown.tip.starts_with("Ada opened this page."));
-        assert!(!shown.tip.contains("Take over"));
+    for (pages, why) in [
+        (
+            AgentPages::NoBrowser,
+            "Agents' pages need the integrated browser.",
+        ),
+        (
+            AgentPages::EngineCannot,
+            "This browser engine can't open agents' pages.",
+        ),
+    ] {
+        for control in [BrowserControl::Agent, BrowserControl::Person] {
+            let shown = indicator("Ada", control, pages);
+            assert_eq!(shown.chip, "Ada");
+            assert_eq!(shown.action, None);
+            assert_eq!(shown.tip, format!("Ada opened this page. {why}"));
+        }
+        assert!(
+            indicator("Ada", BrowserControl::Ended, pages)
+                .tip
+                .contains("has ended")
+        );
     }
-    assert!(
-        indicator("Ada", BrowserControl::Ended, false)
-            .tip
-            .contains("has ended")
-    );
 }
 
 #[cfg(feature = "integrated-browser")]

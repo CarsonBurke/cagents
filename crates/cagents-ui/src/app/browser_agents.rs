@@ -314,7 +314,25 @@ pub(super) struct HandOver {
 /// The longest agent name the chip shows whole.
 const INDICATOR_NAME: usize = 16;
 
-pub(super) fn indicator(name: &str, control: BrowserControl, runs: bool) -> Indicator {
+/// Whether, and if not why not, this window runs agents' pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AgentPages {
+    Run,
+    /// The engine has no profile apart from the person's to run one in.
+    #[cfg_attr(
+        not(feature = "integrated-browser"),
+        allow(dead_code, reason = "a browserless window has no engine")
+    )]
+    EngineCannot,
+    /// Browserless, nothing runs a page.
+    #[cfg_attr(
+        feature = "integrated-browser",
+        allow(dead_code, reason = "this window has a browser")
+    )]
+    NoBrowser,
+}
+
+pub(super) fn indicator(name: &str, control: BrowserControl, pages: AgentPages) -> Indicator {
     let mut chip: String = name.chars().take(INDICATOR_NAME).collect();
     if name.chars().nth(INDICATOR_NAME).is_some() {
         chip.push('…');
@@ -322,9 +340,15 @@ pub(super) fn indicator(name: &str, control: BrowserControl, runs: bool) -> Indi
     match control {
         // Nothing runs the page here, so neither of them can use it and
         // there is nothing to hand over.
-        BrowserControl::Agent | BrowserControl::Person if !runs => Indicator {
+        BrowserControl::Agent | BrowserControl::Person if pages != AgentPages::Run => Indicator {
             chip,
-            tip: format!("{name} opened this page. Agents' pages need the integrated browser."),
+            tip: format!(
+                "{name} opened this page. {}",
+                match pages {
+                    AgentPages::NoBrowser => "Agents' pages need the integrated browser.",
+                    _ => "This browser engine can't open agents' pages.",
+                }
+            ),
             action: None,
         },
         BrowserControl::Agent => Indicator {
@@ -357,13 +381,16 @@ pub(super) fn indicator(name: &str, control: BrowserControl, runs: bool) -> Indi
     }
 }
 
-/// Whether this window runs agents' pages. Browserless, nothing runs a page;
-/// Servo has no profile apart from the person's to run one in.
-fn runs_agents_pages() -> bool {
+/// Whether this window runs agents' pages.
+fn agent_pages() -> AgentPages {
     #[cfg(feature = "integrated-browser")]
-    return crate::browser::separates_profiles();
+    return if crate::browser::separates_profiles() {
+        AgentPages::Run
+    } else {
+        AgentPages::EngineCannot
+    };
     #[cfg(not(feature = "integrated-browser"))]
-    false
+    AgentPages::NoBrowser
 }
 
 /// What a browser pane's notice says when the person asked an agent's page
@@ -1197,8 +1224,7 @@ impl Cagents {
         browser: BrowserId,
     ) -> Option<Element<'a, Message>> {
         let agent = self.browser_agent(browser)?;
-        let Indicator { chip, tip, action } =
-            indicator(&agent.name, agent.control, runs_agents_pages());
+        let Indicator { chip, tip, action } = indicator(&agent.name, agent.control, agent_pages());
         let tone = match agent.control {
             BrowserControl::Agent => design::Tone::Themed(design::accent_color),
             BrowserControl::Person | BrowserControl::Ended => {
@@ -1269,7 +1295,14 @@ impl Cagents {
         widget::container(
             widget::container(
                 widget::column::with_children(vec![
-                    design::title("Waiting for the cagents daemon").into(),
+                    // Connected, the daemon is a moment from answering; its
+                    // workspace store being away is its own notice's.
+                    design::title(if self.daemon_health_ui.health.unavailable() {
+                        "Waiting for the cagents daemon"
+                    } else {
+                        "Checking whose page this is"
+                    })
+                    .into(),
                     widget::text(
                         "This page opens once the daemon says whether you or an agent opened it, so an agent's page never opens with your sign-ins. To use the pane now, open it blank, with its address ready to go to.",
                     )
