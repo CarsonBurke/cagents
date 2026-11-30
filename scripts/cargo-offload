@@ -2257,7 +2257,7 @@ if command == "lease":
             # slot is trimmed.
             try:
                 start_agent(["trim-free", base, budget, floor])
-            except OSError:
+            except Exception:
                 pass  # The next lease trims them.
         def trim_alongside():
             try:
