@@ -1194,7 +1194,7 @@ impl Cagents {
                 widget::column::with_children(vec![
                     design::title(crate::browser::AGENT_ENGINE_NEEDED).into(),
                     widget::text(
-                        "Each agent's pages run apart from yours, with none of your sign-ins, which this build's browser engine can't do.",
+                        "Each agent's pages run apart from yours, with none of your sign-ins, which this engine can't do.",
                     )
                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                     .width(Length::Fill)
