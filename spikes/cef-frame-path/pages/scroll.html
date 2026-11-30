@@ -1,0 +1,14 @@
+<!doctype html><html><head><meta charset="utf-8"><title>scroll</title>
+<style>
+body{margin:0;font:16px/1.5 sans-serif;background:#fafafa;color:#222}
+article{max-width:900px;margin:0 auto;padding:24px}
+.card{margin:16px 0;padding:16px;border-radius:12px;background:linear-gradient(135deg,#fff,#e8eefc);box-shadow:0 2px 8px #0002}
+.bar{height:120px;border-radius:8px;background:repeating-linear-gradient(45deg,#c33 0 20px,#36c 20px 40px)}
+</style></head><body><article id=a></article>
+<script>
+const a=document.getElementById('a');
+const words='lorem ipsum dolor sit amet consectetur adipiscing elit sed do eiusmod tempor incididunt ut labore et dolore magna aliqua'.split(' ');
+for(let i=0;i<1200;i++){const d=document.createElement('div');d.className='card';
+ let t='';for(let j=0;j<60;j++)t+=words[(i*7+j*3)%words.length]+' ';
+ d.innerHTML=`<h3>Section ${i}</h3><p>${t}</p>`+(i%3==0?'<div class=bar></div>':'');a.appendChild(d);}
+</script><script src="reporter.js"></script></body></html>

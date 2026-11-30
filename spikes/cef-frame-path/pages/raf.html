@@ -1,0 +1,11 @@
+<!doctype html><html><head><meta charset="utf-8"><title>raf</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#000}canvas{display:block;width:100vw;height:100vh}</style></head>
+<body><canvas id=c></canvas><script>
+const c=document.getElementById('c'),g=c.getContext('2d');
+function size(){c.width=innerWidth;c.height=innerHeight}size();addEventListener('resize',size);
+function draw(t){const w=c.width,h=c.height,x=(t/4)%w;
+ const gr=g.createLinearGradient(x,0,x+w,h);gr.addColorStop(0,'#123');gr.addColorStop(.5,'#c63');gr.addColorStop(1,'#123');
+ g.fillStyle=gr;g.fillRect(0,0,w,h);g.fillStyle='#fff';g.font='48px sans-serif';g.fillText(t.toFixed(0),40,80);
+ requestAnimationFrame(draw)}
+requestAnimationFrame(draw);
+</script><script src="reporter.js"></script></body></html>

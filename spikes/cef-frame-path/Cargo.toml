@@ -1,0 +1,19 @@
+# Throwaway prototype for issue #5557, spike item 1 (CEF frame path).
+# Its own workspace, so the product graph and lane isolation never see it.
+[package]
+name = "cef-frame-path"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+cef = { version = "=158.0.0", default-features = false }
+ash = "0.38"
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+
+[profile.release]
+debug = 1

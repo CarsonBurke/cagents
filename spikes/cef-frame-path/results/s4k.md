@@ -1,0 +1,3 @@
+label | paint fps | paint int p50/p99/max ms | late | cb us p50/p95/p99/max | gpu copy us p50/p95 | fence us p50 | import us p50 | src-signaled% | present fps | present int p50/p95/max | commit->present p50 | refresh ms | pool-exh | MPx copied | cpu% | gpu busy% | rAF
+snap-scroll-4k | 57.0 | 16.7/42.2/318.8 | 9 | 2296/4234/11475/38624 | 1230/1406 | 1897 | 2 | 100 | 56.7 | 16.7/16.7/316.7 | 28.6 | 16.667 | 3 | 8.29 | browser=15.9 gpu=20.8 renderer=13.8 | 14.5 | fps=60.0 max_gap_ms=16.8 scrollY=19048
+spinner-4k | 59.9 | 16.7/21.5/45.9 | 3 | 340/1134/2437/3895 | 14/16 | 141 | 1 | 100 | 60.6 | 16.7/16.7/50.0 | 13.5 | 16.667 | 0 | 0.01 | browser=6.2 gpu=8.4 renderer=5.6 | 8.8 | fps=60.0 max_gap_ms=16.8 scrollY=0

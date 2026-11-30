@@ -1,0 +1,2 @@
+snap-scroll-4k SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/scroll.html SPIKE_SCROLL_DELTA=20 SPIKE_SECONDS=8 SPIKE_WARMUP=1 SPIKE_SNAP=1 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+spinner-4k SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/spinner.html SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE

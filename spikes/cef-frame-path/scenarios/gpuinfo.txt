@@ -1,0 +1,1 @@
+gpuinfo SPIKE_URL=chrome://gpu SPIKE_SECONDS=1 SPIKE_WARMUP=4 SPIKE_DUMP_JS_FILE=/var/tmp/cagents-5557-spike/proto/pages/dump-text.js

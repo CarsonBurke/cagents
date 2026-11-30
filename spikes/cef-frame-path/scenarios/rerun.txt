@@ -1,0 +1,5 @@
+spinner SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/spinner.html SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+spinner-fullcopy SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/spinner.html SPIKE_COPY=full SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+video SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/video.html SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+scroll-ext60 SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/scroll.html SPIKE_SCROLL_DELTA=20 SPIKE_BEGIN=external:60 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
+raf-ext165-rate165 SPIKE_URL=file:///var/tmp/cagents-5557-spike/proto/pages/raf.html SPIKE_BEGIN=external:165 SPIKE_FRAME_RATE=165 SPIKE_SECONDS=8 SPIKE_WARMUP=2 SPIKE_CEF_FLAGS=--enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE
