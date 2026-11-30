@@ -454,6 +454,22 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                 self.assert_build_prefix(2)
                 self.assertFalse(self.dist.exists())
 
+    def test_release_accepts_simdutfs_cpuid_dispatched_avx512_kernels_only(self):
+        kernel = ("0000000000000000 <_ZNK7simdutf7icelake14implementation13validate_utf8EPKcm>:\n"
+                  "   0:\t62 f1 7d 29 ef c0\t vpxord %ymm0,%ymm0,%ymm0{%k1}\n"
+                  "   6:\tc4 e2 f1 f7 c0\t shlx %rcx,%rax,%rax\n")
+        self.reset_outputs()
+        result = self.package_release(MOCK_GHOSTTY_INSTRUCTION=kernel)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The same instruction in any other function still fails the release.
+        self.reset_outputs()
+        result = self.package_release(MOCK_GHOSTTY_INSTRUCTION=kernel + (
+            "0000000000000040 <ghostty_terminal_vt_write>:\n"
+            "  40:\t62 f1 7d 29 ef c0\t vpxord %ymm0,%ymm0,%ymm0{%k1}\n"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("non-baseline x86-64 instruction in ghostty_terminal_vt_write", result.stderr)
+        self.assertFalse(self.dist.exists())
+
     def test_release_requires_a_disassembled_ghostty_archive(self):
         for overrides, error in (
             ({"MOCK_MISSING_GHOSTTY": "1"}, "expected exactly one linked Ghostty archive"),

@@ -47,9 +47,10 @@ impl<'cb> Terminal<'cb> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: a null allocator selects the library's default.
         from_result(unsafe { ffi::ghostty_terminal_new(std::ptr::null(), &raw mut raw, options.cols, options.rows) })?;
+        let inner = NonNull::new(raw).ok_or(Error::OutOfMemory)?;
         let effects = NonNull::from(Box::leak(Box::<Effects<'cb>>::default()));
         let terminal = Self {
-            inner: NonNull::new(raw).ok_or(Error::OutOfMemory)?,
+            inner,
             effects: Some(effects),
             _effects: PhantomData,
         };

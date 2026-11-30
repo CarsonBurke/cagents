@@ -22,19 +22,30 @@ def check_ghostty_baseline(search_paths):
     # These BMI2 shifts also appeared in the native release archive and
     # can leak from hosts without AVX-512.
     bmi2_shift = re.compile(r"^(shlx|sarx|shrx)[lq]?$")
+    symbol = re.compile(r"^[0-9a-f]+ <(.+)>:$")
+    # simdutf's AVX-512 kernels, which libghostty-vt 1.0 keeps: simdutf runs
+    # them only after CPUID reports AVX-512, so they cannot fault.
+    dispatched = ("_ZN7simdutf7icelake", "_ZNK7simdutf7icelake")
     decoded = False
+    function = ""
     with subprocess.Popen(
         ["objdump", "-d", "--insn-width=16", str(archive)],
         stdout=subprocess.PIPE, encoding="utf-8", errors="replace",
     ) as child:
         for line in child.stdout:
+            if heading := symbol.match(line):
+                function = heading[1]
+                continue
             match = instruction.match(line)
             if match:
                 decoded = True
+                if function.startswith(dispatched):
+                    continue
                 if match[1] == "62" or bmi2_shift.fullmatch(match[2]):
                     child.terminate()
                     raise CargoArtifactError(
-                        f"{archive} contains a non-baseline x86-64 instruction: {line.strip()}"
+                        f"{archive} contains a non-baseline x86-64 instruction in {function or 'an unnamed function'}: "
+                        f"{line.strip()}"
                     )
         if child.wait() or not decoded:
             raise CargoArtifactError(f"could not disassemble Ghostty archive: {archive}")

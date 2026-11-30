@@ -3,6 +3,9 @@
 use crate::{ffi, screen::GridRef};
 
 /// The cells from one grid reference to another, valid as long as both are.
+///
+/// Format it only with the terminal its references came from: the lifetime
+/// ties it to a borrow of a terminal, not to which one.
 #[derive(Clone, Debug)]
 pub struct Selection<'t> {
     pub(crate) inner: ffi::Selection,

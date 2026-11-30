@@ -153,8 +153,16 @@ impl<'t> Formatter<'t> {
         formatter.set(ffi::FormatterOption::EXTRAS, &options.extras);
         if let Some(selection) = &options.selection {
             // A selection of refs from this terminal is valid; the borrow of
-            // the terminal keeps them current.
-            formatter.set(ffi::FormatterOption::SELECTION, selection);
+            // the terminal keeps them current. The library rejects any other,
+            // which must not silently format the whole screen instead.
+            // SAFETY: SELECTION takes a GhosttySelection.
+            from_result(unsafe {
+                ffi::ghostty_formatter_set(
+                    formatter.inner.as_ptr(),
+                    ffi::FormatterOption::SELECTION,
+                    std::ptr::from_ref(selection).cast(),
+                )
+            })?;
         }
         Ok(formatter)
     }

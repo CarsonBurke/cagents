@@ -135,7 +135,9 @@ fn build_release() {
         release.source.1,
         release.deps.1,
         &zig_version,
-        zig_target.unwrap_or("native"),
+        // The Rust target, which also tells apart native builds of different
+        // machines sharing one cache directory.
+        &target,
         optimize,
         FEATURES,
     ] {
@@ -147,25 +149,25 @@ fn build_release() {
     let build = builds.join(&key);
     create_dir(&builds);
 
+    // One build per key at a time; the others wait for it and reuse it. The
+    // lock is held through the copy below, so another key's prune never
+    // removes this build while it is read.
+    let lock = File::create(builds.join(format!("{key}.lock")))
+        .unwrap_or_else(|error| panic!("open the build lock in {}: {error}", builds.display()));
+    lock.lock()
+        .unwrap_or_else(|error| panic!("lock {}: {error}", builds.display()));
     if !build.join("complete").is_file() {
-        // One build per key at a time; the others wait for it and reuse it.
-        let lock = File::create(builds.join(format!("{key}.lock")))
-            .unwrap_or_else(|error| panic!("open the build lock in {}: {error}", builds.display()));
-        lock.lock()
-            .unwrap_or_else(|error| panic!("lock {}: {error}", builds.display()));
-        if !build.join("complete").is_file() {
-            zig_build(
-                &release,
-                &cache,
-                &build,
-                &out_dir,
-                &zig,
-                &zig_version,
-                zig_target,
-                optimize,
-            );
-            prune(&builds, &key);
-        }
+        zig_build(
+            &release,
+            &cache,
+            &build,
+            &out_dir,
+            &zig,
+            &zig_version,
+            zig_target,
+            optimize,
+        );
+        prune(&builds, &key);
     }
     // Mark the build used, then copy it into OUT_DIR so a pruned cache never
     // breaks a later link of this target.
@@ -176,6 +178,7 @@ fn build_release() {
     let installed = out_dir.join("ghostty-vt");
     let _ = fs::remove_dir_all(&installed);
     copy_tree(&build, &installed);
+    drop(lock);
 
     println!("cargo:rustc-link-search=native={}", installed.join("lib").display());
     println!("cargo:rustc-link-lib=static=ghostty-vt");
@@ -302,13 +305,14 @@ fn archive(archives: &Path, name: &str, hash: &str) -> PathBuf {
     let release = release();
     let partial = archives.join(format!("{name}.partial-{}", std::process::id()));
     eprintln!("downloading {name}");
-    run(
+    run_or(
         Command::new("curl")
             .args(["--proto", "=https", "--tlsv1.2", "--fail", "--location", "--silent"])
             .args(["--show-error", "--retry", "3", "--output"])
             .arg(&partial)
             .arg(format!("{RELEASES}/{}/{name}", release.version)),
         &format!("download {name}"),
+        &format!("; download it from {RELEASES}/ into a directory and set GHOSTTY_VT_ARCHIVE_DIR to it"),
     );
     let actual = sha256_file(&partial);
     if actual != hash {
@@ -358,10 +362,15 @@ fn prune(builds: &Path, keep: &str) {
         let stale = used.map_or(true, |used| {
             now.duration_since(used).unwrap_or_default() > CACHE_LIFETIME
         });
-        // A build without its marker may still be another build's staging.
+        // A build without its marker may still be another build's staging,
+        // and one whose lock is held is being built or copied.
         if stale && entry.path().join("complete").exists() {
-            let _ = fs::remove_dir_all(entry.path());
-            let _ = fs::remove_file(builds.join(format!("{name}.lock")));
+            let Ok(lock) = File::open(builds.join(format!("{name}.lock"))) else {
+                continue;
+            };
+            if lock.try_lock().is_ok() {
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
     }
 }
@@ -457,8 +466,12 @@ fn create_dir(dir: &Path) {
 }
 
 fn run(command: &mut Command, context: &str) {
+    run_or(command, context, "");
+}
+
+fn run_or(command: &mut Command, context: &str, advice: &str) {
     let status = command
         .status()
-        .unwrap_or_else(|error| panic!("{context}: {error}"));
-    assert!(status.success(), "{context} failed with {status}");
+        .unwrap_or_else(|error| panic!("{context}: {error}{advice}"));
+    assert!(status.success(), "{context} failed with {status}{advice}");
 }
