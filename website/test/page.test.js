@@ -318,6 +318,7 @@ test("the Features menu lists every feature page with its icon and summary, on e
     const header = html.slice(html.indexOf('<header class="nav"'), html.indexOf("</header>"));
     assert.deepEqual([...header.matchAll(/class="button primary compact" data-for="([^"]+)"/g)].map(([, platforms]) => platforms),
       ["linux", "mac", "other android"]);
+    assert.match(header, /data-for="linux" href="[^"]+" aria-label="Install on Linux">Install</);
   }
   for (const [, page] of pages) assert.ok(GROUPS.includes(page.group), `${page.name} is in no menu group`);
 });

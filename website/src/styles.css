@@ -446,7 +446,11 @@ kbd + kbd {
 }
 
 .menu-item[aria-current="page"] {
-  background: color-mix(in srgb, var(--coral) 9%, transparent);
+  background: color-mix(in srgb, var(--coral) 12%, transparent);
+}
+
+.menu-item[aria-current="page"] .menu-name {
+  color: var(--accent-text);
 }
 
 .menu-icon {

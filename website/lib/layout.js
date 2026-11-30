@@ -5,8 +5,9 @@ import { INSTALL_GUIDE } from "./release.js";
 
 // The visitor's own download, filled in by renderDownloads; elsewhere, the
 // install guide. iPhones get none (see styles.css).
-const download = (label) => `<a class="button primary compact" data-for="linux" href="%%linux.href%%">${label("linux")}</a>
-          <a class="button primary compact" data-for="mac" href="%%mac.href%%">${label("mac")}</a>
+// The header's short label names the platform to assistive technology.
+const download = (label, name = () => "") => `<a class="button primary compact" data-for="linux" href="%%linux.href%%"${name("linux")}>${label("linux")}</a>
+          <a class="button primary compact" data-for="mac" href="%%mac.href%%"${name("mac")}>${label("mac")}</a>
           <a class="button primary compact" data-for="other android" href="${INSTALL_GUIDE}">Install</a>`;
 
 // `feature` names the feature page being rendered, or is undefined for the
@@ -21,7 +22,7 @@ export function renderLayout(html, root, { feature } = {}) {
       .replace("<!--features-menu-->", () => renderFeaturesMenu({ home, current: feature }))
       .replace("<!--features-sheet-->", () => renderFeaturesMenu({ home, current: feature, scope: "sheet" }))
       .replaceAll(/<!--icon:([a-z]+)-->/g, (_, name) => icon(name))
-      .replace("<!--header-download-->", () => download((platform) => `%%${platform}.nav%%`))
+      .replace("<!--header-download-->", () => download((platform) => `%%${platform}.nav%%`, (platform) => ` aria-label="%%${platform}.button%%"`))
       .replace("<!--sheet-download-->", () => download((platform) => `%%${platform}.button%%`)),
   );
 }
