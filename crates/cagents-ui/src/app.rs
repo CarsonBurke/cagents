@@ -21338,7 +21338,14 @@ impl Cagents {
                 } else {
                     self.update_update_ui(update_ui::Action::InspectInstallation)
                 };
+                let answered_again =
+                    self.daemon_health_ui.health.unavailable() && !health.unavailable();
                 self.daemon_health_ui.health = health;
+                // A device that answers again has its lost projects read now,
+                // rather than at the probe's next turn.
+                if answered_again {
+                    self.device_ui.probe.answered(Instant::now());
+                }
                 // A daemon that answers again is asked for the conversations
                 // that could not reach it while it was away.
                 let reattach = self.chat_daemon_health_changed(Instant::now());
