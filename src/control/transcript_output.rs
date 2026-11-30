@@ -2,7 +2,7 @@
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 use crate::chat::coordination::{Receipt, Received};
 use crate::{
-    agent_execution::mailbox::{Handoff, Party, Reach, Sent},
+    agent_execution::mailbox::{Handoff, Party, Reach, Sent, State as MessageState},
     model::{ChannelId, TerminalId},
 };
 
@@ -98,8 +98,12 @@ pub fn read_run(output: &str) -> Option<crate::chat::coordination::Run> {
 /// When a sent message reaches its recipient, as a sent line tells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arrival {
-    /// A live conversation receives it as a prompt once it is idle.
+    /// A live conversation receives it once it is idle.
     WhenIdle,
+    /// A live conversation at work received it into its running turn.
+    Steered,
+    /// An idle live conversation received it as its next prompt.
+    Prompted,
     /// A session in a terminal reads it with `cagents inbox`.
     Inbox,
     /// No session of it runs; the next to start receives it.
@@ -123,8 +127,14 @@ pub enum Arrival {
 }
 
 impl Arrival {
-    /// How `sent`, which `agent` took as its recipient agent, arrives.
-    pub fn of(sent: &Sent, agent: Option<&Handoff>) -> Self {
+    /// How `sent`, which `agent` took as its recipient agent, arrives. A
+    /// conversation that already received it was `recipient`, as the daemon
+    /// found it then: at work on the turn the message went into, or idle.
+    pub fn of(
+        sent: &Sent,
+        agent: Option<&Handoff>,
+        recipient: Option<crate::agent::ActivityState>,
+    ) -> Self {
         use crate::agent_execution::Start;
         match (agent, sent.reach, sent.message.to.lineage) {
             (
@@ -149,6 +159,13 @@ impl Arrival {
             (Some(Handoff::Ended { .. }), ..) => Arrival::Ended,
             (Some(Handoff::Unknown { .. }), ..) => Arrival::Unknown,
             (_, _, None) => Arrival::User,
+            (_, Reach::Conversation, _) if sent.message.state == MessageState::Delivered => {
+                if recipient == Some(crate::agent::ActivityState::Working) {
+                    Arrival::Steered
+                } else {
+                    Arrival::Prompted
+                }
+            }
             (_, Reach::Conversation, _) => Arrival::WhenIdle,
             (_, Reach::Inbox, _) => Arrival::Inbox,
             (_, Reach::Offline, _) => Arrival::NextSession,
@@ -177,6 +194,8 @@ pub fn arrival_phrase(arrival: Arrival) -> &'static str {
     match arrival {
         Arrival::User => "the user reads it with `cagents inbox`",
         Arrival::WhenIdle => "it arrives as soon as that conversation is idle",
+        Arrival::Steered => "that conversation received it into the turn it is working on",
+        Arrival::Prompted => "that conversation received it as its next prompt",
         Arrival::Inbox => "that session runs in a terminal and reads it with `cagents inbox`",
         Arrival::NextSession => "no session of it runs now; the next one to start receives it",
         Arrival::Started => "that agent started a run with it now",
@@ -199,6 +218,8 @@ pub fn read_sent_line(line: &str) -> Option<Receipt> {
     let (message, rest) = rest.split_once(" to ")?;
     let (recipient, arrival) = [
         Arrival::WhenIdle,
+        Arrival::Steered,
+        Arrival::Prompted,
         Arrival::Inbox,
         Arrival::NextSession,
         Arrival::User,

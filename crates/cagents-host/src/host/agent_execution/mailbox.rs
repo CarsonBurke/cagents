@@ -4,16 +4,23 @@
 //! message gives the sender no control of the session that receives it. The
 //! recipient decides what to do with it, as with any prompt.
 //!
-//! The courier delivers a message only while its conversation is idle, so it
-//! never interrupts a turn or answers a question meant for the user; a busy
-//! conversation receives it after its turn. It acts as an execution client,
-//! not as a person, so delivering never takes over a delegated agent.
+//! The courier gives a message to an idle conversation as a prompt. A busy
+//! one whose agent takes messages mid-turn has it steered into the running
+//! turn, as the person's own steered message would be, so an agent that
+//! works one turn for hours still hears from other sessions while it works.
+//! A busy one whose agent cannot be steered, or whose turn answers a
+//! correlated run, receives it after its turn. Either way the courier never
+//! answers a question meant for the user, and it acts as an execution
+//! client, not as a person, so delivering never takes over a delegated
+//! agent. Sending hands the message over at once where it can, so the
+//! sender learns how it arrived.
 //!
 //! What the person wrote during a turn goes before any message: the courier
-//! starts no turn while the provider holds a message they queued, and waits
-//! a while for a window holding follow-ups for a provider with no queue to
-//! send them. Every message waiting for a conversation then arrives in one
-//! prompt, so several cost the conversation one turn rather than one each.
+//! neither starts nor steers a turn while the provider holds a message they
+//! queued, and waits a while for a window holding follow-ups for a provider
+//! with no queue to send them. Every message waiting for a conversation then
+//! arrives in one prompt, so several cost the conversation one turn, or one
+//! steer, rather than one each.
 //!
 //! A conversation a usage limit stops is idle yet takes nothing, so the
 //! courier also judges which ones a limit stops. It holds their messages, and
@@ -123,7 +130,7 @@ pub(super) fn deliver_run(
             &seal,
             session,
             handle,
-            Some(run),
+            chat::runtime::MailboxTarget::Run(run),
             prompt,
         );
     }
@@ -145,7 +152,7 @@ fn deliver_recorded(
     seal: &Seal,
     session: TerminalId,
     handle: &chat::runtime::Handle,
-    run: Option<RunId>,
+    target: chat::runtime::MailboxTarget,
     prompt: FramedPrompt,
 ) -> Result<(), Rejection> {
     let evidence = prompt.evidence(seal, session);
@@ -154,7 +161,7 @@ fn deliver_recorded(
         .record(session, &evidence)
         .map_err(|error| Rejection::Refused(format!("Cannot record mailbox delivery: {error}")))?;
     let result = super::submit_work(host, session, handle, || {
-        handle.deliver_mailbox(run, prompt.text, evidence)
+        handle.deliver_mailbox(target, prompt.text, evidence)
     });
     // An ambiguous submission can already be in provider history.
     if matches!(result, Err(Rejection::Refused(_)))
@@ -233,7 +240,7 @@ pub(in crate::host) fn hand(
     authority: &Authority,
     outgoing: Outgoing,
 ) -> Result<Handed, AcceptanceError> {
-    let delivery = leave(host, authority, outgoing)?;
+    let mut delivery = leave(host, authority, outgoing)?;
     let limited = delivery
         .recipient
         .as_ref()
@@ -281,6 +288,22 @@ pub(in crate::host) fn hand(
         };
         Ok::<_, String>(Some(started(host, &registry, &accepted, message.id)))
     })();
+    // A message no agent's run takes reaches a live conversation now when
+    // one takes it, so the sender is told it arrived rather than that it
+    // waits.
+    if delivery.sent.reach == Reach::Conversation
+        && !limited
+        && matches!(handoff, Ok(None | Some(Handoff::Held { .. })))
+        && let Some(courier) = courier_handle(host)
+    {
+        match courier.hand_now(host, &delivery.sent.message) {
+            Ok(Some((session, entry))) => handed_now(&mut delivery, session, entry),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, message = %delivery.sent.message.id, "cannot hand a message to its conversation");
+            }
+        }
+    }
     wake(host);
     // The message is left either way; a failure to start its run is how the
     // agent takes it, not a failure to send it.
@@ -305,6 +328,25 @@ pub(in crate::host) fn hand(
             })
     });
     Ok(Handed { delivery, agent })
+}
+
+/// Records in `delivery` that `session` took its message as `entry` says.
+/// The listed recipient is then as the courier found it when it took the
+/// message: working on the turn it was steered into, or idle.
+fn handed_now(delivery: &mut Delivery, session: TerminalId, entry: chat::runtime::CourierEntry) {
+    let message = &mut delivery.sent.message;
+    message.state = State::Delivered;
+    message.to.session = Some(session);
+    if let Some(member) = delivery
+        .recipient
+        .as_mut()
+        .filter(|member| member.session.id == session)
+    {
+        member.session.state = match entry {
+            chat::runtime::CourierEntry::Steer => crate::agent::ActivityState::Working,
+            chat::runtime::CourierEntry::Prompt => crate::agent::ActivityState::Idle,
+        };
+    }
 }
 
 /// The run an agent takes `message` as.
@@ -1585,25 +1627,7 @@ impl Handle {
         if pending.is_empty() {
             return Ok((released, false));
         }
-        let chats: Vec<Conversation> = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            state
-                .chats
-                .iter()
-                .filter(|(_, record)| !record.handle.is_completed())
-                .map(|(id, record)| Conversation {
-                    id: *id,
-                    handle: record.handle.clone(),
-                    held: state.held_followups.contains_key(id),
-                })
-                .collect()
-        };
-        let lineages = self
-            .0
-            .registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session_lineages(chats.iter().map(|chat| chat.id))?;
+        let (chats, lineages) = self.conversations(host)?;
         let mut due = released;
         let mut failed = false;
         let mut prompted = BTreeSet::new();
@@ -1632,7 +1656,7 @@ impl Handle {
                 return Ok((due, true));
             };
             match delivered? {
-                Delivered::Prompted => {
+                Delivered::Given { .. } | Delivered::Taken => {
                     prompted.insert(recipient);
                 }
                 Delivered::Yields(until) => due = Some(due.map_or(until, |due| due.min(until))),
@@ -1641,6 +1665,61 @@ impl Handle {
             }
         }
         Ok((due, failed))
+    }
+
+    /// The live conversations, and the lineage of each.
+    fn conversations(
+        &self,
+        host: &SharedHost,
+    ) -> Result<
+        (
+            Vec<Conversation>,
+            BTreeMap<TerminalId, crate::agent_execution::Lineage>,
+        ),
+        String,
+    > {
+        let chats: Vec<Conversation> = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .chats
+                .iter()
+                .filter(|(_, record)| !record.handle.is_completed())
+                .map(|(id, record)| Conversation {
+                    id: *id,
+                    handle: record.handle.clone(),
+                    held: state.held_followups.contains_key(id),
+                })
+                .collect()
+        };
+        let lineages = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_lineages(chats.iter().map(|chat| chat.id))?;
+        Ok((chats, lineages))
+    }
+
+    /// Gives `message`, which its sender just left, to a live conversation of
+    /// its recipient now if one takes it, as the courier would, so the
+    /// sender learns how it arrived. `None` when it waits for the courier.
+    /// The caller already holds control admission, and has judged the
+    /// recipient's usage limit and any agent that takes it as a run.
+    fn hand_now(
+        &self,
+        host: &SharedHost,
+        message: &Message,
+    ) -> Result<Option<(TerminalId, chat::runtime::CourierEntry)>, String> {
+        let Some(recipient) = message.to.lineage else {
+            return Ok(None);
+        };
+        let (chats, lineages) = self.conversations(host)?;
+        Ok(
+            match self.to_conversation(message, recipient, &chats, &lineages, &BTreeMap::new())? {
+                Delivered::Given { session, entry } => Some((session, entry)),
+                _ => None,
+            },
+        )
     }
 
     /// Gives one pending message to its recipient: as a run of the agent
@@ -1689,25 +1768,50 @@ impl Handle {
                 return Ok(Delivered::Failed);
             }
         };
-        // An idle conversation whose provider holds nothing the person
-        // queued: what they queued goes first, and its turn ends idle again.
-        let Some(chat) = chats.iter().find(|chat| {
-            lineages.get(&chat.id) == Some(&recipient)
-                && chat.handle.takes_courier()
-                && !limits.contains_key(&chat.id)
-        }) else {
-            return Ok(if failed {
-                Delivered::Failed
-            } else {
-                Delivered::Elsewhere
-            });
+        Ok(
+            match self.to_conversation(message, recipient, chats, lineages, limits)? {
+                Delivered::Elsewhere if failed => Delivered::Failed,
+                delivered => delivered,
+            },
+        )
+    }
+
+    /// Gives `message`, with every other message waiting for its recipient,
+    /// to a conversation of that recipient: as a prompt to one that is idle
+    /// and holds nothing the person queued, which goes first, or steered into
+    /// the running turn of one whose agent takes messages mid-turn. An idle
+    /// conversation is preferred, so a lineage with both starts no steer.
+    fn to_conversation(
+        &self,
+        message: &Message,
+        recipient: crate::agent_execution::Lineage,
+        chats: &[Conversation],
+        lineages: &BTreeMap<TerminalId, crate::agent_execution::Lineage>,
+        limits: &BTreeMap<TerminalId, UsageLimit>,
+    ) -> Result<Delivered, String> {
+        let Some((chat, entry)) = chats
+            .iter()
+            .filter(|chat| {
+                lineages.get(&chat.id) == Some(&recipient) && !limits.contains_key(&chat.id)
+            })
+            .filter_map(|chat| Some((chat, chat.handle.courier_entry()?)))
+            .min_by_key(|(_, entry)| *entry == chat::runtime::CourierEntry::Steer)
+        else {
+            return Ok(Delivered::Elsewhere);
         };
         let now = super::now();
-        if chat.held
-            && let Some(until) = self.yields(chat.id, now)
-        {
-            tracing::debug!(message = %message.id, session = %chat.id, "messages wait for the person's follow-ups");
-            return Ok(Delivered::Yields(until));
+        if chat.held {
+            match entry {
+                chat::runtime::CourierEntry::Prompt => {
+                    if let Some(until) = self.yields(chat.id, now) {
+                        tracing::debug!(message = %message.id, session = %chat.id, "messages wait for the person's follow-ups");
+                        return Ok(Delivered::Yields(until));
+                    }
+                }
+                // A window holds what the person wrote for the next turn;
+                // that turn is theirs to start, after which the messages go.
+                chat::runtime::CourierEntry::Steer => return Ok(Delivered::Elsewhere),
+            }
         }
         let messages = self.together(
             message,
@@ -1715,11 +1819,17 @@ impl Handle {
             now,
             chat.handle.accepts_mailbox_evidence(),
         )?;
-        Ok(if self.hand_over(&messages, chat.id, &chat.handle)? {
-            Delivered::Prompted
-        } else {
-            Delivered::Failed
-        })
+        Ok(
+            match self.hand_over(&messages, chat.id, &chat.handle, entry)? {
+                HandOver::Given => Delivered::Given {
+                    session: chat.id,
+                    entry,
+                },
+                HandOver::Taken => Delivered::Taken,
+                HandOver::Waits => Delivered::Elsewhere,
+                HandOver::Retry => Delivered::Failed,
+            },
+        )
     }
 
     /// Until when, in milliseconds since the epoch, `session`, idle while a
@@ -1786,15 +1896,16 @@ impl Handle {
     /// delivered: a message reaches a conversation at most once. Each message
     /// settles on its own, as its recipient reading it would settle it.
     ///
-    /// Returns false when the courier must try again on its own: the
-    /// conversation refused the prompt yet is still idle, so no edge will
-    /// report it free.
+    /// A refusal is [`HandOver::Retry`] when the courier must try again on
+    /// its own: the conversation refused the messages yet still looks as if
+    /// it takes them as `entry` says, so no edge will report it free.
     fn hand_over(
         &self,
         messages: &[Message],
         session: TerminalId,
         handle: &chat::runtime::Handle,
-    ) -> Result<bool, String> {
+        entry: chat::runtime::CourierEntry,
+    ) -> Result<HandOver, String> {
         let registry = &self.0.registry;
         let now = super::now();
         let ids: Vec<MessageId> = messages.iter().map(|message| message.id).collect();
@@ -1802,8 +1913,9 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .deliver_messages(&ids, session, now)?;
+        // Another pass, or a sender's own hand-over, claimed them first.
         if claimed.is_empty() {
-            return Ok(true);
+            return Ok(HandOver::Taken);
         }
         let given = messages
             .iter()
@@ -1816,13 +1928,13 @@ impl Handle {
                 &self.0.seal,
                 session,
                 handle,
-                None,
+                chat::runtime::MailboxTarget::Courier(entry),
                 FramedPrompt::batch(given, now),
             ),
             _ => {
                 let text = self.0.seal.seal_all(given, now);
                 super::submit_work(host.as_ref(), session, handle, || {
-                    handle.try_idle_prompt(text)
+                    handle.try_courier_prompt(text, entry)
                 })
             }
         };
@@ -1840,13 +1952,29 @@ impl Handle {
                 // A turn the person started, or what they queued with the
                 // provider, ends in an edge. A refusal that leaves the
                 // conversation free reports nothing.
-                return Ok(handle.is_completed() || !handle.takes_courier());
+                let waits = match entry {
+                    chat::runtime::CourierEntry::Prompt => {
+                        handle.is_completed() || !handle.takes_courier()
+                    }
+                    // A turn that ended, or what the person must answer or
+                    // queued first, ends in an edge. A turn its agent still
+                    // looks to take messages into refused for a reason no
+                    // edge reports, such as its provider not yet naming it.
+                    chat::runtime::CourierEntry::Steer => {
+                        handle.courier_entry() != Some(chat::runtime::CourierEntry::Steer)
+                    }
+                };
+                return Ok(if waits {
+                    HandOver::Waits
+                } else {
+                    HandOver::Retry
+                });
             }
             Err(Rejection::Unacknowledged(error)) => {
                 tracing::warn!(%error, messages = claimed.len(), %session, "conversation did not acknowledge messages");
             }
         }
-        Ok(true)
+        Ok(HandOver::Given)
     }
 }
 
@@ -1858,11 +1986,29 @@ struct Conversation {
     held: bool,
 }
 
+/// What became of the messages [`Handle::hand_over`] tried to give.
+enum HandOver {
+    /// The conversation has them, or may: one it took without acknowledging
+    /// in time may still run, so they stay delivered.
+    Given,
+    /// Something else claimed them first.
+    Taken,
+    /// The conversation refused them; an edge reports when it may take them.
+    Waits,
+    /// The conversation refused them and no edge will report it free.
+    Retry,
+}
+
 /// What became of a message the courier tried to deliver.
 enum Delivered {
-    /// Its conversation was given it in a prompt, with every other message
-    /// then waiting for it.
-    Prompted,
+    /// That conversation was given it, as `entry` says, with every other
+    /// message then waiting for it.
+    Given {
+        session: TerminalId,
+        entry: chat::runtime::CourierEntry,
+    },
+    /// Another hand-over claimed it, with the rest waiting for it.
+    Taken,
     /// Its conversation waits until then for a window to send the person's
     /// follow-ups first.
     Yields(u64),
@@ -2119,7 +2265,7 @@ mod tests {
         let delivery_courier = courier.clone();
         let delivery_handle = actor.handle.clone();
         let delivery_message = message.clone();
-        struct Delivery(Option<std::thread::JoinHandle<Result<bool, String>>>);
+        struct Delivery(Option<std::thread::JoinHandle<Result<HandOver, String>>>);
         impl Delivery {
             fn finish(mut self) {
                 self.0.take().unwrap().join().unwrap().unwrap();
@@ -2139,6 +2285,7 @@ mod tests {
                 std::slice::from_ref(&delivery_message),
                 session,
                 &delivery_handle,
+                chat::runtime::CourierEntry::Prompt,
             )
         })));
         actor.wait_for_queued_prompt();
@@ -2166,7 +2313,12 @@ mod tests {
         assert_eq!(actor.handle.requests().len(), 1);
 
         courier
-            .hand_over(std::slice::from_ref(&message), session, &actor.handle)
+            .hand_over(
+                std::slice::from_ref(&message),
+                session,
+                &actor.handle,
+                chat::runtime::CourierEntry::Prompt,
+            )
             .unwrap();
         assert_eq!(stored().state, State::Pending);
         assert_eq!(
@@ -2177,7 +2329,12 @@ mod tests {
         actor.clear_request();
         assert!(actor.handle.is_idle());
         courier
-            .hand_over(std::slice::from_ref(&message), session, &actor.handle)
+            .hand_over(
+                std::slice::from_ref(&message),
+                session,
+                &actor.handle,
+                chat::runtime::CourierEntry::Prompt,
+            )
             .unwrap();
         let delivered = stored();
         assert_eq!(delivered.state, State::Delivered);
@@ -2185,7 +2342,12 @@ mod tests {
         assert!(recognizer.recognized(&prompt).is_some());
         assert_eq!(actor.prompt_count(), 1);
         courier
-            .hand_over(std::slice::from_ref(&message), session, &actor.handle)
+            .hand_over(
+                std::slice::from_ref(&message),
+                session,
+                &actor.handle,
+                chat::runtime::CourierEntry::Prompt,
+            )
             .unwrap();
         assert_eq!(stored(), delivered);
         assert_eq!(
@@ -2236,7 +2398,12 @@ mod tests {
         }));
         let mut actor = RequestRaceFixture::with_input_failure(true);
         courier
-            .hand_over(std::slice::from_ref(&message), session, &actor.handle)
+            .hand_over(
+                std::slice::from_ref(&message),
+                session,
+                &actor.handle,
+                chat::runtime::CourierEntry::Prompt,
+            )
             .unwrap();
         let delivered = registry
             .lock()
@@ -2250,7 +2417,12 @@ mod tests {
         // the first actor exited before its caller could observe provider I/O.
         let mut successor = RequestRaceFixture::new();
         courier
-            .hand_over(std::slice::from_ref(&message), session, &successor.handle)
+            .hand_over(
+                std::slice::from_ref(&message),
+                session,
+                &successor.handle,
+                chat::runtime::CourierEntry::Prompt,
+            )
             .unwrap();
         assert_eq!(actor.prompt_count(), 1);
         assert_eq!(successor.prompt_count(), 0);
@@ -2325,6 +2497,7 @@ mod tests {
                     std::slice::from_ref(&delivery_message),
                     session,
                     &delivery_actor,
+                    chat::runtime::CourierEntry::Prompt,
                 )
             });
             // The proxy admitted the framed input after the courier
@@ -2346,6 +2519,7 @@ mod tests {
                         std::slice::from_ref(&retry_message),
                         session,
                         &retry_actor,
+                        chat::runtime::CourierEntry::Prompt,
                     )
                 });
                 assert_eq!(answer(RetainedInputOutcome::Acknowledged(Ok(()))), 1);
@@ -2364,7 +2538,12 @@ mod tests {
                 // The real courier path must observe Delivered and return
                 // before allocating any replacement input envelope.
                 courier
-                    .hand_over(std::slice::from_ref(&message), session, &actor)
+                    .hand_over(
+                        std::slice::from_ref(&message),
+                        session,
+                        &actor,
+                        chat::runtime::CourierEntry::Prompt,
+                    )
                     .unwrap();
                 assert_eq!(stored(), settled);
                 assert_eq!(actor.pending_retained_inputs(), retained);
@@ -2971,6 +3150,93 @@ mod tests {
     }
 
     #[test]
+    fn a_running_turn_its_agent_takes_messages_into_has_them_steered_in() {
+        let mut fixture = Delivering::new(&["First", "Second"]);
+        fixture.actor.set_state("busy");
+        // An agent that cannot be steered hears from them after its turn.
+        assert_eq!(fixture.pass(), None);
+        assert!(fixture.actor.steered_texts().is_empty());
+        assert_eq!(fixture.states(), fixture.all(State::Pending));
+
+        fixture.actor.set_state("steerable");
+        assert_eq!(fixture.pass(), None);
+        let steered = fixture.actor.steered_texts();
+        assert_eq!(steered, [FramedPrompt::batch(&fixture.messages, 0).text]);
+        assert_eq!(fixture.actor.prompt_count(), 0, "no turn of its own");
+        // Attributed to its sender, as a message given between turns is.
+        let frames = fixture.courier.0.frames.as_ref().unwrap();
+        assert!(matches!(
+            frames
+                .recognizer(fixture.courier.0.seal.clone(), vec![fixture.session])
+                .recognized(&prompt_item(steered[0].clone()))
+                .unwrap()
+                .content,
+            chat::ItemContent::Delivery {
+                kind: chat::DeliveryKind::Message,
+                ..
+            }
+        ));
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        fixture.pass();
+        assert_eq!(fixture.actor.steered_texts().len(), 1, "nothing twice");
+        fixture.actor.close();
+    }
+
+    #[test]
+    fn a_running_turn_takes_no_message_ahead_of_what_the_person_wrote() {
+        let mut fixture = Delivering::new(&["First"]);
+        fixture.actor.set_state("busy");
+        fixture.actor.set_state("steerable");
+        fixture.actor.set_persons_queue(true);
+        fixture.pass();
+        fixture.actor.set_persons_queue(false);
+        // A window holding follow-ups for the next turn holds a steer back
+        // with no deadline: the next turn is the person's to start.
+        fixture.hold_followups(true);
+        assert_eq!(fixture.pass(), None);
+        assert!(fixture.actor.steered_texts().is_empty());
+        assert_eq!(fixture.states(), fixture.all(State::Pending));
+        fixture.hold_followups(false);
+        fixture.pass();
+        assert_eq!(fixture.actor.steered_texts().len(), 1);
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        fixture.actor.close();
+    }
+
+    #[test]
+    fn a_sender_learns_how_its_message_reached_the_conversation() {
+        let mut fixture = Delivering::new(&["Into the turn"]);
+        fixture.actor.set_state("busy");
+        let message = &fixture.messages[0];
+        assert_eq!(
+            fixture.courier.hand_now(&fixture.host, message).unwrap(),
+            None,
+            "a turn that cannot be steered keeps it waiting"
+        );
+        fixture.actor.set_state("steerable");
+        assert_eq!(
+            fixture.courier.hand_now(&fixture.host, message).unwrap(),
+            Some((fixture.session, chat::runtime::CourierEntry::Steer))
+        );
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        let mut delivery = Delivery {
+            sent: Sent {
+                message: message.clone(),
+                reach: Reach::Conversation,
+            },
+            recipient: None,
+        };
+        handed_now(
+            &mut delivery,
+            fixture.session,
+            chat::runtime::CourierEntry::Steer,
+        );
+        assert_eq!(delivery.sent.message.state, State::Delivered);
+        assert_eq!(delivery.sent.message.to.session, Some(fixture.session));
+        fixture.actor.close();
+    }
+
+    #[test]
     fn the_persons_queued_message_goes_before_waiting_messages() {
         let mut fixture = Delivering::new(&["First", "Second"]);
         fixture.actor.set_persons_queue(true);
@@ -2988,10 +3254,18 @@ mod tests {
         assert!(fixture.actor.handle.takes_courier());
         fixture.actor.set_persons_queue(true);
         assert!(
-            fixture
-                .courier
-                .hand_over(&fixture.messages, fixture.session, &fixture.actor.handle)
-                .unwrap(),
+            matches!(
+                fixture
+                    .courier
+                    .hand_over(
+                        &fixture.messages,
+                        fixture.session,
+                        &fixture.actor.handle,
+                        chat::runtime::CourierEntry::Prompt,
+                    )
+                    .unwrap(),
+                HandOver::Waits
+            ),
             "the turn for the person's queue ends in a wake; no retry is needed"
         );
         assert_eq!(fixture.actor.prompt_count(), 0);

@@ -187,9 +187,11 @@ enum ActorCommand {
         command: Command,
         decline_only: bool,
     },
-    /// Courier input must not pass over a request arriving after its idle scan.
-    IdlePrompt {
+    /// Courier input must not pass over a request arriving after its scan,
+    /// and arrives only as its entry says.
+    CourierPrompt {
         text: String,
+        entry: CourierEntry,
         mailbox: Option<crate::agent_execution::mailbox::FrameEvidence>,
     },
     IdleCompact(Option<uuid::Uuid>),
@@ -250,6 +252,24 @@ type CommandRequest = (
     crossbeam_channel::Sender<Result<(), Rejection>>,
 );
 
+/// How the courier gives a conversation messages from other sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CourierEntry {
+    /// The conversation is idle; they start its next turn.
+    Prompt,
+    /// The conversation's turn runs and its agent takes messages into it;
+    /// they are steered into that turn, as the person's own would be.
+    Steer,
+}
+
+/// Where a recorded mailbox prompt goes: the run an agent takes it as, or
+/// the conversation, as the courier gives it messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailboxTarget {
+    Run(crate::model::RunId),
+    Courier(CourierEntry),
+}
+
 /// Why a provider command may not have taken effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejection {
@@ -263,6 +283,7 @@ pub enum Rejection {
 /// Retained actors carry admission refusals as strings in their input receipts.
 const RUN_BUSY: &str = "The provider is no longer idle for the accepted run";
 const COURIER_BUSY: &str = "The conversation is no longer idle for courier delivery, or the person's queued message goes first";
+const COURIER_NOT_STEERABLE: &str = "The conversation's turn no longer takes a message from another session, or what the person queued or must answer goes first";
 const COMPACT_UNSUPPORTED: &str = "This conversation does not support compaction";
 const COMPACTION_PENDING: &str = "A compaction request is still waiting for the provider";
 
@@ -1344,9 +1365,14 @@ impl LocalHandle {
     /// Rechecks courier eligibility on the actor, immediately before preparing
     /// the prompt. A caller's earlier idle observation is only a hint. Refusal
     /// permits retry; an unacknowledged command may already have run.
-    pub(crate) fn try_idle_prompt(&self, text: String) -> Result<(), Rejection> {
-        self.submit_actor_command(ActorCommand::IdlePrompt {
+    pub(crate) fn try_courier_prompt(
+        &self,
+        text: String,
+        entry: CourierEntry,
+    ) -> Result<(), Rejection> {
+        self.submit_actor_command(ActorCommand::CourierPrompt {
             text,
+            entry,
             mailbox: None,
         })
     }
@@ -2157,6 +2183,17 @@ impl LocalHandle {
     pub(crate) fn takes_courier(&self) -> bool {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         accepts_courier(&state) && self.can_admit_work()
+    }
+    /// See [`Handle::courier_entry`](handle::Handle::courier_entry).
+    pub(crate) fn courier_entry(&self) -> Option<CourierEntry> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.can_admit_work() {
+            None
+        } else if accepts_courier(&state) {
+            Some(CourierEntry::Prompt)
+        } else {
+            accepts_courier_steer(&state).then_some(CourierEntry::Steer)
+        }
     }
     /// Pending questions and approvals, read without loading the transcript.
     pub(crate) fn requests(&self) -> Vec<super::Request> {
@@ -3380,6 +3417,20 @@ fn accepts_courier(state: &Snapshot) -> bool {
     accepts_prompt(state) && state.queued_messages.is_empty()
 }
 
+/// Whether the courier may steer messages into the running turn: its agent
+/// takes messages mid-turn, and the turn waits on nothing the person must
+/// answer, with nothing the person queued, which goes first. A turn that
+/// answers a correlated run is refused on the actor, which alone knows it.
+fn accepts_courier_steer(state: &Snapshot) -> bool {
+    state.ready
+        && state.busy
+        && !state.waiting
+        && !state.exited
+        && state.requests.is_empty()
+        && state.queued_messages.is_empty()
+        && state.capabilities.steer
+}
+
 impl Actor {
     fn metadata_poll(&self, timeout: i32) -> (libc::pollfd, i32) {
         let mut watch = libc::pollfd {
@@ -3993,7 +4044,7 @@ impl Actor {
                 continue;
             }
             if match &command {
-                ActorCommand::IdlePrompt { .. } => self.adapter.compaction_pending(),
+                ActorCommand::CourierPrompt { .. } => self.adapter.compaction_pending(),
                 ActorCommand::IdleCompact(_) => {
                     self.adapter.first_model_pending()
                         || self.adapter.compaction_admission_pending()
@@ -4008,6 +4059,16 @@ impl Actor {
                 _ => None,
             };
             let scoped_interrupt = matches!(command, ActorCommand::InterruptTurn { .. });
+            // A steer the agent refuses, such as one that reaches a turn
+            // before the provider has named it, is the courier's to retry,
+            // not the conversation's error.
+            let courier_steer = matches!(
+                command,
+                ActorCommand::CourierPrompt {
+                    entry: CourierEntry::Steer,
+                    ..
+                }
+            );
             let (run, command) = match command {
                 ActorCommand::RetainedProvider { .. } => {
                     unreachable!("retained inputs normalized above")
@@ -4073,16 +4134,28 @@ impl Actor {
                     }
                     (run, command)
                 }
-                ActorCommand::IdlePrompt {
+                ActorCommand::CourierPrompt {
                     text,
+                    entry,
                     mailbox: evidence,
                 } => {
-                    if !accepts_courier(&self.state.lock().unwrap_or_else(|p| p.into_inner())) {
-                        let _ = refuse(COURIER_BUSY.into());
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let refusal = match entry {
+                        CourierEntry::Prompt => (!accepts_courier(&state)).then_some(COURIER_BUSY),
+                        // Steered into a turn that answers a correlated run,
+                        // a message would change the reply its caller waits
+                        // for.
+                        CourierEntry::Steer => (!accepts_courier_steer(&state)
+                            || self.execution.active().is_some())
+                        .then_some(COURIER_NOT_STEERABLE),
+                    };
+                    drop(state);
+                    if let Some(refusal) = refusal {
+                        let _ = refuse(refusal.into());
                         continue;
                     }
                     mailbox = evidence;
-                    (None, handle::mailbox_command(text))
+                    (None, handle::courier_command(text, entry))
                 }
                 ActorCommand::IdleCompact(_) => {
                     let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -4382,7 +4455,7 @@ impl Actor {
                             .unwrap_or_else(|p| p.into_inner())
                             .history_failed();
                         self.apply(Event::HistoryError(message.clone()));
-                    } else if !side_question {
+                    } else if !side_question && !courier_steer {
                         self.apply(Event::Error {
                             message: message.clone(),
                             fatal: false,
