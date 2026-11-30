@@ -60,7 +60,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 253,
+    proven_at: 255,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -202,6 +202,16 @@ pub fn before_side_questions<T>(_: &T) -> bool {
     encoding_before(SIDE_QUESTIONS)
 }
 
+/// The first protocol whose chat request fields say whether an answer must be
+/// one of the field's choices. A client before it is sent the fields it knows,
+/// and a field from a source before it takes typed text as it always did.
+pub const CHOICES_ONLY: u16 = 255;
+
+/// Omit the trailing choices-only flag from older wire layouts.
+pub fn before_choices_only<T>(_: &T) -> bool {
+    encoding_before(CHOICES_ONLY)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -313,6 +323,7 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         &["side_questions"],
         SIDE_QUESTIONS,
     ),
+    ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),
     (
         "cagents::workspace_model::WorkspaceModel",
         &["project_order"],
@@ -400,6 +411,7 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         &["side_questions"],
         SIDE_QUESTIONS,
     ),
+    ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),
 ];
 
 /// Variants a later protocol appended that a client from before it is sent as

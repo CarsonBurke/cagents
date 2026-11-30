@@ -9123,14 +9123,15 @@ pub(super) fn request_view<'a>(
 }
 
 /// One thing a question asks for: its own prompt, the answers the
-/// provider offered for it, and the free text it will also take.
+/// provider offered for it, and a box for an answer of the reader's own
+/// where the provider takes one.
 ///
 /// A field's label is a header and its description is the question
 /// itself, so they are drawn as those two things rather than as two
-/// captions of equal weight. The text input stays whatever choices exist,
-/// because a provider that offers options may still accept an answer that
-/// is not one of them, and dropping it would silently discard an answer
-/// the model supports.
+/// captions of equal weight. A field with choices keeps its text input
+/// unless it is [`choices_only`](chat::Field::choices_only), because a
+/// provider that offers options may still accept an answer that is not
+/// one of them, and dropping the box would discard an answer it supports.
 fn field_view<'a>(
     target: Target,
     request: &'a chat::Request,

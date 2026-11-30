@@ -29509,3 +29509,79 @@ fn dismissing_a_picker_returns_the_keyboard_to_where_it_opened_from() {
         (false, true)
     );
 }
+
+#[test]
+fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_a_refusal() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("choices-only"));
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let field = |id: &str, choices_only: bool, initial: &str| chat::Field {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+        choices: vec![choice("staging"), choice("production")],
+        multiple: false,
+        secret: false,
+        initial: initial.into(),
+        choices_only,
+    };
+    let target = chat_runtime(&app, card).target;
+    let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.requests = vec![chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "deploy".into(),
+        title: "Deploy".into(),
+        description: String::new(),
+        fields: vec![
+            field("target", true, "staging"),
+            field("region", true, "mars"),
+            field("open", false, "mars"),
+        ],
+        actions: vec![choice("accept")],
+    }];
+    show_chat_snapshot_for_test(&mut app, card, snapshot);
+    let answer = |app: &Cagents, field: &str| {
+        chat_runtime(app, card)
+            .answers
+            .get(&("deploy".to_owned(), field.to_owned()))
+            .cloned()
+            .unwrap_or_default()
+    };
+    assert_eq!(answer(&app, "target"), ["staging"]);
+    assert!(
+        answer(&app, "region").is_empty(),
+        "a preset no choice matches is not shown as chosen"
+    );
+    assert_eq!(
+        answer(&app, "open"),
+        ["mars"],
+        "a field that takes typed text keeps its preset"
+    );
+    let choose = |app: &mut Cagents, field: &str, value: &str| {
+        drop(app.update(Message::ChatUi(Action::Choice(
+            target,
+            "deploy".into(),
+            field.into(),
+            value.into(),
+        ))));
+    };
+    choose(&mut app, "target", "staging");
+    assert!(
+        answer(&app, "target").is_empty(),
+        "choosing it again takes it back"
+    );
+    choose(&mut app, "target", "production");
+    assert_eq!(answer(&app, "target"), ["production"]);
+    choose(&mut app, "open", "staging");
+    choose(&mut app, "open", "staging");
+    assert_eq!(
+        answer(&app, "open"),
+        ["staging"],
+        "a field with a box to empty keeps its one choice"
+    );
+}
