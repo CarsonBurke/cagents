@@ -5042,6 +5042,72 @@ fn skipping_stopping_or_ending_a_turn_answers_a_question_as_the_form_expects() {
 }
 
 #[test]
+fn a_subagent_s_answered_question_is_recorded_in_its_own_step() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent ask me.");
+    acp.receive(update(
+        &session,
+        invoke(
+            "call_designer",
+            "Designer",
+            "Ask which color the logo uses.",
+            "completed",
+        ),
+    ))
+    .unwrap();
+    let call = format!("{CHILD}:call_ask");
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call", "toolCallId": call, "name": "ask_question",
+                "status": "pending", "kind": "other", "title": "Run ask_question",
+                "rawInput": {"questions": [{"question": "Which color should the logo use?"}]}}),
+        ))
+        .unwrap();
+    assert_eq!(child_steps(&step)[0].0, "tool:call_designer");
+    let mut frame = agy_questions(&session);
+    frame["params"]["toolCallId"] = json!(call);
+    let asked = request(&acp.receive(frame).unwrap());
+    assert_eq!(asked.title, "Designer asks");
+    let step = acp
+        .command(Command::Answer {
+            request_id: asked.id,
+            action: "accept".into(),
+            answers: vec![
+                chat::Answer {
+                    field: "q1".into(),
+                    values: vec!["red".into()],
+                },
+                chat::Answer {
+                    field: "q2".into(),
+                    values: vec!["mac".into()],
+                },
+            ],
+        })
+        .unwrap();
+    assert!(
+        items(&step).is_empty(),
+        "the parent's steps are not the subagent's"
+    );
+    let recorded: Vec<_> = step
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::SubagentItem { id, item } => Some((id.as_str(), item)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(recorded.as_slice(), [(subagent, item)] if *subagent == "tool:call_designer"
+            && item.id == format!("tool:{call}")
+            && matches!(&item.content, ItemContent::Tool { output, .. }
+                if output == "Which color should the logo use?\nAnswered: red\n\nWhich platforms to target?\nAnswered: mac")),
+        "{recorded:?}"
+    );
+}
+
+#[test]
 fn a_form_cagents_cannot_show_can_only_be_skipped_and_links_are_refused() {
     let mut acp = adapter(&[], None);
     let session = ready(&mut acp);
