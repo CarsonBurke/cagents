@@ -1180,7 +1180,7 @@ Process peak RSS includes any priming read. The fixture copy can warm the
 filesystem page cache.
 
 To count records decoded during replay, run a separate sample with `CAGENTS_LOCAL_DEBUG=1`
-and `RUST_LOG=cagents::chat::protocol::codex::rollout=trace`. Sum the batch
+and `RUST_LOG=cagents_chat_host::chat::protocol::codex::rollout=trace`. Sum the batch
 `records` values after the `measuring` marker. For an uncached revision, the
 turn index scans the whole file and validates candidate turn markers. Its
 record count is the fixture's line count, including the appended turn when

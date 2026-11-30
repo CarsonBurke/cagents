@@ -99,7 +99,7 @@ both use the same fixture data and selected providers.
                   options persist through relaunch, until the session stops.
                   --daemon-trace FILTER writes the daemon's tracing to
                   logs/daemon-SIDE.log, at FILTER, a RUST_LOG directive such
-                  as cagents::chat::runtime=debug,warn. The app takes the same
+                  as cagents_chat_host::chat::runtime=debug,warn. The app takes the same
                   filter. The filter is combined with --workspace-trace when
                   both are supplied. It persists like the traces.
                   --projection-oracle has every update that projects less than

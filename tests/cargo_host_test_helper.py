@@ -64,7 +64,7 @@ if auth:
 if arguments[0] == "metadata":
     features = {"default": ["full"], "full": [], "host": [], "test-alias": ["host"], "test-support": []}
     layout = os.environ.get("FIXTURE_LAYOUT")
-    if layout in ("split", "cli-split"):
+    if layout in ("split", "cli-split", "chat-split"):
         # The daemon in its own package beside the shared library's CLI.
         packages = [{"name": "cagents", "version": "0.1.3", "id": "cagents-id",
             "manifest_path": str(root / "Cargo.toml"), "targets": [{"name": "cagents",
@@ -77,6 +77,13 @@ if arguments[0] == "metadata":
         packages = [{"name": "cagents", "version": "0.1.3", "id": "cagents-id",
             "manifest_path": str(root / "Cargo.toml"), "targets": [{"name": "cagentsd",
             "kind": ["bin"]}], "features": features}]
+    if layout == "chat-split":
+        # The daemon's native chat, a library the daemon depends on by path.
+        packages[1]["dependencies"] = [{"name": "cagents", "path": str(root)},
+            {"name": "cagents-chat-host", "path": str(root / "crates/cagents-chat-host")}]
+        packages.append({"name": "cagents-chat-host", "version": "0.0.0", "id": "cagents-chat-host-id",
+            "manifest_path": str(root / "crates/cagents-chat-host/Cargo.toml"), "targets": [
+            {"name": "cagents_chat_host", "kind": ["lib"]}], "features": {"test-support": ["cagents/test-support"]}})
     default_members = ["cagents-id"]
     if layout == "cli-split":
         packages[0]["targets"].pop(0)
@@ -227,6 +234,18 @@ elif arguments[0] in ("test", "t"):
             "--bin", "cagents", "--message-format=json-render-diagnostics"])
         self.assertEqual(events[2], {"args": arguments, "helper": str(self.product)})
 
+    def test_the_daemons_helper_has_test_support_in_its_native_chat_too(self):
+        # The daemon's tests enable test-support on each crate of its own.
+        arguments = ["test", "--locked", "--no-default-features", "-p", "cagents", "-p", "cagents-chat-host",
+                     "-p", "cagents-host", "--features", "cagents/host", "--test", "account_default_contract"]
+        result, events = self.invoke(arguments, gate=True, extra={"FIXTURE_LAYOUT": "chat-split"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(compiled(events)[0]["args"], ["build", "--locked", "--no-default-features",
+            "--features", "cagents/host", "--profile", "test", "--features", "cagents/test-support",
+            "--features", "cagents-chat-host/test-support",
+            "--package", "cagents-host-id", "--package", "cagents-id", "--bin", "cagentsd",
+            "--bin", "cagents", "--message-format=json-render-diagnostics"])
+
     def test_split_cli_is_built_beside_the_daemon_in_its_own_lane(self):
         arguments = ["test", "--locked", "--no-default-features", "-p", "cagents", "-p", "cagents-host",
                      "--features", "cagents/host,cagents-host/development", "--target-dir", str(self.product.parent),
@@ -288,6 +307,22 @@ elif arguments[0] in ("test", "t"):
                 self.assertEqual(build[build.index("--package"):-1],
                                  ["--package", "cagents-host-id", "--bin", "cagentsd"])
                 self.assertEqual("--no-default-features" in build, "--no-default-features" in arguments)
+
+    def test_the_daemons_native_chat_tests_build_the_daemon_alone(self):
+        # `test-lib chat-host` runs that package's tests, whose retained
+        # actors run cagentsd; they run no CLI.
+        result, events = self.invoke(["test", "--no-default-features", "-p", "cagents-chat-host", "--lib"],
+                                     extra={"FIXTURE_LAYOUT": "chat-split"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, str(self.product) + "\n")
+        build = compiled(events)[0]["args"]
+        self.assertNotIn("--features", build)
+        self.assertEqual(build[build.index("--package"):-1], ["--package", "cagents-host-id", "--bin", "cagentsd"])
+        # A library the daemon does not depend on gets none.
+        self.events.unlink(missing_ok=True)
+        result, events = self.invoke(["test", "-p", "cagents"], extra={"FIXTURE_LAYOUT": "chat-split"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(compiled(events), [])
 
     def test_split_layout_without_the_daemon_or_host_builds_no_helper(self):
         for arguments in (["test", "--workspace", "--exclude", "cagents-host"],

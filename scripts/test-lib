@@ -26,8 +26,9 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 # Each lane's library test harness: package, its manifest, and the features
 # that select the lane's graph. `cli` is the command-line crate; `shared-cli`
-# tests the shared library without UI or host features. `host` is the daemon's crate; `shared-host` is
-# the shared library compiled for the daemon. `ui` is the application crate;
+# tests the shared library without UI or host features. `host` is the daemon's crate;
+# `chat-host` its native conversations; `shared-host` is the shared library
+# compiled for the daemon. `ui` is the application crate;
 # `ui-kit` the widgets and views it composes; `ui-transcript` the chat pane's
 # rendering leaves beneath it; `shared-ui` is the shared library compiled for
 # the UI; `browser` is the application with the integrated
@@ -36,6 +37,7 @@ LANES = {
     "cli": ("cagents-cli", ROOT / "crates/cagents-cli/Cargo.toml", ()),
     "shared-cli": ("cagents", ROOT / "Cargo.toml", ()),
     "host": ("cagents-host", ROOT / "crates/cagents-host/Cargo.toml", ()),
+    "chat-host": ("cagents-chat-host", ROOT / "crates/cagents-chat-host/Cargo.toml", ()),
     "shared-host": ("cagents", ROOT / "Cargo.toml", ("--features", "host")),
     "shared-ui": ("cagents", ROOT / "Cargo.toml", ("--features", "ui")),
     "ui": ("cagents-ui", ROOT / "crates/cagents-ui/Cargo.toml", ()),
@@ -49,7 +51,7 @@ LANES = {
 # examples are checked as main's build check does. mise.toml's [vars] define
 # the lanes. The transcript's leaves are checked alone, as main's `transcript`
 # lane is, so an edit to them is not followed by a check of the application.
-CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "host": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
+CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "host": "host", "chat-host": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
               "ui-transcript": "transcript",
               "browser": "browser"}
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
