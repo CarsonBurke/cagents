@@ -1,0 +1,15 @@
+holding native slot /var/tmp/cagents-fw16-native.lock
+[   4.96] event: {"type": "ready", "protocol": 4, "engine": "CEF 158.0.6+g23f1736+chromium-158.0.8127.89"}
+[   4.99] event: {"type": "loading", "pane": 1, "loading": true}
+[   5.00] event: {"type": "loading", "pane": 2, "loading": true}
+[   5.08] event: {"type": "address", "pane": 1, "url": "data:text/html,<title>p1</title><body style='background:red'>p1"}
+[   5.08] event: {"type": "address", "pane": 2, "url": "data:text/html,<title>p2</title><body style='background:green'>p2"}
+[   5.09] event: {"type": "title", "pane": 2, "title": "p2"}
+[   5.09] event: {"type": "title", "pane": 1, "title": "p1"}
+[   5.09] event: {"type": "loading", "pane": 2, "loading": false}
+[   5.09] event: {"type": "title", "pane": 2, "title": "p2"}
+[   5.09] event: {"type": "loading", "pane": 1, "loading": false}
+[   5.09] event: {"type": "title", "pane": 1, "title": "p1"}
+[   5.75] host: [3159875:3159875:1130/141036.445702:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+[  21.25] IDLE nopipe, no client: cpu 0.21s over 10s, PSS 417 MiB across 10 processes
+[  21.87] host socket closed

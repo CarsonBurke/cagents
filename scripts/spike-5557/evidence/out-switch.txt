@@ -1,0 +1,93 @@
+holding native slot /var/tmp/cagents-fw16-native.lock.1
+[   0.04] host: cagents-browser[spike]: DevTools pipe on fds 3/4, relayed at /var/tmp/spike5557/cdp-switch.sock
+[   0.05] host: cagents-browser[spike]: command line now ~/Documents/repositories/cagents/.worktrees/spike-5557-cdp-pipe/target/dev-runtime/cagents-browser --browser-subprocess-path=~/Documents/repositories/cagents/.worktrees/spike-5557-cdp-pipe/target/dev-runtime/cagents-browser --no-sandbox --lang=en-US --log-file=/var/tmp/spike5557/profile-switch/cef.log --log-severity=warning --resources
+[   3.07] event: {"type": "ready", "protocol": 4, "engine": "CEF 158.0.6+g23f1736+chromium-158.0.8127.89"}
+[   3.08] host ready, pid 3000425
+[   3.10] host: cagents-browser[spike]: pane 1 created: browser id 1 main frame id 5-DA425C34234ADDB239283AF4252B40A3
+[   3.10] host: cagents-browser[spike]: pane 1 per-browser agent attached
+[   3.10] host: cagents-browser[spike]: pane 1 per-browser result id=1 ok=1: {"targetInfo":{"targetId":"3A8729F9C0FF2186EC46A46471537B6E","type":"page","title":"","url":"","attached":true,"canAccessOpener":false,"browserContextId":"FAB180801C618203840107D2137C21AC"}}
+[   3.10] host: cagents-browser[spike]: pane 1 execute_dev_tools_method -> 1
+[   3.12] event: {"type": "loading", "pane": 1, "loading": true}
+[   3.13] host: cagents-browser[spike]: pane 2 created: browser id 2 main frame id 7-D7ED7C9AFE79ECDDDA47C2343B40C781
+[   3.13] host: cagents-browser[spike]: pane 2 per-browser agent attached
+[   3.13] host: cagents-browser[spike]: pane 2 per-browser result id=1 ok=1: {"targetInfo":{"targetId":"9645BF33BC7D00E71A9275F84B0B7F9F","type":"page","title":"","url":"","attached":true,"canAccessOpener":false,"browserContextId":"744C90D672FEFF9DBDF20864CAB1922D"}}
+[   3.13] host: cagents-browser[spike]: pane 2 execute_dev_tools_method -> 1
+[   3.14] event: {"type": "loading", "pane": 2, "loading": true}
+[   3.14] host: cagents-browser[spike]: pane 3 created: browser id 3 main frame id 8-2639F626DD8CF32B4C1CEA9EF06110D2
+[   3.14] host: cagents-browser[spike]: pane 3 per-browser agent attached
+[   3.14] host: cagents-browser[spike]: pane 3 per-browser result id=1 ok=1: {"targetInfo":{"targetId":"38631B38E80CD2385E01D7432EC69B06","type":"page","title":"","url":"","attached":true,"canAccessOpener":false,"browserContextId":"744C90D672FEFF9DBDF20864CAB1922D"}}
+[   3.14] host: cagents-browser[spike]: pane 3 execute_dev_tools_method -> 1
+[   3.14] event: {"type": "loading", "pane": 3, "loading": true}
+[   3.14] host: cagents-browser[spike]: pane 4 created: browser id 4 main frame id A-72B3CC1C3BA95CA590A6348C2D2BE500
+[   3.14] host: cagents-browser[spike]: pane 4 per-browser agent attached
+[   3.14] host: cagents-browser[spike]: pane 4 per-browser result id=1 ok=1: {"targetInfo":{"targetId":"5EE373FC01174501074593BE9EE4BA67","type":"page","title":"","url":"","attached":true,"canAccessOpener":false,"browserContextId":"B3FC139660FD32185DCD5D97C9DE9DD8"}}
+[   3.14] host: cagents-browser[spike]: pane 4 execute_dev_tools_method -> 1
+[   3.15] event: {"type": "loading", "pane": 4, "loading": true}
+[   3.36] event: {"type": "address", "pane": 3, "url": "data:text/html,<title>agentA-3</title><h1>agentA-3</h1>"}
+[   3.37] event: {"type": "address", "pane": 1, "url": "data:text/html,<title>person-1</title><h1>person-1</h1>"}
+[   3.37] event: {"type": "title", "pane": 3, "title": "agentA-3"}
+[   3.37] event: {"type": "title", "pane": 1, "title": "person-1"}
+[   3.38] event: {"type": "address", "pane": 2, "url": "data:text/html,<title>agentA-2</title><h1>agentA-2</h1>"}
+[   3.40] event: {"type": "loading", "pane": 3, "loading": false}
+[   3.40] event: {"type": "title", "pane": 3, "title": "agentA-3"}
+[   3.40] event: {"type": "loading", "pane": 1, "loading": false}
+[   3.40] event: {"type": "title", "pane": 1, "title": "person-1"}
+[   3.40] event: {"type": "title", "pane": 2, "title": "agentA-2"}
+[   3.40] event: {"type": "loading", "pane": 2, "loading": false}
+[   3.40] event: {"type": "title", "pane": 2, "title": "agentA-2"}
+[   3.41] event: {"type": "address", "pane": 4, "url": "data:text/html,<title>agentB-4</title><h1>agentB-4</h1>"}
+[   3.42] event: {"type": "title", "pane": 4, "title": "agentB-4"}
+[   3.43] event: {"type": "loading", "pane": 4, "loading": false}
+[   3.43] event: {"type": "title", "pane": 4, "title": "agentB-4"}
+[   4.37] host: [3006832:3006832:1130/140429.050456:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+[   4.43] host: cagents-browser[spike]: client connected
+[   4.43] cdp Browser.getVersion -> {"id": 1, "result": {"protocolVersion": "1.3", "product": "Chrome/158.0.8127.89", "revision": "@1de57fa19722fa6d6841d4f596c394d015580656", "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36", "jsVersion": "15.8.62.31"}}
+[   4.43] target: {"targetId": "E2379D7C2A9B934723F479978A51A1EE", "type": "service_worker", "title": "Service Worker chrome-extension://admccjkmockfdflocgggjfgdacdodkdf/background.js", "url": "chrome-extension://admccjkmockfdflocgggjfgdacdodkdf/background.js", "attached": false, "canAccessOpener": false, "browserContextId": "FAB180801C618203840107D2137C21AC"}
+[   4.43] target: {"targetId": "5EE373FC01174501074593BE9EE4BA67", "type": "page", "title": "agentB-4", "url": "data:text/html,<title>agentB-4</title><h1>agentB-4</h1>", "attached": true, "canAccessOpener": false, "browserContextId": "B3FC139660FD32185DCD5D97C9DE9DD8"}
+[   4.43] target: {"targetId": "38631B38E80CD2385E01D7432EC69B06", "type": "page", "title": "agentA-3", "url": "data:text/html,<title>agentA-3</title><h1>agentA-3</h1>", "attached": true, "canAccessOpener": false, "browserContextId": "744C90D672FEFF9DBDF20864CAB1922D"}
+[   4.43] target: {"targetId": "3A8729F9C0FF2186EC46A46471537B6E", "type": "page", "title": "person-1", "url": "data:text/html,<title>person-1</title><h1>person-1</h1>", "attached": true, "canAccessOpener": false, "browserContextId": "FAB180801C618203840107D2137C21AC"}
+[   4.43] target: {"targetId": "9645BF33BC7D00E71A9275F84B0B7F9F", "type": "page", "title": "agentA-2", "url": "data:text/html,<title>agentA-2</title><h1>agentA-2</h1>", "attached": true, "canAccessOpener": false, "browserContextId": "744C90D672FEFF9DBDF20864CAB1922D"}
+[   4.43] cdp Target.getBrowserContexts -> {"id": 3, "result": {"browserContextIds": [], "defaultBrowserContextId": "FAB180801C618203840107D2137C21AC"}}
+[   4.43] cdp Target.getTargetInfo -> {"id": 4, "result": {"targetInfo": {"targetId": "84bc33b4-00ee-45f4-b15c-d9f16a6ef2b1", "type": "browser", "title": "", "url": "", "attached": true, "canAccessOpener": false}}}
+[   4.43] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "38631B38E80CD2385E01D7432EC69B06", "type": "page", "title": "agentA-3", "url": "data:text/html,<title>agentA-3</title><h1>agentA-3</h1>", "attached": true, "canAccessOpener": false, "browserContextId": "744C90D672FEFF9DBDF20864CAB1922D"}}}
+[   4.43] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "3A8729F9C0FF2186EC46A46471537B6E", "type": "page", "title": "person-1", "url": "data:text/html,<title>person-1</title><h1>person-1</h1>", "attached": true, "canAccessOpener": false, "browserContextId": "FAB180801C618203840107D2137C21AC"}}}
+[   4.43] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "5EE373FC01174501074593BE9EE4BA67", "type": "page", "title": "agentB-4", "url": "data:text/html,<title>agentB-4</title><h1>agentB-4</h1>", "attached": true, "canAccessOpener": false, "browserContextId": "B3FC139660FD32185DCD5D97C9DE9DD8"}}}
+[   4.43] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "9645BF33BC7D00E71A9275F84B0B7F9F", "type": "page", "title": "agentA-2", "url": "data:text/html,<title>agentA-2</title><h1>agentA-2</h1>", "attached": true, "canAccessOpener": false, "browserContextId": "744C90D672FEFF9DBDF20864CAB1922D"}}}
+[   4.43] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "E2379D7C2A9B934723F479978A51A1EE", "type": "service_worker", "title": "Service Worker chrome-extension://admccjkmockfdflocgggjfgdacdodkdf/background.js", "url": "chrome-extension://admccjkmockfdflocgggjfgdacdodkdf/background.js", "attached": false, "canAccessOpener": false, "browserContextId": "FAB180801C618203840107D2137C21AC"}}}
+[   4.43] cdp Target.setDiscoverTargets -> {"id": 5, "result": {}}
+[   4.97] host: cagents-browser[spike]: pane 5 created: browser id 5 main frame id 10-1FA2069215A161413385F45722C18568
+[   4.97] host: cagents-browser[spike]: pane 5 per-browser agent attached
+[   4.97] host: cagents-browser[spike]: pane 5 per-browser result id=1 ok=1: {"targetInfo":{"targetId":"73B62697A6F44073F71FF9A007C4CE27","type":"page","title":"","url":"","attached":true,"canAccessOpener":false,"browserContextId":"744C90D672FEFF9DBDF20864CAB1922D"}}
+[   4.97] host: cagents-browser[spike]: pane 5 execute_dev_tools_method -> 1
+[   4.97] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "73B62697A6F44073F71FF9A007C4CE27", "type": "page", "title": "", "url": "", "attached": false, "canAccessOpener": false, "browserContextId": "744C90D672FEFF9DBDF20864CAB1922D"}}}
+[   4.97] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "73B62697A6F44073F71FF9A007C4CE27", "type": "page", "title": "", "url": "", "attached": true, "canAccessOpener": false, "browserContextId": "744C90D672FEFF9DBDF20864CAB1922D"}}}
+[   4.97] event: {"type": "loading", "pane": 5, "loading": true}
+[   5.02] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "73B62697A6F44073F71FF9A007C4CE27", "type": "page", "title": "data:text/html,<title>agentA-5</title><h1>agentA-5</h1>", "url": "data:text/html,<title>agentA-5</title><h1>agentA-5</h1>", "attached": true, "canAccessOpener": false, "browserContextId": "744C90D672FEFF9DBDF20864CAB1922D"}}}
+[   5.02] event: {"type": "address", "pane": 5, "url": "data:text/html,<title>agentA-5</title><h1>agentA-5</h1>"}
+[   5.03] event: {"type": "title", "pane": 5, "title": "agentA-5"}
+[   5.03] event: {"type": "loading", "pane": 5, "loading": false}
+[   5.03] event: {"type": "title", "pane": 5, "title": "agentA-5"}
+[   5.72] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "73B62697A6F44073F71FF9A007C4CE27", "type": "page", "title": "agentA-5", "url": "data:text/html,<title>agentA-5</title><h1>agentA-5</h1>", "attached": false, "canAccessOpener": false, "browserContextId": "744C90D672FEFF9DBDF20864CAB1922D"}}}
+[   5.72] host: cagents-browser[spike]: pane 5 per-browser agent detached
+[   5.72] event: {"type": "pool_retired", "pane": 5, "pool": 1}
+[   5.72] event: {"type": "closed", "pane": 5}
+[   5.72] cdp event: {"method": "Target.targetDestroyed", "params": {"targetId": "73B62697A6F44073F71FF9A007C4CE27"}}
+[   6.22] target again: E2379D7C2A9B934723F479978A51A1EE service_worker FAB180801C618203840107D2137C21AC Service Worker chrome-extension://admccjkmockfdflocgggjfgdacdodkdf/background.js
+[   6.22] target again: 5EE373FC01174501074593BE9EE4BA67 page B3FC139660FD32185DCD5D97C9DE9DD8 agentB-4
+[   6.22] target again: 38631B38E80CD2385E01D7432EC69B06 page 744C90D672FEFF9DBDF20864CAB1922D agentA-3
+[   6.22] target again: 3A8729F9C0FF2186EC46A46471537B6E page FAB180801C618203840107D2137C21AC person-1
+[   6.22] target again: 9645BF33BC7D00E71A9275F84B0B7F9F page 744C90D672FEFF9DBDF20864CAB1922D agentA-2
+[   6.22] host socket closed
+[   6.24] host: cagents-browser[spike]: pane 1 per-browser agent detached
+[   6.24] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "3A8729F9C0FF2186EC46A46471537B6E", "type": "page", "title": "person-1", "url": "data:text/html,<title>person-1</title><h1>person-1</h1>", "attached": false, "canAccessOpener": false, "browserContextId": "FAB180801C618203840107D2137C21AC"}}}
+[   6.24] cdp event: {"method": "Target.targetDestroyed", "params": {"targetId": "3A8729F9C0FF2186EC46A46471537B6E"}}
+[   6.25] host: cagents-browser[spike]: pane 3 per-browser agent detached
+[   6.25] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "38631B38E80CD2385E01D7432EC69B06", "type": "page", "title": "agentA-3", "url": "data:text/html,<title>agentA-3</title><h1>agentA-3</h1>", "attached": false, "canAccessOpener": false, "browserContextId": "744C90D672FEFF9DBDF20864CAB1922D"}}}
+[   6.25] cdp event: {"method": "Target.targetDestroyed", "params": {"targetId": "38631B38E80CD2385E01D7432EC69B06"}}
+[   6.26] host: cagents-browser[spike]: pane 2 per-browser agent detached
+[   6.26] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "9645BF33BC7D00E71A9275F84B0B7F9F", "type": "page", "title": "agentA-2", "url": "data:text/html,<title>agentA-2</title><h1>agentA-2</h1>", "attached": false, "canAccessOpener": false, "browserContextId": "744C90D672FEFF9DBDF20864CAB1922D"}}}
+[   6.26] cdp event: {"method": "Target.targetDestroyed", "params": {"targetId": "9645BF33BC7D00E71A9275F84B0B7F9F"}}
+[   6.27] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "5EE373FC01174501074593BE9EE4BA67", "type": "page", "title": "agentB-4", "url": "data:text/html,<title>agentB-4</title><h1>agentB-4</h1>", "attached": false, "canAccessOpener": false, "browserContextId": "B3FC139660FD32185DCD5D97C9DE9DD8"}}}
+[   6.27] host: cagents-browser[spike]: pane 4 per-browser agent detached
+[   6.27] cdp event: {"method": "Target.targetDestroyed", "params": {"targetId": "5EE373FC01174501074593BE9EE4BA67"}}
+[   6.42] cdp: closed

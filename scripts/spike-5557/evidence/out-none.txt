@@ -1,0 +1,50 @@
+holding native slot /var/tmp/cagents-fw16-native.lock.1
+[   0.04] host: cagents-browser[spike]: DevTools pipe on fds 3/4, relayed at /var/tmp/spike5557/cdp-none.sock
+[   5.40] event: {"type": "ready", "protocol": 4, "engine": "CEF 158.0.6+g23f1736+chromium-158.0.8127.89"}
+[   5.45] host ready, pid 3014414
+[   5.46] host: cagents-browser[spike]: pane 1 created: browser id 1 main frame id 5-2AA26E10FA687643BA4EFF90CF0E011B
+[   5.46] host: cagents-browser[spike]: pane 1 per-browser agent attached
+[   5.46] host: cagents-browser[spike]: pane 1 per-browser result id=1 ok=1: {"targetInfo":{"targetId":"BD71093F128619CD9F51A2D8FAA91EF0","type":"page","title":"","url":"","attached":true,"canAccessOpener":false,"browserContextId":"F20857CAF43736FADE2E010D5B5AF3B8"}}
+[   5.46] host: cagents-browser[spike]: pane 1 execute_dev_tools_method -> 1
+[   5.46] event: {"type": "loading", "pane": 1, "loading": true}
+[   5.47] host: cagents-browser[spike]: pane 2 created: browser id 2 main frame id 7-8C478BD51E2A305B648635AF4B564BAC
+[   5.47] host: cagents-browser[spike]: pane 2 per-browser agent attached
+[   5.47] host: cagents-browser[spike]: pane 2 per-browser result id=1 ok=1: {"targetInfo":{"targetId":"1BB1FC4AFBF4A1FA8FD07C2E642831C2","type":"page","title":"","url":"","attached":true,"canAccessOpener":false,"browserContextId":"11237FE517F20FBE41E3D8DD6EC76B08"}}
+[   5.47] host: cagents-browser[spike]: pane 2 execute_dev_tools_method -> 1
+[   5.48] event: {"type": "loading", "pane": 2, "loading": true}
+[   5.48] host: cagents-browser[spike]: pane 3 created: browser id 3 main frame id 8-ED7F20A8BF8B09CEFDB0ECC616EB642D
+[   5.48] host: cagents-browser[spike]: pane 3 per-browser agent attached
+[   5.48] host: cagents-browser[spike]: pane 3 per-browser result id=1 ok=1: {"targetInfo":{"targetId":"47030F6A19D22C1344B87350C7A6FCAC","type":"page","title":"","url":"","attached":true,"canAccessOpener":false,"browserContextId":"11237FE517F20FBE41E3D8DD6EC76B08"}}
+[   5.48] host: cagents-browser[spike]: pane 3 execute_dev_tools_method -> 1
+[   5.48] event: {"type": "loading", "pane": 3, "loading": true}
+[   5.49] host: cagents-browser[spike]: pane 4 created: browser id 4 main frame id A-93C92F82369463EEB6E1C0651BB24DEC
+[   5.49] host: cagents-browser[spike]: pane 4 per-browser agent attached
+[   5.49] host: cagents-browser[spike]: pane 4 per-browser result id=1 ok=1: {"targetInfo":{"targetId":"19A888A645FC4499F206A56BD9E3B95A","type":"page","title":"","url":"","attached":true,"canAccessOpener":false,"browserContextId":"E6D627F0EC3BB5C386C5022218464F3E"}}
+[   5.49] host: cagents-browser[spike]: pane 4 execute_dev_tools_method -> 1
+[   5.49] event: {"type": "loading", "pane": 4, "loading": true}
+[   6.31] event: {"type": "address", "pane": 1, "url": "data:text/html,<title>person-1</title><h1>person-1</h1>"}
+[   6.37] event: {"type": "title", "pane": 1, "title": "person-1"}
+[   6.37] event: {"type": "loading", "pane": 1, "loading": false}
+[   6.37] event: {"type": "title", "pane": 1, "title": "person-1"}
+[   6.46] event: {"type": "address", "pane": 2, "url": "data:text/html,<title>agentA-2</title><h1>agentA-2</h1>"}
+[   6.46] event: {"type": "title", "pane": 2, "title": "agentA-2"}
+[   6.48] event: {"type": "address", "pane": 3, "url": "data:text/html,<title>agentA-3</title><h1>agentA-3</h1>"}
+[   6.49] event: {"type": "loading", "pane": 2, "loading": false}
+[   6.49] event: {"type": "title", "pane": 2, "title": "agentA-2"}
+[   6.49] event: {"type": "title", "pane": 3, "title": "agentA-3"}
+[   6.51] event: {"type": "loading", "pane": 3, "loading": false}
+[   6.51] event: {"type": "title", "pane": 3, "title": "agentA-3"}
+[   6.53] event: {"type": "address", "pane": 4, "url": "data:text/html,<title>agentB-4</title><h1>agentB-4</h1>"}
+[   6.54] event: {"type": "title", "pane": 4, "title": "agentB-4"}
+[   6.54] event: {"type": "loading", "pane": 4, "loading": false}
+[   6.54] event: {"type": "title", "pane": 4, "title": "agentB-4"}
+[   7.54] host: cagents-browser[spike]: client connected
+[   9.77] host: [3020584:3020584:1130/140442.385510:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+[  12.54] cdp TIMEOUT after 5s: Browser.getVersion 
+[  12.54] NO ANSWER on the pipe
+[  12.54] host socket closed
+[  12.55] host: cagents-browser[spike]: pane 4 per-browser agent detached
+[  12.56] host: cagents-browser[spike]: pane 2 per-browser agent detached
+[  12.58] host: cagents-browser[spike]: pane 3 per-browser agent detached
+[  12.59] host: cagents-browser[spike]: pane 1 per-browser agent detached
+[  12.73] cdp: closed

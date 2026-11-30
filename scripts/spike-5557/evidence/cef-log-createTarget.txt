@@ -1,0 +1,3 @@
+[3127768:3127768:1130/140859.908887:WARNING:cef/libcef/browser/chrome/chrome_browser_delegate.cc:534] Creating a chrome browser without a client
+[3127768:3127768:1130/140904.052415:WARNING:cef/libcef/browser/chrome/chrome_browser_delegate.cc:534] Creating a chrome browser without a client
+[3165305:3165305:1130/141139.766869:WARNING:cef/libcef/browser/chrome/chrome_browser_delegate.cc:534] Creating a chrome browser without a client

@@ -1,0 +1,169 @@
+holding native slot /var/tmp/cagents-fw16-native.lock
+[   0.24] host: cagents-browser[spike]: DevTools pipe on fds 3/4, relayed at /var/tmp/spike5557/cdp-drive.sock
+[   6.04] event: {"type": "ready", "protocol": 4, "engine": "CEF 158.0.6+g23f1736+chromium-158.0.8127.89"}
+[   6.09] event: {"type": "loading", "pane": 1, "loading": true}
+[   6.11] event: {"type": "loading", "pane": 2, "loading": true}
+[   6.11] event: {"type": "loading", "pane": 3, "loading": true}
+[   6.12] event: {"type": "loading", "pane": 4, "loading": true}
+[   6.22] event: {"type": "address", "pane": 1, "url": "data:text/html,%3Ctitle%3Eperson-1%3C/title%3E%3Cbody%20style%3D%27margin%3A0%3Bbackground%3Argb%28255%2C%200%2C%200%29%27%3E%3Cinput%20id%3Di%20style%3D%27position%3Aabsolute%3Bleft%3A10px%3Btop%3A10px%3Bwidth%3A200px%3Bheight%3A30px%27%3E%3Cdiv%20id%3Dc%20sty
+[   6.23] event: {"type": "address", "pane": 4, "url": "data:text/html,%3Ctitle%3EagentB-4%3C/title%3E%3Cbody%20style%3D%27margin%3A0%3Bbackground%3Argb%28255%2C%20255%2C%200%29%27%3E%3Cinput%20id%3Di%20style%3D%27position%3Aabsolute%3Bleft%3A10px%3Btop%3A10px%3Bwidth%3A200px%3Bheight%3A30px%27%3E%3Cdiv%20id%3Dc%20s
+[   6.23] event: {"type": "address", "pane": 2, "url": "data:text/html,%3Ctitle%3EagentA-2%3C/title%3E%3Cbody%20style%3D%27margin%3A0%3Bbackground%3Argb%280%2C%20255%2C%200%29%27%3E%3Cinput%20id%3Di%20style%3D%27position%3Aabsolute%3Bleft%3A10px%3Btop%3A10px%3Bwidth%3A200px%3Bheight%3A30px%27%3E%3Cdiv%20id%3Dc%20sty
+[   6.23] event: {"type": "address", "pane": 3, "url": "data:text/html,%3Ctitle%3EagentA-3%3C/title%3E%3Cbody%20style%3D%27margin%3A0%3Bbackground%3Argb%280%2C%200%2C%20255%29%27%3E%3Cinput%20id%3Di%20style%3D%27position%3Aabsolute%3Bleft%3A10px%3Btop%3A10px%3Bwidth%3A200px%3Bheight%3A30px%27%3E%3Cdiv%20id%3Dc%20sty
+[   6.23] event: {"type": "title", "pane": 3, "title": "agentA-3"}
+[   6.23] event: {"type": "title", "pane": 4, "title": "agentB-4"}
+[   6.23] event: {"type": "title", "pane": 2, "title": "agentA-2"}
+[   6.24] event: {"type": "title", "pane": 1, "title": "person-1"}
+[   7.23] event: {"type": "loading", "pane": 4, "loading": false}
+[   7.23] event: {"type": "title", "pane": 4, "title": "agentB-4"}
+[   7.23] event: {"type": "loading", "pane": 3, "loading": false}
+[   7.23] event: {"type": "title", "pane": 3, "title": "agentA-3"}
+[   7.23] event: {"type": "loading", "pane": 1, "loading": false}
+[   7.23] event: {"type": "title", "pane": 1, "title": "person-1"}
+[   7.23] event: {"type": "loading", "pane": 2, "loading": false}
+[   7.23] event: {"type": "title", "pane": 2, "title": "agentA-2"}
+[   7.34] host: [3128951:3128951:1130/140834.003033:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+[   8.23] host: cagents-browser[spike]: client connected
+[   8.23] targets by title: {'agentB-4': 'C09C34B94D5034E8C5E87D899DB8498C', 'agentA-3': 'FC699017400CAD7F06524AE1EF609256', 'person-1': '4158FE902D3144BBCAC0CE77AAFA4548', 'agentA-2': 'CA78717B07B9A075FC2EA9C63D294C19'}
+[   8.23] ===== Q5: two flat sessions on agentA-2
+[   8.23] cdp Target.attachToTarget -> {"id": 2, "result": {"sessionId": "DD831A8917205894764A7F8717B0477C"}}
+[   8.23] cdp Target.attachToTarget -> {"id": 3, "result": {"sessionId": "8DD597CF00C862AFD66AAF6178F0F66D"}}
+[   8.23] s1 DD831A8917205894764A7F8717B0477C s2 8DD597CF00C862AFD66AAF6178F0F66D
+[   8.24]   eval@8DD597CF "console.log('from-s2'), 1" = 1
+[   8.54] consoleAPICalled: s1 1 s2 0
+[   8.54] cdp Network.enable @DD831A89 -> {"id": 6, "result": {}, "sessionId": "DD831A8917205894764A7F8717B0477C"}
+[   8.54] cdp Page.enable @8DD597CF -> {"id": 7, "result": {}, "sessionId": "8DD597CF00C862AFD66AAF6178F0F66D"}
+[   8.54] event: {"type": "loading", "pane": 2, "loading": true}
+[   8.54] cdp Page.navigate @8DD597CF -> {"id": 8, "result": {"frameId": "CA78717B07B9A075FC2EA9C63D294C19", "loaderId": "6BCCA40222F844BC2DA0F16344C147BC", "isDownload": false}, "sessionId": "8DD597CF00C862AFD66AAF6178F0F66D"}
+[   8.56] event: {"type": "address", "pane": 2, "url": "data:text/html,%3Ctitle%3EagentA-2%3C/title%3E%3Cbody%20style%3D%27margin%3A0%3Bbackground%3Argb%280%2C%20255%2C%200%29%27%3E%3Cinput%20id%3Di%20style%3D%27position%3Aabsolute%3Bleft%3A10px%3Btop%3A10px%3Bwidth%3A200px%3Bheight%3A30px%27%3E%3Cdiv%20id%3Dc%20sty
+[   8.57] event: {"type": "title", "pane": 2, "title": "agentA-2"}
+[   8.57] event: {"type": "loading", "pane": 2, "loading": false}
+[   8.57] event: {"type": "title", "pane": 2, "title": "agentA-2"}
+[   8.87] requestWillBeSent: s1 1 s2 0 | loadEventFired: s1 0 s2 1
+[   8.87]   eval@DD831A89 "innerWidth+'x'+innerHeight" = 1280x800
+[   8.87] cdp Emulation.setDeviceMetricsOverride @DD831A89 -> {"id": 10, "result": {}, "sessionId": "DD831A8917205894764A7F8717B0477C"}
+[   8.87]   eval@DD831A89 "innerWidth+'x'+innerHeight" = 400x300
+[   8.87]   eval@8DD597CF "innerWidth+'x'+innerHeight" = 400x300
+[  10.06]   SHOT s2 while s1 emulates 400x300: 1.14s size=(1280, 800) px(100,100)=(0, 255, 0) px(400,400)=(0, 255, 0)
+[  10.06] cdp Target.detachFromTarget -> {"id": 14, "result": {}}
+[  10.36]   eval@8DD597CF "innerWidth+'x'+innerHeight" = 1280x800
+[  10.36] --- input via s2
+[  10.37]   eval@8DD597CF 'JSON.stringify(clicks)' = [[350,350,true]]
+[  10.37] event: {"type": "text_input", "pane": 2, "caret": {"x": 10, "y": 10, "width": 1, "height": 24}, "secure": false}
+[  10.38]   eval@8DD597CF 'document.activeElement.id' = i
+[  10.39]   eval@8DD597CF "document.getElementById('i').value" = xyz
+[  10.42] host: cagents-browser[spike]: paints {1: 1, 2: 4, 3: 1, 4: 1}
+[  10.46]   SHOT agentA-2 (expect green): 0.06s size=(1280, 800) px(100,100)=(0, 255, 0) px(400,400)=(0, 0, 0)
+[  10.46] ===== Q6: screenshots of agentA-3 by state
+[  10.46] cdp Target.attachToTarget -> {"id": 28, "result": {"sessionId": "845D6A7AD8D68B2FB27754397F9FD6A8"}}
+[  10.54]   SHOT (a) shown, frames released (expect blue): 0.07s size=(1280, 800) px(100,100)=(0, 0, 255) px(400,400)=(0, 0, 0)
+[  11.42] host: cagents-browser[spike]: paints {1: 1, 2: 5, 3: 2, 4: 1}
+[  11.55]   eval@845D6A7A "document.body.style.background='rgb(0,128,128)'; raf" = 133
+[  12.12]   SHOT (b) not hidden, UI never releases frames (expect teal): 0.06s size=(1280, 800) px(100,100)=(0, 128, 128) px(400,400)=(0, 0, 0)
+[  12.12]   frames sent to UI so far: {1: 1, 3: 4, 4: 1, 2: 7}
+[  12.42] host: cagents-browser[spike]: paints {1: 1, 2: 8, 3: 4, 4: 1}
+[  13.42] host: cagents-browser[spike]: paints {1: 1, 2: 10, 3: 4, 4: 1}
+[  13.62]   eval@845D6A7A 'raf' = 257
+[  13.62] event: {"type": "pool_retired", "pane": 3, "pool": 1}
+[  14.43] host: cagents-browser[spike]: paints {1: 1, 2: 11, 3: 4, 4: 1}
+[  14.62]   eval@845D6A7A "document.body.style.background='rgb(128,0,128)'; raf" = 257
+[  15.43] host: cagents-browser[spike]: paints {1: 1, 2: 13, 3: 4, 4: 1}
+[  15.63]   eval@845D6A7A 'raf' = 257
+[  16.43] host: cagents-browser[spike]: paints {1: 1, 2: 15, 3: 5, 4: 1}
+[  17.43] host: cagents-browser[spike]: paints {1: 1, 2: 16, 3: 5, 4: 1}
+[  18.43] host: cagents-browser[spike]: paints {1: 1, 2: 18, 3: 5, 4: 1}
+[  19.43] host: cagents-browser[spike]: paints {1: 1, 2: 20, 3: 5, 4: 1}
+[  20.43] host: cagents-browser[spike]: paints {1: 1, 2: 21, 3: 5, 4: 1}
+[  21.43] host: cagents-browser[spike]: paints {1: 1, 2: 23, 3: 5, 4: 1}
+[  22.43] host: cagents-browser[spike]: paints {1: 1, 2: 25, 3: 5, 4: 1}
+[  23.43] host: cagents-browser[spike]: paints {1: 1, 2: 26, 3: 5, 4: 1}
+[  23.63]   (c) hidden: screenshot answered within 8s? True
+[  23.63] --- unhide agentA-3
+[  23.64]   (c) hidden shot answered 8.01s after request (after unhide): px=(128, 0, 128) (purple=128,0,128)
+[  23.70]   SHOT after unhide (expect purple): 0.06s size=(1280, 800) px(100,100)=(128, 0, 128) px(400,400)=(0, 0, 0)
+[  23.70] --- (d) host size 800x600 instead of 1280x800
+[  24.43] host: cagents-browser[spike]: paints {1: 1, 2: 28, 3: 9, 4: 1}
+[  24.71]   eval@845D6A7A "innerWidth+'x'+innerHeight" = 800x600
+[  24.74]   SHOT (d) resized 800x600: 0.04s size=(800, 600) px(100,100)=(128, 0, 128) px(400,400)=(0, 0, 0)
+[  24.74] --- Q6/Q8: hidden panes, attached (agentA-3) vs not (agentB-4)
+[  24.74] event: {"type": "pool_retired", "pane": 3, "pool": 2}
+[  24.75] event: {"type": "pool_retired", "pane": 4, "pool": 1}
+[  25.43] host: cagents-browser[spike]: paints {1: 1, 2: 30, 3: 10, 4: 1}
+[  26.43] host: cagents-browser[spike]: paints {1: 1, 2: 31, 3: 10, 4: 1}
+[  27.43] host: cagents-browser[spike]: paints {1: 1, 2: 33, 3: 10, 4: 1}
+[  28.43] host: cagents-browser[spike]: paints {1: 1, 2: 35, 3: 10, 4: 1}
+[  28.75]   agentA-3 raf over 3s hidden+attached: 329 -> 329
+[  28.75] cdp Page.startScreencast @845D6A7A -> {"id": 42, "result": {}, "sessionId": "845D6A7AD8D68B2FB27754397F9FD6A8"}
+[  29.43] host: cagents-browser[spike]: paints {1: 1, 2: 36, 3: 10, 4: 1}
+[  30.43] host: cagents-browser[spike]: paints {1: 1, 2: 38, 3: 10, 4: 1}
+[  30.75]   screencastFrame events while hidden: 1
+[  30.75] cdp Page.stopScreencast @845D6A7A -> {"id": 43, "result": {}, "sessionId": "845D6A7AD8D68B2FB27754397F9FD6A8"}
+[  31.43] host: cagents-browser[spike]: paints {1: 1, 2: 40, 3: 12, 4: 3}
+[  31.75]   other panes' pixels check:
+[  31.76] cdp Target.attachToTarget -> {"id": 44, "result": {"sessionId": "E36F79CFE29568D9851361D5D0F6FFE4"}}
+[  31.86]   SHOT person-1: 0.09s size=(1280, 800) px(100,100)=(255, 0, 0) px(400,400)=(0, 0, 0)
+[  31.86] cdp Target.attachToTarget -> {"id": 47, "result": {"sessionId": "34388D77A11A4A19ABEF4C2262C0B034"}}
+[  32.43] host: cagents-browser[spike]: paints {1: 2, 2: 40, 3: 12, 4: 4}
+[  32.85]   SHOT agentB-4: 0.98s size=(1280, 800) px(100,100)=(255, 255, 0) px(400,400)=(0, 0, 0)
+[  32.85] ===== Q7: createTarget / closeTarget
+[  32.85] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "4158FE902D3144BBCAC0CE77AAFA4548", "type": "page", "title": "person-1", "url": "data:text/html,%3Ctitle%3Eperson-1%3C/ti...<646 chars>", "attached": false, "canAccessOpener": false, "browserContextId": "ACD69095E967E081117A2C4D8D1B75FE"}}}
+[  32.85] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "49635E9C9BDE15516D4AAA9E793AEA83", "type": "service_worker", "title": "Service Worker chrome-extension://admccjkmockfdflocgggjfgdacdodkdf/background.js", "url": "chrome-extension://admccjkmockfdflocgggjfgdacdodkdf/background.js", "attached": false, "canAccessOpener": false, "browserContextId": "ACD69095E967E081117A2C4D8D1B75FE"}}}
+[  32.85] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "C09C34B94D5034E8C5E87D899DB8498C", "type": "page", "title": "agentB-4", "url": "data:text/html,%3Ctitle%3EagentB-4%3C/ti...<648 chars>", "attached": false, "canAccessOpener": false, "browserContextId": "0B2A751B60059C18AA662D0EC89F46BB"}}}
+[  32.85] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "CA78717B07B9A075FC2EA9C63D294C19", "type": "page", "title": "agentA-2", "url": "data:text/html,%3Ctitle%3EagentA-2%3C/ti...<646 chars>", "attached": true, "canAccessOpener": false, "browserContextId": "3BD595C6E57885D9529F8830F443B791"}}}
+[  32.85] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "FC699017400CAD7F06524AE1EF609256", "type": "page", "title": "agentA-3", "url": "data:text/html,%3Ctitle%3EagentA-3%3C/ti...<646 chars>", "attached": true, "canAccessOpener": false, "browserContextId": "3BD595C6E57885D9529F8830F443B791"}}}
+[  33.22] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "AC785C6A94A0540F45A2F0420F47B039", "type": "browser_ui", "title": "", "url": "chrome://omnibox-popup.top-chrome/omnibox_popup_aim.html", "attached": false, "canAccessOpener": false, "browserContextId": "ACD69095E967E081117A2C4D8D1B75FE"}}}
+[  33.23] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "5B9DD52AD2E35438D71B0B133E8145EB", "type": "browser_ui", "title": "", "url": "chrome://omnibox-popup.top-chrome/", "attached": false, "canAccessOpener": false, "browserContextId": "ACD69095E967E081117A2C4D8D1B75FE"}}}
+[  33.24] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "FF7C5AB1914A1360F49A7CC9DA074B6C", "type": "other", "title": "", "url": "", "attached": false, "canAccessOpener": false, "browserContextId": "ACD69095E967E081117A2C4D8D1B75FE"}}}
+[  33.33] cdp Target.createTarget -> {"id": 51, "result": {"targetId": "FF7C5AB1914A1360F49A7CC9DA074B6C"}}
+[  33.38] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "FF7C5AB1914A1360F49A7CC9DA074B6C", "type": "page", "title": "about:blank", "url": "about:blank", "attached": false, "canAccessOpener": false, "browserContextId": "ACD69095E967E081117A2C4D8D1B75FE"}}}
+[  33.39] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "AC785C6A94A0540F45A2F0420F47B039", "type": "browser_ui", "title": "chrome://omnibox-popup.top-chrome/omnibox_popup_aim.html", "url": "chrome://omnibox-popup.top-chrome/omnibox_popup_aim.html", "attached": false, "canAccessOpener": false, "browserContextId": "ACD69095E967E081117A2C4D8D1B75FE"}}}
+[  33.40] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "5B9DD52AD2E35438D71B0B133E8145EB", "type": "browser_ui", "title": "chrome://omnibox-popup.top-chrome", "url": "chrome://omnibox-popup.top-chrome/", "attached": false, "canAccessOpener": false, "browserContextId": "ACD69095E967E081117A2C4D8D1B75FE"}}}
+[  33.43] host: cagents-browser[spike]: paints {1: 2, 2: 43, 3: 12, 4: 4}
+[  34.43] host: cagents-browser[spike]: paints {1: 2, 2: 45, 3: 12, 4: 4}
+[  35.33] cdp Target.createTarget -> {"id": 52, "error": {"code": -32000, "message": "Failed to find browser context with id 3BD595C6E57885D9529F8830F443B791"}}
+[  35.43] host: cagents-browser[spike]: paints {1: 2, 2: 46, 3: 12, 4: 4}
+[  36.43] host: cagents-browser[spike]: paints {1: 2, 2: 48, 3: 12, 4: 4}
+[  37.34] cdp Target.createBrowserContext -> {"id": 53, "result": {"browserContextId": "EDEF9A246AD097833965CB4A6D6C0000"}}
+[  37.36] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "996B04B4728CDB9A0FDD50895CE29254", "type": "browser_ui", "title": "", "url": "chrome://omnibox-popup.top-chrome/omnibox_popup_aim.html", "attached": false, "canAccessOpener": false, "browserContextId": "EDEF9A246AD097833965CB4A6D6C0000"}}}
+[  37.37] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "2FD1E532DF1C7C2471919851C48D8056", "type": "browser_ui", "title": "", "url": "chrome://omnibox-popup.top-chrome/", "attached": false, "canAccessOpener": false, "browserContextId": "EDEF9A246AD097833965CB4A6D6C0000"}}}
+[  37.38] cdp event: {"method": "Target.targetCreated", "params": {"targetInfo": {"targetId": "61F7387C7586A16FE2AE4CA7C2871088", "type": "other", "title": "", "url": "", "attached": false, "canAccessOpener": false, "browserContextId": "EDEF9A246AD097833965CB4A6D6C0000"}}}
+[  37.40] cdp Target.createTarget -> {"id": 54, "result": {"targetId": "61F7387C7586A16FE2AE4CA7C2871088"}}
+[  37.43] host: cagents-browser[spike]: paints {1: 2, 2: 50, 3: 12, 4: 4}
+[  37.43] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "996B04B4728CDB9A0FDD50895CE29254", "type": "browser_ui", "title": "chrome://omnibox-popup.top-chrome/omnibox_popup_aim.html", "url": "chrome://omnibox-popup.top-chrome/omnibox_popup_aim.html", "attached": false, "canAccessOpener": false, "browserContextId": "EDEF9A246AD097833965CB4A6D6C0000"}}}
+[  37.45] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "61F7387C7586A16FE2AE4CA7C2871088", "type": "page", "title": "about:blank", "url": "about:blank", "attached": false, "canAccessOpener": false, "browserContextId": "EDEF9A246AD097833965CB4A6D6C0000"}}}
+[  37.46] cdp event: {"method": "Target.targetInfoChanged", "params": {"targetInfo": {"targetId": "2FD1E532DF1C7C2471919851C48D8056", "type": "browser_ui", "title": "chrome://omnibox-popup.top-chrome", "url": "chrome://omnibox-popup.top-chrome/", "attached": false, "canAccessOpener": false, "browserContextId": "EDEF9A246AD097833965CB4A6D6C0000"}}}
+[  38.43] host: cagents-browser[spike]: paints {1: 2, 2: 51, 3: 12, 4: 4}
+[  39.21] cdp event: {"method": "Target.targetDestroyed", "params": {"targetId": "49635E9C9BDE15516D4AAA9E793AEA83"}}
+[  39.40]   target: C09C34B94D5034E8C5E87D899DB8498C page 0B2A751B60059C18AA662D0EC89F46BB agentB-4 data:text/html,%3Ctitle%3EagentB-4%3C/ti
+[  39.41]   target: FC699017400CAD7F06524AE1EF609256 page 3BD595C6E57885D9529F8830F443B791 agentA-3 data:text/html,%3Ctitle%3EagentA-3%3C/ti
+[  39.41]   target: 4158FE902D3144BBCAC0CE77AAFA4548 page ACD69095E967E081117A2C4D8D1B75FE person-1 data:text/html,%3Ctitle%3Eperson-1%3C/ti
+[  39.41]   target: FF7C5AB1914A1360F49A7CC9DA074B6C page ACD69095E967E081117A2C4D8D1B75FE about:blank about:blank
+[  39.41]   target: CA78717B07B9A075FC2EA9C63D294C19 page 3BD595C6E57885D9529F8830F443B791 agentA-2 data:text/html,%3Ctitle%3EagentA-2%3C/ti
+[  39.41]   target: 5B9DD52AD2E35438D71B0B133E8145EB browser_ui ACD69095E967E081117A2C4D8D1B75FE Omnibox Popup chrome://omnibox-popup.top-chrome/
+[  39.41]   target: AC785C6A94A0540F45A2F0420F47B039 browser_ui ACD69095E967E081117A2C4D8D1B75FE Omnibox Popup chrome://omnibox-popup.top-chrome/omnibo
+[  39.41]   target: 2FD1E532DF1C7C2471919851C48D8056 browser_ui EDEF9A246AD097833965CB4A6D6C0000 Omnibox Popup chrome://omnibox-popup.top-chrome/
+[  39.41]   target: 61F7387C7586A16FE2AE4CA7C2871088 page EDEF9A246AD097833965CB4A6D6C0000 about:blank about:blank
+[  39.41]   target: 996B04B4728CDB9A0FDD50895CE29254 browser_ui EDEF9A246AD097833965CB4A6D6C0000 Omnibox Popup chrome://omnibox-popup.top-chrome/omnibo
+[  39.41] cdp Target.closeTarget -> {"id": 56, "result": {"success": true}}
+[  39.41] cdp event: {"method": "Target.targetDestroyed", "params": {"targetId": "FF7C5AB1914A1360F49A7CC9DA074B6C"}}
+[  39.42] cdp event: {"method": "Target.targetDestroyed", "params": {"targetId": "5B9DD52AD2E35438D71B0B133E8145EB"}}
+[  39.43] cdp event: {"method": "Target.targetDestroyed", "params": {"targetId": "AC785C6A94A0540F45A2F0420F47B039"}}
+[  39.43] host: cagents-browser[spike]: paints {1: 2, 2: 53, 3: 12, 4: 4}
+[  40.41] --- closeTarget on pane 4 (agentB-4)
+[  40.41] cdp Target.closeTarget -> {"id": 57, "result": {"success": true}}
+[  40.42] event: {"type": "pool_retired", "pane": 4, "pool": 2}
+[  40.42] event: {"type": "closed", "pane": 4}
+[  40.42] cdp event: {"method": "Target.targetDestroyed", "params": {"targetId": "C09C34B94D5034E8C5E87D899DB8498C"}}
+[  40.43] host: cagents-browser[spike]: paints {1: 2, 2: 55, 3: 12, 4: 4}
+[  41.43] host: cagents-browser[spike]: paints {1: 2, 2: 56, 3: 12, 4: 4}
+[  42.41] host events for pane 4 since: ['frame', 'frame', 'frame', 'pool_retired', 'closed']
+[  42.41] host socket closed
+[  42.43] host: cagents-browser[spike]: paints {1: 2, 2: 58, 3: 12, 4: 4}
+[  43.43] host: cagents-browser[spike]: paints {1: 2, 2: 58, 3: 12, 4: 4}
+[  44.43] host: cagents-browser[spike]: paints {1: 2, 2: 58, 3: 12, 4: 4}
+[  45.43] host: cagents-browser[spike]: paints {1: 2, 2: 58, 3: 12, 4: 4}
+[  46.43] host: cagents-browser[spike]: paints {1: 2, 2: 58, 3: 12, 4: 4}
+[  47.43] host: cagents-browser[spike]: paints {1: 2, 2: 58, 3: 12, 4: 4}
+[  48.43] host: cagents-browser[spike]: paints {1: 2, 2: 58, 3: 12, 4: 4}
+[  49.44] host: cagents-browser[spike]: paints {1: 2, 2: 58, 3: 12, 4: 4}
+[  50.43] host: cagents-browser[spike]: paints {1: 2, 2: 58, 3: 12, 4: 4}
+[  51.44] host: cagents-browser[spike]: paints {1: 2, 2: 58, 3: 12, 4: 4}
