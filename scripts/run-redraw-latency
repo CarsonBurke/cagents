@@ -18,7 +18,7 @@ usage() {
 if [ "${1-}" = '--scroll' ]; then
     [ "$#" -eq 1 ] || { usage; exit 2; }
     command -v cargo >/dev/null 2>&1 || { printf '%s\n' 'Required command unavailable: cargo' >&2; exit 1; }
-    exec cargo test --locked --no-default-features -p cagents --features host --lib -- \
+    exec cargo test --locked --no-default-features -p cagents-terminal-host --lib -- \
         --exact --nocapture \
         terminal::worker::tests::coalesced_scrolling_costs_one_capture_per_frame_and_lands_where_every_notch_does
 fi

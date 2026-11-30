@@ -31,7 +31,9 @@ pub mod terminal {
     pub use worker::flush_archived_notices;
     #[cfg(target_os = "macos")]
     pub use worker::holder::protects_replay as holder_protects_replay;
-    pub use worker::holder::{inspect as inspect_holder, inspect_current as inspect_current_holder};
+    pub use worker::holder::{
+        inspect as inspect_holder, inspect_current as inspect_current_holder,
+    };
 }
 
 cagents::test_binary_setup!();

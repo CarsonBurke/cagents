@@ -164,6 +164,9 @@ if Path('broken-' + lane).exists():
         chat = self.origin / "crates/cagents-chat-host/Cargo.toml"
         chat.parent.mkdir(parents=True)
         chat.write_text('[package]\nname = "cagents-chat-host"\n')
+        terminal_host = self.origin / "crates/cagents-terminal-host/Cargo.toml"
+        terminal_host.parent.mkdir(parents=True)
+        terminal_host.write_text('[package]\nname = "cagents-terminal-host"\n')
         dictation = self.origin / "crates/cagents-dictate/Cargo.toml"
         dictation.parent.mkdir(parents=True)
         dictation.write_text('[package]\nname = "cagents-dictate"\n')
@@ -1299,6 +1302,15 @@ class LaneSelectionTests(unittest.TestCase):
         command = sentinel.test_command("host", before)
         self.assertNotIn("cagents-chat-host", command)
         self.assertIn("cagents-chat-host", sentinel.test_command("host", before | {"cagents-chat-host"}))
+
+    def test_a_commit_from_before_the_terminal_host_was_split_out_checks_the_daemon_without_it(self):
+        before = {"cagents", "cagents-chat-host", "cagents-host"}
+        for lane in ("host", "daemon"):
+            self.assertNotIn("cagents-terminal-host", sentinel.present(sentinel.LANES[lane], before))
+            self.assertIn("cagents-terminal-host",
+                          sentinel.present(sentinel.LANES[lane], before | {"cagents-terminal-host"}))
+        self.assertNotIn("cagents-terminal-host", sentinel.test_command("host", before))
+        self.assertIn("cagents-terminal-host", sentinel.test_command("host", before | {"cagents-terminal-host"}))
 
 
 if __name__ == "__main__":

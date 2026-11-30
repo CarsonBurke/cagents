@@ -472,6 +472,7 @@ def main():
     for source in (
         "src/modules.rs", "crates/cagents-cli/build.rs", "crates/cagents-cli/src/lib.rs",
         "crates/cagents-chat-host/src/lib.rs",
+        "crates/cagents-terminal-host/src/lib.rs",
         "crates/cagents-host/build.rs", "crates/cagents-host/src/lib.rs",
         "crates/cagents-ui/build.rs", "crates/cagents-ui/src/modules.rs",
         "crates/cagents-ui-kit/src/lib.rs", "crates/cagents-ui-transcript/src/lib.rs",

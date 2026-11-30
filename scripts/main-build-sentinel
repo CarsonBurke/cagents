@@ -26,8 +26,9 @@ import cargo_warnings
 
 TITLE = "Main Rust build sentinel: compilation failure"
 # Each lane's selection after `clippy --locked --no-default-features --all-targets`.
-# `host` is the shared library with that feature, the daemon's native chat and
-# the daemon's package, which a commit from before each was split out lacks; there the library
+# `host` is the shared library with that feature, the daemon's native chat,
+# its terminal worker and the daemon's package, which a commit from before
+# each was split out lacks; there the library
 # alone with `host` is that lane, as it was then. `app` is the application
 # package with the widgets and views and the chat pane's rendering leaves it
 # composes, absent from commits before each was split out; `browser` is that
@@ -44,8 +45,8 @@ TITLE = "Main Rust build sentinel: compilation failure"
 # test-support feature its tests enable.
 LANES = {
     "cli": ["-p", "cagents", "-p", "cagents-cli"],
-    "host": ["-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-host", "-p", "ghostty-vt", "--features", "cagents/host"],
-    "daemon": ["-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-host", "--features", "cagents/host"],
+    "host": ["-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-host", "-p", "ghostty-vt", "--features", "cagents/host"],
+    "daemon": ["-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-host", "--features", "cagents/host"],
     "ui": ["-p", "cagents", "--features", "ui"],
     "app": ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-transcript"],
     "browser": ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-transcript",
@@ -99,7 +100,7 @@ LANE_MANIFESTS["transcript"] = "crates/cagents-ui-transcript/Cargo.toml"
 # still tests them there.
 TEST_LANES = {
     "cli": ["--no-default-features", "-p", "cagents", "-p", "cagents-cli"],
-    "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-host", "-p", "ghostty-vt",
+    "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-host", "-p", "ghostty-vt",
              "--features", "cagents/host"],
     "ui": ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "-p", "cagents-ui-kit",
            "-p", "cagents-ui-transcript", "--features", "cagents/ui"],
