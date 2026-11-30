@@ -1703,3 +1703,127 @@ main:has(> .closing:last-child) + .footer {
 .legal a:hover {
   color: var(--link);
 }
+
+/*
+ * Release notes: each release's version and date in a rail that stays in view
+ * while its notes scroll past on wide screens, stacked above them on narrow
+ * ones.
+ */
+.releases-page {
+  padding-bottom: var(--section-space);
+}
+
+.releases-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.75rem;
+  margin-top: 0.5rem;
+}
+
+.release-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+
+.release {
+  display: grid;
+  gap: 1.25rem;
+  padding-block: clamp(2.25rem, 5vw, 3.5rem);
+  border-bottom: 1px solid var(--line);
+}
+
+.release.uncurated {
+  padding-block: 1.75rem;
+}
+
+.release-meta {
+  display: grid;
+  align-content: start;
+  gap: 0.35rem;
+}
+
+.release-meta h2 {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: clamp(1.5rem, 0.8vw + 1.2rem, 1.875rem);
+}
+
+.release-meta h2 .tag {
+  border-color: var(--coral);
+  color: var(--accent-text);
+  letter-spacing: 0.06em;
+}
+
+.release-meta time {
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+
+.release-body {
+  display: grid;
+  justify-items: start;
+  max-width: 44rem;
+}
+
+.release-headline {
+  font-size: clamp(1.125rem, 0.4vw + 1rem, 1.25rem);
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+.release-body h3 {
+  margin-top: 1.75rem;
+  font-size: 1rem;
+}
+
+.release-items {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.625rem;
+}
+
+.release-items li {
+  position: relative;
+  padding-left: 1.25rem;
+  color: var(--muted);
+}
+
+.release-items li::before {
+  content: "";
+  position: absolute;
+  top: 0.68em;
+  left: 0.15rem;
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 50%;
+  background: var(--coral);
+}
+
+.release-more {
+  margin-top: 1.75rem;
+}
+
+.uncurated .release-more {
+  margin-top: 0;
+}
+
+@media (min-width: 960px) {
+  .release {
+    grid-template-columns: minmax(0, 15rem) minmax(0, 1fr);
+    gap: clamp(3rem, 6vw, 5.5rem);
+  }
+
+  .release-meta {
+    position: sticky;
+    top: 6rem;
+    align-self: start;
+  }
+
+  .release.uncurated .release-meta {
+    position: static;
+  }
+}

@@ -7,6 +7,7 @@ import { renderArrowLinks } from "../lib/links.js";
 import { renderSitePage } from "../lib/page.js";
 import { decodeQr } from "./qr-decode.js";
 import { PLATFORMS } from "../lib/release.js";
+import { loadCurated, releaseNotes } from "../lib/releases.js";
 import { loadScreens, renderPage, sharedThemes } from "../lib/screens.js";
 
 const root = new URL("../", import.meta.url);
@@ -26,6 +27,8 @@ const released = renderSitePage(source, {
 });
 const featurePages = Object.entries(features).map(([name, { path }]) =>
   renderSitePage(readFileSync(new URL(`${path}index.html`, root), "utf8"), { root, screens, release: null, feature: name }));
+const releasesPage = renderSitePage(readFileSync(new URL("releases/index.html", root), "utf8"),
+  { root, screens, release: null, releases: releaseNotes(loadCurated(root), null) });
 
 test("every screenshot has both formats in every theme it lists, at a sensible weight", () => {
   for (const [name, screen] of Object.entries(screens)) {
@@ -106,7 +109,7 @@ test("install actions lead to project guides or release downloads", () => {
     /curl\s|install\.sh|\bsh -c\b|\b(?:brew|apt|apt-get|dnf|pacman|yay|flatpak|snap) install\b|\bdpkg -i\b|\brpm -i/,
     "the page shows no install command",
   );
-  assert.ok(page.includes('href="https://github.com/CarsonBurke/cagents/releases/latest"'));
+  assert.ok(page.includes('href="releases/"'), "the closing band links the release notes");
   const text = page.replace(/<svg[\s\S]*?<\/svg>/g, "").replace(/<[^>]*>/g, " ");
   assert.doesNotMatch(text, /\bv?\d+\.\d+\.\d+\b/, "the page names no release version");
 });
@@ -269,7 +272,7 @@ test("every platform the page shows content for is one the visitor can have", ()
 test("every text link is an arrow link, with the arrow drawn rather than typed", () => {
   // Links that aren't arrow links each have a role of their own.
   const roles = new Set(["arrow-link", "button", "shot-expand", "brand", "nav-github", "platform-link"]);
-  for (const html of [page, released, ...featurePages]) {
+  for (const html of [page, released, ...featurePages, releasesPage]) {
     const main = html.slice(html.indexOf("<main"), html.indexOf("</main>"));
     for (const [anchor] of main.matchAll(/<a\b[^>]*>/g)) {
       const classes = anchor.match(/\bclass="([^"]*)"/)?.[1].split(/\s+/) ?? [];
