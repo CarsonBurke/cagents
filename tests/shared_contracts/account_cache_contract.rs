@@ -20,7 +20,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TEST: &str = "independent_account_and_catalog_writers_preserve_each_others_updates";
 const WRITER: &str = "CAGENTS_ACCOUNT_CACHE_CONTRACT_WRITER";
 const ROOT: &str = "CAGENTS_ACCOUNT_CACHE_CONTRACT_ROOT";
 const WRITERS: [&str; 5] = ["account-a", "account-b", "claude", "codex", "omp"];
@@ -74,7 +73,7 @@ impl Writer {
         let child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                TEST,
+                &test_name!(independent_account_and_catalog_writers_preserve_each_others_updates),
                 "--nocapture",
                 "--test-threads=1",
                 "--color=never",

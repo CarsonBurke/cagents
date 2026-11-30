@@ -78,7 +78,7 @@ and a later `--` reaches the test harness:
 mise run check:host                                  # --all-targets
 mise run check:host -- --bin cagentsd                # just the daemon
 mise run test:host -- --lib terminal::
-mise run test:ui -- --test session_restore_contract -- --exact restores_tabs
+mise run test:ui -- --test ui_contracts -- --exact session_restore_contract::restores_tabs
 mise run dev -- --debug --log-file /tmp/cagents-ui.log
 mise run test:lib -- ui --profile dev-runtime --prefix app::chat_ui::
 mise run test:scripts tooling
@@ -1969,10 +1969,10 @@ displays the supplied reason. The verifier owns the operation and its lifetime.
 ## Testing
 
 A bare `cargo test` runs only the shared CLI lane: under the default `full`
-feature, the `ui` and `host` unit tests are compiled out. Cargo skips integration
-targets whose required features are absent, rather than compiling and linking
-empty harnesses. The host-only terminal workload example is also skipped outside
-its lane. Cover the boundaries a change touches:
+feature, the `ui` and `host` unit tests are compiled out, and so are the
+contracts in the shared library's integration binary that belong to those
+lanes. The host-only terminal workload example is skipped outside its lane.
+Cover the boundaries a change touches:
 
 ```sh
 mise run test:cli     # scripts/cargo-gate test --locked --no-default-features -p cagents -p cagents-cli --all-targets
@@ -2092,8 +2092,8 @@ Prefer the narrow target that covers the changed contract, for example:
 
 ```sh
 mise run test:host -- --lib terminal::
-mise run test:host -- --test terminal_load_contract
-mise run test:ui -- --test session_restore_contract
+mise run test:host -- --test shared_contracts terminal_load_contract::
+mise run test:ui -- --test ui_contracts session_restore_contract::
 ```
 
 For focused library tests, `scripts/test-lib` builds one lane's library test
@@ -2344,16 +2344,44 @@ uninhabited renderer. Retain validation through the UI's concrete renderer when
 changing the tree contract or UI integration:
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --test iced_tree_reconciliation
+scripts/cargo-gate test --locked --no-default-features -p cagents --features ui --test shared_contracts iced_tree_reconciliation::
 ```
 
 The vendored cosmic-text `wrapped_ellipsis` regressions run through the workspace
 member package `cagents-cosmic-text-contracts` (`mise run test:contracts`). Cargo
 refuses to test a crate under the workspace that is not a member.
 
-Explicitly selecting a target with required features absent, including through a
-`--test '*'` glob, reports the missing feature instead of succeeding with zero
-tests. Use `--all-targets` to select all targets available in a feature lane.
+### Integration test binaries
+
+Every integration test target is a binary of its own that links the workspace
+libraries, so each package keeps its contracts in one target, a directory
+whose `main.rs` declares one module per contract: `tests/shared_contracts` for
+the shared library, `crates/cagents-cli/tests/cli_contracts`,
+`crates/cagents-host/tests/host_contracts` and
+`crates/cagents-ui/tests/ui_contracts`. A shared library contract that belongs
+to some lanes says so with its own `#![cfg(...)]`, such as
+`#![cfg(feature = "host")]`, rather than with `required-features`, so each lane
+builds that one binary. Add a contract as a module there, with its support
+modules declared once in `main.rs`. Name one contract's tests by its module:
+
+```sh
+mise run test:cli -- --test cli_contracts installer_guard_contract::
+```
+
+Libtest names a test by its module path, so a test that runs itself again in a
+child harness with `--exact` names itself with `test_name!(function)`, from
+`tests/support/test_name.rs`, instead of a string. Contracts in one binary run
+in parallel with one another, as tests within a contract always have; one that
+needs the process to itself runs its body in such a child.
+
+A target stays separate only when the process is part of what it tests:
+`tests/latency_disabled.rs` installs a counting global allocator, and
+`crates/cagents-cli/tests/version_stamp_contract.rs` stamps the process's
+version from a constructor before `main`. The opt-in
+`codex_continuity_qualification`, which needs a real Codex executable, is
+declared with `test = false`, so `--tests` and `--all-targets` leave it out and
+only `--test codex_continuity_qualification` builds it ([qualifying a Codex
+version](daemon.md#native-provider-continuity)).
 
 The 40,000-path mutation regression lives in `repository_scale_contract`, so a
 library-suite run does not also create and mutate that filesystem fixture.
@@ -2361,7 +2389,7 @@ library-suite run does not also create and mutate that filesystem fixture.
 mutations or pathspec handling, include its explicit target:
 
 ```sh
-scripts/cargo-gate test --locked --no-default-features -p cagents --features host --test repository_scale_contract
+scripts/cargo-gate test --locked --no-default-features -p cagents --features host --test shared_contracts repository_scale_contract::
 ```
 
 The fixture retains its disk-backed private namespace, subprocess deadline and
@@ -3156,7 +3184,7 @@ check does not prove an image is safe. Prefer fixture accounts to masking.
 Repeatable upgrade-policy checks:
 
 ```sh
-mise run test:cli -- --test installer_lifecycle_contract
+mise run test:cli -- --test cli_contracts installer_lifecycle_contract::
 scripts/smoke-package-upgrades
 ```
 

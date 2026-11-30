@@ -1,7 +1,6 @@
 #![cfg(target_os = "linux")]
 
-#[path = "../../../tests/support/user_fixture.rs"]
-mod user_fixture;
+use crate::user_fixture;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -47,7 +46,6 @@ mod coordinator_fixture {
     };
 
     const SPEC: &str = "CAGENTS_TEST_INSTALLER_CUSTODY";
-    const GUARDIAN: &str = "coordinator_fixture::guardian";
     #[derive(serde::Serialize, serde::Deserialize)]
     struct Spec {
         program: Vec<u8>,
@@ -266,7 +264,7 @@ mod coordinator_fixture {
             guardian
                 .args([
                     "--exact",
-                    GUARDIAN,
+                    &test_name!(guardian),
                     "--ignored",
                     "--nocapture",
                     "--test-threads=1",
@@ -669,7 +667,11 @@ impl OwnedProcess {
     fn window(executable: &Path, runtime: &Path, ready: &Path) -> Self {
         fs::copy(std::env::current_exe().unwrap(), executable).unwrap();
         let child = Command::new(executable)
-            .args(["--exact", "staged_window_lease_fixture", "--nocapture"])
+            .args([
+                "--exact",
+                &test_name!(staged_window_lease_fixture),
+                "--nocapture",
+            ])
             .env("CAGENTS_TEST_UI_LEASE", ready)
             .env("XDG_RUNTIME_DIR", runtime)
             .stdin(Stdio::piped())
@@ -1341,7 +1343,11 @@ fn staged_candidate_startup_authenticates_the_inherited_coordinator_fence() {
     let native = prefix.join("versions/new/bin/cagents-ui");
     fs::copy(std::env::current_exe().unwrap(), &native).unwrap();
     let reopened = Command::new(&native)
-        .args(["--exact", "staged_native_ui_owner_fixture", "--nocapture"])
+        .args([
+            "--exact",
+            &test_name!(staged_native_ui_owner_fixture),
+            "--nocapture",
+        ])
         .env("CAGENTS_TEST_STAGED_NATIVE_OWNER", "candidate")
         .env("XDG_RUNTIME_DIR", &runtime)
         .env_remove("CAGENTS_DAEMON_LAUNCH_FENCE_FD")
@@ -1482,7 +1488,11 @@ case "$*" in *'agent spawn -') cat ;; esac
     let ready = home.join("agent-source-ready");
     let mut daemon = OwnedProcess(
         Command::new(old.join("cagentsd"))
-            .args(["--exact", "staged_agent_source_fixture", "--nocapture"])
+            .args([
+                "--exact",
+                &test_name!(staged_agent_source_fixture),
+                "--nocapture",
+            ])
             .env("CAGENTS_TEST_SCOPED_SOURCE_READY", &ready)
             .stdout(Stdio::null())
             .spawn()
@@ -1621,7 +1631,11 @@ fn staged_cli_routes_new_windows_and_control_to_kernel_verified_matched_owner() 
     fs::copy(std::env::current_exe().unwrap(), new.join("cagents-ui")).unwrap();
     let native_route = |expected: &str| {
         let output = Command::new(new.join("cagents-ui"))
-            .args(["--exact", "staged_native_ui_owner_fixture", "--nocapture"])
+            .args([
+                "--exact",
+                &test_name!(staged_native_ui_owner_fixture),
+                "--nocapture",
+            ])
             .env("CAGENTS_TEST_STAGED_NATIVE_OWNER", expected)
             .env("CAGENTS_TEST_STAGED_OWNER_PATH", old.join("cagents-ui"))
             .env("XDG_RUNTIME_DIR", &runtime)
@@ -2558,7 +2572,11 @@ fn selection_withdraws_and_restores_a_staged_build_without_touching_live_owners(
         let _ = fs::remove_file(&report);
         let mut command = Command::new(old.join("cagents-ui"));
         command
-            .args(["--exact", "selection_offer_fixture", "--nocapture"])
+            .args([
+                "--exact",
+                &test_name!(selection_offer_fixture),
+                "--nocapture",
+            ])
             .env("CAGENTS_TEST_SELECTION_OFFER", &report)
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("XDG_DATA_HOME", &data)
@@ -2574,7 +2592,11 @@ fn selection_withdraws_and_restores_a_staged_build_without_touching_live_owners(
     // A launch through current, by the native resolver the desktop entry uses.
     let launch_route = |expected: &str| {
         let output = Command::new(prefix.join("current/bin/cagents-ui"))
-            .args(["--exact", "staged_native_ui_owner_fixture", "--nocapture"])
+            .args([
+                "--exact",
+                &test_name!(staged_native_ui_owner_fixture),
+                "--nocapture",
+            ])
             .env("CAGENTS_TEST_STAGED_NATIVE_OWNER", expected)
             .env(
                 "CAGENTS_TEST_STAGED_OWNER_PATH",

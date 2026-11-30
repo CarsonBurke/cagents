@@ -6259,7 +6259,9 @@ fn ambiguous_push_resolves_chained_rewrites_once_and_preserves_inherited_config(
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "ambiguous_push_resolves_chained_rewrites_once_and_preserves_inherited_config",
+                &test_name!(
+                    ambiguous_push_resolves_chained_rewrites_once_and_preserves_inherited_config
+                ),
                 "--nocapture",
             ])
             .env(CHILD, "1")

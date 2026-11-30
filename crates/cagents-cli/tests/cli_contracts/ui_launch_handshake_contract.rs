@@ -15,7 +15,11 @@ const INVENTORY_LIMIT_ERROR: &str = "saved conversation inventory exceeds the re
 
 fn fixture_command(output: &Path, state: &Path) -> CommandSpec {
     CommandSpec::new(std::env::current_exe().unwrap())
-        .args(["--exact", "startup_report_fixture", "--nocapture"])
+        .args([
+            "--exact",
+            &test_name!(startup_report_fixture),
+            "--nocapture",
+        ])
         .env(FIXTURE_OUTPUT, output)
         .env("XDG_STATE_HOME", state)
         .env_remove(FIXTURE_COUNT)

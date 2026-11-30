@@ -6,8 +6,6 @@
 //! A distinct explicit fixture User protocol client then tests persistence. Real
 //! CLI User success/output is exercised only with a genuinely nondelegated caller;
 //! the delegated lane never claims those CLI writes ran or substitutes authority.
-#[path = "support/cli.rs"]
-mod cli;
 use cagents::{
     account::{
         preferences::DefaultSelection,

@@ -1,9 +1,7 @@
 // Linux only: a precheck needs a subreaper to prove its executor's tree is
 // gone, which Darwin lacks (#4045), and its receipt guardian uses `prctl`.
 #![cfg(target_os = "linux")]
-#[path = "support/precheck_receipt_guardian.rs"]
-mod guardian;
-
+use crate::precheck_receipt_guardian as guardian;
 use guardian::{Custody, Identity};
 use std::{
     fs::{self, File, OpenOptions},
@@ -423,7 +421,7 @@ impl FakeOwner {
 #[test]
 fn successful_shell_still_reaps_detached_descendants_before_receipt() {
     guardian::isolated(
-        "successful_shell_still_reaps_detached_descendants_before_receipt",
+        &test_name!(successful_shell_still_reaps_detached_descendants_before_receipt),
         actor,
         |custody| {
             let mut worker = Worker::start(custody, &escaped("exit 0"), false);
@@ -437,7 +435,7 @@ fn successful_shell_still_reaps_detached_descendants_before_receipt() {
 #[test]
 fn inherited_ignored_sigchld_is_reset_before_owning_descendants() {
     guardian::isolated(
-        "inherited_ignored_sigchld_is_reset_before_owning_descendants",
+        &test_name!(inherited_ignored_sigchld_is_reset_before_owning_descendants),
         actor,
         |custody| {
             let mut worker = Worker::start(custody, &escaped("exit 0"), true);
@@ -451,7 +449,7 @@ fn inherited_ignored_sigchld_is_reset_before_owning_descendants() {
 #[test]
 fn worker_deadline_survives_controller_disconnect_and_reaps_detached_process() {
     guardian::isolated(
-        "worker_deadline_survives_controller_disconnect_and_reaps_detached_process",
+        &test_name!(worker_deadline_survives_controller_disconnect_and_reaps_detached_process),
         actor,
         |custody| {
             let mut worker = Worker::start(custody, &escaped("sleep 5"), false);
@@ -465,7 +463,7 @@ fn worker_deadline_survives_controller_disconnect_and_reaps_detached_process() {
 #[test]
 fn cancellation_receipt_follows_descendant_cleanup() {
     guardian::isolated(
-        "cancellation_receipt_follows_descendant_cleanup",
+        &test_name!(cancellation_receipt_follows_descendant_cleanup),
         actor,
         |custody| {
             let mut worker = Worker::start(custody, &escaped("sleep 5"), false);
@@ -480,7 +478,7 @@ fn cancellation_receipt_follows_descendant_cleanup() {
 #[test]
 fn receipt_controls_reject_live_descendants_and_bound_owner_completion() {
     guardian::isolated(
-        "receipt_controls_reject_live_descendants_and_bound_owner_completion",
+        &test_name!(receipt_controls_reject_live_descendants_and_bound_owner_completion),
         actor,
         |custody| {
             let mut premature = FakeOwner::start(custody, "premature");
@@ -506,7 +504,7 @@ fn receipt_controls_reject_live_descendants_and_bound_owner_completion() {
 #[test]
 fn guardian_rescues_the_exact_family_after_receipt_observation_failure() {
     guardian::isolated_rescue_control(
-        "guardian_rescues_the_exact_family_after_receipt_observation_failure",
+        &test_name!(guardian_rescues_the_exact_family_after_receipt_observation_failure),
         actor,
         |custody| {
             let mut owner = FakeOwner::start(custody, "rescue");

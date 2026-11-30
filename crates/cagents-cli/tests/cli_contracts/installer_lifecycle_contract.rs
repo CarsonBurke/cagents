@@ -2378,7 +2378,7 @@ fn isolated_handoff_fixture(test: &str, modes: &[&str]) {
 #[test]
 fn lease_path_installer_transaction() {
     isolated_handoff_fixture(
-        "lease_path_installer_transaction",
+        &test_name!(lease_path_installer_transaction),
         &["handoff-success", "handoff-start-failure"],
     );
 }
@@ -2388,7 +2388,7 @@ fn lease_path_installer_transaction() {
 #[test]
 fn inherited_starting_daemon_keeps_its_new_version_on_installer_failure() {
     isolated_handoff_fixture(
-        "inherited_starting_daemon_keeps_its_new_version_on_installer_failure",
+        &test_name!(inherited_starting_daemon_keeps_its_new_version_on_installer_failure),
         &["handoff-starting"],
     );
 }
@@ -2433,7 +2433,9 @@ fn supplied_census_must_validate_and_match_before_source_shutdown() {
 #[test]
 fn recovery_bundle_is_preserved_only_for_candidate_start_and_excluded_from_maintenance() {
     isolated_handoff_fixture(
-        "recovery_bundle_is_preserved_only_for_candidate_start_and_excluded_from_maintenance",
+        &test_name!(
+            recovery_bundle_is_preserved_only_for_candidate_start_and_excluded_from_maintenance
+        ),
         &["handoff-maintenance-failure"],
     );
 }
@@ -2441,7 +2443,7 @@ fn recovery_bundle_is_preserved_only_for_candidate_start_and_excluded_from_maint
 #[test]
 fn recovery_bundle_bootstraps_system_bash_before_any_utility() {
     isolated_handoff_fixture(
-        "recovery_bundle_bootstraps_system_bash_before_any_utility",
+        &test_name!(recovery_bundle_bootstraps_system_bash_before_any_utility),
         &["handoff-bootstrap"],
     );
 }
@@ -2454,7 +2456,7 @@ fn orphan_recovery_bundle_without_daemon_lease_is_rejected_before_tools() {
 #[test]
 fn orphan_recovery_bundle_without_application_guard_is_rejected_before_tools() {
     isolated_handoff_fixture(
-        "orphan_recovery_bundle_without_application_guard_is_rejected_before_tools",
+        &test_name!(orphan_recovery_bundle_without_application_guard_is_rejected_before_tools),
         &["handoff-orphan-ui"],
     );
 }
@@ -2462,7 +2464,7 @@ fn orphan_recovery_bundle_without_application_guard_is_rejected_before_tools() {
 #[test]
 fn recovery_bundle_does_not_restart_or_rewind_an_already_serving_recovery() {
     isolated_handoff_fixture(
-        "recovery_bundle_does_not_restart_or_rewind_an_already_serving_recovery",
+        &test_name!(recovery_bundle_does_not_restart_or_rewind_an_already_serving_recovery),
         &["handoff-external"],
     );
 }
@@ -2470,7 +2472,7 @@ fn recovery_bundle_does_not_restart_or_rewind_an_already_serving_recovery() {
 #[test]
 fn recovery_bundle_direct_bash_enables_alias_isolation_before_any_utility() {
     isolated_handoff_fixture(
-        "recovery_bundle_direct_bash_enables_alias_isolation_before_any_utility",
+        &test_name!(recovery_bundle_direct_bash_enables_alias_isolation_before_any_utility),
         &["handoff-bash"],
     );
 }

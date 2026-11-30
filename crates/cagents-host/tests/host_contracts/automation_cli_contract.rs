@@ -1,13 +1,4 @@
-#[path = "support/cli.rs"]
-mod cli;
-#[path = "support/host_fixture.rs"]
-mod host_fixture;
-#[path = "support/hosted_agent_cleanup.rs"]
-mod hosted_agent_cleanup;
-
-#[path = "support/private_cli_capture.rs"]
-mod private_cli_capture;
-
+use crate::{host_fixture, private_cli_capture};
 use host_fixture::{Options, PrivateHostFixture, retained_fixture};
 use private_cli_capture::{DEFAULT_CLI_ENVIRONMENT, PrivateEnvironment};
 use serde_json::json;
@@ -48,7 +39,7 @@ impl PrivateHostFixture {
         }
     }
 
-    fn new() -> Self {
+    fn with_inherited_file_limit() -> Self {
         Self::with_soft_limit(None)
     }
 
@@ -111,7 +102,7 @@ fn daemon_stop_then_start_waits_for_the_original_process_to_exit() {
     if retained_fixture::run_isolated() {
         return;
     }
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::with_inherited_file_limit();
     let stopped = fixture.cli(&["daemon", "stop", "--require-empty"]);
     assert_eq!(stopped["stopped"], true, "{stopped}");
     assert!(
@@ -128,7 +119,7 @@ fn daemon_stop_then_start_waits_for_the_original_process_to_exit() {
 
 #[test]
 fn private_daemon_readiness_rejects_a_different_live_pid() {
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::with_inherited_file_limit();
     let owned = fixture.daemon_pid();
     let contender = std::process::id();
     let result = Fixture::socket_has_owned_peer(
@@ -227,7 +218,7 @@ fn private_replacement_daemon_is_reaped_after_an_assertion_fails() {
     if retained_fixture::run_isolated() {
         return;
     }
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::with_inherited_file_limit();
     let original = fixture.daemon_pid();
     fixture.kill_daemon();
     assert!(fixture.daemon_exited().unwrap());
@@ -277,13 +268,13 @@ fn enabled_automation_dispatches_without_a_window_and_restart_does_not_repeat_it
     if retained_fixture::run_isolated() {
         return;
     }
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::with_inherited_file_limit();
     let project = fixture.root.path().join("project");
     fixture.cli(&["project", "open", project.to_str().unwrap()]);
     let provider = fixture.root.path().join("bin/claude");
     fs::write(
         &provider,
-        include_str!("../../../tests/fixtures/automation-claude.sh"),
+        include_str!("../../../../tests/fixtures/automation-claude.sh"),
     )
     .unwrap();
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
@@ -594,13 +585,13 @@ fn run_attention_rejected_by_the_journal_survives_a_killed_daemon() {
     if retained_fixture::run_isolated() {
         return;
     }
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::with_inherited_file_limit();
     let project = fixture.root.path().join("project");
     fixture.cli(&["project", "open", project.to_str().unwrap()]);
     let provider = fixture.root.path().join("bin/claude");
     fs::write(
         &provider,
-        include_str!("../../../tests/fixtures/automation-claude.sh"),
+        include_str!("../../../../tests/fixtures/automation-claude.sh"),
     )
     .unwrap();
     fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
@@ -777,7 +768,7 @@ fn automation_cli_runs_headless_precheck_once_and_keeps_history_after_restart_an
     if retained_fixture::run_isolated() {
         return;
     }
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::with_inherited_file_limit();
     let project = fixture.root.path().join("project");
     fixture.cli(&["project", "open", project.to_str().unwrap()]);
     let definition = json!({

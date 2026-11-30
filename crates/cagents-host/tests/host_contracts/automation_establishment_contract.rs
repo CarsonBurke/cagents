@@ -17,10 +17,7 @@
 //!     failed_first_reuse_start_releases_and_new_firings_establish_then_reuse_one_provider \
 //!     --nocapture --test-threads=1
 //! ```
-#[path = "support/precheck_receipt_guardian.rs"]
-#[allow(dead_code)]
-mod guardian;
-
+use crate::precheck_receipt_guardian as guardian;
 use cagents::{
     agent::Provider,
     agent_execution::{Authority, HostedSession, Run, Spec, State, Surface, Target},
@@ -182,7 +179,7 @@ impl Fixture {
         fs::create_dir_all(root.path().join("bin/lib")).map_err(|error| error.to_string())?;
         fs::write(
             root.path().join("bin/lib/fixture-home.sh"),
-            include_str!("../../../tests/fixtures/lib/fixture-home.sh"),
+            include_str!("../../../../tests/fixtures/lib/fixture-home.sh"),
         )
         .map_err(|error| error.to_string())?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_cagentsd"));
@@ -479,7 +476,7 @@ impl Fixture {
 
         fs::write(
             self.root.path().join("bin/claude"),
-            include_str!("../../../tests/fixtures/automation-establishment-claude.sh"),
+            include_str!("../../../../tests/fixtures/automation-establishment-claude.sh"),
         )
         .map_err(|error| error.to_string())?;
         fs::set_permissions(
@@ -762,7 +759,9 @@ fn failed_first_reuse_start_releases_and_new_firings_establish_then_reuse_one_pr
         "this private-daemon protocol fixture requires an actual ordinary User environment; delegated execution is refused before any guardian or daemon starts"
     );
     guardian::isolated(
-        "failed_first_reuse_start_releases_and_new_firings_establish_then_reuse_one_provider",
+        &test_name!(
+            failed_first_reuse_start_releases_and_new_firings_establish_then_reuse_one_provider
+        ),
         unexpected_fixture_actor,
         |custody| {
             let inherited_home = std::env::var_os("HOME");

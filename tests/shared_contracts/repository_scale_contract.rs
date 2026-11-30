@@ -5,7 +5,6 @@
 //! library-suite run create and mutate 40,000 files. Run this target explicitly
 //! when changing repository mutation/pathspec behavior.
 
-use cagents::process;
 use cagents::repository::{
     CancellationToken, CommandSpec, DiscardRequest, MutationOutcome, PathSelection,
     ProcessExecutor, ProcessFailure, ProcessOutput, RepoPath, RepositoryService, StageRequest,
@@ -21,9 +20,9 @@ use std::{
     time::Instant,
 };
 
-#[path = "support/isolated_git.rs"]
+#[path = "../support/isolated_git.rs"]
 mod isolated_git;
-#[path = "support/repository_scale.rs"]
+#[path = "../support/repository_scale.rs"]
 mod scale_support;
 use isolated_git::fixture_git_environment;
 use scale_support::{isolated_large_pathspec_test, phase};

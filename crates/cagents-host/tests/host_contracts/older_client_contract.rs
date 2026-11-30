@@ -398,7 +398,7 @@ fn a_candidate_line_cli_is_answered_in_its_own_protocol() {
         .env(CHILD_SOCKET, &socket)
         .args([
             "--exact",
-            "older_cli_session",
+            &test_name!(older_cli_session),
             "--nocapture",
             "--test-threads=1",
         ])

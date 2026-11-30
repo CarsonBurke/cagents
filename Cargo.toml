@@ -101,20 +101,6 @@ required-features = ["ui"]
 name = "terminal-workload"
 required-features = ["host"]
 
-# Skip empty harnesses outside their owning lane. Keep the source cfgs for
-# platform restrictions; integrated-browser also selects the UI tests.
-[[test]]
-name = "terminal_load_contract"
-required-features = ["host"]
-
-[[test]]
-name = "iced_tree_reconciliation"
-required-features = ["ui"]
-
-[[test]]
-name = "repository_git_contract"
-required-features = ["ui"]
-
 [dependencies]
 # The phone's stable API, which `cagents daemon bridge --mobile` serves.
 cagents-mobile-api = { path = "crates/mobile-api" }

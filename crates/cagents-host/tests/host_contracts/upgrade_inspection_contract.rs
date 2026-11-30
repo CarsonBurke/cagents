@@ -297,7 +297,9 @@ fn actual_same_generation_inspection_and_upgrade_keep_the_original_saved_pty() {
         let mut spec = CommandSpec::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "actual_same_generation_inspection_and_upgrade_keep_the_original_saved_pty",
+                &test_name!(
+                    actual_same_generation_inspection_and_upgrade_keep_the_original_saved_pty
+                ),
                 "--nocapture",
                 "--test-threads=1",
             ])

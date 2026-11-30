@@ -1,7 +1,6 @@
 #![cfg(target_os = "linux")]
 //! CLI-only behavior: reads can refuse startup even when a launchable sibling exists.
-#[path = "../../../tests/support/user_fixture.rs"]
-mod user_fixture;
+use crate::user_fixture;
 use cagents::process::{
     CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
 };
