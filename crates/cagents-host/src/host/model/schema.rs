@@ -1452,8 +1452,9 @@ mod tests {
                 "chat_pane_successions",
                 "browser_owners",
                 "browser_owners_by_lineage",
-                "browser_owners_by_agent",
+                "browser_closes",
                 "browser_owners_end_closed_agent",
+                "browser_owners_end_rebound_agent",
                 "browser_owners_end_deleted_agent",
             ];
             for name in retention_names {
@@ -1478,6 +1479,7 @@ mod tests {
                 "chat_pane_successions",
                 "agent_run_continuations",
                 "browser_owners",
+                "browser_closes",
             ] {
                 assert_eq!(
                     registry

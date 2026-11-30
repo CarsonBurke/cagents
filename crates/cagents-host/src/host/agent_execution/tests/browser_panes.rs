@@ -369,12 +369,25 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
         control_as(&host, PERSON, opened.browser, BrowserControl::Ended),
         ProtocolErrorCode::InvalidRequest,
     );
-    assert!(message.contains("ends when its agent closes"), "{message}");
+    assert!(
+        message.contains("ends when the session that opened it closes"),
+        "{message}"
+    );
     control_as(&host, PERSON, opened.browser, BrowserControl::Agent).unwrap();
 
     // Returned, the agent closes it, and its record goes with the pane.
     let closed = close_as(&host, AGENT, opened.browser).unwrap();
     assert_eq!(closed.pane, opened.pane);
+    // A retry reports the same pane, to that session only.
+    assert_eq!(close_as(&host, AGENT, opened.browser).unwrap(), closed);
+    let message = refusal(
+        close_as(&host, OTHER, opened.browser),
+        ProtocolErrorCode::InvalidRequest,
+    );
+    assert!(
+        message.contains("it closed, or no agent opened it"),
+        "{message}"
+    );
     assert_eq!(
         strip(&host, &scope),
         vec![own.id, popup.pane, others.id, limiteds.id]
@@ -415,6 +428,37 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
     let error = move_as(popup.pane, home).unwrap_err();
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
     assert_eq!(strip(&host, &Scope::Channel(elsewhere)), vec![popup.pane]);
+    // Closing the session's own pane ends its panes: no session of its
+    // lineage remains.
+    let ServerResponse::WorkspaceModel { model: current } =
+        request_as(&host, PERSON, ClientRequest::ReadWorkspaceModel).unwrap()
+    else {
+        unreachable!()
+    };
+    let revision = current
+        .views
+        .iter()
+        .find(|view| view.scope == scope)
+        .unwrap()
+        .revision;
+    request_as(
+        &host,
+        PERSON,
+        ClientRequest::EditWorkspaceModel {
+            edit: ModelEdit::ChangeView {
+                scope: scope.clone(),
+                expected_revision: revision,
+                operation: uuid::Uuid::new_v4(),
+                change: crate::workspace_model::views::Change::Remove { id: own.id },
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        control_of(&host, popup.browser),
+        Some(BrowserControl::Ended)
+    );
+    assert!(list_as(&host, AGENT).is_empty());
     // The person closes any agent's pane.
     close_as(&host, PERSON, popup.browser).unwrap();
     assert!(model(&host).browser_agents.is_empty());

@@ -808,6 +808,7 @@ mod tests {
                 "chat_pane_successions",
                 "agent_run_continuations",
                 "browser_owners",
+                "browser_closes",
             ] {
                 assert_eq!(after.remove(table).unwrap(), Vec::<Vec<_>>::new());
             }

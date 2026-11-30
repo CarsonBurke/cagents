@@ -316,8 +316,8 @@ omits `lineage` while the session is its own root.
 A hosted session with Full permission opens a browser pane with
 `cagents browser open [URL]`. The pane opens directly right of the session's
 own pane, in the same channel or worktree, at a blank page if no URL is given.
-It does not take focus. Agent panes load only http and https pages and the
-blank page. `cagents browser list` shows the panes the caller controls: those
+It does not take focus. Agent panes load only http, https and `data:` pages
+and the blank page. A `data:` page has an opaque origin and no file access. `cagents browser list` shows the panes the caller controls: those
 its lineage opened and those of the agents it delegated to directly. A
 delegated agent does not see or control its parent's panes. The list shows
 who controls each pane. `cagents browser close ID` closes one; the ID can be
@@ -334,13 +334,15 @@ out and never shares the person's cookies.
 The person takes a pane over by clicking or typing in it, or with its Take
 over button, and gives it back with "Return to NAME". The agent receives a
 message each time. While the person has a pane, an agent can list it but
-cannot close it. When the agent is closed, its panes stay open and become the
-person's for good, labelled "Opened by NAME"; nothing closes them
-automatically. A pane opened by a session the person started has no agent to
-close, so it stays under that session's control until someone closes the
-pane. Closing a pane by any means, from a window or by closing its channel or
-project, also removes its record. A pane reopened from history belongs to the
-person.
+cannot close it. Once no session of the lineage is left, its panes stay open
+and become the person's for good, labelled "Opened by NAME"; nothing closes
+them automatically. That happens when its last open agent is closed, or, for a
+session the person started, when the last pane showing that session or its
+relaunches is closed or retired with no successor. A session that later
+rejoins the lineage leaves those panes with the person. Closing a pane by any
+means, from a window or by closing its channel or project, also removes its
+record; `cagents browser close` run again for a pane it closed reports it
+again. A pane reopened from history belongs to the person.
 
 Agents cannot yet drive a pane's page, for example over the DevTools
 protocol; for now an agent opens and closes panes for the person to see.

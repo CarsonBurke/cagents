@@ -324,6 +324,7 @@ mod tests {
             "chat_pane_successions",
             "agent_run_continuations",
             "browser_owners",
+            "browser_closes",
         ] {
             assert_eq!(rows.remove(table), Some(Vec::new()), "{table}");
         }

@@ -9,50 +9,112 @@
 //! limits, before the view edit inserts the pane, and the commit checks both
 //! exist together.
 //!
-//! Closing the agent that opened a pane ends it, by trigger, on every path
-//! that closes an agent: its pane, `cagents agent close`, an automation or a
-//! restart's archive. A lineage with no agent, such as a session the person
-//! started, keeps its panes until they close them.
+//! A pane ends, by trigger, once no live session of its lineage remains: its
+//! agent closes, or the last pane showing a session of the lineage that has
+//! no agent closes or is retired with no successor. That holds on every path
+//! that does so: a window, `cagents agent close`, an automation or a
+//! restart's archive. A lineage with several open agents ends when the last
+//! one does. A session that later rejoins the lineage leaves its ended panes
+//! ended.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::{EditError, Registry};
 use crate::{
     agent_execution::Lineage,
-    browser_agent::{BrowserAgent, BrowserControl, MAX_AGENT_BROWSERS, MAX_BROWSERS_PER_LINEAGE},
-    model::{AgentId, BrowserId, CardId},
+    browser_agent::{
+        BrowserAgent, BrowserControl, BrowserPane, MAX_AGENT_BROWSERS, MAX_BROWSERS_PER_LINEAGE,
+    },
+    model::{BrowserId, CardId},
 };
 
-pub(super) const SCHEMA: &str = "CREATE TABLE browser_owners(
+/// How long a pane `cagents browser close` closed is kept for a retry.
+const CLOSE_KEPT_MS: i64 = 10 * 60 * 1000;
+
+/// Whether a session of the lineage `lineage` names still lives: an open
+/// agent is bound to one of its sessions, or a saved pane shows one that no
+/// agent is bound to. A session bound only to closed agents has ended, even
+/// while a pane still shows it.
+fn live(lineage: &str) -> String {
+    let members = format!(
+        "SELECT {lineage} UNION SELECT session_id FROM session_lineages WHERE lineage = {lineage}"
+    );
+    format!(
+        "(EXISTS(SELECT 1 FROM agents WHERE closed = 0 AND session_id IN ({members}))
+          OR EXISTS(SELECT 1 FROM panes WHERE kind IN ('chat', 'terminal')
+              AND resource IN ({members})
+              AND NOT EXISTS(SELECT 1 FROM agents WHERE agents.session_id = panes.resource)))"
+    )
+}
+
+/// Ends the panes of the lineage of `session`, an SQL expression for a
+/// session ID, unless a session of that lineage still lives.
+fn end_unless_live(session: &str) -> String {
+    format!(
+        "UPDATE browser_owners SET control = 'ended'
+         WHERE lineage = COALESCE(
+                 (SELECT lineage FROM session_lineages WHERE session_id = {session}), {session})
+           AND control <> 'ended'
+           AND NOT {};",
+        live("browser_owners.lineage")
+    )
+}
+
+/// The table, and the triggers that end its panes on each change that may
+/// leave a lineage with no live session.
+pub(super) fn schema() -> String {
+    format!(
+        "CREATE TABLE browser_owners(
              browser TEXT PRIMARY KEY,
              pane TEXT NOT NULL UNIQUE
                  REFERENCES panes(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
              lineage TEXT NOT NULL,
-             agent TEXT,
              name TEXT NOT NULL,
              control TEXT NOT NULL CHECK(control IN ('agent', 'person', 'ended')),
              operation TEXT NOT NULL UNIQUE
          ) STRICT;
-         CREATE INDEX browser_owners_by_lineage ON browser_owners(lineage);
-         CREATE INDEX browser_owners_by_agent ON browser_owners(agent);
+         CREATE INDEX browser_owners_by_lineage ON browser_owners(lineage, control);
+         CREATE TABLE browser_closes(
+             browser TEXT PRIMARY KEY,
+             lineage TEXT NOT NULL,
+             pane TEXT NOT NULL,
+             closed_ms INTEGER NOT NULL
+         ) STRICT;
          CREATE TRIGGER browser_owners_end_closed_agent
-         AFTER UPDATE OF closed ON agents WHEN NEW.closed <> 0 BEGIN
-             UPDATE browser_owners SET control = 'ended'
-             WHERE agent = NEW.id AND control <> 'ended';
-         END;
-         CREATE TRIGGER browser_owners_end_deleted_agent AFTER DELETE ON agents BEGIN
-             UPDATE browser_owners SET control = 'ended'
-             WHERE agent = OLD.id AND control <> 'ended';
-         END;";
+         AFTER UPDATE OF closed ON agents
+         WHEN NEW.closed <> 0 AND NEW.session_id IS NOT NULL BEGIN {closed} END;
+         CREATE TRIGGER browser_owners_end_rebound_agent
+         AFTER UPDATE OF session_id ON agents
+         WHEN OLD.session_id IS NOT NULL AND OLD.session_id IS NOT NEW.session_id
+         BEGIN {old_agent} END;
+         CREATE TRIGGER browser_owners_end_deleted_agent
+         AFTER DELETE ON agents WHEN OLD.session_id IS NOT NULL BEGIN {old_agent} END;
+         CREATE TRIGGER browser_owners_end_removed_pane
+         AFTER DELETE ON panes WHEN OLD.kind IN ('chat', 'terminal') BEGIN {old_pane} END;
+         CREATE TRIGGER browser_owners_end_rebound_pane
+         AFTER UPDATE OF kind, resource ON panes
+         WHEN OLD.kind IN ('chat', 'terminal')
+             AND (NEW.kind IS NOT OLD.kind OR NEW.resource IS NOT OLD.resource)
+         BEGIN {old_pane} END;",
+        closed = end_unless_live("NEW.session_id"),
+        old_agent = end_unless_live("OLD.session_id"),
+        old_pane = end_unless_live("OLD.resource"),
+    )
+}
 
-/// Removes what [`SCHEMA`] adds. The triggers belong to `agents`, so dropping
-/// the table would leave them behind.
+/// Removes what [`schema`] adds. The triggers belong to `agents` and
+/// `panes`, so dropping the tables would leave them behind.
 pub(super) const DOWNGRADE: &str = "DROP TRIGGER browser_owners_end_closed_agent;
+         DROP TRIGGER browser_owners_end_rebound_agent;
          DROP TRIGGER browser_owners_end_deleted_agent;
+         DROP TRIGGER browser_owners_end_removed_pane;
+         DROP TRIGGER browser_owners_end_rebound_pane;
+         DROP TABLE browser_closes;
          DROP TABLE browser_owners;";
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
-    tx.execute_batch(SCHEMA).map_err(|error| error.to_string())
+    tx.execute_batch(&schema())
+        .map_err(|error| error.to_string())
 }
 
 /// An agent pane's record.
@@ -67,8 +129,6 @@ pub(in crate::host) struct Opening<'a> {
     pub(in crate::host) browser: BrowserId,
     pub(in crate::host) pane: CardId,
     pub(in crate::host) lineage: Lineage,
-    /// The open agent of `lineage`, whose closing ends the pane.
-    pub(in crate::host) agent: Option<AgentId>,
     pub(in crate::host) name: &'a str,
     pub(in crate::host) control: BrowserControl,
     pub(in crate::host) operation: uuid::Uuid,
@@ -193,22 +253,19 @@ impl Registry {
         db: &Connection,
         opening: &Opening<'_>,
     ) -> Result<(), EditError> {
-        // Read again here: an agent that closed after the open read it would
-        // otherwise leave a pane its trigger never ends.
-        if let Some(agent) = opening.agent {
-            let open = db
-                .query_row(
-                    "SELECT closed = 0 FROM agents WHERE id = ?1",
-                    [agent.to_string()],
-                    |row| row.get::<_, bool>(0),
-                )
-                .optional()
-                .map_err(|error| EditError::Store(error.to_string()))?;
-            if open != Some(true) {
-                return Err(EditError::ChangeRefused(
-                    "The agent closed, so it opens no more browser panes".into(),
-                ));
-            }
+        // Read here, in the transaction: a session that ended after the
+        // open read it would otherwise leave a pane no trigger ends.
+        let live = db
+            .query_row(
+                &format!("SELECT {}", live("?1")),
+                [opening.lineage.to_string()],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| EditError::Store(error.to_string()))?;
+        if !live {
+            return Err(EditError::ChangeRefused(
+                "The session closed, so it opens no more browser panes".into(),
+            ));
         }
         if let Some(opener) = opening.opener {
             Self::guard_browser_control(db, opener, opening.control)?;
@@ -225,15 +282,14 @@ impl Registry {
             )));
         }
         db.prepare_cached(
-            "INSERT INTO browser_owners(browser, pane, lineage, agent, name, control, operation)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO browser_owners(browser, pane, lineage, name, control, operation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )
         .and_then(|mut statement| {
             statement.execute(params![
                 opening.browser.to_string(),
                 opening.pane.to_string(),
                 opening.lineage.to_string(),
-                opening.agent.map(|agent| agent.to_string()),
                 opening.name,
                 opening.control.label(),
                 opening.operation.to_string(),
@@ -244,7 +300,55 @@ impl Registry {
     }
 
     /// Refuses a close unless `browser` is still under `control`, read inside
-    /// the transaction that removes its pane.
+    /// the transaction that removes its pane, and keeps the pane as it
+    /// closed for a while, so a retried close reports it again.
+    pub(in crate::host) fn guard_browser_close(
+        db: &Connection,
+        closing: &BrowserPane,
+    ) -> Result<(), EditError> {
+        Self::guard_browser_control(db, closing.browser, closing.control)?;
+        let now = crate::chat::now_ms().unwrap_or(0) as i64;
+        let pane =
+            serde_json::to_string(closing).map_err(|error| EditError::Store(error.to_string()))?;
+        db.prepare_cached("DELETE FROM browser_closes WHERE closed_ms < ?1")
+            .and_then(|mut statement| statement.execute([now - CLOSE_KEPT_MS]))
+            .and_then(|_| {
+                db.prepare_cached(
+                    "INSERT OR REPLACE INTO browser_closes(browser, lineage, pane, closed_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+            })
+            .and_then(|mut statement| {
+                statement.execute(params![
+                    closing.browser.to_string(),
+                    closing.lineage.to_string(),
+                    pane,
+                    now
+                ])
+            })
+            .map(drop)
+            .map_err(|error| EditError::Store(error.to_string()))
+    }
+
+    /// The pane as `cagents browser close` closed it, while that is kept.
+    pub(in crate::host) fn browser_closed(
+        &self,
+        browser: BrowserId,
+    ) -> Result<Option<BrowserPane>, String> {
+        self.db
+            .query_row(
+                "SELECT pane FROM browser_closes WHERE browser = ?1",
+                [browser.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+            .map(|pane| serde_json::from_str(&pane).map_err(|error| error.to_string()))
+            .transpose()
+    }
+
+    /// Refuses unless `browser` is still under `control`, read inside the
+    /// transaction of the change that depends on it.
     pub(in crate::host) fn guard_browser_control(
         db: &Connection,
         browser: BrowserId,
@@ -295,7 +399,10 @@ impl Registry {
 mod tests {
     use super::*;
     use crate::{
-        model::{BrowserRestoreFidelity, BrowserSession, CardKind, ChannelId, TerminalId},
+        model::{
+            AgentId, BrowserRestoreFidelity, BrowserSession, CardKind, ChannelId, LaunchRecipe,
+            TerminalContinuity, TerminalId, TerminalSession,
+        },
         workspace_model::{
             ModelEdit,
             views::{Change, Pane, Scope},
@@ -356,7 +463,6 @@ mod tests {
         registry: &mut Registry,
         scope: &Scope,
         lineage: Lineage,
-        agent: Option<AgentId>,
     ) -> Result<
         (
             BrowserId,
@@ -382,7 +488,6 @@ mod tests {
                     browser,
                     pane: id,
                     lineage,
-                    agent,
                     name: "Scout",
                     control: BrowserControl::Agent,
                     operation,
@@ -393,12 +498,110 @@ mod tests {
         Ok((browser, id, applied.receipt.effects))
     }
 
+    /// Binds a new open agent to `session`.
+    fn agent(registry: &Registry, session: TerminalId) -> AgentId {
+        let agent = AgentId::new();
+        registry
+            .db
+            .execute(
+                "INSERT INTO agents(id, origin, record, session_id, closed)
+                 VALUES (?1, '\"user\"', '{}', ?2, 0)",
+                [agent.to_string(), session.to_string()],
+            )
+            .unwrap();
+        agent
+    }
+
+    fn close_agent(registry: &Registry, agent: AgentId) {
+        registry
+            .db
+            .execute(
+                "UPDATE agents SET closed = 1 WHERE id = ?1",
+                [agent.to_string()],
+            )
+            .unwrap();
+    }
+
+    /// Records `session` in `lineage`, as a relaunch does.
+    fn join(registry: &Registry, session: TerminalId, lineage: Lineage) {
+        registry
+            .db
+            .execute(
+                "INSERT INTO session_lineages(session_id, lineage) VALUES (?1, ?2)",
+                [session.to_string(), lineage.to_string()],
+            )
+            .unwrap();
+    }
+
+    /// A lineage whose one session runs an open agent.
+    fn live_lineage(registry: &Registry) -> Lineage {
+        let session = TerminalId::new();
+        agent(registry, session);
+        Lineage(session)
+    }
+
+    fn terminal_pane(session: TerminalId) -> Pane {
+        let recipe = LaunchRecipe {
+            unset_environment: Default::default(),
+            program: "/bin/sh".into(),
+            arguments: Vec::new(),
+            working_directory: "/repo".into(),
+            environment: Default::default(),
+        };
+        Pane {
+            id: CardId::new(),
+            title: "shell".into(),
+            user_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            kind: CardKind::Terminal(TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: session,
+                launch: recipe.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe,
+                    last_exit: None,
+                },
+            }),
+            scope: None,
+        }
+    }
+
+    fn change(registry: &mut Registry, scope: &Scope, change: Change) {
+        registry
+            .apply_delta_guarded(
+                &ModelEdit::ChangeView {
+                    scope: scope.clone(),
+                    expected_revision: registry.view_revision(scope).unwrap(),
+                    operation: uuid::Uuid::new_v4(),
+                    change,
+                },
+                None,
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+    }
+
+    fn control(registry: &Registry, browser: BrowserId) -> BrowserControl {
+        registry
+            .browser_owner(browser)
+            .unwrap()
+            .unwrap()
+            .agent
+            .control
+    }
+
     #[test]
     fn an_open_publishes_its_owner_and_a_close_forgets_it() {
         let (_directory, mut registry) = registry();
         let scope = channel(&mut registry);
-        let lineage = Lineage(TerminalId::new());
-        let (browser, pane, effects) = open(&mut registry, &scope, lineage, None).unwrap();
+        let lineage = live_lineage(&registry);
+        let (browser, pane, effects) = open(&mut registry, &scope, lineage).unwrap();
         let expected = BrowserAgent {
             browser,
             lineage,
@@ -406,7 +609,7 @@ mod tests {
             control: BrowserControl::Agent,
         };
         assert_eq!(effects.browser_agents, Some(vec![expected.clone()]));
-        assert_eq!(registry.model().unwrap().browser_agents, [expected]);
+        assert_eq!(list(&registry.db).unwrap(), [expected]);
 
         let removed = registry
             .apply_delta_guarded(
@@ -423,7 +626,7 @@ mod tests {
             .unwrap();
         assert_eq!(removed.receipt.effects.browser_agents, Some(Vec::new()));
         assert_eq!(registry.browser_owner(browser).unwrap(), None);
-        assert!(registry.model().unwrap().browser_agents.is_empty());
+        assert!(list(&registry.db).unwrap().is_empty());
     }
 
     #[test]
@@ -433,7 +636,8 @@ mod tests {
         let Scope::Channel(id) = scope else {
             unreachable!()
         };
-        let (browser, ..) = open(&mut registry, &scope, Lineage(TerminalId::new()), None).unwrap();
+        let lineage = live_lineage(&registry);
+        let (browser, ..) = open(&mut registry, &scope, lineage).unwrap();
         let deleted = registry
             .apply_delta_guarded(&ModelEdit::DeleteChannel { id }, None, None, |_, _| Ok(()))
             .unwrap();
@@ -445,11 +649,11 @@ mod tests {
     fn each_lineage_and_every_agent_together_have_a_limit() {
         let (_directory, mut registry) = registry();
         let scope = channel(&mut registry);
-        let first = Lineage(TerminalId::new());
+        let first = live_lineage(&registry);
         for _ in 0..MAX_BROWSERS_PER_LINEAGE {
-            open(&mut registry, &scope, first, None).unwrap();
+            open(&mut registry, &scope, first).unwrap();
         }
-        let refused = open(&mut registry, &scope, first, None).unwrap_err();
+        let refused = open(&mut registry, &scope, first).unwrap_err();
         assert!(
             matches!(&refused, EditError::ChangeRefused(message) if message.contains("already has 8")),
             "{refused:?}"
@@ -460,18 +664,23 @@ mod tests {
             MAX_BROWSERS_PER_LINEAGE
         );
         assert_eq!(
-            registry.model().unwrap().views[0].panes.len(),
+            registry
+                .db
+                .query_row("SELECT count(*) FROM panes", [], |row| row
+                    .get::<_, usize>(0))
+                .unwrap(),
             MAX_BROWSERS_PER_LINEAGE
         );
         let mut opened = MAX_BROWSERS_PER_LINEAGE;
         while opened < MAX_AGENT_BROWSERS {
-            let lineage = Lineage(TerminalId::new());
+            let lineage = live_lineage(&registry);
             for _ in 0..(MAX_AGENT_BROWSERS - opened).min(MAX_BROWSERS_PER_LINEAGE) {
-                open(&mut registry, &scope, lineage, None).unwrap();
+                open(&mut registry, &scope, lineage).unwrap();
                 opened += 1;
             }
         }
-        let refused = open(&mut registry, &scope, Lineage(TerminalId::new()), None).unwrap_err();
+        let another = live_lineage(&registry);
+        let refused = open(&mut registry, &scope, another).unwrap_err();
         assert!(
             matches!(&refused, EditError::ChangeRefused(message) if message.contains("already have 24")),
             "{refused:?}"
@@ -485,25 +694,20 @@ mod tests {
                 [ended.to_string()],
             )
             .unwrap();
-        open(&mut registry, &scope, Lineage(TerminalId::new()), None).unwrap();
+        open(&mut registry, &scope, another).unwrap();
     }
 
     #[test]
     fn closing_the_agent_ends_its_panes_and_control_never_returns() {
         let (_directory, mut registry) = registry();
         let scope = channel(&mut registry);
-        let lineage = Lineage(TerminalId::new());
-        let agent = AgentId::new();
-        registry
-            .db
-            .execute(
-                "INSERT INTO agents(id, origin, record, session_id, closed)
-                 VALUES (?1, '\"user\"', '{}', NULL, 0)",
-                [agent.to_string()],
-            )
-            .unwrap();
-        let (browser, ..) = open(&mut registry, &scope, lineage, Some(agent)).unwrap();
-        let (other, ..) = open(&mut registry, &scope, lineage, None).unwrap();
+        let session = TerminalId::new();
+        let lineage = Lineage(session);
+        let agent = agent(&registry, session);
+        let (browser, ..) = open(&mut registry, &scope, lineage).unwrap();
+        let (other, ..) = open(&mut registry, &scope, lineage).unwrap();
+        let unrelated = live_lineage(&registry);
+        let (theirs, ..) = open(&mut registry, &scope, unrelated).unwrap();
         registry.discard_execution_delta().unwrap();
 
         let before = registry
@@ -517,41 +721,148 @@ mod tests {
             BrowserControl::Person
         );
 
-        registry
-            .db
-            .execute(
-                "UPDATE agents SET closed = 1 WHERE id = ?1",
-                [agent.to_string()],
-            )
-            .unwrap();
+        close_agent(&registry, agent);
         let (_, effects) = registry.execution_delta().unwrap();
         let published = effects.browser_agents.unwrap();
         assert_eq!(published[0].control, BrowserControl::Ended);
-        // A pane recorded with no agent is not the closed agent's.
         assert_eq!(published[1].browser, other);
-        assert_eq!(published[1].control, BrowserControl::Agent);
+        assert_eq!(published[1].control, BrowserControl::Ended);
+        // Another lineage's pane is not the closed agent's.
+        assert_eq!(published[2].browser, theirs);
+        assert_eq!(published[2].control, BrowserControl::Agent);
 
         registry
             .set_browser_control(browser, BrowserControl::Agent)
             .unwrap();
-        assert_eq!(
-            registry
-                .browser_owner(browser)
-                .unwrap()
-                .unwrap()
-                .agent
-                .control,
-            BrowserControl::Ended
-        );
+        assert_eq!(control(&registry, browser), BrowserControl::Ended);
         let (_, effects) = registry.execution_delta().unwrap();
         assert_eq!(effects.browser_agents, None);
 
-        // An open read before the agent closed commits nothing after it.
-        let error = open(&mut registry, &scope, lineage, Some(agent)).unwrap_err();
+        // An open read before the session closed commits nothing after it.
+        let error = open(&mut registry, &scope, lineage).unwrap_err();
         assert!(
-            matches!(&error, EditError::ChangeRefused(message) if message.contains("agent closed")),
+            matches!(&error, EditError::ChangeRefused(message) if message.contains("session closed")),
             "{error:?}"
         );
-        assert_eq!(registry.browser_owners().unwrap().len(), 2);
+        assert_eq!(registry.browser_owners().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_lineage_with_two_open_agents_ends_with_the_last() {
+        let (_directory, mut registry) = registry();
+        let scope = channel(&mut registry);
+        let (first, second) = (TerminalId::new(), TerminalId::new());
+        let lineage = Lineage(first);
+        join(&registry, second, lineage);
+        let agents = [agent(&registry, first), agent(&registry, second)];
+        let (browser, ..) = open(&mut registry, &scope, lineage).unwrap();
+
+        close_agent(&registry, agents[0]);
+        assert_eq!(control(&registry, browser), BrowserControl::Agent);
+        close_agent(&registry, agents[1]);
+        assert_eq!(control(&registry, browser), BrowserControl::Ended);
+
+        // A session that joins the lineage later leaves it ended.
+        let third = TerminalId::new();
+        join(&registry, third, lineage);
+        agent(&registry, third);
+        assert_eq!(control(&registry, browser), BrowserControl::Ended);
+        let (reopened, ..) = open(&mut registry, &scope, lineage).unwrap();
+        assert_eq!(control(&registry, reopened), BrowserControl::Agent);
+    }
+
+    #[test]
+    fn a_person_started_session_ends_when_its_last_pane_closes() {
+        let (_directory, mut registry) = registry();
+        let scope = channel(&mut registry);
+        // No agent: the session and its relaunch live while a pane shows one.
+        let (session, relaunch) = (TerminalId::new(), TerminalId::new());
+        let lineage = Lineage(session);
+        join(&registry, relaunch, lineage);
+        let (shown, relaunched) = (terminal_pane(session), terminal_pane(relaunch));
+        for pane in [shown.clone(), relaunched.clone()] {
+            change(&mut registry, &scope, Change::Insert { pane, before: None });
+        }
+        let (browser, ..) = open(&mut registry, &scope, lineage).unwrap();
+        registry.discard_execution_delta().unwrap();
+
+        change(&mut registry, &scope, Change::Remove { id: shown.id });
+        assert_eq!(control(&registry, browser), BrowserControl::Agent);
+        let removed = registry
+            .apply_delta_guarded(
+                &ModelEdit::ChangeView {
+                    scope: scope.clone(),
+                    expected_revision: registry.view_revision(&scope).unwrap(),
+                    operation: uuid::Uuid::new_v4(),
+                    change: Change::Remove { id: relaunched.id },
+                },
+                None,
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            removed.receipt.effects.browser_agents.unwrap()[0].control,
+            BrowserControl::Ended
+        );
+        // Reopening the session leaves the pane ended.
+        change(
+            &mut registry,
+            &scope,
+            Change::Insert {
+                pane: terminal_pane(session),
+                before: None,
+            },
+        );
+        assert_eq!(control(&registry, browser), BrowserControl::Ended);
+    }
+
+    #[test]
+    fn a_retried_close_reports_the_pane_it_closed() {
+        let (_directory, mut registry) = registry();
+        let scope = channel(&mut registry);
+        let lineage = live_lineage(&registry);
+        let (browser, pane, _) = open(&mut registry, &scope, lineage).unwrap();
+        let closing = BrowserPane {
+            pane,
+            browser,
+            scope: scope.clone(),
+            url: "https://example.com/".parse().unwrap(),
+            title: "example.com".into(),
+            control: BrowserControl::Agent,
+            owner: "Scout".into(),
+            lineage,
+        };
+        // Under another control, nothing closes and nothing is kept.
+        let mut taken = closing.clone();
+        taken.control = BrowserControl::Person;
+        let refused = registry.apply_delta_guarded(
+            &ModelEdit::ChangeView {
+                scope: scope.clone(),
+                expected_revision: registry.view_revision(&scope).unwrap(),
+                operation: uuid::Uuid::new_v4(),
+                change: Change::Remove { id: pane },
+            },
+            None,
+            None,
+            |_, db| Registry::guard_browser_close(db, &taken),
+        );
+        assert!(matches!(refused, Err(EditError::RevisionConflict)));
+        assert_eq!(registry.browser_closed(browser).unwrap(), None);
+        registry
+            .apply_delta_guarded(
+                &ModelEdit::ChangeView {
+                    scope: scope.clone(),
+                    expected_revision: registry.view_revision(&scope).unwrap(),
+                    operation: uuid::Uuid::new_v4(),
+                    change: Change::Remove { id: pane },
+                },
+                None,
+                None,
+                |_, db| Registry::guard_browser_close(db, &closing),
+            )
+            .unwrap();
+        assert_eq!(registry.browser_owner(browser).unwrap(), None);
+        assert_eq!(registry.browser_closed(browser).unwrap(), Some(closing));
     }
 }

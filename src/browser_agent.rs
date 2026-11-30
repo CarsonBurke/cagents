@@ -24,14 +24,19 @@
 //!   Take over button, and returns it with "Return to NAME". Both are
 //!   [`Request::SetControl`], which only the person's connection may send;
 //!   the lineage is told of each through its mailbox.
-//! - When the agent is closed its panes stay open, inert and the person's:
-//!   [`BrowserControl::Ended`], labelled "Opened by NAME". Nothing closes them
-//!   automatically.
+//! - Once no live session of the lineage remains, its panes stay open, inert
+//!   and the person's: [`BrowserControl::Ended`], labelled "Opened by NAME".
+//!   That is when its last open agent closes, or, for a session the person
+//!   started, when the last pane showing it closes or is retired with no
+//!   successor. A session that later rejoins the lineage leaves them ended.
+//!   Nothing closes them automatically.
 //! - At most [`MAX_BROWSERS_PER_LINEAGE`] panes per lineage and
 //!   [`MAX_AGENT_BROWSERS`] across every agent are open and not ended at
 //!   once: each is a Chromium renderer of a few hundred MB.
 //! - Closing a pane, by anyone, forgets its record in the same transaction,
 //!   so it no longer lists. A pane reopened from history is the person's.
+//!   A retried [`Request::Close`] of a pane it closed reports that pane
+//!   again for a while.
 //!
 //! Driving a pane over the DevTools protocol comes later; these records are
 //! what it will authorize against.
@@ -106,7 +111,9 @@ pub enum Request {
     },
     /// The panes the caller controls; for the person, every agent's pane.
     List,
-    /// Closes a pane the caller controls. The person may close any.
+    /// Closes a pane the caller controls. The person may close any. Sent
+    /// again after it closed the pane, it answers the same [`Reply::Closed`]
+    /// for ten minutes.
     Close { browser: BrowserId },
     /// A page in agent pane `opener` opened a popup at `url`. It becomes
     /// another pane of the same lineage, right of `opener`, under the same
@@ -154,16 +161,18 @@ pub enum Reply {
 }
 
 /// Why an agent's pane may not load `url`, if it may not. Agent panes load
-/// web pages and the blank page only: a local file, the browser's own pages,
-/// DevTools or a page's source would reach beyond the web an agent drives.
+/// web pages, `data:` pages and the blank page only. A `data:` page has an
+/// opaque origin and no file access, and is where a driver's new window
+/// starts. A local file, the browser's own pages, DevTools or a page's source
+/// would reach beyond the web an agent drives.
 /// The window's navigation hook applies the same rule to every navigation,
 /// including redirects, scripts and popups.
 pub fn refused_url(url: &Url) -> Option<String> {
     match url.scheme() {
-        "http" | "https" => None,
+        "http" | "https" | "data" => None,
         "about" if url.as_str() == BLANK_PAGE => None,
         scheme => Some(format!(
-            "An agent's browser pane opens http and https pages and {BLANK_PAGE}, not {scheme}: URLs"
+            "An agent's browser pane opens http, https and data: pages and {BLANK_PAGE}, not {scheme}: URLs"
         )),
     }
 }
@@ -181,8 +190,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_panes_open_only_web_pages_and_the_blank_page() {
-        for allowed in ["https://example.com/", "http://localhost:3000/", BLANK_PAGE] {
+    fn agent_panes_open_only_web_and_data_pages_and_the_blank_page() {
+        for allowed in [
+            "https://example.com/",
+            "http://localhost:3000/",
+            "data:text/html,<title>New tab</title>",
+            BLANK_PAGE,
+        ] {
             assert_eq!(
                 refused_url(&Url::parse(allowed).unwrap()),
                 None,
@@ -195,7 +209,8 @@ mod tests {
             "devtools://devtools/bundled/inspector.html",
             "view-source:https://example.com/",
             "about:settings",
-            "data:text/html,hi",
+            "javascript:alert(1)",
+            "blob:https://example.com/0b5a",
         ] {
             assert!(
                 refused_url(&Url::parse(refused).unwrap()).is_some(),
