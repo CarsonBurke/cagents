@@ -112,13 +112,13 @@ check_for_updates = true
 update_providers_automatically = true
 provider_cli_storage_limit_mib = 8192
 work_stale_after_days = 7
-shortcut_defaults_revision = 8
+shortcut_defaults_revision = 9
 preference_defaults_revision = 4
 
 [keyboard_shortcuts]
 new_terminal = ["Ctrl+Shift+T"]
 new_native_thread = ["Ctrl+T", "Ctrl+Shift+N"]
-chat_account = ["Ctrl+U"]
+chat_account = ["Ctrl+A"]
 chat_model = ["Ctrl+M"]
 chat_permissions = ["Ctrl+O"]
 new_channel = ["Ctrl+Shift+G"]
@@ -205,7 +205,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `lsp_idle_timeout_seconds` | integer | `600` | Idle language-server lifetime after its final document closes (1 second to 7 days) |
 | `lsp_max_sessions` | integer | `8` | Global language-server limit (1–64); idle servers are evicted in least recently used order, active documents are preserved |
 | `language_servers` | array of tables | built-in list | See [Language servers](#language-servers). An empty list turns off language servers |
-| `shortcut_defaults_revision` | integer | `7` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
+| `shortcut_defaults_revision` | integer | `9` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `preference_defaults_revision` | integer | `3` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
 | `notifications.enabled` | boolean | `true` | Enables desktop agent alerts |
@@ -393,7 +393,7 @@ them back as version 3 the next time it saves.
   | `previous_column` | `Alt+Q`, `Alt+Left`; `Ctrl+PageUp` (revisions 2–6) | `Alt+Q`, `Ctrl+PageUp` |
   | `next_column` | `Alt+W`, `Alt+Right`; `Ctrl+PageDown` (revisions 2–6) | `Alt+R`, `Ctrl+PageDown` |
   | `cycle_pane_width` | `Alt+R` (revisions 1 and 4–6), `Ctrl+Shift+R` (revisions 2–3), `Alt+Shift+R` (revision 7) | `Alt+W` |
-  | `chat_account` | `Ctrl+Shift+A` (revisions 1–7) | `Ctrl+U` |
+  | `chat_account` | `Ctrl+Shift+A` (revisions 1–7), `Ctrl+U` (revision 8) | `Ctrl+A` |
   | `toggle_inspector` | `Ctrl+Shift+I` (revisions 1–7) | `Alt+I` |
   | `new_native_thread` | `Ctrl+Shift+N` | `Ctrl+T`, `Ctrl+Shift+N` |
 
@@ -403,7 +403,7 @@ them back as version 3 the next time it saves.
   changed, extended, or emptied keeps your chords. A new chord
   another action already uses is not taken from it; if that leaves an action
   with no new chord, it keeps its old default. The next save records
-  `shortcut_defaults_revision = 8`, after which an old default you choose
+  `shortcut_defaults_revision = 9`, after which an old default you choose
   again is kept.
 - **New preference defaults:** a file at an older `preference_defaults_revision`
   (one without it is at revision 1) may hold a preference cagents wrote out

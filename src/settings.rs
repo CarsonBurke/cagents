@@ -386,6 +386,15 @@ pub struct KeyboardShortcuts {
     /// Starts or stops dictating into a chat's composer; held, it dictates
     /// until it is let go.
     pub dictate: Vec<String>,
+    /// Narrows the Projects sidebar to the projects needing attention, or
+    /// shows them all again.
+    pub filter_attention: Vec<String>,
+    /// Opens a folder as a new project.
+    pub open_project: Vec<String>,
+    /// Shows or hides every project's checkouts in the sidebar. Unbound by
+    /// default: it changes a lasting preference rather than the moment's
+    /// view.
+    pub toggle_checkouts: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -430,9 +439,11 @@ impl KeyboardShortcuts {
                 new_native_thread: chords(&["Ctrl+T", "Ctrl+Shift+N"]),
                 chat_permissions: chords(&["Ctrl+O"]),
                 chat_model: chords(&["Ctrl+M"]),
-                // `Ctrl+A` selects the message, so the account picker takes
-                // `U`, for the user it signs in as.
-                chat_account: chords(&["Ctrl+U"]),
+                // `Ctrl+A` still selects a message being written: the
+                // workspace leaves the chord to a focused text field or
+                // editor first, and opens the picker only when nothing there
+                // took it, such as from an empty message.
+                chat_account: chords(&["Ctrl+A"]),
                 toggle_inspector: chords(&["Alt+I"]),
                 open_settings: chords(&["Ctrl+Comma"]),
                 move_pane_left: chords(&["Alt+Shift+Left"]),
@@ -451,6 +462,12 @@ impl KeyboardShortcuts {
                 rename_pane: chords(&["F2"]),
                 open_worktrees: chords(&["Ctrl+Shift+E"]),
                 dictate: chords(&["Ctrl+Shift+Space"]),
+                // `Alt` letters are the workspace's own, as for the inspector.
+                filter_attention: chords(&["Alt+A"]),
+                // Beside `Ctrl+O` for the chat's permissions, as a terminal
+                // keeps `Ctrl+Shift` for its own commands.
+                open_project: chords(&["Ctrl+Shift+O"]),
+                toggle_checkouts: Vec::new(),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -476,7 +493,9 @@ impl KeyboardShortcuts {
                 // keeps the pickers off both.
                 chat_permissions: chords(&["Cmd+Shift+O"]),
                 chat_model: chords(&["Cmd+Shift+M"]),
-                chat_account: chords(&["Cmd+Shift+A"]),
+                // Select All yields to the picker only where nothing is
+                // being written, as on Linux.
+                chat_account: chords(&["Cmd+A"]),
                 toggle_inspector: chords(&["Cmd+Option+I"]),
                 open_settings: chords(&["Cmd+Comma"]),
                 move_pane_left: chords(&["Cmd+Option+Shift+Left"]),
@@ -495,6 +514,10 @@ impl KeyboardShortcuts {
                 rename_pane: chords(&["F2"]),
                 open_worktrees: chords(&["Cmd+Shift+E"]),
                 dictate: chords(&["Cmd+Shift+Space"]),
+                filter_attention: chords(&["Cmd+Option+A"]),
+                // Command+O is the platform's Open.
+                open_project: chords(&["Cmd+O"]),
+                toggle_checkouts: Vec::new(),
             },
         }
     }
@@ -648,7 +671,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 40] {
+    pub fn actions(&self) -> [&Vec<String>; 43] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -690,6 +713,9 @@ impl KeyboardShortcuts {
             &self.rename_pane,
             &self.open_worktrees,
             &self.dictate,
+            &self.filter_attention,
+            &self.open_project,
+            &self.toggle_checkouts,
         ]
     }
 
@@ -736,6 +762,9 @@ impl KeyboardShortcuts {
             37 => self.rename_pane = chords,
             38 => self.open_worktrees = chords,
             39 => self.dictate = chords,
+            40 => self.filter_attention = chords,
+            41 => self.open_project = chords,
+            42 => self.toggle_checkouts = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -808,7 +837,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-const SHORTCUT_ACTIONS: [&str; 40] = [
+const SHORTCUT_ACTIONS: [&str; 43] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -849,6 +878,9 @@ const SHORTCUT_ACTIONS: [&str; 40] = [
     "rename_pane",
     "open_worktrees",
     "dictate",
+    "filter_attention",
+    "open_project",
+    "toggle_checkouts",
 ];
 
 /// An action a shortcut table cannot bind.
@@ -2266,7 +2298,7 @@ struct V2TomlSettings {
 /// `shortcut_defaults_revision`; one without it predates the first change of
 /// defaults and is at revision 1. Loading a file at an older revision moves
 /// every action still bound to that revision's default onto this build's.
-pub const SHORTCUT_DEFAULTS_REVISION: u32 = 8;
+pub const SHORTCUT_DEFAULTS_REVISION: u32 = 9;
 
 /// The first revision, and the one a file without a recorded revision is at.
 const FIRST_SHORTCUT_DEFAULTS_REVISION: u32 = 1;
@@ -2350,6 +2382,9 @@ struct RetiredShortcutDefault {
 /// and `Alt+I`, and the account picker joins `Ctrl+M` and `Ctrl+O` on
 /// `Ctrl+U`. Creating a terminal, clone or channel keeps `Ctrl+Shift`, as a
 /// family beside `Ctrl+T` for a thread.
+/// Revision 9 moves the account picker to `Ctrl+A`, which the workspace now
+/// leaves to a focused text field or editor first, so it still selects what
+/// is being written.
 const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
     RetiredShortcutDefault {
         action: "new_terminal",
@@ -2446,12 +2481,23 @@ const LINUX_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[
         retired_in: 8,
         chords: &["Ctrl+Shift+I"],
     },
+    RetiredShortcutDefault {
+        action: "chat_account",
+        retired_in: 9,
+        chords: &["Ctrl+U"],
+    },
 ];
 
 /// macOS's table first shipped with revision 6, so no file holds an earlier
 /// macOS default to move off. A revision that changes it records the chords it
 /// replaces here, as Linux's history does.
-const MACOS_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[];
+///
+/// Revision 9 moves the account picker to `Cmd+A`, as on Linux.
+const MACOS_RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = &[RetiredShortcutDefault {
+    action: "chat_account",
+    retired_in: 9,
+    chords: &["Cmd+Shift+A"],
+}];
 
 /// Every default a revision replaced on this platform, oldest revision first.
 const RETIRED_SHORTCUT_DEFAULTS: &[RetiredShortcutDefault] = match ShortcutPlatform::CURRENT {
@@ -2628,7 +2674,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 35] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 38] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -2664,6 +2710,9 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 35] = [
     "review_previous_change",
     "open_worktrees",
     "dictate",
+    "filter_attention",
+    "open_project",
+    "toggle_checkouts",
 ];
 
 /// Introduced actions that every build writing a table at the paired
@@ -5664,7 +5713,7 @@ next_column = ["Alt+W", "Alt+Right"]
     fn revision_8_moves_shortcuts_still_on_their_default_off_shift() {
         let revision_7 = [
             ("cycle_pane_width", "Alt+Shift+R", "Alt+W"),
-            ("chat_account", "Ctrl+Shift+A", "Ctrl+U"),
+            ("chat_account", "Ctrl+Shift+A", "Ctrl+A"),
             ("toggle_inspector", "Ctrl+Shift+I", "Alt+I"),
         ];
         let load_revision_7 = |extend: &dyn Fn(&mut toml::Table)| {
@@ -5694,26 +5743,110 @@ next_column = ["Alt+W", "Alt+Right"]
 
         // A chord the user changed or added to stays as they set it.
         let loaded = load_revision_7(&|shortcuts| {
-            shortcuts.insert("chat_account".into(), vec!["Ctrl+Shift+A", "Alt+A"].into());
+            shortcuts.insert("chat_account".into(), vec!["Ctrl+Shift+A", "Alt+U"].into());
             shortcuts.insert("toggle_inspector".into(), vec!["F12"].into());
         });
         let shortcuts = &loaded.keyboard_shortcuts;
-        assert_eq!(shortcuts.chat_account, ["Ctrl+Shift+A", "Alt+A"]);
+        assert_eq!(shortcuts.chat_account, ["Ctrl+Shift+A", "Alt+U"]);
         assert_eq!(shortcuts.toggle_inspector, ["F12"]);
         assert_eq!(shortcuts.cycle_pane_width, ["Alt+W"]);
 
         // A new chord another action holds stays with it, and the action
         // that would have moved onto it keeps its old chord.
         let loaded = load_revision_7(&|shortcuts| {
-            shortcuts.insert("new_terminal".into(), vec!["Ctrl+U"].into());
+            shortcuts.insert("new_terminal".into(), vec!["Ctrl+A"].into());
             shortcuts.insert("open_settings".into(), vec!["Alt+I"].into());
         });
         let shortcuts = &loaded.keyboard_shortcuts;
-        assert_eq!(shortcuts.new_terminal, ["Ctrl+U"]);
+        assert_eq!(shortcuts.new_terminal, ["Ctrl+A"]);
         assert_eq!(shortcuts.chat_account, ["Ctrl+Shift+A"]);
         assert_eq!(shortcuts.open_settings, ["Alt+I"]);
         assert_eq!(shortcuts.toggle_inspector, ["Ctrl+Shift+I"]);
         assert_eq!(shortcuts.cycle_pane_width, ["Alt+W"]);
+    }
+
+    /// Revision 9 moves the account picker from `Ctrl+U` to `Ctrl+A` when it
+    /// is still on that default, keeps a chord the user chose, and gives the
+    /// sidebar's new actions their defaults only where no action holds them.
+    #[cfg(target_os = "linux")] // Linux's defaults history
+    #[test]
+    fn revision_9_moves_the_account_picker_to_ctrl_a() {
+        let load_revision_8 = |listed: &[(&str, &[&str])]| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = path_in(&directory);
+            let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+            document.insert("shortcut_defaults_revision".into(), 8.into());
+            let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+            // What a revision-8 build wrote: no sidebar actions yet.
+            for action in ["filter_attention", "open_project", "toggle_checkouts"] {
+                shortcuts.remove(action);
+            }
+            shortcuts.insert("chat_account".into(), vec!["Ctrl+U"].into());
+            for (action, chords) in listed {
+                shortcuts.insert((*action).into(), chords.to_vec().into());
+            }
+            fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+            let loaded = load(&path).unwrap();
+            save(&path, &loaded).unwrap();
+            assert_eq!(load(&path).unwrap(), loaded);
+            loaded
+        };
+
+        // On its old default, with nothing else changed, the table reads as
+        // this build's defaults.
+        let loaded = load_revision_8(&[]);
+        assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+        assert_eq!(loaded.keyboard_shortcuts.chat_account, ["Ctrl+A"]);
+        assert_eq!(loaded.keyboard_shortcuts.filter_attention, ["Alt+A"]);
+        assert_eq!(loaded.keyboard_shortcuts.open_project, ["Ctrl+Shift+O"]);
+        assert!(loaded.keyboard_shortcuts.toggle_checkouts.is_empty());
+        assert_eq!(
+            loaded.shortcut_defaults_revision,
+            SHORTCUT_DEFAULTS_REVISION
+        );
+
+        // A rebind stays as the user set it.
+        let loaded = load_revision_8(&[("chat_account", &["F9"])]);
+        assert_eq!(loaded.keyboard_shortcuts.chat_account, ["F9"]);
+
+        // Another action the user put on `Ctrl+A` keeps it, and the picker
+        // keeps `Ctrl+U`; one on `Alt+A` or `Ctrl+Shift+O` keeps that, and
+        // the new action starts unbound rather than take it.
+        let loaded = load_revision_8(&[
+            ("new_terminal", &["Ctrl+A"]),
+            ("clone_pane", &["Alt+A"]),
+            ("new_channel", &["Ctrl+Shift+O"]),
+        ]);
+        let shortcuts = &loaded.keyboard_shortcuts;
+        assert_eq!(shortcuts.new_terminal, ["Ctrl+A"]);
+        assert_eq!(shortcuts.chat_account, ["Ctrl+U"]);
+        assert_eq!(shortcuts.clone_pane, ["Alt+A"]);
+        assert!(shortcuts.filter_attention.is_empty());
+        assert_eq!(shortcuts.new_channel, ["Ctrl+Shift+O"]);
+        assert!(shortcuts.open_project.is_empty());
+    }
+
+    /// macOS's account picker moved off `Cmd+Shift+A` at revision 9, and the
+    /// chord it left is free in the table that replaced it.
+    #[test]
+    fn macos_retires_the_account_pickers_shift_chord_at_revision_9() {
+        let retired = MACOS_RETIRED_SHORTCUT_DEFAULTS
+            .iter()
+            .find(|retired| retired.action == "chat_account" && retired.retired_in == 9)
+            .expect("the macOS account picker's revision-8 chord is retired");
+        assert_eq!(retired.chords, ["Cmd+Shift+A"]);
+        let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
+        assert_eq!(mac.chat_account, ["Cmd+A"]);
+        assert!(
+            mac.actions()
+                .iter()
+                .all(|chords| !chords.iter().any(|chord| chord == "Cmd+Shift+A")),
+            "no macOS default holds the retired chord"
+        );
+        assert_eq!(
+            mac.fault_on(ShortcutPlatform::MacOs).map(|f| f.action),
+            None
+        );
     }
 
     /// Key caps come from the parsed chord: aliases and case read alike, and
@@ -5790,7 +5923,7 @@ next_column = ["Alt+W", "Alt+Right"]
         let loaded = load_sparse(&[("chat_model", &["Alt+M"])]);
         let shortcuts = &loaded.keyboard_shortcuts;
         assert_eq!(shortcuts.chat_model, ["Alt+M"]);
-        assert_eq!(shortcuts.chat_account, ["Ctrl+U"]);
+        assert_eq!(shortcuts.chat_account, ["Ctrl+A"]);
         assert_eq!(shortcuts.toggle_inspector, ["Alt+I"]);
         assert_eq!(shortcuts.cycle_pane_width, ["Alt+W"]);
         assert_eq!(
@@ -5801,12 +5934,12 @@ next_column = ["Alt+W", "Alt+Right"]
         // A listed action holds the new chords: the omitted actions keep the
         // chords they had at revision 7 rather than ending up unbound.
         let loaded = load_sparse(&[
-            ("new_terminal", &["Ctrl+U"]),
+            ("new_terminal", &["Ctrl+A"]),
             ("open_settings", &["Alt+I"]),
             ("next_workspace", &["Alt+W"]),
         ]);
         let shortcuts = &loaded.keyboard_shortcuts;
-        assert_eq!(shortcuts.new_terminal, ["Ctrl+U"]);
+        assert_eq!(shortcuts.new_terminal, ["Ctrl+A"]);
         assert_eq!(shortcuts.open_settings, ["Alt+I"]);
         assert_eq!(shortcuts.next_workspace, ["Alt+W"]);
         assert_eq!(shortcuts.chat_account, ["Ctrl+Shift+A"]);
@@ -5997,10 +6130,10 @@ next_column = ["Alt+W", "Alt+Right"]
         shortcuts.remove("chat_account");
         shortcuts.remove("chat_model");
         shortcuts.insert("chat_permissions".into(), Vec::<String>::new().into());
-        shortcuts.insert("new_terminal".into(), vec!["Ctrl+U"].into());
+        shortcuts.insert("new_terminal".into(), vec!["Ctrl+A"].into());
         fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
         let loaded = load(&path).unwrap();
-        assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+U"]);
+        assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["Ctrl+A"]);
         assert!(loaded.keyboard_shortcuts.chat_account.is_empty());
         assert_eq!(loaded.keyboard_shortcuts.chat_model, ["Ctrl+M"]);
         assert!(loaded.keyboard_shortcuts.chat_permissions.is_empty());

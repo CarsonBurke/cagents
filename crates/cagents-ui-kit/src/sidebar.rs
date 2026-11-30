@@ -6851,13 +6851,19 @@ fn header<'a>(
                     )),
                 attention,
             ),
-            if attention {
-                "Show all projects"
-            } else {
-                "Show projects needing attention"
-            },
+            // One chord turns the filter on and off, so it shows with
+            // either name.
+            crate::workspace_widget::shortcut_tooltip_named(
+                crate::workspace_widget::GlobalShortcut::FilterAttention,
+                shortcuts,
+                if attention {
+                    "Show all projects"
+                } else {
+                    "Show projects needing attention"
+                },
+            ),
         ));
-        actions.push(checkouts_toggle(state, modal_open));
+        actions.push(checkouts_toggle(state, modal_open, shortcuts));
         let selected = search_toggle_lit(state);
         let search_button = crate::interaction::tooltip(
             crate::interaction::pressed(
@@ -6902,7 +6908,10 @@ fn header<'a>(
     }
     actions.push(icon_action(
         Icon::Plus,
-        "New project",
+        crate::workspace_widget::shortcut_tooltip(
+            crate::workspace_widget::GlobalShortcut::OpenProject,
+            shortcuts,
+        ),
         gated(SidebarAction::OpenRepositoryPicker, modal_open),
         stable_id("open-repository"),
     ));
@@ -6956,7 +6965,11 @@ const CHECKOUTS_TOGGLE_NAME: &str = "Show checkouts";
 /// Only the All view lists checkouts: Attention names panes instead. The
 /// setting persists, so the toggle stays live elsewhere and its tooltip
 /// names the view it changes.
-fn checkouts_toggle(state: &SidebarState, modal_open: bool) -> Element<'static, SidebarAction> {
+fn checkouts_toggle(
+    state: &SidebarState,
+    modal_open: bool,
+    shortcuts: &crate::settings::KeyboardShortcuts,
+) -> Element<'static, SidebarAction> {
     let shown = state.sidebar_worktrees.shows_checkouts();
     crate::interaction::tooltip(
         crate::interaction::pressed(
@@ -6968,7 +6981,11 @@ fn checkouts_toggle(state: &SidebarState, modal_open: bool) -> Element<'static, 
                 .on_press_maybe(gated(SidebarAction::ToggleCheckouts, modal_open)),
             shown,
         ),
-        checkouts_toggle_tooltip(state),
+        crate::workspace_widget::shortcut_tooltip_named(
+            crate::workspace_widget::GlobalShortcut::ToggleCheckouts,
+            shortcuts,
+            checkouts_toggle_tooltip(state),
+        ),
     )
 }
 

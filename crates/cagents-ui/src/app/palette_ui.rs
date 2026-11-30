@@ -1496,6 +1496,14 @@ impl Cagents {
             }
             Command::Dictate => self.dictate_focused(None),
             Command::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),
+            Command::FilterAttention => self.toggle_attention_filter(),
+            Command::ToggleCheckouts if self.sidebar_model.projects.is_empty() => Task::none(),
+            Command::ToggleCheckouts => {
+                self.dispatch(Message::Sidebar(SidebarAction::ToggleCheckouts))
+            }
+            Command::OpenProject => {
+                self.dispatch(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
+            }
             Command::RenamePane => self.workspace.focused().map_or_else(Task::none, |id| {
                 self.update_chrome(chrome_ui::Action::Rename(id))
             }),
@@ -1642,6 +1650,23 @@ impl Cagents {
     }
 }
 
+impl Cagents {
+    /// What the sidebar's attention filter does when pressed: narrows the
+    /// list to the projects needing attention, or shows them all again.
+    /// Without projects the sidebar offers no filter, so neither does its
+    /// shortcut.
+    fn toggle_attention_filter(&mut self) -> Task<Message> {
+        if self.sidebar_model.projects.is_empty() {
+            return Task::none();
+        }
+        let next = match self.sidebar_state.filter() {
+            sidebar::SidebarFilter::Attention => sidebar::SidebarFilter::All,
+            _ => sidebar::SidebarFilter::Attention,
+        };
+        self.dispatch(Message::Sidebar(SidebarAction::SetFilter(next)))
+    }
+}
+
 impl SettingsField {
     pub(super) fn shortcut_action(self) -> Option<Command> {
         match self {
@@ -1678,6 +1703,9 @@ impl SettingsField {
             Self::ShortcutChatModel => Some(Command::ChatModel),
             Self::ShortcutChatAccount => Some(Command::ChatAccount),
             Self::ShortcutDictate => Some(Command::Dictate),
+            Self::ShortcutFilterAttention => Some(Command::FilterAttention),
+            Self::ShortcutOpenProject => Some(Command::OpenProject),
+            Self::ShortcutToggleCheckouts => Some(Command::ToggleCheckouts),
             Self::ShortcutToggleInspector => Some(Command::ToggleInspector),
             Self::ShortcutOpenSettings => Some(Command::OpenSettings),
             Self::ShortcutOpenWorktrees => Some(Command::OpenWorktrees),
@@ -1752,6 +1780,9 @@ impl ShortcutDraft {
             (Command::ChatModel, self.chat_model.as_str()),
             (Command::ChatAccount, self.chat_account.as_str()),
             (Command::Dictate, self.dictate.as_str()),
+            (Command::FilterAttention, self.filter_attention.as_str()),
+            (Command::OpenProject, self.open_project.as_str()),
+            (Command::ToggleCheckouts, self.toggle_checkouts.as_str()),
             (Command::ToggleInspector, self.toggle_inspector.as_str()),
             (Command::OpenSettings, self.open_settings.as_str()),
             (Command::OpenWorktrees, self.open_worktrees.as_str()),
