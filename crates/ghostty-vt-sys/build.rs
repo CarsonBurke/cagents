@@ -36,6 +36,8 @@ const FEATURES: &str = "-all,+formatter,+selection,+render-state,+input-encode,+
 const RECIPE: &str = "1";
 /// Cached builds unused this long are removed after a build.
 const CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// A download an earlier script left untouched this long has been abandoned.
+const ABANDONED: Duration = Duration::from_secs(60 * 60);
 
 fn main() {
     println!("cargo:rerun-if-env-changed=CAGENTS_CHECKOUT_ROOT");
@@ -160,11 +162,10 @@ fn build_release() {
     // One build per key at a time; the others wait for it and reuse it. The
     // lock is held through the copy below, so another key's prune never
     // removes this build while it is read.
-    let lock = File::create(builds.join(format!("{key}.lock")))
-        .unwrap_or_else(|error| panic!("open the build lock in {}: {error}", builds.display()));
+    let lock = lock_file(&builds.join(format!("{key}.lock")));
     lock.lock()
         .unwrap_or_else(|error| panic!("lock {}: {error}", builds.display()));
-    if !build.join("complete").is_file() {
+    if !complete(&build) {
         zig_build(&release, &cache, &build, &out_dir, &zig, zig_target, optimize);
         prune(&builds, &key);
     }
@@ -227,6 +228,8 @@ fn zig_build(
     // objects. With --system it never fetches, so it never holds a package
     // archive, which Zig 0.17 can trip over; keeping it per Zig version
     // saves compiling the build runner again for each release and target.
+    // Builds of different keys share it at once: Zig names its entries by a
+    // hash of their inputs, its compiler included, and locks them itself.
     let global_cache = cache.join(format!("zig-{}", zig.version));
     let mut command = Command::new(&zig.command);
     command
@@ -278,7 +281,14 @@ fn zig_build(
     }
     remove(&staging_path.join("share"));
     File::create(staging_path.join("complete")).expect("mark the build complete");
-    remove(build);
+    // An incomplete build of this key goes aside whole before it is replaced,
+    // so a kill mid-removal leaves a staging leftover, never a partial build.
+    if fs::symlink_metadata(build).is_ok() {
+        let replaced = build.with_extension("staging-replaced");
+        remove(&replaced);
+        rename(build, &replaced);
+        remove(&replaced);
+    }
     rename(&staging.keep(), build);
 }
 
@@ -299,14 +309,21 @@ fn archive(archives: &Path, name: &str, hash: &str) -> PathBuf {
     }
     create_dir(archives);
     // One download of an archive at a time; the others wait and reuse it.
-    let lock = File::create(archives.join(format!("{name}.lock")))
-        .unwrap_or_else(|error| panic!("open the download lock in {}: {error}", archives.display()));
+    let lock = lock_file(&archives.join(format!("{name}.lock")));
     lock.lock()
         .unwrap_or_else(|error| panic!("lock {}: {error}", archives.display()));
-    // Earlier scripts named their downloads by process; none is running now.
-    let stale = format!("{name}.partial-");
+    // Earlier scripts named their downloads by process and took no lock, so
+    // one may still be writing its file: remove only those long untouched.
+    let earlier = format!("{name}.partial-");
     for entry in read_dir(archives) {
-        if entry.file_name().to_str().is_some_and(|file| file.starts_with(&stale)) {
+        let abandoned = entry.file_name().to_str().is_some_and(|file| file.starts_with(&earlier))
+            && entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|modified| {
+                    SystemTime::now().duration_since(modified).unwrap_or_default() > ABANDONED
+                });
+        if abandoned {
             remove(&entry.path());
         }
     }
@@ -376,10 +393,9 @@ fn cache_dir(out_dir: &Path) -> PathBuf {
     }
 }
 
-/// Removes other cached builds nobody has used for a while, and what killed
-/// builds of other keys left staged.
+/// Removes other cached builds nobody has used for a while, builds a killed
+/// removal left incomplete, and what killed builds of other keys left staged.
 fn prune(builds: &Path, keep: &str) {
-    let now = SystemTime::now();
     for entry in read_dir(builds) {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
@@ -389,25 +405,45 @@ fn prune(builds: &Path, keep: &str) {
             Some(_) => continue,
             None => (name, false),
         };
-        if key == keep {
+        if key == keep || !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
-        let used = fs::metadata(entry.path().join("complete")).and_then(|meta| meta.modified());
-        let stale = used.is_ok_and(|used| {
-            now.duration_since(used).unwrap_or_default() > CACHE_LIFETIME
-        });
-        if !(staged || stale) {
-            continue;
-        }
-        // A key whose lock is held is being built or copied; holding it here
-        // keeps the next build of that key waiting until the removal is done.
+        // A key whose lock is held is being built or copied. Holding it here
+        // keeps that key's next build waiting until the removal is done, and
+        // the build is judged again under the lock, as it may just have been
+        // used.
         let Ok(lock) = File::open(builds.join(format!("{key}.lock"))) else {
             continue;
         };
-        if lock.try_lock().is_ok() {
-            remove(&entry.path());
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        let path = entry.path();
+        if staged {
+            remove(&path);
+        } else if !complete(&path) || stale(&path) {
+            // Out of its key's name first: a removal killed halfway then
+            // leaves a staging directory, never a build that looks complete.
+            let doomed = path.with_extension("staging");
+            remove(&doomed);
+            rename(&path, &doomed);
+            remove(&doomed);
         }
     }
+}
+
+/// Whether a cached build is whole: marked complete, with what Cargo links.
+fn complete(build: &Path) -> bool {
+    build.join("complete").is_file()
+        && build.join("lib/libghostty-vt.a").is_file()
+        && build.join("include/ghostty/vt.h").is_file()
+}
+
+/// Whether a cached build has gone unused for the cache's lifetime.
+fn stale(build: &Path) -> bool {
+    fs::metadata(build.join("complete"))
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|used| SystemTime::now().duration_since(used).unwrap_or_default() > CACHE_LIFETIME)
 }
 
 fn optimize() -> &'static str {
@@ -566,21 +602,39 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            remove(&path);
+        // Dropped while a panic unwinds, so report rather than panic again;
+        // the next build of this key, or the next prune, removes it.
+        if let Some(path) = self.0.take()
+            && let Err(error) = try_remove(&path)
+        {
+            eprintln!("could not remove {}: {error}", path.display());
         }
     }
 }
 
 /// Removes a file or directory tree, if there is one.
 fn remove(path: &Path) {
-    let removed = match fs::symlink_metadata(path) {
+    try_remove(path).unwrap_or_else(|error| panic!("remove {}: {error}", path.display()));
+}
+
+fn try_remove(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
-    };
-    removed.unwrap_or_else(|error| panic!("remove {}: {error}", path.display()));
+    }
+}
+
+/// Opens a lock file, creating it, without truncating one another process
+/// may hold.
+fn lock_file(path: &Path) -> File {
+    File::options()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .unwrap_or_else(|error| panic!("open the lock {}: {error}", path.display()))
 }
 
 fn rename(from: &Path, to: &Path) {

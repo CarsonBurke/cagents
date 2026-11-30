@@ -40,10 +40,12 @@ rebuild.
 
 Downloads and builds are written beside their final names (`NAME.partial`,
 `KEY.staging`) and renamed into place once complete and checked, so the cache
-never holds a partial file under a name the script reads. A failed build
-removes what it wrote; what a killed one left is removed by the next build of
-that key or the next prune. A cached archive that no longer matches
-`upstream/SHA256SUMS` is downloaded again.
+never holds a partial file under a name the script reads. Removals go the other
+way: a build is renamed out of its key's name before it is deleted. A failed
+build removes what it wrote. What a killed one left is removed by the next
+download of that archive, the next build of that key or the next prune, which
+also removes a build missing its library or headers. A cached archive that no
+longer matches `upstream/SHA256SUMS` is downloaded again.
 
 Cargo reruns the script when the Zig executable it used is replaced. Putting a
 different Zig first on `PATH` takes effect at the script's next rerun; set
