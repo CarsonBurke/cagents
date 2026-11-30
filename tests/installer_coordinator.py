@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import time
 import unittest
 
@@ -459,6 +460,46 @@ class InstallerCoordinator(unittest.TestCase):
         self.assertEqual({path.name for path in versions.iterdir()},
                          {VERSION, '9.9.1', '9.9.2', '9.9.3', '9.9.4', '9.9.8'})
         self.assertEqual((versions / '9.9.3/notes.txt').read_text(), 'keep my notes\n')
+
+    def test_a_hidden_process_that_may_be_ours_keeps_every_release_tree(self):
+        versions = self.prefix / 'versions'
+        for name in ('9.9.0', '9.9.1'):
+            shutil.copytree(self.payload, versions / name)
+        self.write(self.prefix / '.cagents-install-root', 'cagents install root\n')
+        (self.prefix / 'current').symlink_to('versions/9.9.1')
+        # Non-dumpable, so its own user cannot read its executable, and named
+        # as one of ours, so it could be running from the tree.
+        hidden = textwrap.dedent("""\
+            import ctypes, sys
+            libc = ctypes.CDLL(None, use_errno=True)
+            if libc.prctl(4, 0, 0, 0, 0) or libc.prctl(15, b"cagentsd", 0, 0, 0):
+                raise SystemExit("prctl failed")
+            print("hidden", flush=True)
+            sys.stdin.read()
+        """)
+        with subprocess.Popen([sys.executable, '-c', hidden], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True) as process:
+            try:
+                self.assertEqual(process.stdout.readline(), 'hidden\n')
+                with self.assertRaises(PermissionError):
+                    os.readlink(f'/proc/{process.pid}/exe')
+                self.assert_installed(self.install(), 'candidate')
+            finally:
+                process.stdin.close()
+        # Without it, as test_install_prunes_only_unneeded_release_trees shows, 9.9.0 would go.
+        self.assertEqual({path.name for path in versions.iterdir()}, {VERSION, '9.9.0', '9.9.1'})
+
+    def test_a_process_scan_that_misses_the_installer_keeps_every_release_tree(self):
+        versions = self.prefix / 'versions'
+        for name in ('9.9.0', '9.9.1'):
+            shutil.copytree(self.payload, versions / name)
+        self.write(self.prefix / '.cagents-install-root', 'cagents install root\n')
+        (self.prefix / 'current').symlink_to('versions/9.9.1')
+        # A find that lists no process, as a restricted /proc would.
+        find = shutil.which('find', path=os.defpath)
+        self.executable(self.tools / 'find', f'#!/bin/sh\n[ "$1" != /proc ] || exit 0\nexec {find} "$@"\n')
+        self.assert_installed(self.install(), 'candidate')
+        self.assertEqual({path.name for path in versions.iterdir()}, {VERSION, '9.9.0', '9.9.1'})
 
     def test_staging_prunes_obsolete_versions_only_after_publication(self):
         self.installed_cli(guarded=True)

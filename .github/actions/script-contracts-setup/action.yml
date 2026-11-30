@@ -20,12 +20,33 @@ runs:
         fi
         git rev-parse 'HEAD^{tree}'
 
+    # Downloading the toolchain's components takes most of this setup in every
+    # job. A main push saves them, as installed and before any suite runs, for
+    # every later job to restore; the key names everything the install asks for.
+    - name: Restore the pinned toolchain
+      id: toolchain
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.rustup/toolchains/1.93.0-x86_64-unknown-linux-gnu
+          ~/.rustup/update-hashes/1.93.0-x86_64-unknown-linux-gnu
+        key: rustup-1.93.0-x86_64-unknown-linux-gnu-minimal-rustfmt
+
     - name: Install the pinned formatter
       shell: bash
       run: |
         set -euo pipefail
         rustup toolchain install 1.93.0 --profile minimal --component rustfmt
         dirname "$(rustup which --toolchain 1.93.0 cargo)" >> "$GITHUB_PATH"
+
+    - name: Save the pinned toolchain
+      if: steps.toolchain.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.rustup/toolchains/1.93.0-x86_64-unknown-linux-gnu
+          ~/.rustup/update-hashes/1.93.0-x86_64-unknown-linux-gnu
+        key: rustup-1.93.0-x86_64-unknown-linux-gnu-minimal-rustfmt
 
     # The task interface's forwarding contract runs the real mise; nothing
     # installs the tools mise.toml pins, which no contract suite needs.

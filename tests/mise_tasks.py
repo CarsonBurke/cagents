@@ -394,11 +394,14 @@ class Behavior(unittest.TestCase):
             ["run-development", "--dictation", "--instance", "a b"],
         ])
 
-    def test_script_contracts_run_every_job_or_the_one_named(self):
+    def test_script_contracts_run_every_group_the_one_named_or_a_ci_jobs_units(self):
+        units = '[["native evidence", "2/3"]]'
         self.assertEqual(self.mise_run("test:scripts").returncode, 0)
-        self.assertEqual(self.mise_run("test:scripts", "native evidence", "2/3").returncode, 0)
+        self.assertEqual(self.mise_run("test:scripts", "native evidence").returncode, 0)
+        self.assertEqual(self.mise_run("test:scripts", "--units", units).returncode, 0)
         recorded = [call[1:] for call in self.calls()]
-        self.assertEqual(recorded, [["verify"], ["run"], ["verify"], ["run", "native evidence", "2/3"]])
+        self.assertEqual(recorded, [["verify"], ["run"], ["verify"], ["run", "native evidence"],
+                                    ["verify"], ["run", "--units", units]])
 
     def test_aggregates_refuse_arguments_instead_of_running_every_lane_whole(self):
         for task in ("check", "test", "ci"):

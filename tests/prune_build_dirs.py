@@ -18,8 +18,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 PRUNER = ROOT / "scripts/prune-build-dirs"
-# Build output counts as idle after IDLE seconds here, so tests wait
-# SETTLE seconds instead of faking times: a change time cannot be faked.
+# A change time cannot be faked, so time passes for real. Most tests need
+# build output only to count as idle, and prune with no idle time at all;
+# those that tell an idle entry from a recent one call real_idle(), which
+# makes output idle after IDLE seconds and has settle() wait SETTLE.
 IDLE = 1.0
 SETTLE = 2.0
 # Bounds only a hang: every wait it guards returns as soon as what it waits for happens.
@@ -40,12 +42,17 @@ class PruneBuildDirs(unittest.TestCase):
                     if not key.startswith("CAGENTS_BUILD_")}
         # Only private directories are ever searched.
         self.env |= {"HOME": str(self.home), "CAGENTS_BUILD_PRUNE_ROOTS": str(self.roots)}
+        self.idle = self.settle_seconds = 0.0
+
+    def real_idle(self):
+        """Count only output unwritten for IDLE seconds as idle."""
+        self.idle, self.settle_seconds = IDLE, SETTLE
 
     def prune(self, *arguments, apply=True, status=0, managed_log=False, limit_writes=False):
         log_option = "--managed-log" if managed_log else "--log"
         command = [str(PRUNER), "--lock", str(self.root / "lock"), log_option, str(self.log),
                    "--mirror", str(self.roots / "cargo-build"), "--verbose",
-                   "--max-idle", str(IDLE / 86400), "--orphan-hours", str(IDLE / 3600)]
+                   "--max-idle", str(self.idle / 86400), "--orphan-hours", str(self.idle / 3600)]
         if limit_writes:
             # Turn a file size limit into a write error instead of a signal.
             command = ["sh", "-c", 'trap "" XFSZ; ulimit -f 1; exec "$@"', "sh", *command]
@@ -78,7 +85,7 @@ class PruneBuildDirs(unittest.TestCase):
         return path
 
     def settle(self):
-        time.sleep(SETTLE)
+        time.sleep(self.settle_seconds)
 
     def test_removes_idle_build_output_wherever_it_is(self):
         worktree = self.target(self.roots / "repo/.worktrees/old/target")
@@ -190,21 +197,23 @@ class PruneBuildDirs(unittest.TestCase):
 
     def test_a_recent_write_anywhere_inside_keeps_it(self):
         path = self.target(self.roots / "lane/target")
-        time.sleep(7)
+        self.real_idle()
+        self.settle()
         (path / "debug/deps/libcrate.rlib").touch()
-        # Older entries are idle at 6 seconds; the one just written is not.
-        self.prune("--max-idle", str(6 / 86400))
+        # Older entries are idle; the one just written is not.
+        self.prune()
         self.assertTrue(path.exists())
 
     def test_a_copy_that_kept_its_sources_times_is_recent(self):
         path = self.target(self.roots / "lane/target")
-        time.sleep(7)
+        self.real_idle()
+        self.settle()
         # As `cp -p` leaves it: an old modification time, a new change time.
         copied = path / "debug/deps/libcopied.rlib"
         copied.write_bytes(b"x")
         os.utime(copied, (time.time() - 30 * 86400,) * 2)
-        # Older entries are idle at 6 seconds; the copy is not.
-        self.prune("--max-idle", str(6 / 86400))
+        # Older entries are idle; the copy is not.
+        self.prune()
         self.assertTrue(path.exists())
 
     def test_idle_days_are_configurable(self):
@@ -302,7 +311,7 @@ class PruneBuildDirs(unittest.TestCase):
         # A week's grace for other build output, an hour for these.
         self.prune("--max-idle", "7", "--evidence-hours", "1")
         self.assertTrue(target.exists())
-        output = self.prune("--max-idle", "7", "--evidence-hours", str(IDLE / 3600))
+        output = self.prune("--max-idle", "7", "--evidence-hours", str(self.idle / 3600))
         for path in (target, private):
             self.assertFalse(path.exists(), path)
             self.assertIn(f"removed {path}", output)
@@ -479,6 +488,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         self.assertTrue(mirrored.exists())
 
     def test_another_main_checkouts_build_waits_longer_and_a_worktrees_goes(self):
+        self.real_idle()
         main = self.roots / "other-repo"
         (main / ".git").mkdir(parents=True)
         kept = self.target(main / "target")
@@ -493,7 +503,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         self.assertTrue(mirrored.exists())
         self.assertFalse(removed.exists())
         # Four times the idle limit later, it goes too.
-        output = self.prune("--max-idle", str(IDLE / 8 / 86400))
+        output = self.prune("--max-idle", str(self.idle / 8 / 86400))
         self.assertFalse(kept.exists())
         self.assertFalse(mirrored.exists())
         self.assertIn("main checkout's", output)
@@ -607,6 +617,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         return session.parent
 
     def test_stale_incremental_state_goes_from_a_build_directory_in_use(self):
+        self.real_idle()
         target = self.target(self.roots / "repo/.worktrees/sentinel/target")
         stale = self.incremental(target, "cagents-0aaaaaaaaaaaaaaa")
         triple = self.incremental(target / "x86_64-unknown-linux-gnu", "cagents-0bbbbbbbbbbbbbbb")
@@ -623,6 +634,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         self.assertIn("and 2 crates' stale incremental state", output)
 
     def test_incremental_state_a_rustc_holds_stays(self):
+        self.real_idle()
         target = self.target(self.roots / "lane/target")
         crate = self.incremental(target, "cagents-0aaaaaaaaaaaaaaa")
         with open(crate / "s-h0abc1def-1x2y3z.lock") as lock:
@@ -634,6 +646,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         self.assertIn(f"keep {crate}: a rustc compiles it", output)
 
     def test_a_dry_run_keeps_stale_incremental_state(self):
+        self.real_idle()
         target = self.target(self.roots / "lane/target")
         crate = self.incremental(target, "cagents-0aaaaaaaaaaaaaaa")
         self.settle()
@@ -681,6 +694,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
             self.assertTrue(crate.exists(), crate)
 
     def test_incremental_state_stays_while_a_build_holds_its_profile(self):
+        self.real_idle()
         target = self.target(self.roots / "lane/target")
         crate = self.incremental(target, "cagents-0aaaaaaaaaaaaaaa")
         self.settle()
@@ -692,6 +706,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
         self.assertIn(f"keep {crate}: a build holds its profile's lock", output)
 
     def test_incremental_state_through_a_symlink_or_outside_a_profile_stays(self):
+        self.real_idle()
         target = self.target(self.roots / "lane/target")
         separate = self.target(self.roots / "lane/intermediates", marker="fingerprint")
         elsewhere = self.target(self.root / "elsewhere/target")
@@ -723,6 +738,7 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
             self.assertIn(f"removed {crate}", output)
 
     def test_incremental_state_in_a_profile_without_a_build_lock_stays(self):
+        self.real_idle()
         target = self.target(self.roots / "lane/target")
         crate = self.incremental(target, "cagents-0aaaaaaaaaaaaaaa", profile="release", lock=False)
         self.settle()
@@ -810,10 +826,14 @@ sys.exit(pruner.main())
 
     def race(self, moment, recreate=""):
         path = self.target(self.roots / "lane/target")
+        # A write in the race must read as later than the scan; a change time
+        # from the kernel's coarse clock can trail it by a tick, so not by a
+        # cutoff of now.
+        self.real_idle()
         self.settle()
         command = [sys.executable, "-I", "-B", "-c", self.DRIVER, str(PRUNER), recreate, moment,
                    "--lock", str(self.root / "lock"), "--mirror", str(self.roots / "cargo-build"),
-                   "--verbose", "--apply", "--max-idle", str(IDLE / 86400)]
+                   "--verbose", "--apply", "--max-idle", str(self.idle / 86400)]
         result = subprocess.run(command, env=self.env, capture_output=True, text=True,
                                 timeout=HANG_GUARD)
         self.assertEqual(result.returncode, 0, result.stderr)

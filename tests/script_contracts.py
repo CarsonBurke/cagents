@@ -154,9 +154,13 @@ class Tree(unittest.TestCase):
         path = self.root / "calls.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def run_job(self, jobs, name, shard=None, verbose=False):
+    def run_job(self, jobs, name, verbose=False):
         with quiet():
-            return contracts.run(self.root, name, shard, jobs=jobs, verbose=verbose)
+            return contracts.run(self.root, name, jobs=jobs, verbose=verbose)
+
+    def run_units(self, jobs, units, durations, verbose=False):
+        with quiet():
+            return contracts.run(self.root, jobs=jobs, verbose=verbose, units=units, durations=durations)
 
     def job_output(self, jobs, name, verbose=False):
         with quiet() as read:
@@ -167,18 +171,36 @@ class Tree(unittest.TestCase):
         options.setdefault("unscheduled", ())
         options.setdefault("source_fixtures", ())
         options.setdefault("shell_syntax", ())
+        options.setdefault("durations", {})
         return contracts.verify(self.root, jobs, **options)
+
+
+def shards(count):
+    """Recorded seconds that split a suite into COUNT shards."""
+    return count * contracts.SHARD_SECONDS
 
 
 class RepositoryManifest(unittest.TestCase):
     def test_the_repository_manifest_is_complete_and_consistent(self):
         self.assertEqual(contracts.verify(ROOT), [])
 
-    def test_the_plan_covers_every_job_shard_once(self):
+    def test_the_plan_covers_every_suite_shard_once_in_jobs_of_a_few_minutes(self):
+        durations = contracts.recorded_durations()
         entries = contracts.plan()
-        expected = [(job.name, f"{index}/{job.shards}") for job in contracts.JOBS for index in range(1, job.shards + 1)]
-        self.assertEqual([(entry["job"], entry["shard"]) for entry in entries], expected)
+        planned = sorted(tuple(unit) for entry in entries for unit in entry["units"])
+        expected = sorted((suite.name, f"{index}/{count}") for job in contracts.JOBS for suite in job.suites
+                          for count in [contracts.shard_count(suite, durations)] for index in range(1, count + 1))
+        self.assertEqual(planned, expected)
         self.assertEqual(len({entry["label"] for entry in entries}), len(entries))
+        self.assertLessEqual(len(entries), contracts.MAX_JOBS)
+        # A job's unit never lasts longer than a shard, so the packing ends within one of the target.
+        self.assertLessEqual(max(entry["seconds"] for entry in entries),
+                             contracts.JOB_SECONDS + contracts.SHARD_SECONDS)
+
+    def test_every_suite_has_a_recorded_duration(self):
+        durations = contracts.recorded_durations()
+        self.assertEqual([suite.name for job in contracts.JOBS for suite in job.suites
+                          if suite.name not in durations], [])
 
     def test_the_workflow_tests_the_revision_it_was_defined_in(self):
         # A pull request's workflow comes from its merge result. Checking out
@@ -193,8 +215,8 @@ class RepositoryManifest(unittest.TestCase):
     def test_the_workflow_narrows_only_pull_requests_and_never_passes_vacuously(self):
         workflow = (ROOT / ".github/workflows/script-contracts.yml").read_text()
         self.assertIn('scripts/script-contracts plan --event "$GITHUB_EVENT_NAME"', workflow)
-        self.assertIn('scripts/script-contracts run --suites "$SUITES" "$JOB" "$SHARD"', workflow)
-        self.assertIn("SUITES: ${{ toJSON(matrix.suites) }}", workflow)
+        self.assertIn('scripts/script-contracts run --units "$UNITS"', workflow)
+        self.assertIn("UNITS: ${{ toJSON(matrix.units) }}", workflow)
         # GitHub refuses an empty matrix, so the suites job is skipped instead,
         # and the result accepts that skip only when the plan selected nothing.
         self.assertIn("if: needs.plan.outputs.matrix != '[]'", workflow)
@@ -208,7 +230,7 @@ class RepositoryManifest(unittest.TestCase):
         step = workflow[workflow.index("- name: Require every contract job"):]
         lines = step[step.index("        run: |\n") + len("        run: |\n"):].splitlines()
         script = "\n".join(line[10:] for line in lines if line.startswith("          ") or not line.strip())
-        selected, empty = '[{"job":"tooling"}]', "[]"
+        selected, empty = '[{"label":"doctor","seconds":4,"units":[["doctor","1/1"]]}]', "[]"
         for plan, source, suites, matrix, passes in (
             ("success", "success", "success", selected, True),
             ("success", "success", "skipped", empty, True),
@@ -326,14 +348,31 @@ class Verification(Tree):
         one = Suite("one", "tests/one.py")
         two = Suite("two", "tests/two.py")
         for jobs, expected in (
-            ((Job("job", (one, two), shards=2),), "Sharded job job must hold exactly one suite"),
             ((Job("job", (one,)), Job("job", (two,))), "Duplicate job name: job"),
             ((Job("a", (one,)), Job("b", (Suite("one", "tests/two.py"),))), "Duplicate suite name: one"),
-            ((Job("job", (one,), shards=0),), "Job job needs at least one shard"),
             ((Job("job", ()),), "Job job has no suites"),
         ):
             with self.subTest(expected=expected):
                 self.assertIn(expected, contracts.manifest_problems(jobs))
+
+    def test_a_duration_recorded_for_no_suite_is_refused(self):
+        self.complete()
+        jobs = (Job("job", (self.suite(),)),)
+        self.assertEqual(self.verify(jobs, durations={"example": 3}), [])
+        self.assertEqual(self.verify(jobs, durations={"example": 3, "renamed": 4}),
+                         ["script-contracts-durations.json: records 'renamed', which is no suite"])
+
+    def test_unreadable_or_malformed_durations_are_refused(self):
+        path = self.root / "durations.json"
+        for text in (None, "{", "[]", '{"a": 0}', '{"a": -1}', '{"a": "3"}', '{"a": true}', '{"a": null}',
+                     '{"a": []}', '{"a": [3, 0]}', '{"a": [[3]]}'):
+            with self.subTest(text=text):
+                if text is not None:
+                    path.write_text(text)
+                with self.assertRaisesRegex(contracts.ContractError, "durations"):
+                    contracts.recorded_durations(path)
+        path.write_text('{"a": 3, "b": 0.5, "c": [80, 70.5]}')
+        self.assertEqual(contracts.recorded_durations(path), {"a": 3, "b": 0.5, "c": [80, 70.5]})
 
 
 class Running(Tree):
@@ -458,7 +497,7 @@ class Running(Tree):
         self.recording("tests/two.py", "two")
         self.recording("tests/three.py", "three", exit_code=9)
         jobs = (Job("first", (Suite("one", "tests/one.py"),)),
-                Job("sharded", (Suite("two", "tests/two.py"),), shards=3),
+                Job("middle", (Suite("two", "tests/two.py"),)),
                 Job("last", (Suite("three", "tests/three.py"),)))
         self.recording("tests/source.py", "source", exit_code=4)
         with quiet():
@@ -467,31 +506,34 @@ class Running(Tree):
         calls = self.calls()
         # The source job's suites, which CI runs beside the jobs, run last.
         self.assertEqual([call["fixture"] for call in calls], ["one", "two", "three", "source"])
-        # The sharded job's suite ran whole rather than as one shard.
-        self.assertEqual(calls[1]["arguments"], ["-v"])
+        # Every suite ran whole, however CI shards it.
+        self.assertEqual([call["arguments"] for call in calls], [["-v"]] * 4)
 
-    def test_only_the_selected_suites_of_a_job_run(self):
+    def test_a_planned_job_runs_just_its_units_in_order_across_groups(self):
         for name in ("one", "two", "three"):
             self.recording(f"tests/{name}.py", name)
-        jobs = (Job("job", tuple(Suite(name, f"tests/{name}.py") for name in ("one", "two", "three"))),)
-        with quiet():
-            self.assertEqual(contracts.run(self.root, "job", jobs=jobs, verbose=False, suite_names=["three", "one"]), 0)
-        # In the manifest's order, whatever order the plan listed them in.
-        self.assertEqual([call["fixture"] for call in self.calls()], ["one", "three"])
-        for names, message in ((["one", "four"], "no suite named 'four'"), ([], "No suites of job job")):
-            with self.subTest(names=names):
-                with self.assertRaisesRegex(contracts.ContractError, message):
-                    contracts.run(self.root, "job", jobs=jobs, suite_names=names)
-        self.assertEqual(len(self.calls()), 2)
+        jobs = (Job("a", (Suite("one", "tests/one.py"), Suite("two", "tests/two.py"))),
+                Job("b", (Suite("three", "tests/three.py"),)))
+        self.assertEqual(self.run_units(jobs, [["three", "1/1"], ["one", "1/1"]], {}), 0)
+        # In the plan's order, longest first, whole.
+        self.assertEqual([(call["fixture"], call["arguments"]) for call in self.calls()], [("three", []), ("one", [])])
 
-    def test_unknown_jobs_and_mismatched_shards_are_refused(self):
+    def test_units_the_plan_could_not_have_produced_are_refused(self):
         self.recording("tests/one.py", "one")
-        jobs = (Job("job", (Suite("one", "tests/one.py"),), shards=3),)
-        for name, shard, message in (("other", None, "Unknown job"), ("job", "2/2", "does not match"),
-                                     ("job", "4/3", "does not match"), ("job", "x", "must be I/N")):
-            with self.subTest(name=name, shard=shard):
+        self.recording("tests/two.py", "two")
+        jobs = (Job("job", (Suite("one", "tests/one.py"), Suite("two", "tests/two.py"))),)
+        durations = {"one": shards(3)}
+        for units, message in (([["four", "1/1"]], "No suite is named 'four'"), ([], "at least one unit"),
+                               ([["one", "2/2"]], "does not match its 3 recorded"),
+                               ([["one", "4/3"]], "does not match"), ([["one", "0/3"]], "does not match"),
+                               ([["one", "1/1"]], "does not match"), ([["two", "1/2"]], "does not match its 1"),
+                               ([["one", "x"]], "must be I/N"),
+                               ([["one", "1/3"], ["two", "1/1"], ["one", "1/3"]], "more than once: one 1/3")):
+            with self.subTest(units=units):
                 with self.assertRaisesRegex(contracts.ContractError, message):
-                    self.run_job(jobs, name, shard)
+                    self.run_units(jobs, units, durations)
+        with self.assertRaisesRegex(contracts.ContractError, "Unknown group 'other'"):
+            self.run_job(jobs, "other")
         self.assertEqual(self.calls(), [])
 
 
@@ -501,10 +543,10 @@ class Sharding(Tree):
 
     def test_shards_partition_the_suite_including_inherited_tests_and_class_setup(self):
         self.write("tests/many.py", SHARDED_FIXTURE)
-        jobs = (Job("job", (Suite("many", "tests/many.py"),), shards=3),)
+        jobs = (Job("job", (Suite("many", "tests/many.py"),)),)
         for index in range(1, 4):
             before = len(self.ran()) if (self.root / "ran.txt").exists() else 0
-            self.assertEqual(self.run_job(jobs, "job", f"{index}/3"), 0)
+            self.assertEqual(self.run_units(jobs, [["many", f"{index}/3"]], {"many": shards(3)}), 0)
             self.assertIn(len(self.ran()) - before, (2, 3))
         ran = self.ran()
         self.assertEqual(sorted(line.split()[0] for line in ran), [
@@ -517,24 +559,24 @@ class Sharding(Tree):
     def test_a_failing_test_fails_only_its_shard(self):
         self.write("tests/many.py", SHARDED_FIXTURE.replace("def test_d(self): record(self)",
                                                             "def test_d(self): self.fail('broken')"))
-        jobs = (Job("job", (Suite("many", "tests/many.py"),), shards=2),)
-        statuses = [self.run_job(jobs, "job", f"{index}/2") for index in (1, 2)]
+        jobs = (Job("job", (Suite("many", "tests/many.py"),)),)
+        statuses = [self.run_units(jobs, [["many", f"{index}/2"]], {"many": shards(2)}) for index in (1, 2)]
         self.assertEqual(sorted(statuses), [0, 1])
 
     def test_an_empty_shard_fails_rather_than_passing_vacuously(self):
         self.write("tests/one.py", "import unittest\n\nclass One(unittest.TestCase):\n"
                                    "    def test_only(self): pass\n\nunittest.main()\n")
-        jobs = (Job("job", (Suite("one", "tests/one.py"),), shards=2),)
-        self.assertEqual(self.run_job(jobs, "job", "1/2"), 0)
-        self.assertEqual(self.run_job(jobs, "job", "2/2"), 2)
+        jobs = (Job("job", (Suite("one", "tests/one.py"),)),)
+        self.assertEqual(self.run_units(jobs, [["one", "1/2"]], {"one": shards(2)}), 0)
+        self.assertEqual(self.run_units(jobs, [["one", "2/2"]], {"one": shards(2)}), 2)
 
     def test_a_fixture_without_unittest_main_cannot_be_sharded(self):
-        jobs = (Job("job", (Suite("plain", "tests/plain.py"),), shards=2),)
+        jobs = (Job("job", (Suite("plain", "tests/plain.py"),)),)
         for source, status in (("print('no tests')\n", 2), ("raise SystemExit(0)\n", 2),
                                ("raise SystemExit(5)\n", 5)):
             with self.subTest(source=source):
                 self.write("tests/plain.py", source)
-                self.assertEqual(self.run_job(jobs, "job", "1/2"), status)
+                self.assertEqual(self.run_units(jobs, [["plain", "1/2"]], {"plain": shards(2)}), status)
 
     def test_sharded_and_whole_runs_see_the_same_file_and_import_path(self):
         self.write("tests/where.py", "import json, sys, unittest\nfrom pathlib import Path\n\n"
@@ -549,7 +591,8 @@ class Sharding(Tree):
                 suite = Suite("where", "tests/where.py", isolated=isolated)
                 self.assertEqual(self.run_job((Job("whole", (suite,)),), "whole"), 0)
                 for index in (1, 2):
-                    self.assertEqual(self.run_job((Job("split", (suite,), shards=2),), "split", f"{index}/2"), 0)
+                    self.assertEqual(self.run_units((Job("split", (suite,)),), [["where", f"{index}/2"]],
+                                                    {"where": shards(2)}), 0)
                 whole, sharded = [json.loads(line) for line in (self.root / "where.jsonl").read_text().splitlines()]
                 self.assertEqual(sharded, whole)
                 self.assertEqual(whole[0], str((self.root / "tests/where.py").resolve()))
@@ -584,7 +627,7 @@ class Selection(unittest.TestCase):
 
     def jobs(self):
         return (
-            Job("sharded", (Suite("evidence", "tests/evidence.py", sources=("scripts/evidence",)),), shards=3),
+            Job("evidence", (Suite("evidence", "tests/evidence.py", sources=("scripts/evidence",)),)),
             Job("tooling", (
                 Suite("scan", "tests/scan.py", sources=("scripts/scan",), reads=("src/**.rs", "crates/**.rs")),
                 Suite("record", "tests/record.py", sources=("src/persistence.rs",)),
@@ -596,10 +639,10 @@ class Selection(unittest.TestCase):
 
     def selected(self, changed):
         jobs, reason = contracts.select(self.jobs(), changed)
-        return {job.name: ([suite.name for suite in job.suites], job.shards) for job in jobs}, reason
+        return {job.name: [suite.name for suite in job.suites] for job in jobs}, reason
 
     def test_every_suite_runs_unless_only_rust_sources_or_markdown_changed(self):
-        everything = {"sharded": (["evidence"], 3), "tooling": (["scan", "record", "vendor", "other", "guide"], 1)}
+        everything = {"evidence": ["evidence"], "tooling": ["scan", "record", "vendor", "other", "guide"]}
         for changed, why in ((None, "no pull request change"), ([], "no path changed"),
                              (["src/lib.rs", "scripts/other"], "scripts/other is neither"),
                              (["src/lib.rs", "tests/fixtures/x.rs"], "tests/fixtures/x.rs is neither"),
@@ -611,11 +654,11 @@ class Selection(unittest.TestCase):
 
     def test_a_rust_only_change_runs_the_suites_that_test_or_read_a_changed_path(self):
         for changed, expected in (
-            (["src/lib.rs"], {"tooling": (["scan"], 1)}),
-            (["src/persistence.rs"], {"tooling": (["scan", "record"], 1)}),
-            (["crates/ui/src/app.rs", "tests/cli.rs"], {"tooling": (["scan"], 1)}),
-            (["vendor/hooks/build.rs"], {"tooling": (["vendor"], 1)}),
-            (["docs/guide.md"], {"tooling": (["guide"], 1)}),
+            (["src/lib.rs"], {"tooling": ["scan"]}),
+            (["src/persistence.rs"], {"tooling": ["scan", "record"]}),
+            (["crates/ui/src/app.rs", "tests/cli.rs"], {"tooling": ["scan"]}),
+            (["vendor/hooks/build.rs"], {"tooling": ["vendor"]}),
+            (["docs/guide.md"], {"tooling": ["guide"]}),
             (["tests/cli.rs", "vendor/other/src/lib.rs", "README.md"], {}),
         ):
             with self.subTest(changed=changed):
@@ -623,11 +666,122 @@ class Selection(unittest.TestCase):
                 self.assertEqual(selected, expected)
                 self.assertIn("only Rust sources or Markdown changed", reason)
 
-    def test_a_selected_sharded_job_keeps_every_shard_and_an_empty_selection_plans_nothing(self):
-        jobs = (Job("sharded", (Suite("evidence", "tests/evidence.py", reads=("src/**.rs",)),), shards=3),)
+    def test_a_selected_long_suite_keeps_every_shard_and_an_empty_selection_plans_nothing(self):
+        jobs = (Job("evidence", (Suite("evidence", "tests/evidence.py", reads=("src/**.rs",)),)),)
+        durations = {"evidence": shards(3)}
         selected, _ = contracts.select(jobs, ["src/lib.rs"])
-        self.assertEqual([entry["shard"] for entry in contracts.plan(selected)], ["1/3", "2/3", "3/3"])
-        self.assertEqual(contracts.plan(contracts.select(jobs, ["tests/cli.rs"])[0]), [])
+        self.assertEqual(sorted(unit[1] for entry in contracts.plan(selected, durations) for unit in entry["units"]),
+                         ["1/3", "2/3", "3/3"])
+        self.assertEqual(contracts.plan(contracts.select(jobs, ["tests/cli.rs"])[0], durations), [])
+
+
+class Packing(unittest.TestCase):
+    def setUp(self):
+        for name, value in (("JOB_SECONDS", 150), ("SHARD_SECONDS", 75)):
+            patch = unittest.mock.patch.object(contracts, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def plan(self, durations, unrecorded=()):
+        names = [*durations, *unrecorded]
+        jobs = (Job("group", tuple(Suite(name, f"tests/{name}.py") for name in names)),)
+        return contracts.plan(jobs, durations)
+
+    def test_suites_pack_longest_first_into_the_least_loaded_job(self):
+        entries = self.plan({"long": 70, "middle": 60, "short": 50, "shorter": 40, "tiny": 30, "tinier": 25,
+                             "least": 25})
+        # 300 seconds make two jobs of JOB_SECONDS, the most loaded listed first.
+        self.assertEqual(entries, [
+            {"label": "middle and 3 more", "seconds": 160,
+             "units": [["middle", "1/1"], ["short", "1/1"], ["tinier", "1/1"], ["least", "1/1"]]},
+            {"label": "long and 2 more", "seconds": 140,
+             "units": [["long", "1/1"], ["shorter", "1/1"], ["tiny", "1/1"]]},
+        ])
+
+    def test_a_long_suite_splits_into_shards_that_pack_beside_others(self):
+        entries = self.plan({"evidence": 4 * contracts.SHARD_SECONDS - 2, "doctor": 2})
+        self.assertEqual(entries, [
+            {"label": "evidence 1/4 and 2 more", "seconds": 151,
+             "units": [["evidence", "1/4"], ["evidence", "3/4"], ["doctor", "1/1"]]},
+            {"label": "evidence 2/4 and 1 more", "seconds": 149, "units": [["evidence", "2/4"], ["evidence", "4/4"]]},
+        ])
+
+    def test_recorded_shards_pack_by_their_own_durations_while_they_are_the_same_shards(self):
+        # One slow test makes the first shard the longest; it gets a job to itself.
+        entries = self.plan({"evidence": [140, 40, 40, 40], "doctor": 40})
+        self.assertEqual([(entry["seconds"], entry["units"]) for entry in entries], [
+            (160, [["evidence", "2/4"], ["evidence", "3/4"], ["evidence", "4/4"], ["doctor", "1/1"]]),
+            (140, [["evidence", "1/4"]]),
+        ])
+
+    def test_recorded_shards_stay_while_they_still_fit(self):
+        def shards(recorded):
+            return [unit[1] for entry in self.plan({"evidence": recorded}) for unit in entry["units"]]
+
+        # About SHARD_SECONDS each would be three, but the two recorded still fit a job.
+        self.assertEqual(sorted(shards([100, 100])), ["1/2", "2/2"])
+        # One no longer fits, or the total now calls for two more: they split it evenly.
+        self.assertEqual(sorted(shards([160, 40])), ["1/3", "2/3", "3/3"])
+        entries = self.plan({"evidence": [100] * 4})
+        self.assertEqual(sorted(unit[1] for entry in entries for unit in entry["units"]),
+                         [f"{index}/6" for index in range(1, 7)])
+        self.assertEqual([entry["seconds"] for entry in entries], [133, 133, 133])
+
+    def test_an_unrecorded_suite_counts_as_a_short_one(self):
+        entries = self.plan({"known": 20}, unrecorded=("new",))
+        self.assertEqual(entries, [{"label": "known and 1 more", "seconds": 20 + contracts.UNRECORDED_SECONDS,
+                                    "units": [["known", "1/1"], ["new", "1/1"]]}])
+
+    def test_a_full_run_takes_at_most_max_jobs(self):
+        entries = self.plan({f"suite {index}": contracts.SHARD_SECONDS for index in range(100)})
+        self.assertEqual(len(entries), contracts.MAX_JOBS)
+        self.assertEqual(sum(len(entry["units"]) for entry in entries), 100)
+
+
+class Durations(Tree):
+    def test_a_verbose_run_logs_the_durations_a_recording_reads_back(self):
+        self.recording("tests/one.py", "one")
+        self.write("tests/many.py", SHARDED_FIXTURE)
+        jobs = (Job("job", (Suite("one", "tests/one.py"), Suite("many", "tests/many.py"))),)
+        durations = {"many": shards(2)}
+        with quiet() as read:
+            self.assertEqual(contracts.run(self.root, jobs=jobs, verbose=True, durations=durations,
+                                           units=[["many", "2/2"], ["one", "1/1"], ["many", "1/2"]]), 0)
+            output = read()
+        self.assertIn("== many 2/2", output)
+        # As `gh run view --log` prints it, each line behind its job, step and time.
+        logged = contracts.logged_durations(f"Suites\tRun\t2026-11-29T01:04:24Z {line}" for line in output.splitlines())
+        self.assertEqual(sorted(logged), ["many", "one"])
+        self.assertIsInstance(logged["one"], int)
+        self.assertEqual(len(logged["many"]), 2)
+        self.assertTrue(all(isinstance(seconds, int) and seconds >= 1 for seconds in [logged["one"], *logged["many"]]))
+        # A compact run logs no durations.
+        with quiet() as read:
+            contracts.run(self.root, "job", jobs=jobs, verbose=False)
+            self.assertNotIn(contracts.DURATION_MARK, read())
+
+    def test_a_suite_counts_each_shard_only_when_every_shard_logged(self):
+        mark = contracts.DURATION_MARK
+
+        def line(suite, shard, seconds):
+            return mark + json.dumps({"suite": suite, "shard": shard, "seconds": seconds})
+
+        self.assertEqual(contracts.logged_durations([
+            line("whole", "1/1", 4.2), line("split", "1/2", 30.0), line("split", "2/2", 40.5),
+            line("partial", "1/3", 9.0), line("partial", "3/3", 9.0),
+            # Runs of the same shard average.
+            line("rerun", "1/1", 50.0), line("rerun", "1/1", 10.0), line("quick", "1/1", 0.1),
+            mark + "{broken", mark + '{"suite": "x"}', "unrelated line",
+        ]), {"whole": 5, "split": [30, 41], "rerun": 30, "quick": 1})
+
+    def test_recording_updates_the_logged_suites_and_keeps_the_rest_in_manifest_order(self):
+        path = self.root / "durations.json"
+        path.write_text(json.dumps({"two": 7, "one": 3, "gone": 9}))
+        jobs = (Job("job", (Suite("one", "tests/one.py"), Suite("two", "tests/two.py"), Suite("three", "tests/three.py"))),)
+        lines = [contracts.DURATION_MARK + json.dumps({"suite": name, "shard": "1/1", "seconds": seconds})
+                 for name, seconds in (("three", 11.2), ("one", 4.0), ("stranger", 3.0))]
+        self.assertEqual(contracts.record_durations(lines, jobs, path), {"three": 12, "one": 4})
+        self.assertEqual(path.read_text(), json.dumps({"one": 4, "two": 7, "three": 12}, indent=2) + "\n")
 
 
 class GitTree(unittest.TestCase):
@@ -713,7 +867,7 @@ class Changes(GitTree):
         # the suites that read src/**.rs; every one plans for a change it cannot narrow.
         result = subprocess.run([sys.executable, "-I", "-B", str(SCRIPT), "--root", str(repository), "plan",
                                  "--base", "main"], capture_output=True, text=True, check=True)
-        names = {name for entry in json.loads(result.stdout) for name in entry["suites"]}
+        names = {unit[0] for entry in json.loads(result.stdout) for unit in entry["units"]}
         self.assertIn("provider credential guard", names)
         self.assertNotIn("doctor", names)
         self.assertRegex(result.stderr, r"^Selected \d+ suites: only Rust sources or Markdown changed \(3 paths\)")

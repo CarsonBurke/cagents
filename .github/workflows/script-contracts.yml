@@ -122,12 +122,12 @@ jobs:
 
       - uses: ./.github/actions/script-contracts-setup
 
+      # The plan packs suites, or shards of a long one, into jobs of a few
+      # minutes by their recorded durations.
       - name: Run ${{ matrix.label }}
         env:
-          JOB: ${{ matrix.job }}
-          SHARD: ${{ matrix.shard }}
-          SUITES: ${{ toJSON(matrix.suites) }}
-        run: python3 -I -B scripts/script-contracts run --suites "$SUITES" "$JOB" "$SHARD"
+          UNITS: ${{ toJSON(matrix.units) }}
+        run: python3 -I -B scripts/script-contracts run --units "$UNITS"
 
       - name: Verify the source remains unchanged
         run: |

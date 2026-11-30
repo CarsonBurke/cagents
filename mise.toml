@@ -203,15 +203,15 @@ description = "Build one lane's library tests once and run the named ones (see s
 run = "scripts/test-lib"
 
 [tasks."test:scripts"]
-description = "Verify and run the script contract suites CI runs (optionally one JOB [SHARD])"
+description = "Verify and run the script contract suites CI runs (optionally one GROUP, or a CI job's --units)"
 usage = '''
 flag "--verbose" help="Print every test and each tested file's digest, as CI's log does"
-arg "[job]" help="One job, such as tooling; default: every job unsharded, then the source job's suites"
-arg "[shard]" help="I/N shard of a sharded job"
+flag "--units <units>" help="A CI job's JSON list of [SUITE, \"I/N\"] units, as its log shows"
+arg "[group]" help="One group of suites, such as tooling; default: every group, then the source job's suites"
 '''
 run = [
   "/usr/bin/python3 -I -B scripts/script-contracts verify",
-  '/usr/bin/python3 -I -B scripts/script-contracts run ${usage_verbose:+--verbose} ${usage_job:+"$usage_job"} ${usage_shard:+"$usage_shard"}',
+  '/usr/bin/python3 -I -B scripts/script-contracts run ${usage_verbose:+--verbose} ${usage_units:+--units "$usage_units"} ${usage_group:+"$usage_group"}',
 ]
 
 # Formatting -----------------------------------------------------------------
