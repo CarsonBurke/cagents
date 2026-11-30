@@ -482,12 +482,12 @@ mod older_clients;
 pub use older_clients::{
     ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
     CHOICES_ONLY, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS, NOT_RESUMED_NOTICES,
-    PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PROJECT_ORDER, QUEUE_HOLDS, RESUMED_PANE_MOVES,
-    SEND_QUEUED_NOW, SIDE_QUESTIONS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
-    WithoutTrailing, before_acp_reasoning_observations, before_browser_agents, before_choices_only,
-    before_history_extents, before_project_order, before_queue_holds, before_resumed_pane_moves,
-    before_send_queued_now, before_side_questions, decoding_before, decoding_from, encoding_before,
-    encoding_for,
+    PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PROJECT_ORDER, QUEUE_HOLDS,
+    RESUMED_PANE_MOVES, SEND_QUEUED_NOW, SIDE_QUESTIONS, USAGE_COMPACT_LIMIT, WAIT_KINDS,
+    WAITING_TOOL_STATUS, WithoutTrailing, before_acp_reasoning_observations, before_browser_agents,
+    before_choices_only, before_history_extents, before_project_order, before_queue_holds,
+    before_resumed_pane_moves, before_send_queued_now, before_side_questions, decoding_before,
+    decoding_from, encoding_before, encoding_for,
 };
 pub use older_clients::{OlderClient, is_cli_peer, older_client};
 
