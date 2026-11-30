@@ -3712,14 +3712,15 @@ class Trim(unittest.TestCase):
         abandoned = written(profile / "deps/rmetaAb12Cd/full.rmeta", 4).parent
         os.utime(abandoned, (time.time() - 4 * 86400,) * 2)
         recent = written(profile / "deps/rmetaZz98Yx/full.rmeta", 0).parent
+        # An old directory a rustc writes in now.
+        writing = written(profile / "deps/rmetaQq55Rr/full.rmeta", 0).parent
+        os.utime(writing, (time.time() - 4 * 86400,) * 2)
         moved = self.agent["sweep_dependencies"](str(self.slot), time.time() - 3 * 86400)
         self.assertGreater(moved, 0)
-        self.assertEqual([path.exists() for path in (stale, library, abandoned, recent)],
-                         [False, False, False, True])
+        self.assertEqual([path.exists() for path in (stale, library, abandoned, recent, writing)],
+                         [False, False, False, True, True])
 
-    def test_a_workspace_members_unit_goes_after_a_day_and_a_half_unread(self):
-        if os.statvfs(self.slot).f_flag & os.ST_NOATIME:
-            self.skipTest("this file system keeps no access times")
+    def test_a_workspace_members_unit_goes_after_two_days_unread(self):
         profile = self.slot / "src/target/debug"
         def written(path, days, text="output"):
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -3728,23 +3729,28 @@ class Trim(unittest.TestCase):
             os.utime(path, (then, then))
             return path
         def unit(crate, unit_hash, source, *, looked):
-            """A legacy unit whose dependency list names `source` first."""
+            """A legacy unit whose dependency list names `source` first, or
+            that has none."""
             written(profile / f".fingerprint/{crate}-{unit_hash}/lib-{crate}", looked)
-            listed = written(profile / f"deps/{crate}-{unit_hash}.d", looked,
-                             f"{profile}/deps/lib{crate}-{unit_hash}.rlib: {source} other.rs\n")
+            listed = source and written(profile / f"deps/{crate}-{unit_hash}.d", looked,
+                                        f"{profile}/deps/lib{crate}-{unit_hash}.rlib: {source} other.rs\n")
             written(profile / f"deps/lib{crate}-{unit_hash}.rlib", looked)
             return profile / f".fingerprint/{crate}-{unit_hash}", listed
-        member = unit("member", "1a", "crates/member/src/lib.rs", looked=2)
-        recent = unit("recent", "2b", "src/lib.rs", looked=1)
-        dependency = unit("dependency", "3c", "/registry/dependency/src/lib.rs", looked=2)
-        vendored = unit("vendored", "4d", "vendor/vendored/src/lib.rs", looked=2)
+        idle = self.agent["WORKSPACE_IDLE"] / 86400
+        member = unit("member", "1a", "crates/member/src/lib.rs", looked=idle + 0.5)
+        recent = unit("recent", "2b", "src/lib.rs", looked=idle - 0.5)
+        dependency = unit("dependency", "3c", "/registry/dependency/src/lib.rs", looked=idle + 0.5)
+        vendored = unit("vendored", "4d", "vendor/vendored/src/lib.rs", looked=idle + 0.5)
+        unlisted = unit("unlisted", "5e", None, looked=idle + 0.5)
         read = os.stat(dependency[1]).st_atime
         now = time.time()
-        moved = self.agent["sweep_dependencies"](str(self.slot), now - 3 * 86400, now - 1.5 * 86400)
+        moved = self.agent["sweep_dependencies"](str(self.slot), now - 3 * 86400,
+                                                 now - self.agent["WORKSPACE_IDLE"])
         self.assertGreater(moved, 0)
-        self.assertEqual([fingerprint.exists() for fingerprint, _ in (member, recent, dependency, vendored)],
-                         [False, True, True, True])
-        # Telling which a unit is leaves it as unread as it was.
+        self.assertEqual([fingerprint.exists() for fingerprint, _ in (member, recent, dependency, vendored, unlisted)],
+                         [False, True, True, True, True])
+        # Telling which a unit is leaves it as unread as it was, where the
+        # file system would mark a read.
         self.assertEqual(os.stat(dependency[1]).st_atime, read)
 
     def test_from_cargo_1_100_a_stale_unit_directory_goes_whole(self):

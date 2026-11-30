@@ -1036,9 +1036,10 @@ DEPENDENCY_IDLE = 3 * 86400
 # A workspace member's unit goes sooner: its sources change all the time, so
 # a build that needs it again mostly compiles it again anyway, from the
 # incremental session that stays, and every slot held tens of GiB of them.
-# Under relatime a read updates an access time a day old at most, so a unit
-# that goes after this has gone unread for at least 12 hours.
-WORKSPACE_IDLE = 36 * 3600
+# Under relatime a read updates only an access time a day old, so one can lag
+# a day behind the last read: a unit that goes after this has gone unread
+# for at least a day, and a lane that builds daily keeps it.
+WORKSPACE_IDLE = 48 * 3600
 # How often a slot's compiled dependencies are looked through for those, unless
 # the disk is below twice the floor.
 DEPENDENCY_SWEEPS = 6 * 3600
