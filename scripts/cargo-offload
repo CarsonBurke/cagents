@@ -975,7 +975,7 @@ def temporary_directory(slot, *, tests=False, create=True):
                 return path
             raise
         if (not stat.S_ISDIR(status.st_mode) or status.st_uid != os.getuid()
-                or status.st_mode & 0o077):
+                or stat.S_IMODE(status.st_mode) != 0o700):
             raise ValueError(f"{private} must be a private directory owned by this user")
     except (KeyError, OSError, ValueError) as error:
         if tests:
@@ -3408,7 +3408,7 @@ class Offload:
         """What kind of command leases the slot, by which the build host
         judges how long one like it holds a slot: Cargo's subcommand, its
         lane's memory shares, and whether it runs tests there."""
-        runs = self.tests_there() and not self.plan.no_run
+        runs = self.tests_there()
         return f"{self.plan.subcommand}:{self.shares}{':run' if runs else ''}"
 
     def try_lease(self, base, top, deadline):

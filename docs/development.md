@@ -1514,10 +1514,11 @@ for the Unix sockets tests bind under it and emptied before the next command
 there. A HOST test lane leaves about 12 MB. The runtime directory meets the
 ancestry, home and socket constraints in the HOST recipe below. It exists
 while the host has a login session for the user, which the connection itself
-provides. Without one, temporary files fall back to the slot. If a Git marker
-encloses the selected temporary directory, `test` stops with status 78 and
-names the marker. Other commands still run there. Cargo shares its locked
-registry and Git caches and the toolchain with other builds on the host.
+provides. Without a safe runtime root, the gate refuses to run tests with
+status 78. It names a Git marker when one encloses the selected path.
+Compile-only commands can use scratch storage in the slot itself. Cargo
+shares its locked registry and Git caches and the toolchain with other builds
+on the host.
 
 ### Compilation jobs and shared build directories
 

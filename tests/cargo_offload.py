@@ -964,8 +964,9 @@ class StandInHost(unittest.TestCase):
     """A tiny crate built through the gate on a stand-in build host."""
 
     def setUp(self):
-        # Preserve room for nested fixture sockets in the stand-in slot.
-        scratch = FixtureDirectory(prefix="")
+        # The stand-in build host selects its own short scratch root,
+        # independently of the caller's TMPDIR, as a remote host does.
+        scratch = FixtureDirectory(prefix="", dir="/var/tmp")
         self.addCleanup(scratch.close)
         self.host_temporary_root = Path(scratch.name).resolve()
         self.scope = FixtureDirectory(prefix="cagents-offload-")
