@@ -2090,6 +2090,7 @@ fn heading_mark(kind: Option<FailureKind>, holds: bool, blocked_start: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::chat_ui::tests::{live_runtime, publish_runtime};
 
     /// A usage limit's notice carries the limit's own mark, as the status
     /// line, sidebar and inspector do, in their tone only while it holds;
@@ -2266,44 +2267,8 @@ mod tests {
         item
     }
 
-    fn live_fixture(provider: Provider, items: Vec<chat::Item>) -> (Runtime, Arc<ClientHandle>) {
-        let session = fresh_chat_session(
-            provider,
-            TerminalId::new(),
-            "/project".into(),
-            &Account::system(provider),
-            false,
-        )
-        .unwrap();
-        let snapshot = Snapshot {
-            ready: true,
-            items: items.into_iter().map(Arc::new).collect(),
-            ..Snapshot::default()
-        };
-        let handle = Arc::new(ClientHandle::fixture(session.clone(), snapshot));
-        let runtime = Runtime::new(
-            Target {
-                card: CardId::new(),
-                generation: 1,
-            },
-            session,
-            Connection::Live(handle.clone()),
-            true,
-            crate::settings::EditorSyntaxTheme::default(),
-        );
-        (runtime, handle)
-    }
-
-    fn publish(runtime: &mut Runtime, handle: &ClientHandle, edit: impl FnOnce(&mut Snapshot)) {
-        let mut next = (*handle.snapshot()).clone();
-        next.generation += 1;
-        edit(&mut next);
-        handle.publish_snapshot_for_test(next);
-        runtime.refresh();
-    }
-
     fn publish_error(runtime: &mut Runtime, handle: &ClientHandle, error: &str) {
-        publish(runtime, handle, |next| next.error = Some(error.into()));
+        publish_runtime(runtime, handle, |next| next.error = Some(error.into()));
     }
 
     /// Whether the incident's notice is part of the visible transcript.
@@ -2320,7 +2285,7 @@ mod tests {
     #[test]
     fn reset_evidence_rejects_a_new_rejection_without_any_usage_update() {
         let raw = "You've hit your Fable limit · resets 9pm (UTC)";
-        let (mut runtime, handle) = live_fixture(
+        let (mut runtime, handle) = live_runtime(
             Provider::Claude,
             vec![
                 text("prompt-1", chat::Role::User, "Fixture question"),
@@ -2340,7 +2305,7 @@ mod tests {
             "fixture must classify a real limit incident"
         );
         assert!(original.contains(&runtime.reset_limit_incidents()));
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.items
                 .push(Arc::new(text("prompt-2", chat::Role::User, "Continue")));
             next.items
@@ -2361,7 +2326,7 @@ mod tests {
     #[test]
     fn one_limit_response_streams_once_but_a_new_request_in_the_same_prompt_is_observed() {
         let raw = "You've hit your Fable limit · resets 9pm (UTC)";
-        let (mut runtime, handle) = live_fixture(
+        let (mut runtime, handle) = live_runtime(
             Provider::Claude,
             vec![
                 text("prompt", chat::Role::User, "Fixture question"),
@@ -2370,7 +2335,7 @@ mod tests {
         );
         runtime.refresh_failure_ui();
         let first = runtime.failure_ui.limit_occurrence;
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.items.push(Arc::new(provider_error(
                 Provider::Claude,
                 "response-a:1",
@@ -2381,7 +2346,7 @@ mod tests {
             runtime.failure_ui.limit_occurrence, first,
             "streamed fragments share one request"
         );
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.items.push(Arc::new(provider_error(
                 Provider::Claude,
                 "response-b:0",
@@ -2429,7 +2394,7 @@ mod tests {
             }
         }
 
-        let (mut runtime, _handle) = live_fixture(Provider::Claude, Vec::new());
+        let (mut runtime, _handle) = live_runtime(Provider::Claude, Vec::new());
         let incident = Incident {
             key: "fixture-failure".into(),
             summary: "The command failed".into(),
@@ -2514,7 +2479,7 @@ mod tests {
                 "Inspect these images",
             )];
             items.extend((1..=8).map(|index| image(&part(provider, message, index))));
-            let (mut runtime, handle) = live_fixture(provider, items);
+            let (mut runtime, handle) = live_runtime(provider, items);
             publish_error(&mut runtime, &handle, raw);
 
             // The retained note (first part) and the current error (scoped by
@@ -2562,7 +2527,7 @@ mod tests {
     #[test]
     fn a_notice_mid_exchange_stays_where_it_happened() {
         let provider = Provider::Claude;
-        let (mut runtime, handle) = live_fixture(
+        let (mut runtime, handle) = live_runtime(
             provider,
             vec![
                 text("ask:0", chat::Role::User, "Build it"),
@@ -2574,7 +2539,7 @@ mod tests {
             chat::failure::COMMAND_OUT_OF_MEMORY
         );
         publish_error(&mut runtime, &handle, &report);
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.items.push(Arc::new(tool("second-tool")));
             next.items.push(Arc::new(text(
                 "answer",
@@ -2604,7 +2569,7 @@ mod tests {
     #[test]
     fn selection_reads_a_notice_where_it_is_drawn() {
         let provider = Provider::Claude;
-        let (mut runtime, handle) = live_fixture(
+        let (mut runtime, handle) = live_runtime(
             provider,
             vec![
                 text("ask:0", chat::Role::User, "Build it"),
@@ -2628,7 +2593,7 @@ mod tests {
         );
         // Selection reads what is prepared to be drawn.
         runtime.show(true);
-        publish(&mut runtime, &handle, |next| next.generation += 1);
+        publish_runtime(&mut runtime, &handle, |next| next.generation += 1);
         crate::app::chat_ui::preparation::drain_fixture(&mut runtime);
         let key = runtime.failure_ui.incidents[0].key.clone();
         runtime.failure_ui.expanded.edit().insert(key.clone());
@@ -2661,7 +2626,7 @@ mod tests {
     #[test]
     fn a_local_error_stays_where_it_was_reported() {
         let provider = Provider::Claude;
-        let (mut runtime, handle) = live_fixture(
+        let (mut runtime, handle) = live_runtime(
             provider,
             vec![
                 text("ask:0", chat::Role::User, "First"),
@@ -2672,7 +2637,7 @@ mod tests {
         runtime.error = Some(error.into());
         runtime.refresh_failure_ui();
         let first = runtime.turns[0].key.clone();
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.items
                 .push(Arc::new(text("ask-2:0", chat::Role::User, "Again")));
             next.items.push(Arc::new(text(
@@ -2696,7 +2661,7 @@ mod tests {
     fn notice_stays_below_a_reply_that_spans_several_groups() {
         let provider = Provider::Claude;
         let message = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
-        let (mut runtime, handle) = live_fixture(
+        let (mut runtime, handle) = live_runtime(
             provider,
             vec![
                 text(&part(provider, message, 0), chat::Role::User, "Inspect"),
@@ -2718,7 +2683,7 @@ mod tests {
         );
 
         // A later exchange does not pull the retained notice into itself.
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.error = None;
             next.items
                 .push(Arc::new(text("next-message:0", chat::Role::User, "Next")));
@@ -2733,7 +2698,7 @@ mod tests {
     fn notice_follows_work_that_a_delivery_started_after_the_prompt() {
         let provider = Provider::Claude;
         let message = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
-        let (mut runtime, handle) = live_fixture(
+        let (mut runtime, handle) = live_runtime(
             provider,
             vec![
                 text(&part(provider, message, 0), chat::Role::User, "Inspect"),
@@ -2769,7 +2734,7 @@ mod tests {
 
         // The same failure recurring after more delivered work stays one
         // notice and moves below that work.
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.error = None;
             next.items.extend([
                 Arc::new(delivery("finished-again", "Background command completed")),
@@ -2785,7 +2750,7 @@ mod tests {
         );
 
         // The reader's next prompt does not take the notice with it.
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.error = None;
             next.items
                 .push(Arc::new(text("next-message:0", chat::Role::User, "Next")));
@@ -2821,13 +2786,13 @@ mod tests {
         let provider = Provider::Claude;
         let message = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
         let raw = "Opaque provider failure";
-        let (mut runtime, handle) = live_fixture(provider, delivered_work(provider, message));
+        let (mut runtime, handle) = live_runtime(provider, delivered_work(provider, message));
         publish_error(&mut runtime, &handle, raw);
         let key = runtime.failure_ui.incidents[0].key.clone();
         runtime.failure_ui.expanded.edit().insert(key.clone());
 
         // The latest page now starts at the delivery, the error still live.
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.has_earlier = true;
             page.items.drain(..2);
         });
@@ -2855,10 +2820,10 @@ mod tests {
             text("older-reply", chat::Role::Assistant, "Done."),
         ];
         items.extend(delivered_work(provider, latest));
-        let (mut runtime, handle) = live_fixture(provider, items.clone());
+        let (mut runtime, handle) = live_runtime(provider, items.clone());
 
         // The reader pages back to the older exchange; the failure arrives.
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.has_later = true;
             page.items.truncate(2);
             page.error = Some(raw.into());
@@ -2875,7 +2840,7 @@ mod tests {
 
         // Back on the latest page, it belongs to the latest prompt and is
         // drawn after the latest work.
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.has_later = false;
             page.items = items.into_iter().map(Arc::new).collect();
         });
@@ -2899,9 +2864,9 @@ mod tests {
         let first =
             "You've hit your limit · resets 1:30pm (America/Los_Angeles)\nrequest-id: first";
         let second = "API Error: rate_limit_error; resets at 1:30pm (America/Los_Angeles)\nrequest-id: second";
-        let (mut runtime, handle) = live_fixture(provider, delivered_work(provider, message));
+        let (mut runtime, handle) = live_runtime(provider, delivered_work(provider, message));
         publish_error(&mut runtime, &handle, first);
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.error = None;
             next.items.extend([
                 Arc::new(delivery("finished-again", "Background command completed")),
@@ -2917,7 +2882,7 @@ mod tests {
         );
 
         // The first wording recurring after still more work moves there too.
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.error = None;
             next.items.extend([
                 Arc::new(delivery("finished-third", "Background command completed")),
@@ -2940,14 +2905,14 @@ mod tests {
         let first = part(provider, message, 0);
         let last = part(provider, message, 8);
         let raw = "Opaque provider failure\nexact original details";
-        let (mut runtime, handle) = live_fixture(
+        let (mut runtime, handle) = live_runtime(
             provider,
             vec![text(&first, chat::Role::User, "Prompt"), image(&last)],
         );
         publish_error(&mut runtime, &handle, raw);
         let key = runtime.failure_ui.incidents[0].key.clone();
 
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.has_earlier = true;
             page.items.retain(|item| item.id == last);
         });
@@ -2961,7 +2926,7 @@ mod tests {
         assert!(notice_visible(&mut runtime, &key));
 
         // An unrelated prompt must not adopt the notice of an absent message.
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.error = None;
             next.items = vec![Arc::new(text(
                 "another-message:0",
@@ -2979,7 +2944,7 @@ mod tests {
         let raw = "Opaque provider failure\nidentical complete details";
         let a = "33333333-3333-4333-8333-333333333333";
         let b = "44444444-4444-4444-8444-444444444444";
-        let (mut runtime, handle) = live_fixture(
+        let (mut runtime, handle) = live_runtime(
             provider,
             vec![
                 text(&part(provider, a, 0), chat::Role::User, "First"),
@@ -2995,7 +2960,7 @@ mod tests {
 
         // Child failures reporting the same body after the multipart prompt
         // stay scoped to each child rather than merging into the parent.
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             for id in ["child-a", "child-b"] {
                 let mut call = text(id, chat::Role::Assistant, "");
                 call.content = ItemContent::Tool {
@@ -3061,8 +3026,8 @@ mod tests {
             background: true,
             items: items.into_iter().map(Arc::new).collect(),
         };
-        let (mut runtime, handle) = live_fixture(provider, Vec::new());
-        publish(&mut runtime, &handle, |next| {
+        let (mut runtime, handle) = live_runtime(provider, Vec::new());
+        publish_runtime(&mut runtime, &handle, |next| {
             next.subagents = vec![child(vec![
                 text("work", chat::Role::Assistant, "Original child work"),
                 provider_error(provider, "codex-notice:limit", raw),
@@ -3094,7 +3059,7 @@ mod tests {
 
         // Later work means the status may describe something else, so the
         // bare status keeps its own notice rather than borrowing that cause.
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.subagents = vec![child(vec![
                 provider_error(provider, "codex-notice:limit", raw),
                 text("later", chat::Role::Assistant, "Later child work"),
@@ -3125,7 +3090,7 @@ mod tests {
                     .into(),
                 status: chat::ToolStatus::Failed,
             };
-            let (mut runtime, handle) = live_fixture(
+            let (mut runtime, handle) = live_runtime(
                 provider,
                 vec![
                     text(&part(provider, message, 0), chat::Role::User, "Review it"),
@@ -3143,7 +3108,7 @@ mod tests {
                 unreachable!()
             };
             let detail = output.clone();
-            publish(&mut runtime, &handle, |next| {
+            publish_runtime(&mut runtime, &handle, |next| {
                 next.subagents = vec![chat::Subagent {
                     id: "agent-refused".into(),
                     kind: String::new(),
@@ -3254,7 +3219,7 @@ mod tests {
                 }
             };
 
-            let (mut runtime, handle) = live_fixture(
+            let (mut runtime, handle) = live_runtime(
                 provider,
                 vec![
                     text(&part(provider, message, 0), chat::Role::User, "Find it"),
@@ -3268,7 +3233,7 @@ mod tests {
             assert!(runtime.failure_ui.incidents.is_empty());
 
             // The subagent's own error arrives while its call is still running.
-            publish(&mut runtime, &handle, |next| {
+            publish_runtime(&mut runtime, &handle, |next| {
                 next.subagents = vec![child(
                     chat::ToolStatus::Running,
                     "",
@@ -3279,7 +3244,7 @@ mod tests {
 
             // A foreground call fails with Claude's wrapper around the same
             // limit; a background subagent's failure reaches only its record.
-            publish(&mut runtime, &handle, |next| {
+            publish_runtime(&mut runtime, &handle, |next| {
                 if !background {
                     next.items[1] = Arc::new(call(chat::ToolStatus::Failed));
                 }
@@ -3292,7 +3257,7 @@ mod tests {
             assert_notices(&mut runtime, "failed subagent", !background, true);
 
             // The parent then replies with the bare limit and the turn fails.
-            publish(&mut runtime, &handle, |next| {
+            publish_runtime(&mut runtime, &handle, |next| {
                 next.items
                     .push(Arc::new(provider_error(provider, "parent-limit:0", limit)));
             });
@@ -3303,7 +3268,7 @@ mod tests {
             // A status reporting the limit after later child work is a new report,
             // not the earlier error, so it does not join that error's notice.
             if background {
-                publish(&mut runtime, &handle, |next| {
+                publish_runtime(&mut runtime, &handle, |next| {
                     next.subagents = vec![child(
                         chat::ToolStatus::Failed,
                         &terminated,
@@ -3326,7 +3291,7 @@ mod tests {
 
             // Reopening the parent's history keeps its single notice.
             let snapshot = handle.snapshot();
-            let (mut restored, _) = live_fixture(
+            let (mut restored, _) = live_runtime(
                 provider,
                 snapshot.items.iter().map(|item| (**item).clone()).collect(),
             );
@@ -3338,7 +3303,7 @@ mod tests {
     fn opaque_item_id_does_not_alias_a_message_with_the_same_spelling() {
         let provider = Provider::Claude;
         let raw = "Opaque provider failure";
-        let (runtime, _) = live_fixture(
+        let (runtime, _) = live_runtime(
             provider,
             vec![
                 text("m", chat::Role::User, "Legacy opaque item"),
@@ -3358,8 +3323,8 @@ mod tests {
         let c = "99999999-9999-4999-8999-999999999999";
         for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
             // One publication carries both adjacent prompts and the failure.
-            let (mut runtime, handle) = live_fixture(provider, vec![]);
-            publish(&mut runtime, &handle, |next| {
+            let (mut runtime, handle) = live_runtime(provider, vec![]);
+            publish_runtime(&mut runtime, &handle, |next| {
                 next.items = vec![
                     Arc::new(text(&part(provider, a, 0), chat::Role::User, "First")),
                     Arc::new(image(&part(provider, a, 1))),
@@ -3383,7 +3348,7 @@ mod tests {
             );
 
             // A later message reporting the same diagnostic is a new incident.
-            publish(&mut runtime, &handle, |next| {
+            publish_runtime(&mut runtime, &handle, |next| {
                 next.error = None;
                 next.items.push(Arc::new(text(
                     &part(provider, c, 0),
@@ -3402,7 +3367,7 @@ mod tests {
     fn opaque_note_follows_its_visible_item_and_never_borrows_another() {
         let raw = "Opaque provider failure\ncomplete original diagnostic";
         for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
-            let (mut runtime, handle) = live_fixture(
+            let (mut runtime, handle) = live_runtime(
                 provider,
                 vec![
                     text("legacy-first", chat::Role::User, "First"),
@@ -3423,7 +3388,7 @@ mod tests {
             let key = runtime.failure_ui.incidents[0].key.clone();
             assert!(notice_visible(&mut runtime, &key));
 
-            publish(&mut runtime, &handle, |next| next.error = None);
+            publish_runtime(&mut runtime, &handle, |next| next.error = None);
             assert!(
                 notice_visible(&mut runtime, &key),
                 "clearing the error keeps the retained note"
@@ -3431,7 +3396,7 @@ mod tests {
 
             // Without its group or item there is no proof of where the
             // note belongs.
-            publish(&mut runtime, &handle, |next| {
+            publish_runtime(&mut runtime, &handle, |next| {
                 next.items = vec![Arc::new(text("legacy-third", chat::Role::User, "Third"))];
             });
             assert!(!notice_visible(&mut runtime, &key), "{provider:?}");
@@ -3444,7 +3409,7 @@ mod tests {
         let a = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
         let b = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
         let raw = "Authentication required. Please sign in again.";
-        let (mut runtime, handle) = live_fixture(
+        let (mut runtime, handle) = live_runtime(
             provider,
             vec![
                 text(&part(provider, a, 0), chat::Role::User, "First"),
@@ -3455,7 +3420,7 @@ mod tests {
         let first_note = runtime.failures[0].clone();
 
         // A changed error in B's later group must not replace A's retained warning.
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.items.push(Arc::new(text(
                 &part(provider, b, 0),
                 chat::Role::User,
@@ -3478,7 +3443,7 @@ mod tests {
         assert!(active(&runtime, 1));
 
         // Paging B's first part away keeps B's scope for dedup and recovery.
-        publish(&mut runtime, &handle, |page| {
+        publish_runtime(&mut runtime, &handle, |page| {
             page.has_earlier = true;
             page.items.retain(|item| item.id == part(provider, b, 1));
         });
@@ -3486,7 +3451,7 @@ mod tests {
         runtime.note(runtime.failures[1].text.clone());
         assert_eq!(runtime.failures.len(), 2);
 
-        publish(&mut runtime, &handle, |next| {
+        publish_runtime(&mut runtime, &handle, |next| {
             next.error = None;
             next.busy = false;
         });
