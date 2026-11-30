@@ -1,0 +1,340 @@
+//! CEF's handler objects: the application, and one client per pane.
+
+use std::sync::{Arc, Mutex};
+
+use cagents_browser::protocol::{Event, PaneId, Request};
+use cef::*;
+
+use crate::host;
+
+/// Switches for every Chromium process.
+const SWITCHES: &[(&str, Option<&str>)] = &[
+    ("ozone-platform", Some("wayland")),
+    // CEF's windowless views take their scale from the host's screen info.
+    // Chromium's own fractional-scale support would also apply the
+    // compositor's scale and paint at the wrong size.
+    ("disable-features", Some("WaylandFractionalScaleV1")),
+    // Shared-texture frames come from the GPU process as DMA-BUFs only
+    // through ANGLE's Vulkan backend.
+    (
+        "enable-features",
+        Some("Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"),
+    ),
+    // Until the keyring probe arrives (issue #5557, phase 4): Chromium's own
+    // detection can open a keyring password dialog that blocks cookies.
+    ("password-store", Some("basic")),
+];
+
+#[derive(Clone)]
+struct Application;
+
+wrap_app! {
+    struct AppBuilder {
+        application: Application,
+    }
+
+    impl App {
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefStringUtf16>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            let Some(command_line) = command_line else { return };
+            for (name, value) in SWITCHES {
+                let name = CefString::from(*name);
+                match value {
+                    Some(value) => command_line.append_switch_with_value(Some(&name), Some(&CefString::from(*value))),
+                    None => command_line.append_switch(Some(&name)),
+                }
+            }
+        }
+    }
+}
+
+pub fn app() -> App {
+    AppBuilder::new(Application)
+}
+
+#[derive(Clone)]
+struct HostTask {
+    request: Option<Request>,
+    quit: bool,
+}
+
+wrap_task! {
+    struct TaskBuilder {
+        task: HostTask,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if self.task.quit {
+                quit_message_loop();
+            } else {
+                host::handle(self.task.request.clone());
+            }
+        }
+    }
+}
+
+/// A request for the message loop, or `None` for the UI closing its end.
+pub fn task(request: Option<Request>) -> Task {
+    TaskBuilder::new(HostTask {
+        request,
+        quit: false,
+    })
+}
+
+/// Stops the message loop, closed browsers or not.
+pub fn quit_task() -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: true,
+    })
+}
+
+/// Which pane a handler serves.
+#[derive(Clone, Copy)]
+struct Pane(PaneId);
+
+fn text(value: Option<&CefString>) -> Option<String> {
+    value.map(ToString::to_string)
+}
+
+wrap_render_handler! {
+    struct RenderBuilder {
+        pane: Pane,
+    }
+
+    impl RenderHandler {
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            if let Some(rect) = rect {
+                let (width, height, _) = host::view_size(self.pane.0);
+                *rect = Rect { x: 0, y: 0, width, height };
+            }
+        }
+
+        fn screen_info(&self, _browser: Option<&mut Browser>, screen_info: Option<&mut ScreenInfo>) -> ::std::os::raw::c_int {
+            let Some(screen_info) = screen_info else { return 0 };
+            let (width, height, scale) = host::view_size(self.pane.0);
+            screen_info.device_scale_factor = scale;
+            screen_info.rect = Rect { x: 0, y: 0, width, height };
+            screen_info.available_rect = screen_info.rect.clone();
+            1
+        }
+
+        fn on_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            _type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            _buffer: *const u8,
+            _width: ::std::os::raw::c_int,
+            _height: ::std::os::raw::c_int,
+        ) {
+            // Software frames mean the GPU path is off; phase 4 of #5557 adds a
+            // fallback for them. Until then the pane shows nothing.
+        }
+
+        fn on_accelerated_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            dirty_rects: Option<&[Rect]>,
+            info: Option<&AcceleratedPaintInfo>,
+        ) {
+            // Popup widgets, such as a select's list, arrive with input.
+            if type_ != PaintElementType::VIEW {
+                return;
+            }
+            if let Some(info) = info {
+                host::painted(self.pane.0, dirty_rects.unwrap_or(&[]), info);
+            }
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct LifeSpanBuilder {
+        pane: Pane,
+    }
+
+    impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            _user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            let url = text(target_url).filter(|url| !url.is_empty());
+            host::send(Event::Popup { pane: self.pane.0, url }, Vec::new());
+            // The UI decides where a new window opens.
+            1
+        }
+
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                host::created(self.pane.0, browser.clone());
+            }
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            host::closed(self.pane.0);
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct LoadBuilder {
+        pane: Pane,
+    }
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            browser: Option<&mut Browser>,
+            is_loading: ::std::os::raw::c_int,
+            _can_go_back: ::std::os::raw::c_int,
+            _can_go_forward: ::std::os::raw::c_int,
+        ) {
+            let pane = self.pane.0;
+            host::send(Event::Loading { pane, loading: is_loading == 1 }, Vec::new());
+            if let Some(browser) = browser.and_then(|browser| browser.host()) {
+                send_history(pane, &browser);
+            }
+        }
+    }
+}
+
+wrap_display_handler! {
+    struct DisplayBuilder {
+        pane: Pane,
+    }
+
+    impl DisplayHandler {
+        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
+            if frame.is_some_and(|frame| frame.is_main() == 1)
+                && let Some(url) = text(url)
+            {
+                host::send(Event::Address { pane: self.pane.0, url }, Vec::new());
+            }
+        }
+
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            let title = text(title).filter(|title| !title.is_empty());
+            host::send(Event::Title { pane: self.pane.0, title }, Vec::new());
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct RequestBuilder {
+        pane: Pane,
+    }
+
+    impl RequestHandler {
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            status: TerminationStatus,
+            error_code: ::std::os::raw::c_int,
+            error_string: Option<&CefString>,
+        ) {
+            let detail = text(error_string).unwrap_or_default();
+            let reason = format!("the page's process ended ({:?}, code {error_code}) {detail}", status.as_ref());
+            host::send(Event::Terminated { pane: self.pane.0, reason: reason.trim_end().to_owned() }, Vec::new());
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Entries(Arc<Mutex<(Vec<String>, usize)>>);
+
+wrap_navigation_entry_visitor! {
+    struct EntriesBuilder {
+        entries: Entries,
+    }
+
+    impl NavigationEntryVisitor {
+        fn visit(
+            &self,
+            entry: Option<&mut NavigationEntry>,
+            current: ::std::os::raw::c_int,
+            index: ::std::os::raw::c_int,
+            _total: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let mut entries = self.entries.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = entry {
+                entries.0.push(CefString::from(&entry.url()).to_string());
+                if current == 1 {
+                    entries.1 = index.max(0) as usize;
+                }
+            }
+            1
+        }
+    }
+}
+
+/// Sends the pane's session history. CEF visits the entries before
+/// `navigation_entries` returns.
+fn send_history(pane: PaneId, browser: &BrowserHost) {
+    let entries = Entries::default();
+    let mut visitor = EntriesBuilder::new(entries.clone());
+    browser.navigation_entries(Some(&mut visitor), 0);
+    let (entries, current) = std::mem::take(
+        &mut *entries
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    if !entries.is_empty() {
+        let current = current.min(entries.len() - 1);
+        host::send(
+            Event::History {
+                pane,
+                entries,
+                current,
+            },
+            Vec::new(),
+        );
+    }
+}
+
+wrap_client! {
+    struct ClientBuilder {
+        render: RenderHandler,
+        life_span: LifeSpanHandler,
+        load: LoadHandler,
+        display: DisplayHandler,
+        request: RequestHandler,
+    }
+
+    impl Client {
+        fn render_handler(&self) -> Option<RenderHandler> { Some(self.render.clone()) }
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(self.life_span.clone()) }
+        fn load_handler(&self) -> Option<LoadHandler> { Some(self.load.clone()) }
+        fn display_handler(&self) -> Option<DisplayHandler> { Some(self.display.clone()) }
+        fn request_handler(&self) -> Option<RequestHandler> { Some(self.request.clone()) }
+    }
+}
+
+pub fn client(pane: PaneId) -> Client {
+    let pane = Pane(pane);
+    ClientBuilder::new(
+        RenderBuilder::new(pane),
+        LifeSpanBuilder::new(pane),
+        LoadBuilder::new(pane),
+        DisplayBuilder::new(pane),
+        RequestBuilder::new(pane),
+    )
+}

@@ -167,6 +167,9 @@ if Path('broken-' + lane).exists():
         dictation = self.origin / "crates/cagents-dictate/Cargo.toml"
         dictation.parent.mkdir(parents=True)
         dictation.write_text('[package]\nname = "cagents-dictate"\n')
+        browser = self.origin / "crates/cagents-browser/Cargo.toml"
+        browser.parent.mkdir(parents=True)
+        browser.write_text('[package]\nname = "cagents-browser"\n')
         editor = self.origin / "crates/ceditor/Cargo.toml"
         editor.parent.mkdir(parents=True)
         editor.write_text('[package]\nname = "ceditor"\n')
@@ -366,7 +369,7 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == earlier],
-                         ["cli", "host", "daemon", "ui", "dictate", "editor", "transcript"])
+                         ["cli", "host", "daemon", "ui", "dictate", "cef", "editor", "transcript"])
 
     def test_commit_before_the_dictation_helper_skips_only_its_lane(self):
         self.tick()
@@ -375,7 +378,7 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == earlier],
-                         ["cli", "host", "daemon", "ui", "app", "browser", "editor", "transcript"])
+                         ["cli", "host", "daemon", "ui", "app", "browser", "cef", "editor", "transcript"])
 
     def test_failure_is_reported_and_closed_issue_reopened_then_recovery_reported(self):
         self.tick()

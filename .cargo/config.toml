@@ -7,3 +7,7 @@ jobs = 2
 # identity in owned crates and local patches for source fidelity. Unrelated
 # external dependencies can reuse cached artifacts; dependents may rebuild.
 CAGENTS_CHECKOUT_ROOT = { value = ".", relative = true, force = true }
+# Where scripts/cef-dist keeps the pinned CEF distribution, which the vendored
+# cef-dll-sys links and the CEF browser host loads. One copy serves every
+# checkout on a host.
+CEF_PATH = "/var/tmp/cagents-cef"

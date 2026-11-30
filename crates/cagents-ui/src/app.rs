@@ -5922,6 +5922,9 @@ struct BrowserRuntime {
     address: BrowserAddress,
     address_focused: bool,
     address_error: bool,
+    /// The engine shows pages but doesn't take clicks, scrolling or typing
+    /// yet, as CEF panes don't (#5557).
+    input_unavailable: bool,
     progress_phase: f32,
     load_state: Option<String>,
     /// A page the browser loaded and couldn't show, such as a PDF, which the
@@ -12962,7 +12965,11 @@ impl Cagents {
             BrowserEvent::Unrenderable(document) => {
                 tasks.push(self.browser_document_found(id, document));
             }
-            BrowserEvent::Ready { .. } => {
+            BrowserEvent::Ready { backend } => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.input_unavailable =
+                        backend.selected == crate::browser::BrowserBackend::CefHost;
+                }
                 if self.finish_initial_hydration(id, Ok(())) {
                     let delay = Duration::from_millis(self.settings.hibernation_delay_ms);
                     tasks.push(self.request_lifecycle_sweep(delay));
@@ -13178,6 +13185,15 @@ impl Cagents {
             if browser_runtime.is_some_and(|browser| browser.address_error) {
                 rows.push(
                     crate::design::caption("Invalid URL — edit the address and try again.").into(),
+                );
+            }
+            if browser_runtime.is_some_and(|browser| browser.input_unavailable) {
+                rows.push(
+                    widget::container(crate::design::caption(
+                        "This browser can't be clicked, scrolled or typed in yet. Use the address bar and the buttons beside it.",
+                    ))
+                    .padding([space::XS, space::S])
+                    .into(),
                 );
             }
             {
@@ -21730,6 +21746,7 @@ fn spawn_browser(
             progress_phase: 0.0,
             address_focused: false,
             address_error: false,
+            input_unavailable: false,
             handle,
             ime: None,
             lifecycle: if visible {

@@ -717,6 +717,7 @@ mod tests {
                 address: BrowserAddress::location(&page),
                 address_focused: false,
                 address_error: false,
+                input_unavailable: false,
                 progress_phase: 0.0,
                 load_state: None,
                 document: None,

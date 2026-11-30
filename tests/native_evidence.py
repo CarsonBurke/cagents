@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -188,7 +190,7 @@ STUBS = {
         printf '%s\\n' "${CAGENTS_BUILD_SEED:-unset}" >> "$STUB_LOG/cargo-seed"
         printf '%s\\n' "${CAGENTS_BUILD_REMOTE_LOOPBACK:-unset}" >> "$STUB_LOG/cargo-loopback"
         mkdir -p "$CARGO_TARGET_DIR/dev-runtime"
-        for name in cagents cagentsd cagents-ui cagents-dictate; do
+        for name in cagents cagentsd cagents-ui cagents-dictate cagents-browser; do
             cp "$STUB_BIN/fixture-cli" "$CARGO_TARGET_DIR/dev-runtime/$name"
         done
     """,
@@ -958,7 +960,7 @@ class Evidence(unittest.TestCase):
         checkout = self.checkout("after")
         shutil.copytree(REPOSITORY / "scripts", checkout / "scripts", dirs_exist_ok=True)
         # Native evidence selects each product's build from its manifest.
-        for package in ("cagents-cli", "cagents-ui", "cagents-host"):
+        for package in ("cagents-cli", "cagents-ui", "cagents-host", "cagents-browser"):
             (checkout / "crates" / package).mkdir(parents=True)
             shutil.copy(REPOSITORY / "crates" / package / "Cargo.toml", checkout / "crates" / package)
         (checkout / "mise.toml").write_text('[tools]\nzig = "0.15.2"\n')
@@ -978,6 +980,40 @@ class Evidence(unittest.TestCase):
         self.assertTrue((self.logs / "ui-ran").exists(), "the runner did not start the recorded UI")
         self.assertEqual((self.logs / "cargo").read_text(), built)
         self.assertEqual((self.logs / "cargo-metadata").read_text(), metadata)
+        self.run_tool("stop")
+
+    def test_a_cef_side_needs_a_checkout_with_the_browser_host(self) -> None:
+        checkout = self.checkout("before")
+        result = self.run_tool("build", "before", str(checkout), "--cef", check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no CEF browser host", result.stderr)
+        self.assertFalse((self.logs / "cargo").exists())
+
+    def test_a_cef_side_builds_the_browser_host_and_runs_the_runner_with_cef(self) -> None:
+        checkout = self.checkout_with_repository_runner()
+        # A distribution scripts/cef-dist accepts as prepared, so the runner
+        # downloads nothing.
+        loader = importlib.machinery.SourceFileLoader("cef_dist", str(REPOSITORY / "scripts/cef-dist"))
+        cef_dist = importlib.util.module_from_spec(importlib.util.spec_from_loader("cef_dist", loader))
+        loader.exec_module(cef_dist)
+        root = self.root / "cef"
+        prepared = cef_dist.directory(root)
+        prepared.mkdir(parents=True)
+        (prepared / "archive.json").write_text(
+            json.dumps({"sha256": cef_dist.SHA256[cef_dist.target()[1]]})
+        )
+        self.env["CEF_PATH"] = str(root)
+        self.run_tool("build", "after", str(checkout), "--cef")
+        built = (self.logs / "cargo").read_text()
+        self.assertIn("-p cagents-ui --features development,integrated-browser --bin cagents-ui", built)
+        self.assertIn("-p cagents-browser --features engine --bin cagents-browser", built)
+        self.assertIn("lane cef", (self.task / "target-after" / "evidence-source").read_text())
+        started = self.run_tool("start", "after", "--instance", "native-review", check=False)
+        self.assertEqual(started.returncode, 0, (self.logs / "app-output").read_text())
+        self.wait_for(lambda: (self.logs / "ui-ran").exists(), '(self.logs / "ui-ran").exists()')
+        # The runner built nothing more than the side did, with --cef.
+        self.assertTrue((self.logs / "ui-ran").exists(), "the runner did not start the recorded UI")
+        self.assertEqual((self.logs / "cargo").read_text(), built)
         self.run_tool("stop")
 
     def test_an_integrated_side_builds_and_runs_the_embedded_browser_lane(self) -> None:

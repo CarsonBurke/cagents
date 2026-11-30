@@ -11,7 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/check-lane-isolation"
 # Stand-ins named like the real graphs' marker packages.
-MARKERS = ("libcosmic", "ghostty-vt-sys", "servo", "rusqlite")
+MARKERS = ("libcosmic", "ghostty-vt-sys", "servo", "rusqlite", "cef-dll-sys")
 VARS = {
     "cli": "--no-default-features --package cagents --package cagents-cli",
     "host": "--no-default-features --package cagents --package cagents-host --features cagents/host",
@@ -20,6 +20,7 @@ VARS = {
     "editor": "--package editor",
     "transcript": "--no-default-features --package transcript",
     "dictate": "--no-default-features --package dictate",
+    "cef": "--no-default-features --package browser-host --features engine",
 }
 
 
@@ -51,9 +52,13 @@ class LaneIsolationTests(unittest.TestCase):
             "libcosmic": '{ path = "markers/libcosmic", optional = true }',
             "rusqlite": '{ path = "markers/rusqlite", optional = true }',
         }, workspace=True)
-        self.package("crates/cagents-ui", "cagents-ui", features={"browser": ["dep:servo"]}, dependencies={
+        # The application talks to the CEF browser host through its crate
+        # without the engine.
+        self.package("crates/cagents-ui", "cagents-ui", features={"browser": ["dep:servo", "dep:browser-host"]},
+                     dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
             "servo": '{ path = "../../markers/servo", optional = true }',
+            "browser-host": '{ path = "../browser-host", default-features = false, optional = true }',
         })
         self.package("crates/cagents-cli", "cagents-cli", dependencies={
             "cagents": '{ path = "../..", default-features = false }',
@@ -65,6 +70,9 @@ class LaneIsolationTests(unittest.TestCase):
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
         })
         self.package("crates/dictate", "dictate")
+        self.package("crates/browser-host", "browser-host", features={"engine": ["dep:cef-dll-sys"]}, dependencies={
+            "cef-dll-sys": '{ path = "../../markers/cef-dll-sys", optional = true }',
+        })
         self.package("crates/transcript", "transcript", dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
         })
@@ -76,7 +84,7 @@ class LaneIsolationTests(unittest.TestCase):
         (path / "src/lib.rs").write_text("")
         manifest = ""
         if workspace:
-            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/transcript"]\n'
+            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/transcript", "crates/browser-host"]\n'
                          'resolver = "3"\n\n')
         manifest += f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n'
         if features is not None:
@@ -104,7 +112,7 @@ class LaneIsolationTests(unittest.TestCase):
     def test_lanes_that_resolve_only_their_own_graphs_pass(self):
         result = self.run_check()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("7 lanes resolve only their own graphs", result.stdout)
+        self.assertIn("8 lanes resolve only their own graphs", result.stdout)
 
     def test_a_ui_lane_that_resolves_ghostty_fails_and_says_through_what(self):
         # A crate split that reunifies the host's graph with the UI's.
@@ -114,6 +122,13 @@ class LaneIsolationTests(unittest.TestCase):
         self.assertIn("the ui lane resolves Ghostty (ghostty-vt-sys), through:", result.stderr)
         self.assertIn("ghostty-vt-sys v0.1.0", result.stderr)
         self.assertNotIn("the host lane", result.stderr)
+
+    def test_an_application_lane_that_links_cef_fails(self):
+        self.write_vars(dict(VARS, browser=VARS["browser"] + ",browser-host/engine"))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("the browser lane resolves CEF (cef-dll-sys), through:", result.stderr)
+        self.assertNotIn("the cef lane", result.stderr)
 
     def test_a_lane_that_builds_the_daemon_fails(self):
         self.write_vars(dict(VARS, ui=VARS["ui"] + " --package cagents-host"))

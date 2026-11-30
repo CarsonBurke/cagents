@@ -7,6 +7,7 @@ cd "$root"
 
 browserless=false
 dictation_product=
+browser_product=
 debug=false
 fresh_daemon=false
 hot=false
@@ -28,6 +29,7 @@ while [ "$#" -gt 0 ]; do
         __watch-instance) watch_instance=true; shift; break ;;
         --browserless) browserless=true ;;
         --dictation) dictation_product=cagents-dictate ;;
+        --cef) browser_product=cagents-browser ;;
         --debug) debug=true ;;
         --fresh-daemon) fresh_daemon=true ;;
         --hot) hot=true; browserless=true ;;
@@ -105,6 +107,8 @@ Usage: scripts/run-development [OPTIONS] [-- UI_ARGUMENTS...]
 Options:
   --browserless    Build without Servo and open saved browser URLs externally
   --dictation      Also build the speech recognition helper (without hot reload)
+  --cef            Render browser panes with the CEF browser host instead of
+                   Servo, building it too (without --browserless or hot reload)
   --debug          Enable cagents debug logs and Rust backtraces
   --fresh-daemon   Stop development sessions and background subagents after building
   --hot            Experimental browserless Linux hot reload (pinned cargo-hot/bwrap)
@@ -166,6 +170,10 @@ done
 
 if [ -n "$dictation_product" ] && [ "$hot" = true ]; then
     printf '%s\n' "--dictation is unavailable with hot reload" >&2
+    exit 2
+fi
+if [ -n "$browser_product" ] && { [ "$hot" = true ] || [ "$browserless" = true ]; }; then
+    printf '%s\n' "--cef needs the integrated browser, without --browserless or hot reload" >&2
     exit 2
 fi
 
@@ -876,6 +884,13 @@ else
     unset CAGENTS_DEVELOPMENT_DAEMON_LOG
 fi
 
+# The flag chooses the browser engine, never an inherited environment.
+if [ -n "$browser_product" ]; then
+    export CAGENTS_BROWSER_ENGINE=cef
+else
+    unset CAGENTS_BROWSER_ENGINE
+fi
+
 if [ "$debug" = true ]; then
     export CAGENTS_LOCAL_DEBUG=1
     export RUST_BACKTRACE=${RUST_BACKTRACE:-1}
@@ -1116,12 +1131,15 @@ build_products() {
         if [ -n "$4" ]; then
             "$lane" --allow-warnings build --locked --profile dev-runtime -p cagents-dictate --features engine --bin "$4"
         fi
+        if [ -n "$5" ]; then
+            "$lane" --allow-warnings build --locked --profile dev-runtime --no-default-features -p cagents-browser --features engine --bin "$5"
+        fi
         if [ -n "$2" ]; then
-            for executable in cagents cagentsd cagents-ui ${4:+"$4"}; do
+            for executable in cagents cagentsd cagents-ui ${4:+"$4"} ${5:+"$5"}; do
                 stat -c "%n %i %s %.9Y" "$3/$executable"
             done >"$2"
         fi
-    ' build-products "$root/scripts/cargo-lane" "$ui_features" "${built:-}" "$products" "$dictation_product"
+    ' build-products "$root/scripts/cargo-lane" "$ui_features" "${built:-}" "$products" "$dictation_product" "$browser_product"
 }
 
 # A launch with nothing to build skips the build gate, whose queue can be long
@@ -1165,7 +1183,7 @@ discover_watch_inputs() {
 # metadata in the shared repository), and every Cargo configuration file
 # Cargo would load from this checkout.
 outside_inputs() {
-    for executable in cagents cagentsd cagents-ui ${dictation_product:+"$dictation_product"}; do
+    for executable in cagents cagentsd cagents-ui ${dictation_product:+"$dictation_product"} ${browser_product:+"$browser_product"}; do
         dependencies=$products/$executable.d
         [ -f "$dependencies" ] || return 1
         # Escaped spaces would split a path; let Cargo decide instead.
@@ -1184,12 +1202,12 @@ outside_inputs() {
     printf 'optional %s/config.toml\noptional %s/config\n' "$cargo_home" "$cargo_home"
 }
 built_executables() {
-    for executable in cagents cagentsd cagents-ui ${dictation_product:+"$dictation_product"}; do
+    for executable in cagents cagentsd cagents-ui ${dictation_product:+"$dictation_product"} ${browser_product:+"$browser_product"}; do
         stat -c '%n %i %s %.9Y' "$products/$executable" || return 1
     done
 }
 build_record() {
-    printf '%s/.run-development-%s%s' "$products" "$ui_feature" "${dictation_product:+-dictation}"
+    printf '%s/.run-development-%s%s%s' "$products" "$ui_feature" "${dictation_product:+-dictation}" "${browser_product:+-cef}"
 }
 # Whether the gate builds on this host, as it decides. Builds on the build
 # host leave Cargo's dependency lists and build-script outputs there, so only
@@ -1387,6 +1405,11 @@ else
     build_and_record
 fi
 find_products
+# The browser host links CEF where the build host prepared it, at the same
+# path, so it must be prepared here too before the host starts.
+if [ -n "$browser_product" ]; then
+    "$root/scripts/cef-dist" ensure >/dev/null
+fi
 
 # What the app is started with: the daemons hosting this session, for the
 # CLI's hosted stop check, because the app's own processes may leave this

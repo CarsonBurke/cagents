@@ -103,6 +103,7 @@ pub struct ProcessShutdown;
 impl Drop for ProcessShutdown {
     fn drop(&mut self) {
         shutdown_registry(&ENGINE);
+        super::cef::shutdown();
     }
 }
 

@@ -6,7 +6,11 @@
 //! resource threads and font/image caches behind the engine are shared. The
 //! iced widget supplies input, IME, visibility, and logical geometry but does
 //! not import or draw browser pixels.
+//!
+//! `CAGENTS_BROWSER_ENGINE=cef` instead serves every card from the CEF
+//! browser host, a separate process; see [`cef`].
 
+mod cef;
 mod content;
 mod download;
 mod fallback;

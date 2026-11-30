@@ -51,6 +51,7 @@ LANES = {
     "browser": ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-transcript",
                 "--features", "cagents-ui/browser-protocol-fixture"],
     "dictate": ["-p", "cagents-dictate", "--features", "engine"],
+    "cef": ["-p", "cagents-browser", "--features", "engine"],
     "editor": ["-p", "ceditor"],
     "transcript": ["-p", "cagents-ui-transcript"],
 }
@@ -84,6 +85,7 @@ CHECKS = [*LANES, *MACOS_CHECKS, ISOLATION]
 # says it does.
 LANE_MANIFESTS = {lane: "crates/cagents-ui/Cargo.toml" for lane in APPLICATION_LANES}
 LANE_MANIFESTS["dictate"] = "crates/cagents-dictate/Cargo.toml"
+LANE_MANIFESTS["cef"] = "crates/cagents-browser/Cargo.toml"
 LANE_MANIFESTS["editor"] = "crates/ceditor/Cargo.toml"
 LANE_MANIFESTS["daemon"] = "crates/cagents-host/Cargo.toml"
 LANE_MANIFESTS["transcript"] = "crates/cagents-ui-transcript/Cargo.toml"
@@ -105,10 +107,12 @@ TEST_LANES = {
                 "-p", "cagents-ui-transcript", "--features", "cagents-ui/browser-protocol-fixture"],
     "editor": ["-p", "ceditor"],
     "dictate": ["--no-default-features", "-p", "cagents-dictate", "--features", "engine"],
+    "cef": ["--no-default-features", "-p", "cagents-browser", "--features", "engine"],
 }
 TEST_LANE_MANIFESTS = {"ui": "crates/cagents-ui/Cargo.toml", "browser": "crates/cagents-ui/Cargo.toml",
                        "editor": "crates/ceditor/Cargo.toml",
-                       "dictate": "crates/cagents-dictate/Cargo.toml"}
+                       "dictate": "crates/cagents-dictate/Cargo.toml",
+                       "cef": "crates/cagents-browser/Cargo.toml"}
 TEST_TITLE = "Main test sentinel: test failure"
 # Lanes whose UI fixtures still interfere with each other at higher
 # parallelism (#2058); the others take a test thread per CPU.
@@ -463,7 +467,8 @@ def report(repository, directory, state):
             "Checks use `scripts/cargo-gate clippy --locked --no-default-features --all-targets` "
             "in separate CLI, host, shared UI (`--features ui`), application "
             "(`-p cagents-ui`), integrated browser and dictation helper "
-            "(`-p cagents-dictate --features engine`) lanes, as well as `-p ceditor` and "
+            "(`-p cagents-dictate --features engine`) and CEF browser host "
+            "(`-p cagents-browser --features engine`) lanes, as well as `-p ceditor` and "
             "the daemon as it ships (the host lane with `--lib --bins`). "
             "The Apple Silicon lanes run `mise run check:macos:{cli,host,ui} -- --lib --bins`. The "
             "isolation lane is `scripts/check-lane-isolation`, which compiles nothing.\n\n")

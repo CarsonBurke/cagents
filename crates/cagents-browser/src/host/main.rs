@@ -1,0 +1,161 @@
+//! `cagents-browser`: the CEF browser host the UI starts for its CEF panes.
+//!
+//! The same executable is every Chromium subprocess: CEF starts it again with
+//! `--type=renderer`, `--type=gpu-process` and so on, and those runs only call
+//! `execute_process`. The browser process runs CEF's message loop on its main
+//! thread. One thread reads the UI's requests and posts each to that loop; one
+//! writes events back in order. Everything that touches CEF or the panes runs
+//! on the loop's thread.
+
+mod client;
+mod host;
+mod vk;
+
+use std::{
+    os::fd::{FromRawFd, OwnedFd},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
+
+use cagents_browser::{
+    protocol::{self as wire, Request},
+    transport::Channel,
+};
+use cef::{args::Args, *};
+
+fn main() -> ExitCode {
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    let args = Args::new();
+    let mut app = client::app();
+    // A subprocess runs here until it exits. Nothing may start a thread
+    // before this: the zygote forks.
+    let subprocess = args
+        .as_cmd_line()
+        .is_some_and(|line| line.has_switch(Some(&CefString::from("type"))) == 1);
+    let code = execute_process(
+        Some(args.as_main_args()),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
+    if subprocess {
+        return u8::try_from(code.max(0)).unwrap_or(1).into();
+    }
+    let channel = match take_channel() {
+        Ok(channel) => Arc::new(channel),
+        Err(message) => {
+            eprintln!("cagents-browser: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(&args, &mut app, &channel) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("cagents-browser: {message}");
+            // Before Ready, the UI shows this as why the browser didn't start.
+            let failed = wire::Event::Failed {
+                pane: None,
+                message,
+            };
+            let _ = channel.send(&failed.bounded(), &[]);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String> {
+    let runtime = runtime_directory();
+    let profile = std::env::var_os("CAGENTS_BROWSER_PROFILE")
+        .map(PathBuf::from)
+        .ok_or("CAGENTS_BROWSER_PROFILE is unset")?;
+    std::fs::create_dir_all(&profile)
+        .map_err(|error| format!("create the profile {}: {error}", profile.display()))?;
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let path = |path: &Path| CefString::from(path.to_string_lossy().as_ref());
+    let settings = Settings {
+        no_sandbox: 1,
+        windowless_rendering_enabled: 1,
+        browser_subprocess_path: path(&executable),
+        resources_dir_path: path(&runtime),
+        locales_dir_path: path(&runtime.join("locales")),
+        root_cache_path: path(&profile),
+        cache_path: path(&profile.join("Default")),
+        log_file: path(&profile.join("cef.log")),
+        log_severity: LogSeverity::WARNING,
+        background_color: 0xffff_ffff,
+        ..Default::default()
+    };
+    if initialize(
+        Some(args.as_main_args()),
+        Some(&settings),
+        Some(app),
+        std::ptr::null_mut(),
+    ) != 1
+    {
+        return Err("CEF failed to initialize; see cef.log in the profile".into());
+    }
+    let writer = host::start(channel.clone());
+    let requests = channel.clone();
+    let reader = std::thread::Builder::new()
+        .name("cagents-browser-requests".into())
+        .spawn(move || read_requests(&requests))
+        .map_err(|error| error.to_string())?;
+    run_message_loop();
+    host::stop();
+    shutdown();
+    host::finish(writer);
+    // The loop also ends on the host's own account, as when the UI speaks
+    // another protocol; closing the socket ends the reader and tells the UI.
+    let _ = channel.shutdown();
+    let _ = reader.join();
+    Ok(())
+}
+
+/// The host's end of the socket pair, set to close on exec at once so no
+/// Chromium subprocess inherits it: the UI learns that the host is gone
+/// when this end closes.
+fn take_channel() -> Result<Channel, String> {
+    let number: i32 = std::env::var(wire::SOCKET_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| format!("{} does not name a socket", wire::SOCKET_ENV))?;
+    // SAFETY: the UI passes exactly this descriptor and nothing else owns it.
+    let socket = unsafe { OwnedFd::from_raw_fd(number) };
+    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)
+        .map_err(|error| format!("mark the socket close-on-exec: {error}"))?;
+    // SAFETY: removing a variable before any thread but this one exists.
+    unsafe { std::env::remove_var(wire::SOCKET_ENV) };
+    Ok(Channel::from_fd(socket))
+}
+
+/// Where CEF's resources and locales are: beside the executable in a package,
+/// or the distribution directory the build linked.
+fn runtime_directory() -> PathBuf {
+    if let Some(directory) = std::env::var_os("CAGENTS_CEF_RUNTIME") {
+        return PathBuf::from(directory);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|executable| executable.parent().map(Path::to_path_buf))
+        .filter(|directory| directory.join("libcef.so").is_file())
+        .unwrap_or_else(|| PathBuf::from(env!("CAGENTS_CEF_DIR")))
+}
+
+/// Hands each request to the message loop, and the end of the stream as a
+/// request to close everything.
+fn read_requests(channel: &Channel) {
+    loop {
+        match channel.recv::<Request>() {
+            Ok(Some(received)) => host::post(Some(received.message)),
+            Ok(None) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                eprintln!("cagents-browser: ignored a malformed request: {error}");
+            }
+            Err(error) => {
+                eprintln!("cagents-browser: the UI's socket failed: {error}");
+                break;
+            }
+        }
+    }
+    host::post(None);
+}

@@ -28,16 +28,20 @@ SQLITE = {"rusqlite": "SQLite"}
 APPLICATION = {"cagents-ui": "the application"}
 DAEMON = {"cagents-host": "the daemon", "cagents-chat-host": "the daemon's native chat"}
 CLI = {"cagents-cli": "CLI execution"}
+# Chromium's runtime links only into the CEF browser host; the application
+# talks to that host over a socket through the same crate without it.
+CEF = {"cef-dll-sys": "CEF"}
 FORBIDDEN = {
-    "cli": {**UI, **GHOSTTY, **SQLITE, **SERVO, **DAEMON},
-    "host": {**UI, **SERVO, **CLI},
-    "ui": {**GHOSTTY, **SERVO, **DAEMON, **CLI},
-    "browser": {**GHOSTTY, **DAEMON, **CLI},
+    "cli": {**UI, **GHOSTTY, **SQLITE, **SERVO, **CEF, **DAEMON},
+    "host": {**UI, **SERVO, **CEF, **CLI},
+    "ui": {**GHOSTTY, **SERVO, **CEF, **DAEMON, **CLI},
+    "browser": {**GHOSTTY, **CEF, **DAEMON, **CLI},
     # ceditor builds on the UI kit, never on the application above it.
-    "editor": {**GHOSTTY, **SERVO, **APPLICATION, **DAEMON, **CLI},
+    "editor": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI},
     # The transcript's leaves build and test beneath the application.
-    "transcript": {**GHOSTTY, **SERVO, **APPLICATION, **DAEMON, **CLI},
-    "dictate": {**UI, **GHOSTTY, **SERVO, **DAEMON, **CLI},
+    "transcript": {**GHOSTTY, **SERVO, **CEF, **APPLICATION, **DAEMON, **CLI},
+    "dictate": {**UI, **GHOSTTY, **SERVO, **CEF, **DAEMON, **CLI},
+    "cef": {**UI, **GHOSTTY, **SERVO, **APPLICATION, **DAEMON, **CLI},
 }
 
 

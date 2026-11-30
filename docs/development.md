@@ -55,6 +55,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `check:editor` | Type-check and lint ceditor |
 | `check:macos:cli`, `check:macos:host`, `check:macos:ui` | Type-check and lint one lane for Apple Silicon macOS on the build host, without a Mac; see [macOS](#macos) |
 | `check:dictate`, `test:dictate` | Type-check and lint, or test, the [dictation helper](#feature-boundaries) |
+| `check:cef`, `test:cef` | Type-check and lint, or test, the [CEF browser host](browser-cef.md) |
 | `check` | `check:isolation`, then `check:cli`, `check:host` and `check:ui`, each admitted to the build host on its own |
 | `check:isolation` | Check, without compiling, that each lane resolves only its own dependency graph ([feature boundaries](#feature-boundaries)) |
 | `check:protocol` | The [IPC source contract](#testing) and its companion checks, against the merge base with `origin/main` or `--base REF` |
@@ -95,7 +96,7 @@ combines the `host` and `ui` features, and none is cached by mise: Cargo decides
 what is stale, and a native run is never a build artifact.
 
 The lane tasks (`check:cli`, `check:host`, `check:ui`, `check:browser`,
-`check:editor`, `check:dictate`, the three `test:*` lanes and `test:dictate`) run the gate through
+`check:editor`, `check:dictate`, `check:cef`, the three `test:*` lanes, `test:dictate` and `test:cef`) run the gate through
 `scripts/cargo-lane`, which holds the workspace's crates to the rule [main's
 build check](#watching-main-after-merges) applies: a warning from one fails the
 task. It reads Cargo's JSON messages, which the gate relays from the build host,
@@ -254,6 +255,9 @@ mise run check:editor
 
 # Dictation helper: speech recognition and microphone capture, no UI graph.
 mise run check:dictate
+
+# CEF browser host: Chromium and Vulkan, no UI graph. No other lane links CEF.
+mise run check:cef
 ```
 
 `mise run check:isolation` checks the rule these comments state without
@@ -439,6 +443,7 @@ directly.
 | --- | --- |
 | `--browserless` | Build without Servo and open saved browser URLs in the system browser |
 | `--dictation` | Build the speech recognition helper beside the UI. A launch without this option can still use a helper already built there. Hot reload does not support this option. |
+| `--cef` | Build the [CEF browser host](browser-cef.md) beside the UI and render browser panes with it instead of Servo. Prepares the pinned CEF distribution on this computer, where the host loads it from. Not with `--browserless` or hot reload. |
 | `--hot` | Experimental browserless Linux body-only UI hot reload; requires the exact recorded cargo-hot installation and bubblewrap |
 | `--hot-integrated` | Explicitly select embedded-browser hot reload instead |
 | `--debug` | Opt into local raw stderr tracing/panic output and Rust backtraces (`CAGENTS_LOCAL_DEBUG=1`, `cagents=debug,cagentsd=debug,warn`); an explicit `RUST_LOG` or `RUST_BACKTRACE` takes precedence |
@@ -505,7 +510,7 @@ Waiting for a build slot only to learn that nothing needs building can take
 minutes on a busy host, so the runner decides first whether the matched set is
 already current. After each successful build it writes a record,
 `.run-development-ui` or `.run-development-integrated-browser` (with a
-`-dictation` suffix when requested), beside the executables in
+`-dictation` and `-cef` suffixes when requested), beside the executables in
 `target/dev-runtime/`. The next launch skips the gate only if
 all of these still hold:
 
@@ -973,7 +978,7 @@ before the native chat's, without it),
 `--features ui`, `-p cagents-ui -p cagents-ui-kit -p cagents-ui-transcript`,
 the same three packages with `--features cagents-ui/browser-protocol-fixture`, the integrated-browser
 graph with its Wayland registry test server, the dictation helper with its
-engine, and `-p ceditor`, which also lints the kit as it ships: the
+engine, the CEF browser host with its engine, and `-p ceditor`, which also lints the kit as it ships: the
 application's tests enable the kit's `test-support` feature, so the two
 application lanes lint the kit with it. A `daemon` lane does the same for the
 daemon, the host lane's packages with `--lib --bins` instead of `--all-targets`:

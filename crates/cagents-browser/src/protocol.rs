@@ -1,0 +1,458 @@
+//! Messages between the UI and the browser host.
+//!
+//! Each message is one JSON document in one `SOCK_SEQPACKET` datagram, with
+//! the file descriptors it carries attached as `SCM_RIGHTS`. Only
+//! [`Event::Buffer`] carries descriptors: one per plane, in plane order.
+//!
+//! Panes are named by the UI and never reused within a host's life, so a
+//! message about a pane that has closed is recognizably stale. Buffers are
+//! named by pane, pool generation and index: the host replaces a pane's pool
+//! when the frame size outgrows it or the pane is hidden, and the UI keeps a
+//! retired pool's buffers only until the compositor releases them.
+
+use serde::{Deserialize, Serialize};
+
+/// Bumped with every incompatible change. The UI and host are built together,
+/// so a mismatch means a stale executable, which the UI refuses.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// The environment variable naming the host's end of the socket pair, as a
+/// file descriptor number the host inherits.
+pub const SOCKET_ENV: &str = "CAGENTS_BROWSER_SOCKET";
+
+/// The largest message either side sends or accepts.
+pub const MAX_MESSAGE: usize = 64 * 1024;
+
+/// The longest address a message carries. A page can make its address
+/// megabytes long, with a `data:` URL or `history.pushState`; a longer one is
+/// cut short, so the address bar still shows how it starts.
+pub const MAX_URL: usize = 16 * 1024;
+
+/// The longest title, reason or message a message carries.
+pub const MAX_TEXT: usize = 2 * 1024;
+
+/// The most bytes of addresses, as JSON, an [`Event::History`] carries. The
+/// entries farthest from the current one are left out first.
+pub const MAX_HISTORY: usize = 40 * 1024;
+
+/// The most descriptors one message carries: one per DMA-BUF plane.
+pub const MAX_FDS: usize = 4;
+
+/// DRM fourcc codes for the formats frames use. CEF paints BGRA in memory
+/// order, which DRM calls ARGB8888 (little-endian, alpha in the high byte).
+pub const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
+pub const DRM_FORMAT_XRGB8888: u32 = u32::from_le_bytes(*b"XR24");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PaneId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Size {
+    pub fn new(width: u32, height: u32) -> Self {
+        Self { width, height }
+    }
+}
+
+/// A rectangle in buffer pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A format and modifier the compositor imports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Format {
+    pub fourcc: u32,
+    pub modifier: u64,
+}
+
+/// What the UI's compositor accepts, from its linux-dmabuf feedback: the
+/// device it composites on, as a `dev_t`, and the formats it imports there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Display {
+    pub main_device: u64,
+    pub formats: Vec<Format>,
+}
+
+/// Where one plane of a DMA-BUF lies within its descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Plane {
+    pub offset: u32,
+    pub stride: u32,
+}
+
+/// What the UI asks of the host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Request {
+    /// The first message: the protocol version and where frames go.
+    Hello {
+        protocol: u32,
+        display: Display,
+    },
+    /// Opens a browser for a pane at `url`, `size` physical pixels at
+    /// `scale` physical pixels per CSS pixel.
+    Open {
+        pane: PaneId,
+        url: String,
+        size: Size,
+        scale: f32,
+        hidden: bool,
+        focused: bool,
+    },
+    Navigate {
+        pane: PaneId,
+        url: String,
+    },
+    Back {
+        pane: PaneId,
+    },
+    Forward {
+        pane: PaneId,
+    },
+    Reload {
+        pane: PaneId,
+    },
+    Stop {
+        pane: PaneId,
+    },
+    Resize {
+        pane: PaneId,
+        size: Size,
+        scale: f32,
+    },
+    /// A hidden pane paints nothing and gives up its buffers.
+    SetHidden {
+        pane: PaneId,
+        hidden: bool,
+    },
+    SetFocus {
+        pane: PaneId,
+        focused: bool,
+    },
+    /// The compositor released a buffer, so the host may paint into it again.
+    Released {
+        pane: PaneId,
+        pool: u32,
+        index: u32,
+    },
+    /// Closes a pane's browser; the host answers with [`Event::Closed`].
+    Close {
+        pane: PaneId,
+    },
+    /// Answered with [`Event::Pong`], so the UI can tell a hung host.
+    Ping {
+        serial: u64,
+    },
+}
+
+/// What the host tells the UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// The answer to [`Request::Hello`].
+    Ready {
+        protocol: u32,
+        /// The CEF and Chromium versions, for diagnostics.
+        engine: String,
+    },
+    /// One buffer of a pane's pool, with a descriptor per plane attached. The
+    /// pool's buffers all precede its first [`Event::Frame`].
+    Buffer {
+        pane: PaneId,
+        pool: u32,
+        index: u32,
+        size: Size,
+        fourcc: u32,
+        modifier: u64,
+        planes: Vec<Plane>,
+    },
+    /// The pane no longer paints into this pool. The UI destroys its buffers
+    /// as the compositor releases them.
+    PoolRetired {
+        pane: PaneId,
+        pool: u32,
+    },
+    /// A frame is ready in a buffer. `content` is the painted part, from the
+    /// buffer's origin; `damage` is what changed since the last frame the host
+    /// sent for this pane.
+    Frame {
+        pane: PaneId,
+        pool: u32,
+        index: u32,
+        content: Size,
+        damage: Vec<Rect>,
+    },
+    Address {
+        pane: PaneId,
+        url: String,
+    },
+    Title {
+        pane: PaneId,
+        title: Option<String>,
+    },
+    Loading {
+        pane: PaneId,
+        loading: bool,
+    },
+    History {
+        pane: PaneId,
+        entries: Vec<String>,
+        current: usize,
+    },
+    /// The page asked to open a window, which the host did not open.
+    Popup {
+        pane: PaneId,
+        url: Option<String>,
+    },
+    /// The pane can't go on: its page's process ended, or its frames can't
+    /// be shown. `reason` is for the person using the app.
+    Terminated {
+        pane: PaneId,
+        reason: String,
+    },
+    /// The pane's browser is gone, after [`Request::Close`] or by itself.
+    Closed {
+        pane: PaneId,
+    },
+    Pong {
+        serial: u64,
+    },
+    /// Something failed, for one pane or for the host.
+    Failed {
+        pane: Option<PaneId>,
+        message: String,
+    },
+}
+
+/// Cuts `text` to at most `max` bytes, on a character boundary, ending it
+/// with an ellipsis when it was longer.
+pub fn clip(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut end = max.saturating_sub('…'.len_utf8());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push('…');
+}
+
+/// Whether `clip` cut `text`. Addresses mark it unambiguously: a URL spells
+/// non-ASCII characters in percent escapes, never as an ellipsis.
+pub fn clipped(text: &str, max: usize) -> bool {
+    text.len() > max.saturating_sub('…'.len_utf8() + 4) && text.ends_with('…')
+}
+
+/// Clips each entry to [`MAX_URL`] and leaves out the entries farthest from
+/// `current` until the rest fit [`MAX_HISTORY`], keeping `current` on the
+/// same entry.
+fn bound_history(entries: &mut Vec<String>, current: &mut usize) {
+    for entry in entries.iter_mut() {
+        clip(entry, MAX_URL);
+    }
+    *current = (*current).min(entries.len().saturating_sub(1));
+    // JSON escapes can double an entry's size, so count them.
+    let encoded =
+        |entry: &String| serde_json::to_string(entry).map_or(entry.len() * 6, |json| json.len());
+    let mut total: usize = entries.iter().map(encoded).sum();
+    while total > MAX_HISTORY && entries.len() > 1 {
+        let behind = *current;
+        let ahead = entries.len() - 1 - *current;
+        let left_out = if behind >= ahead {
+            *current -= 1;
+            entries.remove(0)
+        } else {
+            entries.pop().unwrap_or_default()
+        };
+        total -= encoded(&left_out);
+    }
+}
+
+impl Request {
+    /// The request with its text cut to fit one message.
+    pub fn bounded(mut self) -> Self {
+        match &mut self {
+            Self::Open { url, .. } | Self::Navigate { url, .. } => clip(url, MAX_URL),
+            _ => {}
+        }
+        self
+    }
+}
+
+impl Event {
+    /// The event with its text cut to fit one message.
+    pub fn bounded(mut self) -> Self {
+        match &mut self {
+            Self::Ready { engine: text, .. }
+            | Self::Title {
+                title: Some(text), ..
+            }
+            | Self::Terminated { reason: text, .. }
+            | Self::Failed { message: text, .. } => clip(text, MAX_TEXT),
+            Self::Address { url, .. } | Self::Popup { url: Some(url), .. } => clip(url, MAX_URL),
+            Self::History {
+                entries, current, ..
+            } => bound_history(entries, current),
+            _ => {}
+        }
+        self
+    }
+
+    /// The pane this event concerns, if any.
+    pub fn pane(&self) -> Option<PaneId> {
+        match self {
+            Self::Buffer { pane, .. }
+            | Self::PoolRetired { pane, .. }
+            | Self::Frame { pane, .. }
+            | Self::Address { pane, .. }
+            | Self::Title { pane, .. }
+            | Self::Loading { pane, .. }
+            | Self::History { pane, .. }
+            | Self::Popup { pane, .. }
+            | Self::Terminated { pane, .. }
+            | Self::Closed { pane } => Some(*pane),
+            Self::Failed { pane, .. } => *pane,
+            Self::Ready { .. } | Self::Pong { .. } => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_round_trip_through_json() {
+        let request = Request::Open {
+            pane: PaneId(7),
+            url: "https://example.test/".into(),
+            size: Size::new(1280, 720),
+            scale: 1.5,
+            hidden: false,
+            focused: true,
+        };
+        let text = serde_json::to_string(&request).unwrap();
+        assert!(text.starts_with(r#"{"type":"open""#), "{text}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+
+        let event = Event::Frame {
+            pane: PaneId(7),
+            pool: 2,
+            index: 1,
+            content: Size::new(1281, 721),
+            damage: vec![Rect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 20,
+            }],
+        };
+        let text = serde_json::to_string(&event).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+        assert_eq!(event.pane(), Some(PaneId(7)));
+    }
+
+    #[test]
+    fn long_text_is_cut_on_a_character_boundary() {
+        let mut text = "é".repeat(10);
+        clip(&mut text, 7);
+        assert_eq!(text, "éé…");
+        let mut short = "short".to_owned();
+        clip(&mut short, 5);
+        assert_eq!(short, "short");
+    }
+
+    #[test]
+    fn every_bounded_event_fits_one_message() {
+        let huge = format!("data:text/plain,{}", "\\\"".repeat(1024 * 1024));
+        let events = [
+            Event::Address {
+                pane: PaneId(1),
+                url: huge.clone(),
+            },
+            Event::Title {
+                pane: PaneId(1),
+                title: Some("\"".repeat(1024 * 1024)),
+            },
+            Event::Popup {
+                pane: PaneId(1),
+                url: Some(huge.clone()),
+            },
+            Event::Failed {
+                pane: None,
+                message: huge.clone(),
+            },
+            Event::History {
+                pane: PaneId(1),
+                entries: vec![huge.clone(); 50],
+                current: 49,
+            },
+        ];
+        for event in events {
+            let bytes = serde_json::to_vec(&event.bounded()).unwrap();
+            assert!(bytes.len() <= MAX_MESSAGE, "{} bytes", bytes.len());
+        }
+        let request = Request::Navigate {
+            pane: PaneId(1),
+            url: huge,
+        }
+        .bounded();
+        assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_MESSAGE);
+    }
+
+    #[test]
+    fn bounded_history_keeps_the_current_entry_and_its_neighbours() {
+        let entries: Vec<String> = (0..50)
+            .map(|n| format!("https://example.test/{n}/{}", "p".repeat(4000)))
+            .collect();
+        let Event::History {
+            entries: kept,
+            current,
+            ..
+        } = (Event::History {
+            pane: PaneId(1),
+            entries: entries.clone(),
+            current: 40,
+        })
+        .bounded()
+        else {
+            unreachable!()
+        };
+        assert!(kept.iter().map(String::len).sum::<usize>() <= MAX_HISTORY);
+        assert!(clipped(
+            &{
+                let mut long = entries[0].repeat(5);
+                clip(&mut long, MAX_URL);
+                long
+            },
+            MAX_URL
+        ));
+        assert!(!clipped(&entries[0], MAX_URL));
+        assert_eq!(kept[current], entries[40]);
+        // What is kept is one run around the current entry, about as far
+        // back as forward.
+        let first = 40 - current;
+        assert_eq!(kept, entries[first..first + kept.len()]);
+        let ahead = kept.len() - 1 - current;
+        assert!(
+            current.abs_diff(ahead) <= 1,
+            "{current} behind, {ahead} ahead"
+        );
+    }
+
+    #[test]
+    fn the_fourcc_codes_are_drm_s() {
+        assert_eq!(DRM_FORMAT_ARGB8888, 0x3432_5241);
+        assert_eq!(DRM_FORMAT_XRGB8888, 0x3432_5258);
+    }
+}
