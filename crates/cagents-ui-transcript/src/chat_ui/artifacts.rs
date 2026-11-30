@@ -1,12 +1,14 @@
 //! Explicit review links are actions, not inferred filesystem attachments.
-use super::*;
+use crate::chat;
+use url::Url;
 
 const MAX_TEXT: usize = 16 * 1024;
 const MAX_LINKS: usize = 16;
 
 /// Extract only links the producer actually supplied in Markdown. Bare paths,
 /// shell shorthand, and code blocks remain text; this never probes a directory.
-pub(super) fn links(request: &chat::Request) -> Vec<(String, String)> {
+/// Each label is trimmed, or `artifact` when empty; the caller shortens it.
+pub fn links(request: &chat::Request) -> Vec<(String, String)> {
     if request.kind != chat::RequestKind::Question {
         return Vec::new();
     }
@@ -78,7 +80,7 @@ fn add(label: &str, uri: &str, output: &mut Vec<(String, String)>) {
     } else {
         label.trim()
     };
-    output.push((Runtime::short_description(label, 80), uri.to_owned()));
+    output.push((label.to_owned(), uri.to_owned()));
 }
 
 fn collect(text: &str, output: &mut Vec<(String, String)>) {
@@ -157,6 +159,13 @@ mod tests {
         assert!(
             links(&approval).is_empty(),
             "approval payloads are not review artifacts"
+        );
+        // The button shortens a long label where it draws it; links keep it whole.
+        let long = "Screenshot of the expanded tree after the collapsed rows were restored from the saved layout file";
+        assert!(long.chars().count() > 80);
+        assert_eq!(
+            links(&question(&format!("[ {long} ](docs/tree.png)"))),
+            vec![(long.into(), "docs/tree.png".into())]
         );
     }
     #[test]

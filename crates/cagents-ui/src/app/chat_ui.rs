@@ -81,11 +81,10 @@ macro_rules! application_atomic {
 // `chat_ui::fold`, from when they were this module's.
 pub(super) use cagents_ui_transcript::chat_ui::patch_view;
 use cagents_ui_transcript::chat_ui::{
-    attachment_draft, attachment_tile, draft_choice, draft_images, find, fold, hover, layout,
-    markdown, markdown_source, monospace, pull_request_links, reader_source, reasoning, retained,
-    revised, row_owners, tool_title, unloaded, virtualized,
+    artifacts, attachment_draft, attachment_tile, draft_choice, draft_images, find, fold, hover,
+    layout, markdown, markdown_source, monospace, pull_request_links, reader_source, reasoning,
+    retained, revised, row_owners, tool_title, unloaded, virtualized,
 };
-mod artifacts;
 mod auth_recovery;
 mod background_close;
 pub(in crate::app) use background_close::shares_conversation;
