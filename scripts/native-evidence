@@ -12,6 +12,13 @@ source "$tool_root/scripts/git-ancestry.sh"
 . "$tool_root/tests/fixtures/lib/fixture-home.sh"
 session_name=evidence
 native_lock=${CAGENTS_EVIDENCE_NATIVE_LOCK:-/var/tmp/cagents-fw16-native.lock}
+# How long clearing the last session's files, or the harness's stop, may take
+# before it is killed; a stuck mount shows itself this way.
+clear_seconds=${CAGENTS_EVIDENCE_CLEAR_SECONDS:-30}
+case $clear_seconds in
+    [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;;
+    *) printf 'native-evidence: CAGENTS_EVIDENCE_CLEAR_SECONDS must be 1 to 999\n' >&2; exit 2 ;;
+esac
 # A session holds one of the host's few native slots while it runs, so it is
 # short by default and can never run long enough to keep the others waiting.
 default_limit=900
@@ -987,9 +994,10 @@ end_compositor() {
     local attempt
     [ -n "${compositor:-}" ] || return 0
     kill -TERM "$compositor" 2>/dev/null || true
-    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    # Up to 10 seconds, noticed within a tenth of one.
+    for attempt in $(seq 100); do
         kill -0 "$compositor" 2>/dev/null || break
-        sleep 1
+        sleep 0.1
     done
     kill -KILL "$compositor" 2>/dev/null || true
     wait "$compositor" 2>/dev/null || true
@@ -1148,11 +1156,11 @@ run_session() {
         } 9>&-
     fi
     local clear_status=0
-    timeout -k 5 30 rm -rf -- "$runtime" "$harness_root" "$compositor_home" "$logs/ui-$side.log" "$logs/daemon-$side.log" \
+    timeout -k 5 "$clear_seconds" rm -rf -- "$runtime" "$harness_root" "$compositor_home" "$logs/ui-$side.log" "$logs/daemon-$side.log" \
         2>"$logs/clear-$side.log" 9>&- || clear_status=$?
     if [ "$clear_status" -eq 124 ] || [ "$clear_status" -eq 137 ]; then
-        printf 'could not clear the last session: it was still going after 30 seconds, so a mount in %s may be stuck\n' \
-            "$runtime" >"$state/failed"
+        printf 'could not clear the last session: it was still going after %s seconds, so a mount in %s may be stuck\n' \
+            "$clear_seconds" "$runtime" >"$state/failed"
         return 1
     elif [ "$clear_status" -ne 0 ]; then
         printf 'could not clear the last session; see %s\n' "$logs/clear-$side.log" >"$state/failed"
@@ -1214,7 +1222,7 @@ RULES
         elif [ "$SECONDS" -ge "$stop_deadline" ]; then
             break
         fi
-        sleep 1
+        sleep 0.1
     done
     report_over_limit "$side"
     [ -e "$state/ready" ] || [ -e "$state/failed" ] ||
@@ -1247,8 +1255,8 @@ run_inner() {
         } >"$state/env"
         touch "$state/ready"
     fi
-    while [ ! -e "$state/stop" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.5; done
-    timeout -k 5 30 niri-harness stop "$session_name" >>"$logs/harness-$side.log" 2>&1 || true
+    while [ ! -e "$state/stop" ] && kill -0 "$PPID" 2>/dev/null; do sleep 0.1; done
+    timeout -k 5 "$clear_seconds" niri-harness stop "$session_name" >>"$logs/harness-$side.log" 2>&1 || true
 }
 
 # The session's cargo, until the harness reports it ready, shortly after its window
@@ -1683,14 +1691,14 @@ cmd_start() {
             [ -e "$state/failed" ] && break
             die "the session exited early; see $logs/session-$side.log"
         fi
-        sleep 1
+        sleep 0.1
     done
     if [ -e "$state/failed" ]; then
         # The next step is usually a build, which a running side refuses.
-        local attempt
-        for attempt in $(seq 1 120); do
+        local stopped_by=$((SECONDS + 120))
+        while [ "$SECONDS" -lt "$stopped_by" ]; do
             live_session || die "$(cat "$state/failed")"
-            sleep 1
+            sleep 0.1
         done
         die "$(cat "$state/failed"); it is still stopping, see $logs/session-$side.log"
     fi
@@ -1853,9 +1861,9 @@ cmd_stop() {
     if live_session; then
         pid=$(cat "$state/pid")
         touch "$state/stop"
-        for attempt in $(seq 1 120); do
-            live_session || break
-            sleep 1
+        local stopped_by=$((SECONDS + 120))
+        while [ "$SECONDS" -lt "$stopped_by" ] && live_session; do
+            sleep 0.1
         done
         live_session && die "session $pid has not stopped after 120 seconds; see $logs"
     fi

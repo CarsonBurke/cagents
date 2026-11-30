@@ -26,8 +26,11 @@ SCRIPT = REPOSITORY / "scripts" / "native-evidence"
 AUTHORITY_NAMES = ("CAGENTS_AGENT_AUTHORITY", "CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN")
 # Bounds only a hang: every wait it guards returns as soon as its event happens.
 HANG_GUARD = 60
-# What the script's 30-second clear and harness-stop timeouts take, with their 5-second kill.
-WEDGED_STOP_SECONDS = 35
+# The clear and harness-stop timeout the wedge tests give the script (30 seconds by
+# default), and what such a timeout takes with its 5-second kill.
+WEDGED_CLEAR_SECONDS = 2
+WEDGED_CLEAR = {"CAGENTS_EVIDENCE_CLEAR_SECONDS": str(WEDGED_CLEAR_SECONDS)}
+WEDGED_STOP_SECONDS = WEDGED_CLEAR_SECONDS + 5
 # The script's default --startup-timeout, how long it waits for the harness to show a window.
 HARNESS_STARTUP_TIMEOUT = 180
 # How long a harness told to wait never shows one: past the startup timeout, so only the
@@ -1242,9 +1245,10 @@ class Evidence(unittest.TestCase):
             """,
             self.logs,
         )
-        result = self.run_tool("start", "after", check=False, timeout=WEDGED_STOP_SECONDS + HANG_GUARD)
+        result = self.run_tool("start", "after", check=False, extra=WEDGED_CLEAR,
+                               timeout=WEDGED_STOP_SECONDS + HANG_GUARD)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("still going after 30 seconds", result.stderr)
+        self.assertIn(f"still going after {WEDGED_CLEAR_SECONDS} seconds", result.stderr)
         self.assertTrue(self.lock_is_free(self.native_lock))
 
     def test_a_wedged_clear_gives_up_and_does_not_hold_the_lock(self) -> None:
@@ -1272,9 +1276,10 @@ class Evidence(unittest.TestCase):
         )
         # The mount scan runs only over a runtime left by an earlier session.
         (self.task / "rt").mkdir(exist_ok=True)
-        result = self.run_tool("start", "after", check=False, timeout=WEDGED_STOP_SECONDS + HANG_GUARD)
+        result = self.run_tool("start", "after", check=False, extra=WEDGED_CLEAR,
+                               timeout=WEDGED_STOP_SECONDS + HANG_GUARD)
         self.assertEqual(result.returncode, 1)
-        self.assertIn("still going after 30 seconds", result.stderr)
+        self.assertIn(f"still going after {WEDGED_CLEAR_SECONDS} seconds", result.stderr)
         self.assertNotIn(str(self.native_lock), (self.logs / "rm-fds").read_text())
         self.assertNotIn(str(self.native_lock), (self.logs / "awk-fds").read_text())
         self.assertTrue(self.lock_is_free(self.native_lock))
@@ -1309,9 +1314,16 @@ class Evidence(unittest.TestCase):
         self.assertEqual((self.logs / "cargo").read_text(), before)
         self.run_tool("stop")
 
+    def test_the_clear_timeout_must_be_a_whole_number_of_seconds(self) -> None:
+        for value in ("0", "1.5", "1000", "x"):
+            with self.subTest(value=value):
+                result = self.run_tool("status", check=False, extra={"CAGENTS_EVIDENCE_CLEAR_SECONDS": value})
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("CAGENTS_EVIDENCE_CLEAR_SECONDS must be 1 to 999", result.stderr)
+
     def test_a_wedged_harness_stop_cannot_keep_the_lock(self) -> None:
         self.built()
-        self.run_tool("start", "after")
+        self.run_tool("start", "after", extra=WEDGED_CLEAR)
         (self.logs / "stop-wedges").touch()
         self.run_tool("stop", check=False)
         self.wait_for(lambda: self.lock_is_free(self.native_lock), "the lock's release",
