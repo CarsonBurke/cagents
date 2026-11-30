@@ -1733,28 +1733,40 @@ prune_installed_versions() (
     if [ -n "${CAGENTS_INSTALL_OWNER_CLI:-}" ]; then
         owner_root=$(readlink -f -- "${CAGENTS_INSTALL_OWNER_CLI%/bin/cagents}") || exit 0
     fi
-    in_use='|'
-    for process_exe in /proc/[0-9]*/exe; do
-        if ! process_image=$(readlink -- "$process_exe" 2>/dev/null); then
+    # A version is in use while a process runs from its tree. One find lists
+    # every process's executable, rather than a readlink each: a busy desktop
+    # runs a thousand processes. A hidden process that may be one of ours, or
+    # a scan that misses this installer itself, keeps every version.
+    in_use=$(find /proc -mindepth 2 -maxdepth 2 -path '/proc/[0-9]*/exe' -printf '%h\t%l\n' 2>/dev/null |
+        CAGENTS_RETENTION_VERSIONS_ROOT=$versions_root CAGENTS_RETENTION_SELF=/proc/$$ \
+            CAGENTS_RETENTION_UID=$owner_uid awk -F '\t' '
+        BEGIN { root = ENVIRON["CAGENTS_RETENTION_VERSIONS_ROOT"] "/"; versions = "|" }
+        $1 == ENVIRON["CAGENTS_RETENTION_SELF"] { listed = 1 }
+        {
+            image = substr($0, length($1) + 2)
+            if (image != "") {
+                if (index(image, root) == 1) {
+                    rest = substr(image, length(root) + 1)
+                    slash = index(rest, "/")
+                    if (slash) versions = versions substr(rest, 1, slash - 1) "|"
+                }
+                next
+            }
             # A non-dumpable process can hide exe from its own user. Its
             # status still reports credentials and the kernel executable name.
-            if awk -v uid="$owner_uid" '
-                $1 == "Uid:" { owned = ($3 == uid) }
-                $1 == "State:" { live = ($2 !~ /^[ZXx]$/) }
-                $1 == "Name:" { candidate = ($2 == "ceditor" || $2 ~ /^cagents(d|-ui|-dictate|-uninsta)?$/) }
-                END { exit !(owned && live && candidate) }
-            ' "${process_exe%/exe}/status" 2>/dev/null; then
-                exit 0
-            fi
-            continue
-        fi
-        case $process_image in
-            "$versions_root"/*/*)
-                process_version=${process_image#"$versions_root/"}
-                in_use=$in_use${process_version%%/*}'|'
-                ;;
-        esac
-    done
+            status = $1 "/status"
+            owned = live = candidate = 0
+            while ((getline line < status) > 0) {
+                split(line, field, /[ \t]+/)
+                if (field[1] == "Uid:") owned = (field[3] == ENVIRON["CAGENTS_RETENTION_UID"])
+                if (field[1] == "State:") live = (field[2] !~ /^[ZXx]$/)
+                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-uninsta)?$/)
+            }
+            close(status)
+            if (owned && live && candidate) hidden = 1
+        }
+        END { if (hidden || !listed) exit 1; print versions }
+    ') || exit 0
     for old_tree in "$versions_root"/[0-9]*; do
         name=${old_tree##*/}
         case $name in
