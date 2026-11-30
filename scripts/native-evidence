@@ -624,6 +624,11 @@ fixture_env() {
     if [ -f "$fixture/dictation-input.wav" ]; then
         passed+=("CAGENTS_DICTATION_INPUT=wav:$fixture/dictation-input.wav")
     fi
+    # The device's load the status bar shows, fixed in place of this
+    # machine's, such as `cpu=18,memory=42,disk=57` (src/device_stats.rs).
+    if [ -f "$fixture/device-stats" ]; then
+        passed+=("CAGENTS_DEVELOPMENT_DEVICE_STATS=$(<"$fixture/device-stats")")
+    fi
     env -i "${passed[@]}" \
         HOME="$fixture/home" XDG_RUNTIME_DIR="$runtime" \
         CLAUDE_CONFIG_DIR="$fixture/home/.claude" CODEX_HOME="$fixture/home/.codex" \
