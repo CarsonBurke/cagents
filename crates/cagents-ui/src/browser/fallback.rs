@@ -593,10 +593,8 @@ struct WaylandLease {
     attached: Cell<(u32, u32)>,
     /// Sent from the UI thread: see `SubsurfacePosition`.
     position: Arc<SubsurfacePosition>,
-    /// Protocol state already sent or committed, so a pan that only moves the
-    /// card does not re-send an unchanged source rectangle or destination
-    /// every frame.
-    latched_position: Cell<Option<(i32, i32)>>,
+    /// Viewport state already sent, so a pan that only moves the card does
+    /// not re-send an unchanged source rectangle or destination every frame.
     latched_destination: Cell<Option<(i32, i32)>>,
     latched_source: Cell<Option<(u32, u32, u32, u32)>>,
 }
@@ -684,7 +682,6 @@ impl WaylandLease {
             placement: Cell::new(SurfacePlacement::unclipped(viewport_size, scale_factor)),
             attached: Cell::new((viewport_size.width, viewport_size.height)),
             position,
-            latched_position: Cell::new(None),
             latched_destination: Cell::new(None),
             latched_source: Cell::new(None),
         };
@@ -696,20 +693,17 @@ impl WaylandLease {
     }
 
     /// Sends the viewport state implied by the current placement against a
-    /// buffer of size `buffer`, skipping requests whose value has not changed.
-    /// Returns whether any of it changed, or the UI thread moved the child,
-    /// and so this surface needs a commit.
+    /// buffer of size `buffer`, skipping requests whose value has not changed,
+    /// just before a commit of this surface. Returns whether any of it
+    /// changed, or the UI thread moved the child since its last commit, and
+    /// so a commit is needed if none was coming.
     fn apply_placement(&self, buffer: (u32, u32)) -> bool {
         let delta = placement_delta(
             self.placement.get(),
             buffer,
-            self.latched_position.get(),
             self.latched_destination.get(),
             self.latched_source.get(),
         );
-        if let Some(position) = delta.position {
-            self.latched_position.set(Some(position));
-        }
         if let Some((width, height)) = delta.destination {
             self.viewport.set_destination(width, height);
             self.latched_destination.set(Some((width, height)));
@@ -723,7 +717,8 @@ impl WaylandLease {
             );
             self.latched_source.set(Some(source));
         }
-        delta.position.is_some() || delta.destination.is_some() || delta.source.is_some()
+        let moved = self.position.take_uncommitted();
+        moved || delta.destination.is_some() || delta.source.is_some()
     }
 }
 
@@ -736,14 +731,22 @@ impl WaylandLease {
 ///
 /// The UI thread commits the parent, after its widgets update, so it sends
 /// the position as the widget places the pane, and that frame's commit
-/// carries it. The engine, which owns the child's commits, then commits the
-/// child for a placement that moved it (see [`PlacementDelta::position`]); the
-/// placement reaches the engine after the position was sent, so that commit
-/// follows it. Before, the engine sent the position itself and committed the
-/// child only when its viewport changed: a pane that only moved kept its old
-/// place on Smithay until its page next painted, so a still page stayed over
-/// a neighbour's slot, and elsewhere a position sent after the window's last
-/// commit waited for another (#5680).
+/// carries it. The engine owns the child's commits: before each one it asks
+/// [`SubsurfacePosition::take_uncommitted`] whether a position was sent since
+/// the child's last commit, and commits for that even when nothing else
+/// changed. The placement reaches the engine after the position was sent, so
+/// the child commits after it. Asking what the child last committed, rather
+/// than comparing with the placement the engine last saw, also covers a pane
+/// that slides away and back while it paints: the paint commits the move
+/// away, and the return, to a placement the engine already knew, still
+/// commits.
+///
+/// Before, the engine sent the position itself and committed the child only
+/// when its viewport changed: a pane that only moved kept its old place on
+/// Smithay until its page next painted, so a still page stayed over a
+/// neighbour's slot, or short of its own by the last animation step, and
+/// elsewhere a position sent after the window's last commit waited for
+/// another (#5680).
 ///
 /// The engine attaches the child once it exists, before committing it, and
 /// detaches it before destroying it; until then the position is kept, and
@@ -758,6 +761,8 @@ struct PositionState<S> {
     requested: (i32, i32),
     /// What the current child was last sent.
     sent: Option<(i32, i32)>,
+    /// Whether the child has been sent a position since it last committed.
+    uncommitted: bool,
 }
 
 /// A child surface that can be moved within its parent.
@@ -784,6 +789,7 @@ impl<S> Default for SubsurfacePosition<S> {
                 subsurface: None,
                 requested: (0, 0),
                 sent: None,
+                uncommitted: false,
             }),
         }
     }
@@ -820,6 +826,15 @@ impl<S: Positioned> SubsurfacePosition<S> {
         let mut state = self.state();
         state.subsurface = None;
         state.sent = None;
+        state.uncommitted = false;
+    }
+
+    /// The engine is about to commit the child: returns whether it was sent a
+    /// position since its last commit, which a compositor applying the
+    /// position with the child needs a commit for. A position sent after this
+    /// returns waits for the next one.
+    pub(crate) fn take_uncommitted(&self) -> bool {
+        std::mem::take(&mut self.state().uncommitted)
     }
 }
 
@@ -830,16 +845,15 @@ impl<S: Positioned> PositionState<S> {
         {
             subsurface.set_position(self.requested.0, self.requested.1);
             self.sent = Some(self.requested);
+            self.uncommitted = true;
         }
     }
 }
 
-/// The requests a placement still needs, given what was already sent.
+/// The viewport requests a placement still needs, given what was already
+/// sent. The position is the UI thread's: see [`SubsurfacePosition`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct PlacementDelta {
-    /// A position the child has not committed yet. The UI thread sends it;
-    /// the child commits it for compositors that apply it with the child.
-    pub position: Option<(i32, i32)>,
     pub destination: Option<(i32, i32)>,
     pub source: Option<(u32, u32, u32, u32)>,
 }
@@ -854,18 +868,15 @@ pub(crate) struct PlacementDelta {
 pub(crate) fn placement_delta(
     placement: SurfacePlacement,
     buffer: (u32, u32),
-    latched_position: Option<(i32, i32)>,
     latched_destination: Option<(i32, i32)>,
     latched_source: Option<(u32, u32, u32, u32)>,
 ) -> PlacementDelta {
-    let position = (placement.logical_x, placement.logical_y);
     let destination = (
         placement.logical_width.max(1),
         placement.logical_height.max(1),
     );
     let source = clamp_source(placement, buffer);
     PlacementDelta {
-        position: (latched_position != Some(position)).then_some(position),
         destination: (latched_destination != Some(destination)).then_some(destination),
         source: (latched_source != Some(source)).then_some(source),
     }
@@ -1223,13 +1234,12 @@ mod tests {
         // but Mesa's next swap still attaches its existing 1280x800 buffer.
         let requested = clipped(0, 0, 950, 895);
         let draw = observed_draw_size(1280, 800);
-        let pending = placement_delta(requested, (draw.width, draw.height), None, None, None);
+        let pending = placement_delta(requested, (draw.width, draw.height), None, None);
         assert_eq!(pending.source, Some((0, 0, 950, 800)));
         let resized = observed_draw_size(950, 895);
         let next = placement_delta(
             requested,
             (resized.width, resized.height),
-            pending.position,
             pending.destination,
             pending.source,
         );
@@ -1295,32 +1305,20 @@ mod tests {
     }
 
     #[test]
-    fn a_pan_that_only_moves_the_card_only_commits_the_move() {
+    fn a_pan_that_only_moves_the_card_sends_no_viewport_requests() {
         let placement = clipped(0, 0, 480, 600);
         let buffer = (480, 600);
-        let latched = placement_delta(placement, buffer, None, None, None);
-        assert!(
-            latched.position.is_some() && latched.destination.is_some() && latched.source.is_some()
-        );
+        let latched = placement_delta(placement, buffer, None, None);
+        assert!(latched.destination.is_some() && latched.source.is_some());
 
         let moved = SurfacePlacement {
             logical_x: placement.logical_x + 7,
             ..placement
         };
-        // The child still commits, for a compositor that applies the
-        // position with it, but no viewport request is sent again.
+        // The UI thread sends the move, so no viewport request is sent again.
         assert_eq!(
-            placement_delta(
-                moved,
-                buffer,
-                latched.position,
-                latched.destination,
-                latched.source
-            ),
-            PlacementDelta {
-                position: Some((17, 20)),
-                ..PlacementDelta::default()
-            }
+            placement_delta(moved, buffer, latched.destination, latched.source),
+            PlacementDelta::default()
         );
     }
 
@@ -1383,18 +1381,52 @@ mod tests {
     }
 
     #[test]
+    fn a_move_counts_until_the_child_next_commits() {
+        let position = SubsurfacePosition::default();
+        let child = Child::default();
+        position.attach(child.clone());
+        // Creation commits the child at its first position.
+        assert!(position.take_uncommitted());
+        assert!(!position.take_uncommitted());
+        position.place((800, 44));
+        assert!(position.take_uncommitted());
+        // An unchanged placement sends nothing, so needs no commit.
+        position.place((800, 44));
+        assert!(!position.take_uncommitted());
+        position.detach();
+        position.place((30, 44));
+        assert!(!position.take_uncommitted());
+    }
+
+    #[test]
+    fn a_pane_moved_away_and_back_while_painting_still_commits_its_return() {
+        // The strip slides a pane from A to B and back before its engine
+        // reads the placement, while a paint commits the child: that commit
+        // applied B on a compositor that keeps the position with the child.
+        // The engine's latest placement is A again, the one it last saw, so
+        // only the record of what the child committed can tell it to commit.
+        let position = SubsurfacePosition::default();
+        let child = Child::default();
+        position.place((800, 44));
+        position.attach(child.clone());
+        position.take_uncommitted();
+        position.place((30, 44));
+        assert!(position.take_uncommitted(), "the paint's commit applies B");
+        position.place((800, 44));
+        assert_eq!(child.sent(), [(800, 44), (30, 44), (800, 44)]);
+        assert!(
+            position.take_uncommitted(),
+            "the return to A needs a commit"
+        );
+    }
+
+    #[test]
     fn an_unchanged_placement_needs_no_requests_at_all() {
         let placement = clipped(12, 34, 100, 200);
         let buffer = (480, 600);
-        let first = placement_delta(placement, buffer, None, None, None);
+        let first = placement_delta(placement, buffer, None, None);
         assert_eq!(
-            placement_delta(
-                placement,
-                buffer,
-                first.position,
-                first.destination,
-                first.source
-            ),
+            placement_delta(placement, buffer, first.destination, first.source),
             PlacementDelta::default()
         );
     }
@@ -1404,18 +1436,12 @@ mod tests {
         // The clip the widget asked for is remembered, so the first present at
         // the grown size restores the full requested region.
         let placement = clipped(0, 0, 900, 1200);
-        let cropped = placement_delta(placement, (480, 600), None, None, None);
+        let cropped = placement_delta(placement, (480, 600), None, None);
         assert_eq!(cropped.source, Some((0, 0, 480, 600)));
 
-        let grown = placement_delta(
-            placement,
-            (900, 1200),
-            cropped.position,
-            cropped.destination,
-            cropped.source,
-        );
+        let grown = placement_delta(placement, (900, 1200), cropped.destination, cropped.source);
         assert_eq!(grown.source, Some((0, 0, 900, 1200)));
-        assert_eq!(grown.position, None);
+        assert_eq!(grown.destination, None);
     }
 }
 

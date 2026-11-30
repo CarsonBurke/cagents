@@ -247,13 +247,13 @@ impl Presenter {
             content: (1, 1),
             placement,
             position,
-            latched_position: None,
             latched_destination: None,
             latched_source: None,
             visible: true,
             _shared: shared,
         };
         pane.position.attach(pane.subsurface.clone());
+        pane.position.take_uncommitted();
         pane.surface.commit();
         Ok(pane)
     }
@@ -342,7 +342,6 @@ pub(super) struct PaneSurface {
     placement: SurfacePlacement,
     /// Sent from the UI thread: see `SubsurfacePosition`.
     position: Arc<SubsurfacePosition>,
-    latched_position: Option<(i32, i32)>,
     latched_destination: Option<(i32, i32)>,
     latched_source: Option<(u32, u32, u32, u32)>,
     visible: bool,
@@ -521,19 +520,16 @@ impl PaneSurface {
     }
 
     /// Sends what changed of the viewport, against the painted part of the
-    /// buffer attached last. Returns whether the surface needs a commit: for
-    /// that, or for a move the UI thread sent.
+    /// buffer attached last, just before a commit of this surface. Returns
+    /// whether a commit is needed if none was coming: for that, or for a move
+    /// the UI thread sent since the last commit.
     fn apply_placement(&mut self) -> bool {
         let delta = placement_delta(
             self.placement,
             self.content,
-            self.latched_position,
             self.latched_destination,
             self.latched_source,
         );
-        if delta.position.is_some() {
-            self.latched_position = delta.position;
-        }
         if let Some((width, height)) = delta.destination {
             self.viewport.set_destination(width, height);
             self.latched_destination = Some((width, height));
@@ -547,7 +543,8 @@ impl PaneSurface {
             );
             self.latched_source = Some(source);
         }
-        delta.position.is_some() || delta.destination.is_some() || delta.source.is_some()
+        let moved = self.position.take_uncommitted();
+        moved || delta.destination.is_some() || delta.source.is_some()
     }
 }
 

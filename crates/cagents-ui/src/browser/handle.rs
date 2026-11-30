@@ -700,6 +700,8 @@ impl BrowserHandle {
         buffer: PhysicalViewport,
         placement: SurfacePlacement,
     ) -> Result<(), BrowserError> {
+        // First: the engine commits the child once it reads the placement,
+        // and that commit must follow the position.
         self.mailbox
             .position()
             .place((placement.logical_x, placement.logical_y));
