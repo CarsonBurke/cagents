@@ -419,15 +419,22 @@ fn prune(builds: &Path, keep: &str) {
             continue;
         }
         let path = entry.path();
-        if staged {
-            remove(&path);
+        // Pruning is housekeeping: a failure is reported, and never fails the
+        // build that has already succeeded.
+        let pruned = if staged {
+            try_remove(&path)
         } else if !complete(&path) || stale(&path) {
             // Out of its key's name first: a removal killed halfway then
             // leaves a staging directory, never a build that looks complete.
             let doomed = path.with_extension("staging");
-            remove(&doomed);
-            rename(&path, &doomed);
-            remove(&doomed);
+            try_remove(&doomed)
+                .and_then(|()| fs::rename(&path, &doomed))
+                .and_then(|()| try_remove(&doomed))
+        } else {
+            Ok(())
+        };
+        if let Err(error) = pruned {
+            println!("cargo:warning=could not prune {}: {error}", path.display());
         }
     }
 }
