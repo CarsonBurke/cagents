@@ -53,7 +53,7 @@ def held():
         return False
 
 def record(**extra):
-    event = dict(phase=phase, program=program, pid=os.getpid(), arguments=sys.argv[1:],
+    event = dict(phase=phase, program=program, pid=os.getpid(), group=os.getpgrp(), arguments=sys.argv[1:],
                  cwd=os.getcwd(), held=held(),
                  protected={name: os.environ[name] for name in
                             ("HOME", "CODEX_HOME", "CAGENTS_AGENT_AUTHORITY")})
@@ -612,6 +612,53 @@ class TestLib(unittest.TestCase):
         self.assertEqual(self.invoke("cli", "module::one").returncode, 1)
         self.assertEqual(len(self.checks()), 1)
 
+    def on_a_build_host(self):
+        """The environment of a caller whose gate builds on a build host."""
+        # A stand-in for the offload: a build host, a hold that runs its
+        # command with the marker, and builds run here with fixture Cargo.
+        offload = self.root / "scripts/cargo-offload"
+        offload.write_text(
+            "#!/usr/bin/python3\nimport json, os, subprocess, sys\nfrom pathlib import Path\n"
+            "root = Path(os.environ['TEST_ROOT'])\n"
+            "arguments = sys.argv[1:]\n"
+            "if arguments[:1] == ['--host']:\n"
+            "    if os.environ.get('CAGENTS_BUILD_REMOTE') == 'local':\n"
+            "        sys.exit(75)\n"
+            "    print('fixture-host')\n"
+            "    sys.exit(0)\n"
+            "with open(root / 'offloaded.jsonl', 'a') as log:\n"
+            "    log.write(json.dumps([arguments[0], os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD')]) + '\\n')\n"
+            "if arguments[0] == '--hold':\n"
+            "    environment = dict(os.environ, CAGENTS_BUILD_OFFLOAD_HELD='fixture-hold')\n"
+            "    sys.exit(subprocess.run(arguments[1:], env=environment).returncode)\n"
+            "os.execvp('cargo', ['cargo', *arguments])\n")
+        offload.chmod(0o755)
+        lane = self.root / "scripts/cargo-lane"
+        lane.write_text(
+            "#!/usr/bin/python3\nimport json, os, sys\nfrom pathlib import Path\n"
+            "root = Path(os.environ['TEST_ROOT'])\n"
+            "with open(root / 'checked.jsonl', 'a') as log:\n"
+            "    log.write(json.dumps([os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD'), *sys.argv[1:2]]) + '\\n')\n"
+            "sys.exit(json.loads((root / 'control.json').read_text()).get('check_exit', 0))\n")
+        env = dict(self.env)
+        del env["CAGENTS_BUILD_REMOTE"]
+        return env
+
+    def test_on_a_build_host_the_tests_and_their_check_share_one_held_slot(self):
+        env = self.on_a_build_host()
+        result = self.invoke("cli", "module::one", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        offloaded = [json.loads(line) for line in (self.root / "offloaded.jsonl").read_text().splitlines()]
+        self.assertEqual(offloaded, [["--hold", None], ["test", "fixture-hold"]])
+        self.assertEqual(self.checks(), [["fixture-hold", "clippy"]])
+        self.assertEqual({tuple(event["arguments"]) for event in self.events("test")},
+                         {("--exact", "module::one")})
+        # The hold ends with the command, whose status is the task's.
+        (self.root / "offloaded.jsonl").unlink()
+        self.configure(test_exit=43)
+        self.assertEqual(self.invoke("cli", "module::one", env=env).returncode, 43)
+        self.assertEqual(len((self.root / "offloaded.jsonl").read_text().splitlines()), 2)
+
     def test_compile_diagnostics_and_failure_status_are_preserved(self):
         self.configure(diagnostics=True, build_exit=41)
         result = self.invoke("cli", "module::one")
@@ -952,8 +999,9 @@ json.dump(dict(stopped=stopped, shell=os.getpgrp(), job=job.pid, resumed=resumed
                ended=os.tcgetpgrp(0), status=os.waitstatus_to_exitcode(status)),
           open(report, "w"))
 """)
-        for mode in ("bg", "fg"):
-            with self.subTest(mode=mode):
+        held = self.on_a_build_host()
+        for mode, env in (("bg", self.env), ("fg", self.env), ("fg", held), ("bg", held)):
+            with self.subTest(mode=mode, held=env is held):
                 self.clear()
                 self.configure(hold="test", no_stdin=True)
                 report = self.root / f"report-{mode}.json"
@@ -964,7 +1012,7 @@ json.dump(dict(stopped=stopped, shell=os.getpgrp(), job=job.pid, resumed=resumed
                         [sys.executable, "-I", "-B", str(shell), mode, str(report), str(HANG_GUARD / 2),
                          sys.executable, "-I", "-B", str(self.root / "scripts/test-lib"), "cli",
                          "module::one"],
-                        cwd=self.root / "caller", env=self.env, stdin=terminal,
+                        cwd=self.root / "caller", env=env, stdin=terminal,
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                         start_new_session=True)
                 finally:
@@ -980,7 +1028,7 @@ json.dump(dict(stopped=stopped, shell=os.getpgrp(), job=job.pid, resumed=resumed
                 self.assertTrue(result["stopped"], result)
                 self.assertEqual(result["status"], 0, stderr)
                 self.assertEqual(result["resumed"], result["shell"] if mode == "bg" else
-                                 self.events("cargo-run")[0]["pid"], result)
+                                 self.events("cargo-run")[0]["group"], result)
                 # Ended, the job hands back only a terminal it held.
                 self.assertEqual(result["ended"], result["shell"] if mode == "bg" else result["job"],
                                  result)

@@ -316,7 +316,10 @@ does, and their status is that check's. A method only tests called reached
 main that way (#3006, fixed by #3035): its author ran a narrowed test lane and
 no check. On fw16 this check took about 20 s to compile where the slot had
 checked before and 70 to 95 s where it had not, after a narrowed UI test build
-of about 3 minutes, and it waits for its own build slot. It does not check the
+of about 3 minutes. `test:lib` builds its tests and checks the lane under one
+`exec --hold` of a build host slot, so it waits for a slot there once and the
+check finds the slot the tests built in; building here, each still waits for
+its own shares, as the hold would keep them through the tests. It does not check the
 test targets the narrowed run skipped, so before review still run the lane's
 check, or its tests with every target. `scripts/cargo-gate check -p cagents --features ui`
 without `--package cagents-ui` checks only the shared library, not the
@@ -1186,9 +1189,10 @@ script of builds, such as `scripts/build-ceditor-product`, builds there too,
 each command with its own admission. `scripts/cargo-gate exec --hold COMMAND`
 leases one slot there first and holds it until COMMAND exits: each gated Cargo
 command in it builds in that slot, one at a time, taking its memory shares
-there as it builds. It is for a script that only builds, such as the
+there as it builds. It is for a script that only builds or tests there, such as the
 development runner's three: a launch waits for a slot once rather than three
-times. Tests run in that slot too. A Cargo command run from another checkout,
+times. Tests run in that slot too, as `test:lib`'s do before it checks the
+lane there. A Cargo command run from another checkout,
 or after the hold's lease has ended, leases a slot of its own. Anything slow
 between its builds would keep the slot leased while it ran, so leave `--hold`
 off for such a script. A Cargo
@@ -1259,7 +1263,19 @@ is left to compile. A
 build copies the
 checkout's tracked and untracked, not ignored, files into a free slot and
 removes the slot's other files. It prefers the slot this worktree used last,
-then one another worktree has built in. A slot's checkout path never changes,
+then one another worktree has built in, the one leased least lately. When each
+of the worktree's own slots is busy, as with another of its commands, the
+build waits for one, outside the queue, while the time that command is
+expected still to take is less than what moving costs: the host records how
+long each lease held its slot (`holds.log` beside the slots) and what kind of
+command it was, such as a `check` or a `test` that runs there, or a hold by
+the script it runs. It compares recent leases of the waiting command's kind
+that moved to another worktree's slot with those that stayed, and the holder
+with recent leases of its kind that had lasted as long. It starts waiting
+only when another worktree's slot is free, and otherwise keeps its place in
+line. It says so, and until the record has enough of both it does not wait.
+`leases.log` records each lease, whether it found the worktree's own slot and
+how long it waited for it. A slot's checkout path never changes,
 so a worktree reuses what any other built in that slot and recompiles only
 what differs. Files are copied when their content differs, and a copied file
 gets the time it arrives: Cargo judges the checkout's crates, including the
@@ -1276,7 +1292,11 @@ took 4 to 6 seconds of each command on fw16, whose slots' sources are rarely
 in its page cache; a slot's first comparison still reads its copy once. A
 digest is kept only for a file last written over 2 seconds before it was
 read, since a second write within a file system's timestamp granularity can
-leave the same status. The command runs there through `scripts/build-host`, which the gate
+leave the same status. Where Cargo puts the build's output there, which
+`cargo metadata` says, the slot keeps by the status of the checkout's
+manifests, lock files, Cargo settings and toolchain pins, of the settings
+above it and of the toolchain, and by Cargo's environment, so it asks Cargo
+again only once one of them changes. The command runs there through `scripts/build-host`, which the gate
 sends with it, exactly as the gate builds [on the host that
 compiles](#sharing-a-host-between-several-checkouts): it takes its memory shares from the
 same lock files as builds started there, runs in `background-cagents.slice` with

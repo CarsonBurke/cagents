@@ -33,7 +33,7 @@ fi
 # checkout whose gate is older than the installed one runs the installed one,
 # so a worktree that has fallen behind main does not keep main's fixes from its
 # builds.
-gate_version=50
+gate_version=51
 installed=${CAGENTS_BUILD_INSTALLED_GATE-/var/tmp/cagents-cargo-gate}
 # The helpers this gate runs are the ones beside the file it is, so an
 # installed gate keeps its own while a newer installation takes its name.
@@ -97,7 +97,7 @@ with the reason.
 `exec` runs any command, such as a script of several Cargo builds, with a
 `cargo` first on PATH that leads back to this gate, so every Cargo command in
 it builds on that host, each admitted there on its own. With --hold, for a
-script that only builds, one slot there is leased first and held until
+script that only builds or tests, one slot there is leased first and held until
 COMMAND exits: its Cargo commands build in that slot one at a time.
 
 With CAGENTS_BUILD_REMOTE=local, or on the build host itself, commands build

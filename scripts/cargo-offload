@@ -136,6 +136,14 @@ SUPPLIED = "CAGENTS_BUILD_METADATA_SUPPLIED"
 DIRECTORIES_MARKER = "cargo-offload-directories "
 
 
+def cargo_setting(name):
+    """Whether the checkout's file `name` is a manifest, lock file, Cargo
+    setting or toolchain pin: what `cargo metadata` describes."""
+    directory, _, base = name.rpartition(b"/")
+    return base in (b"Cargo.toml", b"Cargo.lock", b"rust-toolchain", b"rust-toolchain.toml") or (
+        base in (b"config", b"config.toml") and directory.rpartition(b"/")[2] == b".cargo")
+
+
 class Refusal(Exception):
     """The command compiles, but the build host cannot run it faithfully."""
 
@@ -883,6 +891,14 @@ GIB = 2**30
 SLOT_DISK = int(os.environ.get("CAGENTS_OFFLOAD_SLOT_DISK_BYTES") or 50 * GIB)
 # The most the record of leases, leases.log in each repository's slots, holds.
 LEASE_RECORD_BYTES = 1 << 20
+# A lease whose checkout's own slot is busy, as with another of its commands,
+# waits for it while the time that command is expected still to take, by how
+# long the slots' recent leases lasted, is less than what a lease that moved
+# took longer than one that stayed. Until the record of how long leases last
+# has the measure, it does not wait.
+HOLDS_CONSIDERED = 400
+HOLDS_NEEDED = 10
+OWN_WAIT_MOST = 600
 # How long a new slot is taken to be filling to that size.
 SLOT_FILLS = 12 * 3600
 # The most incremental compilation state a slot keeps, unless its lease names
@@ -1360,6 +1376,72 @@ def trim_free(base, budget, floor, mine=None):
     return trimmed
 
 
+def record_line(path, entry):
+    """Adds `entry` to the record at `path`, one line each, the older half
+    dropped past a bound."""
+    try:
+        if os.path.exists(path) and os.path.getsize(path) > LEASE_RECORD_BYTES:
+            with open(path) as file:
+                kept = file.readlines()
+            temporary = f"{path}.{os.getpid()}.new"
+            with open(temporary, "w") as file:
+                file.writelines(kept[len(kept) // 2:])
+            os.replace(temporary, path)
+        with open(path, "a") as file:
+            file.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+
+
+def recent_holds(base):
+    """How long the latest leases of the repository's slots were held, in
+    seconds, whether each was its checkout's own slot, and its kind."""
+    try:
+        with open(os.path.join(base, "holds.log")) as file:
+            lines = file.readlines()[-HOLDS_CONSIDERED:]
+    except OSError:
+        return []
+    holds = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+            holds.append((float(entry["held"]), bool(entry["own"]), str(entry.get("kind", ""))))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return holds
+
+
+def median(values):
+    values = sorted(values)
+    return values[len(values) // 2] if values else None
+
+
+def worth_waiting(holds, kind):
+    """How much longer a lease of `kind` that moved to another checkout's
+    slot took than one that stayed in its own, by those of its kind when
+    there are enough, or None without enough of either."""
+    for alike in ([hold for hold in holds if hold[2] == kind], holds):
+        moved = [held for held, own, _ in alike if not own]
+        stayed = [held for held, own, _ in alike if own]
+        if len(moved) >= HOLDS_NEEDED and len(stayed) >= HOLDS_NEEDED:
+            return max(0.0, min(OWN_WAIT_MOST, median(moved) - median(stayed)))
+    return None
+
+
+def expected_rest(holds, held, kind=None, own=None):
+    """How much longer a lease of `kind`, in its checkout's own slot or not,
+    held for `held` seconds is expected to be held: by the recent ones like
+    it that lasted longer, those of its kind as much in their own slot, else
+    those of its kind, else those as much in their own, else all; None
+    without enough."""
+    for alike in (lambda hold: hold[2] == kind and hold[1] == own, lambda hold: hold[2] == kind,
+                  lambda hold: hold[1] == own, lambda hold: True):
+        longer = [length - held for length, *_ in filter(alike, holds) if length > held]
+        if len(longer) >= HOLDS_NEEDED:
+            return median(longer)
+    return None
+
+
 def read_claim(slot):
     try:
         with open(os.path.join(slot, "claim")) as file:
@@ -1369,6 +1451,98 @@ def read_claim(slot):
         return {}
 
 ''' + LEASE_PROOF + SOURCE_DIGESTS + r'''
+# The most descriptions of the checkout's workspace each slot keeps, and what
+# they hold; another gate's do not serve.
+METADATA_KEPT = 8
+METADATA_FORMAT = 1
+# Configuration files Cargo and rustup read in a directory and in each above it.
+SETTINGS_FILES = (".cargo/config", ".cargo/config.toml", "Cargo.toml",
+                  "rust-toolchain", "rust-toolchain.toml")
+
+
+def metadata_key(slot, cwd, command, environment, manifests):
+    """What `cargo metadata`, run as `command` in `cwd`, says depends on:
+    the checkout's manifests and Cargo settings, named by the caller, those
+    in the directories above, the toolchain and the environment. None
+    without the caller's names."""
+    if not isinstance(manifests, list) or not all(isinstance(name, str) for name in manifests):
+        return None
+    home = environment.get("HOME") or os.path.expanduser("~")
+    cargo_home = environment.get("CARGO_HOME") or os.path.join(home, ".cargo")
+    rustup_home = environment.get("RUSTUP_HOME") or os.path.join(home, ".rustup")
+    paths = [os.path.join(slot, "src", name) for name in sorted(manifests)]
+    directory = cwd
+    while True:
+        paths += [os.path.join(directory, name) for name in SETTINGS_FILES]
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            break
+        directory = parent
+    paths += [os.path.join(cargo_home, "config"), os.path.join(cargo_home, "config.toml"),
+              os.path.join(rustup_home, "settings.toml"), os.path.join(rustup_home, "toolchains"),
+              shutil.which(command[0], path=environment.get("PATH")) or command[0]]
+    # Files the command names, such as a `--config` file, and the record
+    # rustup rewrites as it updates a toolchain in place.
+    paths += [word for word in command[1:] if os.path.isabs(word)]
+    try:
+        hashes = os.path.join(rustup_home, "update-hashes")
+        paths += [os.path.join(hashes, name) for name in sorted(os.listdir(hashes))]
+    except OSError:
+        pass
+    statuses = []
+    for path in paths:
+        try:
+            statuses.append(source_status(os.stat(path)))
+        except OSError:
+            statuses.append(None)
+    settings = sorted((name, value) for name, value in environment.items()
+                      if name.startswith(("CARGO_", "RUSTUP_", "RUSTC")) or name in ("PATH", "HOME"))
+    return hashlib.sha256(json.dumps([METADATA_FORMAT, cwd, command, settings, paths, statuses])
+                          .encode()).hexdigest()
+
+
+def cached_metadata(slot, key):
+    """The description of the workspace kept under `key`, or None."""
+    if key is None:
+        return None
+    try:
+        with open(os.path.join(slot, "metadata-cache")) as file:
+            entry = json.load(file).get(key)
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(entry, dict) or not isinstance(entry.get("target"), str) \
+            or not isinstance(entry.get("build"), str) or not isinstance(entry.get("members"), list):
+        return None
+    return entry
+
+
+def cache_metadata(slot, key, described):
+    """Keeps `described` under `key`, with the slot's latest others."""
+    if key is None:
+        return
+    path = os.path.join(slot, "metadata-cache")
+    try:
+        with open(path) as file:
+            kept = json.load(file)
+        if not isinstance(kept, dict):
+            kept = {}
+    except (OSError, ValueError):
+        kept = {}
+    kept.pop(key, None)
+    kept[key] = dict(described, used=time.time())
+    newest = sorted(kept.items(), key=lambda item: item[1].get("used", 0)
+                    if isinstance(item[1], dict) else 0)[-METADATA_KEPT:]
+    temporary = f"{path}.{os.getpid()}.{os.urandom(4).hex()}"
+    try:
+        with open(temporary, "x") as file:
+            json.dump(dict(newest), file)
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+
 def slot_indices(base):
     """The slots made so far, in order."""
     try:
@@ -1459,11 +1633,16 @@ if command == "lease":
     build = sys.argv[7] if len(sys.argv) > 7 else ""
     # The most incremental compilation state the slot keeps, in GiB.
     budget = int(sys.argv[8]) * GIB if len(sys.argv) > 8 and sys.argv[8] else INCREMENTAL_BUDGET
+    # What kind of command it is, such as `check`, `test` or a `hold`, by
+    # which the record of leases says how long one like it takes.
+    kind = sys.argv[9] if len(sys.argv) > 9 else ""
     os.makedirs(base, exist_ok=True)
     leases = []
     waiting_for = None
     proof_gate = threading.Lock()
     lease_proof = None
+    # When and how the slot was leased, for the record of how long it was held.
+    granted = None
     def release():
         # Revoke new admission before waiting for already-admitted work.
         # Keep proof_gate through exit so startup cannot publish afterwards.
@@ -1475,6 +1654,9 @@ if command == "lease":
         if leases:
             with open(os.path.join(leases[0], "running"), "a") as running:
                 fcntl.flock(running, fcntl.LOCK_EX)
+            if granted is not None:
+                record_line(os.path.join(base, "holds.log"),
+                            dict(granted, held=round(time.time() - granted["time"], 1)))
         os._exit(0)
     until_closed(release)
     # Waiters line up on a queue lock, and the one at its head takes the
@@ -1552,17 +1734,59 @@ if command == "lease":
             recency = -leased_at(index) if own else leased_at(index) if made else 0
             return (not own, not made, recency, index)
         return sorted(indices, key=order), None
+    # Whether this lease waits for its checkout's own slot, held by
+    # another of its commands, rather than take another checkout's: since
+    # when, and until when the record of leases says it is worth it.
+    own_wait = None
+    own_waited = None
+    def waiting_for_own(order):
+        """Whether to go on waiting for one of this checkout's own slots,
+        all busy, rather than take another checkout's: until the wait is
+        no longer worth it, or another checkout took the slot."""
+        global own_wait, own_waited
+        mine = [index for index in order if owner(index) == key]
+        now = time.time()
+        if own_wait is None:
+            if own_waited is not None or not mine:
+                return False
+            holds = recent_holds(base)
+            own_wait = (now, worth_waiting(holds, kind), holds)
+        since, worth, holds = own_wait
+        # The command holding one is expected to take as long again as the
+        # recent leases like it that lasted longer than it has so far.
+        def rest(index):
+            claim = read_claim(os.path.join(base, f"slot-{index}"))
+            return expected_rest(holds, now - leased_at(index) / 1e9,
+                                 claim.get("kind"), claim.get("own"))
+        left = min((rest(index) for index in mine),
+                   key=lambda left: float("inf") if left is None else left, default=None)
+        if worth is None or left is None or left >= worth or now - since >= worth:
+            own_waited = now - since
+            own_wait = None
+            return False
+        return True
     while True:
         order, why = candidates()
-        if why != "same" and queue.closed:
+        if own_wait is not None and not waiting_for_own(order):
+            # Given up: back in line, then on to another slot.
+            queue = join_queue()
+            order, why = candidates()
+        if why != "same" and queue.closed and own_wait is None:
             # The build it waited for has ended: back in line, behind the
             # builds that went on meanwhile.
             queue = join_queue()
             order, why = candidates()
         # A slot is taken only from the head of the queue: one that waited
-        # for the same build, once it ends, gets back in line first.
+        # for the same build, once it ends, gets back in line first. One
+        # waiting for its own, out of the queue, takes no other.
+        taken = False
         for index in order if why != "same" else ():
             slot = os.path.join(base, f"slot-{index}")
+            if owner(index) != key and (own_wait is not None or (
+                    # With nowhere else to go, it stays in line, its own
+                    # slots first.
+                    not (os.path.isdir(slot) and leased(slot)) and waiting_for_own(order))):
+                break
             if not os.path.isdir(slot):
                 os.makedirs(os.path.join(slot, "src"), exist_ok=True)
                 open(os.path.join(slot, "made"), "a").close()
@@ -1573,15 +1797,17 @@ if command == "lease":
             except BlockingIOError:
                 lock.close()
                 continue
+            taken = True
             break
-        else:
-            if why == "same":
+        if not taken:
+            if why == "same" or own_wait is not None:
                 # Out of the queue meanwhile, which other builds go on through.
                 queue.close()
-                if waiting_for != why:
-                    say("wait same")
+                reason = "same" if why == "same" else "own"
+                if waiting_for != reason:
+                    say("wait " + reason)
                     announced = True
-                    waiting_for = why
+                    waiting_for = reason
             elif not announced:
                 say("wait")
                 announced = True
@@ -1591,23 +1817,17 @@ if command == "lease":
     leases.append(slot)
     # Which leases found their checkout's own slot, the affinity the order
     # above is for: one line each, the older half dropped past a bound.
-    try:
-        record = os.path.join(base, "leases.log")
-        if os.path.exists(record) and os.path.getsize(record) > LEASE_RECORD_BYTES:
-            with open(record) as file:
-                kept = file.readlines()
-            with open(record + ".new", "w") as file:
-                file.writelines(kept[len(kept) // 2:])
-            os.replace(record + ".new", record)
-        with open(record, "a") as file:
-            file.write(json.dumps({"time": round(time.time()), "slot": index, "own": owner(index) == key,
-                                   "previous": owner(index), "key": key}) + "\n")
-    except OSError:
-        pass
+    own = owner(index) == key
+    if own_wait is not None:
+        own_waited = time.time() - own_wait[0]
+    granted = {"time": time.time(), "slot": index, "key": key, "own": own, "kind": kind}
+    record_line(os.path.join(base, "leases.log"),
+                {"time": round(granted["time"]), "slot": index, "own": own,
+                 "previous": owner(index), "key": key, "waited": round(own_waited or 0, 1)})
     # What this build is, at once, so that a request for the same build
     # waits for it rather than build it again elsewhere.
     with open(os.path.join(slot, "claim.new"), "w") as file:
-        json.dump({"build": build, "key": key}, file)
+        json.dump({"build": build, "key": key, "own": own, "kind": kind}, file)
     os.replace(os.path.join(slot, "claim.new"), os.path.join(slot, "claim"))
     queue.close()
     # A previous build's command or transfer may outlive its lease's
@@ -1683,6 +1903,8 @@ if command == "lease":
     epoch = incremental_epoch(slot)
     with open(owner, "w") as file:
         file.write(key + "\n")
+    # Held from here, as another lease reads its time from the owner.
+    granted["time"] = time.time()
     with open(marker, "w") as file:
         file.write(stamp() + "\n")
     with open(os.path.join(slot, "incremental-epoch"), "w") as file:
@@ -1959,37 +2181,48 @@ elif command in ("run", "run-client"):
         metadata_environment = dict(environment)
         if request.get("target_dir"):
             metadata_environment["CARGO_TARGET_DIR"] = request["target_dir"]
-        metadata_child = start(
-            [arguments[0], *cargo_options, "metadata", "--format-version", "1", "--no-deps",
-             "--offline", *metadata_options],
-            env=metadata_environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL)
-        metadata_output = metadata_child.stdout.read()
-        metadata_child.stdout.close()
-        # Keep the group leader unreaped until cancellation can no longer
-        # find it. An exited leader still reserves its PID and group number.
-        os.waitid(os.P_PID, metadata_child.pid, os.WEXITED | os.WNOWAIT)
-        with launch_gate:
-            metadata_child.wait()
-            child = None
-        if metadata_child.returncode == 0:
-            try:
-                described = json.loads(metadata_output)
-            except ValueError:
-                described = {}
-            reported = layout.CargoDirectories.from_metadata(described)
-            if reported is not None:
-                directories = {"target": str(reported.target_directory),
-                               "build": str(reported.build_directory)}
+        metadata_command = [arguments[0], *cargo_options, "metadata", "--format-version", "1",
+                            "--no-deps", "--offline", *metadata_options]
+        # What Cargo says depends only on the manifests, the configuration
+        # and the toolchain, which each build seldom changes: kept by their
+        # files' status, a describing command runs only when one changed.
+        described_key = metadata_key(base, os.getcwd(), metadata_command, metadata_environment,
+                                     request.get("manifests"))
+        described = cached_metadata(base, described_key)
+        if described is None:
+            metadata_child = start(metadata_command,
+                env=metadata_environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL)
+            metadata_output = metadata_child.stdout.read()
+            metadata_child.stdout.close()
+            # Keep the group leader unreaped until cancellation can no longer
+            # find it. An exited leader still reserves its PID and group number.
+            os.waitid(os.P_PID, metadata_child.pid, os.WEXITED | os.WNOWAIT)
+            with launch_gate:
+                metadata_child.wait()
+                child = None
+            if metadata_child.returncode == 0:
+                try:
+                    workspace = json.loads(metadata_output)
+                except ValueError:
+                    workspace = {}
+                reported = layout.CargoDirectories.from_metadata(workspace)
+                if reported is not None:
+                    members = set(workspace.get("workspace_members", ()))
+                    described = {"target": str(reported.target_directory),
+                                 "build": str(reported.build_directory),
+                                 "members": [os.path.realpath(os.path.dirname(package["manifest_path"]))
+                                             for package in workspace.get("packages", ())
+                                             if package["id"] in members]}
+                    cache_metadata(base, described_key, described)
+        if described is not None:
+            directories = {"target": described["target"], "build": described["build"]}
         build_dir = os.path.realpath(directories["build"]) if directories else None
         if (build_dir and os.path.commonpath([os.path.realpath(base), build_dir])
                 == os.path.realpath(base)
                 and repair_incremental(base, build_dir, incremental_epoch(base))):
             environment["CAGENTS_BUILD_OFFLOAD_BUILD_DIR"] = build_dir
-            members = set(described.get("workspace_members", ()))
-            environment["CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"] = json.dumps([
-                os.path.realpath(os.path.dirname(package["manifest_path"]))
-                for package in described.get("packages", ()) if package["id"] in members])
+            environment["CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"] = json.dumps(described["members"])
         else:
             # The configured build directory may be shared with commands
             # outside this slot. Do not read or modify its incremental cache.
@@ -2046,14 +2279,21 @@ def remote_command(arguments):
     """The build host's command line for the agent with `arguments`. The
     host's login shell parses it, and may not be a POSIX shell (fish treats
     backslashes in quotes differently), so the agent and its arguments travel
-    as base64, which every shell leaves alone."""
+    as base64, which every shell leaves alone. Compressed, as the kernel takes
+    no single argument longer than 128 KiB: the agent alone is near that."""
     payload = json.dumps([REMOTE_AGENT, [str(argument) for argument in arguments]])
-    encoded = base64.b64encode(payload.encode()).decode()
+    encoded = base64.b64encode(zlib.compress(payload.encode(), 6)).decode()
     return ["python3", "-c", BOOTSTRAP, encoded]
 
 
-BOOTSTRAP = ("'import base64, json, sys; code, sys.argv[1:] = "
-             "json.loads(base64.b64decode(sys.argv[1])); exec(compile(code, \"cargo-offload\", \"exec\"))'")
+def remote_payload(encoded):
+    """The agent and arguments `remote_command` encoded as `encoded`."""
+    return json.loads(zlib.decompress(base64.b64decode(encoded)))
+
+
+BOOTSTRAP = ("'import base64, json, sys, zlib; code, sys.argv[1:] = "
+             "json.loads(zlib.decompress(base64.b64decode(sys.argv[1]))); "
+             "exec(compile(code, \"cargo-offload\", \"exec\"))'")
 
 
 # ssh binds a build's connection at ControlPath plus a 17-byte suffix while
@@ -2621,6 +2861,13 @@ class Offload:
                                                        "RUST_LOG"))])
         return hashlib.sha256(identity.encode()).hexdigest()[:24]
 
+    def lease_kind(self):
+        """What kind of command leases the slot, by which the build host
+        judges how long one like it holds a slot: Cargo's subcommand, its
+        lane's memory shares, and whether it runs tests there."""
+        runs = self.tests_there() and not self.plan.no_run
+        return f"{self.plan.subcommand}:{self.shares}{':run' if runs else ''}"
+
     def try_lease(self, base, top, deadline):
         """("slot", path); ("waiting", why) when the host cannot take the build
         now; ("expired", None) when the admission budget ran out; or
@@ -2629,7 +2876,7 @@ class Offload:
             self.remote("lease", base, self.slots, f"{os.uname().nodename}:{top}", self.floor,
                         profile_config(user_cargo_config(self.environment)),
                         self.build_identity(os.path.relpath(os.path.realpath(os.getcwd()), top)),
-                        self.incremental),
+                        self.incremental, self.lease_kind()),
             timeout=self.command_timeout, remote_long=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
@@ -2662,6 +2909,9 @@ class Offload:
                     told.add(reason)
                     if reason == "trim":
                         say(f"waiting while {self.host} trims old build output from this build's slot")
+                    elif reason == "own":
+                        say(f"waiting for this checkout's own build slot on {self.host}, which "
+                            f"another of its commands holds, rather than build again in another")
                     elif reason == "same":
                         say(f"waiting for the same build of this checkout on {self.host} to "
                             f"finish, which leaves this one little to compile")
@@ -2858,6 +3108,9 @@ class Offload:
                    "operation": self.held_operation,
                    "core_dumps": self.environment.get("CAGENTS_BUILD_REMOTE_CORE_DUMPS") == "1",
                    "metadata": [[plan.toolchain] if plan.toolchain else [], metadata_options],
+                   # The files, as sent, that what Cargo says of the workspace
+                   # depends on, by which the build host keeps what it said.
+                   "manifests": sorted(os.fsdecode(name) for name in sent if cargo_setting(name)),
                    "target_dir": remote_target if "--target-dir" in directories else None,
                    "report_directories": plan.captures,
                    # Build output in the checkout, which does not come back as written.
@@ -3275,7 +3528,7 @@ class Hold(Offload):
     here, for a script of builds such as the development runner's: each
     gated Cargo command in it builds in that slot, one at a time, each taking
     its own memory shares there. The slot stays leased until the command
-    ends, so hold only for builds."""
+    ends, so hold only for what builds or runs tests there."""
 
     def __init__(self, host, command, environment, loopback=False):
         super().__init__(host, None, environment, loopback)
@@ -3283,6 +3536,13 @@ class Hold(Offload):
 
     def build_identity(self, directory):
         return ""
+
+    def lease_kind(self):
+        # By what it runs: the script an interpreter runs, such as
+        # test-lib, or else the program.
+        program = next((word for word in self.program[1:]
+                        if not word.startswith("-") and os.path.isfile(word)), self.program[0])
+        return "hold:" + os.path.basename(program)
 
     def tests_there(self):
         # The builds in it learn of the marker when they run tests.
