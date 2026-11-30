@@ -3538,6 +3538,72 @@ fn a_pane_barrier_is_not_failed_by_another_panes_refusal() {
     );
 }
 
+/// A snapshot that also carries terminal restorations saves around a refused
+/// pane like any other. A window that restores terminal panes resends them
+/// with its later snapshots, and refusing the whole window there failed every
+/// other pane's barrier: no new conversation in the window could start while
+/// one pane held a conversion storage refuses.
+#[test]
+fn a_pane_barrier_is_not_failed_by_another_panes_refusal_beside_a_restoration() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("restoration-pane-barrier.sqlite3");
+    let timeout = Duration::from_secs(5);
+    let (runtime, _) =
+        SessionRuntime::open(&path, BootId::new("boot-restoration-pane-barrier")).unwrap();
+    let mut state = workspace();
+    let CardKind::Terminal(source) = state.cards[0].kind.clone() else {
+        unreachable!()
+    };
+    let mut other = state.cards[0].clone();
+    other.id = CardId::new();
+    other.title = "draft".into();
+    if let CardKind::Terminal(session) = &mut other.kind {
+        session.id = TerminalId::new();
+    }
+    state.cards.push(other.clone());
+    let refused = stored_chat_and_refused_copy(&runtime, &mut state);
+    let pane_flush = |card: CardId| {
+        runtime
+            .request_pane_flush(card)
+            .unwrap()
+            .recv_timeout(timeout)
+            .expect("the pane barrier is answered")
+    };
+
+    let stuck = state.cards[0].id;
+    state.cards[0].kind = CardKind::Chat(refused);
+    state.cards[1].title = "draft, renamed".into();
+    // The restoration names the terminal the refused pane held before it
+    // became a chat.
+    runtime.snapshot_terminal_panes(
+        Arc::new(state.clone()),
+        Vec::new(),
+        vec![crate::persistence::TerminalPaneRestoration {
+            canonical: stuck,
+            terminal: source.id,
+        }],
+    );
+    runtime
+        .flush(timeout)
+        .expect_err("the window barrier still reports the refused pane");
+    assert_eq!(
+        pane_flush(other.id),
+        Ok(()),
+        "the other pane's change landed around the refused one"
+    );
+    let saved = runtime
+        .operation_store()
+        .load_card(other.id, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.title, "draft, renamed");
+    let refusal = pane_flush(stuck).expect_err("its own refusal fails its barrier");
+    let PaneSaveRefusal::Refused { pane, .. } = &refusal else {
+        panic!("a refusal by rule, not a storage failure: {refusal:?}")
+    };
+    assert_eq!(*pane, Some(stuck));
+}
+
 /// A pane the person closed and the window then offered open again - a
 /// shared view bringing a closed card back, as #2093 and #2444's stuck draft
 /// were - is kept closed by storage, which is what the person left it. That
