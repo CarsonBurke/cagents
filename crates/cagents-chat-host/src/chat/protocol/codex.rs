@@ -2746,7 +2746,6 @@ impl Adapter for Codex {
         }
     }
 
-    #[cfg(feature = "host")]
     fn needs_private_temp(&self) -> bool {
         true
     }
@@ -2842,7 +2841,7 @@ impl Adapter for Codex {
         self.initializing = true;
         self.ready = false;
         self.attached = false;
-        self.call(&mut step, "initialize", json!({"clientInfo":{"name":"cagents","title":"cagents native chat","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}), Pending::Initialize)?;
+        self.call(&mut step, "initialize", json!({"clientInfo":{"name":"cagents","title":"cagents native chat","version":crate::build_version::PRODUCT},"capabilities":{"experimentalApi":true}}), Pending::Initialize)?;
         Ok(step)
     }
     fn initialization_pending(&self) -> bool {

@@ -1142,7 +1142,7 @@ class Evidence(unittest.TestCase):
     def test_daemon_trace_logs_the_daemon_of_only_the_session_that_asked_for_it(self) -> None:
         self.built()
         log = str(self.task / "logs/daemon-after.log")
-        for options, expected in (([], None), (["--daemon-trace", "cagents::chat::runtime=debug,warn"], log), ([], None)):
+        for options, expected in (([], None), (["--daemon-trace", "cagents_chat_host::chat::runtime=debug,warn"], log), ([], None)):
             with self.subTest(options=options):
                 (self.logs / "ui-ran").unlink(missing_ok=True)
                 self.run_tool("start", "after", *options)
@@ -1152,7 +1152,7 @@ class Evidence(unittest.TestCase):
                     self.assertEqual((self.logs / "ui-rust-log").read_text(), "unset\n")
                 else:
                     self.assertEqual(arguments[arguments.index("--daemon-log") + 1], expected)
-                    self.assertEqual((self.logs / "ui-rust-log").read_text(), "cagents::chat::runtime=debug,warn\n")
+                    self.assertEqual((self.logs / "ui-rust-log").read_text(), "cagents_chat_host::chat::runtime=debug,warn\n")
                 self.run_tool("stop")
         missing = self.run_tool("start", "after", "--daemon-trace", check=False)
         self.assertEqual(missing.returncode, 2)
@@ -1160,7 +1160,7 @@ class Evidence(unittest.TestCase):
 
     def test_workspace_and_daemon_trace_share_a_filter(self) -> None:
         self.built()
-        daemon_filter = "cagents::chat::runtime=debug,warn"
+        daemon_filter = "cagents_chat_host::chat::runtime=debug,warn"
         self.run_tool("start", "after", "--workspace-trace", "--daemon-trace", daemon_filter)
         self.assertEqual(
             (self.logs / "ui-rust-log").read_text(),

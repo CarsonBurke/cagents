@@ -28,7 +28,7 @@ LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "browser": {"browser-prot
 # packages of their own; the UI lanes select all three, and `ui` the shared
 # library with them. The CLI and host also
 # select the shared library tests in their own lanes.
-PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"},
+PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-chat-host", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"},
             "browser": {"cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
@@ -289,8 +289,8 @@ class Behavior(unittest.TestCase):
         result = self.mise_run("check:host")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [
-            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-host",
-             "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
+            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-chat-host",
+             "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
         ])
 
     def test_forwarded_arguments_replace_the_target_selection_and_keep_quoting(self):
@@ -309,8 +309,8 @@ class Behavior(unittest.TestCase):
         # build check, of every target, says otherwise.
         self.assertEqual(self.mise_run("test:host").returncode, 0)
         self.assertEqual(self.calls(), [
-            ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-host",
-             "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
+            ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-chat-host",
+             "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
         ])
         self.log.unlink()
         # Failing tests are the news; the check waits for them.

@@ -55,7 +55,6 @@ pub(super) fn display(raw: String) -> String {
 /// the provider reports whole at the end goes through [`display`], which
 /// keeps only the last.
 #[derive(Debug)]
-#[cfg(any(feature = "host", test))]
 pub(super) struct Stream {
     escape: Escape,
     returned: bool,
@@ -68,7 +67,6 @@ pub(super) struct Stream {
 /// No sequence payload is needed to identify its terminator. In particular,
 /// an arbitrarily long unterminated OSC/DCS/APC string costs one enum value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[cfg(any(feature = "host", test))]
 enum Escape {
     #[default]
     Ground,
@@ -81,7 +79,6 @@ enum Escape {
     StringEsc,
 }
 
-#[cfg(any(feature = "host", test))]
 impl Default for Stream {
     fn default() -> Self {
         Self {
@@ -94,7 +91,6 @@ impl Default for Stream {
     }
 }
 
-#[cfg(any(feature = "host", test))]
 impl Stream {
     /// Continue decoding after an authoritative whole-output snapshot. The
     /// snapshot owns its partial escape/CR grammar, not a superseded stream.

@@ -104,7 +104,8 @@ def selected_host(metadata, parsed):
     """The daemon, shared library and optional CLI whose binaries HOST tests need.
 
     Only the daemon package's tests run the CLI. The shared library's HOST
-    tests need just the retained daemon. Before its split, the shared library
+    tests, and those of the daemon's own path dependencies such as its native
+    chat, need just the retained daemon. Before its split, the shared library
     itself owned cagentsd as a binary requiring the host feature."""
     packages = metadata.get("packages", [])
     daemon = next((package for package in packages if has_bin(package, "cagentsd")), None)
@@ -114,6 +115,10 @@ def selected_host(metadata, parsed):
     if daemon["name"] != "cagents" and is_selected(metadata, daemon, parsed):
         cli = next((package for package in packages if has_bin(package, "cagents")), None)
         return daemon, library, cli, True
+    parts = {dependency["name"] for dependency in daemon.get("dependencies", []) if dependency.get("path")}
+    if any(package["name"] in parts and package is not library and is_selected(metadata, package, parsed)
+           for package in packages):
+        return daemon, library, None, False
     if library and is_selected(metadata, library, parsed) and enables_host(library, parsed):
         return daemon, library, None, False
     return None
@@ -162,7 +167,8 @@ def prepare(cargo, arguments):
     if described.returncode:
         return None  # Cargo itself diagnoses an invalid original command.
     try:
-        selected = selected_host(json.loads(described.stdout), parsed)
+        metadata = json.loads(described.stdout)
+        selected = selected_host(metadata, parsed)
     except (ValueError, KeyError, TypeError):
         return None
     if selected is None:
@@ -186,6 +192,11 @@ def prepare(cargo, arguments):
             # The daemon's tests enable this on their copy of the shared
             # library, so the retained helper needs those same paths.
             build += ["--features", "cagents/test-support"]
+        # Likewise on the daemon's own crates, such as its native chat.
+        parts = {dependency["name"] for dependency in daemon.get("dependencies", []) if dependency.get("path")}
+        for package in metadata.get("packages", []):
+            if package["name"] in parts and package is not library and "test-support" in package.get("features", {}):
+                build += ["--features", f"{package['name']}/test-support"]
     selection += ["--bin", "cagentsd"]
     if legacy_cli:
         selection += ["--bin", "cagents"]

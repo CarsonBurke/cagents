@@ -35,7 +35,7 @@ for _fixture_parent in Path(__file__).resolve().parents:
 from fixture_home import require_fixture_home
 
 # The daemon keeps a child item's original when it exceeds the 64 KiB child
-# history budget, up to 1 MiB per original (src/chat/runtime/child_diagnostics.rs).
+# history budget, up to 1 MiB per original (crates/cagents-chat-host/src/chat/runtime/child_diagnostics.rs).
 RETAINED_BYTES = 96 * 1024
 REFUSED_BYTES = 1024 * 1024 + 64 * 1024
 FIRST_LINE = "The fixture request failed."

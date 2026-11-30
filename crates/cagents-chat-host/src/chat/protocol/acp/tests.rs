@@ -1612,7 +1612,7 @@ fn recovery_keeps_full_held_input_until_the_adapter_delivers_it() {
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].id, preview[0].0);
         assert_eq!(queued[0].text, text);
-        assert_eq!(queued[0].attachments, [attachment.clone()]);
+        assert_eq!(queued[0].attachments, std::slice::from_ref(&attachment));
         assert_eq!(queued[0].delivery, chat::QueueDelivery::NextTurn);
         assert!(queued[0].editable);
 

@@ -364,7 +364,7 @@ fn a_message_being_taken_back_is_not_sent_now() {
     );
     assert_eq!(
         adapter.send_now_request.as_ref().unwrap().messages,
-        [second.clone()]
+        std::slice::from_ref(&second)
     );
     // Its leaving does not end the request for the one still waiting.
     let gone = adapter
@@ -634,7 +634,7 @@ mod recorded {
             Replay::play(
                 $name,
                 include_str!(concat!(
-                    "../../../../tests/fixtures/claude-send-now/",
+                    "../../../../../../tests/fixtures/claude-send-now/",
                     $name,
                     ".jsonl"
                 )),

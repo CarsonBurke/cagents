@@ -1696,7 +1696,7 @@ empty file loads it with no history.
 
 A plain start installs neither, so Antigravity and Muse are not installed.
 
-The ACP adapter's runtime test in `src/chat/runtime/tests.rs` drives it
+The ACP adapter's runtime test in `crates/cagents-chat-host/src/chat/runtime/tests.rs` drives it
 through a real pipe.
 
 ## Saved Codex history
