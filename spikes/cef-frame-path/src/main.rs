@@ -769,6 +769,9 @@ fn main() -> std::process::ExitCode {
     if std::env::args().any(|a| a == "--spike-input-method") {
         return im::run();
     }
+    if std::env::args().any(|a| a == "--spike-input-method-v2") {
+        return im::v2::run();
+    }
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = Args::new();
     let flags: Vec<String> = env("SPIKE_CEF_FLAGS", "").split('|').filter(|s| !s.is_empty()).map(String::from).collect();
@@ -1065,7 +1068,7 @@ fn main() -> std::process::ExitCode {
         let path = format!("{}/{}.png", config.out, config.label);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(1));
-            let _ = std::process::Command::new("spectacle").args(["-b", "-n", "-f", "-o", &path]).status();
+            input::snapshot(&path);
         });
     }
     let mut busy = Vec::new();

@@ -1,0 +1,307 @@
+SPIKE_HOST 0 wl_keyboard.enter serial=3
+SPIKE_HOST 0 text_input_v3.enter
+SPIKE_HOST 4684 cef: screen_info -> dsf=1.25 rect=2048x1280
+SPIKE_HOST 4790 cef: screen_info -> dsf=1.25 rect=2048x1280
+SPIKE_HOST 4802 cef: screen_info -> dsf=1.25 rect=2048x1280
+SPIKE_HOST 4856 cef: screen_info -> dsf=1.25 rect=2048x1280
+SPIKE_HOST 5701 frame coded size (2560, 1600) (swapchain 2560x1600)
+SPIKE_HOST 5701 dirty rects [(0, 0, 2560, 1600)] coded 2560x1600
+SPIKE_HOST 6889 wayland: keyboard_focus=true serial=Some(3) configured=Some((2048, 1280)) text_input=true data_device=true globals=["wl_compositor@6", "wl_subcompositor@1", "xdg_wm_base@7", "zxdg_decoration_manager_v1@1", "org_kde_kwin_server_decoration_manager@1", "zwlr_layer_shell_v1@5", "ext_session_lock_manager_v1@1", "wl_shm@2", "zxdg_output_manager_v1@3", "wp_fractional_scale_manager_v1@1", "zwp_tablet_manager_v2@1", "zwp_pointer_gestures_v1@3", "zwp_relative_pointer_manager_v1@1", "zwp_pointer_constraints_v1@1", "ext_idle_notifier_v1@2", "zwp_idle_inhibit_manager_v1@1", "wl_data_device_manager@3", "zwp_primary_selection_device_manager_v1@1", "zwlr_data_control_manager_v1@2", "ext_data_control_manager_v1@1", "wp_presentation@2", "wp_security_context_manager_v1@1", "zwp_text_input_manager_v3@1", "zwp_input_method_manager_v2@1", "zwp_keyboard_shortcuts_inhibit_manager_v1@1", "zwp_virtual_keyboard_manager_v1@1", "zwlr_virtual_pointer_manager_v1@2", "ext_foreign_toplevel_list_v1@1", "zwlr_foreign_toplevel_manager_v1@3", "ext_workspace_manager_v1@1", "zwlr_output_manager_v1@4", "zwlr_screencopy_manager_v1@3", "wp_viewporter@1", "ext_background_effect_manager_v1@1", "zxdg_exporter_v2@1", "zxdg_importer_v2@1", "xdg_activation_v1@1", "mutter_x11_interop@1", "wl_seat@9", "wp_cursor_shape_manager_v1@2", "wl_drm@2", "zwp_linux_dmabuf_v1@5", "wl_output@4"]
+SPIKE_STATE {"label":"initial","ta":"","inp":"","active":"BODY","sel":"","moves":0,"lastMove":null,"overs":0,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"drop here","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_HOST 7141 == notify_screen_info_changed + was_resized
+SPIKE_STATE {"label":"renotified","ta":"","inp":"","active":"BODY","sel":"","moves":0,"lastMove":null,"overs":0,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"drop here","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_HOST 7992 == pointer
+SPIKE_HOST 7994 cef: on_cursor_change CT_POINTER
+SPIKE_EV {"t":"mouseover","target":"BODY"}
+SPIKE_HOST 8028 cef: on_cursor_change CT_IBEAM
+SPIKE_EV {"t":"mouseover","target":"ta"}
+SPIKE_HOST 8110 dirty rects [(50, 50, 632, 157)] coded 2560x1600
+SPIKE_EV {"t":"pointerdown","x":290,"y":100,"b":0,"bs":1,"d":0,"target":"ta"}
+SPIKE_EV {"t":"focus","target":"ta"}
+SPIKE_HOST 8127 cef: on_text_selection_changed None Some((0, 0))
+SPIKE_EV {"t":"pointerup","x":290,"y":100,"b":0,"bs":0,"d":0,"target":"ta"}
+SPIKE_EV {"t":"click","x":290,"y":100,"b":0,"bs":0,"d":1,"target":"ta"}
+SPIKE_HOST 8128 cef: on_virtual_keyboard_requested CEF_TEXT_INPUT_MODE_DEFAULT
+SPIKE_HOST 8221 dirty rects [(49, 49, 634, 159)] coded 2560x1600
+SPIKE_HOST 8295 cef: on_cursor_change CT_POINTER
+SPIKE_EV {"t":"mouseover","target":"BODY"}
+SPIKE_HOST 8311 cef: on_cursor_change CT_HAND
+SPIKE_EV {"t":"mouseover","target":"lnk"}
+SPIKE_HOST 8430 cef: on_cursor_change CT_POINTER
+SPIKE_EV {"t":"mouseover","target":"BODY"}
+SPIKE_HOST 8444 cef: on_cursor_change CT_IBEAM
+SPIKE_EV {"t":"mouseover","target":"ta"}
+SPIKE_STATE {"label":"pointer","ta":"","inp":"","active":"ta","sel":"","moves":18,"lastMove":[290,100,"ta"],"overs":0,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"drop here","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_HOST 8774 == keyboard
+SPIKE_EV {"t":"keydown","key":"Shift","code":"ShiftLeft","kc":16,"shift":true,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keydown","key":"H","code":"KeyH","kc":72,"shift":true,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keypress","key":"H","cc":72}
+SPIKE_EV {"t":"beforeinput","it":"insertText","data":"H","target":"ta"}
+SPIKE_HOST 8778 cef: on_text_selection_changed None Some((1, 1))
+SPIKE_EV {"t":"input","it":"insertText","data":"H","value":"H","target":"ta"}
+SPIKE_EV {"t":"keyup","key":"H","code":"KeyH","kc":72,"shift":true,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keyup","key":"Shift","code":"ShiftLeft","kc":16,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keydown","key":"i","code":"KeyI","kc":73,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keypress","key":"i","cc":105}
+SPIKE_EV {"t":"beforeinput","it":"insertText","data":"i","target":"ta"}
+SPIKE_HOST 8838 cef: on_text_selection_changed None Some((2, 2))
+SPIKE_EV {"t":"input","it":"insertText","data":"i","value":"Hi","target":"ta"}
+SPIKE_EV {"t":"keyup","key":"i","code":"KeyI","kc":73,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keydown","key":"1","code":"Digit1","kc":49,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keypress","key":"1","cc":49}
+SPIKE_EV {"t":"beforeinput","it":"insertText","data":"1","target":"ta"}
+SPIKE_HOST 8870 cef: on_text_selection_changed None Some((3, 3))
+SPIKE_EV {"t":"input","it":"insertText","data":"1","value":"Hi1","target":"ta"}
+SPIKE_EV {"t":"keyup","key":"1","code":"Digit1","kc":49,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keydown","key":"Enter","code":"Enter","kc":13,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keypress","key":"Enter","cc":13}
+SPIKE_EV {"t":"beforeinput","it":"insertLineBreak","data":null,"target":"ta"}
+SPIKE_HOST 8900 cef: on_text_selection_changed None Some((4, 4))
+SPIKE_EV {"t":"input","it":"insertLineBreak","data":null,"value":"Hi1\n","target":"ta"}
+SPIKE_EV {"t":"keyup","key":"Enter","code":"Enter","kc":13,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keydown","key":"Backspace","code":"Backspace","kc":8,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"beforeinput","it":"deleteContentBackward","data":null,"target":"ta"}
+SPIKE_HOST 8931 cef: on_text_selection_changed None Some((3, 3))
+SPIKE_EV {"t":"input","it":"deleteContentBackward","data":null,"value":"Hi1","target":"ta"}
+SPIKE_EV {"t":"keyup","key":"Backspace","code":"Backspace","kc":8,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keydown","key":"ArrowLeft","code":"ArrowLeft","kc":37,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_HOST 8974 cef: on_text_selection_changed None Some((2, 2))
+SPIKE_EV {"t":"keyup","key":"ArrowLeft","code":"ArrowLeft","kc":37,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keydown","key":"e","code":"KeyE","kc":69,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keypress","key":"e","cc":233}
+SPIKE_EV {"t":"beforeinput","it":"insertText","data":"é","target":"ta"}
+SPIKE_HOST 9008 cef: on_text_selection_changed None Some((3, 3))
+SPIKE_EV {"t":"input","it":"insertText","data":"é","value":"Hié1","target":"ta"}
+SPIKE_EV {"t":"keyup","key":"e","code":"KeyE","kc":69,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keydown","key":"a","code":"KeyA","kc":65,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keypress","key":"a","cc":1092}
+SPIKE_EV {"t":"beforeinput","it":"insertText","data":"ф","target":"ta"}
+SPIKE_HOST 9042 cef: on_text_selection_changed None Some((4, 4))
+SPIKE_EV {"t":"input","it":"insertText","data":"ф","value":"Hiéф1","target":"ta"}
+SPIKE_EV {"t":"keyup","key":"a","code":"KeyA","kc":65,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_STATE {"label":"keyboard","ta":"Hiéф1","inp":"","active":"ta","sel":"","moves":18,"lastMove":[290,100,"ta"],"overs":0,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"drop here","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_HOST 9316 == ime (direct)
+SPIKE_EV {"t":"pointerdown","x":290,"y":100,"b":0,"bs":1,"d":0,"target":"ta"}
+SPIKE_EV {"t":"pointerup","x":290,"y":100,"b":0,"bs":0,"d":0,"target":"ta"}
+SPIKE_EV {"t":"click","x":290,"y":100,"b":0,"bs":0,"d":1,"target":"ta"}
+SPIKE_HOST 9321 cef: on_text_selection_changed None Some((0, 0))
+SPIKE_HOST 9321 cef: on_virtual_keyboard_requested CEF_TEXT_INPUT_MODE_DEFAULT
+SPIKE_EV {"t":"compositionstart","data":"","target":"ta"}
+SPIKE_EV {"t":"compositionupdate","data":"にほ","target":"ta"}
+SPIKE_EV {"t":"beforeinput","it":"insertCompositionText","data":"にほ","target":"ta"}
+SPIKE_EV {"t":"input","it":"insertCompositionText","data":"にほ","value":"にほ","target":"ta"}
+SPIKE_HOST 9346 cef: on_ime_composition_range_changed range=Some((0, 2)) n=2 first=Some((43, 43, 18, 27)) caret_dip=Some((81, 43, 1, 27))
+SPIKE_HOST 9348 cef: on_text_selection_changed None Some((2, 2))
+SPIKE_HOST 9473 cef: on_ime_composition_range_changed range=Some((0, 3)) n=3 first=Some((43, 43, 18, 27)) caret_dip=Some((101, 43, 1, 27))
+SPIKE_EV {"t":"compositionupdate","data":"にほん","target":"ta"}
+SPIKE_EV {"t":"beforeinput","it":"insertCompositionText","data":"にほん","target":"ta"}
+SPIKE_EV {"t":"input","it":"insertCompositionText","data":"にほん","value":"にほん","target":"ta"}
+SPIKE_HOST 9475 cef: on_text_selection_changed None Some((3, 3))
+SPIKE_EV {"t":"compositionupdate","data":"日本","target":"ta"}
+SPIKE_EV {"t":"beforeinput","it":"insertCompositionText","data":"日本","target":"ta"}
+SPIKE_HOST 9623 cef: on_text_selection_changed None Some((2, 2))
+SPIKE_EV {"t":"input","it":"insertCompositionText","data":"日本","value":"日本","target":"ta"}
+SPIKE_EV {"t":"compositionend","data":"日本","target":"ta"}
+SPIKE_STATE {"label":"ime-direct","ta":"日本","inp":"","active":"ta","sel":"","moves":18,"lastMove":[290,100,"ta"],"overs":0,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"drop here","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_HOST 9872 == ime (text-input-v3)
+SPIKE_EV {"t":"mouseover","target":"inp"}
+SPIKE_EV {"t":"pointerdown","x":290,"y":220,"b":0,"bs":1,"d":0,"target":"inp"}
+SPIKE_EV {"t":"blur","target":"ta"}
+SPIKE_EV {"t":"focus","target":"inp"}
+SPIKE_HOST 9876 cef: on_text_selection_changed None Some((0, 0))
+SPIKE_EV {"t":"pointerup","x":290,"y":220,"b":0,"bs":0,"d":0,"target":"inp"}
+SPIKE_EV {"t":"click","x":290,"y":220,"b":0,"bs":0,"d":1,"target":"inp"}
+SPIKE_HOST 9876 cef: on_virtual_keyboard_requested CEF_TEXT_INPUT_MODE_DEFAULT
+SPIKE_HOST 9974 text_input_v3.enable+commit (entered=true)
+SPIKE_HOST 10376 text_input_v3.done TextInputDone { preedit: Some(("にほ", 6, 6)), commit: None, delete: None, serial: 1 }
+SPIKE_HOST 10376 ime: preedit "にほ" bytes 6..6 -> ime_set_composition cursor(utf16)=2
+SPIKE_HOST 10378 cef: on_ime_composition_range_changed range=Some((0, 2)) n=2 first=Some((44, 207, 18, 26)) caret_dip=Some((82, 207, 1, 26))
+SPIKE_HOST 10378 text_input_v3.set_cursor_rectangle (82, 207, 1, 26) (logical)
+SPIKE_EV {"t":"compositionstart","data":"","target":"inp"}
+SPIKE_EV {"t":"compositionupdate","data":"にほ","target":"inp"}
+SPIKE_EV {"t":"beforeinput","it":"insertCompositionText","data":"にほ","target":"inp"}
+SPIKE_EV {"t":"input","it":"insertCompositionText","data":"にほ","value":"にほ","target":"inp"}
+SPIKE_HOST 10387 cef: on_text_selection_changed None Some((2, 2))
+SPIKE_HOST 10775 text_input_v3.done TextInputDone { preedit: Some(("にほん", 9, 9)), commit: None, delete: None, serial: 2 }
+SPIKE_HOST 10775 ime: preedit "にほん" bytes 9..9 -> ime_set_composition cursor(utf16)=3
+SPIKE_HOST 10777 cef: on_ime_composition_range_changed range=Some((0, 3)) n=3 first=Some((44, 207, 18, 26)) caret_dip=Some((102, 207, 1, 26))
+SPIKE_HOST 10777 text_input_v3.set_cursor_rectangle (102, 207, 1, 26) (logical)
+SPIKE_EV {"t":"compositionupdate","data":"にほん","target":"inp"}
+SPIKE_EV {"t":"beforeinput","it":"insertCompositionText","data":"にほん","target":"inp"}
+SPIKE_EV {"t":"input","it":"insertCompositionText","data":"にほん","value":"にほん","target":"inp"}
+SPIKE_HOST 10780 cef: on_text_selection_changed None Some((3, 3))
+SPIKE_HOST 11176 text_input_v3.done TextInputDone { preedit: None, commit: Some("日本"), delete: None, serial: 3 }
+SPIKE_HOST 11176 ime: commit "日本" -> ime_commit_text
+SPIKE_EV {"t":"compositionupdate","data":"日本","target":"inp"}
+SPIKE_EV {"t":"beforeinput","it":"insertCompositionText","data":"日本","target":"inp"}
+SPIKE_HOST 11178 cef: on_text_selection_changed None Some((2, 2))
+SPIKE_EV {"t":"input","it":"insertCompositionText","data":"日本","value":"日本","target":"inp"}
+SPIKE_EV {"t":"compositionend","data":"日本","target":"inp"}
+SPIKE_HOST 12475 text_input_v3.disable+commit
+SPIKE_STATE {"label":"ime-wayland","ta":"日本","inp":"日本","active":"inp","sel":"","moves":18,"lastMove":[290,100,"ta"],"overs":0,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"drop here","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_HOST 12728 == clipboard (native)
+SPIKE_EV {"t":"mouseover","target":"ta"}
+SPIKE_EV {"t":"pointerdown","x":290,"y":100,"b":0,"bs":1,"d":0,"target":"ta"}
+SPIKE_EV {"t":"blur","target":"inp"}
+SPIKE_EV {"t":"focus","target":"ta"}
+SPIKE_HOST 12732 cef: on_text_selection_changed None Some((2, 2))
+SPIKE_EV {"t":"pointerup","x":290,"y":100,"b":0,"bs":0,"d":0,"target":"ta"}
+SPIKE_EV {"t":"click","x":290,"y":100,"b":0,"bs":0,"d":1,"target":"ta"}
+SPIKE_HOST 12732 cef: on_virtual_keyboard_requested CEF_TEXT_INPUT_MODE_DEFAULT
+SPIKE_EV {"t":"keydown","key":"Control","code":"ControlLeft","kc":17,"shift":false,"ctrl":true,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keydown","key":"a","code":"KeyA","kc":65,"shift":false,"ctrl":true,"comp":false,"target":"ta"}
+SPIKE_HOST 12732 cef: on_text_selection_changed Some("日本") Some((0, 2))
+SPIKE_EV {"t":"keyup","key":"a","code":"KeyA","kc":65,"shift":false,"ctrl":true,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keyup","key":"Control","code":"ControlLeft","kc":17,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keydown","key":"Control","code":"ControlLeft","kc":17,"shift":false,"ctrl":true,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keydown","key":"c","code":"KeyC","kc":67,"shift":false,"ctrl":true,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"copy","types":[],"text":"","target":"ta"}
+SPIKE_EV {"t":"keyup","key":"c","code":"KeyC","kc":67,"shift":false,"ctrl":true,"comp":false,"target":"ta"}
+SPIKE_EV {"t":"keyup","key":"Control","code":"ControlLeft","kc":17,"shift":false,"ctrl":false,"comp":false,"target":"ta"}
+SPIKE_HOST 13152 after ctrl+c: no selection offer
+SPIKE_HOST 13157 after ctrl+c: wl-paste status=Some(1) stdout="" stderr="Nothing is copied"
+SPIKE_EV {"t":"copy","types":[],"text":"","target":"text"}
+SPIKE_HOST 13160 cef: on_virtual_keyboard_requested CEF_TEXT_INPUT_MODE_NONE
+SPIKE_HOST 13457 after frame.copy: no selection offer
+SPIKE_HOST 13457 == clipboard (proxy copy)
+SPIKE_SELTEXT Hello clipboard from CEF
+SPIKE_HOST 13658 wl_data_device.set_selection "Hello clipboard from CEF" serial=3
+SPIKE_HOST 13659 wl_data_device.selection offer=true mimes=["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"]
+SPIKE_HOST 13959 wl_data_source.send text/plain;charset=utf-8 (24 bytes)
+SPIKE_HOST 13959 proxy copy readback: read selection (text/plain;charset=utf-8) -> Some("Hello clipboard from CEF") (offer mimes ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"])
+SPIKE_HOST 13959 proxy copy ok=true
+SPIKE_HOST 13962 wl_data_source.send text/plain (24 bytes)
+SPIKE_HOST 13963 after proxy copy: wl-paste status=Some(0) stdout="Hello clipboard from CEF" stderr=""
+SPIKE_HOST 13963 == clipboard (native paste)
+SPIKE_EV {"t":"mouseover","target":"inp"}
+SPIKE_EV {"t":"pointerdown","x":290,"y":220,"b":0,"bs":1,"d":0,"target":"inp"}
+SPIKE_EV {"t":"blur","target":"ta"}
+SPIKE_EV {"t":"focus","target":"inp"}
+SPIKE_HOST 13966 cef: on_text_selection_changed None Some((0, 0))
+SPIKE_EV {"t":"pointerup","x":290,"y":220,"b":0,"bs":0,"d":0,"target":"inp"}
+SPIKE_EV {"t":"click","x":290,"y":220,"b":0,"bs":0,"d":1,"target":"inp"}
+SPIKE_HOST 13966 cef: on_virtual_keyboard_requested CEF_TEXT_INPUT_MODE_DEFAULT
+SPIKE_EV {"t":"paste","types":["text/plain","text/html"],"text":"Hello clipboard from CEF","target":"inp"}
+SPIKE_EV {"t":"beforeinput","it":"insertFromPaste","data":"Hello clipboard from CEF","target":"inp"}
+SPIKE_HOST 13970 cef: on_text_selection_changed None Some((24, 24))
+SPIKE_EV {"t":"input","it":"insertFromPaste","data":"Hello clipboard from CEF","value":"Hello clipboard from CEF","target":"inp"}
+SPIKE_STATE {"label":"native-paste-frame","ta":"日本","inp":"Hello clipboard from CEF","active":"inp","sel":"","moves":18,"lastMove":[290,100,"ta"],"overs":0,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"drop here","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_EV {"t":"keydown","key":"Control","code":"ControlLeft","kc":17,"shift":false,"ctrl":true,"comp":false,"target":"inp"}
+SPIKE_EV {"t":"keydown","key":"v","code":"KeyV","kc":86,"shift":false,"ctrl":true,"comp":false,"target":"inp"}
+SPIKE_EV {"t":"paste","types":["text/plain","text/html"],"text":"Hello clipboard from CEF","target":"inp"}
+SPIKE_EV {"t":"beforeinput","it":"insertFromPaste","data":"Hello clipboard from CEF","target":"inp"}
+SPIKE_HOST 14516 cef: on_text_selection_changed None Some((48, 48))
+SPIKE_EV {"t":"input","it":"insertFromPaste","data":"Hello clipboard from CEF","value":"Hello clipboard from CEFHello clipboard from CEF","target":"inp"}
+SPIKE_EV {"t":"keyup","key":"v","code":"KeyV","kc":86,"shift":false,"ctrl":true,"comp":false,"target":"inp"}
+SPIKE_EV {"t":"keyup","key":"Control","code":"ControlLeft","kc":17,"shift":false,"ctrl":false,"comp":false,"target":"inp"}
+SPIKE_STATE {"label":"native-paste-key","ta":"日本","inp":"Hello clipboard from CEFHello clipboard from CEF","active":"inp","sel":"","moves":18,"lastMove":[290,100,"ta"],"overs":0,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"drop here","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_HOST 17101 == clipboard (proxy paste)
+SPIKE_HOST 17103 wl_data_source.send text/plain;charset=utf-8 (24 bytes)
+SPIKE_HOST 17103 proxy paste read: read selection (text/plain;charset=utf-8) -> Some("Hello clipboard from CEF") (offer mimes ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"])
+SPIKE_EV {"t":"pointerdown","x":290,"y":220,"b":0,"bs":1,"d":0,"target":"inp"}
+SPIKE_EV {"t":"pointerup","x":290,"y":220,"b":0,"bs":0,"d":0,"target":"inp"}
+SPIKE_EV {"t":"click","x":290,"y":220,"b":0,"bs":0,"d":1,"target":"inp"}
+SPIKE_HOST 17106 cef: on_text_selection_changed None Some((0, 0))
+SPIKE_HOST 17106 cef: on_virtual_keyboard_requested CEF_TEXT_INPUT_MODE_DEFAULT
+SPIKE_EV {"t":"beforeinput","it":"insertText","data":"Hello clipboard from CEF","target":"inp"}
+SPIKE_HOST 17112 cef: on_text_selection_changed None Some((24, 24))
+SPIKE_EV {"t":"input","it":"insertText","data":"Hello clipboard from CEF","value":"Hello clipboard from CEF","target":"inp"}
+SPIKE_STATE {"label":"proxy-paste","ta":"日本","inp":"Hello clipboard from CEF","active":"inp","sel":"","moves":18,"lastMove":[290,100,"ta"],"overs":0,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"drop here","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_HOST 17554 == clipboard (wl-copy)
+SPIKE_HOST 17563 wl_data_source.cancelled
+SPIKE_HOST 17563 wl_data_device.selection offer=true mimes=["text/plain", "text/plain;charset=utf-8", "TEXT", "STRING", "UTF8_STRING"]
+SPIKE_HOST 18260 keyboard focus after wl-copy: Some(true)
+SPIKE_EV {"t":"pointerdown","x":290,"y":220,"b":0,"bs":1,"d":0,"target":"inp"}
+SPIKE_EV {"t":"pointerup","x":290,"y":220,"b":0,"bs":0,"d":0,"target":"inp"}
+SPIKE_EV {"t":"click","x":290,"y":220,"b":0,"bs":0,"d":1,"target":"inp"}
+SPIKE_HOST 18263 cef: on_text_selection_changed None Some((0, 0))
+SPIKE_HOST 18263 cef: on_virtual_keyboard_requested CEF_TEXT_INPUT_MODE_DEFAULT
+SPIKE_EV {"t":"paste","types":["text/plain","text/html"],"text":"Hello clipboard from CEF","target":"inp"}
+SPIKE_EV {"t":"beforeinput","it":"insertFromPaste","data":"Hello clipboard from CEF","target":"inp"}
+SPIKE_HOST 18271 cef: on_text_selection_changed None Some((24, 24))
+SPIKE_EV {"t":"input","it":"insertFromPaste","data":"Hello clipboard from CEF","value":"Hello clipboard from CEF","target":"inp"}
+SPIKE_STATE {"label":"wl-copy-native-paste","ta":"日本","inp":"Hello clipboard from CEF","active":"inp","sel":"","moves":18,"lastMove":[290,100,"ta"],"overs":0,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"drop here","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_HOST 18812 wl-copy app read: read selection (text/plain;charset=utf-8) -> Some("from wl-copy") (offer mimes ["text/plain", "text/plain;charset=utf-8", "TEXT", "STRING", "UTF8_STRING"])
+SPIKE_HOST 18813 wl_data_device.selection offer=false mimes=[]
+SPIKE_HOST 18813 == pointer (double/right click)
+SPIKE_EV {"t":"mouseover","target":"text"}
+SPIKE_EV {"t":"pointerdown","x":62,"y":292,"b":0,"bs":1,"d":0,"target":"text"}
+SPIKE_EV {"t":"blur","target":"inp"}
+SPIKE_HOST 18816 cef: on_virtual_keyboard_requested CEF_TEXT_INPUT_MODE_NONE
+SPIKE_HOST 18816 cef: on_text_selection_changed None Some((10, 10))
+SPIKE_EV {"t":"pointerup","x":62,"y":292,"b":0,"bs":0,"d":0,"target":"text"}
+SPIKE_EV {"t":"click","x":62,"y":292,"b":0,"bs":0,"d":1,"target":"text"}
+SPIKE_EV {"t":"pointerdown","x":62,"y":292,"b":0,"bs":1,"d":0,"target":"text"}
+SPIKE_HOST 18817 cef: on_text_selection_changed Some("Hello") Some((8, 13))
+SPIKE_EV {"t":"pointerup","x":62,"y":292,"b":0,"bs":0,"d":0,"target":"text"}
+SPIKE_EV {"t":"click","x":62,"y":292,"b":0,"bs":0,"d":2,"target":"text"}
+SPIKE_EV {"t":"dblclick","x":62,"y":292,"b":0,"bs":0,"d":2,"target":"text"}
+SPIKE_STATE {"label":"dblclick","ta":"日本","inp":"Hello clipboard from CEF","active":"BODY","sel":"Hello","moves":19,"lastMove":[62,292,"text"],"overs":0,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"drop here","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_EV {"t":"mouseover","target":"ta"}
+SPIKE_EV {"t":"pointerdown","x":290,"y":100,"b":2,"bs":2,"d":0,"target":"ta"}
+SPIKE_EV {"t":"focus","target":"ta"}
+SPIKE_HOST 19223 cef: on_text_selection_changed None Some((2, 2))
+SPIKE_EV {"t":"contextmenu","x":290,"y":100,"b":2,"bs":2,"d":0,"target":"ta"}
+SPIKE_HOST 19224 cef: run_context_menu at Some((291, 100, 1)) items=["&Undo", "&Redo", "", "Cu&t", "&Copy", "&Paste", "Paste as plain text", "", "Select &all"]
+SPIKE_EV {"t":"pointerup","x":290,"y":100,"b":2,"bs":0,"d":0,"target":"ta"}
+SPIKE_EV {"t":"auxclick","x":290,"y":100,"b":2,"bs":0,"d":1,"target":"ta"}
+SPIKE_HOST 19522 == dnd (in page)
+SPIKE_HOST 19523 cef: on_cursor_change CT_POINTER
+SPIKE_EV {"t":"mouseover","target":"drag"}
+SPIKE_EV {"t":"pointerdown","x":120,"y":400,"b":0,"bs":1,"d":0,"target":"drag"}
+SPIKE_EV {"t":"blur","target":"ta"}
+SPIKE_EV {"t":"dragstart","x":120,"y":400,"types":[],"effect":"none","target":"drag"}
+SPIKE_HOST 19525 cef: start_dragging at 126,401 allowed=0xffffffff is_link=0 link_url="" is_fragment=1 fragment_text="dragged from page" fragment_html_len=0 is_file=0
+SPIKE_HOST 19525 cef: on_virtual_keyboard_requested CEF_TEXT_INPUT_MODE_NONE
+SPIKE_EV {"t":"dragenter","x":160,"y":410,"types":["text/plain"],"effect":"copy","target":"drag"}
+SPIKE_HOST 19820 cef: update_drag_cursor 0x0
+SPIKE_HOST 19820 cef: update_drag_cursor 0x0
+SPIKE_HOST 19837 cef: update_drag_cursor 0x0
+SPIKE_EV {"t":"dragenter","x":232,"y":416,"types":["text/plain"],"effect":"copy","target":"BODY"}
+SPIKE_HOST 19853 cef: update_drag_cursor 0x0
+SPIKE_HOST 19870 cef: update_drag_cursor 0x0
+SPIKE_HOST 19886 cef: update_drag_cursor 0x0
+SPIKE_HOST 19902 cef: update_drag_cursor 0x0
+SPIKE_HOST 19919 cef: update_drag_cursor 0x0
+SPIKE_EV {"t":"dragenter","x":412,"y":431,"types":["text/plain"],"effect":"copy","target":"drop"}
+SPIKE_HOST 19935 cef: update_drag_cursor 0x0
+SPIKE_HOST 19951 cef: update_drag_cursor 0x1
+SPIKE_HOST 19968 cef: update_drag_cursor 0x1
+SPIKE_HOST 19986 cef: update_drag_cursor 0x1
+SPIKE_HOST 20002 dnd: drop at (520, 440) with operation 0x1
+SPIKE_EV {"t":"drop","x":520,"y":440,"types":["text/plain"],"text":"dragged from page","effect":"copy","target":"drop"}
+SPIKE_EV {"t":"dragend","x":520,"y":440,"types":["text/plain"],"effect":"copy","target":"drag"}
+SPIKE_EV {"t":"mouseover","target":"drop"}
+SPIKE_STATE {"label":"dnd-in-page","ta":"","inp":"Hello clipboard from CEF","active":"BODY","sel":"","moves":22,"lastMove":[520,440,"drop"],"overs":9,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"got: dragged from page","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_HOST 20452 == dnd (external)
+SPIKE_HOST 20452 dnd: external drop "dropped from app" at (290, 100)
+SPIKE_EV {"t":"dragenter","x":290,"y":100,"types":["text/plain"],"effect":"copy","target":"ta"}
+SPIKE_HOST 20454 cef: update_drag_cursor 0x1
+SPIKE_HOST 20454 cef: update_drag_cursor 0x1
+SPIKE_EV {"t":"drop","x":290,"y":100,"types":["text/plain"],"text":"dropped from app","effect":"copy","target":"ta"}
+SPIKE_EV {"t":"focus","target":"ta"}
+SPIKE_EV {"t":"beforeinput","it":"insertFromDrop","data":"dropped from app","target":"ta"}
+SPIKE_EV {"t":"input","it":"insertFromDrop","data":"dropped from app","value":"dropped from app","target":"ta"}
+SPIKE_HOST 20455 cef: on_text_selection_changed Some("dropped from app") Some((0, 16))
+SPIKE_STATE {"label":"dnd-external","ta":"dropped from app","inp":"Hello clipboard from CEF","active":"ta","sel":"dropped from app","moves":22,"lastMove":[520,440,"drop"],"overs":10,"scrollY":0,"dpr":1.25,"inner":[2048,1280],"drop":"got: dragged from page","rects":{"ta":[40,40,506,126],"inp":[40,200,500,40],"text":[40,280,223,23]}}
+SPIKE_HOST 20902 == wheel
+SPIKE_EV {"t":"mouseover","target":"BODY"}
+SPIKE_EV {"t":"wheel","dx":0,"dy":120,"mode":0,"target":"BODY"}
+SPIKE_EV {"t":"scroll","y":1.600000023841858}
+SPIKE_EV {"t":"scroll","y":8}
+SPIKE_EV {"t":"scroll","y":18.399999618530273}
+SPIKE_EV {"t":"scroll","y":32.79999923706055}
+SPIKE_EV {"t":"scroll","y":49.599998474121094}
+SPIKE_EV {"t":"scroll","y":68}
+SPIKE_EV {"t":"scroll","y":85.5999984741211}
+SPIKE_EV {"t":"scroll","y":100.80000305175781}
+SPIKE_EV {"t":"scroll","y":111.19999694824219}
+SPIKE_EV {"t":"scroll","y":117.5999984741211}
+SPIKE_EV {"t":"scroll","y":120}
+SPIKE_EV {"t":"wheel","dx":0,"dy":3,"mode":0,"target":"BODY"}
+SPIKE_EV {"t":"scroll","y":120.80000305175781}
+SPIKE_EV {"t":"scroll","y":121.5999984741211}
+SPIKE_EV {"t":"scroll","y":122.4000015258789}
+SPIKE_EV {"t":"scroll","y":123.19999694824219}
+SPIKE_EV {"t":"mouseout-window","target":"BODY"}
+SPIKE_STATE {"label":"final","ta":"dropped from app","inp":"Hello clipboard from CEF","active":"ta","sel":"dropped from app","moves":23,"lastMove":[290,600,"BODY"],"overs":10,"scrollY":123.19999694824219,"dpr":1.25,"inner":[2048,1280],"drop":"got: dragged from page","rects":{"ta":[40,-83,506,126],"inp":[40,77,500,40],"text":[40,157,223,23]}}

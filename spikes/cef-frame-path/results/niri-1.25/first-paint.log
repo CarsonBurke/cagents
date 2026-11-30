@@ -1,0 +1,26 @@
+wl-input: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+wl-input: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 8192, 10485760)] coded=(2048, 1280) visible=(0, 0, 2048, 1280) content=(0, 0, 2048, 1280) source_size=(2048, 1280) dev=11 ino=142076 compositor_accepts_modifier_directly=true
+wl-raf-async: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+wl-raf-async: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 8192, 10485760)] coded=(2048, 1280) visible=(0, 0, 2048, 1280) content=(0, 0, 2048, 1280) source_size=(2048, 1280) dev=11 ino=142110 compositor_accepts_modifier_directly=true
+wl-raf-snap: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+wl-raf-snap: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 8192, 10485760)] coded=(2048, 1280) visible=(0, 0, 2048, 1280) content=(0, 0, 2048, 1280) source_size=(2048, 1280) dev=11 ino=142270 compositor_accepts_modifier_directly=true
+wl-raf-sync: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+wl-raf-sync: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 8192, 10485760)] coded=(2048, 1280) visible=(0, 0, 2048, 1280) content=(0, 0, 2048, 1280) source_size=(2048, 1280) dev=11 ino=142089 compositor_accepts_modifier_directly=true
+wl-scroll-async: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+wl-scroll-async: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 8192, 10485760)] coded=(2048, 1280) visible=(0, 0, 2048, 1280) content=(0, 0, 2048, 1280) source_size=(2048, 1280) dev=11 ino=142141 compositor_accepts_modifier_directly=true
+wl-scroll-sync: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+wl-scroll-sync: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 8192, 10485760)] coded=(2048, 1280) visible=(0, 0, 2048, 1280) content=(0, 0, 2048, 1280) source_size=(2048, 1280) dev=11 ino=142126 compositor_accepts_modifier_directly=true
+x11-dsf1-raf-snap: [spike] swapchain: 3 x 2048x1280 modifier=0x20000001046bb04 planes=[(0, 8192), (10485760, 2048)]
+x11-dsf1-raf-snap: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0xffffffffffffff planes=1 [(0, 8192, 10485760)] coded=(2048, 1280) visible=(0, 0, 2048, 1280) content=(0, 0, 2048, 1280) source_size=(2048, 1280) dev=11 ino=142259 compositor_accepts_modifier_directly=true
+x11-input: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+x11-input: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0xffffffffffffff planes=1 [(0, 10240, 16384000)] coded=(2560, 1600) visible=(0, 0, 2560, 1600) content=(0, 0, 2560, 1600) source_size=(2560, 1600) dev=11 ino=141800 compositor_accepts_modifier_directly=true
+x11-raf-async: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+x11-raf-async: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0xffffffffffffff planes=1 [(0, 10240, 16384000)] coded=(2560, 1600) visible=(0, 0, 2560, 1600) content=(0, 0, 2560, 1600) source_size=(2560, 1600) dev=11 ino=141927 compositor_accepts_modifier_directly=true
+x11-raf-snap: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+x11-raf-snap: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0xffffffffffffff planes=1 [(0, 10240, 16384000)] coded=(2560, 1600) visible=(0, 0, 2560, 1600) content=(0, 0, 2560, 1600) source_size=(2560, 1600) dev=11 ino=142205 compositor_accepts_modifier_directly=true
+x11-raf-sync: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+x11-raf-sync: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0xffffffffffffff planes=1 [(0, 10240, 16384000)] coded=(2560, 1600) visible=(0, 0, 2560, 1600) content=(0, 0, 2560, 1600) source_size=(2560, 1600) dev=11 ino=141862 compositor_accepts_modifier_directly=true
+x11-scroll-async: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+x11-scroll-async: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0xffffffffffffff planes=1 [(0, 10240, 16384000)] coded=(2560, 1600) visible=(0, 0, 2560, 1600) content=(0, 0, 2560, 1600) source_size=(2560, 1600) dev=11 ino=142066 compositor_accepts_modifier_directly=true
+x11-scroll-sync: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+x11-scroll-sync: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0xffffffffffffff planes=1 [(0, 10240, 16384000)] coded=(2560, 1600) visible=(0, 0, 2560, 1600) content=(0, 0, 2560, 1600) source_size=(2560, 1600) dev=11 ino=141989 compositor_accepts_modifier_directly=true

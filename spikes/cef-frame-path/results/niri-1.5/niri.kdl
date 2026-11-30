@@ -1,0 +1,5 @@
+output "winit" { scale 1.5; }
+animations { off; }
+hotkey-overlay { skip-at-startup; }
+prefer-no-csd
+screenshot-path null

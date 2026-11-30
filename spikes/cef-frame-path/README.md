@@ -48,11 +48,12 @@ Each scenario line sets environment variables:
 | `SPIKE_COPY` | `damage` or `full` |
 | `SPIKE_CACHE_IMPORTS` | `1` reuses Vulkan imports of CEF's pool buffers; `0` imports every frame |
 | `SPIKE_CEF_FLAGS` | Chromium switches, separated by `|` |
-| `SPIKE_SNAP` | `1` takes a screenshot of the compositor output with spectacle |
+| `SPIKE_SNAP` | `1` takes a screenshot of the compositor output |
 | `SPIKE_ASYNC` | `1` returns from `OnAcceleratedPaint` right after submitting the copy, and hands the copy's fence back through the dma-buf reservation objects (see below) |
 | `SPIKE_SHARED` | `0` turns off `shared_texture_enabled` (software `OnPaint`) |
 | `SPIKE_MODE` | `input` runs the scripted input pass in `src/input.rs` against `pages/input.html` and writes `LABEL-input.log` |
 | `SPIKE_DSF` | Device scale factor returned from `GetScreenInfo`; the view is the window size divided by it |
+| `SPIKE_SNAP_CMD` | Screenshot command; the output path is appended (`spectacle -b -n -f -o` by default) |
 
 `session.sh` also reads `SPIKE_KWIN_SCALE` (the compositor's output scale) and
 `SPIKE_IM=1`, which starts KWin with `im.sh` as its input method: the
@@ -101,4 +102,31 @@ Under Wayland ozone, CEF ignores the `GetScreenInfo` scale factor: Chromium's
 per-window-scaling block in `RenderWidgetHostViewBase::UpdateScreenInfo`
 replaces it with the scale of the (null) native view, 1.0, whenever the
 compositor offers `wp_fractional_scale_manager_v1`. Under X11 ozone the factor
-is honored.
+is honored. So is it under Wayland ozone with
+`--disable-features=WaylandFractionalScaleV1`: Chromium then never binds the
+protocol, so it reports no per-window scaling (`results/niri-nofs-*`).
+
+## niri runs (`results/niri-*`)
+
+`SPIKE_NIRI_SCALE=S` makes `session.sh` nest niri (winit backend) inside the
+private KWin session, filling KWin's output, with niri's output at scale `S`.
+It also starts a rootless `Xwayland :57` (`SPIKE_X_DISPLAY` changes the
+display) for X11 ozone, and `--spike-input-method-v2`, a scripted
+`zwp_input_method_v2` client that writes the compositor's
+`text_input_rectangle` for its popup to `im.log`. niri has no
+xwayland-satellite here, so nothing bridges the X11 and Wayland clipboards.
+`SPIKE_SNAP_CMD=grim` takes the screenshots. Run from the repository root:
+
+```sh
+SPIKE_NIRI_SCALE=1.5 spikes/cef-frame-path/session.sh 2560 1600 spikes/cef-frame-path/scenarios/niri-1.5.txt /var/tmp/out
+```
+
+| Directory | Scenarios | What differs |
+|---|---|---|
+| `niri-1.25`, `niri-1.5` | `niri-1.25.txt`, `niri-1.5.txt` | `x11-*`: `--ozone-platform=x11`; `wl-*`: Wayland ozone with the Vulkan switch |
+| `niri-nofs-1.25`, `niri-nofs-1.5` | `niri-nofs-*.txt` | `wl-*` plus `--disable-features=WaylandFractionalScaleV1` |
+| `niri-nofs-gpu-1.5` | `niri-nofs-igpu-1.5.txt`, `niri-nofs-vkigpu-1.5.txt`, `niri-nofs-nodcc-1.5.txt` | `--render-node-override` to the iGPU; `MESA_VK_DEVICE_SELECT` to the iGPU; `AMD_DEBUG=nodcc` without the Vulkan switch |
+
+`first-paint.log` has each run's first frame (modifier, coded size) and
+swapchain; `wayland-scale-override.log` has the Chromium lines that replace
+the scale.

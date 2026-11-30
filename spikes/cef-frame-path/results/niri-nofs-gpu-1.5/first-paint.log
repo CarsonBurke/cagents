@@ -1,0 +1,22 @@
+wlnfi-raf-async: [spike] compositor main_device=(226, 129) render_node=/dev/dri/renderD129
+wlnfi-raf-async: [spike] blit device: AMD Radeon 780M Graphics (RADV PHOENIX) (/dev/dri/renderD129)
+wlnfi-raf-async: [1978548:1978548:1129/202732.338043:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+wlnfi-raf-async: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 10752, 17213952)] coded=(2561, 1601) visible=(0, 0, 2561, 1601) content=(0, 0, 2561, 1601) source_size=(2561, 1601) dev=11 ino=142915 compositor_accepts_modifier_directly=true
+wlnfi-raf-snap: [spike] compositor main_device=(226, 129) render_node=/dev/dri/renderD129
+wlnfi-raf-snap: [spike] blit device: AMD Radeon 780M Graphics (RADV PHOENIX) (/dev/dri/renderD129)
+wlnfi-raf-snap: [1980840:1980840:1129/202745.499897:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+wlnfi-raf-snap: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 10752, 17213952)] coded=(2561, 1601) visible=(0, 0, 2561, 1601) content=(0, 0, 2561, 1601) source_size=(2561, 1601) dev=11 ino=142926 compositor_accepts_modifier_directly=true
+wlnfv-raf-async: [spike] compositor main_device=(226, 129) render_node=/dev/dri/renderD129
+wlnfv-raf-async: [spike] blit device: AMD Radeon 780M Graphics (RADV PHOENIX) (/dev/dri/renderD129)
+wlnfv-raf-async: [1984876:1984876:1129/202815.812548:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+wlnfv-raf-async: [1984876:1985044:1129/202817.021213:ERROR:components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc:939] Unable to allocate frame for first frame capture: OOM?
+wlnfv-raf-snap: [spike] compositor main_device=(226, 129) render_node=/dev/dri/renderD129
+wlnfv-raf-snap: [spike] blit device: AMD Radeon 780M Graphics (RADV PHOENIX) (/dev/dri/renderD129)
+wlnfv-raf-snap: [1987280:1987280:1129/202829.298022:ERROR:ui/ozone/platform/wayland/gpu/wayland_surface_factory.cc:248] '--ozone-platform=wayland' is not compatible with Vulkan. Consider switching to '--ozone-platform=x11' or disabling Vulkan
+wlnfv-raf-snap: [1987280:1987429:1129/202829.588036:ERROR:components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc:939] Unable to allocate frame for first frame capture: OOM?
+wlnfd-raf-async: [spike] compositor main_device=(226, 129) render_node=/dev/dri/renderD129
+wlnfd-raf-async: [spike] blit device: AMD Radeon 780M Graphics (RADV PHOENIX) (/dev/dri/renderD129)
+wlnfd-raf-async: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000010401b04 planes=1 [(0, 10752, 17213952)] coded=(2561, 1601) visible=(0, 0, 2561, 1601) content=(0, 0, 2561, 1601) source_size=(2561, 1601) dev=11 ino=142963 compositor_accepts_modifier_directly=true
+wlnfd-raf-snap: [spike] compositor main_device=(226, 129) render_node=/dev/dri/renderD129
+wlnfd-raf-snap: [spike] blit device: AMD Radeon 780M Graphics (RADV PHOENIX) (/dev/dri/renderD129)
+wlnfd-raf-snap: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000010401b04 planes=1 [(0, 10752, 17213952)] coded=(2561, 1601) visible=(0, 0, 2561, 1601) content=(0, 0, 2561, 1601) source_size=(2561, 1601) dev=11 ino=142977 compositor_accepts_modifier_directly=true

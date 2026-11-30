@@ -1,0 +1,46 @@
+2111897716 started (input-method-v2)
+2111897716 bound zwp_input_method_v2
+2111898753 deactivate
+2111906182 content_type hint=Value(ContentHint(0x0)) purpose=Value(Normal)
+2111906182 popup text_input_rectangle (40, 200, 1, 40)
+2111906182 activate
+2111906583 preedit "にほ" serial=2
+2111906584 popup text_input_rectangle (83, 206, 1, 28)
+2111906983 preedit "にほん" serial=3
+2111906984 popup text_input_rectangle (103, 206, 1, 28)
+2111907383 commit "日本" serial=4
+2111908682 deactivate
+2111918346 deactivate
+2111919417 deactivate
+2111930372 deactivate
+2111931435 deactivate
+2111942579 deactivate
+2111943657 deactivate
+2111955192 deactivate
+2111956239 deactivate
+2111967398 deactivate
+2111968454 deactivate
+2111974435 content_type hint=Value(ContentHint(0x0)) purpose=Value(Normal)
+2111974435 popup text_input_rectangle (40, 200, 1, 40)
+2111974435 activate
+2111974835 preedit "にほ" serial=16
+2111974840 popup text_input_rectangle (84, 206, 1, 28)
+2111975235 preedit "にほん" serial=17
+2111975237 popup text_input_rectangle (104, 206, 1, 28)
+2111975635 commit "日本" serial=18
+2111976930 deactivate
+2111984543 deactivate
+2111985623 deactivate
+2111996734 deactivate
+2111997774 deactivate
+2112009959 deactivate
+2112011118 deactivate
+2112023054 deactivate
+2112024146 deactivate
+2112035682 deactivate
+2112036716 deactivate
+2112044648 deactivate
+2112045710 deactivate
+2112054710 deactivate
+2112055770 deactivate
+2112064386 deactivate

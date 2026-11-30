@@ -14,6 +14,7 @@ ash = "0.38"
 libc = "0.2"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
 
 [profile.release]
 debug = 1

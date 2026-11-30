@@ -1,0 +1,21 @@
+2112390134 started (input-method-v2)
+2112390134 bound zwp_input_method_v2
+2112391167 deactivate
+2112397644 content_type hint=Value(ContentHint(0x0)) purpose=Value(Normal)
+2112397644 popup text_input_rectangle (40, 200, 1, 40)
+2112397644 activate
+2112398044 preedit "にほ" serial=2
+2112398046 popup text_input_rectangle (83, 206, 1, 28)
+2112398444 preedit "にほん" serial=3
+2112398446 popup text_input_rectangle (103, 206, 1, 28)
+2112398845 commit "日本" serial=4
+2112400144 deactivate
+2112407739 deactivate
+2112408778 deactivate
+2112420157 deactivate
+2112421197 deactivate
+2112432360 deactivate
+2112433415 deactivate
+2112444829 deactivate
+2112445866 deactivate
+2112453748 deactivate

@@ -33,6 +33,11 @@ if [ "${1:-}" != __inner ] && [ -z "${SPIKE_INNER:-}" ]; then
     mkdir -p "$session"/{home,config,data,cache,state}
     # KWin activates an input method only when the virtual keyboard is on.
     printf '[Wayland]\nVirtualKeyboardEnabled=true\n' >"$session/config/kwinrc"
+    if [ -n "${SPIKE_NIRI_SCALE:-}" ]; then
+        # The nested niri's winit window opens at a fixed size; make KWin fill
+        # its output with it so niri's output is the full WIDTHxHEIGHT.
+        printf '[General]\ncount=1\nrules=1\n\n[1]\nDescription=fill\nfullscreen=true\nfullscreenrule=2\n' >"$session/config/kwinrulesrc"
+    fi
     started=$SECONDS
     status=0
     # Hard limit well under the 30-minute slot rule.
@@ -52,6 +57,49 @@ fi
 # Inside the compositor.
 cd "$(dirname "$exe")"
 export LD_LIBRARY_PATH="$(dirname "$exe")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+if [ -n "${SPIKE_NIRI_SCALE:-}" ]; then
+    # Nest niri (winit backend, on the GPU through KWin) at a fractional output
+    # scale, with a rootless Xwayland for CEF's X11 ozone and the scripted
+    # input-method-v2 client, then run the scenarios against niri instead.
+    cfg=$out/niri.kdl
+    cat >"$cfg" <<KDL
+output "winit" { scale $SPIKE_NIRI_SCALE; }
+animations { off; }
+hotkey-overlay { skip-at-startup; }
+prefer-no-csd
+screenshot-path null
+KDL
+    before=$(ls "$XDG_RUNTIME_DIR")
+    niri -c "$cfg" >"$out/niri.log" 2>&1 &
+    niri_pid=$!
+    niri_socket='' wayland=''
+    for _ in $(seq 100); do
+        sleep 0.1
+        for f in $(ls "$XDG_RUNTIME_DIR"); do
+            case $f in niri.*.sock) grep -qxF "$f" <<<"$before" || niri_socket=$XDG_RUNTIME_DIR/$f ;; esac
+            case $f in wayland-[0-9]) grep -qxF "$f" <<<"$before" || wayland=$f ;; esac
+        done
+        [ -n "$niri_socket" ] && [ -n "$wayland" ] && break
+    done
+    export NIRI_SOCKET=$niri_socket WAYLAND_DISPLAY=$wayland
+    sleep 1
+    NIRI_SOCKET=$niri_socket niri msg --json outputs >"$out/niri-outputs.json"
+    read -r width height < <(/usr/bin/python3 -I -c '
+import json, sys
+o = next(iter(json.load(open(sys.argv[1])).values()))
+m = o["modes"][o["current_mode"]]
+print(m["width"], m["height"])' "$out/niri-outputs.json")
+    echo "[session] niri at scale $SPIKE_NIRI_SCALE: $wayland, physical ${width}x${height}"
+    display=:${SPIKE_X_DISPLAY:-57}
+    Xwayland "$display" -rootless -noreset >"$out/xwayland.log" 2>&1 &
+    xwayland_pid=$!
+    export DISPLAY=$display
+    "$exe" --spike-input-method-v2 &
+    im_pid=$!
+    sleep 1
+    trap 'kill $im_pid $xwayland_pid 2>/dev/null; niri msg action quit --skip-confirmation 2>/dev/null; sleep 0.5; kill $niri_pid 2>/dev/null' EXIT
+fi
 while read -r label rest; do
     case $label in ''|'#'*) continue ;; esac
     echo "[session] scenario $label: $rest"

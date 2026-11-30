@@ -1,0 +1,10 @@
+wlnf-input: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+wlnf-input: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 10752, 17213952)] coded=(2561, 1601) visible=(0, 0, 2561, 1601) content=(0, 0, 2561, 1601) source_size=(2561, 1601) dev=11 ino=142834 compositor_accepts_modifier_directly=true
+wlnf-raf-async: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+wlnf-raf-async: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 10752, 17213952)] coded=(2561, 1601) visible=(0, 0, 2561, 1601) content=(0, 0, 2561, 1601) source_size=(2561, 1601) dev=11 ino=142859 compositor_accepts_modifier_directly=true
+wlnf-raf-snap: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+wlnf-raf-snap: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 10752, 17213952)] coded=(2561, 1601) visible=(0, 0, 2561, 1601) content=(0, 0, 2561, 1601) source_size=(2561, 1601) dev=11 ino=142882 compositor_accepts_modifier_directly=true
+wlnf-raf-sync: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+wlnf-raf-sync: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 10752, 17213952)] coded=(2561, 1601) visible=(0, 0, 2561, 1601) content=(0, 0, 2561, 1601) source_size=(2561, 1601) dev=11 ino=142846 compositor_accepts_modifier_directly=true
+wlnf-scroll-async: [spike] swapchain: 3 x 2560x1600 modifier=0x20000001046bb04 planes=[(0, 10240), (17039360, 2560)]
+wlnf-scroll-async: [spike] first accelerated paint: format=CEF_COLOR_TYPE_BGRA_8888 modifier=0x200000000000a04 planes=1 [(0, 10752, 17213952)] coded=(2561, 1601) visible=(0, 0, 2561, 1601) content=(0, 0, 2561, 1601) source_size=(2561, 1601) dev=11 ino=142869 compositor_accepts_modifier_directly=true

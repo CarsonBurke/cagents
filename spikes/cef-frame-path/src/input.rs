@@ -28,6 +28,15 @@ fn ms() -> u128 {
     START.get_or_init(Instant::now).elapsed().as_millis()
 }
 
+/// Screenshot of the compositor output: spectacle under KWin, or the command
+/// in SPIKE_SNAP_CMD (e.g. `grim`), with the path appended.
+pub fn snapshot(path: &str) {
+    let cmd = std::env::var("SPIKE_SNAP_CMD").unwrap_or_else(|_| "spectacle -b -n -f -o".into());
+    let mut words = cmd.split_whitespace();
+    let Some(program) = words.next() else { return };
+    let _ = std::process::Command::new(program).args(words).arg(path).status();
+}
+
 pub fn host_log(line: String) {
     crate::CONSOLE.lock().unwrap().push(format!("SPIKE_HOST {} {line}", ms()));
 }
@@ -570,7 +579,7 @@ pub fn run_script(snap: Option<String>) {
         let path = path.clone();
         std::thread::spawn(move || {
             pause(1000);
-            let _ = std::process::Command::new("spectacle").args(["-b", "-n", "-f", "-o", &path]).status();
+            snapshot(&path);
         });
     }
     pause(2500);

@@ -1,0 +1,21 @@
+2112318661 started (input-method-v2)
+2112318664 bound zwp_input_method_v2
+2112319507 deactivate
+2112328957 content_type hint=Value(ContentHint(0x0)) purpose=Value(Normal)
+2112328957 popup text_input_rectangle (40, 200, 1, 40)
+2112328957 activate
+2112329358 preedit "にほ" serial=2
+2112329363 popup text_input_rectangle (82, 207, 1, 26)
+2112329758 preedit "にほん" serial=3
+2112329760 popup text_input_rectangle (102, 207, 1, 26)
+2112330158 commit "日本" serial=4
+2112331456 deactivate
+2112339083 deactivate
+2112340730 deactivate
+2112352199 deactivate
+2112353320 deactivate
+2112364576 deactivate
+2112365624 deactivate
+2112377432 deactivate
+2112378488 deactivate
+2112386377 deactivate
