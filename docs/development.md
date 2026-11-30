@@ -135,7 +135,7 @@ build host's slots.
 
 ## Prerequisites
 
-Development builds require Rust 1.93, Zig 0.15.2, and the native dependencies
+Development builds require Rust 1.93, Zig 0.17.1, and the native dependencies
 used by the release build. On Ubuntu 22.04:
 
 ```sh
@@ -162,6 +162,14 @@ Install [rustup](https://rustup.rs/); `mise run setup` below installs the Rust
 toolchain `rust-toolchain.toml` pins, which rustup then selects in the checkout.
 
 The terminal host uses Ghostty's native library, so daemon builds require Zig.
+`crates/ghostty-vt-sys` builds libghostty-vt from Ghostty's signed release
+tarballs, which the first build downloads; set `GHOSTTY_VT_ARCHIVE_DIR` to a
+directory holding them to build offline. The tarballs and the built library are
+cached under `~/.cache/cagents/ghostty-vt` (`~/Library/Caches` on macOS), keyed
+by the tarballs' checksums, Zig's version and the target, so a clean target
+directory or another worktree links the cached build instead of rebuilding it.
+`crates/ghostty-vt-sys/README.md` lists the build's settings, including linking a
+system libghostty-vt.
 Install [mise](https://mise.jdx.dev/getting-started.html), trust the checkout's
 `mise.toml`, and let `setup` install the pinned Zig and Rust toolchains:
 
@@ -173,7 +181,7 @@ mise run setup
 mise reads only configuration you have trusted, and every worktree has its own
 `mise.toml`. To trust the checkout and every worktree beneath it at once, run
 `mise settings add trusted_config_paths "$PWD"` from its root instead of
-`mise trust`. Without mise, install Zig 0.15.2 from
+`mise trust`. Without mise, install Zig 0.17.1 from
 [ziglang.org](https://ziglang.org/download/) and put it on `PATH`.
 
 `mise run doctor` checks the toolchains, Git and Python, and where Rust
@@ -273,8 +281,8 @@ gated like that fixture.
 Each task runs one `scripts/cargo-gate clippy --locked` command with its lane's
 features. `mise.toml` defines the lanes once. The CLI lane selects
 `--package cagents --package cagents-cli`. The `host` lane selects the
-shared library and the daemon,
-`--package cagents --package cagents-host --features cagents/host`. The `ui` lane selects both packages,
+shared library, the daemon and the libghostty-vt wrapper,
+`--package cagents --package cagents-host --package ghostty-vt --features cagents/host`. The `ui` lane selects both packages,
 `--package cagents --package cagents-ui --package cagents-ui-kit --features cagents/ui`,
 and `browser` selects `--package cagents-ui --package cagents-ui-kit --features cagents-ui/browser-protocol-fixture`: the
 integrated browser with the Wayland registry test server its tests use, as main's
@@ -1644,8 +1652,8 @@ dependencies, parallel `cc` builds share Cargo's jobserver; CMake uses it for
 supported Makefile builds and otherwise may start a separate pool based on
 `NUM_JOBS`. SpiderMonkey's Make 4.4 compatibility path also starts a separate
 pool sized by `NUM_JOBS`, potentially approaching twice the Cargo job count.
-Ghostty's build script invokes `zig build` without forwarding a job limit, so
-Cargo's setting does not bound Zig's internal parallelism. A single compiler or
+Zig has no jobserver client, so `ghostty-vt-sys` bounds `zig build -j` by the
+jobserver tokens free when it starts; it builds once per cache key. A single compiler or
 linker can still need substantial RAM. The reduced dependency debug information
 and optimized `dev-runtime` dependencies are intentional.
 
@@ -3469,7 +3477,7 @@ and the startup bind fixture's check skips without a C compiler.
 
 | Symptom | What to do |
 | --- | --- |
-| `required command not found: zig` | Run `mise run setup`, or install Zig 0.15.2 and put it on `PATH`. |
+| `required command not found: zig` | Run `mise run setup`, or install Zig 0.17.1 and put it on `PATH`. |
 | `Config files in .../mise.toml are not trusted` | Run `mise trust` in that worktree, or trust the whole checkout with `mise settings add trusted_config_paths PATH`. |
 | Something else is missing | `mise run doctor` names each missing prerequisite and its fix. |
 | The UI talks to an old daemon after you changed daemon, host, or IPC code | Relaunch with `--fresh-daemon`. |

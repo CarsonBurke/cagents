@@ -27,7 +27,7 @@ LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "browser": {"browser-prot
 # The application and its widget kit are packages of their own; the UI lanes
 # select both, and `ui` the shared library with them. The CLI and host also
 # select the shared library tests in their own lanes.
-PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-host"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit"},
+PACKAGES = {"cli": {"cagents", "cagents-cli"}, "host": {"cagents", "cagents-host", "ghostty-vt"}, "ui": {"cagents", "cagents-ui", "cagents-ui-kit"},
             "browser": {"cagents-ui", "cagents-ui-kit"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
@@ -289,7 +289,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-host",
-             "--features", "cagents/host", "--all-targets"],
+             "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
         ])
 
     def test_forwarded_arguments_replace_the_target_selection_and_keep_quoting(self):
@@ -309,7 +309,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("test:host").returncode, 0)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-host",
-             "--features", "cagents/host", "--all-targets"],
+             "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
         ])
         self.log.unlink()
         # Failing tests are the news; the check waits for them.

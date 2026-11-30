@@ -149,9 +149,12 @@ JOBS = (
         # Reads every patched vendor's build script or library root.
         Suite("vendored checkout-cache hooks", "tests/checkout_cache_vendor_hooks.py",
               sources=("scripts/qualify-checkout-cache.py", "Cargo.toml", "vendor/iced-widget/build.rs",
-                       "vendor/libghostty-vt-sys/build.rs",
                        "scripts/cargo_artifacts.py"),
               reads=("vendor/*/build.rs", "vendor/*/src/lib.rs")),
+        Suite("libghostty-vt release pin", "tests/ghostty_vt_release.py",
+              sources=("scripts/ghostty-vt-release", "crates/ghostty-vt-sys/upstream/SHA256SUMS",
+                       "crates/ghostty-vt-sys/upstream/SHA256SUMS.minisig", "crates/ghostty-vt-sys/Cargo.toml",
+                       "crates/ghostty-vt/Cargo.toml")),
         Suite("lane warnings", "tests/cargo_lane.py", sources=("scripts/cargo-lane", "scripts/cargo_warnings.py")),
         Suite("script contracts", "tests/script_contracts.py",
               sources=("scripts/script-contracts", "scripts/script-contracts-durations.json")),

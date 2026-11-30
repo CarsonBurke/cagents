@@ -4,7 +4,7 @@
 source "$(dirname -- "${BASH_SOURCE[0]}")/release-cache-identity"
 
 BASE_SHA256=242cd8898b33ea806ef5f13b1076ed7c76f9f989d18384452f7166692438ff1a
-CACHE_ID="cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.15.2 $BASE_SHA256"
+CACHE_ID="cagents-local-release-v1 ubuntu-22.04.5 amd64 rust-1.93.0 zig-0.17.1 $BASE_SHA256"
 
 open_release_cache() {
     umask 077

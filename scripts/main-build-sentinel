@@ -40,7 +40,7 @@ TITLE = "Main Rust build sentinel: compilation failure"
 # without test targets, as they ship.
 LANES = {
     "cli": ["-p", "cagents", "-p", "cagents-cli"],
-    "host": ["-p", "cagents", "-p", "cagents-host", "--features", "cagents/host"],
+    "host": ["-p", "cagents", "-p", "cagents-host", "-p", "ghostty-vt", "--features", "cagents/host"],
     "daemon": ["-p", "cagents", "-p", "cagents-host", "--features", "cagents/host"],
     "ui": ["-p", "cagents", "--features", "ui"],
     "app": ["-p", "cagents-ui", "-p", "cagents-ui-kit"],
@@ -81,7 +81,8 @@ LANE_MANIFESTS["daemon"] = "crates/cagents-host/Cargo.toml"
 # still tests them there.
 TEST_LANES = {
     "cli": ["--no-default-features", "-p", "cagents", "-p", "cagents-cli"],
-    "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-host", "--features", "cagents/host"],
+    "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-host", "-p", "ghostty-vt",
+             "--features", "cagents/host"],
     "ui": ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "-p", "cagents-ui-kit",
            "--features", "cagents/ui"],
     "browser": ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "-p", "cagents-ui-kit",

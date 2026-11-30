@@ -75,15 +75,15 @@ if [[ ${1:-} == --provision ]]; then
             "/tmp/${archive%.tar.xz}/install.sh" --prefix=/opt/rust --disable-ldconfig
         done
         curl --proto '=https' --tlsv1.2 --fail --location \
-            https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz \
+            https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz \
             --output /tmp/zig.tar.xz
-        printf '%s  %s\n' 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239 /tmp/zig.tar.xz \
+        printf '%s  %s\n' 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a /tmp/zig.tar.xz \
             | sha256sum --check --strict
         mkdir -p /opt/zig
         tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 --no-same-owner
         [[ $(/opt/rust/bin/rustc --version) == 'rustc 1.93.0 '* ]]
         [[ $(/opt/rust/bin/cargo --version) == 'cargo 1.93.0 '* ]]
-        [[ $(/opt/zig/zig version) == 0.15.2 ]]
+        [[ $(/opt/zig/zig version) == 0.17.1 ]]
         # Jammy's Git 2.34 lacks NUL-delimited worktree discovery (requires 2.36).
         curl --proto '=https' --tlsv1.2 --fail --location \
             https://www.kernel.org/pub/software/scm/git/git-2.55.0.tar.xz \
@@ -97,7 +97,7 @@ if [[ ${1:-} == --provision ]]; then
     fi
     [[ $(/opt/rust/bin/rustc --version) == 'rustc 1.93.0 '* ]]
     [[ $(/opt/rust/bin/cargo --version) == 'cargo 1.93.0 '* ]]
-    [[ $(/opt/zig/zig version) == 0.15.2 ]]
+    [[ $(/opt/zig/zig version) == 0.17.1 ]]
     [[ $(/opt/git/bin/git --version) == 'git version 2.55.0' ]]
     # Test fixtures name /usr/bin/git and run with a /usr/bin:/bin PATH, and
     # Jammy's 2.34 is below the supported floor. Keep one Git in this image.
@@ -110,8 +110,8 @@ if [[ ${1:-} == --provision ]]; then
     [[ -r /usr/share/zoneinfo/UTC && -r /usr/share/zoneinfo/America/Vancouver ]]
     mkdir -p /opt/appimage
     /bin/bash /prepare-appimage-runtime /opt/appimage/runtime-x86_64
-    printf '%s\n' 'Ubuntu 22.04; Rust 1.93.0; Zig 0.15.2; Git 2.55.0; system Git diverted' \
-        > /opt/.cagents-release-provisioned-v6
+    printf '%s\n' 'Ubuntu 22.04; Rust 1.93.0; Zig 0.17.1; Git 2.55.0; system Git diverted' \
+        > /opt/.cagents-release-provisioned-v7
     exit 0
 fi
 
@@ -121,7 +121,7 @@ fi
 [[ $CAGENTS_RELEASE_TARGET == x86_64-unknown-linux-gnu ]]
 [[ $(rustc -vV | sed -n 's/^host: //p') == "$CAGENTS_RELEASE_TARGET" ]]
 [[ $(rustc --version) == 'rustc 1.93.0 '* && $(cargo --version) == 'cargo 1.93.0 '* ]]
-[[ $(zig version) == 0.15.2 ]]
+[[ $(zig version) == 0.17.1 ]]
 [[ $(git --version) == 'git version 2.55.0' && $(/usr/bin/git --version) == 'git version 2.55.0' ]]
 [[ $SOURCE_COMMIT =~ ^[0-9a-f]{40}$ && $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]]
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"

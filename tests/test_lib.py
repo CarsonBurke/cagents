@@ -590,7 +590,7 @@ class TestLib(unittest.TestCase):
         # build check, of every target, says otherwise.
         lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-cli"],
                  "host": ["--locked", "--no-default-features", "--package", "cagents",
-                          "--package", "cagents-host", "--features", "cagents/host"],
+                          "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host"],
                  "shared-ui": ["--locked", "--no-default-features", "--package", "cagents",
                                "--package", "cagents-ui", "--package", "cagents-ui-kit",
                                "--features", "cagents/ui"]}
