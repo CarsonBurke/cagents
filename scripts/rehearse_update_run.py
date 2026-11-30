@@ -785,14 +785,14 @@ def selected_chat(root, slot, card_id, channel_id, expected, required_thread=Non
         proof = expected.get('proof')
         thread = launch.get('session_id')
         thread_source = database.name
-        # The published 0.2.4 Codex view can cache its descriptor before the
-        # provider names the thread. Bind the missing field to the saved shared
-        # pane only when that pane independently agrees with daemon status.
+        # The 0.2.4 and 0.2.7 source builds can save a window copy before Codex
+        # names the thread. The shared pane must independently match daemon
+        # status for that exact card and channel before we fill the missing ID.
         expected_thread = expected['launch'].get('session_id')
         codex = expected['launch'].get('provider') == 'Codex'
         if required_thread is not None and codex and expected_thread != required_thread:
             return None
-        if source_version == '0.2.4' and thread is None and codex and expected_thread:
+        if source_version in ('0.2.4', '0.2.7') and thread is None and codex and expected_thread:
             shared = shared_chat_descriptor(root,card_id,channel_id)
             if shared and records.as_printed(shared,expected)==expected:
                 thread = launch['session_id'] = expected_thread
