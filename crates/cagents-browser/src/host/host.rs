@@ -60,8 +60,6 @@ struct Pane {
     text_input: Option<(wire::Rect, bool)>,
     /// Pastes waiting for the system clipboard, by request.
     pastes: HashMap<u64, PendingPaste>,
-    /// File dialogs waiting for the person's choice, by request.
-    dialogs: HashMap<u64, FileDialogCallback>,
     /// Keys typed since a paste began, which wait for its text.
     held: Option<Held>,
     /// The text field each frame reports focused, by frame identifier.
@@ -168,7 +166,7 @@ struct Host {
     /// Opened at the first frame; an error is reported once.
     blitter: Option<Result<vk::Blitter, String>>,
     panes: HashMap<PaneId, Pane>,
-    /// The last id given a request to the UI: pastes and file dialogs.
+    /// The last id given a paste the UI answers.
     last_request: u64,
     /// The UI closed its end: close every browser, then quit the loop.
     quitting: bool,
@@ -436,7 +434,6 @@ pub fn handle(request: Option<Request>) {
         }
         Request::Ime { pane, ime } => input_method(pane, ime),
         Request::Paste { pane, id, text } => paste(pane, id, text),
-        Request::FilesChosen { pane, id, paths } => files_chosen(pane, id, paths),
     }
 }
 
@@ -761,7 +758,6 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
                 cursor: None,
                 text_input: None,
                 pastes: HashMap::new(),
-                dialogs: HashMap::new(),
                 held: None,
                 fields: HashMap::new(),
                 field_frame: None,
@@ -1040,7 +1036,7 @@ fn field_caret(bounds: Option<&Rect>, pressed_at: Option<(f32, f32)>) -> Rect {
     }
 }
 
-// The clipboard and file dialogs.
+// The clipboard.
 
 fn next_request(host: &mut Host) -> u64 {
     host.last_request += 1;
@@ -1116,53 +1112,6 @@ fn paste(pane: PaneId, id: u64, text: Option<String>) {
         };
     }
     frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
-}
-
-/// The page asked to choose files; the UI shows the dialog. False when the
-/// pane is gone, so CEF cancels it.
-pub fn file_dialog(
-    pane: PaneId,
-    mode: wire::FileDialogMode,
-    default_path: Option<String>,
-    accept: Vec<String>,
-    callback: FileDialogCallback,
-) -> bool {
-    let id = with_host(|host| {
-        let id = next_request(host);
-        let state = host.panes.get_mut(&pane)?;
-        state.dialogs.insert(id, callback);
-        Some(id)
-    });
-    let Some(id) = id else {
-        return false;
-    };
-    send(
-        Event::FileDialog {
-            pane,
-            id,
-            mode,
-            default_path,
-            accept,
-        },
-        Vec::new(),
-    );
-    true
-}
-
-fn files_chosen(pane: PaneId, id: u64, paths: Option<Vec<String>>) {
-    let Some(callback) = with_host(|host| host.panes.get_mut(&pane)?.dialogs.remove(&id)) else {
-        return;
-    };
-    match paths.filter(|paths| !paths.is_empty()) {
-        Some(paths) => {
-            let mut list = CefStringList::new();
-            for path in &paths {
-                list.append(path);
-            }
-            callback.cont(Some(&mut list));
-        }
-        None => callback.cancel(),
-    }
 }
 
 pub fn popup_shown(pane: PaneId, shown: bool) {
@@ -1269,17 +1218,13 @@ pub fn created(pane: PaneId, created: Browser) {
 }
 
 pub fn closed(pane: PaneId) {
-    let (last, retired, dialogs) = with_host(|host| {
-        let mut state = host.panes.remove(&pane);
-        let retired = state
-            .as_mut()
-            .and_then(|state| release_targets(host, state));
-        let dialogs = state.map(|state| state.dialogs).unwrap_or_default();
-        (host.quitting && host.panes.is_empty(), retired, dialogs)
+    let (last, retired) = with_host(|host| {
+        let retired = host
+            .panes
+            .remove(&pane)
+            .and_then(|mut state| release_targets(host, &mut state));
+        (host.quitting && host.panes.is_empty(), retired)
     });
-    for callback in dialogs.into_values() {
-        callback.cancel();
-    }
     if let Some(pool) = retired {
         send(Event::PoolRetired { pane, pool }, Vec::new());
     }

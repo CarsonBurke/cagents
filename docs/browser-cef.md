@@ -78,9 +78,8 @@ Chromium's subprocesses.
   focus, however it got it, and off otherwise; a password field asks the
   input method for no composition. Until an input method composes, its
   window opens where the field was clicked, or else at the field's start.
-- A page's file dialog goes to the UI, which opens the desktop's through
-  its portal, filtered by the input's `accept` list when the portal can
-  express it. A choice made after the pane closed is dropped.
+- Chromium opens a page's file dialog itself, through the desktop's file
+  chooser portal.
 - A page's drop-down list paints into an image of its own. The host keeps
   it and copies it over the page in each frame, so it shows inside the
   pane's surface.
@@ -114,5 +113,6 @@ built against. The build host and this computer use the same path, so the
 development runner prepares the distribution here too before it starts the
 host.
 
-Packaging the runtime, the macOS bundle, touch, the keyring probe, the per-pane DevTools bridge for agents and removing Servo follow in
-later phases of #5557.
+Packaging the runtime, the macOS bundle, touch, the keyring probe, the
+per-pane DevTools bridge for agents and removing Servo follow in later
+phases of #5557.

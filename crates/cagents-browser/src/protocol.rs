@@ -5,9 +5,8 @@
 //! carries one per plane, in plane order. Text too long for a message travels
 //! in a sealed memfd, with the field that would hold it left empty: an
 //! address longer than [`MAX_URL`] in [`Request::Open`] and
-//! [`Request::Navigate`], and clipboard text or chosen paths longer than
-//! [`MAX_INLINE_TEXT`] in [`Event::ClipboardWrite`], [`Request::Paste`] and
-//! [`Request::FilesChosen`].
+//! [`Request::Navigate`], and clipboard text longer than [`MAX_INLINE_TEXT`]
+//! in [`Event::ClipboardWrite`] and [`Request::Paste`].
 //!
 //! Panes are named by the UI and never reused within a host's life, so a
 //! message about a pane that has closed is recognizably stale. Buffers are
@@ -51,21 +50,12 @@ pub const MAX_KEY_NAME: usize = 64;
 /// message even when every character is escaped six bytes long.
 pub const MAX_IME_TEXT: usize = 8 * 1024;
 
-/// The most clipboard text, or bytes of chosen paths, a message carries
-/// itself; more goes in an attached memfd.
+/// The most clipboard text a message carries itself; more goes in an
+/// attached memfd.
 pub const MAX_INLINE_TEXT: usize = 8 * 1024;
 
 /// The most clipboard text either side passes on, in an attached memfd.
 pub const MAX_CLIPBOARD_TEXT: usize = 32 * 1024 * 1024;
-
-/// The most bytes of chosen paths, NUL-separated, in an attached memfd.
-pub const MAX_ATTACHED_PATHS: usize = 4 * 1024 * 1024;
-
-/// The most bytes of file types, as JSON, a file dialog filters by.
-pub const MAX_ACCEPT: usize = 32 * 1024;
-
-/// The longest path a file dialog suggests.
-pub const MAX_PATH: usize = 4096;
 
 /// The most descriptors one message carries: one per DMA-BUF plane.
 pub const MAX_FDS: usize = 4;
@@ -185,20 +175,6 @@ pub enum Ime {
     Commit { text: String },
     /// The composition ended without text.
     Cancel,
-}
-
-/// What a page's file dialog chooses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FileDialogMode {
-    /// One existing file.
-    Open,
-    /// Any number of existing files.
-    OpenMultiple,
-    /// A folder, such as for `<input webkitdirectory>`.
-    Folder,
-    /// Where to save a file, which need not exist.
-    Save,
 }
 
 /// The pointer's shape over the page, as CSS names it.
@@ -339,14 +315,6 @@ pub enum Request {
         id: u64,
         text: Option<String>,
     },
-    /// The paths chosen in a file dialog, answering [`Event::FileDialog`];
-    /// `None` when it was cancelled. Empty with a memfd of NUL-separated
-    /// paths attached when they take more than [`MAX_INLINE_TEXT`].
-    FilesChosen {
-        pane: PaneId,
-        id: u64,
-        paths: Option<Vec<String>>,
-    },
 }
 
 /// What the host tells the UI.
@@ -427,16 +395,6 @@ pub enum Event {
     ClipboardRead {
         pane: PaneId,
         id: u64,
-    },
-    /// The page asked to choose files. `accept` holds the MIME types, such as
-    /// `image/*`, and extensions, such as `.png`, it takes; none means any.
-    /// The UI answers with [`Request::FilesChosen`].
-    FileDialog {
-        pane: PaneId,
-        id: u64,
-        mode: FileDialogMode,
-        default_path: Option<String>,
-        accept: Vec<String>,
     },
     /// The page asked to open a window, which the host did not open.
     Popup {
@@ -527,9 +485,6 @@ impl Request {
             Self::Paste {
                 text: Some(text), ..
             } if text.len() > MAX_INLINE_TEXT => text.clear(),
-            Self::FilesChosen {
-                paths: Some(paths), ..
-            } if paths.iter().map(String::len).sum::<usize>() > MAX_INLINE_TEXT => paths.clear(),
             _ => {}
         }
         self
@@ -551,23 +506,6 @@ impl Event {
                 entries, current, ..
             } => bound_history(entries, current),
             Self::ClipboardWrite { text, .. } if text.len() > MAX_INLINE_TEXT => text.clear(),
-            Self::FileDialog {
-                default_path,
-                accept,
-                ..
-            } => {
-                // A cut path would be another one, and a filter missing
-                // some types would hide files the page takes: both go.
-                if default_path
-                    .as_ref()
-                    .is_some_and(|path| path.len() > MAX_PATH)
-                {
-                    *default_path = None;
-                }
-                if serde_json::to_vec(accept).map_or(true, |json| json.len() > MAX_ACCEPT) {
-                    accept.clear();
-                }
-            }
             _ => {}
         }
         self
@@ -588,7 +526,6 @@ impl Event {
             | Self::TextInput { pane, .. }
             | Self::ClipboardWrite { pane, .. }
             | Self::ClipboardRead { pane, .. }
-            | Self::FileDialog { pane, .. }
             | Self::Terminated { pane, .. }
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,
@@ -749,13 +686,6 @@ mod tests {
                 pane: PaneId(3),
                 id: 9,
             },
-            Event::FileDialog {
-                pane: PaneId(3),
-                id: 10,
-                mode: FileDialogMode::OpenMultiple,
-                default_path: Some("/home/user/notes.txt".into()),
-                accept: vec!["image/*".into(), ".pdf".into()],
-            },
         ];
         for event in events {
             let text = serde_json::to_string(&event).unwrap();
@@ -797,12 +727,11 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_and_file_messages_fit_one_message_or_say_they_are_attached() {
+    fn clipboard_messages_fit_one_message_or_say_they_are_attached() {
         let huge = "\u{1}".repeat(1024 * 1024);
         let fits = |bytes: Vec<u8>| assert!(bytes.len() <= MAX_MESSAGE, "{} bytes", bytes.len());
-        // Text and paths over the inline limit are emptied, never cut, so a
-        // sender that forgot to attach them passes on nothing rather than
-        // something else.
+        // Text over the inline limit is emptied, never cut, so a sender that
+        // forgot to attach it passes on nothing rather than something else.
         let Request::Paste { text, .. } = (Request::Paste {
             pane: PaneId(1),
             id: 1,
@@ -820,23 +749,9 @@ mod tests {
         };
         assert_eq!(request.clone().bounded(), request);
         fits(serde_json::to_vec(&request).unwrap());
-        let request = Request::FilesChosen {
-            pane: PaneId(1),
-            id: 2,
-            paths: Some(vec![short.clone(); 20]),
-        }
-        .bounded();
-        assert_eq!(
-            request,
-            Request::FilesChosen {
-                pane: PaneId(1),
-                id: 2,
-                paths: Some(Vec::new()),
-            }
-        );
         let Event::ClipboardWrite { text, .. } = (Event::ClipboardWrite {
             pane: PaneId(1),
-            text: huge.clone(),
+            text: huge,
         })
         .bounded() else {
             unreachable!()
@@ -852,32 +767,6 @@ mod tests {
             )
             .unwrap(),
         );
-        let Event::FileDialog {
-            default_path,
-            accept,
-            ..
-        } = (Event::FileDialog {
-            pane: PaneId(1),
-            id: 3,
-            mode: FileDialogMode::Save,
-            default_path: Some(huge.clone()),
-            accept: vec![".png".to_owned(); 10_000],
-        })
-        .bounded()
-        else {
-            unreachable!()
-        };
-        assert_eq!(default_path, None);
-        assert!(accept.is_empty());
-        let dialog = Event::FileDialog {
-            pane: PaneId(1),
-            id: 3,
-            mode: FileDialogMode::Save,
-            default_path: Some("\u{1}".repeat(MAX_PATH)),
-            accept: vec!["\u{1}".repeat(64); MAX_ACCEPT / (64 * 6 + 3)],
-        };
-        assert_eq!(dialog.clone().bounded(), dialog);
-        fits(serde_json::to_vec(&dialog).unwrap());
     }
 
     #[test]

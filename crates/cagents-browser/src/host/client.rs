@@ -408,40 +408,6 @@ fn send_history(pane: PaneId, browser: &BrowserHost) {
     }
 }
 
-wrap_dialog_handler! {
-    struct DialogBuilder {
-        pane: Pane,
-    }
-
-    impl DialogHandler {
-        fn on_file_dialog(
-            &self,
-            _browser: Option<&mut Browser>,
-            mode: FileDialogMode,
-            _title: Option<&CefString>,
-            default_file_path: Option<&CefString>,
-            accept_filters: Option<&mut CefStringList>,
-            _accept_extensions: Option<&mut CefStringList>,
-            _accept_descriptions: Option<&mut CefStringList>,
-            callback: Option<&mut FileDialogCallback>,
-        ) -> ::std::os::raw::c_int {
-            let Some(callback) = callback else { return 0 };
-            let mode = match mode {
-                FileDialogMode::OPEN_MULTIPLE => wire::FileDialogMode::OpenMultiple,
-                FileDialogMode::OPEN_FOLDER => wire::FileDialogMode::Folder,
-                FileDialogMode::SAVE => wire::FileDialogMode::Save,
-                _ => wire::FileDialogMode::Open,
-            };
-            // The page's title isn't shown: the dialog is the app's.
-            let default_path = text(default_file_path).filter(|path| !path.is_empty());
-            let accept = accept_filters
-                .map(|filters| filters.clone().into_iter().filter(|filter| !filter.is_empty()).collect())
-                .unwrap_or_default();
-            host::file_dialog(self.pane.0, mode, default_path, accept, callback.clone()).into()
-        }
-    }
-}
-
 /// A field's bounds from a focus message: four integers after its two flags.
 fn field_bounds(arguments: &ListValue) -> Option<Rect> {
     (arguments.size() >= 6 && (2..6).all(|index| arguments.get_type(index) == ValueType::INT)).then(
@@ -462,7 +428,6 @@ wrap_client! {
         load: LoadHandler,
         display: DisplayHandler,
         request: RequestHandler,
-        dialog: DialogHandler,
     }
 
     impl Client {
@@ -471,7 +436,6 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> { Some(self.load.clone()) }
         fn display_handler(&self) -> Option<DisplayHandler> { Some(self.display.clone()) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(self.request.clone()) }
-        fn dialog_handler(&self) -> Option<DialogHandler> { Some(self.dialog.clone()) }
 
         fn on_process_message_received(
             &self,
@@ -518,6 +482,5 @@ pub fn client(pane: PaneId) -> Client {
         LoadBuilder::new(pane),
         DisplayBuilder::new(pane),
         RequestBuilder::new(pane),
-        DialogBuilder::new(pane),
     )
 }

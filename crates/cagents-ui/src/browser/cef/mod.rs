@@ -10,9 +10,9 @@
 //! its compositor traffic.
 //!
 //! Panes render pages, follow navigation, take the pointer, the wheel, the
-//! keyboard and input methods, share text with the system clipboard and
-//! open the system's file dialogs. Touch, popups as panes and hibernation's
-//! restored history come in later phases of #5557.
+//! keyboard and input methods, and share text with the system clipboard.
+//! Chromium opens a page's file dialogs itself. Touch, popups as panes and
+//! hibernation's restored history come in later phases of #5557.
 
 mod host;
 mod input;
@@ -21,7 +21,6 @@ mod surface;
 use std::{
     collections::HashMap,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
-    path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -32,8 +31,8 @@ use url::Url;
 
 use super::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
-    BrowserRestoreState, DelegateRequest, DelegateRequestId, FilePickerMode, InputMethodState,
-    PhysicalViewport, SurfacePlacement,
+    BrowserRestoreState, DelegateRequest, DelegateRequestId, InputMethodState, PhysicalViewport,
+    SurfacePlacement,
     fallback::WaylandSubsurfaceFactory,
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
     lifecycle::LifecycleMachine,
@@ -171,8 +170,8 @@ struct Card {
     /// The pane the host has a browser for, if any. Each browser the card
     /// opens gets a new one, so events for one it closed are ignored.
     pane: Option<PaneId>,
-    /// The pane each paste and file dialog the UI hasn't answered came
-    /// from. An answer reaches only that pane, while the card still has it.
+    /// The pane each paste the UI hasn't answered came from. An answer
+    /// reaches only that pane, while the card still has it.
     requests: HashMap<u64, PaneId>,
     surface: Option<surface::PaneSurface>,
     /// Dropped with the card, after its surface: see `BrowserHandle::shutdown`.
@@ -458,7 +457,8 @@ impl Client {
                     .ok();
                 self.paste(index, id.0, text);
             }
-            Command::FilePickerResult { id, paths } => self.files_chosen(index, id.0, paths),
+            // Chromium shows a page's file dialogs itself.
+            Command::FilePickerResult { .. } => {}
         }
     }
 
@@ -494,38 +494,6 @@ impl Client {
             None => (None, Vec::new()),
         };
         host.send_with(Request::Paste { pane, id, text }, fds);
-    }
-
-    /// Answers a page's file dialog, with the paths in a memfd when they
-    /// are many. Paths that aren't UTF-8 can't reach CEF and are left out.
-    fn files_chosen(&mut self, index: usize, id: u64, paths: Option<Vec<PathBuf>>) {
-        let Some(pane) = self.answering(index, id) else {
-            return;
-        };
-        let Some(host) = &mut self.host else { return };
-        let paths: Option<Vec<String>> = paths.map(|paths| {
-            paths
-                .into_iter()
-                .filter_map(|path| path.into_os_string().into_string().ok())
-                .collect()
-        });
-        let mut fds = Vec::new();
-        let paths = match paths {
-            Some(paths) if paths.iter().map(String::len).sum::<usize>() > wire::MAX_INLINE_TEXT => {
-                match attach(paths.join("\0")) {
-                    Ok((_, attached)) => {
-                        fds = attached;
-                        Some(Vec::new())
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "could not pass on the chosen files");
-                        None
-                    }
-                }
-            }
-            paths => paths,
-        };
-        host.send_with(Request::FilesChosen { pane, id, paths }, fds);
     }
 
     /// Sends one input event to the pane's browser. A hidden pane takes
@@ -730,9 +698,8 @@ impl Client {
         let card = &mut self.cards[index];
         let mut released = Vec::new();
         let mut close = None;
-        // Requests the UI couldn't take, answered at once.
+        // A paste the UI couldn't take, answered at once.
         let mut paste = None;
-        let mut chosen = None;
         match event {
             Event::Buffer {
                 pane,
@@ -883,32 +850,6 @@ impl Client {
                     paste = Some(id);
                 }
             }
-            Event::FileDialog {
-                pane,
-                id,
-                mode,
-                default_path,
-                accept,
-            } => {
-                card.requests.insert(id, pane);
-                let mode = match mode {
-                    wire::FileDialogMode::Open => FilePickerMode::Open,
-                    wire::FileDialogMode::OpenMultiple => FilePickerMode::OpenMultiple,
-                    wire::FileDialogMode::Folder => FilePickerMode::Folder,
-                    wire::FileDialogMode::Save => FilePickerMode::Save,
-                };
-                if !card
-                    .events
-                    .semantic(BrowserEvent::Delegate(DelegateRequest::FilePicker {
-                        id: DelegateRequestId(id),
-                        mode,
-                        current_paths: default_path.map(PathBuf::from).into_iter().collect(),
-                        filters: file_filters(&accept),
-                    }))
-                {
-                    chosen = Some(id);
-                }
-            }
             Event::Popup { url, .. } => {
                 let url = url.and_then(|url| Url::parse(&url).ok());
                 card.events
@@ -948,9 +889,6 @@ impl Client {
         }
         if let Some(id) = paste {
             self.paste(index, id, None);
-        }
-        if let Some(id) = chosen {
-            self.files_chosen(index, id, None);
         }
     }
 
@@ -1137,39 +1075,6 @@ fn attach(text: String) -> std::io::Result<(String, Vec<OwnedFd>)> {
     Ok((String::new(), vec![fd]))
 }
 
-/// The file dialog's filters for what a page accepts: MIME types as they
-/// are, and extensions as globs matching either case, as a page's
-/// extensions do. None when any can't be expressed, since a filter missing
-/// some would hide files the page takes.
-fn file_filters(accept: &[String]) -> Vec<String> {
-    accept
-        .iter()
-        .map(|accepted| {
-            if accepted.contains('/') {
-                return Some(accepted.clone());
-            }
-            let extension = accepted.strip_prefix('.')?;
-            if extension.is_empty() || extension.contains(['*', '?', '[', ']', '/']) {
-                return None;
-            }
-            let mut glob = String::from("*.");
-            for character in extension.chars() {
-                let (lower, upper) = (
-                    character.to_ascii_lowercase(),
-                    character.to_ascii_uppercase(),
-                );
-                if lower == upper {
-                    glob.push(character);
-                } else {
-                    glob.extend(['[', lower, upper, ']']);
-                }
-            }
-            Some(glob)
-        })
-        .collect::<Option<Vec<_>>>()
-        .unwrap_or_default()
-}
-
 fn size(viewport: PhysicalViewport) -> wire::Size {
     wire::Size::new(viewport.width, viewport.height)
 }
@@ -1177,24 +1082,6 @@ fn size(viewport: PhysicalViewport) -> wire::Size {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn file_filters_match_extensions_in_either_case_and_keep_mime_types() {
-        let accept = ["image/*", ".png", ".tar.gz", ".7z"].map(String::from);
-        assert_eq!(
-            file_filters(&accept),
-            [
-                "image/*",
-                "*.[pP][nN][gG]",
-                "*.[tT][aA][rR].[gG][zZ]",
-                "*.7[zZ]"
-            ]
-        );
-        // A type the dialog can't express means no filter, not a partial one.
-        assert!(file_filters(&["image/png", "png", ".txt"].map(String::from)).is_empty());
-        assert!(file_filters(&[".*"].map(String::from)).is_empty());
-        assert!(file_filters(&[]).is_empty());
-    }
 
     #[test]
     fn long_text_is_attached_and_short_text_is_not() {

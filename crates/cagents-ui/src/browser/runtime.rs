@@ -18,8 +18,8 @@ use url::Url;
 
 use super::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput, BrowserLifecycle,
-    BrowserRestoreState, DelegateRequest, DelegateRequestId, FilePickerMode, InputMethodState,
-    PhysicalViewport, SurfacePlacement,
+    BrowserRestoreState, DelegateRequest, DelegateRequestId, InputMethodState, PhysicalViewport,
+    SurfacePlacement,
     content::CookieRequest,
     fallback::{FallbackSurface, WaylandSubsurfaceFactory},
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus},
@@ -1458,11 +1458,7 @@ impl servo::WebViewDelegate for BrowserDelegate {
                 let id = self.next_request();
                 let request = DelegateRequest::FilePicker {
                     id,
-                    mode: if picker.allow_select_multiple() {
-                        FilePickerMode::OpenMultiple
-                    } else {
-                        FilePickerMode::Open
-                    },
+                    multiple: picker.allow_select_multiple(),
                     current_paths: picker.current_paths().to_vec(),
                     filters: picker
                         .filter_patterns()

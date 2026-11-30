@@ -171,20 +171,6 @@ fn with_attachment(received: Received<Request>) -> Option<Request> {
                 })
                 .ok();
         }
-        Request::FilesChosen { paths, .. } if paths.as_ref().is_some_and(Vec::is_empty) => {
-            *paths = transport::attached_text(fd, wire::MAX_ATTACHED_PATHS)
-                .inspect_err(|error| {
-                    eprintln!("cagents-browser: could not read the chosen paths: {error}");
-                })
-                .ok()
-                .map(|attached| {
-                    attached
-                        .split('\0')
-                        .filter(|path| !path.is_empty())
-                        .map(str::to_owned)
-                        .collect()
-                });
-        }
         _ => {}
     }
     Some(message)
