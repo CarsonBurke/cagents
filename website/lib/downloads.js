@@ -3,6 +3,7 @@
 // inline script that tells the page which platform the visitor is on.
 import { detectPlatform } from "../src/platform.js";
 import { escapeHtml } from "./html.js";
+import { arrowLink } from "./links.js";
 import { qrSvg } from "./qr.js";
 import { downloadLinks } from "./release.js";
 
@@ -36,7 +37,7 @@ const WORDING = {
       button: "Download for macOS",
       action: "Download the disk image",
       detail: "For Apple Silicon Macs with macOS 11 or newer and Git 2.36 or newer. On first launch, choose Open Anyway in Privacy & Security.",
-      note: `On first launch, choose Open Anyway in Privacy &amp; Security. <a href="${macGuide}">Install steps</a>`,
+      note: `On first launch, choose Open Anyway in Privacy &amp; Security. ${arrowLink(macGuide, "Install steps")}`,
     },
     guide: {
       button: "Install on macOS",

@@ -147,14 +147,11 @@ svg {
   flex: none;
 }
 
+/* Links are never underlined: text links are arrow links (below), and the
+   navigation and footer links mark hover by colour. */
 a {
   color: var(--link);
-  text-decoration-thickness: 1px;
-  text-underline-offset: 0.2em;
-}
-
-a:hover {
-  text-decoration-thickness: 2px;
+  text-decoration: none;
 }
 
 :focus-visible {
@@ -404,33 +401,75 @@ kbd + kbd {
   font-size: 0.9375rem;
 }
 
-.quiet-link {
+/*
+ * The one text-link style: bold accent text and a chevron that grows a shaft
+ * and nudges toward the target on hover. The build adds the arrow's SVG.
+ * `.down` points into the page; `.muted` sits under a primary action.
+ */
+.arrow-link {
   display: inline-flex;
   align-items: center;
-  gap: 0.4rem;
-  min-height: 2.75rem;
-  padding: 0.5rem 0.25rem;
-  color: var(--text);
-  font-weight: 600;
+  gap: 0.3em;
+  color: var(--link);
+  font-weight: 700;
   text-decoration: none;
 }
 
-.quiet-link span {
-  color: var(--muted);
+.arrow-link .arrow {
+  width: 0.8em;
+  height: 0.8em;
+  overflow: visible;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
   transition: translate 160ms ease;
 }
 
-.quiet-link:hover {
-  text-decoration: underline;
-  text-decoration-thickness: 1px;
+.arrow-link .arrow-shaft {
+  opacity: 0;
+  transition: opacity 160ms ease;
 }
 
-.quiet-link:hover span {
-  translate: 0 2px;
+.arrow-link:hover .arrow,
+.arrow-link:focus-visible .arrow {
+  translate: 0.15em 0;
 }
 
-.quiet-link[href^="http"]:hover span {
-  translate: 2px 0;
+.arrow-link:hover .arrow-shaft,
+.arrow-link:focus-visible .arrow-shaft {
+  opacity: 1;
+}
+
+.arrow-link.down .arrow {
+  rotate: 90deg;
+}
+
+.arrow-link.down:hover .arrow,
+.arrow-link.down:focus-visible .arrow {
+  translate: 0 0.15em;
+}
+
+.arrow-link.muted {
+  color: var(--muted);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+.arrow-link.muted:hover {
+  color: var(--text);
+}
+
+.facts .arrow-link,
+.download .arrow-link,
+.downloads-more .arrow-link {
+  font-size: 0.9375rem;
+}
+
+.actions .arrow-link {
+  min-height: 2.75rem;
+  padding-inline: 0.25rem;
 }
 
 /* Screenshots: the app's window, framed by a hairline and its shadow. */
@@ -666,16 +705,6 @@ html:has(.screenshot-viewer[open]) {
   font-size: 0.9375rem;
 }
 
-.small-link {
-  color: var(--muted);
-  font-size: 0.875rem;
-  font-weight: 600;
-}
-
-.small-link:hover {
-  color: var(--text);
-}
-
 .platforms {
   display: flex;
   flex-wrap: wrap;
@@ -697,7 +726,7 @@ html:has(.screenshot-viewer[open]) {
   gap: 0.25rem;
 }
 
-.platforms a {
+.platform-link {
   display: inline-flex;
   align-items: center;
   gap: 0.45rem;
@@ -710,7 +739,7 @@ html:has(.screenshot-viewer[open]) {
   transition: background-color 120ms ease;
 }
 
-.platforms a:hover {
+.platform-link:hover {
   background: var(--surface-raised);
 }
 
@@ -762,8 +791,31 @@ main > .section:has(+ .closing) {
   gap: clamp(3.5rem, 8vw, 6rem);
 }
 
+/*
+ * A section whose heading sits beside its content on wide screens, so it
+ * spans the page like the sections around it. The heading stays in view
+ * while a long answer list scrolls past.
+ */
+.split .section-head {
+  align-content: start;
+}
+
+@media (min-width: 960px) {
+  .split {
+    display: grid;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+    gap: clamp(3rem, 6vw, 5.5rem);
+    align-items: start;
+  }
+
+  .split .section-head {
+    position: sticky;
+    top: 6rem;
+    margin-bottom: 0;
+  }
+}
+
 .faq-answers {
-  max-width: 44rem;
   border-top: 1px solid var(--line);
 }
 
@@ -1006,16 +1058,6 @@ main > .section:has(+ .closing) {
   font-size: 0.975rem;
 }
 
-.fact-link {
-  font-size: 0.975rem;
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.fact-link:hover {
-  text-decoration: underline;
-}
-
 .fact-cli pre {
   justify-self: stretch;
   margin-top: 0.6rem;
@@ -1099,12 +1141,53 @@ pre {
 
 .android .actions {
   justify-content: flex-start;
+  margin-top: 0.75rem;
 }
 
 .android .fine {
-  margin-top: 1rem;
   color: var(--muted);
   font-size: 0.875rem;
+}
+
+/* A list of concrete things, each marked with the accent's check. */
+.checklist {
+  display: grid;
+  gap: 1px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--line);
+}
+
+.checklist li {
+  display: grid;
+  grid-template-columns: 1.25rem minmax(0, 1fr);
+  gap: 0.875rem;
+  padding: 1.125rem 1.375rem;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.975rem;
+}
+
+.checklist li::before {
+  content: "";
+  height: 1.25rem;
+  margin-top: 0.15rem;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--coral) 16%, transparent);
+  /* A check drawn in the accent on its tinted disc. */
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='m6 10.5 2.75 2.5L14 7.5' fill='none' stroke='%23ff7a48' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+@media (prefers-color-scheme: light) {
+  .checklist li::before {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='m6 10.5 2.75 2.5L14 7.5' fill='none' stroke='%23a83c12' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  }
+}
+
+.checklist strong {
+  color: var(--text);
+  font-weight: 600;
 }
 
 /* Downloads */
@@ -1166,20 +1249,6 @@ pre {
   font-size: 0.9375rem;
 }
 
-.download p a {
-  color: inherit;
-}
-
-.download-link {
-  font-size: 0.9375rem;
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.download-link:hover {
-  text-decoration: underline;
-}
-
 /* The visitor's own platform. */
 :root[data-platform="linux"] [data-download-item="linux"],
 :root[data-platform="mac"] [data-download-item="mac"],
@@ -1233,17 +1302,9 @@ pre {
 
 .downloads-more {
   font-size: 0.9375rem;
-  font-weight: 600;
   text-align: center;
 }
 
-.downloads-more a {
-  text-decoration: none;
-}
-
-.downloads-more a:hover {
-  text-decoration: underline;
-}
 
 /* Footer */
 
@@ -1284,7 +1345,6 @@ pre {
 
 .footer nav a:hover {
   color: var(--text);
-  text-decoration: underline;
 }
 
 .legal {
@@ -1297,9 +1357,10 @@ pre {
 }
 
 .legal a {
-  color: inherit;
+  color: var(--text);
+  font-weight: 600;
 }
 
 .legal a:hover {
-  color: var(--text);
+  color: var(--link);
 }

@@ -1,12 +1,10 @@
 import { relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
-import { renderDownloads } from "./lib/downloads.js";
-import { features, renderFeature } from "./lib/features.js";
-import { renderLayout } from "./lib/layout.js";
+import { features } from "./lib/features.js";
+import { renderSitePage } from "./lib/page.js";
 import { fetchLatestRelease } from "./lib/release.js";
-import { loadScreens, renderPage } from "./lib/screens.js";
-import { renderHomeSeo } from "./lib/seo.js";
+import { loadScreens } from "./lib/screens.js";
 
 const root = new URL("./", import.meta.url);
 const featureEntries = Object.fromEntries(Object.entries(features).map(([name, { path }]) => [`${path}index.html`, name]));
@@ -34,13 +32,8 @@ export default defineConfig({
       transformIndexHtml: {
         order: "pre",
         handler: async (html, { filename }) => {
-          const name = featureEntries[relative(fileURLToPath(root), filename)];
-          const release = await latestRelease();
-          const screens = loadScreens(root);
-          const layout = renderLayout(html, root, { feature: Boolean(name) });
-          const page = name ? renderFeature(layout, name, screens)
-            : renderHomeSeo(renderPage(layout, { screens }), release);
-          return renderDownloads(page, { release });
+          const feature = featureEntries[relative(fileURLToPath(root), filename)];
+          return renderSitePage(html, { root, screens: loadScreens(root), release: await latestRelease(), feature });
         },
       },
     },
