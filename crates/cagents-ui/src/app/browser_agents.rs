@@ -82,6 +82,10 @@ pub(super) struct State {
     /// model or a record an earlier run saved.
     #[cfg(feature = "integrated-browser")]
     known: owners::Known,
+    /// The record [`Self::known`] came from may leave an agent's session
+    /// out: see [`Recorded::partial`].
+    #[cfg(feature = "integrated-browser")]
+    record_partial: bool,
     /// Saves [`Self::known`] beside the window's workspace; `None` when the
     /// workspace isn't saved.
     #[cfg(feature = "integrated-browser")]
@@ -138,11 +142,13 @@ impl State {
     pub(super) fn beside(database: Option<&std::path::Path>) -> Self {
         let owners_file =
             database.map(|database| owners::Writer::new(owners::path_beside(database)));
+        let (known, whole) = owners_file.as_ref().map_or_else(
+            || (owners::Known::default(), true),
+            |file| owners::load(file.path()),
+        );
         Self {
-            known: owners_file
-                .as_ref()
-                .map(|file| owners::load(file.path()))
-                .unwrap_or_default(),
+            known,
+            record_partial: !whole,
             owners_file,
             ..Self::default()
         }
@@ -208,54 +214,71 @@ pub(super) enum Owner {
     Unknown,
 }
 
+/// The browser sessions the window has known for certain to be the
+/// person's and agents', which stay so.
+#[cfg(any(test, feature = "integrated-browser"))]
+#[derive(Clone, Copy)]
+pub(super) struct Recorded<'a> {
+    pub persons: &'a HashSet<BrowserId>,
+    pub agents: &'a HashMap<BrowserId, Lineage>,
+    /// The record they came from may leave an agent's session out: it is
+    /// missing, damaged, or from before agents' sessions were kept.
+    pub partial: bool,
+}
+
 /// Whose pane `card`, showing browser session `browser`, is, from the
 /// window's model: see the module's documentation. `through` is
 /// [`State::through`]; `view_sequences` is how new each view the window
-/// holds is; `persons` and `agents` are the sessions the window has known
-/// for certain to be the person's and agents', which stay so. A window with
-/// no model, as when the daemon is away or has none to give, knows only
-/// those.
+/// holds is. A window with no model, as when the daemon is away or has none
+/// to give, knows only what is `recorded`.
+///
+/// Also answers whether the window knows it for certain, so a later start
+/// may rely on it without the daemon: from the daemon's list, the record,
+/// or a view whose edges the window has all seen. A pane in no view shows
+/// only that no view the daemon serves holds it now; that it never held an
+/// agent's page is the record's to say.
 #[cfg(any(test, feature = "integrated-browser"))]
 pub(super) fn owner(
     model: &WorkspaceModel,
     through: Option<u64>,
     view_sequences: &HashMap<Scope, u64>,
-    persons: &HashSet<BrowserId>,
-    agents: &HashMap<BrowserId, Lineage>,
+    recorded: Recorded<'_>,
     card: CardId,
     browser: BrowserId,
-) -> Owner {
+) -> (Owner, bool) {
     if let Some(agent) = model
         .browser_agents
         .iter()
         .find(|agent| agent.browser == browser)
     {
-        return Owner::Agent(agent.lineage);
+        return (Owner::Agent(agent.lineage), true);
     }
-    if let Some(lineage) = agents.get(&browser) {
-        return Owner::Agent(*lineage);
+    if let Some(lineage) = recorded.agents.get(&browser) {
+        return (Owner::Agent(*lineage), true);
     }
-    if persons.contains(&browser) {
-        return Owner::Person;
+    if recorded.persons.contains(&browser) {
+        return (Owner::Person, true);
     }
     let Some(through) = through else {
-        return Owner::Unknown;
+        return (Owner::Unknown, false);
     };
     let shown_in = model
         .views
         .iter()
         .find(|view| view.panes.iter().any(|pane| pane.id == card));
     match shown_in {
-        // Only this window holds it, so the daemon can't have opened it.
-        None => Owner::Person,
+        // Only this window holds it, so the daemon can't have opened it
+        // since; a whole record names it if it was an agent's before.
+        None if recorded.partial => (Owner::Unknown, false),
+        None => (Owner::Person, false),
         Some(view)
             if view_sequences
                 .get(&view.scope)
                 .is_some_and(|seen| *seen > through) =>
         {
-            Owner::Unknown
+            (Owner::Unknown, false)
         }
-        Some(_) => Owner::Person,
+        Some(_) => (Owner::Person, true),
     }
 }
 
@@ -502,12 +525,22 @@ impl Cagents {
 
     #[cfg(feature = "integrated-browser")]
     pub(super) fn browser_pane_owner(&self, card: CardId, browser: BrowserId) -> Owner {
+        self.browser_pane_verdict(card, browser).0
+    }
+
+    /// [`owner`] for browser pane `card`, showing session `browser`, and
+    /// whether the window knows it for certain.
+    #[cfg(feature = "integrated-browser")]
+    fn browser_pane_verdict(&self, card: CardId, browser: BrowserId) -> (Owner, bool) {
         owner(
             &self.workspace_model,
             self.browser_agents.through,
             &self.shared_views.view_sequences,
-            &self.browser_agents.known.persons,
-            &self.browser_agents.known.agents,
+            Recorded {
+                persons: &self.browser_agents.known.persons,
+                agents: &self.browser_agents.known.agents,
+                partial: self.browser_agents.record_partial,
+            },
             card,
             browser,
         )
@@ -614,17 +647,19 @@ impl Cagents {
             return Launch::Open(None);
         };
         let browser = session.id;
-        let owner = match self.browser_pane_owner(card, browser) {
+        let owner = match self.browser_pane_verdict(card, browser) {
             // The person opened it blank rather than wait: whoever's the
             // page is, the pane runs the person's own session.
-            Owner::Unknown if self.browser_agents.standing_in.contains_key(&card) => Owner::Person,
-            // Known to be the person's from the model, which a later start
+            (Owner::Unknown, _) if self.browser_agents.standing_in.contains_key(&card) => {
+                Owner::Person
+            }
+            // Known for certain to be the person's, which a later start
             // without the daemon can't ask.
-            Owner::Person => {
+            (Owner::Person, true) => {
                 self.remember_persons_browser(browser);
                 Owner::Person
             }
-            owner => owner,
+            (owner, _) => owner,
         };
         let launch = launch(owner, crate::browser::separates_profiles());
         if launch == Launch::Wait
@@ -693,11 +728,18 @@ impl Cagents {
         else {
             return true;
         };
-        let owners = match self.browser_pane_owner(card, session.id) {
-            Owner::Unknown if self.browser_agents.standing_in.contains_key(&card) => Owner::Person,
-            owner => owner,
-        };
-        launch(owners, crate::browser::separates_profiles()) != Launch::Open(profile.cloned())
+        // A runtime stays its pane's while the window can't tell whose the
+        // page is, as when a view runs ahead of its edges: only a verdict
+        // that runs the pane elsewhere makes its reports another's. A stand-in
+        // runs the person's profile, and an agent's page never does.
+        match launch(
+            self.browser_pane_owner(card, session.id),
+            crate::browser::separates_profiles(),
+        ) {
+            Launch::Open(owners) => owners.as_ref() != profile,
+            Launch::Wait => false,
+            Launch::Unsupported => true,
+        }
     }
 
     /// The session browser pane `card` runs in this window, which its page's
@@ -836,6 +878,8 @@ impl Cagents {
                 *session = live;
                 let browser = session.id;
                 self.persist();
+                // This window made the session it stood in with, which no
+                // agent's page ever ran.
                 self.remember_persons_browser(browser);
             }
         }

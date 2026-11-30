@@ -30,8 +30,10 @@ pub(super) struct Known {
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Record {
     persons: Vec<BrowserId>,
+    /// Missing from a record written before agents' panes were kept, which
+    /// may have left one out.
     #[serde(default)]
-    agents: Vec<RecordedAgent>,
+    agents: Option<Vec<RecordedAgent>>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -47,6 +49,7 @@ impl From<Record> for Known {
             agents: record
                 .agents
                 .into_iter()
+                .flatten()
                 .map(|agent| (agent.browser, agent.lineage))
                 .collect(),
         }
@@ -66,7 +69,10 @@ impl From<&Known> for Record {
             })
             .collect();
         agents.sort_unstable_by_key(|agent| agent.browser.to_string());
-        Self { persons, agents }
+        Self {
+            persons,
+            agents: Some(agents),
+        }
     }
 }
 
@@ -75,21 +81,26 @@ pub(super) fn path_beside(database: &Path) -> PathBuf {
     database.with_file_name("browser-owners.json")
 }
 
-/// The record at `path`; nothing when it is missing or unreadable, which
-/// only means its panes wait for the daemon.
-pub(super) fn load(path: &Path) -> Known {
+/// The record at `path`, and whether it is whole: one that is missing,
+/// unreadable, or from before agents' panes were kept may leave out an
+/// agent's pane, so a pane it doesn't name waits for the daemon. What a
+/// record from before agents' panes names of the person's still holds.
+pub(super) fn load(path: &Path) -> (Known, bool) {
     match std::fs::read(path) {
         Ok(bytes) => match serde_json::from_slice::<Record>(&bytes) {
-            Ok(record) => record.into(),
+            Ok(record) => {
+                let whole = record.agents.is_some();
+                (record.into(), whole)
+            }
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "ignored an unreadable record of whose browser panes are whose");
-                Known::default()
+                (Known::default(), false)
             }
         },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Known::default(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Known::default(), false),
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "could not read the record of whose browser panes are whose");
-            Known::default()
+            (Known::default(), false)
         }
     }
 }
@@ -166,7 +177,7 @@ mod tests {
     fn the_record_survives_a_restart_and_a_damaged_one_names_nothing() {
         let directory = tempfile::tempdir().unwrap();
         let path = path_beside(&directory.path().join("sessions.sqlite3"));
-        assert_eq!(load(&path), Known::default());
+        assert_eq!(load(&path), (Known::default(), false));
         let known = Known {
             persons: HashSet::from([BrowserId::new(), BrowserId::new()]),
             agents: HashMap::from([(BrowserId::new(), Lineage(crate::model::TerminalId::new()))]),
@@ -179,7 +190,7 @@ mod tests {
         writer.save(known.clone());
         // Each save's thread writes the newest; wait for the last word.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while load(&path) != known {
+        while load(&path) != (known.clone(), true) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the record was not saved"
@@ -187,9 +198,19 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         // A record from before agents were kept names only the person's.
-        std::fs::write(&path, br#"{"persons":[]}"#).unwrap();
-        assert_eq!(load(&path), Known::default());
+        let person = BrowserId::new();
+        std::fs::write(&path, format!(r#"{{"persons":["{person}"]}}"#)).unwrap();
+        assert_eq!(
+            load(&path),
+            (
+                Known {
+                    persons: HashSet::from([person]),
+                    ..Known::default()
+                },
+                false
+            )
+        );
         std::fs::write(&path, b"{not json").unwrap();
-        assert_eq!(load(&path), Known::default());
+        assert_eq!(load(&path), (Known::default(), false));
     }
 }

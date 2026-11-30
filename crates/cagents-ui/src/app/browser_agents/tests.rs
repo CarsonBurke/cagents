@@ -51,6 +51,17 @@ fn agent(browser: BrowserId, lineage: Lineage, control: BrowserControl) -> Brows
     }
 }
 
+fn recorded<'a>(
+    persons: &'a HashSet<BrowserId>,
+    agents: &'a HashMap<BrowserId, Lineage>,
+) -> Recorded<'a> {
+    Recorded {
+        persons,
+        agents,
+        partial: false,
+    }
+}
+
 #[test]
 fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view() {
     let browser = BrowserId::new();
@@ -59,22 +70,26 @@ fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view(
 
     let none = HashSet::new();
     let no_agents = HashMap::new();
+    let nothing = recorded(&none, &no_agents);
     // Before any model, as when the daemon is away or has no model to
     // give, a restored pane may be an agent's the window hasn't heard of.
     assert_eq!(
-        owner(
-            &model, None, &sequences, &none, &no_agents, card.id, browser
-        ),
-        Owner::Unknown
+        owner(&model, None, &sequences, nothing, card.id, browser),
+        (Owner::Unknown, false)
     );
     // One the window has known to be the person's stays the person's.
     let persons = HashSet::from([browser]);
     for through in [None, Some(5)] {
         assert_eq!(
             owner(
-                &model, through, &sequences, &persons, &no_agents, card.id, browser
+                &model,
+                through,
+                &sequences,
+                recorded(&persons, &no_agents),
+                card.id,
+                browser
             ),
-            Owner::Person
+            (Owner::Person, true)
         );
     }
     // One it has known to be an agent's stays the agent's, with no model
@@ -85,9 +100,14 @@ fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view(
         for persons in [&none, &persons] {
             assert_eq!(
                 owner(
-                    &model, through, &sequences, persons, &agents, card.id, browser
+                    &model,
+                    through,
+                    &sequences,
+                    recorded(persons, &agents),
+                    card.id,
+                    browser
                 ),
-                Owner::Agent(lineage)
+                (Owner::Agent(lineage), true)
             );
         }
     }
@@ -95,46 +115,35 @@ fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view(
     // the edges that list agent panes: the edge that inserted the pane may
     // not have arrived.
     assert_eq!(
-        owner(
-            &model,
-            Some(5),
-            &sequences,
-            &HashSet::new(),
-            &HashMap::new(),
-            card.id,
-            browser
-        ),
-        Owner::Unknown
+        owner(&model, Some(5), &sequences, nothing, card.id, browser),
+        (Owner::Unknown, false)
     );
-    // The edges caught up and listed no agent for it.
+    // The edges caught up and listed no agent for it, which the window may
+    // rely on from now on.
     assert_eq!(
-        owner(
-            &model,
-            Some(7),
-            &sequences,
-            &HashSet::new(),
-            &HashMap::new(),
-            card.id,
-            browser
-        ),
-        Owner::Person
+        owner(&model, Some(7), &sequences, nothing, card.id, browser),
+        (Owner::Person, true)
     );
-    // A pane only this window holds is one the person opened here.
+    // A pane only this window holds is one the person opened here, or one a
+    // whole record would name were it an agent's; that no view holds it
+    // now isn't for a later start to rely on.
     let local = browser_card(BrowserId::new());
     let CardKind::Browser(session) = &local.kind else {
         unreachable!()
     };
     assert_eq!(
-        owner(
-            &model,
-            Some(0),
-            &sequences,
-            &HashSet::new(),
-            &HashMap::new(),
-            local.id,
-            session.id
-        ),
-        Owner::Person
+        owner(&model, Some(0), &sequences, nothing, local.id, session.id),
+        (Owner::Person, false)
+    );
+    // With no whole record, as on the first start after an upgrade or with
+    // the record lost, it may be an agent's page the daemon has forgotten.
+    let partial = Recorded {
+        partial: true,
+        ..nothing
+    };
+    assert_eq!(
+        owner(&model, Some(0), &sequences, partial, local.id, session.id),
+        (Owner::Unknown, false)
     );
     // Listed, it is the agent's whatever the sequences say.
     model
@@ -142,16 +151,8 @@ fn a_pane_is_an_agents_only_once_the_window_knows_its_owners_as_new_as_its_view(
         .push(agent(browser, lineage, BrowserControl::Agent));
     for through in [None, Some(5), Some(7)] {
         assert_eq!(
-            owner(
-                &model,
-                through,
-                &sequences,
-                &HashSet::new(),
-                &HashMap::new(),
-                card.id,
-                browser
-            ),
-            Owner::Agent(lineage)
+            owner(&model, through, &sequences, nothing, card.id, browser),
+            (Owner::Agent(lineage), true)
         );
     }
 }
@@ -673,7 +674,90 @@ fn a_page_reported_from_another_profile_than_its_owners_is_not_saved() {
         None,
         &BrowserEvent::LifecycleChanged(crate::browser::BrowserLifecycle::Visible)
     ));
+    // While the window can't tell whose the page is, the pane's runtime
+    // stays the one it has, whichever profile that is.
+    app.workspace_model.browser_agents.clear();
+    app.browser_agents.known.agents.clear();
+    app.browser_agents.forget_registry();
+    assert_eq!(
+        app.browser_pane_owner(card, browser_of(&app, card)),
+        Owner::Unknown
+    );
+    assert!(!app.browser_event_is_stale(card, None, &url));
+    assert!(!app.browser_event_is_stale(card, profile(agents).as_ref(), &url));
     crate::browser::assume_profiles_separate(None);
+}
+
+#[cfg(feature = "integrated-browser")]
+fn browser_of(app: &Cagents, card: CardId) -> BrowserId {
+    let CardKind::Browser(session) = &app.card_state(card).unwrap().kind else {
+        unreachable!()
+    };
+    session.id
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn only_what_the_window_knows_for_certain_is_recorded_as_the_persons() {
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
+    app.workspace_model.browser_agents.clear();
+    app.browser_agents.known_through(3);
+    app.cards.insert(card, CardRuntime::Loading);
+    // In no view, it loads as the person's, but a later start without the
+    // daemon mustn't take that for granted.
+    assert_eq!(app.browser_launch(card), Launch::Open(None));
+    assert!(!app.browser_agents.known.persons.contains(&browser));
+    // Shown in a view whose edges the window has all seen, it is.
+    let (model, sequences) = shown(app.card_state(card).unwrap(), 3);
+    app.workspace_model.views = model.views;
+    app.shared_views.view_sequences = sequences;
+    assert_eq!(app.browser_launch(card), Launch::Open(None));
+    assert!(app.browser_agents.known.persons.contains(&browser));
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn a_pane_opened_blank_that_proves_an_agents_reopens_at_its_page_in_the_agents_profile() {
+    crate::browser::assume_profiles_separate(Some(true));
+    let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
+    let listed = std::mem::take(&mut app.workspace_model.browser_agents);
+    app.browser_agents.forget_registry();
+    open_blank(&mut app, card);
+    let CardKind::Browser(saved) = &app.card_state(card).unwrap().kind else {
+        unreachable!()
+    };
+    let saved = saved.clone();
+    // The person browses in the stand-in meanwhile.
+    app.browser_session_mut(card).unwrap().current_url =
+        Url::parse("https://person.example/inbox").unwrap();
+
+    // The daemon is back, and lists it as the agent's.
+    app.workspace_model.browser_agents = listed;
+    app.browser_agents.known_through(1);
+    drop(app.settle_browser_agents());
+    assert!(!app.browser_agents.standing_in.contains_key(&card));
+    assert!(app.browser_agents.unloaded.is_empty());
+    let agents = profile(lineage_of(&app, browser));
+    assert_eq!(app.browser_launch(card), Launch::Open(agents.clone()));
+    let (started, draft) = app.browser_start(card, &saved, agents.as_ref());
+    assert_eq!((started, draft), (saved.clone(), None));
+    // Nothing the person did in the stand-in reached the agent's page.
+    let CardKind::Browser(kept) = &app.card_state(card).unwrap().kind else {
+        unreachable!()
+    };
+    assert_eq!(*kept, saved);
+    assert!(!app.browser_agents.known.persons.contains(&browser));
+    crate::browser::assume_profiles_separate(None);
+}
+
+#[cfg(feature = "integrated-browser")]
+fn lineage_of(app: &Cagents, browser: BrowserId) -> Lineage {
+    app.workspace_model
+        .browser_agents
+        .iter()
+        .find(|agent| agent.browser == browser)
+        .unwrap()
+        .lineage
 }
 
 /// Has the person open browser pane `card`, waiting for the daemon, blank.
