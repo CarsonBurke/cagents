@@ -16,6 +16,7 @@ use std::{
 };
 
 use cagents_browser::{
+    agent::Profile,
     frames::{Frames, POOL_BUFFERS},
     keys::{self, KeyKind},
     protocol::{self as wire, Event, MouseButton, PaneId, Pointer, Request},
@@ -180,6 +181,10 @@ struct Host {
     /// Opened at the first frame; an error is reported once.
     blitter: Option<Result<vk::Blitter, String>>,
     panes: HashMap<PaneId, Pane>,
+    /// Each agent profile's request context, created with its first pane and
+    /// kept for the host's life, so the lineage's later panes share its
+    /// cookies and storage. See [`crate::profiles`].
+    contexts: HashMap<Profile, RequestContext>,
     /// The last id given a paste the UI answers.
     last_request: u64,
     /// The UI closed its end: close every browser, then quit the loop.
@@ -257,6 +262,8 @@ pub fn stop() {
             release_targets(&mut host, &mut pane);
         }
         host.blitter = None;
+        // CEF must not outlive a context reference into its shutdown.
+        host.contexts.clear();
     });
 }
 
@@ -327,7 +334,8 @@ pub fn handle(request: Option<Request>) {
             scale,
             hidden,
             focused,
-        } => open(pane, url, size, scale, hidden, focused),
+            profile,
+        } => open(pane, url, size, scale, hidden, focused, profile),
         Request::Navigate { pane, url } => {
             let frame = browser(pane).and_then(|browser| browser.main_frame());
             match frame {
@@ -798,7 +806,26 @@ fn input_method(pane: PaneId, ime: wire::Ime) {
     }
 }
 
-fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, focused: bool) {
+/// The request context for an agent profile, created the first time a pane
+/// opens in it.
+fn context(profile: &Profile) -> Option<RequestContext> {
+    if let Some(context) = with_host(|host| host.contexts.get(profile).cloned()) {
+        return Some(context);
+    }
+    let context = crate::profiles::create(profile)?;
+    with_host(|host| host.contexts.insert(profile.clone(), context.clone()));
+    Some(context)
+}
+
+fn open(
+    pane: PaneId,
+    url: String,
+    size: wire::Size,
+    scale: f32,
+    hidden: bool,
+    focused: bool,
+    profile: Option<Profile>,
+) {
     let fresh = with_host(|host| {
         if host.quitting || host.panes.contains_key(&pane) {
             return false;
@@ -834,6 +861,30 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
     if !fresh {
         return;
     }
+    let fail = |message: &str| {
+        with_host(|host| host.panes.remove(&pane));
+        send(
+            Event::Failed {
+                pane: Some(pane),
+                message: message.into(),
+            },
+            Vec::new(),
+        );
+        send(Event::Closed { pane }, Vec::new());
+    };
+    // An agent's pane never falls back to the person's profile.
+    let mut context = match &profile {
+        Some(profile) => match context(profile) {
+            Some(context) => Some(context),
+            None => return fail("CEF could not create the agent's browser profile"),
+        },
+        None => None,
+    };
+    // An agent's page may open nothing but web pages, from the first.
+    let url = match &profile {
+        Some(_) if !cagents_browser::agent::navigation_allowed(&url, true) => "about:blank".into(),
+        _ => url,
+    };
     let window = WindowInfo {
         windowless_rendering_enabled: 1,
         shared_texture_enabled: 1,
@@ -844,25 +895,17 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
         background_color: 0xffff_ffff,
         ..Default::default()
     };
-    let mut client = client::client(pane);
+    let mut client = client::client(pane, profile.is_some());
     let created = browser_host_create_browser(
         Some(&window),
         Some(&mut client),
         Some(&CefString::from(url.as_str())),
         Some(&settings),
         None,
-        None,
+        context.as_mut(),
     );
     if created != 1 {
-        with_host(|host| host.panes.remove(&pane));
-        send(
-            Event::Failed {
-                pane: Some(pane),
-                message: "CEF could not create the browser".into(),
-            },
-            Vec::new(),
-        );
-        send(Event::Closed { pane }, Vec::new());
+        fail("CEF could not create the browser");
     }
 }
 

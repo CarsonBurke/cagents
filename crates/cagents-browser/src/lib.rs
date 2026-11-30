@@ -8,6 +8,7 @@
 //! subsurface. Without its `engine` feature this package is only that
 //! protocol, which the UI depends on.
 
+pub mod agent;
 pub mod frames;
 #[cfg(feature = "engine")]
 pub mod keys;

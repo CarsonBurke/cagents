@@ -2,7 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use cagents_browser::protocol::{self as wire, Event, PaneId, Request};
+use cagents_browser::{
+    agent,
+    protocol::{self as wire, Event, PaneId, Request},
+};
 use cef::*;
 
 use crate::{host, render};
@@ -112,9 +115,9 @@ pub fn quit_task() -> Task {
     })
 }
 
-/// Which pane a handler serves.
+/// Which pane a handler serves, and whether it runs in an agent's profile.
 #[derive(Clone, Copy)]
-struct Pane(PaneId);
+struct Pane(PaneId, bool);
 
 fn text(value: Option<&CefString>) -> Option<String> {
     value.map(ToString::to_string)
@@ -263,7 +266,14 @@ wrap_life_span_handler! {
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             let url = text(target_url).filter(|url| !url.is_empty());
-            host::send(Event::Popup { pane: self.pane.0, url }, Vec::new());
+            // An agent's page opens no window it couldn't navigate to.
+            let refused = self.pane.1
+                && !url.as_deref().is_none_or(|url| agent::navigation_allowed(url, true));
+            if refused {
+                eprintln!("cagents-browser: refused a popup from an agent's page");
+            } else {
+                host::send(Event::Popup { pane: self.pane.0, url }, Vec::new());
+            }
             // The UI decides where a new window opens.
             1
         }
@@ -341,6 +351,38 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        // Every navigation of every frame passes here before it starts: the
+        // address bar's, a link's, a script's, and each redirect. An
+        // agent's page goes nowhere but the web.
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut cef::Request>,
+            _user_gesture: ::std::os::raw::c_int,
+            _is_redirect: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            if !self.pane.1 {
+                return 0;
+            }
+            let main = frame.is_none_or(|frame| frame.is_main() == 1);
+            let url = request.map(|request| CefString::from(&request.url()).to_string()).unwrap_or_default();
+            if agent::navigation_allowed(&url, main) {
+                return 0;
+            }
+            if main {
+                let scheme = url.split_once(':').map_or("that", |(scheme, _)| scheme);
+                host::send(
+                    Event::Failed {
+                        pane: Some(self.pane.0),
+                        message: format!("An agent's page opens only web pages, not {scheme}: addresses"),
+                    },
+                    Vec::new(),
+                );
+            }
+            1
+        }
+
         fn on_render_process_terminated(
             &self,
             _browser: Option<&mut Browser>,
@@ -489,8 +531,10 @@ wrap_client! {
     }
 }
 
-pub fn client(pane: PaneId) -> Client {
-    let pane = Pane(pane);
+/// The client for a pane; `agent` when it runs in an agent's profile, whose
+/// navigation is limited to the web.
+pub fn client(pane: PaneId, agent: bool) -> Client {
+    let pane = Pane(pane, agent);
     ClientBuilder::new(
         pane,
         RenderBuilder::new(pane),
