@@ -64,10 +64,48 @@ impl Title {
 
 /// Whether the tool `name` asks the reader questions, as Claude's
 /// `AskUserQuestion` and Antigravity's `ask_question` do. Its result is the
-/// questions with the reader's answers, read as sentences, so it wraps; and
-/// once answered, the questions it was given say nothing more.
-pub(super) fn asks_the_reader(name: &str) -> bool {
+/// questions with the reader's answers, read as sentences, so it wraps.
+pub fn asks_the_reader(name: &str) -> bool {
     matches!(name, "AskUserQuestion" | "ask_question")
+}
+
+/// Whether `output` already says every question the `input` asked, so the
+/// input repeats it. An output that is only a status, such as a skipped
+/// question's, does not, and the input is all that still says what was asked.
+pub fn output_repeats_questions(input: &str, output: &str) -> bool {
+    fields(input)
+        .and_then(|fields| fields.questions)
+        .is_some_and(|questions| {
+            !questions.is_empty()
+                && questions.iter().all(|question| {
+                    question
+                        .question
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|question| !question.is_empty() && output.contains(question))
+                })
+        })
+}
+
+/// A row's name for what `questions` ask: the first question, or its last
+/// sentence that asks something, since an agent often sets out the context
+/// first, and how many more follow it.
+fn asked(questions: &[Question<'_>]) -> Option<String> {
+    let first = questions.first()?.question.as_deref()?.trim();
+    let asking = first
+        .rfind('?')
+        .map(|end| {
+            let before = &first[..end];
+            let start = before.rfind(['.', '!', '?', '\n']).map_or(0, |at| at + 1);
+            first[start..=end].trim()
+        })
+        .filter(|asking| !asking.is_empty())
+        .unwrap_or(first);
+    let mut asked = headline(asking);
+    if questions.len() > 1 {
+        asked.push_str(&format!(" (+{} more)", questions.len() - 1));
+    }
+    Some(asked)
 }
 
 /// The members of a tool's input that a row can be titled from. Anything
@@ -611,11 +649,7 @@ impl Title {
             // Claude's, and Antigravity's of the same shape.
             "AskUserQuestion" | "ask_question" => named(
                 verb("Asking", "Asked", "Tried to ask"),
-                fields
-                    .questions
-                    .as_ref()
-                    .and_then(|questions| questions.first()?.question.as_deref())
-                    .map(headline),
+                fields.questions.as_deref().and_then(asked),
             ),
             "ExitPlanMode" => named(
                 verb(
@@ -835,6 +869,15 @@ mod tests {
                 json!({"questions":[{"question":"Where should I get the bars from?",
                     "is_multi_select":false,"options":["Download them","Copy them"]}]}),
                 "Asked Where should I get the bars from?",
+            ),
+            (
+                "ask_question",
+                json!({"questions":[
+                    {"question":"The bars aren't in data/bars. Where should I get them from?",
+                        "options":[]},
+                    {"question":"Which symbols first?","options":[]},
+                    {"question":"How far back?","options":[]}]}),
+                "Asked Where should I get them from? (+2 more)",
             ),
             (
                 "ExitPlanMode",
@@ -1167,5 +1210,26 @@ mod tests {
         ] {
             assert_eq!(Title::of(name, "", status).line(), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn a_question_s_input_is_repeated_only_by_a_record_of_every_question() {
+        let input = json!({"questions":[
+            {"question":"Where should I get the bars from?","options":["Download them"]},
+            {"question":"Which symbols first?","options":[]}]})
+        .to_string();
+        assert!(output_repeats_questions(
+            &input,
+            "Where should I get the bars from?\nAnswered: Download them\n\n\
+             Which symbols first?\nNot answered",
+        ));
+        for status in [
+            "Stopped before it was answered",
+            "The user doesn't want to proceed with this tool use.",
+            "Where should I get the bars from?\nAnswered: Download them",
+        ] {
+            assert!(!output_repeats_questions(&input, status), "{status}");
+        }
+        assert!(!output_repeats_questions("{}", "anything"));
     }
 }

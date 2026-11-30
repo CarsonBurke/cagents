@@ -531,22 +531,46 @@ impl Form {
             {
                 answered.push(typed.to_owned());
             }
-            let question = if shown.description.is_empty() {
-                &shown.label
-            } else {
-                &shown.description
-            };
-            lines.push(format!(
-                "{question}\n{}",
+            lines.push((
+                shown,
                 if answered.is_empty() {
-                    "No answer".to_owned()
+                    "Not answered".to_owned()
                 } else {
-                    answered.join(", ")
-                }
+                    format!("Answered: {}", answered.join(", "))
+                },
             ));
         }
-        lines.join("\n\n")
+        record(lines)
     }
+}
+
+/// What the reader was asked in `field`: its question, or its label when
+/// that is all it has.
+fn question(field: &Field) -> &str {
+    if field.description.is_empty() {
+        &field.label
+    } else {
+        &field.description
+    }
+}
+
+/// The record of a form the transcript keeps once its card is gone: each
+/// question, then on its own line what became of it.
+fn record<'a>(outcomes: impl IntoIterator<Item = (&'a Field, String)>) -> String {
+    outcomes
+        .into_iter()
+        .map(|(field, outcome)| format!("{}\n{outcome}", question(field)))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The record of `fields` none of which was answered, saying `why`. A form
+/// with nothing shown to answer is only `why`.
+pub(super) fn unanswered(fields: &[Field], why: &str) -> String {
+    if fields.is_empty() {
+        return why.to_owned();
+    }
+    record(fields.iter().map(|field| (field, why.to_owned())))
 }
 
 /// The values of the choices among `values`, each once, in the order the
@@ -790,7 +814,7 @@ mod tests {
         assert_eq!(content, json!({"q1": "1", "q2": ["1", "2"]}));
         assert_eq!(
             form.summary(&content, &fields),
-            "Which color should the logo use?\n(Recommended) green\n\nWhich platforms to target?\nlinux, mac"
+            "Which color should the logo use?\nAnswered: (Recommended) green\n\nWhich platforms to target?\nAnswered: linux, mac"
         );
         // A typed answer in place of a choice, as recorded with 1.5.20.
         let content = form
@@ -816,7 +840,7 @@ mod tests {
         assert_eq!(content, json!({}));
         assert_eq!(
             form.summary(&content, &fields),
-            "Which color should the logo use?\nNo answer\n\nWhich platforms to target?\nNo answer"
+            "Which color should the logo use?\nNot answered\n\nWhich platforms to target?\nNot answered"
         );
     }
 

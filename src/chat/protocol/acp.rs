@@ -395,6 +395,32 @@ enum Asks {
     },
 }
 
+/// What became of a request's questions.
+enum Outcome<'a> {
+    /// The reader answered with this form content.
+    Answered(&'a Value),
+    /// Nobody answered, for this reason.
+    Unanswered(&'a str),
+}
+
+impl Asks {
+    /// What the transcript keeps of a form once its card is gone: each
+    /// question it asked, with its answer or why it has none. An approval's
+    /// call says for itself how it ended, so it has none.
+    fn record(&self, outcome: Outcome) -> Option<String> {
+        let Asks::Form { form, fields } = self else {
+            return None;
+        };
+        Some(match (outcome, form) {
+            (Outcome::Answered(content), Some(form)) if !fields.is_empty() => {
+                form.summary(content, fields)
+            }
+            (Outcome::Answered(_), _) => elicitation::unanswered(fields, "Answered"),
+            (Outcome::Unanswered(why), _) => elicitation::unanswered(fields, why),
+        })
+    }
+}
+
 impl Permission {
     /// The answer to a request the reader can no longer answer, as each
     /// kind of request is answered when its turn stops or ends.
@@ -1761,11 +1787,10 @@ impl Acp {
         }
     }
 
-    /// Records a form that went unanswered, saying `why`. An approval's call
-    /// says for itself how it ended.
+    /// Records a form that went unanswered, saying `why`.
     fn unanswered(&mut self, permission: &Permission, why: &str, events: &mut Vec<Event>) {
-        if matches!(permission.asks, Asks::Form { .. }) {
-            self.record(permission, why.to_owned(), events);
+        if let Some(record) = permission.asks.record(Outcome::Unanswered(why)) {
+            self.record(permission, record, events);
         }
     }
 
@@ -2498,18 +2523,17 @@ impl Adapter for Acp {
                         };
                         (json!({"outcome": outcome}), None)
                     }
-                    Asks::Form { form, fields } => match (action.as_str(), form) {
+                    Asks::Form { form, .. } => match (action.as_str(), form) {
                         ("accept", Some(form)) => {
                             let content = form.content(&answers)?;
-                            let summary = form.summary(&content, fields);
-                            (
-                                json!({"action": "accept", "content": content}),
-                                Some(summary),
-                            )
+                            let record = permission.asks.record(Outcome::Answered(&content));
+                            (json!({"action": "accept", "content": content}), record)
                         }
                         ("decline" | "cancel", _) => (
                             json!({"action": action}),
-                            Some("Skipped without answering".to_owned()),
+                            permission
+                                .asks
+                                .record(Outcome::Unanswered("Skipped without answering")),
                         ),
                         _ => return Err(format!("{label} did not offer that choice.")),
                     },

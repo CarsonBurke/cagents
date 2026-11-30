@@ -4921,7 +4921,7 @@ fn antigravity_questions_are_a_question_card_answered_as_the_form_it_asked() {
     assert!(
         matches!(&items(&step)[0].content, ItemContent::Tool { name, output, .. }
         if name == "ask_question"
-            && output == "Which color should the logo use?\npurple\n\nWhich platforms to target?\nlinux, windows")
+            && output == "Which color should the logo use?\nAnswered: purple\n\nWhich platforms to target?\nAnswered: linux, windows")
     );
     // agy's own updates of the call, without content, keep it.
     let step = acp
@@ -4938,6 +4938,10 @@ fn antigravity_questions_are_a_question_card_answered_as_the_form_it_asked() {
 
 #[test]
 fn skipping_stopping_or_ending_a_turn_answers_a_question_as_the_form_expects() {
+    // Each question stays in the record, with what became of it.
+    let both = |why: &str| {
+        format!("Which color should the logo use?\n{why}\n\nWhich platforms to target?\n{why}")
+    };
     // Skipped: the agent goes on without the answers, and the call is not
     // refused.
     let mut acp = adapter(&[], None);
@@ -4953,7 +4957,7 @@ fn skipping_stopping_or_ending_a_turn_answers_a_question_as_the_form_expects() {
     assert_eq!(only_write(&step)["result"], json!({"action": "decline"}));
     assert!(
         matches!(&items(&step)[0].content, ItemContent::Tool { output, status: ToolStatus::Running, .. }
-        if output == "Skipped without answering")
+        if *output == both("Skipped without answering"))
     );
 
     // Stopped: the question is cancelled with the turn.
@@ -4971,7 +4975,7 @@ fn skipping_stopping_or_ending_a_turn_answers_a_question_as_the_form_expects() {
     }));
     assert!(
         matches!(&items(&step)[..], [item] if matches!(&item.content, ItemContent::Tool { output, .. }
-        if output == "Stopped before it was answered"))
+        if *output == both("Stopped before it was answered")))
     );
     // One asked while the turn stops is cancelled at once.
     let step = acp.receive(agy_questions(&session)).unwrap();
@@ -4999,7 +5003,7 @@ fn skipping_stopping_or_ending_a_turn_answers_a_question_as_the_form_expects() {
     );
     assert!(
         matches!(&items(&step)[..], [item] if matches!(&item.content, ItemContent::Tool { output, .. }
-        if output == "Withdrawn before it was answered"))
+        if *output == both("Withdrawn before it was answered")))
     );
 
     // Ended: a turn the agent ends cannot use an answer.
@@ -5014,6 +5018,12 @@ fn skipping_stopping_or_ending_a_turn_answers_a_question_as_the_form_expects() {
         .first()
         .copied()
         .unwrap();
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "call_ask", "name": "ask_question",
+            "status": "pending", "kind": "other", "title": "Run ask_question"}),
+    ))
+    .unwrap();
     let step = acp.receive(agy_questions(&session)).unwrap();
     let ended = self::request(&step);
     let step = acp
@@ -5027,6 +5037,8 @@ fn skipping_stopping_or_ending_a_turn_answers_a_question_as_the_form_expects() {
         step.events
             .contains(&Event::RequestResolved { id: ended.id })
     );
+    assert!(items(&step).iter().any(|item| matches!(&item.content,
+        ItemContent::Tool { output, .. } if *output == both("The turn ended before it was answered"))));
 }
 
 #[test]

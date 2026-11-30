@@ -29690,3 +29690,100 @@ fn a_choices_only_answer_is_taken_back_by_choosing_it_again_and_never_preset_to_
         "a field with a box to empty keeps its one choice"
     );
 }
+
+/// A question that ended unanswered keeps its question in sight: its output
+/// is a record of every question only once the agent's form recorded them,
+/// and a bare status, as Claude's skipped question has, says nothing of
+/// what was asked.
+#[test]
+fn an_unanswered_question_s_row_still_shows_what_it_asked() {
+    use iced::advanced::{
+        Layout,
+        widget::{Operation, Tree},
+    };
+    struct Texts(Vec<String>);
+    impl Operation for Texts {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, _: iced::Rectangle, text: &str) {
+            self.0.push(text.to_owned());
+        }
+    }
+    let question = "The bars aren't in data/bars. Where should I get them from?";
+    let input = serde_json::json!({"questions": [
+        {"question": question, "is_multi_select": false, "options": ["Download them"]}
+    ]})
+    .to_string();
+    for (name, output, shows_input) in [
+        ("ask_question", "Stopped before it was answered", true),
+        (
+            "AskUserQuestion",
+            "The user doesn't want to proceed with this tool use.",
+            true,
+        ),
+        (
+            "ask_question",
+            &*format!("{question}\nStopped before it was answered"),
+            false,
+        ),
+        (
+            "ask_question",
+            &*format!("{question}\nAnswered: Download them"),
+            false,
+        ),
+    ] {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("unanswered-question"));
+        let target = chat_runtime(&app, card).target;
+        let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.items = vec![
+            Arc::new(chat::Item {
+                id: "prompt".into(),
+                role: chat::Role::User,
+                content: text("Load the bars"),
+                started_at: None,
+                at: None,
+            }),
+            Arc::new(chat::Item {
+                id: "ask".into(),
+                role: chat::Role::Assistant,
+                content: ItemContent::Tool {
+                    name: name.into(),
+                    input: input.clone(),
+                    output: output.into(),
+                    status: chat::ToolStatus::Failed,
+                },
+                started_at: None,
+                at: None,
+            }),
+        ];
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        drop(app.handle_chat_ui(Action::Toggle(target, "ask".into())));
+        let runtime = chat_runtime(&app, card);
+        let mut element = runtime.find_turn_view_for_test();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(640.0, 4000.0)),
+        );
+        let mut texts = Texts(Vec::new());
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+        assert!(
+            texts.0.iter().any(|text| text == "Output"),
+            "{name} {output}: {:?}",
+            texts.0
+        );
+        assert_eq!(
+            texts.0.iter().any(|text| text == "Input"),
+            shows_input,
+            "{name} {output}: {:?}",
+            texts.0
+        );
+    }
+}
