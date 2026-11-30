@@ -5,6 +5,7 @@ use super::*;
 use markdown::Content;
 #[cfg(not(feature = "integrated-browser"))]
 use markdown::{Item, Text, census};
+use prose_document::Data;
 use std::time::Instant;
 
 #[cfg(not(feature = "integrated-browser"))]

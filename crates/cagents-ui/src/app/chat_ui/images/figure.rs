@@ -12,6 +12,7 @@
 //! whichever host an answer names and spend the network on it. They, and
 //! local images that cannot be shown, keep a compact link to their source.
 
+use super::preview::Kind;
 use super::*;
 use iced::advanced::image::Id;
 use std::time::{Instant, SystemTime};
@@ -158,7 +159,7 @@ impl Store {
         self.entries.insert(
             id,
             Entry {
-                kind: kind(&key.url),
+                kind: Kind::of(&key.url),
                 key,
                 state: State::Unseen { size: None },
                 attempt: 0,
@@ -471,38 +472,6 @@ impl Figures {
 pub(in crate::app) struct Shared {
     figures: Figures,
     child: bool,
-}
-
-/// How an image's destination is reached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    /// A path, absolute or relative to the conversation's working directory,
-    /// or a `file:` URL.
-    Local,
-    Web,
-    /// Inline data or another scheme, which is not previewed.
-    Other,
-}
-
-fn kind(url: &str) -> Kind {
-    if Path::new(url).is_absolute() {
-        return Kind::Local;
-    }
-    match Url::parse(url) {
-        Ok(parsed) => match parsed.scheme() {
-            "http" | "https" => Kind::Web,
-            "file" if parsed.to_file_path().is_ok() => Kind::Local,
-            _ => Kind::Other,
-        },
-        Err(_) if url.is_empty() => Kind::Other,
-        Err(_) => Kind::Local,
-    }
-}
-
-/// Whether image `url` names a file, which is drawn as a preview where it can
-/// be read, rather than a one-line link.
-pub(in crate::app::chat_ui) fn previewed(url: &str) -> bool {
-    kind(url) == Kind::Local
 }
 
 /// The file image `url` names, found as a link in the same answer is, so the
@@ -975,7 +944,7 @@ impl Cagents {
             }
             Command::CopyPath => {
                 let path = ready.map(|(_, path)| path).or_else(|| {
-                    (kind(&url) == Kind::Local)
+                    (Kind::of(&url) == Kind::Local)
                         .then(|| located(&url, &root, child))
                         .flatten()
                 });

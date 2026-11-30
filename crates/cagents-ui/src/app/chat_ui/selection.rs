@@ -17,10 +17,9 @@ use unicode_segmentation::UnicodeSegmentation;
 mod boundary;
 mod document;
 pub(super) use boundary::{Kind, wrap};
+pub(super) use cagents_ui_transcript::chat_ui::virtualized::logical_identity;
 pub(super) use document::CatalogData;
-pub(super) use document::{
-    Bookmark, Builder as DocumentBuilder, Catalog, identity as logical_identity,
-};
+pub(super) use document::{Bookmark, Builder as DocumentBuilder, Catalog};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 application_atomic!(fn active() -> AtomicU64);
@@ -1610,6 +1609,34 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
 #[cfg(test)]
 pub(in crate::app) mod tests {
     use super::*;
+
+    /// A prose document's outline names each block as the selection catalog
+    /// does, so find and selection agree on a block in a composite row.
+    #[test]
+    fn shared_outline_matches_actual_catalog_paths_for_quote_list_table_image_and_code() {
+        let source = "# Heading\n\n> before **bold**\n>\n> - one\n> - two\n\n| First | Second |\n| --- | --- |\n| cell one | cell two |\n\n![alt text](https://example.test/image \"literal title\")\n\n```text\nfirst\nsecond\n```\n";
+        let document = prose_document::Document::snapshot(
+            &markdown::Content::parse(source),
+            preparation::retire_document,
+        );
+        let id: Arc<str> = Arc::from("opaque:item");
+        let mut builder = Catalog::builder();
+        builder.markdown(&id, &[0], document.items());
+        let catalog = builder.finish();
+        let expected = catalog.owned_search_blocks(&HashSet::from([id.to_string()]));
+        let actual = document
+            .logical_ranges(&id, &[0], &[], false)
+            .iter()
+            .map(|logical| (logical.identity, logical.bytes.end))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            expected
+                .iter()
+                .map(|(_, identity, text)| (*identity, text.len()))
+                .collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn terminal_caret_enclosure_allows_one_float_step_and_refuses_clipped_or_invalid_rows() {

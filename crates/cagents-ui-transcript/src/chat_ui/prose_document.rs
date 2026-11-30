@@ -1,16 +1,21 @@
 //! Immutable publication roots shared by UI factories without cloning subtrees.
 //!
 //! Text has UI-local caches, so roots use Rc rather than claiming Sync. Only
-//! the raw Send graph crosses to the persistent reclaimer at its final release.
-use super::*;
+//! the raw Send graph leaves the UI thread: at its final release it goes to
+//! the root's [`Retire`] function, such as a reclaimer on another thread.
+use super::{image_preview, markdown, virtualized};
+use crate::design;
+use cosmic::iced;
+use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Aggregate layout inputs are prepared with the immutable graph, never
 /// discovered by recursively materializing short UI paragraphs.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub(super) struct Stats {
-    pub(super) bytes: usize,
-    pub(super) leaves: usize,
+pub struct Stats {
+    pub bytes: usize,
+    leaves: usize,
     nodes: usize,
     prose_bytes: usize,
     prose_rows: usize,
@@ -20,7 +25,7 @@ pub(super) struct Stats {
     previews: usize,
 }
 impl Stats {
-    pub(super) fn inline(self) -> bool {
+    pub fn inline(self) -> bool {
         self.bytes <= 4096 && self.nodes <= 16
     }
     fn vertical(&mut self, other: Self) {
@@ -43,7 +48,7 @@ impl Stats {
         self.blocks = self.blocks.max(other.blocks);
         self.previews = self.previews.max(other.previews);
     }
-    pub(super) fn estimate(self, settings: markdown::Settings) -> f32 {
+    pub fn estimate(self, settings: markdown::Settings) -> f32 {
         let prose_line = iced::widget::text::LineHeight::default()
             .to_absolute(settings.text_size)
             .0 as f64;
@@ -56,7 +61,7 @@ impl Stats {
         let rows = (self.prose_rows as f64).max(wrapped);
         let value = rows * prose_line
             + self.code_rows as f64 * code_line
-            + self.previews as f64 * images::preview::MAX_HEIGHT as f64
+            + self.previews as f64 * image_preview::MAX_HEIGHT as f64
             + self.blocks.saturating_sub(1) as f64 * settings.spacing.0 as f64;
         // Estimates never become glyph/source authority. Bound the arithmetic
         // so an extreme recipe cannot publish NaN/Infinity into prefix sums.
@@ -230,7 +235,7 @@ impl Metadata {
                 path.pop();
                 stats.vertical(caption.stats);
                 children.push(caption);
-                if images::figure::previewed(url) {
+                if image_preview::previewed(url) {
                     stats.previews = stats.previews.saturating_add(1);
                 } else {
                     stats.prose_rows = stats.prose_rows.saturating_add(1);
@@ -256,24 +261,24 @@ impl Metadata {
     }
 }
 
-pub(super) struct Data {
+pub struct Data {
     items: Vec<markdown::Item>,
     metadata: Metadata,
     outline: Vec<Leaf>,
     bound: std::cell::RefCell<HashMap<Binding, Arc<[virtualized::LogicalRange]>>>,
-    #[cfg(test)]
-    pub(super) created_on: std::thread::ThreadId,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub created_on: std::thread::ThreadId,
+    #[cfg(any(test, feature = "test-support"))]
     disposed: Option<std::sync::mpsc::Sender<(std::thread::ThreadId, usize)>>,
 }
 impl Data {
-    /// Full transcript publications and rich coordination parts snapshot on
-    /// admitted parser workers. The bounded inline cache route also uses this
-    /// constructor; it does not intrinsically bound the supplied graph.
-    pub(super) fn snapshot(content: &markdown::Content) -> Self {
+    /// A copy of `content`'s items with their stats and outline. A caller
+    /// publishing large prose builds it on a worker thread; this does not
+    /// bound the supplied graph.
+    pub fn snapshot(content: &markdown::Content) -> Self {
         Self::items(content.items().to_vec())
     }
-    pub(super) fn items(items: Vec<markdown::Item>) -> Self {
+    pub fn items(items: Vec<markdown::Item>) -> Self {
         let mut outline = Vec::new();
         let metadata = Metadata::items(&items, &mut Vec::new(), &mut outline);
         Self {
@@ -281,14 +286,14 @@ impl Data {
             metadata,
             outline,
             bound: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             created_on: std::thread::current().id(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             disposed: None,
         }
     }
-    #[cfg(test)]
-    pub(super) fn watch_disposal(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn watch_disposal(
         &mut self,
         sender: std::sync::mpsc::Sender<(std::thread::ThreadId, usize)>,
     ) {
@@ -298,7 +303,7 @@ impl Data {
 impl Drop for Data {
     fn drop(&mut self) {
         let items = std::mem::take(&mut self.items);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let count = items.len();
         // This is the actual graph, not an unrelated lease/token. Reclaimer
         // batches drop raw Data inline; no nested retirement can bypass a FIFO
@@ -307,58 +312,70 @@ impl Drop for Data {
         drop(std::mem::take(&mut self.metadata));
         drop(std::mem::take(&mut self.outline));
         self.bound.get_mut().clear();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(disposed) = self.disposed.take() {
             let _ = disposed.send((std::thread::current().id(), count));
         }
     }
 }
-struct Owner(Option<Data>);
+/// Where a document's graph goes when its last root is dropped, such as a
+/// reclaimer that frees it off the UI thread.
+pub type Retire = fn(Data);
+
+struct Owner {
+    data: Option<Data>,
+    retire: Retire,
+}
 impl Drop for Owner {
     fn drop(&mut self) {
-        if let Some(data) = self.0.take() {
-            preparation::retire_document(data);
+        if let Some(data) = self.data.take() {
+            (self.retire)(data);
         }
     }
 }
 #[derive(Clone)]
-pub(super) struct Document(Rc<Owner>);
-pub(super) enum Node<'a> {
+pub struct Document(Rc<Owner>);
+pub enum Node<'a> {
     Items(&'a [markdown::Item]),
     Item(&'a markdown::Item),
     Bullet(&'a markdown::Bullet),
 }
 impl Document {
-    pub(super) fn new(data: Data) -> Self {
-        Self(Rc::new(Owner(Some(data))))
+    /// A root for `data`, which `retire` receives when the last clone of
+    /// the root is dropped.
+    pub fn new(data: Data, retire: Retire) -> Self {
+        Self(Rc::new(Owner {
+            data: Some(data),
+            retire,
+        }))
     }
-    /// Snapshot CachedItem::extend's inline cache input once per cache change,
-    /// including empty loading placeholders. This clones the supplied graph;
-    /// Runtime routes full changed prose through admission instead. Disclosure
-    /// and row factories reuse prepared roots; full workers transfer Data via new.
-    pub(super) fn snapshot(content: &markdown::Content) -> Self {
-        Self::new(Data::snapshot(content))
+    /// A root for a copy of `content`, built on this thread. It clones the
+    /// supplied graph, so large prose is better built as [`Data`] on a worker
+    /// and given to [`Self::new`]. Clones of a root share it rather than
+    /// copying the graph.
+    pub fn snapshot(content: &markdown::Content, retire: Retire) -> Self {
+        Self::new(Data::snapshot(content), retire)
     }
-    #[cfg(test)]
-    pub(super) fn from_items(items: &[markdown::Item]) -> Self {
-        Self::new(Data::items(items.to_vec()))
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_items(items: &[markdown::Item], retire: Retire) -> Self {
+        Self::new(Data::items(items.to_vec()), retire)
     }
-    pub(super) fn items(&self) -> &[markdown::Item] {
-        &self.0.0.as_ref().expect("live document root").items
+    pub fn items(&self) -> &[markdown::Item] {
+        &self.0.data.as_ref().expect("live document root").items
     }
     fn metadata(&self, path: &[u32]) -> Option<&Metadata> {
-        let mut metadata = &self.0.0.as_ref()?.metadata;
+        let mut metadata = &self.0.data.as_ref()?.metadata;
         for &index in path {
             metadata = metadata.children.get(index as usize)?;
         }
         Some(metadata)
     }
     /// Text bytes, nodes and code rows under the root.
-    pub(super) fn census(&self) -> [usize; 3] {
+    pub fn census(&self) -> [usize; 3] {
         let stats = self.stats(&[]);
         [stats.bytes, stats.nodes, stats.code_rows]
     }
-    pub(super) fn stats(&self, path: &[u32]) -> Stats {
+    pub fn stats(&self, path: &[u32]) -> Stats {
         self.metadata(path)
             .map_or_else(Stats::default, |metadata| metadata.stats)
     }
@@ -366,7 +383,7 @@ impl Document {
     /// worker's flat outline once per immutable document and namespace; future
     /// rows share slices rather than walking or cloning the complete graph.
     /// The first bind remains O(logical metadata) UI work, without body scans.
-    pub(super) fn logical_ranges(
+    pub fn logical_ranges(
         &self,
         item: &Arc<str>,
         prefix: &[u32],
@@ -376,7 +393,7 @@ impl Document {
         let Some(metadata) = self.metadata(path) else {
             return Default::default();
         };
-        let data = self.0.0.as_ref().expect("live document");
+        let data = self.0.data.as_ref().expect("live document");
         let key = Binding {
             item: item.clone(),
             prefix: prefix.into(),
@@ -392,7 +409,7 @@ impl Document {
                         path.extend_from_slice(prefix);
                         path.extend_from_slice(&leaf.path);
                         virtualized::LogicalRange {
-                            identity: selection::logical_identity(item, &path),
+                            identity: virtualized::logical_identity(item, &path),
                             bytes: 0..leaf.bytes,
                             chunk: false,
                         }
@@ -403,7 +420,7 @@ impl Document {
             .clone();
         virtualized::LogicalRanges::shared(source, metadata.outline.clone(), chunk)
     }
-    pub(super) fn node(&self, path: &[u32]) -> Option<Node<'_>> {
+    pub fn node(&self, path: &[u32]) -> Option<Node<'_>> {
         fn descend<'a>(items: &'a [markdown::Item], path: &[u32]) -> Option<Node<'a>> {
             let Some((&index, rest)) = path.split_first() else {
                 return Some(Node::Items(items));
@@ -445,8 +462,8 @@ impl Document {
     }
 }
 
-#[cfg(test)]
-pub(super) fn recursive_quote_fixture(depth: usize) -> String {
+#[cfg(any(test, feature = "test-support"))]
+pub fn recursive_quote_fixture(depth: usize) -> String {
     fn quote(source: &str) -> String {
         source
             .split('\n')
@@ -480,9 +497,6 @@ pub(super) fn recursive_quote_fixture(depth: usize) -> String {
 }
 
 #[cfg(test)]
-mod markdown_cost;
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -491,7 +505,7 @@ mod tests {
         let source = "paragraph **λ linked [text](https://example.test)**\n\n![alt](image.png \"title\")\n\n".repeat(1024);
         let content = markdown::Content::parse(&source);
         let materialized = markdown::materialized_bytes();
-        let document = Document::snapshot(&content);
+        let document = Document::snapshot(&content, drop);
         assert_eq!(
             markdown::materialized_bytes(),
             materialized,
@@ -558,7 +572,7 @@ mod tests {
         assert!(data.metadata.stats.estimate(settings).is_finite());
     }
     #[test]
-    fn shared_outline_matches_actual_catalog_paths_for_quote_list_table_image_and_code() {
+    fn composite_rows_share_one_outline_binding_per_namespace() {
         let source = "# Heading\n\n> before **bold**\n>\n> - one\n> - two\n\n| First | Second |\n| --- | --- |\n| cell one | cell two |\n\n![alt text](https://example.test/image \"literal title\")\n\n```text\nfirst\nsecond\n```\n";
         let data = std::thread::spawn(move || {
             let parsed = markdown::Content::parse(source);
@@ -566,24 +580,13 @@ mod tests {
         })
         .join()
         .unwrap();
-        let document = Document::new(data);
+        let document = Document::new(data, drop);
         let id: Arc<str> = Arc::from("opaque:item");
-        let mut builder = selection::Catalog::builder();
-        builder.markdown(&id, &[0], document.items());
-        let catalog = builder.finish();
-        let expected = catalog.owned_search_blocks(&HashSet::from([id.to_string()]));
         let actual = document
             .logical_ranges(&id, &[0], &[], false)
             .iter()
             .map(|logical| (logical.identity, logical.bytes.end))
             .collect::<Vec<_>>();
-        assert_eq!(
-            actual,
-            expected
-                .iter()
-                .map(|(_, identity, text)| (*identity, text.len()))
-                .collect::<Vec<_>>()
-        );
         let code = document
             .items()
             .iter()
@@ -607,13 +610,13 @@ mod tests {
                 .any(|(identity, _)| *identity == logical.identity)
         }));
         assert_eq!(
-            document.0.0.as_ref().unwrap().bound.borrow().len(),
+            document.0.data.as_ref().unwrap().bound.borrow().len(),
             1,
             "all composite rows reuse the same first namespace binding"
         );
         let first = document
             .0
-            .0
+            .data
             .as_ref()
             .unwrap()
             .bound
@@ -625,7 +628,7 @@ mod tests {
         drop(document.logical_ranges(&id, &[0], &[], false));
         let second = document
             .0
-            .0
+            .data
             .as_ref()
             .unwrap()
             .bound

@@ -3,20 +3,55 @@
 //! and is drawn at its natural size, shrunk to the width available and
 //! [`MAX_HEIGHT`] but never enlarged. It sits at the start of its line, and
 //! what holds it, such as the button that opens it, hugs the picture.
-use super::*;
-use iced::advanced::{
+use crate::design;
+use cosmic::iced::advanced::{
     Layout, Widget, layout, renderer,
     widget::{Tree, tree},
 };
-use iced::{Rectangle, Size, mouse};
+use cosmic::iced::{self, Length, Rectangle, Size, mouse};
+use cosmic::{Element, widget};
+use std::path::Path;
+use url::Url;
 
 /// The tallest an image is drawn in a conversation.
-pub(in crate::app::chat_ui) const MAX_HEIGHT: f32 = 360.0;
+pub const MAX_HEIGHT: f32 = 360.0;
+
+/// How an image's destination is reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A path, absolute or relative to the conversation's working directory,
+    /// or a `file:` URL.
+    Local,
+    Web,
+    /// Inline data or another scheme, which is not previewed.
+    Other,
+}
+
+impl Kind {
+    pub fn of(url: &str) -> Self {
+        if Path::new(url).is_absolute() {
+            return Self::Local;
+        }
+        match Url::parse(url) {
+            Ok(parsed) => match parsed.scheme() {
+                "http" | "https" => Self::Web,
+                "file" if parsed.to_file_path().is_ok() => Self::Local,
+                _ => Self::Other,
+            },
+            Err(_) if url.is_empty() => Self::Other,
+            Err(_) => Self::Local,
+        }
+    }
+}
+
+/// Whether image `url` names a file, which is drawn as a preview where it can
+/// be read, rather than a one-line link.
+pub fn previewed(url: &str) -> bool {
+    Kind::of(url) == Kind::Local
+}
 
 /// `handle`'s pixels, sized as a conversation draws an image.
-pub(in crate::app::chat_ui) fn image(
-    handle: iced::widget::image::Handle,
-) -> Element<'static, Message> {
+pub fn image<Message: 'static>(handle: iced::widget::image::Handle) -> Element<'static, Message> {
     bounded(
         iced::widget::image(handle)
             .width(Length::Shrink)
@@ -27,7 +62,7 @@ pub(in crate::app::chat_ui) fn image(
 
 /// The room an image `width` by `height` pixels takes once drawn, held while
 /// its pixels are read again so the conversation keeps its place.
-pub(in crate::app::chat_ui) fn room(width: u32, height: u32) -> Element<'static, Message> {
+pub fn room<Message: 'static>(width: u32, height: u32) -> Element<'static, Message> {
     bounded(
         widget::container(Element::new(Room(Size::new(width as f32, height as f32)))).class(
             design::surface(Some(design::sunken), [design::RADIUS_S; 4], false),
@@ -35,7 +70,7 @@ pub(in crate::app::chat_ui) fn room(width: u32, height: u32) -> Element<'static,
     )
 }
 
-fn bounded<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+fn bounded<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     widget::container(content).max_height(MAX_HEIGHT).into()
 }
 
@@ -43,7 +78,7 @@ fn bounded<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message>
 /// that size shrinking to them would be.
 struct Room(Size);
 
-impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Room {
+impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Room {
     fn tag(&self) -> tree::Tag {
         tree::Tag::stateless()
     }
@@ -85,8 +120,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Room {
 mod tests {
     use super::*;
 
-    fn laid_out(mut element: Element<'static, Message>, width: f32) -> Size {
-        let renderer = crate::app::tests::headless_renderer();
+    fn laid_out(mut element: Element<'static, ()>, width: f32) -> Size {
+        let renderer = crate::tests::headless_renderer();
         let mut tree = Tree::new(element.as_widget());
         element
             .as_widget_mut()
@@ -104,6 +139,18 @@ mod tests {
             height,
             vec![0; (width * height * 4) as usize],
         )
+    }
+
+    #[test]
+    fn destinations_are_local_files_web_addresses_or_neither() {
+        assert_eq!(Kind::of("/var/tmp/mockup/x.png"), Kind::Local);
+        assert_eq!(Kind::of("docs/x.png"), Kind::Local);
+        assert_eq!(Kind::of("file:///var/tmp/a%20b.png"), Kind::Local);
+        assert_eq!(Kind::of("https://example.com/x.png"), Kind::Web);
+        assert_eq!(Kind::of("HTTP://example.com/x.png"), Kind::Web);
+        assert_eq!(Kind::of("data:image/png;base64,AAAA"), Kind::Other);
+        assert_eq!(Kind::of("file://host/x.png"), Kind::Other);
+        assert_eq!(Kind::of(""), Kind::Other);
     }
 
     #[test]

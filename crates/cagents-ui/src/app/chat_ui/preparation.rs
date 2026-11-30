@@ -1332,7 +1332,10 @@ impl Prepared {
         }
         // Move the old owned parser containers out before replacing them:
         // their destructors may visit thousands of blocks and free code.
-        cached.document = Some(prose_document::Document::new(self.document));
+        cached.document = Some(prose_document::Document::new(
+            self.document,
+            retire_document,
+        ));
         cached.reasoning = self.reasoning;
         cached.literal = self.literal.map(literal_content::Prepared::install);
         drop(previous_literal);
