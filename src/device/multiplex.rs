@@ -427,12 +427,18 @@ impl Relay {
                     return Ok(true);
                 }
             }
-            Kind::Close => {
-                if frame.payload.first() == Some(&1) {
-                    reset(&self.socket);
-                }
-                let _ = self.socket.shutdown(std::net::Shutdown::Both);
+            Kind::Close if frame.payload.first() == Some(&1) => {
+                reset(&self.socket);
                 return Ok(true);
+            }
+            Kind::Close => {
+                // The other side's socket closed entirely: what it sent is
+                // still written here, and nothing more is read to send it.
+                self.read_done = true;
+                self.peer_done = true;
+                if self.write_ready(stream, outbound).is_err() {
+                    return Ok(true);
+                }
             }
             _ => return Err(protocol("an unexpected stream frame")),
         }
@@ -721,7 +727,12 @@ fn invoked_executable() -> Option<PathBuf> {
     }
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|directory| directory.join(&invoked))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(candidate).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
 }
 
 // ---------------------------------------------------------------------------

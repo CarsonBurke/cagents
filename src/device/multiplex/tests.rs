@@ -469,3 +469,38 @@ fn a_device_speaking_another_version_is_left_to_a_stream_per_connection() {
     assert!(matches!(ended, Ended::Unsupported));
     assert_eq!(waiting.len(), 1);
 }
+
+/// A daemon that sends a reply larger than the sockets hold and closes at
+/// once: the client still reads all of it, however slowly it reads.
+#[test]
+fn a_reply_sent_just_before_the_daemon_closes_arrives_whole() {
+    const REPLY: usize = 1024 * 1024;
+    let bridge = Bridge::start(|_| {
+        device(
+            Arc::new(|| {
+                let (ours, daemon) =
+                    UnixStream::pair().map_err(|error| Refusal::Failed(error.to_string()))?;
+                thread::spawn(move || {
+                    let mut daemon = daemon;
+                    let _ = daemon.write_all(&vec![9u8; REPLY]);
+                    // Closed entirely, not half closed.
+                });
+                Ok(ours)
+            }),
+            false,
+        )
+    });
+    let mut stream = bridge.connect();
+    // Read slowly, so the end arrives while some of the reply still waits
+    // to be written to this socket.
+    let mut received = 0;
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        thread::sleep(Duration::from_millis(5));
+        match stream.read(&mut buffer).unwrap() {
+            0 => break,
+            count => received += count,
+        }
+    }
+    assert_eq!(received, REPLY);
+}

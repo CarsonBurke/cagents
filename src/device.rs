@@ -1734,7 +1734,13 @@ fn bridge_preflight() -> io::Result<()> {
         let directory = bridge_runtime_directory(std::path::Path::new("/run/user"), unsafe {
             libc::geteuid()
         })?;
-        return Err(Command::new(std::env::current_exe()?)
+        let mut command = Command::new(std::env::current_exe()?);
+        // Started by the same name, so a multiplexed bridge still sees an
+        // upgrade that repoints the link it was invoked through.
+        if let Some(name) = std::env::args_os().next() {
+            command.arg0(name);
+        }
+        return Err(command
             .args(std::env::args_os().skip(1))
             .env("XDG_RUNTIME_DIR", directory)
             .exec());
