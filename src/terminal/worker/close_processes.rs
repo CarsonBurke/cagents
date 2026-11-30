@@ -977,11 +977,13 @@ impl LinuxProcessRoster {
                 return Ok(Some(roster));
             }
             // Each walk's count is read just before it, so pausing does not
-            // lengthen the window that must be fork-free. Pause four times as
-            // long as the walk took: on a host that never stops forking, this
-            // thread walks for a fifth of the deadline rather than all of it.
+            // lengthen the window that must be fork-free; it only spends
+            // fewer walks. Pause four times as long as the walk took, so on a
+            // host that never stops forking this thread walks for a fifth of
+            // the deadline rather than all of it, but no more than 10 ms, so
+            // a slow walk still gets enough tries.
             let walked = started.elapsed();
-            let pause = walked * 4;
+            let pause = (walked * 4).min(Duration::from_millis(10));
             if Instant::now() + pause + walked >= deadline {
                 return Ok(None);
             }

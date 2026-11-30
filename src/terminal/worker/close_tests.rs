@@ -355,9 +355,11 @@ fn checked_close_reports_the_workers_answer_when_inspection_spends_its_whole_bud
     let outcome = std::thread::scope(|scope| {
         let close = scope.spawn(|| shell.terminal.close_checked(true));
         let deadline = inspection.recv_timeout(Duration::from_secs(10)).unwrap();
-        // Hold the worker until its own deadline has passed, as a host too
-        // busy for the inspection to finish would.
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        // Hold the worker well past its own deadline, as a host too busy for
+        // the inspection to finish would, but within the caller's guard.
+        std::thread::sleep(
+            (deadline + WORKER_REPLY_GUARD / 2).saturating_duration_since(Instant::now()),
+        );
         resume.send(()).unwrap();
         close.join().unwrap()
     });
