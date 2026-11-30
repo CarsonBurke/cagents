@@ -11,6 +11,7 @@ mod client;
 mod host;
 mod profiles;
 mod render;
+mod spike;
 mod vk;
 
 use std::{
@@ -87,6 +88,7 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
         background_color: 0xffff_ffff,
         ..Default::default()
     };
+    spike::setup_pipe();
     if initialize(
         Some(args.as_main_args()),
         Some(&settings),
@@ -127,7 +129,7 @@ fn take_channel() -> Result<Channel, String> {
         .map_err(|error| format!("mark the socket close-on-exec: {error}"))?;
     // SAFETY: removing a variable before any thread but this one exists.
     unsafe { std::env::remove_var(wire::SOCKET_ENV) };
-    Ok(Channel::from_fd(socket))
+    Ok(Channel::from_fd(spike::move_off_pipe_fds(socket)))
 }
 
 /// Where CEF's resources and locales are: beside the executable in a package,

@@ -43,6 +43,18 @@ wrap_app! {
             command_line: Option<&mut CommandLine>,
         ) {
             let Some(command_line) = command_line else { return };
+            // Spike #5557: the browser process only.
+            if _process_type.is_none_or(|kind| kind.to_string().is_empty())
+                && let Ok(switch) = std::env::var("CAGENTS_SPIKE_CDP_SWITCH")
+            {
+                for switch in switch.split(',') {
+                    match switch.split_once('=') {
+                        Some((name, value)) => command_line.append_switch_with_value(Some(&CefString::from(name)), Some(&CefString::from(value))),
+                        None => command_line.append_switch(Some(&CefString::from(switch))),
+                    }
+                }
+                eprintln!("cagents-browser[spike]: command line now {}", CefString::from(&command_line.command_line_string()));
+            }
             for (name, value) in SWITCHES {
                 let name = CefString::from(*name);
                 match value {

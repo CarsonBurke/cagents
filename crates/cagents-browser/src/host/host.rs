@@ -1416,6 +1416,7 @@ pub fn created(pane: PaneId, created: Browser) {
         }
         None => (true, None, false, false),
     });
+    crate::spike::probe(pane, &created);
     let Some(browser) = created.host() else {
         return;
     };
