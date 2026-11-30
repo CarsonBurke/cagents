@@ -7386,6 +7386,111 @@ fn account_picker_keyboard_reaches_manage_accounts_and_activates_it() {
     assert!(!app.chat_start_pending(card));
 }
 
+/// Past three accounts the choice leads with a search: it takes the
+/// keyboard as the picker opens, narrows the list as it is typed into, and
+/// the arrows walk from it through what it found.
+#[test]
+fn a_long_account_choice_searches_and_walks_its_matches() {
+    use crate::workspace_widget::GlobalShortcut;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let labels = ["Work", "Side project", "Team billing", "Projects"];
+    let ids: Vec<_> = labels
+        .iter()
+        .enumerate()
+        .map(|(key, label)| {
+            let id = app
+                .account_ui
+                .add_managed_fixture(Provider::Codex, 4000 + key as u128);
+            app.account_ui.set_fixture_label(&id, Some(label));
+            id
+        })
+        .collect();
+    let card = draft_chat(&mut app);
+    let target = chat_runtime(&app, card).target;
+    let open = app.open_chat_control(GlobalShortcut::ChatAccount);
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.account_picker);
+    assert_eq!(runtime.account_query.as_deref(), Some(""));
+    assert_eq!(runtime.focus_control(), ACCOUNT_SEARCH_CONTROL);
+    assert_eq!(
+        task_focuses(open, &card_control_id(card, ACCOUNT_SEARCH_CONTROL)),
+        (true, false),
+        "the search takes the keyboard as the picker opens"
+    );
+
+    let found = |app: &Cagents, query: &str| -> Vec<String> {
+        let runtime = chat_runtime(app, card);
+        let accounts = app
+            .chat_accounts(
+                runtime.session.launch.provider,
+                &runtime.session.launch.recipe,
+            )
+            .unwrap();
+        matching_accounts(accounts.choices, query)
+            .into_iter()
+            .map(|(_, choice)| choice.label.to_owned())
+            .collect()
+    };
+    assert!(found(&app, "").len() > ACCOUNTS_WITHOUT_SEARCH);
+    // Every word counts, in any case; a name that begins with the search
+    // comes before one that only holds it.
+    assert_eq!(found(&app, "PRO"), ["Projects", "Side project"]);
+    assert_eq!(found(&app, "team bill"), ["Team billing"]);
+    assert_eq!(found(&app, "nobody"), Vec::<String>::new());
+
+    drop(app.handle_chat_ui(Action::AccountQuery(target, "billing".into())));
+    assert_eq!(
+        chat_runtime(&app, card).account_query.as_deref(),
+        Some("billing")
+    );
+    // The walk is the search, what it found, then Manage accounts: the first
+    // arrow leaves the search for the one account it found, and the next
+    // passes the accounts it hid.
+    let down = permission_key(
+        keyboard::key::Named::ArrowDown,
+        keyboard::Modifiers::empty(),
+    );
+    assert!(app.chat_picker_key(&down).is_some());
+    assert_eq!(chat_runtime(&app, card).picker_focus, 1);
+    assert!(app.chat_picker_key(&down).is_some());
+    assert_eq!(chat_runtime(&app, card).picker_focus, 2);
+    assert!(app.chat_picker_key(&down).is_some());
+    assert_eq!(
+        chat_runtime(&app, card).picker_focus,
+        0,
+        "and back to the search"
+    );
+    let runtime = chat_runtime(&app, card);
+    let accounts = app
+        .chat_accounts(
+            runtime.session.launch.provider,
+            &runtime.session.launch.recipe,
+        )
+        .unwrap();
+    let billing = matching_accounts(accounts.choices, "billing");
+    assert_eq!(billing.len(), 1);
+    assert_eq!(*billing[0].1.id, ids[2]);
+
+    // A reopened search starts empty.
+    drop(app.handle_chat_ui(Action::AccountPicker(target, false)));
+    drop(app.handle_chat_ui(Action::AccountPicker(target, true)));
+    assert_eq!(chat_runtime(&app, card).account_query.as_deref(), Some(""));
+}
+
+/// A handful of accounts reads at a glance, with no search before it.
+#[test]
+fn a_short_account_choice_has_no_search() {
+    use crate::workspace_widget::GlobalShortcut;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.add_managed_fixture(Provider::Codex, 22);
+    let card = draft_chat(&mut app);
+    drop(app.open_chat_control(GlobalShortcut::ChatAccount));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.account_picker);
+    assert_eq!(runtime.account_query, None);
+    assert_eq!(runtime.focus_control(), "chat-composer");
+}
+
 pub(super) fn permission_key(
     key: keyboard::key::Named,
     modifiers: keyboard::Modifiers,

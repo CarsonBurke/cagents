@@ -118,7 +118,9 @@ Workspace, native chat, and review shortcuts are configurable; see
 
 The chat selection shortcuts apply to the focused native chat. Use Up/Down or
 Tab/Shift+Tab to choose an account or permission mode, Enter to select, and Escape
-to close. The model picker supports search and Enter to select a result. Account
+to close. The model picker, and an account picker listing more than three
+accounts, open on a search field: type to filter and press Enter to select the
+first result. Account
 selection is available before starting a conversation; provider capabilities
 determine which models and permission modes are available.
 

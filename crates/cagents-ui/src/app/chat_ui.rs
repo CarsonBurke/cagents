@@ -857,6 +857,8 @@ pub enum Action {
     /// focus goes back to where it was when the picker opened.
     DismissPicker(Target, widget::Id),
     ModelQuery(Target, String),
+    /// What is typed into the open account choice's search.
+    AccountQuery(Target, String),
     /// Lists one provider's models in the open model picker, without
     /// choosing anything.
     ModelRail(Target, Provider),
@@ -1273,6 +1275,7 @@ impl Action {
             Self::ResolvePermissions(..) => "ResolvePermissions",
             Self::DismissPicker(..) => "DismissPicker",
             Self::ModelQuery(..) => "ModelQuery",
+            Self::AccountQuery(..) => "AccountQuery",
             Self::ModelRail(..) => "ModelRail",
         }
     }
@@ -1425,6 +1428,7 @@ impl Action {
             | Self::Scrolled(target, _, _, _)
             | Self::ModelPicker(target, _)
             | Self::ModelQuery(target, _)
+            | Self::AccountQuery(target, _)
             | Self::ModelRail(target, _) => Some(*target),
             _ => None,
         }
@@ -4149,6 +4153,9 @@ pub(super) struct Runtime {
     permissions_form: permissions::Form,
     /// Whether the account choice is open.
     account_picker: bool,
+    /// What the open account choice's search holds, or `None` when it lists
+    /// few enough accounts to show without one. Set as it opens.
+    account_query: Option<String>,
     picker_focus: usize,
     picker_keyboard: bool,
     /// Where the open picker returns the keyboard on Escape, when that is
@@ -4218,6 +4225,42 @@ impl Drop for Runtime {
 /// as a capability rather than as one of its listed commands.
 /// The composer status line's pickers' own controls, by role.
 pub(super) const ACCOUNT_PICKER_CONTROL: &str = "chat-account-picker";
+/// The account choice's search field.
+pub(super) const ACCOUNT_SEARCH_CONTROL: &str = "chat-account-search";
+/// The scrolling list of accounts under the account choice's search.
+pub(super) const ACCOUNT_LIST: &str = "chat-account-list";
+
+/// The most accounts the account choice lists without a search field: a
+/// handful reads at a glance, and more is quicker named than found.
+pub(super) const ACCOUNTS_WITHOUT_SEARCH: usize = 3;
+
+/// The accounts `query` finds, with each one's place in the full list, which
+/// names its control: those whose name holds every word of it, in any case,
+/// the ones whose name begins with it first. An empty query finds them all.
+pub(super) fn matching_accounts<'a>(
+    choices: crate::app::account_ui::AccountChoices<'a>,
+    query: &str,
+) -> Vec<(usize, crate::app::account_ui::ChatAccount<'a>)> {
+    let query = query.trim().to_lowercase();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let mut found: Vec<(bool, usize, crate::app::account_ui::ChatAccount<'a>)> = choices
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, choice)| {
+            let name = choice.label.to_lowercase();
+            words
+                .iter()
+                .all(|word| name.contains(word))
+                .then(|| (!name.starts_with(query.as_str()), index, choice))
+        })
+        .collect();
+    // Stable, so names alike keep the list's order.
+    found.sort_by_key(|(later, _, _)| *later);
+    found
+        .into_iter()
+        .map(|(_, index, choice)| (index, choice))
+        .collect()
+}
 pub(super) const MODEL_PICKER_CONTROL: &str = "chat-model-picker";
 pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
 /// The footer's control for permissions a conversation was refused.
@@ -6174,6 +6217,7 @@ impl Runtime {
             permission_picker: false,
             permissions_form: permissions::Form::default(),
             account_picker: false,
+            account_query: None,
             picker_focus: 0,
             picker_keyboard: false,
             picker_opener: None,
@@ -6791,6 +6835,12 @@ impl Runtime {
         if self.start_blocked.take().is_some() {
             self.error = None;
         }
+    }
+    /// Close the account picker and forget its search, so nothing reads a
+    /// query the popup no longer shows.
+    fn close_account_picker(&mut self) {
+        self.account_picker = false;
+        self.account_query = None;
     }
     /// Whether this draft's provider, model and account can still change: it
     /// has not started, and its first message is not on its way.
@@ -8676,6 +8726,8 @@ impl Runtime {
             "chat-subagent-search"
         } else if self.model_picker.is_some() {
             "chat-model-search"
+        } else if self.account_picker && self.account_query.is_some() {
+            ACCOUNT_SEARCH_CONTROL
         } else {
             "chat-composer"
         }
@@ -9794,8 +9846,8 @@ impl Cagents {
         let permission_controls = runtime.permission_controls(
             !runtime.disconnected && !runtime.snapshot.exited && runtime.queued.is_none(),
         );
-        let focus = match &action {
-            Action::AccountPicker(_, true) => Some(card_control_id(card, "chat-account-choice-0")),
+        let opening_accounts = matches!(action, Action::AccountPicker(_, true));
+        let mut focus = match &action {
             Action::PermissionPicker(_, true) => runtime
                 .snapshot
                 .permission_mode
@@ -9809,6 +9861,20 @@ impl Cagents {
         let keyboard = self.card_keyboard_focus(card);
         let task = self.handle_chat_ui(action);
         if let Some(runtime) = self.chat_runtime_mut(target) {
+            if opening_accounts {
+                // Opening decided whether the list is long enough to search.
+                // Focusing a control it does not draw would blur the pane.
+                focus = runtime.account_picker.then(|| {
+                    card_control_id(
+                        card,
+                        if runtime.account_query.is_some() {
+                            ACCOUNT_SEARCH_CONTROL
+                        } else {
+                            "chat-account-choice-0"
+                        },
+                    )
+                });
+            }
             // A shortcut opens the picker from wherever the keyboard is in
             // the pane, usually its composer: Escape returns there.
             runtime.picker_opener = Some(keyboard);
@@ -9871,8 +9937,19 @@ impl Cagents {
                     &runtime.session.launch.recipe,
                 )
                 .filter(|accounts| accounts.choosable)?;
-            (0..accounts.choices.len())
-                .map(|index| card_control_id(card, &format!("chat-account-choice-{index}")))
+            // The search leads, as it does on screen, then the accounts it
+            // finds.
+            let query = runtime.account_query.as_deref();
+            query
+                .map(|_| card_control_id(card, ACCOUNT_SEARCH_CONTROL))
+                .into_iter()
+                .chain(
+                    matching_accounts(accounts.choices, query.unwrap_or_default())
+                        .into_iter()
+                        .map(|(index, _)| {
+                            card_control_id(card, &format!("chat-account-choice-{index}"))
+                        }),
+                )
                 .chain(std::iter::once(card_control_id(
                     card,
                     "chat-manage-accounts",
@@ -9897,11 +9974,18 @@ impl Cagents {
             (current + 1) % ring.len()
         };
         self.chat_runtime_mut(target)?.picker_focus = next;
-        let task = if self.chat_runtime_mut(target)?.permission_picker {
+        let runtime = self.chat_runtime_mut(target)?;
+        let task = if runtime.permission_picker {
             iced::advanced::widget::operate(iced::advanced::widget::operation::scoped(
                 card_control_id(card, "chat-permissions-surface"),
                 iced::advanced::widget::operation::focusable::focus(ring[next].clone()),
             ))
+        } else if runtime.account_query.is_some() {
+            // A long list scrolls, and the keyboard's row comes into view.
+            crate::ui_controls::focus_and_reveal(
+                ring[next].clone(),
+                card_control_id(card, ACCOUNT_LIST),
+            )
         } else {
             iced::widget::operation::focus(ring[next].clone())
         };
@@ -10151,7 +10235,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
-        runtime.account_picker = false;
+        runtime.close_account_picker();
         if !runtime.choosing() || account.provider != runtime.session.launch.provider {
             return Task::none();
         }
@@ -10793,7 +10877,7 @@ impl Cagents {
             // picked none of the new provider's.
             runtime.draft_model_chosen = false;
             runtime.model_picker = None;
-            runtime.account_picker = false;
+            runtime.close_account_picker();
             runtime.permission_picker = false;
             runtime.snapshot = Arc::new(fresh);
         } else if rehomed {
@@ -11161,7 +11245,7 @@ impl Cagents {
         runtime.snapshot = Arc::new(snapshot);
         runtime.session = session.clone();
         runtime.model_picker = None;
-        runtime.account_picker = false;
+        runtime.close_account_picker();
         runtime.permission_picker = false;
         runtime.error = None;
         runtime.composer_note = None;
@@ -11696,7 +11780,7 @@ impl Cagents {
             || runtime.composer_actions
             || runtime.branch_picker;
         runtime.permission_picker = false;
-        runtime.account_picker = false;
+        runtime.close_account_picker();
         runtime.composer_actions = false;
         runtime.branch_picker = false;
         runtime.picker_keyboard = false;
@@ -14358,7 +14442,7 @@ impl Cagents {
         runtime.view_refused = None;
         runtime.composer_note = None;
         runtime.model_picker = None;
-        runtime.account_picker = false;
+        runtime.close_account_picker();
         runtime.session = pending.candidate.clone();
         // Only the accepted checkpoint authorizes B's public projection and
         // the first provider handshake. No fallback or first prompt precedes it.
@@ -15928,27 +16012,63 @@ impl Cagents {
             }
             Action::AccountPicker(target, open) => {
                 // A sole account is shown for its usage, with no picker.
-                let choosable = open
-                    && self
-                        .chat_runtime_mut(target)
+                let listed = if open {
+                    self.chat_runtime_mut(target)
                         .map(|runtime| {
                             (
                                 runtime.session.launch.provider,
                                 runtime.session.launch.recipe.clone(),
                             )
                         })
-                        .is_some_and(|(provider, recipe)| {
+                        .and_then(|(provider, recipe)| {
                             self.chat_accounts(provider, &recipe)
-                                .is_some_and(|accounts| accounts.choosable)
-                        });
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.composer_actions = false;
-                    runtime.branch_picker = false;
-                    runtime.picker_keyboard = false;
-                    runtime.picker_opener = None;
-                    runtime.account_picker = choosable && runtime.choosing();
-                    runtime.model_picker = None;
-                    runtime.permission_picker = false;
+                                .filter(|accounts| accounts.choosable)
+                                .map(|accounts| accounts.choices.len())
+                        })
+                } else {
+                    None
+                };
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                runtime.composer_actions = false;
+                runtime.branch_picker = false;
+                runtime.picker_keyboard = false;
+                runtime.picker_opener = None;
+                runtime.account_picker = listed.is_some() && runtime.choosing();
+                runtime.model_picker = None;
+                runtime.permission_picker = false;
+                // A reopened search starts empty, as the model picker's does.
+                runtime.account_query = listed
+                    .filter(|count| runtime.account_picker && *count > ACCOUNTS_WITHOUT_SEARCH)
+                    .map(|_| String::new());
+                if runtime.account_query.is_some() {
+                    // The field takes focus with the popup, however it
+                    // opened, and the arrows walk from it into the list.
+                    runtime.picker_keyboard = true;
+                    runtime.picker_focus = 0;
+                    return widget::text_input::focus(card_control_id(
+                        target.card,
+                        ACCOUNT_SEARCH_CONTROL,
+                    ))
+                    .map(cosmic::Action::App);
+                }
+            }
+            Action::AccountQuery(target, query) => {
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && runtime.account_picker
+                    && let Some(current) = runtime.account_query.as_mut()
+                {
+                    *current = query;
+                    // Typing happens in the field, which leads the arrows'
+                    // walk through what it now finds, and the best match
+                    // Enter takes is the list's first row.
+                    runtime.picker_focus = 0;
+                    return iced::widget::operation::snap_to(
+                        card_control_id(target.card, ACCOUNT_LIST),
+                        iced::widget::scrollable::RelativeOffset::START,
+                    )
+                    .map(cosmic::Action::App);
                 }
             }
             Action::DispatchQueued(target) => {
@@ -16622,7 +16742,7 @@ impl Cagents {
                             runtime.retarget(target);
                             runtime.connection = Connection::Live(handle);
                             runtime.model_picker = None;
-                            runtime.account_picker = false;
+                            runtime.close_account_picker();
                             if runtime.session.id != session.id {
                                 runtime.restored_queue = None;
                             }
@@ -18347,7 +18467,7 @@ impl Cagents {
                 let open = runtime.account_picker
                     || runtime.permission_picker
                     || runtime.model_picker.is_some();
-                runtime.account_picker = false;
+                runtime.close_account_picker();
                 runtime.permission_picker = false;
                 runtime.model_picker = None;
                 runtime.picker_keyboard = false;
@@ -18366,7 +18486,7 @@ impl Cagents {
                     runtime.permission_picker = open;
                     if open {
                         runtime.model_picker = None;
-                        runtime.account_picker = false;
+                        runtime.close_account_picker();
                         runtime.permissions_form.page = permissions::Page::Blocked;
                         if runtime.session.launch.provider == Provider::Claude
                             && !runtime.is_draft()
@@ -20713,7 +20833,7 @@ impl Cagents {
                 // A reopened search starts empty: the query a reader typed
                 // last time is not the model they are looking for now.
                 runtime.model_picker = open.then(ModelPicker::default);
-                runtime.account_picker = false;
+                runtime.close_account_picker();
                 runtime.permission_picker = false;
                 if open {
                     // The field takes focus with the popup, so opening the
