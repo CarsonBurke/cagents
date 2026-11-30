@@ -3197,10 +3197,15 @@ mod tests {
         for directory in [root.path(), processes.0.path()] {
             assert_eq!(directory.parent().unwrap(), Path::new(&selected));
         }
-        let card = codex_card(root.path(), NativeContinuity::ReconnectOnly);
-        let socket = card.owned_codex_listener.unwrap().socket;
-        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
-        let _listener = crate::descriptor::bind(&socket).unwrap();
+        // The build gate uses a short Linux runtime base. Darwin's default
+        // TMPDIR can already be too long for this production socket layout.
+        #[cfg(target_os = "linux")]
+        {
+            let card = codex_card(root.path(), NativeContinuity::ReconnectOnly);
+            let socket = card.owned_codex_listener.unwrap().socket;
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            let _listener = crate::descriptor::bind(&socket).unwrap();
+        }
     }
 
     /// The proc parser's fixture, scoped to this test's explicitly owned
