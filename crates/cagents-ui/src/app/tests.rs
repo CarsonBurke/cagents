@@ -8028,6 +8028,7 @@ fn pane_clone_is_adjacent_and_never_shares_terminal_continuity() {
 }
 
 mod repository_clone_navigation {
+    use super::repository_runtime as runtime;
     use super::*;
     use crate::model::{ChannelId, ProjectChannel};
 
@@ -8129,7 +8130,7 @@ mod repository_clone_navigation {
                 .insert(card, CardRuntime::Repository(Box::new(runtime)));
             settle(&mut app, load).await;
             assert_eq!(
-                repository_runtime(&app, card).selected_path().is_some(),
+                self::runtime(&app, card).selected_path().is_some(),
                 selected
             );
             (app, card)
@@ -8162,7 +8163,7 @@ mod repository_clone_navigation {
 
     /// Binds the sidebar to the fixture worktree, as selecting it does.
     fn bind_sidebar(app: &mut Cagents, fixture: &Fixture, card: CardId) -> ActiveWorktreeKey {
-        let project = repository_runtime(app, card).descriptor.project;
+        let project = runtime(app, card).descriptor.project;
         app.sidebar_model = SidebarModel::ready(
             sidebar::SidebarMode::Expanded,
             vec![SidebarProject::new(
@@ -8197,7 +8198,7 @@ mod repository_clone_navigation {
                 ),
             })),
         );
-        assert!(repository_runtime(app, card).blocks_navigation());
+        assert!(runtime(app, card).blocks_navigation());
     }
 
     /// Two browsers on the fixture: the first editing current.txt without
@@ -8257,7 +8258,7 @@ mod repository_clone_navigation {
     }
 
     fn assert_shows(app: &Cagents, card: CardId, path: &str, basis: &DiffBasis) {
-        let runtime = repository_runtime(app, card);
+        let runtime = runtime(app, card);
         assert_eq!(runtime.selected_path(), Some(Path::new(path)));
         assert!(runtime.shows_diff(), "{path} is shown as a diff");
         assert_eq!(runtime.selected_diff_basis(), basis);
@@ -8276,10 +8277,10 @@ mod repository_clone_navigation {
         assert_eq!(app.workspace.focused(), Some(second));
         assert_shows(&app, second, "other.txt", &DiffBasis::IndexToWorktree);
         assert_eq!(
-            repository_runtime(&app, first).selected_path(),
+            runtime(&app, first).selected_path(),
             Some(Path::new("current.txt"))
         );
-        assert!(repository_runtime(&app, first).is_dirty());
+        assert!(runtime(&app, first).is_dirty());
 
         // A change to the file a browser is editing shows that browser's
         // live comparison rather than a second, stale copy of the file.
@@ -8289,7 +8290,7 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_eq!(app.workspace.focused(), Some(second));
         assert_shows(&app, second, "other.txt", &DiffBasis::IndexToWorktree);
-        assert!(repository_runtime(&app, second).is_dirty());
+        assert!(runtime(&app, second).is_dirty());
         assert_eq!(app.repository_browsers(&fixture.root).count(), 2);
 
         // With every browser refusing navigation, another change opens in a
@@ -8303,7 +8304,7 @@ mod repository_clone_navigation {
         );
         assert_shows(&app, third, "new.txt", &DiffBasis::IndexToWorktree);
         for card in [first, second] {
-            assert!(repository_runtime(&app, card).is_dirty());
+            assert!(runtime(&app, card).is_dirty());
         }
     }
 
@@ -8422,10 +8423,10 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_eq!(app.workspace.focused(), Some(second));
         assert_eq!(
-            repository_runtime(&app, second).selected_path(),
+            runtime(&app, second).selected_path(),
             Some(Path::new("other.txt"))
         );
-        assert!(repository_runtime(&app, first).is_dirty());
+        assert!(runtime(&app, first).is_dirty());
 
         // A row for the file a browser is editing focuses those edits.
         let task = open_file(&mut app, &key, "current.txt");
@@ -8444,11 +8445,11 @@ mod repository_clone_navigation {
             [first, second, third]
         );
         assert_eq!(
-            repository_runtime(&app, third).selected_path(),
+            runtime(&app, third).selected_path(),
             Some(Path::new("new.txt"))
         );
         for card in [first, second] {
-            assert!(repository_runtime(&app, card).is_dirty());
+            assert!(runtime(&app, card).is_dirty());
         }
     }
 
@@ -8501,7 +8502,7 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_eq!(app.workspace.focused(), Some(second));
         assert_shows(&app, second, "other.txt", &basis);
-        assert!(repository_runtime(&app, first).is_dirty());
+        assert!(runtime(&app, first).is_dirty());
 
         // The edited file's own commit shows in its browser, beside the
         // buffer.
@@ -8516,7 +8517,7 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_eq!(app.workspace.focused(), Some(first));
         assert_shows(&app, first, "current.txt", &basis);
-        assert!(repository_runtime(&app, first).is_dirty());
+        assert!(runtime(&app, first).is_dirty());
 
         // A rename cannot be compared beside the buffer. The browser keeps
         // its edits, and the notice says what to do.
@@ -8536,8 +8537,8 @@ mod repository_clone_navigation {
         );
         settle(&mut app, task).await;
         assert_eq!(app.workspace.focused(), Some(first));
-        assert!(!repository_runtime(&app, first).shows_diff());
-        assert!(repository_runtime(&app, first).is_dirty());
+        assert!(!runtime(&app, first).shows_diff());
+        assert!(runtime(&app, first).is_dirty());
         assert_eq!(
             app.status.as_ref().map(|notice| notice.message.as_str()),
             Some("Save or discard your changes to current.txt to open this comparison")
@@ -8549,8 +8550,8 @@ mod repository_clone_navigation {
     async fn browser_clone_loads_live_file_and_independent_navigation() {
         let fixture = Fixture::new().await;
         let (mut app, source) = fixture.app(true, false).await;
-        let source_runtime = repository_runtime(&app, source) as *const RepositoryRuntime;
-        let expected = repository_runtime(&app, source).navigation().unwrap();
+        let source_runtime = runtime(&app, source) as *const RepositoryRuntime;
+        let expected = runtime(&app, source).navigation().unwrap();
         let editor = expected.editor.unwrap();
         assert_eq!(editor.caret.line, 80);
         assert_eq!(editor.selection.unwrap().line, 79);
@@ -8571,42 +8572,31 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_eq!(app.workspace.focused(), Some(clone));
         assert_eq!(
-            repository_runtime(&app, clone).editor_text(),
+            runtime(&app, clone).editor_text(),
+            Some(fixture.text.clone())
+        );
+        assert_eq!(runtime(&app, clone).navigation(), Some(expected.clone()));
+        assert_eq!(runtime(&app, source).navigation(), Some(expected.clone()));
+        assert_eq!(
+            runtime(&app, source).editor_text(),
             Some(fixture.text.clone())
         );
         assert_eq!(
-            repository_runtime(&app, clone).navigation(),
-            Some(expected.clone())
-        );
-        assert_eq!(
-            repository_runtime(&app, source).navigation(),
-            Some(expected.clone())
-        );
-        assert_eq!(
-            repository_runtime(&app, source).editor_text(),
-            Some(fixture.text.clone())
-        );
-        assert_eq!(
-            repository_runtime(&app, source) as *const RepositoryRuntime,
+            runtime(&app, source) as *const RepositoryRuntime,
             source_runtime
         );
         for card in [source, clone] {
-            assert!(
-                repository_runtime(&app, card)
-                    .descriptor
-                    .selected_file
-                    .is_none()
-            );
+            assert!(runtime(&app, card).descriptor.selected_file.is_none());
             assert!(matches!(&app.card_state(card).unwrap().kind,
                 CardKind::Repository(view) if view.selected_file.is_none()));
-            assert!(!repository_runtime(&app, card).is_dirty());
+            assert!(!runtime(&app, card).is_dirty());
         }
 
         // Drive the sidebar row, not a card-addressed repository action:
         // the sidebar must choose the focused clone rather than the first
         // browser, which is still the source.
         let key = bind_sidebar(&mut app, &fixture, clone);
-        let project = repository_runtime(&app, clone).descriptor.project;
+        let project = runtime(&app, clone).descriptor.project;
         assert_eq!(app.repository_browsers(&fixture.root).next(), Some(source));
         let other = Path::new("other.txt");
         assert_eq!(
@@ -8619,19 +8609,16 @@ mod repository_clone_navigation {
         }));
         settle(&mut app, task).await;
         assert_eq!(
-            repository_runtime(&app, clone).selected_path(),
+            runtime(&app, clone).selected_path(),
             Some(Path::new("other.txt"))
         );
         assert_eq!(
-            repository_runtime(&app, clone).editor_text().as_deref(),
+            runtime(&app, clone).editor_text().as_deref(),
             Some("a different file\n")
         );
+        assert_eq!(runtime(&app, source).navigation(), Some(expected));
         assert_eq!(
-            repository_runtime(&app, source).navigation(),
-            Some(expected)
-        );
-        assert_eq!(
-            repository_runtime(&app, source).editor_text(),
+            runtime(&app, source).editor_text(),
             Some(fixture.text.clone())
         );
 
@@ -8718,30 +8705,24 @@ mod repository_clone_navigation {
                 ),
             })),
         );
-        let dirty_text = repository_runtime(&app, source).editor_text();
-        let dirty_navigation = repository_runtime(&app, source).navigation();
-        assert!(repository_runtime(&app, source).is_dirty());
-        assert!(repository_runtime(&app, source).blocks_navigation());
+        let dirty_text = runtime(&app, source).editor_text();
+        let dirty_navigation = runtime(&app, source).navigation();
+        assert!(runtime(&app, source).is_dirty());
+        assert!(runtime(&app, source).blocks_navigation());
         let task = app.clone_focused_pane();
         let independent = app.workspace.focused().unwrap();
         settle(&mut app, task).await;
         assert_ne!(independent, source);
+        assert_eq!(runtime(&app, independent).editor_text(), Some(fixture.text));
+        assert!(!runtime(&app, independent).is_dirty());
+        assert_eq!(runtime(&app, source).editor_text(), dirty_text);
+        assert_eq!(runtime(&app, source).navigation(), dirty_navigation);
         assert_eq!(
-            repository_runtime(&app, independent).editor_text(),
-            Some(fixture.text)
-        );
-        assert!(!repository_runtime(&app, independent).is_dirty());
-        assert_eq!(repository_runtime(&app, source).editor_text(), dirty_text);
-        assert_eq!(
-            repository_runtime(&app, source).navigation(),
-            dirty_navigation
-        );
-        assert_eq!(
-            repository_runtime(&app, source) as *const RepositoryRuntime,
+            runtime(&app, source) as *const RepositoryRuntime,
             source_runtime
         );
-        assert!(repository_runtime(&app, source).is_dirty());
-        assert!(repository_runtime(&app, source).blocks_navigation());
+        assert!(runtime(&app, source).is_dirty());
+        assert!(runtime(&app, source).blocks_navigation());
     }
 
     #[tokio::test]
@@ -8749,10 +8730,10 @@ mod repository_clone_navigation {
         let fixture = Fixture::new().await;
         for (selected, fixed_file) in [(false, false), (true, true)] {
             let (mut app, source) = fixture.app(selected, fixed_file).await;
-            let expected = repository_runtime(&app, source).navigation();
+            let expected = runtime(&app, source).navigation();
             // An empty browser must not acquire an old saved selection.
             if !selected {
-                let view = repository_runtime(&app, source).descriptor.clone();
+                let view = runtime(&app, source).descriptor.clone();
                 Arc::make_mut(&mut app.durable)
                     .repository_navigation
                     .insert(
@@ -8769,26 +8750,20 @@ mod repository_clone_navigation {
             let clone = app.workspace.focused().unwrap();
             settle(&mut app, task).await;
             assert_ne!(clone, source);
-            assert_eq!(repository_runtime(&app, clone).navigation(), expected);
+            assert_eq!(runtime(&app, clone).navigation(), expected);
             assert_eq!(
-                repository_runtime(&app, clone)
-                    .descriptor
-                    .selected_file
-                    .is_some(),
+                runtime(&app, clone).descriptor.selected_file.is_some(),
                 fixed_file
             );
             assert_eq!(
-                repository_runtime(&app, source).descriptor,
-                repository_runtime(&app, clone).descriptor
+                runtime(&app, source).descriptor,
+                runtime(&app, clone).descriptor
             );
-            assert_eq!(
-                repository_runtime(&app, clone).selected_path().is_some(),
-                selected
-            );
+            assert_eq!(runtime(&app, clone).selected_path().is_some(), selected);
         }
 
         let (mut app, source) = fixture.app(true, false).await;
-        let original_navigation = repository_runtime(&app, source).navigation();
+        let original_navigation = runtime(&app, source).navigation();
         // Closed entries store the old Open CardState. Deliberately keep
         // its live runtime here too: neither existence nor an ID match
         // may turn the separate Reopen route into a live-view clone.
@@ -8803,12 +8778,9 @@ mod repository_clone_navigation {
         let reopened = app.workspace.focused().unwrap();
         settle(&mut app, task).await;
         assert_ne!(reopened, source);
-        assert_eq!(repository_runtime(&app, reopened).selected_path(), None);
-        assert_eq!(repository_runtime(&app, reopened).navigation(), None);
-        assert_eq!(
-            repository_runtime(&app, source).navigation(),
-            original_navigation
-        );
+        assert_eq!(runtime(&app, reopened).selected_path(), None);
+        assert_eq!(runtime(&app, reopened).navigation(), None);
+        assert_eq!(runtime(&app, source).navigation(), original_navigation);
     }
 }
 

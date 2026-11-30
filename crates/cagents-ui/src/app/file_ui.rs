@@ -327,7 +327,7 @@ impl Cagents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::repository_runtime;
+    use crate::app::tests::repository_runtime as runtime;
     use cosmic::iced::futures::StreamExt;
 
     fn app() -> Cagents {
@@ -372,7 +372,7 @@ mod tests {
         settle(&mut app, task).await;
         let card = app.workspace.focused().unwrap();
         assert_eq!(
-            repository_runtime(&app, card).inspector_context().document,
+            runtime(&app, card).inspector_context().document,
             "Image preview"
         );
         assert_eq!(app.card_state(card).unwrap().title, "old.png");
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(app.workspace.focused(), Some(card));
         assert_eq!(app.workspace.order().count(), before);
         assert_eq!(app.card_state(card).unwrap().title, "image.png");
-        let runtime = repository_runtime(&app, card);
+        let runtime = runtime(&app, card);
         assert_eq!(runtime.descriptor.worktree, missing);
         assert_eq!(runtime.selected_path(), Some(Path::new("image.png")));
         let context = runtime.inspector_context();
@@ -455,7 +455,7 @@ mod tests {
             let click = Action::OpenDocumentFrom(target, Some(worktree.join(".chat")), link.into());
             let task = app.handle_chat_ui(click);
             settle(&mut app, task).await;
-            let file = repository_runtime(&app, app.workspace.focused().unwrap());
+            let file = runtime(&app, app.workspace.focused().unwrap());
             assert_eq!(
                 file.descriptor.worktree.join(file.selected_path().unwrap()),
                 expected
@@ -488,7 +488,7 @@ mod tests {
             Action::OpenDocumentFrom(target, Some(worktree.join(".chat")), "src/lib.rs:12".into());
         let task = app.handle_chat_ui(click);
         settle(&mut app, task).await;
-        let file = repository_runtime(&app, app.workspace.focused().unwrap());
+        let file = runtime(&app, app.workspace.focused().unwrap());
         assert_eq!(
             file.descriptor.worktree.join(file.selected_path().unwrap()),
             worktree.join("src/lib.rs")
@@ -520,7 +520,7 @@ mod tests {
         let task = app.open_document_link_from(Some(source), None, absolute.to_str().unwrap());
         settle(&mut app, task).await;
         assert_eq!(
-            repository_runtime(&app, app.workspace.focused().unwrap())
+            runtime(&app, app.workspace.focused().unwrap())
                 .editor_text()
                 .as_deref(),
             Some("explicit child artifact")
@@ -559,7 +559,7 @@ mod tests {
         assert_eq!(app.workspace.cards().len(), 1);
         assert_eq!(app.workspace.focused(), Some(editor));
         assert_eq!(
-            repository_runtime(&app, editor).editor_text().as_deref(),
+            runtime(&app, editor).editor_text().as_deref(),
             Some("existing editor content")
         );
         assert_eq!(app.durable, before);
@@ -622,14 +622,11 @@ mod tests {
             .focused()
             .expect("real file link opened an editor");
         assert_eq!(
-            repository_runtime(&app, editor).editor_text().as_deref(),
+            runtime(&app, editor).editor_text().as_deref(),
             Some("owned raw filename content")
         );
         assert_eq!(
-            repository_runtime(&app, editor)
-                .descriptor
-                .selected_file
-                .as_deref(),
+            runtime(&app, editor).descriptor.selected_file.as_deref(),
             Some(Path::new(&name))
         );
         let result = store.save_workspace(
@@ -660,7 +657,7 @@ mod tests {
             .insert(editor, CardRuntime::Repository(Box::new(restored)));
         settle(&mut app, task).await;
         assert_eq!(
-            repository_runtime(&app, editor).editor_text().as_deref(),
+            runtime(&app, editor).editor_text().as_deref(),
             Some("owned raw filename content")
         );
         println!("actual nonUTF8 file link persisted and restored byte-exact selected_file");
@@ -693,10 +690,10 @@ mod tests {
             vec![terminal, editor]
         );
         assert_eq!(
-            repository_runtime(&app, editor).editor_text().as_deref(),
+            runtime(&app, editor).editor_text().as_deref(),
             Some("<h1>Local result</h1>")
         );
-        assert!(repository_runtime(&app, editor).is_directory_only());
+        assert!(runtime(&app, editor).is_directory_only());
         assert_eq!(app.durable.card_scopes.get(&editor), Some(&scope));
         assert_eq!(
             app.card_state(editor).unwrap().width_fraction,
@@ -715,7 +712,7 @@ mod tests {
         assert_eq!(app.workspace.focused(), Some(editor));
         assert_eq!(app.workspace.cards().len(), 2);
         assert_eq!(
-            repository_runtime(&app, editor).editor_text().as_deref(),
+            runtime(&app, editor).editor_text().as_deref(),
             Some("second file")
         );
 
@@ -738,7 +735,7 @@ mod tests {
             .insert(editor, CardRuntime::Repository(Box::new(restored)));
         settle(&mut app, repository_task(task)).await;
         assert_eq!(
-            repository_runtime(&app, editor).editor_text().as_deref(),
+            runtime(&app, editor).editor_text().as_deref(),
             Some("second file")
         );
     }
@@ -786,7 +783,7 @@ mod tests {
             [terminal, beside, between, far]
         );
         assert_eq!(
-            repository_runtime(&app, far).editor_text().as_deref(),
+            runtime(&app, far).editor_text().as_deref(),
             Some("first file")
         );
 
@@ -796,7 +793,7 @@ mod tests {
         assert_eq!(app.workspace.focused(), Some(far));
         assert_eq!(app.workspace.cards().len(), 4);
         assert_eq!(
-            repository_runtime(&app, beside).editor_text().as_deref(),
+            runtime(&app, beside).editor_text().as_deref(),
             Some("second file")
         );
     }
@@ -838,15 +835,15 @@ mod tests {
                 ),
             })),
         );
-        assert!(repository_runtime(&app, first_card).is_dirty());
-        let dirty = repository_runtime(&app, first_card).editor_text();
+        assert!(runtime(&app, first_card).is_dirty());
+        let dirty = runtime(&app, first_card).editor_text();
         let task = app.open_document_link(
             Some(terminal),
             Url::from_file_path(&first).unwrap().as_str(),
         );
         settle(&mut app, task).await;
         assert_eq!(app.workspace.focused(), Some(first_card));
-        assert_eq!(repository_runtime(&app, first_card).editor_text(), dirty);
+        assert_eq!(runtime(&app, first_card).editor_text(), dirty);
         let task = app.open_document_link(
             Some(terminal),
             Url::from_file_path(&second).unwrap().as_str(),
@@ -854,7 +851,7 @@ mod tests {
         settle(&mut app, task).await;
         let second_card = app.workspace.focused().unwrap();
         assert_ne!(first_card, second_card);
-        assert_eq!(repository_runtime(&app, first_card).editor_text(), dirty);
+        assert_eq!(runtime(&app, first_card).editor_text(), dirty);
         assert_eq!(std::fs::read_to_string(first).unwrap(), "first");
         let channel = &app.durable.channels[0];
         assert!(channel.cards.contains(&first_card) && channel.cards.contains(&second_card));
@@ -906,7 +903,7 @@ mod tests {
             let editor = app.workspace.focused().unwrap();
             assert_ne!(editor, terminal);
             assert_eq!(
-                repository_runtime(&app, editor).selected_path(),
+                runtime(&app, editor).selected_path(),
                 Some(Path::new("source.md"))
             );
 
@@ -917,7 +914,7 @@ mod tests {
                 uri: uri.clone(),
             }));
             settle(&mut app, task).await;
-            let runtime = repository_runtime(&app, editor);
+            let runtime = runtime(&app, editor);
             assert_eq!(app.workspace.focused(), Some(editor), "{uri}");
             assert_eq!(
                 runtime
@@ -964,13 +961,11 @@ mod tests {
         }));
         settle(&mut app, task).await;
         assert_eq!(
-            repository_runtime(&app, editor).editor_text().as_deref(),
+            runtime(&app, editor).editor_text().as_deref(),
             Some("# Result\nEvidence")
         );
         assert_eq!(
-            repository_runtime(&app, editor)
-                .inspector_context()
-                .markdown_mode,
+            runtime(&app, editor).inspector_context().markdown_mode,
             Some("Preview")
         );
         for link in [
@@ -982,7 +977,7 @@ mod tests {
             settle(&mut app, task).await;
             assert_eq!(app.workspace.cards().len(), 2);
             assert_eq!(
-                repository_runtime(&app, editor).editor_text().as_deref(),
+                runtime(&app, editor).editor_text().as_deref(),
                 Some("# Result\nEvidence")
             );
             assert!(!app.notices.entries.is_empty());
@@ -1041,11 +1036,8 @@ mod tests {
         settle(&mut app, task).await;
         let file_a = app.workspace.focused().unwrap();
         assert_ne!(file_a, browser);
-        assert!(repository_runtime(&app, browser).selected_path().is_none());
-        assert_eq!(
-            repository_runtime(&app, file_a).descriptor.project,
-            project_a
-        );
+        assert!(runtime(&app, browser).selected_path().is_none());
+        assert_eq!(runtime(&app, file_a).descriptor.project, project_a);
         assert_eq!(app.durable.card_scopes.get(&file_a), Some(&scope_a));
         // Repository loading does not advance the pane's layout/reveal animation.
         let update = app.workspace.tick(std::time::Duration::from_secs(1));
@@ -1062,18 +1054,9 @@ mod tests {
             file_a, file_b,
             "a file pane owned by another scope cannot be repurposed"
         );
-        assert_eq!(
-            repository_runtime(&app, file_a).editor_text().as_deref(),
-            Some("one")
-        );
-        assert_eq!(
-            repository_runtime(&app, file_b).editor_text().as_deref(),
-            Some("two")
-        );
-        assert_eq!(
-            repository_runtime(&app, file_b).descriptor.project,
-            project_b
-        );
+        assert_eq!(runtime(&app, file_a).editor_text().as_deref(), Some("one"));
+        assert_eq!(runtime(&app, file_b).editor_text().as_deref(), Some("two"));
+        assert_eq!(runtime(&app, file_b).descriptor.project, project_b);
         assert_eq!(app.durable.card_scopes.get(&file_b), Some(&scope_b));
     }
 }
