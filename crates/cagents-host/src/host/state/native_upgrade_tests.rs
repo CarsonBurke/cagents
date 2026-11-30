@@ -781,20 +781,106 @@ fi";
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fails() {
-    match std::env::var(MODE).as_deref() {
-        Ok("provider") => return provider(),
-        Ok("fixture") => assert_eq!(
+    if std::env::var(MODE).as_deref() == Ok("provider") {
+        return provider();
+    }
+    if enter_committed_upgrade_fixture("fixture") {
+        committed_upgrade_fixture(false);
+    }
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn failed_native_upgrade_fixture_reaps_detached_holder_and_provider() {
+    if !enter_committed_upgrade_fixture("fixture-close-refusal") {
+        return;
+    }
+    let failure = std::panic::catch_unwind(|| committed_upgrade_fixture(true))
+        .expect_err("the fixture must reach the injected failure after close refusal");
+    let refusal = failure
+        .downcast::<InjectedCloseFailure>()
+        .unwrap_or_else(|other| std::panic::resume_unwind(other));
+
+    // Observe the result while the fixture worker is still running. The
+    // supervisor's final descendant sweep has not run, so it cannot hide
+    // a broken guard. is_current also counts an unreaped zombie as present.
+    for identity in &refusal.0 {
+        assert!(
+            !identity.is_current(),
+            "fixture process survived unwind: {identity:?}"
+        );
+    }
+}
+
+struct InjectedCloseFailure([registry::Process; 2]);
+
+fn enter_committed_upgrade_fixture(mode: &str) -> bool {
+    let thread = thread::current();
+    let test = thread.name().expect("named native upgrade fixture");
+    if std::env::var(MODE).as_deref() == Ok(mode) {
+        assert_eq!(
             std::env::var(crate::retained_fixture::OWNER_ENV).as_deref(),
-            Ok(format!("worker:{TEST}").as_str()),
+            Ok(format!("worker:{test}").as_str()),
             "the native upgrade fixture must run under its retained supervisor"
-        ),
-        _ => {
-            if crate::retained_fixture::run_isolated() {
-                return;
+        );
+        return true;
+    }
+    if !crate::retained_fixture::run_isolated() {
+        run_isolated(test, mode);
+    }
+    false
+}
+
+struct NativeFixtureProcesses([crate::daemon::PinnedProcess; 2]);
+
+impl NativeFixtureProcesses {
+    fn pin(record: &registry::Record) -> Self {
+        Self([&record.root, &record.holder].map(|identity| {
+            let pin = crate::daemon::PinnedProcess::open_unreaped(identity.pid as u32).unwrap();
+            assert!(identity.is_current(), "lost fixture process {identity:?}");
+            pin
+        }))
+    }
+}
+
+impl Drop for NativeFixtureProcesses {
+    fn drop(&mut self) {
+        // The fixture runs normal holder enrollment, including real user
+        // scopes where available. Bound cleanup to these two pinned owners,
+        // then let the already-running subreaper reap any adopted processes.
+        for process in &self.0 {
+            if let Err(error) = process.signal(libc::SIGKILL) {
+                eprintln!(
+                    "cannot stop native fixture process {}: {error}",
+                    process.pid()
+                );
             }
-            return run_isolated(TEST, "fixture");
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for process in &self.0 {
+            loop {
+                match process.reaped() {
+                    Ok(true) => break,
+                    Ok(false) if Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    result => {
+                        eprintln!(
+                            "native fixture process {} did not reap: {result:?}",
+                            process.pid()
+                        );
+                        break;
+                    }
+                }
+            }
         }
     }
+}
+
+fn committed_upgrade_fixture(inject_close_failure: bool) {
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_UPGRADE_ROOT").unwrap());
     let program = install_provider(&root);
     let proof = HostSessionProof {
@@ -804,7 +890,12 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
     };
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let mut lease = Some(crate::daemon::HostLease::acquire(&paths, &proof).unwrap());
-    for fail_final_save in [false, true] {
+    let save_failure_cases: &[bool] = if inject_close_failure {
+        &[true]
+    } else {
+        &[false, true]
+    };
+    for &fail_final_save in save_failure_cases {
         let ownership_path = root.join(format!("ownership-{fail_final_save}.sqlite3"));
         let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
             proof.clone(),
@@ -836,6 +927,7 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
             .unwrap();
         let socket = registry::socket(&registry::directory(Kind::Native).unwrap(), id);
         let record = registry::evidence(&socket, Kind::Native).unwrap().unwrap();
+        let _processes = NativeFixtureProcesses::pin(&record);
         assert!(record.root.is_current());
         for policy in [
             crate::update::impact::Policy::WhenIdle,
@@ -1076,6 +1168,13 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
                 .close_with_receipt(&replacement.session, &current_proof)
                 .unwrap();
             successor.lock().unwrap().retire_terminal(id);
+            if inject_close_failure {
+                assert!(record.holder.is_current() && record.root.is_current());
+                std::panic::panic_any(InjectedCloseFailure([
+                    record.holder.clone(),
+                    record.root.clone(),
+                ]));
+            }
             // Closing the replaced views must retain that exact successor
             // authority. A retry through an old alias must reconcile it too.
             assert_eq!(
@@ -1356,8 +1455,8 @@ fn committed_upgrade_shutdown_preserves_real_native_owner_even_if_final_save_fai
             );
         }
         wait_until(
-            || !record.root.is_current(),
-            "explicit Close did not reap provider",
+            || !record.root.is_current() && !record.holder.is_current(),
+            "explicit Close did not reap the holder and provider",
         );
         assert!(registry::evidence(&socket, Kind::Native).unwrap().is_none());
     }
@@ -1931,7 +2030,7 @@ fn upgrade_restore_isolates_a_retained_conversation_whose_rollout_is_missing() {
         || !record.root.is_current(),
         "explicit Close did not reap provider",
     );
-    let registry_directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let registry_directory = crate::test_fixture::tempdir().unwrap();
     rollback.lock().unwrap().install_model(
         super::super::model::Registry::at(&registry_directory.path().join("registry.sqlite3"))
             .unwrap(),
@@ -2776,7 +2875,8 @@ fn cli_resume_reopens_the_pair_from_a_mounted_floor_history() {
 fn run_isolated(test: &str, mode: &str) {
     use crate::{host::fixture_test, process::CommandSpec};
 
-    let directory = fixture_test::root(".tmp", std::path::Path::new("/var/tmp"));
+    let directory = crate::test_fixture::try_tempdir_in(&std::env::temp_dir(), "nu.")
+        .expect("create private native upgrade fixture root");
     let root = directory.path();
     for path in ["home/.codex", "project", "bin"] {
         fs::create_dir_all(root.join(path)).unwrap();
@@ -2795,6 +2895,7 @@ fn run_isolated(test: &str, mode: &str) {
         .env("CAGENTS_UPGRADE_ROOT", root)
         .env("CAGENTS_UPGRADE_EXE", &executable)
         .env("CODEX_HOME", root.join("home/.codex"))
+        .env("TMPDIR", root)
         .env("PATH", "/usr/bin:/bin")
         .timeout(Duration::from_secs(180));
     if crate::retained_fixture::owner_env().is_some() {
