@@ -48,7 +48,7 @@ Usage: scripts/native-evidence --task DIR COMMAND
 Sides are "before" and "after". Each has its own checkout and target directory;
 both use the same fixture data and selected providers.
 
-  build SIDE CHECKOUT [--integrated | --executables DIR]
+  build SIDE CHECKOUT [--integrated | --cef | --executables DIR]
                   Build the runner's three browserless executables in one of
                   the build host's shared slots, and keep them in the side's
                   target. A clean checkout of a main commit that
@@ -57,9 +57,11 @@ both use the same fixture data and selected providers.
                   built elsewhere from exactly this checkout, into the target.
                   --integrated builds the UI with the embedded browser instead,
                   always in a slot, and the side's sessions run the runner
-                  without --browserless. scripts/prune-build-dirs reclaims a task's targets
-                  once no build or session has used them for 12 hours, or 1
-                  hour while the disk is low.
+                  without --browserless. --cef also builds the CEF browser
+                  host, and the side's sessions run the runner with --cef.
+                  scripts/prune-build-dirs reclaims a task's targets once no
+                  build or session has used them for 12 hours, or 1 hour
+                  while the disk is low.
   start SIDE [--width PX] [--height PX] [--keep-state] [--wait-lock SECONDS] [--limit SECONDS]
         [--startup-timeout SECONDS]
         [--portal gtk|kde|gnome|cosmic] [--codex tool-rows|child-errors|terminal-escape|usage-resets]
@@ -277,7 +279,8 @@ zig_executable() (
 )
 
 # What `build` compiles, and all a session's cargo accepts, for the lane in $1:
-# browserless, or integrated for the UI with the embedded browser, in the
+# browserless, integrated for the UI with the embedded browser, or cef for
+# that UI with the CEF browser host beside it, in the
 # checkout in $2, by default the current directory. Keep these in step with
 # scripts/run-development's builds, which cannot be asked to only build: the
 # before side may predate any option. A real-runner test fails if they drift.
@@ -297,8 +300,8 @@ build_arguments() {
     fi
     if [ -e "$checkout/crates/cagents-ui/Cargo.toml" ]; then
         ui='--locked --profile dev-runtime -p cagents-ui --features development'
-        [ "$lane" != integrated ] || ui+=',integrated-browser'
-    elif [ "$lane" = integrated ]; then
+        [ "$lane" = browserless ] || ui+=',integrated-browser'
+    elif [ "$lane" != browserless ]; then
         ui='--locked --profile dev-runtime --features development,integrated-browser'
     else
         ui="$common development,ui"
@@ -307,6 +310,9 @@ build_arguments() {
     # Dictation's helper, beside the UI that starts it, once the UI does.
     if grep -qs '^cagents-dictate *=' "$checkout/crates/cagents-ui/Cargo.toml"; then
         printf '%s\n' '--locked --profile dev-runtime -p cagents-dictate --features engine --bin cagents-dictate'
+    fi
+    if [ "$lane" = cef ]; then
+        printf '%s\n' '--locked --profile dev-runtime --no-default-features -p cagents-browser --features engine --bin cagents-browser'
     fi
 }
 
@@ -392,6 +398,7 @@ cmd_build() {
     while [ "$#" -gt 0 ]; do
         case $1 in
             --integrated) lane=integrated; shift ;;
+            --cef) lane=cef; shift ;;
             --executables)
                 executables=${2:?--executables needs a directory}
                 shift 2
@@ -411,6 +418,8 @@ cmd_build() {
     refuse_running_side "$side"
     checkout=$(cd -- "$checkout" && pwd -P)
     git -C "$checkout" rev-parse --git-dir >/dev/null
+    [ "$lane" != cef ] || [ -e "$checkout/crates/cagents-browser/Cargo.toml" ] ||
+        die 'this checkout has no CEF browser host to build with --cef' 2
     local target zig cargo_path
     target=$(target_of "$side")
     zig=$(zig_executable "$checkout")
@@ -546,7 +555,7 @@ load_side() {
         read -r lane || :
     } <"$record"
     lane=${lane#lane }
-    [ "$lane" = integrated ] || lane=browserless
+    case $lane in integrated | cef) ;; *) lane=browserless ;; esac
     target=$(target_of "$side")
 }
 
@@ -604,7 +613,8 @@ fixture_env() {
     require_fixture_environment
     # WGPU_BACKEND picks the app's graphics backend, such as `gl` for the
     # OpenGL fallback a machine without a working Vulkan driver renders with.
-    for name in LANG LC_ALL LC_CTYPE TERM WGPU_BACKEND $session_variables; do
+    # CEF_PATH is where the CEF browser host's runtime was prepared.
+    for name in LANG LC_ALL LC_CTYPE TERM WGPU_BACKEND CEF_PATH $session_variables; do
         if [ "${!name+x}" ]; then
             passed+=("$name=${!name}")
         fi
@@ -1371,7 +1381,10 @@ run_app() {
     # sync the file system for each one while the disk is low. Builds run
     # inside the session once it is ready are not disk-guarded either.
     local status=0 stage_environment=() runner_instance=() runner_lifecycle=() window_arguments=() runner_lane=(--browserless)
-    [ "$lane" != integrated ] || runner_lane=()
+    case $lane in
+        integrated) runner_lane=() ;;
+        cef) runner_lane=(--cef) ;;
+    esac
     [ -z "$instance_name" ] || runner_instance=(--instance "$instance_name" --in-session)
     [ -z "$slot" ] || window_arguments=(--window "$slot")
     # From relaunch: open the window as the update's recovery window does.

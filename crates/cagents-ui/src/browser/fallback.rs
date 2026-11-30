@@ -84,6 +84,25 @@ pub trait WaylandSubsurfaceFactory: Send + Sync + 'static {
         viewport: PhysicalViewport,
         scale_factor: f32,
     ) -> Result<Box<dyn WaylandSubsurfaceLease>, BrowserError>;
+
+    /// The prepared parent, for an engine that presents its own buffers on
+    /// its own queue rather than rendering into a lease.
+    fn shared(&self) -> Result<SharedWayland, BrowserError> {
+        Err(BrowserError::Capability(
+            BrowserUnavailable::ParentUnavailable,
+        ))
+    }
+}
+
+/// A prepared parent's display and surface. Holding it keeps both alive, as
+/// a lease does.
+#[derive(Clone)]
+pub struct SharedWayland {
+    /// The parent's `wl_display`.
+    pub(crate) display: usize,
+    /// The parent's `wl_surface`.
+    pub(crate) parent: usize,
+    _host: Arc<WaylandHost>,
 }
 
 /// Production factory for embedding Servo into a child of an existing Wayland
@@ -280,6 +299,14 @@ impl WaylandSubsurfaceFactory for RawWaylandSubsurfaceFactory {
             viewport,
             scale_factor,
         )?))
+    }
+
+    fn shared(&self) -> Result<SharedWayland, BrowserError> {
+        Ok(SharedWayland {
+            display: self.display,
+            parent: self.parent_surface,
+            _host: self.host()?,
+        })
     }
 }
 
@@ -694,10 +721,10 @@ impl WaylandLease {
 
 /// The protocol requests a placement still needs, given what was already sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct PlacementDelta {
-    position: Option<(i32, i32)>,
-    destination: Option<(i32, i32)>,
-    source: Option<(u32, u32, u32, u32)>,
+pub(crate) struct PlacementDelta {
+    pub position: Option<(i32, i32)>,
+    pub destination: Option<(i32, i32)>,
+    pub source: Option<(u32, u32, u32, u32)>,
 }
 
 /// Diffs a placement against the latched protocol state.
@@ -707,7 +734,7 @@ struct PlacementDelta {
 /// protocol traffic. Keeping this pure also makes the clipping arithmetic -
 /// the part that can raise `out_of_buffer` and kill the connection - testable
 /// without a compositor.
-fn placement_delta(
+pub(crate) fn placement_delta(
     placement: SurfacePlacement,
     buffer: (u32, u32),
     latched_position: Option<(i32, i32)>,

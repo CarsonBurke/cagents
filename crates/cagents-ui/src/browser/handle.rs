@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -77,6 +77,18 @@ pub(crate) struct CommandMailbox {
     /// closed, or the engine thread unwound out from under it. Commands then
     /// fail loudly instead of accumulating in a queue that has no reader.
     engine_gone: AtomicBool,
+    /// Also called whenever the receiver becomes ready, for an engine that
+    /// waits on file descriptors rather than on channels.
+    waker: OnceLock<Waker>,
+}
+
+/// Wakes an engine's loop.
+pub(crate) struct Waker(pub Box<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for Waker {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Waker")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -162,7 +174,22 @@ impl CommandMailbox {
             pending: Mutex::new(PendingCommands::default()),
             shutdown_requested: AtomicBool::new(false),
             engine_gone: AtomicBool::new(false),
+            waker: OnceLock::new(),
         })
+    }
+
+    /// Calls `waker` from now on whenever this card has new work. An engine
+    /// sets it once, when it takes the card.
+    pub(crate) fn set_waker(&self, waker: Waker) {
+        let _ = self.waker.set(waker);
+        // Work queued before the waker existed still needs a turn.
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Some(Waker(wake)) = self.waker.get() {
+            wake();
+        }
     }
 
     /// What the engine selects on to learn that this card has work.
@@ -280,6 +307,7 @@ impl CommandMailbox {
         pending.queue.push_back(command);
         if was_empty {
             let _ = self.ready_tx.try_send(());
+            self.wake();
         }
     }
 
@@ -288,6 +316,7 @@ impl CommandMailbox {
         // The engine checks the flag after every dispatch, including a wake
         // with an empty queue.
         let _ = self.ready_tx.try_send(());
+        self.wake();
     }
 
     pub(crate) fn shutdown_requested(&self) -> bool {
@@ -557,8 +586,9 @@ impl BrowserHandle {
     pub fn import_cookies(&self, request: super::ImportRequest) -> Result<(), BrowserError> {
         self.mailbox.send(Command::Import(request))
     }
-    /// Registers a browser card on the shared Servo engine thread, starting
-    /// that thread if it is not already running.
+    /// Registers a browser card on the shared Servo engine thread, or the
+    /// CEF client thread when CEF is selected, starting that thread if it is
+    /// not already running.
     pub fn spawn(
         restore: BrowserRestoreState,
         visible: bool,
@@ -583,14 +613,19 @@ impl BrowserHandle {
         let mailbox = CommandMailbox::new();
         let events = EventBus::new();
         let (teardown, teardown_done) = crossbeam_channel::bounded(0);
-        runtime::register(runtime::Registration {
+        let registration = runtime::Registration {
             mailbox: mailbox.clone(),
             events: events.clone(),
             restore,
             visible,
             fallback_factory: fallback,
             teardown,
-        })?;
+        };
+        if super::cef::selected() {
+            super::cef::register(registration)?;
+        } else {
+            runtime::register(registration)?;
+        }
         Ok(Self {
             mailbox,
             events,

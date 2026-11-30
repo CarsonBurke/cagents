@@ -159,6 +159,8 @@ impl BrowserRestoreState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserBackend {
     WaylandSubsurface,
+    /// The CEF browser host, presenting its frames as DMA-BUFs.
+    CefHost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -349,6 +351,8 @@ pub enum BrowserError {
     Wayland(String),
     #[error("Servo failed: {0}")]
     Servo(String),
+    #[error("the browser host failed: {0}")]
+    Host(String),
 }
 
 #[cfg(test)]

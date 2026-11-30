@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-kit", "crates/cagents-ui-transcript", "crates/cagents-dictate", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt"]
+members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-ui", "crates/cagents-ui-kit", "crates/cagents-ui-transcript", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt"]
 # A plain Cargo invocation selects the shared library and the CLI.
 default-members = [".", "crates/cagents-cli"]
 resolver = "3"
@@ -349,6 +349,8 @@ libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
 # Display-only immutable full-context layout snapshots; see vendor/cosmic-text/LOCAL_CHANGES.md.
 cosmic-text = { path = "vendor/cosmic-text" }
 harfrust = { path = "vendor/harfrust" }
+# Link the CEF distribution scripts/cef-dist pins, in place; see vendor/cef-dll-sys/README.cagents.md.
+cef-dll-sys = { path = "vendor/cef-dll-sys" }
 
 # Editable fields require the Linux string-editing interface, absent in the pinned adapter.
 [patch."https://github.com/wash2/accesskit"]

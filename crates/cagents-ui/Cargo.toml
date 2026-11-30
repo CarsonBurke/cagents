@@ -24,6 +24,7 @@ browser-protocol-fixture = ["integrated-browser", "dep:wayland-server", "wayland
 integrated-browser = [
     "cagents/integrated-browser",
     "cagents-ui-kit/integrated-browser",
+    "dep:cagents-browser",
     "dep:cagents-browser-import",
     "dep:cookie",
     "dep:net_traits",
@@ -67,6 +68,9 @@ cagents-dictate = { path = "../cagents-dictate" }
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 # The chat pane's rendering leaves; see crates/cagents-ui-transcript.
 cagents-ui-transcript = { path = "../cagents-ui-transcript" }
+# The CEF browser host's wire protocol, without the engine: the host is a
+# separate executable, so no UI lane links Chromium.
+cagents-browser = { path = "../cagents-browser", optional = true }
 cagents-browser-import = { path = "../browser-import", features = ["desktop-keyring"], optional = true }
 cookie = { version = "0.18", optional = true }
 # A page Servo cannot render is fetched again as a file, with an HTTP client

@@ -15,6 +15,8 @@ pub enum Product {
     Editor,
     /// The dictation helper the UI starts while someone dictates.
     Dictate,
+    /// The CEF browser host the UI starts for its CEF browser panes.
+    Browser,
 }
 impl Product {
     pub fn file_name(self) -> OsString {
@@ -27,6 +29,7 @@ impl Product {
             Self::Daemon => "cagentsd",
             Self::Editor => "ceditor",
             Self::Dictate => "cagents-dictate",
+            Self::Browser => "cagents-browser",
         });
         name.push(suffix);
         name
@@ -67,6 +70,7 @@ mod tests {
             (Product::Daemon, "cagentsd"),
             (Product::Editor, "ceditor"),
             (Product::Dictate, "cagents-dictate"),
+            (Product::Browser, "cagents-browser"),
         ] {
             assert_eq!(product.file_name_with_suffix(""), OsString::from(stem));
             assert_eq!(
