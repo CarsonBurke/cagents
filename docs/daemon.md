@@ -342,7 +342,8 @@ conversations on the new daemon; an agent's interrupted run ends as stopped,
 and the agent then takes its queued prompts in order. Where the provider's
 interrupt also stops its background agents, as Claude's does, the update
 interrupts the run as its owner would, which withdraws the prompts the owner
-queued behind it, unsent; the review says so for each such run. Messages from
+queued behind it, unsent; the review warns of this for any run with prompts
+queued behind it. Messages from
 other agents are still delivered after the update. Choosing to wait instead
 lets each turn finish first. From confirmation, new turns are held rather
 than started: prompts sent to a conversation the update replaces wait in its

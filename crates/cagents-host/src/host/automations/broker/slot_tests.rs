@@ -469,7 +469,10 @@ fn an_update_defers_manual_and_scheduled_automation_admission() {
 #[test]
 fn an_update_drain_holds_new_automation_turns_until_it_ends() {
     use crate::{
-        agent_execution::Authority,
+        agent_execution::{
+            Authority,
+            concurrency::{Limits, Setting},
+        },
         automations::{Request, Response, SchedulePattern},
         host::{agent_execution::tests::isolated, client::process_request},
         terminal_ipc::{ClientRequest, ProtocolErrorCode, ServerResponse},
@@ -486,6 +489,22 @@ fn an_update_drain_holds_new_automation_turns_until_it_ends() {
     fixture.host.lock().unwrap().automations = Some(fixture.handle.clone());
     let now = service::now().unwrap();
     let (_, waiting) = fixture.waiting("Slot wait during a drain", now);
+    // A firing claimed before the drain, given a slot of its own, whose run
+    // ends before the scheduler next looks: only the drained wake settles it.
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .use_concurrency(Setting::fixed(Limits {
+            per_caller: 2,
+            total: 2,
+        }));
+    let claimed = fixture
+        .claim(&fixture.create("Claimed before a drain"), now)
+        .firing;
+    assert!(claimed.run.is_some(), "{claimed:?}");
+    fixture.settled(&claimed);
+    assert!(fixture.saved(&claimed).state.is_active());
     let manual = fixture.create("Manual during a drain");
     let scheduled = fixture.create("Scheduled during a drain");
     let mut definition = scheduled.definition;
@@ -542,6 +561,11 @@ fn an_update_drain_holds_new_automation_turns_until_it_ends() {
         fixture.saved(&waiting).run,
         None,
         "the slot wait started a run"
+    );
+    let settled = fixture.saved(&claimed);
+    assert!(
+        !settled.state.is_active() && !settled.release_pending,
+        "the drain stopped a claimed firing from settling: {settled:?}"
     );
     {
         let registry = fixture.registry.lock().unwrap();
