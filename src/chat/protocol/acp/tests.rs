@@ -217,7 +217,7 @@ fn prompt_activity_becomes_a_confirmed_turn_only_after_provider_evidence() {
 }
 
 #[test]
-fn the_handshake_offers_no_files_or_terminal_and_names_cagents() {
+fn the_handshake_offers_forms_but_no_files_or_terminal_and_names_cagents() {
     let mut acp = adapter(&[], None);
     let step = acp.initialize().unwrap();
     let initialize = only_write(&step);
@@ -225,7 +225,8 @@ fn the_handshake_offers_no_files_or_terminal_and_names_cagents() {
     assert_eq!(initialize["params"]["protocolVersion"], 1);
     assert_eq!(
         initialize["params"]["clientCapabilities"],
-        json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false})
+        json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false,
+            "elicitation": {"form": {}}})
     );
     assert_eq!(initialize["params"]["clientInfo"]["name"], "cagents");
     assert!(acp.initialization_pending());
@@ -2626,7 +2627,6 @@ fn file_terminal_and_unknown_requests_are_refused_and_unknown_frames_ignored() {
         (json!(5), "fs/read_text_file"),
         (json!("w"), "fs/write_text_file"),
         (json!(6), "terminal/create"),
-        (json!(7), "elicitation/create"),
     ] {
         let step = acp
             .receive(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {"sessionId": session}}))
@@ -2658,6 +2658,13 @@ fn file_terminal_and_unknown_requests_are_refused_and_unknown_frames_ignored() {
     let step = acp
         .receive(json!({"jsonrpc": "2.0", "id": 8, "method": "session/request_permission",
             "params": {"sessionId": "another-session", "toolCall": {"toolCallId": "x"}, "options": []}}))
+        .unwrap();
+    assert_eq!(only_write(&step)["error"]["code"], -32602);
+    let step = acp
+        .receive(
+            json!({"jsonrpc": "2.0", "id": 9, "method": "elicitation/create",
+            "params": {"sessionId": "another-session", "mode": "form", "requestedSchema": {}}}),
+        )
         .unwrap();
     assert_eq!(only_write(&step)["error"]["code"], -32602);
 }
@@ -4797,4 +4804,262 @@ fn tracked_compaction_distinguishes_acp_prompt_completion_from_compaction() {
         Some(CompactionOutcome::Failed(_))
     ));
     assert!(!acp.compaction_pending());
+}
+
+/// The two questions Antigravity 1.5.20's `ask_question` asked as a form, as
+/// recorded: one answer of three, then any of three, each with a typed
+/// answer of its own.
+fn agy_questions(session: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": "1", "method": "elicitation/create", "params": {
+        "sessionId": session, "toolCallId": "call_ask", "mode": "form",
+        "message": "The agent has 2 questions.",
+        "requestedSchema": {"type": "object", "properties": {
+            "q1": {"type": "string", "title": "Which color should the logo use?",
+                   "oneOf": [{"const": "1", "title": "(Recommended) green"},
+                             {"const": "2", "title": "red"}, {"const": "3", "title": "blue"}]},
+            "q1_other": {"type": "string", "title": "Other",
+                         "description": "Optional free-form answer to: Which color should the logo use?"},
+            "q2": {"type": "array", "title": "Which platforms to target?",
+                   "items": {"anyOf": [{"const": "1", "title": "linux"},
+                                       {"const": "2", "title": "mac"},
+                                       {"const": "3", "title": "windows"}]}},
+            "q2_other": {"type": "string", "title": "Other",
+                         "description": "Optional free-form answer to: Which platforms to target?"}}}}})
+}
+
+/// Starts a turn in which Antigravity calls `ask_question` and asks its
+/// questions, and returns the question card.
+fn asked(acp: &mut Acp, session: &str) -> (Step, Request) {
+    prompt(acp, "ask me");
+    acp.receive(update(
+        session,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "call_ask", "name": "ask_question",
+            "status": "pending", "kind": "other", "title": "Run ask_question",
+            "rawInput": {"questions": [{"question": "Which color should the logo use?"}]}}),
+    ))
+    .unwrap();
+    let step = acp.receive(agy_questions(session)).unwrap();
+    let request = request(&step);
+    (step, request)
+}
+
+#[test]
+fn antigravity_questions_are_a_question_card_answered_as_the_form_it_asked() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let (step, request) = asked(&mut acp, &session);
+    assert!(step.writes.is_empty(), "the agent waits for the reader");
+    assert!(step.events.contains(&Event::Waiting(true)));
+    assert_eq!(request.kind, RequestKind::Question);
+    assert_eq!(request.title, "Fake ACP agent asks");
+    assert_eq!(request.description, "The agent has 2 questions.");
+    assert_eq!(
+        request
+            .fields
+            .iter()
+            .map(|field| (
+                field.description.as_str(),
+                field.multiple,
+                field.choices.len()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("Which color should the logo use?", false, 3),
+            ("Which platforms to target?", true, 3)
+        ]
+    );
+    assert_eq!(
+        request
+            .actions
+            .iter()
+            .map(|action| (action.id.as_str(), action.label.as_str()))
+            .collect::<Vec<_>>(),
+        [("accept", "Submit answers"), ("decline", "Skip questions")]
+    );
+    assert!(!acp.answer_declines(&request.id, "accept"));
+    assert!(acp.answer_declines(&request.id, "decline"));
+    // An answer the form cannot take leaves the question open.
+    assert!(
+        acp.command(Command::Answer {
+            request_id: request.id.clone(),
+            action: "accept".into(),
+            answers: vec![chat::Answer {
+                field: "q1".into(),
+                values: vec!["1".into(), "2".into()],
+            }],
+        })
+        .is_err()
+    );
+    let step = acp
+        .command(Command::Answer {
+            request_id: request.id.clone(),
+            action: "accept".into(),
+            answers: vec![
+                chat::Answer {
+                    field: "q1".into(),
+                    values: vec!["purple".into()],
+                },
+                chat::Answer {
+                    field: "q2".into(),
+                    values: vec!["1".into(), "3".into()],
+                },
+            ],
+        })
+        .unwrap();
+    assert_eq!(
+        only_write(&step),
+        &json!({"jsonrpc": "2.0", "id": "1", "result": {"action": "accept",
+            "content": {"q1_other": "purple", "q2": ["1", "3"]}}})
+    );
+    assert!(step.events.contains(&Event::RequestResolved {
+        id: request.id.clone()
+    }));
+    assert!(step.events.contains(&Event::Waiting(false)));
+    // The call keeps what was asked and answered once the card is gone.
+    assert!(
+        matches!(&items(&step)[0].content, ItemContent::Tool { output, .. }
+        if output == "Which color should the logo use?\npurple\n\nWhich platforms to target?\nlinux, windows")
+    );
+    // agy's own updates of the call, without content, keep it.
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "call_ask", "status": "completed"}),
+        ))
+        .unwrap();
+    assert!(
+        matches!(&items(&step)[0].content, ItemContent::Tool { output, status: ToolStatus::Succeeded, .. }
+        if output.starts_with("Which color"))
+    );
+}
+
+#[test]
+fn skipping_stopping_or_ending_a_turn_answers_a_question_as_the_form_expects() {
+    // Skipped: the agent goes on without the answers, and the call is not
+    // refused.
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let (_, request) = asked(&mut acp, &session);
+    let step = acp
+        .command(Command::Answer {
+            request_id: request.id.clone(),
+            action: "decline".into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(only_write(&step)["result"], json!({"action": "decline"}));
+    assert!(
+        matches!(&items(&step)[0].content, ItemContent::Tool { output, status: ToolStatus::Running, .. }
+        if output == "Skipped without answering")
+    );
+
+    // Stopped: the question is cancelled with the turn.
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let (_, request) = asked(&mut acp, &session);
+    let step = acp.command(Command::Interrupt).unwrap();
+    assert_eq!(step.writes[0]["method"], "session/cancel");
+    assert_eq!(
+        step.writes[1],
+        json!({"jsonrpc": "2.0", "id": "1", "result": {"action": "cancel"}})
+    );
+    assert!(step.events.contains(&Event::RequestResolved {
+        id: request.id.clone()
+    }));
+    // One asked while the turn stops is cancelled at once.
+    let step = acp.receive(agy_questions(&session)).unwrap();
+    assert_eq!(only_write(&step)["result"], json!({"action": "cancel"}));
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Request(_)))
+    );
+
+    // Withdrawn by the agent, as for a timeout of its own.
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let (_, request) = asked(&mut acp, &session);
+    let step = acp
+        .receive(
+            json!({"jsonrpc": "2.0", "method": "$/cancel_request", "params": {"requestId": "1"}}),
+        )
+        .unwrap();
+    assert_eq!(only_write(&step)["error"]["code"], -32800);
+    assert!(
+        step.events
+            .contains(&Event::RequestResolved { id: request.id })
+    );
+
+    // Ended: a turn the agent ends cannot use an answer.
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "ask me");
+    let running = acp
+        .turn
+        .as_ref()
+        .unwrap()
+        .requests
+        .iter()
+        .next()
+        .copied()
+        .unwrap();
+    let step = acp.receive(agy_questions(&session)).unwrap();
+    let ended = self::request(&step);
+    let step = acp
+        .receive(json!({"jsonrpc": "2.0", "id": running, "result": {"stopReason": "end_turn"}}))
+        .unwrap();
+    assert!(
+        step.writes
+            .contains(&json!({"jsonrpc": "2.0", "id": "1", "result": {"action": "cancel"}}))
+    );
+    assert!(
+        step.events
+            .contains(&Event::RequestResolved { id: ended.id })
+    );
+}
+
+#[test]
+fn a_form_cagents_cannot_show_can_only_be_skipped_and_links_are_refused() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "ask me");
+    let step = acp
+        .receive(
+            json!({"jsonrpc": "2.0", "id": 4, "method": "elicitation/create", "params": {
+            "sessionId": session, "mode": "form", "message": "Your email?",
+            "requestedSchema": {"type": "object", "properties": {
+                "email": {"type": "string", "format": "email"}}}}}),
+        )
+        .unwrap();
+    let request = request(&step);
+    assert!(request.fields.is_empty());
+    assert!(
+        request
+            .description
+            .starts_with("Your email?\n\ncagents can't show this form")
+    );
+    assert_eq!(request.actions.len(), 1);
+    assert!(
+        acp.command(Command::Answer {
+            request_id: request.id.clone(),
+            action: "accept".into(),
+            answers: Vec::new(),
+        })
+        .is_err()
+    );
+    let step = acp
+        .command(Command::Answer {
+            request_id: request.id,
+            action: "decline".into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(only_write(&step)["result"], json!({"action": "decline"}));
+    let step = acp
+        .receive(json!({"jsonrpc": "2.0", "id": 5, "method": "elicitation/create", "params": {
+            "sessionId": session, "mode": "url", "url": "https://example.test", "message": "Sign in"}}))
+        .unwrap();
+    assert_eq!(only_write(&step)["error"]["code"], -32602);
+    assert!(step.events.is_empty());
 }

@@ -5915,6 +5915,45 @@ fn an_acp_agent_works_answers_stops_and_resumes_through_the_real_pipe() {
             && says(snapshot, "Turned on debugging in config.toml.")
     });
 
+    // Antigravity's questions are a form to fill in, offered in
+    // `initialize`, rather than numbered prose that ends the turn.
+    prompt(&handle, "Any questions?");
+    let snapshot = until(&handle, |snapshot| !snapshot.requests.is_empty());
+    let request = snapshot.requests[0].clone();
+    assert_eq!(request.kind, super::super::RequestKind::Question);
+    assert_eq!(
+        request
+            .fields
+            .iter()
+            .map(|field| (field.multiple, field.choices.len()))
+            .collect::<Vec<_>>(),
+        [(false, 4), (true, 3)]
+    );
+    handle
+        .command(Command::Answer {
+            request_id: request.id,
+            action: "accept".into(),
+            answers: vec![
+                super::super::Answer {
+                    field: "q1".into(),
+                    values: vec!["2".into()],
+                },
+                super::super::Answer {
+                    field: "q2".into(),
+                    values: vec!["1".into(), "3".into(), "DIA".into()],
+                },
+            ],
+        })
+        .unwrap();
+    until(&handle, |snapshot| {
+        !snapshot.busy
+            && snapshot.requests.is_empty()
+            && says(
+                snapshot,
+                "You chose: Copy them from the build host over SSH; SPY, IWM, DIA.",
+            )
+    });
+
     prompt(&handle, "Ask permission again");
     until(&handle, |snapshot| !snapshot.requests.is_empty());
     handle.command(Command::Interrupt).unwrap();
