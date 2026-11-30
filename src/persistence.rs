@@ -1,3 +1,4 @@
+// Probe: a comment-only change for the script contracts selection; this pull request is closed unmerged.
 #[cfg(any(not(feature = "ui"), test))]
 use std::time::Instant;
 use std::{
