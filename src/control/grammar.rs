@@ -289,6 +289,14 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: ChannelCommand,
     },
+    /// Open, list and close browser panes beside an agent session's pane.
+    #[command(
+        after_help = "An agent session with full permissions opens panes beside its own; each lineage has at most 8 open, and agents 24 together. The person can take a pane over, and its agent's closing leaves it with them."
+    )]
+    Browser {
+        #[command(subcommand)]
+        command: BrowserCommand,
+    },
     /// Run the detached updater started by an explicit application Update action.
     #[command(hide = true)]
     UpdateWorker {
@@ -697,6 +705,27 @@ pub enum ChannelCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum BrowserCommand {
+    /// Open a browser pane right of this session's pane and the browser
+    /// panes it already opened there, without focusing it. Needs full
+    /// permissions.
+    Open {
+        /// An http or https address, or a host such as `localhost:3000`
+        /// (defaults to a blank page).
+        url: Option<String>,
+    },
+    /// List the browser panes this session controls: its own, and those of
+    /// the terminals and agents it started. Says who controls each.
+    #[command(visible_alias = "ls")]
+    List,
+    /// Close a browser pane this session controls. Needs full permissions.
+    Close {
+        /// Browser ID or unique prefix, as `browser list` prints it.
+        id: String,
+    },
+}
+
 /// A `--project` value: a path, made absolute, or the name of an open
 fn parse_positive_seconds(value: &str) -> Result<f64, String> {
     let seconds = value
@@ -758,6 +787,34 @@ mod tests {
             } if timeout == 0.5
         ));
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_the_browser_commands() {
+        let parse = |arguments: &[&str]| match Cli::try_parse_from(
+            std::iter::once("cagents").chain(arguments.iter().copied()),
+        )
+        .unwrap()
+        .command
+        {
+            TopCommand::Browser { command } => command,
+            command => panic!("expected a browser command, not {command:?}"),
+        };
+        assert!(matches!(
+            parse(&["browser", "open", "localhost:3000"]),
+            BrowserCommand::Open { url: Some(url) } if url == "localhost:3000"
+        ));
+        assert!(matches!(
+            parse(&["browser", "open"]),
+            BrowserCommand::Open { url: None }
+        ));
+        assert!(matches!(parse(&["browser", "list"]), BrowserCommand::List));
+        assert!(matches!(parse(&["browser", "ls"]), BrowserCommand::List));
+        assert!(matches!(
+            parse(&["browser", "close", "3f2a"]),
+            BrowserCommand::Close { id } if id == "3f2a"
+        ));
+        assert!(Cli::try_parse_from(["cagents", "browser", "close"]).is_err());
     }
 
     /// The global options are listed in `cagents --help` alone, yet every

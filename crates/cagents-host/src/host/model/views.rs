@@ -284,6 +284,9 @@ pub(super) fn refusal(
             && !read(db, scope)?.panes.iter().any(|held| held.id == pane.id))
         .then(|| WORKTREE_VIEW_CLOSED.into()));
     }
+    if let Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. } = change {
+        return super::browser_owners::refused_update(db, pane);
+    }
     let Change::Transfer {
         id, destination, ..
     } = change
@@ -802,6 +805,9 @@ pub(super) fn apply_with_resumed_chat(
                     // separately against the authoritative pane.
                     if view.source_update_conflicts(before, pane) {
                         return Err(EditError::SourceConflict);
+                    }
+                    if let Some(reason) = refusal(transaction, scope, change)? {
+                        return Err(EditError::ChangeRefused(reason));
                     }
                     if resource_owner(transaction, pane)?.is_some() {
                         false

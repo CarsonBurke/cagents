@@ -31,6 +31,7 @@ pub mod account;
 pub mod agent;
 pub mod agent_execution;
 pub mod automations;
+pub mod browser_agent;
 pub mod chat;
 pub mod companion;
 pub mod control;

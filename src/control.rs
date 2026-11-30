@@ -1379,6 +1379,18 @@ impl ControlClient {
         }
     }
 
+    /// Opens, lists, closes or hands over an agent's browser pane: see
+    /// [`crate::browser_agent`].
+    pub fn browser(
+        &mut self,
+        request: crate::browser_agent::Request,
+    ) -> Result<crate::browser_agent::Reply, ControlError> {
+        match self.request_strict(ClientRequest::Browser(request))? {
+            ServerResponse::Browser(reply) => Ok(reply),
+            response => Err(unexpected_response("a browser pane", &response)),
+        }
+    }
+
     /// Applies one edit and returns the resulting model, which is how the
     /// client that minted a channel learns the rank the registry gave it.
     pub fn edit_workspace_model(
@@ -3529,6 +3541,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::PaneMoved(_) => "pane_moved",
         ServerResponse::Spawned { .. } => "spawned",
         ServerResponse::TerminalIdsReserved(_) => "terminal_ids_reserved",
+        ServerResponse::Browser(_) => "browser",
         ServerResponse::Attached { .. } => "attached",
         ServerResponse::Detached => "detached",
         ServerResponse::Accepted => "accepted",

@@ -2333,6 +2333,7 @@ fn shared_channel_edges_leave_every_channel_id_naming_one_node() {
     draw_frames(&mut app, 4, |app, frame| {
         let model = |channels| crate::workspace_model::WorkspaceModel {
             project_order: Vec::new(),
+            browser_agents: Vec::new(),
             navigation_orders: Vec::new(),
             identity,
             sequence: frame as u64 + 1,
@@ -11909,6 +11910,13 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_crash_notices: HashMap::new(),
         shared_views: shared_views::State::default(),
         workspace_model: Default::default(),
+        // A fixture's model is complete as it stands: its browser panes are
+        // the person's unless it lists them as an agent's.
+        browser_agents: {
+            let mut agents = browser_agents::State::default();
+            agents.known_through(0);
+            agents
+        },
         workspace_model_opens: HashSet::new(),
         workspace_model_rx: async_channel::unbounded().1,
         // Unbounded and unread: a fixture publishes into a queue nobody

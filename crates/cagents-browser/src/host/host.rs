@@ -16,6 +16,7 @@ use std::{
 };
 
 use cagents_browser::{
+    agent::{Due, Profile, Releases, navigation_allowed},
     frames::{Frames, POOL_BUFFERS},
     keys::{self, KeyKind},
     protocol::{self as wire, Event, MouseButton, PaneId, Pointer, Request},
@@ -72,6 +73,8 @@ struct Pane {
     fields: HashMap<String, Field>,
     /// The frame whose field has the page's focus.
     field_frame: Option<String>,
+    /// The agent profile it runs in; `None` for the person's.
+    profile: Option<Profile>,
 }
 
 /// Input held while a paste finishes: the paste's text arrives from the
@@ -180,6 +183,15 @@ struct Host {
     /// Opened at the first frame; an error is reported once.
     blitter: Option<Result<vk::Blitter, String>>,
     panes: HashMap<PaneId, Pane>,
+    /// Each agent profile's request context, created with its first pane and
+    /// kept until [`Releases::GRACE_MS`] after the UI releases the profile,
+    /// so the lineage's later panes, and a pane retried after a crash, share
+    /// its cookies and storage. A hibernated pane holds no browser, so the
+    /// UI releases its profile once no other pane runs in it, and a pane
+    /// woken after the grace starts signed out. See [`crate::profiles`].
+    contexts: HashMap<Profile, RequestContext>,
+    /// The profiles the UI released, which go once their grace ends.
+    releases: Releases,
     /// The last id given a paste the UI answers.
     last_request: u64,
     /// The UI closed its end: close every browser, then quit the loop.
@@ -257,6 +269,9 @@ pub fn stop() {
             release_targets(&mut host, &mut pane);
         }
         host.blitter = None;
+        // CEF must not outlive a context reference into its shutdown.
+        host.contexts.clear();
+        host.releases = Releases::default();
     });
 }
 
@@ -327,9 +342,31 @@ pub fn handle(request: Option<Request>) {
             scale,
             hidden,
             focused,
-        } => open(pane, url, size, scale, hidden, focused),
+            profile,
+        } => open(pane, url, size, scale, hidden, focused, profile),
         Request::Navigate { pane, url } => {
             let frame = browser(pane).and_then(|browser| browser.main_frame());
+            // The address bar's navigation is no gesture CEF sees, so its
+            // refusal is said here, where the person asked for it.
+            let agents = with_host(|host| {
+                host.panes
+                    .get(&pane)
+                    .is_some_and(|pane| pane.profile.is_some())
+            });
+            let current = frame
+                .as_ref()
+                .map(|frame| CefString::from(&frame.url()).to_string());
+            if agents && !navigation_allowed(&url, true, current.as_deref()) {
+                send(
+                    Event::Refused {
+                        pane,
+                        scheme: wire::scheme(&url),
+                        popup: false,
+                    },
+                    Vec::new(),
+                );
+                return;
+            }
             match frame {
                 Some(frame) => frame.load_url(Some(&CefString::from(url.as_str()))),
                 None => with_host(|host| {
@@ -406,6 +443,7 @@ pub fn handle(request: Option<Request>) {
             }
         }
         Request::Close { pane } => close(pane),
+        Request::ReleaseProfile { profile } => release_profile(&profile),
         Request::Ping { serial } => send(Event::Pong { serial }, Vec::new()),
         Request::Pointer { pane, x, y, action } => pointer(pane, x, y, action),
         Request::Wheel { pane, x, y, dx, dy } => wheel(pane, x, y, dx, dy),
@@ -798,7 +836,63 @@ fn input_method(pane: PaneId, ime: wire::Ime) {
     }
 }
 
-fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, focused: bool) {
+/// The UI holds no pane in agent profile `profile` any more: its context
+/// goes after [`Releases::GRACE_MS`], unless a pane opens in it first.
+fn release_profile(profile: &Profile) {
+    let generation = with_host(|host| host.releases.release(profile));
+    forget_later(profile, generation);
+}
+
+fn forget_later(profile: &Profile, generation: u64) {
+    let mut task = client::forget_task(profile.clone(), generation);
+    post_delayed_task(ThreadId::UI, Some(&mut task), Releases::GRACE_MS);
+}
+
+/// Lets agent profile `profile`'s request context go, if the release at
+/// `generation` is still the latest and no pane opened in it since. One
+/// that still runs a pane, rather than closing it, waits another grace: the
+/// UI releases a profile only once it holds no pane there, so that pane is
+/// on its way out. A closing browser keeps its own reference until CEF
+/// destroys it, and the context's memory goes with the last.
+pub fn forget_profile(profile: &Profile, generation: u64) {
+    let due = with_host(|host| {
+        let in_use = host
+            .panes
+            .values()
+            .any(|pane| !pane.closing && pane.profile.as_ref() == Some(profile));
+        let due = host.releases.due(profile, generation, in_use);
+        if due == Due::Forget {
+            host.contexts.remove(profile);
+        }
+        due
+    });
+    if due == Due::Again {
+        forget_later(profile, generation);
+    }
+}
+
+/// The request context for an agent profile, created the first time a pane
+/// opens in it.
+fn context(profile: &Profile) -> Option<RequestContext> {
+    // A pane in it again: it stays.
+    with_host(|host| host.releases.reopened(profile));
+    if let Some(context) = with_host(|host| host.contexts.get(profile).cloned()) {
+        return Some(context);
+    }
+    let context = crate::profiles::create(profile)?;
+    with_host(|host| host.contexts.insert(profile.clone(), context.clone()));
+    Some(context)
+}
+
+fn open(
+    pane: PaneId,
+    url: String,
+    size: wire::Size,
+    scale: f32,
+    hidden: bool,
+    focused: bool,
+    profile: Option<Profile>,
+) {
     let fresh = with_host(|host| {
         if host.quitting || host.panes.contains_key(&pane) {
             return false;
@@ -827,6 +921,7 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
                 last_press: None,
                 fields: HashMap::new(),
                 field_frame: None,
+                profile: profile.clone(),
             },
         );
         true
@@ -834,6 +929,30 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
     if !fresh {
         return;
     }
+    let fail = |message: &str| {
+        with_host(|host| host.panes.remove(&pane));
+        send(
+            Event::Failed {
+                pane: Some(pane),
+                message: message.into(),
+            },
+            Vec::new(),
+        );
+        send(Event::Closed { pane }, Vec::new());
+    };
+    // An agent's pane never falls back to the person's profile.
+    let mut context = match &profile {
+        Some(profile) => match context(profile) {
+            Some(context) => Some(context),
+            None => return fail("CEF could not create the agent's browser profile"),
+        },
+        None => None,
+    };
+    // An agent's page may open nothing but web pages, from the first.
+    let url = match &profile {
+        Some(_) if !navigation_allowed(&url, true, None) => "about:blank".into(),
+        _ => url,
+    };
     let window = WindowInfo {
         windowless_rendering_enabled: 1,
         shared_texture_enabled: 1,
@@ -844,25 +963,17 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
         background_color: 0xffff_ffff,
         ..Default::default()
     };
-    let mut client = client::client(pane);
+    let mut client = client::client(pane, profile.is_some());
     let created = browser_host_create_browser(
         Some(&window),
         Some(&mut client),
         Some(&CefString::from(url.as_str())),
         Some(&settings),
         None,
-        None,
+        context.as_mut(),
     );
     if created != 1 {
-        with_host(|host| host.panes.remove(&pane));
-        send(
-            Event::Failed {
-                pane: Some(pane),
-                message: "CEF could not create the browser".into(),
-            },
-            Vec::new(),
-        );
-        send(Event::Closed { pane }, Vec::new());
+        fail("CEF could not create the browser");
     }
 }
 

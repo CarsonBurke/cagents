@@ -380,6 +380,32 @@ pub struct WorkspaceModel {
         deserialize_with = "deserialize_project_order"
     )]
     pub project_order: Vec<PathBuf>,
+    /// Every browser pane an agent session opened that is still open, in the
+    /// order they opened, with who controls it: see [`crate::browser_agent`].
+    /// A pane the person opened has none. The window labels these panes and
+    /// gives each lineage its own browser profile.
+    ///
+    /// A client from before [`BROWSER_AGENTS`] is sent the model without it.
+    ///
+    /// [`BROWSER_AGENTS`]: crate::terminal_ipc::BROWSER_AGENTS
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_browser_agents",
+        deserialize_with = "deserialize_browser_agents"
+    )]
+    pub browser_agents: Vec<crate::browser_agent::BrowserAgent>,
+}
+
+fn deserialize_browser_agents<'de, D>(
+    deserializer: D,
+) -> Result<Vec<crate::browser_agent::BrowserAgent>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    if crate::terminal_ipc::decoding_before(crate::terminal_ipc::BROWSER_AGENTS) {
+        return Ok(Vec::new());
+    }
+    Vec::deserialize(deserializer)
 }
 
 fn deserialize_project_order<'de, D>(deserializer: D) -> Result<Vec<PathBuf>, D::Error>
@@ -1467,9 +1493,10 @@ mod tests {
         let unarranged = postcard::to_allocvec(&model).unwrap();
         model.project_order = paths(&["a"]);
         let sent = encoding_for(PROJECT_ORDER - 1, || postcard::to_allocvec(&model)).unwrap();
+        // The empty project order and agent browser panes take a byte each.
         assert_eq!(
             sent.as_slice(),
-            &unarranged[..unarranged.len() - 1],
+            &unarranged[..unarranged.len() - 2],
             "the older layout ends where the project order would begin"
         );
         let sentinel = 42u8;
@@ -1483,6 +1510,7 @@ mod tests {
             older,
             WorkspaceModel {
                 project_order: Vec::new(),
+                browser_agents: Vec::new(),
                 ..model.clone()
             }
         );
@@ -1506,6 +1534,71 @@ mod tests {
             assert!(bytes[0] >= 16, "appended after every earlier edit");
             assert_eq!(postcard::from_bytes::<ModelEdit>(&bytes).unwrap(), edit);
         }
+    }
+
+    #[test]
+    fn an_older_client_is_sent_the_model_and_edges_without_agent_browser_panes() {
+        use crate::{
+            browser_agent::{BrowserAgent, BrowserControl},
+            terminal_ipc::{BROWSER_AGENTS, decoding_from, encoding_for},
+        };
+        let mut model = WorkspaceModel {
+            identity: Uuid::new_v4(),
+            sequence: 4,
+            project_order: paths(&["a"]),
+            ..WorkspaceModel::default()
+        };
+        let without = postcard::to_allocvec(&model).unwrap();
+        model.browser_agents = vec![BrowserAgent {
+            browser: crate::model::BrowserId::new(),
+            lineage: crate::agent_execution::Lineage(crate::model::TerminalId::new()),
+            name: "scout".into(),
+            control: BrowserControl::Person,
+        }];
+        let sent = encoding_for(BROWSER_AGENTS - 1, || postcard::to_allocvec(&model)).unwrap();
+        assert_eq!(
+            sent.as_slice(),
+            &without[..without.len() - 1],
+            "the older layout ends where the agent browser panes would begin"
+        );
+        let sentinel = 42u8;
+        let framed = encoding_for(BROWSER_AGENTS - 1, || {
+            postcard::to_allocvec(&(&model, sentinel))
+        })
+        .unwrap();
+        let (older, trailing): (WorkspaceModel, u8) =
+            decoding_from(BROWSER_AGENTS - 1, || postcard::from_bytes(&framed)).unwrap();
+        assert_eq!(
+            older,
+            WorkspaceModel {
+                browser_agents: Vec::new(),
+                ..model.clone()
+            }
+        );
+        assert_eq!(trailing, sentinel);
+        let bytes = postcard::to_allocvec(&model).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<WorkspaceModel>(&bytes).unwrap(),
+            model
+        );
+
+        let effects = delta::EditEffects {
+            browser_agents: Some(model.browser_agents.clone()),
+            ..delta::EditEffects::default()
+        };
+        assert!(!effects.is_empty());
+        let plain = postcard::to_allocvec(&delta::EditEffects::default()).unwrap();
+        let sent = encoding_for(BROWSER_AGENTS - 1, || postcard::to_allocvec(&effects)).unwrap();
+        assert_eq!(
+            sent.as_slice(),
+            &plain[..plain.len() - 1],
+            "an older client's edge omits the agent browser panes"
+        );
+        let bytes = postcard::to_allocvec(&effects).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<delta::EditEffects>(&bytes).unwrap(),
+            effects
+        );
     }
 
     #[test]

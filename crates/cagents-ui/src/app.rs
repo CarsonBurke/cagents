@@ -30,6 +30,7 @@ mod phone_ui;
 use crate::file_manager;
 #[cfg(test)]
 use crate::file_manager::open_system_url_with_opener;
+mod browser_agents;
 #[cfg(feature = "integrated-browser")]
 mod browser_backend;
 #[cfg(feature = "integrated-browser")]
@@ -5548,6 +5549,7 @@ pub enum Message {
     FocusBrowserAddress(CardId),
     #[cfg(feature = "integrated-browser")]
     BrowserImport(browser_import_ui::Action),
+    BrowserAgent(browser_agents::Action),
     RetryCard(CardId),
     /// Enter pressed on an ended terminal's final screen.
     RelaunchFromEndedScreen(CardId),
@@ -5572,6 +5574,8 @@ pub enum Message {
     #[cfg(feature = "integrated-browser")]
     BrowserEvent {
         card: CardId,
+        /// The profile of the runtime that reported it.
+        profile: Option<crate::browser::Profile>,
         event: BrowserEvent,
     },
     #[cfg(feature = "integrated-browser")]
@@ -5929,6 +5933,8 @@ struct BrowserRuntime {
     /// A page the browser loaded and couldn't show, such as a PDF, which the
     /// pane shows in its place.
     document: Option<Box<browser_document::BrowserDocument>>,
+    /// The agent profile the page runs in, or `None` for the person's.
+    profile: Option<crate::browser::Profile>,
 }
 
 enum CardRuntime {
@@ -6342,6 +6348,8 @@ pub struct Cagents {
     /// The shared sidebar model as this window last saw it.
     shared_views: shared_views::State,
     workspace_model: workspace_model_sync::WindowModel,
+    /// The browser panes agent sessions opened, as this window knows them.
+    browser_agents: browser_agents::State,
     /// Repositories this window has already been asked to open on the shared
     /// model's behalf. Asking twice would mint a second project on one checkout.
     workspace_model_opens: HashSet<PathBuf>,
@@ -7951,7 +7959,11 @@ impl Cagents {
                 card.title = session.launch.provider.chat_title().into();
             }
             CardKind::Browser(session) => {
-                session.id = crate::model::BrowserId::new();
+                let source = std::mem::replace(&mut session.id, crate::model::BrowserId::new());
+                #[cfg(feature = "integrated-browser")]
+                self.copy_browser_session(card.id, source_id, source, session);
+                #[cfg(not(feature = "integrated-browser"))]
+                let _ = source;
             }
             CardKind::Repository(_) | CardKind::PullRequests(_) => {
                 residency = Residency::Hot;
@@ -8981,8 +8993,9 @@ impl Cagents {
             ]);
         }
         let card_id = CardId::new();
+        let browser_id = BrowserId::new();
         let session = BrowserSession {
-            id: BrowserId::new(),
+            id: browser_id,
             current_url: url.clone(),
             history: vec![url.clone()],
             history_index: 0,
@@ -8996,9 +9009,11 @@ impl Cagents {
         if let Some(factory) = self.browser_factory.clone() {
             match spawn_browser(
                 &session,
+                None,
                 true,
                 effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                 Some(factory),
+                None,
             ) {
                 Ok(runtime) => {
                     self.cards
@@ -9031,6 +9046,8 @@ impl Cagents {
             },
         );
         durable.focused = Some(card_id);
+        // The person opened it here, so it is the person's for good.
+        self.remember_persons_browser(browser_id);
         self.register_channel_card(card_id);
         self.register_presence(
             card_id,
@@ -10433,6 +10450,10 @@ impl Cagents {
         {
             return CaptionSource::Directory(Cow::Borrowed(directory));
         }
+        #[cfg(feature = "integrated-browser")]
+        if let Some(session) = self.browser_stand_in(card.id) {
+            return CaptionSource::Location(Cow::Borrowed(&session.current_url));
+        }
         match &card.kind {
             CardKind::Terminal(session) if self.relaunched_terminals.contains(&session.id) => {
                 CaptionSource::Relaunched(Cow::Borrowed(&session.launch.working_directory))
@@ -10548,8 +10569,12 @@ impl Cagents {
         if card.kind == CardKind::Work && self.work_ui.shows_worktrees() {
             return "Worktrees";
         }
-        if matches!(card.kind, CardKind::Browser(_)) {
-            return browser_host::TITLE;
+        if let CardKind::Browser(session) = &card.kind {
+            // An agent's page is named for its agent, as a delegated
+            // agent's pane is.
+            return self
+                .browser_agent_title(session.id)
+                .unwrap_or(browser_host::TITLE);
         }
         if matches!(card.kind, CardKind::Chat(_))
             && let Some(title) = chat_title()
@@ -10976,13 +11001,25 @@ impl Cagents {
                 let Some(factory) = self.browser_factory.clone() else {
                     return cosmic::task::message(Message::InitializeBrowserFactory);
                 };
+                let profile = match self.browser_launch(card) {
+                    browser_agents::Launch::Open(profile) => profile,
+                    browser_agents::Launch::Wait => return self.browser_wait_deadline(),
+                    browser_agents::Launch::Unsupported => {
+                        self.fail_runtime(card, crate::browser::AGENT_ENGINE_NEEDED.into());
+                        return Task::none();
+                    }
+                };
+                let (session, draft) = self.browser_start(card, &session, profile.as_ref());
                 match spawn_browser(
                     &session,
+                    profile,
                     exposure == Exposure::Visible,
                     effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                     Some(factory),
+                    draft.as_ref(),
                 ) {
                     Ok(runtime) => {
+                        self.browser_started(card);
                         self.cards
                             .insert(card, CardRuntime::Browser(Box::new(runtime)));
                     }
@@ -12400,16 +12437,33 @@ impl Cagents {
                             tasks.push(cosmic::task::message(Message::InitializeBrowserFactory));
                             continue;
                         };
+                        let profile = match self.browser_launch(card) {
+                            browser_agents::Launch::Open(profile) => profile,
+                            // Resumed once the window knows whose it is.
+                            browser_agents::Launch::Wait => {
+                                tasks.push(self.browser_wait_deadline());
+                                continue;
+                            }
+                            browser_agents::Launch::Unsupported => {
+                                self.fail_runtime(card, crate::browser::AGENT_ENGINE_NEEDED.into());
+                                tasks.push(cosmic::task::message(Message::LifecycleSweep));
+                                continue;
+                            }
+                        };
+                        let (session, draft) = self.browser_start(card, &session, profile.as_ref());
                         match spawn_browser(
                             &session,
+                            profile,
                             visible.contains(&card),
                             effective_surface_scale(
                                 self.window_scale_factor,
                                 self.settings.ui_scale,
                             ),
                             Some(factory),
+                            draft.as_ref(),
                         ) {
                             Ok(runtime) => {
+                                self.browser_started(card);
                                 self.cards
                                     .insert(card, CardRuntime::Browser(Box::new(runtime)));
                                 deferred_browser_started = true;
@@ -12810,8 +12864,11 @@ impl Cagents {
 
     #[cfg(feature = "integrated-browser")]
     fn handle_browser_event(&mut self, id: CardId, event: BrowserEvent) -> Task<Message> {
+        // Logins go to the person's profile, so only the person's page
+        // offers them; an agent's page appearing doesn't interrupt with it.
         if !self.browser_import.offered
             && !self.modal_is_open()
+            && self.card_browser_agent(id).is_none()
             && matches!(
                 event,
                 BrowserEvent::LifecycleChanged(crate::browser::BrowserLifecycle::Visible)
@@ -12827,23 +12884,21 @@ impl Cagents {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.address.report_location(&url);
                 }
-                if let Some(card) = self.card_state_mut(id)
-                    && let CardKind::Browser(session) = &mut card.kind
-                {
+                if let Some(session) = self.browser_session_mut(id) {
                     session.current_url = url;
                     durable_changed = true;
                 }
             }
             BrowserEvent::HistoryChanged { entries, current } => {
-                if let Some(card) = self.card_state_mut(id)
-                    && let CardKind::Browser(session) = &mut card.kind
-                {
+                if let Some(session) = self.browser_session_mut(id) {
                     session.history = entries;
                     session.history_index = current;
                     durable_changed = true;
                 }
             }
-            BrowserEvent::TitleChanged(Some(title)) => {
+            // A pane standing in shows the person's page under a saved
+            // card that may be an agent's, so its title isn't saved.
+            BrowserEvent::TitleChanged(Some(title)) if self.browser_stand_in(id).is_none() => {
                 durable_changed |= self.apply_reported_title(id, title);
             }
             BrowserEvent::InputMethod(ime) => {
@@ -12876,12 +12931,16 @@ impl Cagents {
                     chat_ui::invalidate_copy_intent();
                     tasks.push(iced::clipboard::write(String::new()).map(cosmic::Action::App));
                 }
-                DelegateRequest::NewWindow { url: Some(url) } => {
-                    tasks.push(cosmic::task::message(Message::OpenBrowser(url)));
-                }
-                DelegateRequest::NewWindow { url: None } => {
-                    let url = Url::parse("about:blank").expect("about:blank is a valid URL");
-                    tasks.push(cosmic::task::message(Message::OpenBrowser(url)));
+                DelegateRequest::NewWindow { url } => {
+                    let url = url.unwrap_or_else(|| {
+                        Url::parse("about:blank").expect("about:blank is a valid URL")
+                    });
+                    // An agent's popup opens as another of its pages, in its
+                    // profile, unless the daemon refuses it.
+                    tasks.push(
+                        self.browser_agent_popup(id, url.clone())
+                            .unwrap_or_else(|| cosmic::task::message(Message::OpenBrowser(url))),
+                    );
                 }
                 DelegateRequest::FilePicker {
                     id: request,
@@ -12969,6 +13028,9 @@ impl Cagents {
             BrowserEvent::Unrenderable(document) => {
                 tasks.push(self.browser_document_found(id, document));
             }
+            BrowserEvent::Refused { scheme, popup } => {
+                tasks.push(self.browser_navigation_refused(id, &scheme, popup));
+            }
             BrowserEvent::Ready { .. } => {
                 if self.finish_initial_hydration(id, Ok(())) {
                     let delay = Duration::from_millis(self.settings.hibernation_delay_ms);
@@ -12981,7 +13043,7 @@ impl Cagents {
                     browser.load_state = (!state.eq_ignore_ascii_case("complete")).then_some(state);
                 }
             }
-            BrowserEvent::FocusChanged(_) | BrowserEvent::TitleChanged(None) => {}
+            BrowserEvent::FocusChanged(_) | BrowserEvent::TitleChanged(_) => {}
         }
         if durable_changed {
             self.persist();
@@ -13041,6 +13103,9 @@ impl Cagents {
             _ => None,
         };
         let browser_session = card.and_then(|card| match &card.kind {
+            #[cfg(feature = "integrated-browser")]
+            CardKind::Browser(session) => Some(self.browser_stand_in(id).unwrap_or(session)),
+            #[cfg(not(feature = "integrated-browser"))]
             CardKind::Browser(session) => Some(session),
             _ => None,
         });
@@ -13091,6 +13156,8 @@ impl Cagents {
                     .on_input(move |value| Message::BrowserAddressChanged { card: id, value })
                     .on_submit(move |_| Message::BrowserNavigate(id));
             }
+            let agent_indicator = self.browser_agent_indicator(id, session.id);
+            let agent_page = agent_indicator.is_some();
             let toolbar = widget::container(
                 widget::row::with_children(
                     vec![
@@ -13148,10 +13215,28 @@ impl Cagents {
                             },
                         ),
                         address_input.into(),
-                        crate::ui_controls::button::secondary("Open in system browser")
-                            .id(card_control_id(id, "browser.system"))
-                            .on_press(Message::OpenBrowserInSystem(id))
-                            .into(),
+                    ]
+                    .into_iter()
+                    .chain(agent_indicator)
+                    .chain([{
+                        let system =
+                            crate::ui_controls::button::secondary("Open in system browser")
+                                .id(card_control_id(id, "browser.system"))
+                                .on_press(Message::OpenBrowserInSystem(id));
+                        // The agent's page leaves its own profile for the
+                        // person's browser, where the person's sign-ins are.
+                        if agent_page {
+                            crate::interaction::tooltip_above(
+                                system,
+                                "Opens this page in your own browser, with your sign-ins",
+                            )
+                        } else {
+                            system.into()
+                        }
+                    }])
+                    // Logins go to the person's profile, which an agent's
+                    // page doesn't use.
+                    .chain((!agent_page).then(|| {
                         crate::interaction::tooltip_above(
                             widget::button::icon(Icon::Import)
                                 .id(card_control_id(id, "browser.import-logins"))
@@ -13160,9 +13245,8 @@ impl Cagents {
                                 .height(ICON_CONTROL_SIZE)
                                 .on_press(Message::BrowserImport(browser_import_ui::Action::Open)),
                             "Import browser logins",
-                        ),
-                    ]
-                    .into_iter()
+                        )
+                    }))
                     .chain(toolbar_toggle())
                     .collect::<Vec<_>>(),
                 )
@@ -13182,6 +13266,7 @@ impl Cagents {
             };
             let mut rows: Vec<Element<'a, Message>> =
                 vec![toolbar.into(), crate::design::horizontal_rule()];
+            rows.extend(self.browser_agent_notice(session.id));
             if browser_runtime.is_some_and(|browser| browser.address_error) {
                 rows.push(
                     crate::design::caption("Invalid URL — edit the address and try again.").into(),
@@ -13228,7 +13313,8 @@ impl Cagents {
         let card_focused =
             focused && self.refresh_ui.focused && !self.pane_content_inputs_blocked(id);
         #[cfg(not(feature = "integrated-browser"))]
-        let browser_toolbar: Option<Element<'a, Message>> = browser_session.map(|_| {
+        let browser_toolbar: Option<Element<'a, Message>> = browser_session.map(|session| {
+            let agent_indicator = self.browser_agent_indicator(id, session.id);
             let address = chrome
                 .map(|chrome| chrome.caption.as_str())
                 .unwrap_or(SanitizedLocation::INVALID);
@@ -13241,16 +13327,17 @@ impl Cagents {
                 .width(Length::Fill);
             let toolbar = widget::container(
                 widget::row::with_children(
-                    vec![
-                        address.into(),
-                        crate::ui_controls::button::primary("Open in system browser")
-                            .id(card_control_id(id, "browser.system"))
-                            .on_press(Message::OpenBrowserInSystem(id))
-                            .into(),
-                    ]
-                    .into_iter()
-                    .chain(toolbar_toggle())
-                    .collect::<Vec<_>>(),
+                    vec![address.into()]
+                        .into_iter()
+                        .chain(agent_indicator)
+                        .chain([
+                            crate::ui_controls::button::primary("Open in system browser")
+                                .id(card_control_id(id, "browser.system"))
+                                .on_press(Message::OpenBrowserInSystem(id))
+                                .into(),
+                        ])
+                        .chain(toolbar_toggle())
+                        .collect::<Vec<_>>(),
                 )
                 .align_y(Alignment::Center)
                 .spacing(space::XS)
@@ -13438,6 +13525,7 @@ impl Cagents {
                 .model_focused(card_focused && !browser.address_focused)
                 .shortcuts_focused(card_focused)
                 .on_focus(Message::PaneWidgetFocused(id))
+                .on_direct_input(self.browser_take_over_on_input(id))
                 .scale_factor(effective_surface_scale(
                     self.window_scale_factor,
                     self.settings.ui_scale,
@@ -13503,6 +13591,16 @@ impl Cagents {
                 .map(Message::WorkUi),
             Some(CardRuntime::Completed) => {
                 self.ended_terminal_placeholder(id, self.ended_terminal(id))
+            }
+            #[cfg(feature = "integrated-browser")]
+            Some(CardRuntime::Loading | CardRuntime::Failed(_)) | None
+                if self.browser_agent_unsupported(id) =>
+            {
+                self.browser_agent_placeholder()
+            }
+            #[cfg(feature = "integrated-browser")]
+            Some(CardRuntime::Loading) if self.browser_waits_for_daemon(id) => {
+                self.browser_daemon_wait_placeholder(id)
             }
             // A fenced pane never attaches, so it must not look like it is
             // still starting, nor offer a retry that would use its stale
@@ -17379,6 +17477,8 @@ impl Application for Cagents {
             settings_warnings,
         } = startup.bootstrap;
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
+        let browser_agents =
+            browser_agents::State::beside(session.as_ref().map(|session| session.database_path()));
         let retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
         let scope_project = durable.active_worktree.as_ref().and_then(|scope| {
             worktrees
@@ -17518,6 +17618,7 @@ impl Application for Cagents {
             terminal_crash_notices: HashMap::new(),
             shared_views,
             workspace_model: Default::default(),
+            browser_agents,
             workspace_model_opens: HashSet::new(),
             workspace_model_rx,
             workspace_model_tx,
@@ -18002,8 +18103,12 @@ impl Application for Cagents {
                     browser
                         .handle
                         .subscription()
-                        .with(card)
-                        .map(|(card, event)| Message::BrowserEvent { card, event }),
+                        .with((card, browser.profile.clone()))
+                        .map(|((card, profile), event)| Message::BrowserEvent {
+                            card,
+                            profile,
+                            event,
+                        }),
                 );
             }
         }
@@ -20569,28 +20674,38 @@ impl Cagents {
             ),
             #[cfg(feature = "integrated-browser")]
             Message::BrowserBack(card) => {
-                browser_command(&self.cards, card, |handle| handle.back(), &mut self.status)
+                let task =
+                    browser_command(&self.cards, card, |handle| handle.back(), &mut self.status);
+                self.browser_toolbar_action(card, task)
             }
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserForward(card) => browser_command(
-                &self.cards,
-                card,
-                |handle| handle.forward(),
-                &mut self.status,
-            ),
+            Message::BrowserForward(card) => {
+                let task = browser_command(
+                    &self.cards,
+                    card,
+                    |handle| handle.forward(),
+                    &mut self.status,
+                );
+                self.browser_toolbar_action(card, task)
+            }
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserReload(card) => browser_command(
-                &self.cards,
-                card,
-                |handle| handle.reload(),
-                &mut self.status,
-            ),
+            Message::BrowserReload(card) => {
+                let task = browser_command(
+                    &self.cards,
+                    card,
+                    |handle| handle.reload(),
+                    &mut self.status,
+                );
+                self.browser_toolbar_action(card, task)
+            }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserStop(card) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
                     browser.load_state = None;
                 }
-                browser_command(&self.cards, card, |handle| handle.stop(), &mut self.status)
+                let task =
+                    browser_command(&self.cards, card, |handle| handle.stop(), &mut self.status);
+                self.browser_toolbar_action(card, task)
             }
             #[cfg(feature = "integrated-browser")]
             Message::FocusBrowserAddress(card) => {
@@ -20656,6 +20771,7 @@ impl Cagents {
                             |handle| handle.navigate(url),
                             &mut self.status,
                         );
+                        let navigate = self.browser_toolbar_action(card, navigate);
                         // The page takes the keyboard once its address is
                         // opened, as in other browsers, so Space or Page
                         // Down scrolls it rather than editing the address.
@@ -20676,9 +20792,19 @@ impl Cagents {
                 }
             }
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserEvent { card, event } => self.handle_browser_event(card, event),
+            Message::BrowserEvent {
+                card,
+                profile,
+                event,
+            } => {
+                if self.browser_event_is_stale(card, profile.as_ref(), &event) {
+                    return Task::none();
+                }
+                self.handle_browser_event(card, event)
+            }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserImport(action) => self.update_browser_import(action),
+            Message::BrowserAgent(action) => self.update_browser_agent(action),
             #[cfg(feature = "integrated-browser")]
             Message::ClipboardRead {
                 card,
@@ -21753,9 +21879,11 @@ fn pull_request_dialog_focus_id() -> widget::Id {
 #[cfg(feature = "integrated-browser")]
 fn spawn_browser(
     session: &BrowserSession,
+    profile: Option<crate::browser::Profile>,
     visible: bool,
     scale_factor: f32,
     fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
+    draft: Option<&Url>,
 ) -> Result<BrowserRuntime, String> {
     let restore = BrowserRestoreState {
         url: session.current_url.clone(),
@@ -21766,8 +21894,9 @@ fn spawn_browser(
         scale_factor: scale_factor.max(0.01),
         viewport: PhysicalViewport::new(1280, 800),
     };
-    BrowserHandle::spawn(restore, visible, fallback)
+    BrowserHandle::spawn(restore, profile.clone(), visible, fallback)
         .map(|handle| BrowserRuntime {
+            profile,
             progress_phase: 0.0,
             address_focused: false,
             address_error: false,
@@ -21779,7 +21908,10 @@ fn spawn_browser(
             } else {
                 BrowserLifecycle::Hibernated
             },
-            address: BrowserAddress::location(&session.current_url),
+            address: draft.map_or_else(
+                || BrowserAddress::location(&session.current_url),
+                |draft| BrowserAddress::user_input(draft.to_string()),
+            ),
             load_state: None,
             document: None,
         })

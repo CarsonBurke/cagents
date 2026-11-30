@@ -2,7 +2,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use cagents_browser::protocol::{self as wire, Event, PaneId, Request};
+use cagents_browser::{
+    agent,
+    protocol::{self as wire, Event, PaneId, Request},
+};
 use cef::*;
 
 use crate::{host, render};
@@ -65,6 +68,8 @@ struct HostTask {
     quit: bool,
     /// Releases a pane's keys held for a paste, at the hold's generation.
     release: Option<(PaneId, u64)>,
+    /// Lets an agent profile's context go, at the release's generation.
+    forget: Option<(agent::Profile, u64)>,
 }
 
 wrap_task! {
@@ -78,6 +83,8 @@ wrap_task! {
                 quit_message_loop();
             } else if let Some((pane, generation)) = self.task.release {
                 host::release_held(pane, Some(generation));
+            } else if let Some((profile, generation)) = &self.task.forget {
+                host::forget_profile(profile, *generation);
             } else {
                 host::handle(self.task.request.clone());
             }
@@ -91,6 +98,7 @@ pub fn task(request: Option<Request>) -> Task {
         request,
         quit: false,
         release: None,
+        forget: None,
     })
 }
 
@@ -100,6 +108,18 @@ pub fn release_task(pane: PaneId, generation: u64) -> Task {
         request: None,
         quit: false,
         release: Some((pane, generation)),
+        forget: None,
+    })
+}
+
+/// Lets agent profile `profile`'s context go, unless a pane opened in it
+/// since the release at `generation`.
+pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: None,
+        forget: Some((profile, generation)),
     })
 }
 
@@ -109,12 +129,13 @@ pub fn quit_task() -> Task {
         request: None,
         quit: true,
         release: None,
+        forget: None,
     })
 }
 
-/// Which pane a handler serves.
+/// Which pane a handler serves, and whether it runs in an agent's profile.
 #[derive(Clone, Copy)]
-struct Pane(PaneId);
+struct Pane(PaneId, bool);
 
 fn text(value: Option<&CefString>) -> Option<String> {
     value.map(ToString::to_string)
@@ -249,12 +270,12 @@ wrap_life_span_handler! {
         fn on_before_popup(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             _popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
-            _user_gesture: ::std::os::raw::c_int,
+            user_gesture: ::std::os::raw::c_int,
             _popup_features: Option<&PopupFeatures>,
             _window_info: Option<&mut WindowInfo>,
             _client: Option<&mut Option<Client>>,
@@ -263,7 +284,22 @@ wrap_life_span_handler! {
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             let url = text(target_url).filter(|url| !url.is_empty());
-            host::send(Event::Popup { pane: self.pane.0, url }, Vec::new());
+            // An agent's page opens no window it couldn't navigate to. A
+            // popup opens a whole page, of the opener's origin if a blob.
+            let opener = frame.map(|frame| CefString::from(&frame.url()).to_string());
+            let refused = self.pane.1
+                && !url
+                    .as_deref()
+                    .is_none_or(|url| agent::navigation_allowed(url, true, opener.as_deref()));
+            if refused {
+                eprintln!("cagents-browser: refused a popup from an agent's page");
+                if user_gesture != 0 {
+                    let scheme = wire::scheme(url.as_deref().unwrap_or_default());
+                    host::send(Event::Refused { pane: self.pane.0, scheme, popup: true }, Vec::new());
+                }
+            } else {
+                host::send(Event::Popup { pane: self.pane.0, url }, Vec::new());
+            }
             // The UI decides where a new window opens.
             1
         }
@@ -341,6 +377,39 @@ wrap_request_handler! {
     }
 
     impl RequestHandler {
+        // Every navigation of every frame passes here before it starts: the
+        // address bar's, a link's, a script's, and each redirect. An
+        // agent's page goes nowhere but the web. The person hears of a
+        // refusal only when a press or key of theirs led to it; the host
+        // says so for the address bar's, which CEF counts as no gesture. A
+        // page's own attempts, and redirects, are refused unannounced, so
+        // a page can't repeat them at the person.
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut cef::Request>,
+            user_gesture: ::std::os::raw::c_int,
+            is_redirect: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            if !self.pane.1 {
+                return 0;
+            }
+            let main = frame.as_ref().is_none_or(|frame| frame.is_main() == 1);
+            let current = frame.map(|frame| CefString::from(&frame.url()).to_string());
+            let url = request.map(|request| CefString::from(&request.url()).to_string()).unwrap_or_default();
+            if agent::navigation_allowed(&url, main, current.as_deref()) {
+                return 0;
+            }
+            if user_gesture != 0 && is_redirect == 0 {
+                host::send(
+                    Event::Refused { pane: self.pane.0, scheme: wire::scheme(&url), popup: false },
+                    Vec::new(),
+                );
+            }
+            1
+        }
+
         fn on_render_process_terminated(
             &self,
             _browser: Option<&mut Browser>,
@@ -489,8 +558,10 @@ wrap_client! {
     }
 }
 
-pub fn client(pane: PaneId) -> Client {
-    let pane = Pane(pane);
+/// The client for a pane; `agent` when it runs in an agent's profile, whose
+/// navigation is limited to the web.
+pub fn client(pane: PaneId, agent: bool) -> Client {
+    let pane = Pane(pane, agent);
     ClientBuilder::new(
         pane,
         RenderBuilder::new(pane),

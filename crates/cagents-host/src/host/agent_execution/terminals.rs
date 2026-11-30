@@ -3,7 +3,10 @@
 //! session, the terminals it started and the sessions of the agents it
 //! delegated to. Launching or sending input to a terminal grants access to
 //! execution outside the caller's provider controls, so it requires Full.
-//! Hosted peers must authenticate before doing anything that needs a caller.
+//! Opening or closing a browser pane requires Full too, and a lineage acts
+//! only on the browser panes it or an agent it delegated to opened: see
+//! [`crate::browser_agent`]. Hosted peers must authenticate before doing
+//! anything that needs a caller.
 use super::registry;
 use crate::{
     agent_execution::{Authority, Lineage, Origin},
@@ -24,6 +27,9 @@ enum Access<'a> {
     /// Moves a pane to another channel. The handler authorizes the pane it
     /// reads, at the view revision it moves it at, with [`authorize_move`].
     Place,
+    /// About agent browser panes. The handler authorizes the pane it reads
+    /// against the lineages the caller controls.
+    Browser(&'a crate::browser_agent::Request),
     AccountReset,
     /// The service handler authenticates this request's own credential.
     Scoped(&'a Authority),
@@ -99,6 +105,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         }
         R::Spawn { session, .. } => Access::Spawn(session),
         R::MovePane { .. } => Access::Place,
+        R::Browser(request) => Access::Browser(request),
         R::DeviceOperation {
             operation: crate::device_service::Operation::AccountReset { .. },
         } => Access::AccountReset,
@@ -280,6 +287,23 @@ pub(in crate::host) fn admit(
             })
         }
         Access::Place | Access::AccountReset => Ok(()),
+        Access::Browser(request) => {
+            use crate::browser_agent::Request;
+            match request {
+                Request::List => Ok(()),
+                Request::Open { .. } | Request::Close { .. } => {
+                    require_full_terminal_access(host, client_id, || {
+                        "This agent can't open or close browser panes because its approvals are limited: a browser reaches the network and this computer's files from outside its sandbox. Ask the person to open the page".into()
+                    })
+                }
+                Request::Popup { .. } => Err(denied(
+                    "Only the person's window opens a page's popup as a browser pane",
+                )),
+                Request::SetControl { .. } => Err(denied(
+                    "Only the person takes over a browser pane or returns it, from the app",
+                )),
+            }
+        }
         Access::Control(terminal) | Access::Input(terminal) => {
             let control = controls(host, lineage, terminal).map_err(internal)?;
             let Some(control) = control else {
@@ -402,8 +426,24 @@ pub(in crate::host) fn mover(
     host: &SharedHost,
     client_id: ClientId,
 ) -> Result<Mover, ProtocolError> {
+    match agent_session(host, client_id)? {
+        None => Ok(Mover::Person),
+        Some((lineage, Some(session))) => Ok(Mover::Agent { lineage, session }),
+        Some((_, None)) => Err(denied(
+            "Only a live agent session can move its pane; ask the person to move it",
+        )),
+    }
+}
+
+/// The lineage an agent connection acts for and the live session its
+/// authority was issued to, if it still runs; `None` for a person's
+/// connection.
+pub(in crate::host) fn agent_session(
+    host: &SharedHost,
+    client_id: ClientId,
+) -> Result<Option<(Lineage, Option<TerminalId>)>, ProtocolError> {
     let Some(lineage) = acting_for(host, client_id) else {
-        return Ok(Mover::Person);
+        return Ok(None);
     };
     let authority = host
         .lock()
@@ -412,18 +452,28 @@ pub(in crate::host) fn mover(
         .get(&client_id)
         .cloned()
         .ok_or_else(|| denied("This connection's agent authority is no longer recorded"))?;
-    match super::caller(host, &authority).map_err(denied)? {
-        (_, Some(session)) => Ok(Mover::Agent { lineage, session }),
-        (_, None) => Err(denied(
-            "Only a live agent session can move its pane; ask the person to move it",
-        )),
-    }
+    let (_, session) = super::caller(host, &authority).map_err(denied)?;
+    Ok(Some((lineage, session)))
+}
+
+/// Whether `lineage` controls the browser panes of `owner`, as it would
+/// control a terminal of that lineage: its own, those of the terminals it
+/// started and those of the agents it delegated to directly. It does not
+/// control those of the sessions they started in turn, nor its parent's.
+pub(in crate::host) fn controls_lineage(
+    registry: &super::super::model::Registry,
+    lineage: Lineage,
+    owner: Lineage,
+) -> Result<bool, String> {
+    Ok(lineage_control(registry, lineage, owner, None)?.is_some())
 }
 
 /// Refuses moving `pane` for an agent that does not control its session: its
 /// own session, a terminal it started, or the session or console of an
-/// agent it delegated to, as for terminal control. A pane that shows no
-/// session, such as a browser or editor, is never an agent's to move.
+/// agent it delegated to, as for terminal control. A browser pane is the
+/// agent's to move while it controls it, as `cagents browser close` would
+/// close it. Any other pane that shows no session, such as an editor, is
+/// never an agent's to move.
 pub(in crate::host) fn authorize_move(
     host: &SharedHost,
     mover: &Mover,
@@ -437,11 +487,39 @@ pub(in crate::host) fn authorize_move(
         crate::model::CardKind::Terminal(session) => Some(session.id),
         _ => None,
     };
-    let controlled = match session {
-        Some(terminal) => controls(host, *lineage, terminal)
+    let controlled = match (session, &pane.kind) {
+        (Some(terminal), _) => controls(host, *lineage, terminal)
             .map_err(internal)?
             .is_some(),
-        None => false,
+        (None, crate::model::CardKind::Browser(browser)) => {
+            let registry = registry(host).map_err(internal)?;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            match registry.browser_owner(browser.id).map_err(internal)? {
+                Some(owner)
+                    if owner.pane == pane.id
+                        && controls_lineage(&registry, *lineage, owner.agent.lineage)
+                            .map_err(internal)? =>
+                {
+                    match owner.agent.control {
+                        crate::browser_agent::BrowserControl::Agent => true,
+                        crate::browser_agent::BrowserControl::Person => {
+                            return Err(denied(format!(
+                                "The person took over browser pane {}; leave it to them until they return it",
+                                browser.id
+                            )));
+                        }
+                        crate::browser_agent::BrowserControl::Ended => {
+                            return Err(denied(format!(
+                                "Browser pane {} is the person's now that the session that opened it closed",
+                                browser.id
+                            )));
+                        }
+                    }
+                }
+                _ => false,
+            }
+        }
+        (None, _) => false,
     };
     if controlled {
         return Ok(());
@@ -553,6 +631,18 @@ fn controls(
     let target = registry
         .session_lineage(terminal)?
         .unwrap_or(Lineage(terminal));
+    lineage_control(&registry, lineage, target, Some(terminal))
+}
+
+/// Whether `lineage` controls the sessions of `target`, and why, as for
+/// [`controls`]; `terminal`, when given, is the session asked about, which
+/// matches a delegated agent's session or console by ID too.
+fn lineage_control(
+    registry: &super::super::model::Registry,
+    lineage: Lineage,
+    target: Lineage,
+    terminal: Option<TerminalId>,
+) -> Result<Option<Control>, String> {
     if target == lineage || registry.terminal_owner(target)? == Some(lineage) {
         return Ok(Some(Control::Own));
     }
@@ -564,7 +654,7 @@ fn controls(
             .into_iter()
             .chain(agent.console.as_ref().map(|console| (console.id, true)));
         for (session, console) in sessions.collect::<Vec<_>>() {
-            if session == terminal
+            if Some(session) == terminal
                 || registry
                     .session_lineage(session)?
                     .unwrap_or(Lineage(session))

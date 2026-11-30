@@ -9,6 +9,7 @@
 
 mod client;
 mod host;
+mod profiles;
 mod render;
 mod vk;
 

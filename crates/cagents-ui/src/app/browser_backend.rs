@@ -739,7 +739,7 @@ mod action_tests {
             let spawned = spawns.spawns();
             assert_eq!(spawned.len(), 1);
             assert_eq!(spawned[0].0.url, url);
-            assert!(spawned[0].1);
+            assert!(spawned[0].2);
             drop(app.update(Message::LifecycleSweep));
             assert_eq!(
                 spawns.spawns().len(),
@@ -747,6 +747,268 @@ mod action_tests {
                 "a later sweep must reuse the browser"
             );
             drop(app);
+        }
+
+        /// A browser card focused in a window whose factory is ready, and
+        /// what its lifecycle started.
+        async fn hydrate(app: &mut Cagents, card: CardId, parent: window::Id) {
+            app.workspace = Cagents::rebuild_workspace(&app.durable);
+            let viewport = app.workspace.resize_viewport(1_200.0);
+            drop(app.apply_viewport(viewport, false, DurableChange::None));
+            let task = app.initialize_runtimes();
+            sweep(app, task).await;
+            let generation = app.browser_backend.begin(parent, Instant::now()).unwrap();
+            drop(app.update(Message::BrowserFactoryReady {
+                generation,
+                result: Ok(BrowserFactoryBinding {
+                    factory: RawWaylandSubsurfaceFactory::prepared_registry_fixture(),
+                    parent_lifetime: Arc::new(ParentWindowLifetime::new(parent)),
+                }),
+            }));
+            let operation = pend(app, Instant::now());
+            drop(app.update(Message::BrowserFactoryProbed {
+                generation,
+                operation,
+                result: CapabilityProbe::Available,
+            }));
+            let task = app.update(Message::FocusCard(card));
+            sweep(app, task).await;
+        }
+
+        async fn sweep(app: &mut Cagents, task: Task<Message>) {
+            for message in settle(app, task).await {
+                if matches!(message, Message::LifecycleSweep) {
+                    let task = app.update(message);
+                    Box::pin(sweep(app, task)).await;
+                }
+            }
+        }
+
+        fn agent_page(app: &mut Cagents, card: CardId) -> crate::browser_agent::BrowserAgent {
+            let CardKind::Browser(session) = &app.card_state(card).unwrap().kind else {
+                unreachable!()
+            };
+            crate::browser_agent::BrowserAgent {
+                browser: session.id,
+                lineage: crate::agent_execution::Lineage(crate::model::TerminalId::new()),
+                name: "Ada".into(),
+                control: crate::browser_agent::BrowserControl::Agent,
+            }
+        }
+
+        /// Shows `card` in a channel view read at sequence `read`, as a
+        /// receipt or a scoped read would ahead of the observer's edges.
+        fn show_in_view(app: &mut Cagents, card: CardId, read: u64) {
+            use crate::workspace_model::views::{Pane, Scope, View};
+            let scope = Scope::Channel(crate::model::ChannelId::new());
+            let pane = Pane::from_card(app.card_state(card).unwrap(), None).unwrap();
+            app.workspace_model.views.push(View {
+                scope: scope.clone(),
+                revision: 1,
+                panes: vec![pane],
+                retired: Vec::new(),
+                chat_pane_successions: Vec::new(),
+            });
+            app.shared_views.view_sequences.insert(scope, read);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn an_agents_page_waits_to_learn_whose_it_is_then_opens_in_its_profile() {
+            crate::browser::assume_profiles_separate(Some(true));
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            show_in_view(&mut app, card, 7);
+            hydrate(&mut app, card, parent).await;
+            assert!(
+                spawns.spawns().is_empty(),
+                "it must not open in the person's profile"
+            );
+            assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
+
+            // The edge that inserted it arrives, listing its agent.
+            let agent = agent_page(&mut app, card);
+            app.workspace_model.browser_agents.push(agent.clone());
+            app.browser_agents.known_through(7);
+            let (task, _) = app.settle_browser_agents();
+            sweep(&mut app, task).await;
+            let spawned = spawns.spawns();
+            assert_eq!(spawned.len(), 1);
+            assert_eq!(spawned[0].1, browser_agents::profile(agent.lineage));
+            assert!(matches!(
+                app.cards.get(&card),
+                Some(CardRuntime::Browser(browser)) if browser.profile.is_some()
+            ));
+            crate::browser::assume_profiles_separate(None);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn a_page_the_edges_show_is_the_persons_opens_in_the_persons_profile() {
+            crate::browser::assume_profiles_separate(Some(true));
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            show_in_view(&mut app, card, 7);
+            hydrate(&mut app, card, parent).await;
+            assert!(spawns.spawns().is_empty());
+            app.browser_agents.known_through(7);
+            let (task, _) = app.settle_browser_agents();
+            sweep(&mut app, task).await;
+            let spawned = spawns.spawns();
+            assert_eq!(spawned.len(), 1);
+            assert_eq!(spawned[0].1, None);
+            crate::browser::assume_profiles_separate(None);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn an_agents_page_found_in_the_persons_profile_reopens_in_its_own() {
+            crate::browser::assume_profiles_separate(Some(true));
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            hydrate(&mut app, card, parent).await;
+            assert_eq!(spawns.spawns().len(), 1);
+            assert_eq!(spawns.spawns()[0].1, None);
+
+            let agent = agent_page(&mut app, card);
+            app.workspace_model.browser_agents.push(agent.clone());
+            let (task, _) = app.settle_browser_agents();
+            sweep(&mut app, task).await;
+            let spawned = spawns.spawns();
+            assert_eq!(spawned.len(), 2, "the page must open again");
+            assert_eq!(spawned[1].1, browser_agents::profile(agent.lineage));
+            assert!(matches!(
+                app.cards.get(&card),
+                Some(CardRuntime::Browser(browser)) if browser.profile.is_some()
+            ));
+            crate::browser::assume_profiles_separate(None);
+        }
+
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn without_the_daemon_an_unknown_page_waits_and_says_so() {
+            crate::browser::assume_profiles_separate(Some(true));
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            app.browser_agents.forget_registry();
+            // A daemon without its model store gives no model either.
+            app.shared_views.registry_unavailable = true;
+            hydrate(&mut app, card, parent).await;
+            assert!(spawns.spawns().is_empty(), "nothing says whose it is");
+            assert!(matches!(app.cards.get(&card), Some(CardRuntime::Loading)));
+            let CardKind::Browser(session) = &app.card_state(card).unwrap().kind else {
+                unreachable!()
+            };
+            let (browser, address) = (session.id, session.current_url.clone());
+            assert!(
+                !app.browser_agents.records_persons(browser),
+                "a page whose owner is unknown is never recorded as the person's"
+            );
+            // It says why once it has waited long enough itself.
+            assert!(!app.browser_waits_for_daemon(card));
+            app.browser_agents
+                .backdate_wait(card, browser_agents::OWNERS_OVERDUE);
+            assert!(app.browser_waits_for_daemon(card));
+
+            // The person opens it blank: it loads nothing of the page's in
+            // the person's profile, and offers the address to go to.
+            let task = app.update(Message::BrowserAgent(browser_agents::Action::OpenBlank {
+                card,
+            }));
+            sweep(&mut app, task).await;
+            let spawned = spawns.spawns();
+            assert_eq!(spawned.len(), 1);
+            assert_eq!(spawned[0].1, None);
+            assert_eq!(spawned[0].0.url.as_str(), "about:blank");
+            assert_eq!(spawned[0].0.history.len(), 1);
+            assert!(matches!(
+                app.cards.get(&card),
+                Some(CardRuntime::Browser(runtime))
+                    if runtime.address.as_str() == address.as_str()
+            ));
+            assert!(!app.browser_waits_for_daemon(card));
+            assert!(!app.browser_agents.records_persons(browser));
+            // Where the person goes from it is this run's only: the saved
+            // pane is still the page whose owner is unknown.
+            let elsewhere = Url::parse("https://person.example/inbox").unwrap();
+            drop(app.handle_browser_event(card, BrowserEvent::UrlChanged(elsewhere.clone())));
+            drop(app.handle_browser_event(
+                card,
+                BrowserEvent::HistoryChanged {
+                    entries: vec![Url::parse("about:blank").unwrap(), elsewhere.clone()],
+                    current: 1,
+                },
+            ));
+            let CardKind::Browser(saved) = &app.card_state(card).unwrap().kind else {
+                unreachable!()
+            };
+            assert_eq!(saved.current_url, address);
+            assert_eq!(saved.history, vec![address.clone()]);
+
+            // The daemon comes back and lists it as an agent's: it reopens
+            // in the agent's profile, at the agent's page.
+            let agent = agent_page(&mut app, card);
+            app.workspace_model.browser_agents.push(agent.clone());
+            let (task, _) = app.settle_browser_agents();
+            sweep(&mut app, task).await;
+            let spawned = spawns.spawns();
+            assert_eq!(spawned.len(), 2);
+            assert_eq!(spawned[1].1, browser_agents::profile(agent.lineage));
+            assert_eq!(spawned[1].0.url, address);
+            crate::browser::assume_profiles_separate(None);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn without_the_daemon_a_page_known_to_be_an_agents_opens_in_its_profile() {
+            crate::browser::assume_profiles_separate(Some(true));
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            app.browser_agents.forget_registry();
+            app.shared_views.registry_unavailable = true;
+            let CardKind::Browser(session) = &app.card_state(card).unwrap().kind else {
+                unreachable!()
+            };
+            let (browser, address) = (session.id, session.current_url.clone());
+            let lineage = crate::agent_execution::Lineage(crate::model::TerminalId::new());
+            app.browser_agents.recorded_agents(browser, lineage);
+            // Recorded as the person's too, as a damaged record might: the
+            // agent's record wins.
+            app.browser_agents.recorded_persons(browser);
+            hydrate(&mut app, card, parent).await;
+            let spawned = spawns.spawns();
+            assert_eq!(spawned.len(), 1);
+            assert_eq!(spawned[0].1, browser_agents::profile(lineage));
+            assert_eq!(spawned[0].0.url, address);
+            crate::browser::assume_profiles_separate(None);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn without_the_daemon_a_page_known_to_be_the_persons_opens_at_once() {
+            crate::browser::assume_profiles_separate(Some(true));
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            app.browser_agents.forget_registry();
+            let CardKind::Browser(session) = &app.card_state(card).unwrap().kind else {
+                unreachable!()
+            };
+            app.browser_agents.recorded_persons(session.id);
+            hydrate(&mut app, card, parent).await;
+            let spawned = spawns.spawns();
+            assert_eq!(spawned.len(), 1);
+            assert_eq!(spawned[0].1, None);
+            assert!(!app.browser_waits_for_daemon(card));
+            crate::browser::assume_profiles_separate(None);
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn servo_never_loads_an_agents_page() {
+            crate::browser::assume_profiles_separate(Some(false));
+            let spawns = BrowserHandle::record_spawns();
+            let (mut app, card, parent) = app();
+            let agent = agent_page(&mut app, card);
+            app.workspace_model.browser_agents.push(agent);
+            drop(app.settle_browser_agents());
+            hydrate(&mut app, card, parent).await;
+            assert!(spawns.spawns().is_empty());
+            assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
+            assert!(app.browser_agent_unsupported(card));
+            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread")]

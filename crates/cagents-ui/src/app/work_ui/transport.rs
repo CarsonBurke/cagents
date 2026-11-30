@@ -5,19 +5,29 @@ use crate::{agent_execution::Authority, control::ControlClient};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy)]
-pub(super) enum Purpose {
+pub(in crate::app) enum Purpose {
     Read,
     Mutation,
 }
 
-pub(super) struct Context {
+impl Purpose {
+    /// What a Work request of this purpose is, in a failure's words.
+    fn work(self) -> Activity {
+        match self {
+            Self::Read => Activity::ViewWork,
+            Self::Mutation => Activity::PinWork,
+        }
+    }
+}
+
+pub(in crate::app) struct Context {
     authority: Authority,
     remote: bool,
     no_start: bool,
 }
 
 impl Context {
-    pub(super) fn capture() -> Self {
+    pub(in crate::app) fn capture() -> Self {
         Self {
             authority: Authority::from_environment(),
             remote: crate::device::is_remote(),
@@ -25,22 +35,30 @@ impl Context {
         }
     }
 
-    pub(super) fn is_scoped(&self) -> bool {
+    pub(in crate::app) fn is_scoped(&self) -> bool {
         self.authority.token().is_some()
     }
 
-    pub(super) fn connect(
+    pub(in crate::app) fn connect(
         &self,
         may_start: bool,
         purpose: Purpose,
     ) -> Result<ControlClient, String> {
-        let activity = match purpose {
-            Purpose::Read => Activity::ViewWork,
-            Purpose::Mutation => Activity::PinWork,
-        };
-        self.connect_with(
+        self.connect_for(may_start, purpose, purpose.work())
+    }
+
+    /// [`Self::connect`] for a request other than Work's, whose failures
+    /// speak of `activity`.
+    pub(in crate::app) fn connect_for(
+        &self,
+        may_start: bool,
+        purpose: Purpose,
+        activity: Activity,
+    ) -> Result<ControlClient, String> {
+        self.connect_as(
             may_start,
             purpose,
+            activity,
             || crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string()),
             || super::super::request_failure::connect_ready(activity),
             |socket| {
@@ -51,8 +69,7 @@ impl Context {
         )
     }
 
-    /// `start` connects to a daemon it may start, on the connection that
-    /// proved it ready; `connect` reaches the `existing` one.
+    #[cfg(test)]
     fn connect_with(
         &self,
         may_start: bool,
@@ -61,14 +78,25 @@ impl Context {
         start: impl FnOnce() -> Result<ControlClient, String>,
         connect: impl FnOnce(&Path) -> Result<ControlClient, String>,
     ) -> Result<ControlClient, String> {
+        self.connect_as(may_start, purpose, purpose.work(), existing, start, connect)
+    }
+
+    /// `start` connects to a daemon it may start, on the connection that
+    /// proved it ready; `connect` reaches the `existing` one.
+    fn connect_as(
+        &self,
+        may_start: bool,
+        purpose: Purpose,
+        activity: Activity,
+        existing: impl FnOnce() -> Result<PathBuf, String>,
+        start: impl FnOnce() -> Result<ControlClient, String>,
+        connect: impl FnOnce(&Path) -> Result<ControlClient, String>,
+    ) -> Result<ControlClient, String> {
         let scoped = self.authority.token().is_some();
         // Local-session authority must never enter a selected remote bridge,
         // including its resolver/SSH discovery, merely to obtain a refusal.
         if scoped && self.remote {
-            return Err(Failure::remote(match purpose {
-                Purpose::Read => Activity::ViewWork,
-                Purpose::Mutation => Activity::PinWork,
-            }));
+            return Err(Failure::remote(activity));
         }
         let mut client = if may_start && !scoped && !self.no_start {
             start()?
@@ -76,14 +104,13 @@ impl Context {
             connect(&existing()?)?
         };
         if scoped && matches!(purpose, Purpose::Mutation) {
-            // Only Pin binds its connection before the unchanged Work envelope.
-            // Board/Refresh/WatchWork intentionally stay open even for invalid
-            // or empty inherited scope, matching the existing CLI read policy.
+            // A mutation binds its connection to the window's own session,
+            // which the daemon then answers as that session. Work's reads
+            // (Board/Refresh/WatchWork) intentionally stay open even for an
+            // invalid or empty inherited scope, matching the CLI's policy.
             client
                 .authenticate(self.authority.clone())
-                .map_err(|error| {
-                    super::super::request_failure::message(error, Activity::PinWork, scoped)
-                })?;
+                .map_err(|error| super::super::request_failure::message(error, activity, scoped))?;
         }
         Ok(client)
     }

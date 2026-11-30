@@ -5130,6 +5130,7 @@ fn local(id: ChannelId, project: ProjectId, title: &str, ordinal: u32) -> Projec
 fn registry(channels: Vec<ModelChannel>) -> WorkspaceModel {
     WorkspaceModel {
         project_order: Vec::new(),
+        browser_agents: Vec::new(),
         navigation_orders: Vec::new(),
         identity: uuid::Uuid::new_v4(),
         sequence: channels.len() as u64,

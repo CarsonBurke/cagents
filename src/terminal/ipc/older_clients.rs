@@ -60,7 +60,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 255,
+    proven_at: 256,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -212,6 +212,17 @@ pub fn before_choices_only<T>(_: &T) -> bool {
     encoding_before(CHOICES_ONLY)
 }
 
+/// The first protocol whose shared model lists the browser panes agent
+/// sessions opened, with who controls each, and which carries
+/// `ClientRequest::Browser`. A client before it is sent the model without the
+/// list and never sends the request.
+pub const BROWSER_AGENTS: u16 = 256;
+
+/// Omit the trailing agent browser panes from older wire layouts.
+pub fn before_browser_agents<T>(_: &T) -> bool {
+    encoding_before(BROWSER_AGENTS)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -338,6 +349,16 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         "cagents::workspace_model::delta::EditEffects",
         &["chat_transfer_source"],
         RESUMED_PANE_MOVES,
+    ),
+    (
+        "cagents::workspace_model::WorkspaceModel",
+        &["browser_agents"],
+        BROWSER_AGENTS,
+    ),
+    (
+        "cagents::workspace_model::delta::EditEffects",
+        &["browser_agents"],
+        BROWSER_AGENTS,
     ),
     (
         "cagents::workspace_model::PaneMove",

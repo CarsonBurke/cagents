@@ -2,7 +2,7 @@ use super::*;
 use crate::work_ui::{Action, BoardVersion, Effect, Watch};
 use cosmic::iced::futures::SinkExt;
 
-mod transport;
+pub(super) mod transport;
 
 /// How often relative times on the board are redrawn.
 const CLOCK: Duration = Duration::from_secs(30);

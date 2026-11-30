@@ -262,6 +262,7 @@ fn channel_title_only(
         && effects.removed_channels.is_empty()
         && effects.navigation_orders.is_empty()
         && effects.project_order.is_none()
+        && effects.browser_agents.is_none()
         && effects.agents.is_empty()
         && effects.removed_agents.is_empty()
         && effects.channels.iter().all(|channel| channel.id == *id)
@@ -352,6 +353,8 @@ pub(super) enum MetadataKey {
     Agent(crate::model::AgentId),
     /// The one shared order of projects.
     ProjectOrder,
+    /// The one list of agent browser panes and who controls each.
+    BrowserAgents,
 }
 
 /// What a run of shared model updates owes the window at its end, or before
@@ -1186,6 +1189,7 @@ impl Cagents {
     pub(super) fn install_workspace_model_snapshot(&mut self, mut model: WorkspaceModel) -> bool {
         let snapshot_sequence = model.sequence;
         if model.identity != self.workspace_model.identity {
+            self.browser_agents.forget_registry();
             self.shared_views.snapshot_sequence = 0;
             self.shared_views.metadata_revisions.clear();
             self.shared_views.view_sequences.clear();
@@ -1290,6 +1294,9 @@ impl Cagents {
             if newer(&MetadataKey::ProjectOrder) {
                 model.project_order = self.workspace_model.project_order.clone();
             }
+            if newer(&MetadataKey::BrowserAgents) {
+                model.browser_agents = self.workspace_model.browser_agents.clone();
+            }
             model.navigation_orders.retain(|order| {
                 !newer(&MetadataKey::Navigation(order.repository.clone()))
                     || self
@@ -1335,6 +1342,7 @@ impl Cagents {
         // caller's original read sequence is the complete baseline's floor.
         self.shared_views.snapshot_sequence =
             self.shared_views.snapshot_sequence.max(snapshot_sequence);
+        self.browser_agents.known_through(snapshot_sequence);
         self.shared_views
             .metadata_revisions
             .retain(|_, sequence| *sequence > self.shared_views.snapshot_sequence);
@@ -1464,6 +1472,23 @@ impl Cagents {
         &mut self,
         update: ModelUpdate,
     ) -> (Task<Message>, Projection) {
+        let (task, projection) = self.apply_workspace_model_update_rows(update);
+        // Agent panes the update listed, or panes waiting for it to say
+        // whose they are.
+        let (settled, settled_projection) = self.settle_browser_agents();
+        // An update that settled nothing keeps its own task as it is.
+        let task = if settled.units() == 0 {
+            task
+        } else {
+            Task::batch([task, settled])
+        };
+        (task, projection.widen(settled_projection))
+    }
+
+    fn apply_workspace_model_update_rows(
+        &mut self,
+        update: ModelUpdate,
+    ) -> (Task<Message>, Projection) {
         // Another client's move of a pane out of the channel this window
         // shows, read before the move empties it here. Both reads are of the
         // window's channels, which in a run hold only the edges reconciled so
@@ -1565,6 +1590,11 @@ impl Cagents {
         if foreign {
             return (Task::none(), Projection::Unchanged);
         }
+        if let ModelUpdate::Changed { sequence, .. } = &update {
+            // The observer delivers every edge in order, each with the agent
+            // panes when it changes them.
+            self.browser_agents.known_through(*sequence);
+        }
         let update = match update {
             ModelUpdate::Committed {
                 receipt,
@@ -1647,6 +1677,7 @@ impl Cagents {
             && effects.removed_channels.is_empty()
             && effects.navigation_orders.is_empty()
             && effects.project_order.is_none()
+            && effects.browser_agents.is_none()
             && effects.agents.is_empty()
             && effects.removed_agents.is_empty()
             && &project.repository == repository
@@ -1741,6 +1772,7 @@ impl Cagents {
             || !effects.removed_projects.is_empty()
             || !effects.navigation_orders.is_empty()
             || effects.project_order.is_some()
+            || effects.browser_agents.is_some()
             || !effects.agents.is_empty()
             || !effects.removed_agents.is_empty()
             || effects.views.len() > 1
@@ -1921,6 +1953,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.shared_views.registry_unavailable = false;
+                self.browser_agents.reconnected();
                 self.join_workspace_model(model.identity);
                 self.install_workspace_model_snapshot(model);
                 self.shared_views.closed.extend(closed);
@@ -2486,6 +2519,13 @@ impl Cagents {
             && model.project_order != order
         {
             model.project_order = order;
+            changed = true;
+        }
+        if let Some(browsers) = effects.browser_agents
+            && accepts(MetadataKey::BrowserAgents)
+            && model.browser_agents != browsers
+        {
+            model.browser_agents = browsers;
             changed = true;
         }
         for agent in effects.agents {

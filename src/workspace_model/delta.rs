@@ -68,6 +68,17 @@ pub struct EditEffects {
         skip_serializing_if = "crate::terminal_ipc::before_resumed_pane_moves"
     )]
     pub chat_transfer_source: Option<Box<ChatTransferSource>>,
+    /// Every agent browser pane, as [`WorkspaceModel::browser_agents`], when
+    /// the edit opened, closed or handed over one. The list replaces the
+    /// window's. A client from before
+    /// [`BROWSER_AGENTS`](crate::terminal_ipc::BROWSER_AGENTS) is not sent it.
+    ///
+    /// [`WorkspaceModel::browser_agents`]: crate::workspace_model::WorkspaceModel::browser_agents
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_browser_agents"
+    )]
+    pub browser_agents: Option<Vec<crate::browser_agent::BrowserAgent>>,
 }
 
 /// The allocation a transfer replaced and the exact session that superseded
@@ -91,6 +102,7 @@ impl EditEffects {
             && self.agents.is_empty()
             && self.project_order.is_none()
             && self.chat_transfer_source.is_none()
+            && self.browser_agents.is_none()
     }
 }
 

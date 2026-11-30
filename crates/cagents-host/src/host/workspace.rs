@@ -17,6 +17,7 @@ use std::{
     time::Instant,
 };
 
+mod browser_panes;
 mod foreign_proof;
 mod pane_move;
 #[cfg(test)]
@@ -40,6 +41,9 @@ pub(super) fn pending_start_test_hook() {
     }
 }
 
+#[cfg(test)]
+pub(super) use browser_panes::before_browser_edit;
+pub(super) use browser_panes::browser;
 #[cfg(test)]
 pub(super) use pane_move::before_transfer;
 pub(super) use pane_move::move_pane;

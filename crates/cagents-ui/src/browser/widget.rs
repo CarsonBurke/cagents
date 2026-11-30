@@ -130,6 +130,7 @@ pub struct BrowserWidget<'a, Message> {
     obscured: bool,
     virtual_offset: f32,
     on_focus: Option<Message>,
+    on_direct_input: Option<Message>,
     on_shortcut: Option<Box<dyn Fn(keyboard::Event) -> Option<Message> + 'a>>,
     on_error: Option<Arc<ErrorMapper<Message>>>,
     _message: PhantomData<fn() -> Message>,
@@ -158,6 +159,7 @@ impl<'a, Message> BrowserWidget<'a, Message> {
             shortcuts_focused: false,
             obscured: false,
             on_focus: None,
+            on_direct_input: None,
             on_shortcut: None,
             on_error: None,
             _message: PhantomData,
@@ -236,6 +238,23 @@ impl<'a, Message> BrowserWidget<'a, Message> {
     pub fn on_focus(mut self, message: Message) -> Self {
         self.on_focus = Some(message);
         self
+    }
+
+    /// Published when the person presses in the page, touches it, or types
+    /// or commits text into it, before the input reaches the page. Moving
+    /// the pointer over the page or scrolling it doesn't count.
+    pub fn on_direct_input(mut self, message: Option<Message>) -> Self {
+        self.on_direct_input = message;
+        self
+    }
+
+    fn publish_direct_input(&self, shell: &mut Shell<'_, Message>)
+    where
+        Message: Clone,
+    {
+        if let Some(message) = self.on_direct_input.clone() {
+            shell.publish(message);
+        }
     }
 
     pub fn on_error(
@@ -319,6 +338,53 @@ impl<'a, Message> BrowserWidget<'a, Message> {
             preedit: state.preedit.as_ref().map(Preedit::as_ref),
         });
     }
+}
+
+/// Whether pressing `key`, as the layout names it without modifiers, at
+/// `physical` with `modifiers` held, is direct input in the page: typing,
+/// deleting, submitting, pasting, cutting or undoing. Reading it isn't:
+/// moving the caret or the view, selecting, copying, finding, a modifier
+/// alone, or a function key.
+fn edits(
+    key: &keyboard::Key,
+    physical: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+) -> bool {
+    use keyboard::{
+        Key,
+        key::{Code, Named, Physical},
+    };
+    let editing = matches!(
+        key,
+        Key::Named(
+            Named::Enter
+                | Named::Backspace
+                | Named::Delete
+                | Named::Paste
+                | Named::Cut
+                | Named::Undo
+                | Named::Redo
+        )
+    );
+    if modifiers.control() || modifiers.logo() {
+        // A shortcut is the letter a Latin layout names; on any other, the
+        // one a US layout has at that key, as the page reads it.
+        return editing
+            || match key {
+                Key::Character(character) if character.is_ascii() => {
+                    matches!(character.to_lowercase().as_str(), "v" | "x" | "z" | "y")
+                }
+                _ => matches!(
+                    physical,
+                    Physical::Code(Code::KeyV | Code::KeyX | Code::KeyZ | Code::KeyY)
+                ),
+            };
+    }
+    // Space scrolls a page, so it counts as reading; iced names it as the
+    // character.
+    editing
+        || matches!(key, Key::Character(character) if character.as_str() != " ")
+        || (modifiers.shift() && matches!(key, Key::Named(Named::Insert)))
 }
 
 impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Message> {
@@ -435,6 +501,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                         state.focus_requested = true;
                         shell.publish(message);
                     }
+                    self.publish_direct_input(shell);
                     state.pointer_capture.insert(*button);
                     state.last_cursor =
                         Some(Point::new(bounds.x + position.x, bounds.y + position.y));
@@ -492,6 +559,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             Event::Touch(event) => {
                 let (touch_state, id, position) = match event {
                     touch::Event::FingerPressed { id, position } if bounds.contains(*position) => {
+                        self.publish_direct_input(shell);
                         state.touch_capture.insert(id.0);
                         (TouchState::Down, id.0, *position)
                     }
@@ -526,6 +594,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             // The page's `key` is what the key means with the modifiers
             // held, such as "A" with Shift; iced's `key` leaves them out.
             Event::Keyboard(keyboard::Event::KeyPressed {
+                key: plain_key,
                 modified_key: key,
                 physical_key,
                 location,
@@ -549,6 +618,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 }
                 if !self.model_focused {
                     return;
+                }
+                if !repeat && edits(plain_key, *physical_key, *modifiers) {
+                    self.publish_direct_input(shell);
                 }
                 self.send(
                     iced_key(
@@ -606,6 +678,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                         );
                     }
                     input_method::Event::Commit(text) => {
+                        self.publish_direct_input(shell);
                         state.preedit = None;
                         self.send(BrowserInput::Ime(ImeInput::Commit(text.clone())), shell);
                     }
@@ -777,6 +850,166 @@ mod tests {
                 .pointer_capture
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn only_editing_keys_are_direct_input() {
+        use keyboard::{
+            Key, Modifiers,
+            key::{Named, NativeCode, Physical},
+        };
+        let character = |c: &str| Key::Character(c.into());
+        let none = Modifiers::empty();
+        let edits = |key: &Key, modifiers| {
+            edits(
+                key,
+                Physical::Unidentified(NativeCode::Unidentified),
+                modifiers,
+            )
+        };
+        for (key, modifiers) in [
+            (character("a"), none),
+            (character("A"), Modifiers::SHIFT),
+            (character("é"), Modifiers::ALT),
+            (Key::Named(Named::Enter), none),
+            (Key::Named(Named::Backspace), none),
+            (Key::Named(Named::Backspace), Modifiers::CTRL),
+            (Key::Named(Named::Delete), none),
+            (Key::Named(Named::Paste), none),
+            (Key::Named(Named::Insert), Modifiers::SHIFT),
+            (character("v"), Modifiers::CTRL),
+            (character("V"), Modifiers::CTRL | Modifiers::SHIFT),
+            (character("x"), Modifiers::CTRL),
+            (character("z"), Modifiers::LOGO),
+            (character("y"), Modifiers::CTRL),
+        ] {
+            assert!(edits(&key, modifiers), "{key:?} with {modifiers:?}");
+        }
+        for (key, modifiers) in [
+            (character("c"), Modifiers::CTRL),
+            (character("c"), Modifiers::LOGO),
+            (character("a"), Modifiers::CTRL),
+            (character("f"), Modifiers::CTRL),
+            (character("C"), Modifiers::CTRL | Modifiers::SHIFT),
+            (Key::Named(Named::Insert), Modifiers::CTRL),
+            (Key::Named(Named::Insert), none),
+            (character(" "), none),
+            (Key::Named(Named::Tab), none),
+            (Key::Named(Named::Escape), none),
+            (Key::Named(Named::ArrowDown), none),
+            (Key::Named(Named::ArrowLeft), Modifiers::SHIFT),
+            (Key::Named(Named::PageUp), none),
+            (Key::Named(Named::PageDown), none),
+            (Key::Named(Named::Home), none),
+            (Key::Named(Named::End), Modifiers::CTRL),
+            (Key::Named(Named::F5), none),
+            (Key::Named(Named::Shift), Modifiers::SHIFT),
+            (Key::Named(Named::Control), Modifiers::CTRL),
+            (Key::Named(Named::Alt), Modifiers::ALT),
+            (Key::Unidentified, none),
+        ] {
+            assert!(!edits(&key, modifiers), "{key:?} with {modifiers:?}");
+        }
+    }
+
+    #[test]
+    fn a_shortcut_on_a_non_latin_layout_is_the_key_a_us_layout_has_there() {
+        use keyboard::{
+            Key, Modifiers,
+            key::{Code, Physical},
+        };
+        // Russian: the key that is V on a US layout types "м".
+        let ru = |c: &str| Key::Character(c.into());
+        assert!(edits(&ru("м"), Physical::Code(Code::KeyV), Modifiers::CTRL));
+        assert!(edits(&ru("я"), Physical::Code(Code::KeyZ), Modifiers::CTRL));
+        assert!(!edits(
+            &ru("с"),
+            Physical::Code(Code::KeyC),
+            Modifiers::CTRL
+        ));
+        // Dvorak: a Latin layout's own letter decides, wherever it is.
+        assert!(edits(
+            &ru("v"),
+            Physical::Code(Code::Period),
+            Modifiers::CTRL
+        ));
+        assert!(!edits(
+            &ru("j"),
+            Physical::Code(Code::KeyC),
+            Modifiers::CTRL
+        ));
+    }
+
+    #[test]
+    fn only_edits_and_presses_in_a_page_are_direct_input() {
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        let mut widget = BrowserWidget::<&'static str>::new(&handle)
+            .model_focused(true)
+            .on_direct_input(Some("direct"));
+        let mut tree = Tree::new(&widget as &dyn Widget<&'static str, Theme, Renderer>);
+        let node = layout::Node::new(Size::new(200.0, 200.0));
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let press = |key: keyboard::Key, modifiers, repeat| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat,
+            })
+        };
+        let mut update = |widget: &mut BrowserWidget<&'static str>, event: &Event| {
+            let mut messages = Vec::new();
+            widget.update(
+                &mut tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(20.0, 20.0)),
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+            messages
+        };
+        let copy = press(
+            keyboard::Key::Character("c".into()),
+            keyboard::Modifiers::CTRL,
+            false,
+        );
+        let down = press(
+            keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            keyboard::Modifiers::empty(),
+            false,
+        );
+        let typed = press(
+            keyboard::Key::Character("c".into()),
+            keyboard::Modifiers::empty(),
+            false,
+        );
+        let held = press(
+            keyboard::Key::Character("c".into()),
+            keyboard::Modifiers::empty(),
+            true,
+        );
+        assert!(update(&mut widget, &copy).is_empty());
+        assert!(update(&mut widget, &down).is_empty());
+        assert!(update(&mut widget, &held).is_empty());
+        assert_eq!(update(&mut widget, &typed), ["direct"]);
+        let pressed = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        assert!(update(&mut widget, &pressed).contains(&"direct"));
     }
 
     #[test]

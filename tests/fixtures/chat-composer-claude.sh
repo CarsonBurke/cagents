@@ -44,6 +44,8 @@ fi
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
 resumed=
 launch_model=
+# The mode the session reports, as Claude Code reports the one it launched in.
+launch_mode=default
 # The app's account check starts the provider without keeping a session. It
 # is not a conversation, so the launch and stop switches leave it alone.
 probe=false
@@ -56,6 +58,8 @@ while [ "$#" -gt 0 ]; do
         --resume=*) session=${1#*=}; resumed=$session ;;
         --model) shift; launch_model=$1 ;;
         --model=*) launch_model=${1#*=} ;;
+        --permission-mode) shift; launch_mode=$1 ;;
+        --permission-mode=*) launch_mode=${1#*=} ;;
     esac
     shift
 done
@@ -668,9 +672,9 @@ handle_control() {
         metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc --arg answer "$answer" \
             '{still_queued: map(select(type == "object") | .uuid), send_now: $answer}')
     elif [ "$subtype" = initialize ]; then
-        metadata='{"claude_code_version":"2.1.286","current_permission_mode":"default","models":[{"value":"haiku","displayName":"Claude Haiku"}]}'
+        metadata=$(jq -cn --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,models:[{value:"haiku",displayName:"Claude Haiku"}]}')
         if [ "$fast_fixture" = 1 ]; then
-            metadata=$(jq -cn --arg fast "$fast" '{claude_code_version:"2.1.286",current_permission_mode:"default",model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Claude Opus",supportedEffortLevels:["high"]}]}')
+            metadata=$(jq -cn --arg fast "$fast" --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Claude Opus",supportedEffortLevels:["high"]}]}')
         fi
         if [ -f "$models_file" ]; then
             metadata=$(jq -cn --argjson metadata "$metadata" --slurpfile listed "$models_file" '$metadata + {models: $listed[0].models}')

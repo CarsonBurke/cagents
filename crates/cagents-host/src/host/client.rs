@@ -176,6 +176,7 @@ fn may_release_retention(request: &ClientRequest) -> bool {
             | ClientRequest::ListPage { .. }
             | ClientRequest::ReadTerminalLineage { .. }
             | ClientRequest::ReserveTerminalIds
+            | ClientRequest::Browser(crate::browser_agent::Request::List)
             | ClientRequest::ListResidentTerminals
             | ClientRequest::Input { .. }
             | ClientRequest::Key { .. }
@@ -2643,6 +2644,11 @@ fn process_admitted_request(
             let moved = super::workspace::move_pane(host, client_id, pane, destination, operation)?;
             crate::daemon::wake();
             Ok((ServerResponse::PaneMoved(moved), Vec::new(), false))
+        }
+        ClientRequest::Browser(request) => {
+            let reply = super::workspace::browser(host, client_id, request)?;
+            crate::daemon::wake();
+            Ok((ServerResponse::Browser(reply), Vec::new(), false))
         }
         ClientRequest::EditWorkspaceModel { edit } => {
             let model = super::workspace::edit(host, client_id, edit)?;

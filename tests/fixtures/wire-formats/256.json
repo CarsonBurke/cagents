@@ -4562,6 +4562,194 @@
         ]
       ]
     },
+    "cagents::browser_agent::BrowserAgent": {
+      "Struct": [
+        [
+          "browser",
+          "Bytes"
+        ],
+        [
+          "lineage",
+          "Bytes"
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "control",
+          {
+            "Container": "cagents::browser_agent::BrowserControl"
+          }
+        ]
+      ]
+    },
+    "cagents::browser_agent::BrowserControl": {
+      "Enum": [
+        [
+          "agent",
+          "Unit"
+        ],
+        [
+          "person",
+          "Unit"
+        ],
+        [
+          "ended",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::browser_agent::BrowserPane": {
+      "Struct": [
+        [
+          "pane",
+          "Bytes"
+        ],
+        [
+          "browser",
+          "Bytes"
+        ],
+        [
+          "scope",
+          {
+            "Container": "cagents::workspace_model::views::Scope"
+          }
+        ],
+        [
+          "url",
+          "Str"
+        ],
+        [
+          "title",
+          "Str"
+        ],
+        [
+          "control",
+          {
+            "Container": "cagents::browser_agent::BrowserControl"
+          }
+        ],
+        [
+          "owner",
+          "Str"
+        ],
+        [
+          "lineage",
+          "Bytes"
+        ]
+      ]
+    },
+    "cagents::browser_agent::Reply": {
+      "Enum": [
+        [
+          "Opened",
+          {
+            "Newtype": {
+              "Container": "cagents::browser_agent::BrowserPane"
+            }
+          }
+        ],
+        [
+          "Listed",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::browser_agent::BrowserPane"
+              }
+            }
+          }
+        ],
+        [
+          "Closed",
+          {
+            "Newtype": {
+              "Container": "cagents::browser_agent::BrowserPane"
+            }
+          }
+        ],
+        [
+          "Controlled",
+          {
+            "Newtype": {
+              "Container": "cagents::browser_agent::BrowserPane"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::browser_agent::Request": {
+      "Enum": [
+        [
+          "Open",
+          {
+            "Struct": [
+              [
+                "url",
+                {
+                  "Option": "Str"
+                }
+              ],
+              [
+                "operation",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "List",
+          "Unit"
+        ],
+        [
+          "Close",
+          {
+            "Struct": [
+              [
+                "browser",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "Popup",
+          {
+            "Struct": [
+              [
+                "opener",
+                "Bytes"
+              ],
+              [
+                "url",
+                "Str"
+              ],
+              [
+                "operation",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "SetControl",
+          {
+            "Struct": [
+              [
+                "browser",
+                "Bytes"
+              ],
+              [
+                "control",
+                {
+                  "Container": "cagents::browser_agent::BrowserControl"
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    },
     "cagents::chat::ActiveModel": {
       "Struct": [
         [
@@ -11040,6 +11228,14 @@
               ]
             ]
           }
+        ],
+        [
+          "Browser",
+          {
+            "Newtype": {
+              "Container": "cagents::browser_agent::Request"
+            }
+          }
         ]
       ]
     },
@@ -12738,6 +12934,14 @@
           {
             "Newtype": {
               "Seq": "Bytes"
+            }
+          }
+        ],
+        [
+          "browser",
+          {
+            "Newtype": {
+              "Container": "cagents::browser_agent::Reply"
             }
           }
         ]
@@ -16019,6 +16223,14 @@
           {
             "Seq": "Str"
           }
+        ],
+        [
+          "browser_agents",
+          {
+            "Seq": {
+              "Container": "cagents::browser_agent::BrowserAgent"
+            }
+          }
         ]
       ]
     },
@@ -16115,6 +16327,16 @@
           {
             "Option": {
               "Container": "cagents::workspace_model::delta::ChatTransferSource"
+            }
+          }
+        ],
+        [
+          "browser_agents",
+          {
+            "Option": {
+              "Seq": {
+                "Container": "cagents::browser_agent::BrowserAgent"
+              }
             }
           }
         ]
