@@ -1,7 +1,9 @@
-//! The chat pane's rendering leaves: Markdown and the transcript's other
-//! text, tool titles, patches, folds and hovers, the composer's attachments,
-//! and the widgets that lay the transcript out (its virtualized column, its
-//! retained rows and its reading column, generic over the message type).
+//! The chat pane's rendering leaves: Markdown, the prose documents rows share
+//! and the transcript's other text, tool titles, patches, folds and hovers,
+//! images and the composer's attachments, the order copies reach the
+//! clipboard in, and the widgets that lay the transcript out (its virtualized
+//! column, its retained rows and its reading column, generic over the message
+//! type).
 //! They name neither the application's state nor its messages, so the
 //! application (`cagents-ui`) composes them without this crate depending on
 //! it: editing the application does not recompile them, and their tests
