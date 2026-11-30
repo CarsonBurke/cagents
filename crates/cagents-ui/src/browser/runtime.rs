@@ -889,7 +889,12 @@ impl Card {
         })?;
         // Never initialize the external-memory bridge: stock wgpu cannot
         // serialize its queue with bridge-owned raw vkQueueSubmit calls.
-        FallbackSurface::create(factory, self.restore.viewport, self.restore.scale_factor)
+        FallbackSurface::create(
+            factory,
+            self.restore.viewport,
+            self.restore.scale_factor,
+            self.mailbox.position().clone(),
+        )
     }
 
     fn adopt_session(&mut self, rendering: FallbackSurface, servo: &servo::Servo) {
@@ -1197,6 +1202,8 @@ impl CardSession {
             events.semantic(BrowserEvent::Error(error));
             return;
         }
+        // Nothing may return between these: `before_present` counts a move
+        // the UI sent as committed, and this present is the commit.
         self.rendering.context.present();
         if let Err(error) = self.rendering.lease.flush() {
             events.semantic(BrowserEvent::Error(error));

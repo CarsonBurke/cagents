@@ -328,7 +328,7 @@ impl Client {
         if self.host.is_none() {
             self.host = Some(host::Host::spawn(presenter.formats()?)?);
         }
-        let surface = presenter.surface(shared, card.placement)?;
+        let surface = presenter.surface(shared, card.placement, card.mailbox.position().clone())?;
         self.panes += 1;
         let pane = PaneId(self.panes);
         let card = &mut self.cards[index];
