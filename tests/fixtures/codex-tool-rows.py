@@ -48,6 +48,10 @@ With CODEX_HOME/fixture-turn.json present, the thread takes its "name" and
 each prompt instead plays that file's "items", completed app-server items such
 as commandExecution and fileChange, then answers with its "answer" text, with
 no child or other rows, so a capture can show an ordinary Codex turn.
+With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
+the client that file's MCP form, its "message" and "requestedSchema", as
+Codex relays an MCP server's elicitation, and the turn answers with the reply
+once the client gives it.
 With CODEX_HOME/fixture-unnamed-child present, the collaboration calls and the
 thread listing report the child without a nickname, as Codex can before it has
 named one; only the child's own thread read reports it as Quinn.
@@ -207,6 +211,17 @@ def scripted_turn(codex_home):
     return turn
 
 
+def elicitation(codex_home):
+    """The MCP form CODEX_HOME/fixture-elicitation.json asks, if any."""
+    path = Path(codex_home) / "fixture-elicitation.json"
+    if not path.is_file():
+        return None
+    form = json.loads(path.read_text())
+    if not (isinstance(form.get("message"), str) and isinstance(form.get("requestedSchema"), dict)):
+        raise ValueError('fixture-elicitation.json needs a "message" and a "requestedSchema" object')
+    return {"message": form["message"], "requestedSchema": form["requestedSchema"]}
+
+
 def echoes(codex_home):
     """Whether this home's peer reports each prompt and steer as a userMessage
     item of its turn, as Codex does."""
@@ -324,6 +339,8 @@ class Scenario:
         # Replayed once, by the thread's first turn.
         self.history = long_history()
         self.interrupting = set()
+        # The elicitation a turn waits on: its request ID and turn.
+        self.asking = None
         self._generation = 0
         self._generations = {}
         self._published = set()
@@ -679,6 +696,9 @@ class Scenario:
         params = frame.get("params", {})
         if identifier is None:
             return []
+        if method is None:
+            # The client's reply to a request of the fixture's own.
+            return self._replied(identifier, frame)
         after = []
         script = scripted_turn(codex_home)
         if script:
@@ -851,6 +871,14 @@ class Scenario:
                 return [{"id": identifier, "result": result},
                         *self.v2_notifications(turn, pause=pause,
                                                user=params.get("input", []) if echoes(codex_home) else None)]
+            form = elicitation(codex_home)
+            if form is not None:
+                self.asking = (f"{turn}-elicitation", turn)
+                return [{"id": identifier, "result": result},
+                        {"method": "turn/started", "params": {"threadId": self.thread, "turn": result["turn"]}},
+                        {"id": self.asking[0], "method": "mcpServer/elicitation/request",
+                         "params": {"threadId": self.thread, "turnId": turn, "serverName": "fixture",
+                                    "mode": "form", **form}}]
             web_rows = (Path(codex_home) / "fixture-web-rows").is_file()
             diagnostics = (Path(codex_home) / "fixture-row-diagnostics").is_file()
             starts_child = not (web_rows or diagnostics or script) and (not self.child_latest or self.child_latest["status"] != "inProgress")
@@ -908,12 +936,30 @@ class Scenario:
                         item["status"] = "interrupted"
                 after = [{"method": "turn/completed", "params": {"threadId": thread, "turn": interrupted}},
                          {"method": "thread/status/changed", "params": {"threadId": thread, "status": {"type": "idle"}}}]
+            if self.asking is not None and self.asking[1] == latest["id"]:
+                # Codex withdraws the form a stopped turn was waiting on.
+                after.insert(0, {"method": "serverRequest/resolved",
+                                 "params": {"threadId": thread, "requestId": self.asking[0]}})
+                self.asking = None
             result = {}
         elif method == "thread/unsubscribe":
             result = {}
         else:
             return [{"id": identifier, "error": {"code": -32601, "message": "Unsupported offline fixture method"}}]
         return [{"id": identifier, "result": result}, *after]
+
+    def _replied(self, identifier, frame):
+        """Finish the turn that asked, saying what the client replied."""
+        if self.asking is None or identifier != self.asking[0]:
+            return []
+        _, turn = self.asking
+        self.asking = None
+        reply = frame.get("result", frame.get("error"))
+        answer = {"id": "answer", "type": "agentMessage", "phase": None,
+                  "text": f"The form came back with {json.dumps(reply, sort_keys=True)}."}
+        return [{"method": "item/completed", "params": {"threadId": self.thread, "turnId": turn, "item": answer}},
+                {"method": "turn/completed", "params": {"threadId": self.thread, "turn": {
+                    "id": turn, "status": "completed", "items": [answer]}}}]
 
     def config(self, codex_home):
         """The home's config.toml, as Codex reads it."""

@@ -768,6 +768,11 @@ started, so a chat opened before the prompt lists none. Create the marker
 before the prompt, as with `evidence env touch
 '{fixture}/home/.codex/fixture-multi-agent-v2'` in a steps file.
 
+With `home/.codex/fixture-elicitation.json` present, each prompt to the
+`tool-rows` peer instead asks the app an MCP form, as Codex relays an MCP
+server's elicitation: the file's `"message"` and `"requestedSchema"`. The turn
+stays working until the form is answered, then says what came back.
+
 The `tool-rows` peer also reads an optional `model/list` result from
 `home/.codex/fixture-models.json`. Its nonempty `data` array needs a `model`
 ID on each entry; `displayName`, `supportedReasoningEfforts`,

@@ -11366,10 +11366,16 @@ fn elicitation_omits_blank_optional_fields_and_rejects_blank_required_ones() {
         let error = adapter
             .answer("e1".into(), "accept".into(), answers(blank, vec![]))
             .unwrap_err();
-        assert!(error.contains("Missing required Claude field"), "{error}");
+        assert_eq!(error, "Answer “query” first.");
     }
     // Skipping a blank answer must not hide a duplicate or unknown field.
-    for field in ["limit", "unknown"] {
+    for (field, expected) in [
+        ("limit", "A question was answered twice."),
+        (
+            "unknown",
+            "That answer is to a question this form does not ask.",
+        ),
+    ] {
         let mut duplicate = answers(vec!["search".into()], vec![]);
         duplicate.push(Answer {
             field: field.into(),
@@ -11382,7 +11388,7 @@ fn elicitation_omits_blank_optional_fields_and_rejects_blank_required_ones() {
         let error = adapter
             .answer("e1".into(), "accept".into(), duplicate)
             .unwrap_err();
-        assert!(error.contains("unknown or duplicate field"), "{error}");
+        assert_eq!(error, expected);
     }
     // An untouched optional field arrives with no value; a cleared one may
     // arrive as one empty string. Either way it is left out of the reply.
@@ -11453,6 +11459,66 @@ fn elicitation_answers_preserve_boolean_and_numeric_types() {
         step.writes[0]["response"]["response"],
         json!({"action":"accept","content":{"enabled":false,"count":7}})
     );
+}
+
+#[test]
+fn an_elicitation_without_fields_is_accepted_with_empty_content() {
+    for schema in [
+        json!({"type":"object","properties":{}}),
+        json!({"type":"object"}),
+    ] {
+        let mut adapter = Claude::default();
+        let step = adapter.receive(json!({"type":"control_request","request_id":"e1","request":{"subtype":"elicitation","mode":"form","mcp_server_name":"fixture","message":"Go ahead?","requested_schema":schema}})).unwrap();
+        assert!(
+            step.events
+                .iter()
+                .any(|event| matches!(event, Event::Request(request)
+                if request.fields.is_empty()
+                    && request.actions.iter().any(|action| action.id == "accept"))),
+            "{schema}"
+        );
+        let step = adapter
+            .answer("e1".into(), "accept".into(), vec![])
+            .unwrap();
+        assert_eq!(
+            step.writes[0]["response"]["response"],
+            json!({"action":"accept","content":{}})
+        );
+    }
+}
+
+#[test]
+fn an_elicitation_cagents_cannot_check_offers_no_way_to_accept_it() {
+    // A list of typed answers and choices that are not text were once taken
+    // as text; the form reader now refuses them rather than send the agent
+    // an answer of the wrong kind.
+    for property in [
+        json!({"type":"array","items":{"type":"string"}}),
+        json!({"type":"integer","enum":[1,2]}),
+        json!({"type":"string","enum":["a","a"]}),
+    ] {
+        let mut adapter = Claude::default();
+        let step = adapter.receive(json!({"type":"control_request","request_id":"e1","request":{"subtype":"elicitation","mode":"form","mcp_server_name":"fixture","requested_schema":{"type":"object","properties":{"x":property}}}})).unwrap();
+        assert!(
+            step.events
+                .iter()
+                .any(|event| matches!(event, Event::Error { fatal: false, .. })),
+            "{property}"
+        );
+        assert!(
+            !step
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Request(request)
+                if request.actions.iter().any(|action| action.id == "accept"))),
+            "{property}"
+        );
+        assert!(
+            adapter
+                .answer("e1".into(), "accept".into(), vec![])
+                .is_err()
+        );
+    }
 }
 
 #[test]

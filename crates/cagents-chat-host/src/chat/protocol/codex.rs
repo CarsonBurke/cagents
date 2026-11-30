@@ -781,7 +781,6 @@ fn permission_mode(approval: &Value, sandbox: &Value) -> Option<&'static str> {
 struct PendingRequest {
     frame: Value,
     actions: BTreeMap<String, Value>,
-    fields: Vec<Field>,
     kind: RequestKind,
 }
 fn execution_end(run: crate::model::RunId, outcome: crate::notifications::Kind, step: &mut Step) {
@@ -2611,8 +2610,8 @@ impl Codex {
                         // URL elicitation completion is provider-managed, not an invented form acceptance.
                     }
                     Some("form") => {
-                        match elicitation_fields(&params["requestedSchema"]) {
-                            Ok(value) => { fields = value; actions.insert("accept".into(), json!("accept")); }
+                        match super::elicitation::form(&params["requestedSchema"], super::elicitation::Dialect::Mcp) {
+                            Ok((_, value)) => { fields = value; actions.insert("accept".into(), json!("accept")); }
                             Err(error) => description.push_str(&format!("\nCannot safely render this form: {error}. Decline/cancel remain available.")),
                         }
                     }
@@ -2658,7 +2657,7 @@ impl Codex {
             id: id.clone(),
             title: title.into(),
             description,
-            fields: fields.clone(),
+            fields,
             actions: choices,
         }));
         self.requests.insert(
@@ -2666,7 +2665,6 @@ impl Codex {
             PendingRequest {
                 frame,
                 actions,
-                fields,
                 kind,
             },
         );
@@ -2719,8 +2717,11 @@ impl Codex {
             }
             RequestKind::Elicitation => {
                 if action == "accept" {
-                    let schema = &request.frame["params"]["requestedSchema"];
-                    let content = elicitation_answers(schema, &request.fields, &answers)?;
+                    let (form, _) = super::elicitation::form(
+                        &request.frame["params"]["requestedSchema"],
+                        super::elicitation::Dialect::Mcp,
+                    )?;
+                    let content = form.content(&answers)?;
                     json!({"action":"accept","content":content})
                 } else {
                     json!({"action":choice})
@@ -6063,146 +6064,6 @@ fn parse_item_with_windows(
         }
     }
     Ok(items)
-}
-
-// MCP's primitive form schema is deliberately validated before offering Accept.
-// Rich/unknown schemas remain cancellable, never flattened into an unsafe form.
-fn elicitation_fields(schema: &Value) -> Result<Vec<Field>, String> {
-    let properties = schema["properties"]
-        .as_object()
-        .ok_or("Missing form properties")?;
-    let mut fields = Vec::new();
-    for (id, property) in properties {
-        let kind = string(property, "type")?;
-        if !matches!(kind, "string" | "boolean" | "integer" | "number") {
-            return Err(format!("Unsupported form field type {kind}"));
-        }
-        if property.as_object().is_some_and(|p| {
-            p.keys().any(|k| {
-                !matches!(
-                    k.as_str(),
-                    "type" | "title" | "description" | "default" | "enum" | "enumNames"
-                )
-            })
-        }) {
-            return Err(format!("Unsupported validation constraints for {id}"));
-        }
-        let choices = if kind == "boolean" {
-            vec![
-                Choice {
-                    id: "true".into(),
-                    label: "Yes".into(),
-                    description: String::new(),
-                },
-                Choice {
-                    id: "false".into(),
-                    label: "No".into(),
-                    description: String::new(),
-                },
-            ]
-        } else {
-            property["enum"]
-                .as_array()
-                .map(|options| {
-                    options
-                        .iter()
-                        .enumerate()
-                        .map(|(index, option)| Choice {
-                            id: option
-                                .as_str()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| option.to_string()),
-                            label: property["enumNames"][index]
-                                .as_str()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| {
-                                    option
-                                        .as_str()
-                                        .map(str::to_owned)
-                                        .unwrap_or_else(|| option.to_string())
-                                }),
-                            description: String::new(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        fields.push(Field {
-            id: id.clone(),
-            label: property["title"].as_str().unwrap_or(id).into(),
-            description: property["description"].as_str().unwrap_or("").into(),
-            choices,
-            multiple: false,
-            secret: false,
-            // An elicitation's enum or yes/no takes nothing but its values.
-            choices_only: true,
-            initial: property["default"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    if property["default"].is_null() {
-                        String::new()
-                    } else {
-                        property["default"].to_string()
-                    }
-                }),
-        });
-    }
-    Ok(fields)
-}
-fn elicitation_answers(
-    schema: &Value,
-    fields: &[Field],
-    answers: &[Answer],
-) -> Result<Value, String> {
-    if answers
-        .iter()
-        .any(|answer| !fields.iter().any(|field| field.id == answer.field))
-    {
-        return Err("Unknown form field".into());
-    }
-    let mut content = serde_json::Map::new();
-    for field in fields {
-        let required = schema["required"]
-            .as_array()
-            .is_some_and(|r| r.iter().any(|r| r.as_str() == Some(&field.id)));
-        let answer = match unique_answer(answers, &field.id) {
-            Ok(answer) => answer,
-            Err(_) if !required && !answers.iter().any(|a| a.field == field.id) => continue,
-            Err(error) => return Err(error),
-        };
-        if super::blank_form_answer(&answer.values) {
-            if required {
-                return Err(format!("Missing answer for {}", field.id));
-            }
-            continue;
-        }
-        let [raw] = answer.values.as_slice() else {
-            return Err(format!("Expected one value for {}", field.id));
-        };
-        let property = &schema["properties"][&field.id];
-        let value = match string(property, "type")? {
-            "string" => json!(raw),
-            "boolean" => json!(raw.parse::<bool>().map_err(|_| "Expected true/false")?),
-            "integer" => json!(raw.parse::<i64>().map_err(|_| "Expected integer")?),
-            "number" => {
-                let number = raw.parse::<f64>().map_err(|_| "Expected number")?;
-                if !number.is_finite() {
-                    return Err("Expected finite number".into());
-                }
-                json!(number)
-            }
-            _ => return Err("Unsupported form field type".into()),
-        };
-        if property["enum"]
-            .as_array()
-            .is_some_and(|choices| !choices.contains(&value))
-        {
-            return Err(format!("Choose an offered value for {}", field.id));
-        }
-        content.insert(field.id.clone(), value);
-    }
-    Ok(Value::Object(content))
 }
 
 /// A skill a message names, as Codex finds it in the text.

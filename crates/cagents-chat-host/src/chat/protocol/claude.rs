@@ -11164,7 +11164,12 @@ impl Claude {
                 });
                 Ok(vec![])
             }
-            "form" | "" => elicitation_fields(&request["requested_schema"]),
+            "form" | "" => super::elicitation::form(
+                &request["requested_schema"],
+                super::elicitation::Dialect::Mcp,
+            )
+            .map(|(_, fields)| fields)
+            .map_err(|reason| format!("cagents can't show this Claude MCP form: {reason}")),
             mode => Err(format!("Unsupported Claude elicitation mode {mode}")),
         };
         let (fields, actions) = match fields {
@@ -11217,39 +11222,11 @@ impl Claude {
                     }
                     json!({"action":"accept"})
                 } else {
-                    let schema = &request["requested_schema"];
-                    let fields = elicitation_fields(schema)?;
-                    let mut content = serde_json::Map::new();
-                    let mut answered = HashSet::new();
-                    for answer in &answers {
-                        if !fields.iter().any(|field| field.id == answer.field)
-                            || !answered.insert(answer.field.as_str())
-                        {
-                            return Err(
-                                "Claude elicitation answer has an unknown or duplicate field"
-                                    .into(),
-                            );
-                        }
-                        let field_schema = &schema["properties"][&answer.field];
-                        // A blank scalar is an absent field: an optional one is
-                        // omitted, and a required one is reported missing below.
-                        if string(field_schema, "type") != "array"
-                            && super::blank_form_answer(&answer.values)
-                        {
-                            continue;
-                        }
-                        let value = elicitation_value(field_schema, &answer.values)?;
-                        content.insert(answer.field.clone(), value);
-                    }
-                    if let Some(required) = schema["required"].as_array() {
-                        for key in required {
-                            if !content.contains_key(
-                                key.as_str().ok_or("Malformed Claude required field")?,
-                            ) {
-                                return Err(format!("Missing required Claude field {key}"));
-                            }
-                        }
-                    }
+                    let (form, _) = super::elicitation::form(
+                        &request["requested_schema"],
+                        super::elicitation::Dialect::Mcp,
+                    )?;
+                    let content = form.content(&answers)?;
                     json!({"action":"accept", "content":content})
                 }
             }
@@ -11270,160 +11247,6 @@ impl Claude {
         self.retire(id, &mut step);
         Ok(step)
     }
-}
-
-fn elicitation_fields(schema: &Value) -> Result<Vec<Field>, String> {
-    let object = schema
-        .as_object()
-        .ok_or("Claude elicitation schema is not an object")?;
-    if string(schema, "type") != "object"
-        || object.keys().any(|k| {
-            !matches!(
-                k.as_str(),
-                "type"
-                    | "properties"
-                    | "required"
-                    | "additionalProperties"
-                    | "title"
-                    | "description"
-                    | "$schema"
-            )
-        })
-    {
-        return Err("Claude elicitation uses an unsupported object schema; decline or use a supported surface".into());
-    }
-    let properties = schema["properties"]
-        .as_object()
-        .ok_or("Claude elicitation has no properties")?;
-    if properties.len() > 32 {
-        return Err("Claude elicitation has too many fields".into());
-    }
-    if let Some(required) = object.get("required") {
-        let required = required
-            .as_array()
-            .ok_or("Claude elicitation required must be an array")?;
-        if required
-            .iter()
-            .any(|key| key.as_str().is_none_or(|key| !properties.contains_key(key)))
-        {
-            return Err("Claude elicitation names an unknown required field".into());
-        }
-    }
-    let mut fields = Vec::new();
-    for (id, property) in properties {
-        let fields_schema = property
-            .as_object()
-            .ok_or("Claude elicitation property is not an object")?;
-        if fields_schema.keys().any(|k| {
-            !matches!(
-                k.as_str(),
-                "type" | "title" | "description" | "enum" | "enumNames" | "items" | "default"
-            )
-        }) {
-            return Err(format!(
-                "Claude elicitation field {id} uses unsupported validation constraints"
-            ));
-        }
-        let kind = string(property, "type");
-        if !matches!(kind, "string" | "boolean" | "number" | "integer" | "array") {
-            return Err(format!(
-                "Claude elicitation field {id} has unsupported type {kind}"
-            ));
-        }
-        if kind == "array"
-            && (string(&property["items"], "type") != "string"
-                || property["items"].as_object().is_none_or(|items| {
-                    items.keys().any(|k| !matches!(k.as_str(), "type" | "enum"))
-                }))
-        {
-            return Err("Claude elicitation supports arrays of strings only".into());
-        }
-        let enum_schema = if kind == "array" {
-            &property["items"]
-        } else {
-            property
-        };
-        if enum_schema
-            .get("enum")
-            .is_some_and(|value| !value.is_array())
-        {
-            return Err("Claude elicitation enum must be an array".into());
-        }
-        let choices = if let Some(values) = enum_schema["enum"].as_array() {
-            values
-                .iter()
-                .map(|value| {
-                    let text = value
-                        .as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| value.to_string());
-                    choice(&text, &text)
-                })
-                .collect()
-        } else if kind == "boolean" {
-            vec![choice("true", "Yes"), choice("false", "No")]
-        } else {
-            vec![]
-        };
-        fields.push(Field {
-            id: id.clone(),
-            label: property["title"].as_str().unwrap_or(id).into(),
-            description: string(property, "description").into(),
-            choices,
-            multiple: kind == "array",
-            secret: false,
-            initial: property["default"].as_str().unwrap_or("").into(),
-            // An elicitation's enum or yes/no takes nothing but its values.
-            choices_only: true,
-        });
-    }
-    Ok(fields)
-}
-fn elicitation_value(schema: &Value, values: &[String]) -> Result<Value, String> {
-    let kind = string(schema, "type");
-    if kind != "array" && values.len() != 1 {
-        return Err("Claude elicitation expects one value for this field".into());
-    }
-    let value = match kind {
-        "string" => json!(values[0]),
-        "boolean" => match values[0].as_str() {
-            "true" => json!(true),
-            "false" => json!(false),
-            _ => return Err("Claude elicitation expects true or false".into()),
-        },
-        "integer" => json!(
-            values[0]
-                .parse::<i64>()
-                .map_err(|_| "Claude elicitation expects an integer")?
-        ),
-        "number" => {
-            let number = values[0]
-                .parse::<f64>()
-                .map_err(|_| "Claude elicitation expects a number")?;
-            if !number.is_finite() {
-                return Err("Claude elicitation expects a finite number".into());
-            }
-            json!(number)
-        }
-        "array" => {
-            let enum_values = schema["items"]["enum"].as_array();
-            if values
-                .iter()
-                .any(|v| enum_values.is_some_and(|allowed| !allowed.contains(&json!(v))))
-            {
-                return Err("Claude elicitation array contains a value outside its enum".into());
-            }
-            json!(values)
-        }
-        _ => return Err("Unsupported Claude elicitation field type".into()),
-    };
-    if schema["enum"]
-        .as_array()
-        .is_some_and(|allowed| !allowed.contains(&value))
-    {
-        return Err("Claude elicitation answer is outside its enum".into());
-    }
-    Ok(value)
 }
 
 mod history_branches;
