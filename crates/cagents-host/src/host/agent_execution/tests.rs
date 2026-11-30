@@ -8572,15 +8572,16 @@ fn an_update_suspension_keeps_the_queue_for_whichever_daemon_serves_next() {
 
     let drain = crate::instance::UpdateDrain::acquire().unwrap();
     assert!(matches!(suspend().unwrap(), Reply::Requests(requests) if requests.is_empty()));
-    // Let the held turn end with the interrupt, as a provider does.
+    // This fake provider finishes the held turn before it reads the
+    // interrupt, so the run keeps the result it reported. The Codex fixture
+    // in native_upgrade_tests covers a turn the provider ends as stopped.
     std::fs::write(root.join("cleanup-release"), "").unwrap();
-    let stopped = settled(&host, first.run.id);
-    assert_eq!(stopped.state, State::Cancelled, "{stopped:?}");
-    assert_eq!(
-        stopped.result.diagnostic.as_deref(),
-        Some(crate::host::model::STOPPED_FOR_UPDATE)
+    let finished = settled(&host, first.run.id);
+    assert_eq!(finished.state, State::Succeeded, "{finished:?}");
+    eventually(
+        || root.join("interrupts").exists(),
+        "the update never asked the provider to stop",
     );
-    assert!(root.join("interrupts").exists());
     assert_queued(&host, &queued);
 
     // The update holds the queue while it drains.
