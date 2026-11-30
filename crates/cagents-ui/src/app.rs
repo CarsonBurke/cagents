@@ -5922,6 +5922,9 @@ struct BrowserRuntime {
     address: BrowserAddress,
     address_focused: bool,
     address_error: bool,
+    /// The engine shows pages but doesn't take clicks, scrolling or typing
+    /// yet, as CEF panes don't (#5557).
+    input_unavailable: bool,
     progress_phase: f32,
     load_state: Option<String>,
     /// A page the browser loaded and couldn't show, such as a PDF, which the
@@ -12967,16 +12970,9 @@ impl Cagents {
                 tasks.push(self.browser_document_found(id, document));
             }
             BrowserEvent::Ready { backend } => {
-                // Once a run: CEF panes show pages before they take input.
-                static CEF_INPUT_EXPLAINED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if backend.selected == crate::browser::BrowserBackend::CefHost
-                    && !CEF_INPUT_EXPLAINED.swap(true, std::sync::atomic::Ordering::Relaxed)
-                {
-                    self.status = Some(TransientNotice::warning(
-                        "CEF browser panes don't take clicks, scrolling or typing yet; use the address bar to navigate"
-                            .to_owned(),
-                    ));
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.input_unavailable =
+                        backend.selected == crate::browser::BrowserBackend::CefHost;
                 }
                 if self.finish_initial_hydration(id, Ok(())) {
                     let delay = Duration::from_millis(self.settings.hibernation_delay_ms);
@@ -13193,6 +13189,14 @@ impl Cagents {
             if browser_runtime.is_some_and(|browser| browser.address_error) {
                 rows.push(
                     crate::design::caption("Invalid URL — edit the address and try again.").into(),
+                );
+            }
+            if browser_runtime.is_some_and(|browser| browser.input_unavailable) {
+                rows.push(
+                    crate::design::caption(
+                        "This browser can't be clicked, scrolled or typed in yet. Use the address bar and the buttons beside it.",
+                    )
+                    .into(),
                 );
             }
             {
@@ -21745,6 +21749,7 @@ fn spawn_browser(
             progress_phase: 0.0,
             address_focused: false,
             address_error: false,
+            input_unavailable: false,
             handle,
             ime: None,
             lifecycle: if visible {

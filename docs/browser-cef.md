@@ -10,8 +10,8 @@ CEF works on Linux only so far. CEF panes render pages, resize, follow
 navigation and history, and report their address, title and loading state.
 
 **Clicking, scrolling and typing in a CEF pane don't work yet.** Navigate
-with the address bar and the back, forward and reload buttons; the app says
-so once, when the first CEF pane opens. Clipboard requests, file pickers
+with the address bar and the back, forward and reload buttons; each CEF
+pane says so under its toolbar. Clipboard requests, file pickers
 and cookie import are refused or dropped, and a page's popup becomes a
 new-window request. A hibernated pane reopens at its last address but
 without its back and forward history.
