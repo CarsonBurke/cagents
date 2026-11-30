@@ -2427,8 +2427,11 @@ class RemoteRun(unittest.TestCase):
         """Starts the build host's agent in `scope`, as ssh would there. Its
         temporary directories and build shares stay in the scope, apart
         from the host's own builds."""
+        # As remote_command starts it, so it can start itself.
+        encoded = base64.b64encode(zlib.compress(json.dumps(
+            [prelude + offload.REMOTE_AGENT, [str(argument) for argument in arguments]]).encode())).decode()
         return scope.popen(
-            [sys.executable, "-c", prelude + offload.REMOTE_AGENT, *arguments],
+            [sys.executable, "-c", offload.BOOTSTRAP_CODE, encoded],
             env=os.environ | {"CAGENTS_OFFLOAD_TEMPORARY_ROOT": str(Path(scope.name, "cof")),
                               "CAGENTS_BUILD_LOCK": str(Path(scope.name, "shares.lock")),
                               "CAGENTS_BUILD_SLOTS": "4", "CAGENTS_BUILD_SCOPE": "0"}
@@ -2815,13 +2818,14 @@ class RemoteRun(unittest.TestCase):
             yield scope.name
 
     def lease(self, base, *, slots=2, build="", slot_disk=0, floor=0, budget="", compiles="",
-              tree=None, kind=""):
+              tree=None, kind="", alongside=None, prelude=""):
         encoded = "" if tree is None else base64.b64encode(zlib.compress(json.dumps(tree).encode())).decode()
         lease = self.agent(
             self.scope, "lease", base, str(slots), "key", str(floor), "", build, str(budget), kind,
             compiles, encoded,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
-            env={"CAGENTS_OFFLOAD_SLOT_DISK_BYTES": str(slot_disk)})
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, prelude=prelude,
+            env={"CAGENTS_OFFLOAD_SLOT_DISK_BYTES": str(slot_disk)}
+            | ({} if alongside is None else {"CAGENTS_OFFLOAD_TRIM_ALONGSIDE_BYTES": str(alongside)}))
         return lease, offload.Lines(lease.stdout)
 
     def hold(self, base, index, claim=None):
@@ -2858,21 +2862,42 @@ class RemoteRun(unittest.TestCase):
             lease.stdin.close()
             self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
 
-    def test_near_the_floor_a_lease_trims_before_it_hands_out_the_slot(self):
-        free = shutil.disk_usage(tempfile.gettempdir()).free // 2**30
-        if free < 4:
-            self.skipTest("too little free space to place a floor below it")
-        with self.slots() as base:
-            slot = Path(base, "slot-0")
-            (slot / "owner").parent.mkdir(parents=True)
-            (slot / "owner").write_text("key\n")
-            stale = incremental_session(slot, "stale-1", age=3600)
-            # Within TRIM_ALONGSIDE of the floor.
-            lease, lines = self.lease(base, slots=1, floor=free - 2, budget=0)
-            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
-            self.assertFalse(stale.exists())
-            lease.stdin.close()
-            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+    def test_only_near_the_floor_a_lease_trims_before_it_hands_out_the_slot(self):
+        for near in (True, False):
+            with self.subTest(near=near), self.slots() as base:
+                slot = Path(base, "slot-0")
+                (slot / "owner").parent.mkdir(parents=True)
+                (slot / "owner").write_text("key\n")
+                stale = incremental_session(slot, "stale-1", age=3600)
+                # The slot's trim ends only once `ended` exists.
+                ended = Path(base, "ended")
+                prelude = (f"import fcntl as _fcntl, os as _os, time as _time\n"
+                           f"_flock = _fcntl.flock\n"
+                           f"def _held(file, operation):\n"
+                           f"    if operation == _fcntl.LOCK_UN and file.name.endswith('/trimming'):\n"
+                           f"        while not _os.path.exists({str(ended)!r}):\n"
+                           f"            _time.sleep(0.01)\n"
+                           f"    return _flock(file, operation)\n"
+                           f"_fcntl.flock = _held\n")
+                lease, lines = self.lease(base, slots=1, budget=0, prelude=prelude,
+                                          alongside=2**62 if near else 0)
+                if near:
+                    with self.assertRaises(TimeoutError):
+                        lines.next(1)
+                    ended.touch()
+                    self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+                else:
+                    # Handed out while its trim goes on.
+                    self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+                    with open(slot / "trimming", "a") as trimming:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(trimming, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    ended.touch()
+                    with open(slot / "trimming", "a") as trimming:
+                        fcntl.flock(trimming, fcntl.LOCK_SH)
+                self.assertFalse(stale.exists())
+                lease.stdin.close()
+                self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
 
     def test_below_twice_the_floor_a_lease_trims_the_slots_no_lease_holds(self):
         free = shutil.disk_usage(tempfile.gettempdir()).free // 2**30
@@ -2881,10 +2906,11 @@ class RemoteRun(unittest.TestCase):
         # Between the floor and twice it, and with room.
         roomy = shutil.disk_usage(tempfile.gettempdir()).free >= \
             agent_scope()["pressure_floor"](tempfile.gettempdir(), 0)
-        for floor, pressed in ((free * 2 // 3, True), (0, False)):
+        for floor, pressed, alongside in ((free * 2 // 3, True, 0), (free * 2 // 3, True, 2**62),
+                                          (0, False, 0)):
             if not pressed and not roomy:
                 continue
-            with self.subTest(pressed=pressed), self.slots() as base:
+            with self.subTest(pressed=pressed, alongside=not alongside), self.slots() as base:
                 idle = incremental_session(Path(base, "slot-0"), "idle-1", age=60)
                 Path(base, "slot-0", "owner").write_text("other\n")
                 mine = incremental_session(Path(base, "slot-1"), "mine-1", age=60)
@@ -2892,20 +2918,22 @@ class RemoteRun(unittest.TestCase):
                 lock = self.hold(base, 2)
                 Path(base, "slot-2", "owner").write_text("other\n")
                 leased = incremental_session(Path(base, "slot-2"), "leased-1", age=60)
-                lease, lines = self.lease(base, slots=3, floor=floor, budget=0)
+                lease, lines = self.lease(base, slots=3, floor=floor, budget=0, alongside=alongside)
                 self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 1)
-                # Far enough above the floor, the trims go on alongside the
-                # sources' copy, and Cargo waits for them.
+                # Cargo waits for the slot's own trim.
                 with open(Path(base, "slot-1", "trimming"), "a") as trimming:
                     fcntl.flock(trimming, fcntl.LOCK_SH)
                 self.assertFalse(mine.exists())
-                # The other slots' trim, which Cargo does not wait for, goes on.
-                if pressed:
-                    wait_until(lambda: not idle.exists())
-                self.assertEqual(idle.exists(), not pressed)
-                self.assertTrue(leased.exists())
+                # The other slots' trim alongside the build outlasts a lease
+                # that ends first, and what it moved out is removed.
                 lease.stdin.close()
                 self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+                if pressed:
+                    wait_until(lambda: not idle.exists()
+                               and not any(Path(base, "slot-0", "evicted").iterdir()))
+                self.assertEqual(idle.exists(), not pressed)
+                self.assertTrue(leased.exists())
+                wait_until(lambda: not any(Path(base, "slot-1", "evicted").iterdir()))
                 lock.close()
 
     def slot_leased(self, base, index, owner, age, built=True):
