@@ -341,6 +341,35 @@ fn checked_close_delivers_its_kill_provenance_before_reporting_completion() {
 }
 
 #[test]
+fn checked_close_reports_the_workers_answer_when_inspection_spends_its_whole_budget() {
+    let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
+    let (inspected, inspection) = crossbeam_channel::bounded(1);
+    let (resume, resumed) = crossbeam_channel::bounded(1);
+    *shell
+        .terminal
+        .inner
+        .published
+        .close_inspection_gate
+        .lock()
+        .unwrap() = Some((inspected, resumed));
+    let outcome = std::thread::scope(|scope| {
+        let close = scope.spawn(|| shell.terminal.close_checked(true));
+        inspection.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Hold the worker past its deadline, as a host too busy for the
+        // inspection to finish would. Its answer must still reach the caller.
+        std::thread::sleep(CHECKED_CLOSE_BUDGET);
+        resume.send(()).unwrap();
+        close.join().unwrap()
+    });
+    assert_eq!(
+        outcome,
+        TerminalCloseResult::Unknown(
+            "Close inspection expired; stopped processes were released".into()
+        )
+    );
+}
+
+#[test]
 fn a_shell_builtin_read_uses_the_same_close_policy_as_an_idle_shell() {
     let shell = CloseSafetyShell::shell(Path::new("/bin/bash"));
     shell

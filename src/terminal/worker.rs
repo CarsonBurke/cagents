@@ -98,6 +98,15 @@ const CHILD_SHUTDOWN_DEADLINE: Duration = Duration::from_secs(3);
 const CHILD_SHUTDOWN_CONFIRMATION_RESERVE: Duration = CHILD_HANGUP_GRACE;
 /// Actual OS joins happen off-caller; ordinary shutdown shares this deadline.
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a checked close may inspect and stop a terminal's family. The
+/// worker enforces it and answers by then, with the outcome or the reason
+/// the inspection expired.
+const CHECKED_CLOSE_BUDGET: Duration = Duration::from_secs(3);
+/// How much longer than that budget a caller waits for the answer. It only
+/// detects a worker that stopped answering. A caller that stopped waiting
+/// exactly at the worker's deadline would lose the answer the worker sends
+/// then, which can report families already killed as unconfirmed.
+const CHECKED_CLOSE_REPLY_GUARD: Duration = Duration::from_secs(2);
 
 /// The wall-clock budget ordinary shutdown gives a terminal's family, and
 /// itself, to end and confirm that end. The product always runs with
@@ -2709,7 +2718,7 @@ impl TerminalHandle {
             return self.close_retained();
         }
         let (reply, result) = crossbeam_channel::bounded(1);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + CHECKED_CLOSE_BUDGET;
         if let Err(error) = self.try_command(Command::CloseChecked {
             allow_active,
             deadline,
@@ -2721,7 +2730,7 @@ impl TerminalHandle {
             return TerminalCloseResult::Unknown(error.to_string());
         }
         let outcome = result
-            .recv_timeout(std::time::Duration::from_secs(3))
+            .recv_deadline(deadline + CHECKED_CLOSE_REPLY_GUARD)
             .unwrap_or_else(|error| TerminalCloseResult::Unknown(error.to_string()));
         if matches!(outcome, TerminalCloseResult::Unknown(_)) {
             // An adopted root can already be reaped when preparation tries to
