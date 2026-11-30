@@ -356,7 +356,8 @@ static FAILURE_PENDING: AtomicBool = AtomicBool::new(false);
 static SKIPPED: AtomicU32 = AtomicU32::new(0);
 static BUSY_REPORTED: AtomicBool = AtomicBool::new(false);
 static BUSY_PENDING: AtomicBool = AtomicBool::new(false);
-pub const GAP_NOTICE: &str = "Some private diagnostics were skipped because the sink was busy.";
+pub const GAP_NOTICE: &str =
+    "Some private diagnostics were skipped; later ones are still recorded.";
 
 fn skipped(count: u32) {
     let _ = SKIPPED.fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -470,15 +471,42 @@ fn append_global(sink: &mut Option<Recorder>, event: Event) {
     let Some(recorder) = sink.as_mut() else {
         return;
     };
-    let pending = SKIPPED.swap(0, Ordering::AcqRel);
-    if let Err(error) = recorder.append_with_gap(event, pending) {
-        if error.get_ref().is_some_and(|error| error.is::<LockBusy>()) {
+    let mut pending = SKIPPED.swap(0, Ordering::AcqRel);
+    if let Err(error) = recorder.append_with_gap(event, &mut pending) {
+        if transient(&error) {
             skipped(pending.saturating_add(1));
         } else {
             *sink = None;
             fail_sink();
         }
     }
+}
+
+/// Whether a failed append leaves the storage sound and may succeed later.
+///
+/// Every append opens the lock and generation files afresh, so a process that
+/// briefly runs out of descriptors or memory, or meets a full disk, fails one
+/// append without anything being wrong with its storage. Giving up on the
+/// sink then would lose the records that matter most - a window's
+/// `final_flush` and `exit` come after whatever exhausted it. These count as
+/// a gap instead, recorded with the next append that succeeds. Unsafe storage
+/// and every other error still end recording for the process.
+fn transient(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|error| error.is::<LockBusy>())
+        || matches!(
+            error.raw_os_error(),
+            Some(
+                libc::EMFILE
+                    | libc::ENFILE
+                    | libc::ENOMEM
+                    | libc::ENOBUFS
+                    | libc::EINTR
+                    | libc::EAGAIN
+                    | libc::ENOSPC
+                    | libc::EDQUOT
+                    | libc::EIO
+            )
+        )
 }
 
 #[derive(Debug)]
@@ -646,9 +674,12 @@ impl Recorder {
     }
     #[cfg(test)]
     fn append(&mut self, event: Event) -> io::Result<()> {
-        self.append_with_gap(event, 0)
+        self.append_with_gap(event, &mut 0)
     }
-    fn append_with_gap(&mut self, event: Event, skipped: u32) -> io::Result<()> {
+    /// Appends `event` after a gap record for `skipped` earlier events, and
+    /// zeroes `skipped` once that gap record is written, so a failure of the
+    /// event itself leaves only the event to count again.
+    fn append_with_gap(&mut self, event: Event, skipped: &mut u32) -> io::Result<()> {
         let directory = self.dir.metadata()?;
         if directory.uid() != unsafe { libc::geteuid() } || directory.mode() & 0o777 != 0o700 {
             return Err(unsafe_path());
@@ -661,8 +692,9 @@ impl Recorder {
             )?,
             true,
         )?;
-        if skipped != 0 {
-            self.append_locked(Event::EventsSkipped { count: skipped })?;
+        if *skipped != 0 {
+            self.append_locked(Event::EventsSkipped { count: *skipped })?;
+            *skipped = 0;
         }
         self.append_locked(event)
     }
@@ -720,7 +752,10 @@ impl Recorder {
                     }
                 };
                 if result < 0 {
-                    return Err(io::Error::last_os_error());
+                    // Not transient: by now later generations have moved up,
+                    // so a retry would unlink the oldest again, losing one
+                    // generation per attempt.
+                    return Err(io::Error::other(io::Error::last_os_error()));
                 }
             }
         }
@@ -730,10 +765,19 @@ impl Recorder {
             &self.product.filename(0),
             libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT,
         )?;
-        if file.metadata()?.len() + bytes.len() as u64 > self.limit {
+        let length = file.metadata()?.len();
+        if length + bytes.len() as u64 > self.limit {
             return Err(unsafe_path());
         }
-        file.write_all(&bytes)?;
+        if let Err(error) = file.write_all(&bytes) {
+            // A torn line makes every later read refuse the file, so a
+            // failure counts as transient only once the line is taken back.
+            // The product lock excludes every other writer meanwhile.
+            return Err(match file.set_len(length) {
+                Ok(()) => error,
+                Err(_) => unsafe_path(),
+            });
+        }
         file.sync_data()?;
         self.dir.sync_all()
     }
@@ -2224,6 +2268,56 @@ mod process_tests {
             assert!(!FAILED.load(Ordering::Acquire));
             return;
         }
+        if std::env::var_os(TEST_MODE).as_deref() == Some(std::ffi::OsStr::new("descriptors")) {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // This subprocess owns its limit; with none to spare, every open
+            // an append makes fails with EMFILE, as in a window that ran out.
+            unsafe {
+                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                let exhausted = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: limit.rlim_max,
+                };
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &exhausted), 0);
+            }
+            record(Event::Ready);
+            record(Event::FinalFlush {
+                complete: true,
+                unsaved: 0,
+                refused: 0,
+                category: None,
+            });
+            unsafe {
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+            }
+            assert!(!FAILED.load(Ordering::Acquire));
+            assert_eq!(take_notice(), Some(GAP_NOTICE));
+            assert_eq!(take_notice(), None);
+            assert_eq!(std::fs::read(&file).unwrap(), before);
+            record(Event::Exit { success: true });
+            let report = inspect_at(file.parent().unwrap().to_owned()).unwrap();
+            let last = report.products[0].last_observed.as_ref().unwrap();
+            assert_eq!(last.skipped_events, 2);
+            let records = &report.products[0].records;
+            assert!(
+                records
+                    .iter()
+                    .any(|r| matches!(r.event, Event::Exit { success: true }))
+            );
+            // The lost save is a gap, never a proof that the window saved.
+            assert!(
+                !records
+                    .iter()
+                    .any(|r| matches!(r.event, Event::FinalFlush { .. }))
+            );
+            assert!(
+                !final_flush_complete_at(file.parent().unwrap(), std::process::id(), 0).unwrap()
+            );
+            return;
+        }
         if std::env::var_os(TEST_MODE).as_deref() == Some(std::ffi::OsStr::new("write_failure")) {
             let limit = libc::rlimit {
                 rlim_cur: before.len() as libc::rlim_t,
@@ -2406,6 +2500,28 @@ mod process_tests {
                 !String::from_utf8_lossy(&output.stderr).contains(root.path().to_str().unwrap())
             );
         }
+    }
+    #[test]
+    fn descriptor_exhaustion_skips_records_without_ending_recording() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "diagnostics::process_tests::subprocess_fixture",
+                "--nocapture",
+            ])
+            .env(TEST_STATE, root.path())
+            .env(TEST_MODE, "descriptors")
+            .env("XDG_STATE_HOME", root.path())
+            .env("CAGENTS_LOCAL_DEBUG", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains(FAILURE_NOTICE));
     }
     #[test]
     fn transient_real_flock_contention_recovers_and_records_a_typed_gap() {
