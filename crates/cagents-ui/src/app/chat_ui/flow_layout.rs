@@ -2208,7 +2208,7 @@ fn last_flow_entry_request_and_action_retire_real_raw_spans_after_canonical_and_
         .join()
         .unwrap();
         assert!(bytes > 64 * 1024);
-        let document = prose_document::Document::new(document);
+        let document = prose_document::Document::new(document, preparation::retire_document);
         let [markdown::Item::Paragraph(text)] = canonical.items() else {
             unreachable!()
         };
@@ -2379,7 +2379,7 @@ fn queued_none_flow_results_hold_admission_through_cancellation_error_and_worker
         })
         .join()
         .unwrap();
-        let document = prose_document::Document::new(document);
+        let document = prose_document::Document::new(document, preparation::retire_document);
         let [markdown::Item::Paragraph(text)] = canonical.items() else {
             unreachable!()
         };

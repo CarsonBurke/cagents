@@ -70,10 +70,13 @@ pub(super) enum Content {
 impl Prepared {
     pub(super) fn install(self) -> Content {
         match self {
-            Self::Search(data) => Content::Search(prose_document::Document::new(data)),
+            Self::Search(data) => Content::Search(prose_document::Document::new(
+                data,
+                preparation::retire_document,
+            )),
             Self::Notice(data) => Content::Notice(Notice(Some(data))),
             Self::Image { document, url } => Content::Image {
-                document: prose_document::Document::new(document),
+                document: prose_document::Document::new(document, preparation::retire_document),
                 url,
             },
         }

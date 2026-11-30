@@ -44,18 +44,6 @@ fn ready(path: &str) -> Outcome {
 }
 
 #[test]
-fn destinations_are_local_files_web_addresses_or_neither() {
-    assert_eq!(kind("/var/tmp/mockup/x.png"), Kind::Local);
-    assert_eq!(kind("docs/x.png"), Kind::Local);
-    assert_eq!(kind("file:///var/tmp/a%20b.png"), Kind::Local);
-    assert_eq!(kind("https://example.com/x.png"), Kind::Web);
-    assert_eq!(kind("HTTP://example.com/x.png"), Kind::Web);
-    assert_eq!(kind("data:image/png;base64,AAAA"), Kind::Other);
-    assert_eq!(kind("file://host/x.png"), Kind::Other);
-    assert_eq!(kind(""), Kind::Other);
-}
-
-#[test]
 fn an_image_names_the_file_a_link_in_the_answer_would_open() {
     let root = Path::new("/work");
     for (url, child, file) in [

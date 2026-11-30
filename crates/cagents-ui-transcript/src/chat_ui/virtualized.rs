@@ -49,6 +49,15 @@ pub struct PlaceholderPolicy {
     pub wanted: Option<Id>,
 }
 
+/// The identity of the rendered block at `path` within item `item`: the key
+/// selection, find and a row's [`LogicalRange`] all name that block by.
+pub fn logical_identity(item: &str, path: &[u32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hash = cagents_ui_kit::fingerprint::hasher();
+    ("native-rendered-block", item, path).hash(&mut hash);
+    hash.finish()
+}
+
 #[derive(Clone, PartialEq)]
 pub struct LogicalRange {
     pub identity: u64,

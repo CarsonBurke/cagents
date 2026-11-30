@@ -82,8 +82,9 @@ macro_rules! application_atomic {
 pub(super) use cagents_ui_transcript::chat_ui::patch_view;
 use cagents_ui_transcript::chat_ui::{
     artifacts, attachment_draft, attachment_tile, clipboard_image, draft_choice, draft_images,
-    find, fold, hover, layout, markdown, markdown_source, monospace, pull_request_links,
-    reader_source, reasoning, retained, revised, row_owners, tool_title, unloaded, virtualized,
+    find, fold, hover, layout, markdown, markdown_source, monospace, prose_document,
+    pull_request_links, reader_source, reasoning, retained, revised, row_owners, tool_title,
+    unloaded, virtualized,
 };
 mod auth_recovery;
 mod background_close;
@@ -126,7 +127,8 @@ mod permissions;
 mod preparation;
 mod prompt;
 mod prose;
-mod prose_document;
+#[cfg(test)]
+mod prose_document_cost;
 pub(super) use pull_request_links::Board as PullRequestBoard;
 mod reattach;
 pub(super) use closed_draft::closed_draft_source_matches;
@@ -3181,7 +3183,10 @@ impl CachedItem {
                 }
             }
         }
-        self.document = Some(prose_document::Document::snapshot(&self.markdown));
+        self.document = Some(prose_document::Document::snapshot(
+            &self.markdown,
+            preparation::retire_document,
+        ));
         self.highlight(theme);
         if !growing {
             self.suspend_continuations();

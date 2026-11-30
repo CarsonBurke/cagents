@@ -583,7 +583,7 @@ pub(super) fn items_for_test(
 #[cfg(test)]
 fn renderer_for_test(cached: &CachedItem, items: &[markdown::Item], target: Target) -> Renderer {
     Renderer {
-        document: prose_document::Document::from_items(items),
+        document: prose_document::Document::from_items(items, preparation::retire_document),
         root_path: 1,
         target,
         blocks: palette(cached, cosmic::theme::is_dark()),
@@ -2504,7 +2504,7 @@ mod tests {
         );
         let canonical = text.spans(settings.style)[0].link.as_ref().unwrap().clone();
         assert_eq!(canonical.as_ref(), expected);
-        let document = prose_document::Document::new(data);
+        let document = prose_document::Document::new(data, preparation::retire_document);
         let markdown::Item::Paragraph(snapshot) = &document.items()[0] else {
             panic!("worker snapshot")
         };

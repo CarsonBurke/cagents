@@ -4,7 +4,7 @@ use super::*;
 mod canvas;
 pub(super) mod clipboard;
 pub(super) mod figure;
-pub(super) mod preview;
+pub(super) use cagents_ui_transcript::chat_ui::image_preview as preview;
 pub(super) mod tiles;
 #[cfg(test)]
 pub(in crate::app) use cagents_ui_transcript::chat_ui::image_decode::bytes_handle;

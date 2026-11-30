@@ -207,7 +207,7 @@ impl Coordinated {
     pub(super) fn from_prepared(mut prepared: Prepared) -> Self {
         let documents = std::mem::take(&mut prepared.documents)
             .into_iter()
-            .map(prose_document::Document::new)
+            .map(|data| prose_document::Document::new(data, preparation::retire_document))
             .collect();
         Self {
             prepared: Some(prepared),
