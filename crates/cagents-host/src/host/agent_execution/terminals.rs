@@ -299,6 +299,9 @@ pub(in crate::host) fn admit(
                 Request::Endpoint => require_full_terminal_access(host, client_id, || {
                     "This agent can't drive browser panes because its approvals are limited: a browser reaches the network and this computer's files from outside its sandbox".into()
                 }),
+                Request::Relay => Err(denied(
+                    "Only the person's window relays its browser to the daemon",
+                )),
                 Request::Popup { .. } => Err(denied(
                     "Only the person's window opens a page's popup as a browser pane",
                 )),
@@ -469,6 +472,24 @@ pub(in crate::host) fn controls_lineage(
     owner: Lineage,
 ) -> Result<bool, String> {
     Ok(lineage_control(registry, lineage, owner, None)?.is_some())
+}
+
+/// Which of `owners` the lineage `lineage` controls the browser panes of,
+/// as [`controls_lineage`] decides each.
+pub(in crate::host) fn controlled_lineages(
+    host: &SharedHost,
+    lineage: Lineage,
+    owners: &std::collections::HashSet<Lineage>,
+) -> Result<std::collections::HashSet<Lineage>, String> {
+    let registry = registry(host)?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut controlled = std::collections::HashSet::new();
+    for owner in owners {
+        if controls_lineage(&registry, lineage, *owner)? {
+            controlled.insert(*owner);
+        }
+    }
+    Ok(controlled)
 }
 
 /// Refuses moving `pane` for an agent that does not control its session: its

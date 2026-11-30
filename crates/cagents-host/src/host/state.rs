@@ -409,7 +409,7 @@ pub(crate) struct HostState {
     pub(super) peers: super::device_trust::Peers,
     /// The CDP endpoint agents drive their browser panes through, once one
     /// asked for it.
-    pub(super) browser_cdp: Option<Arc<super::browser_cdp::Service>>,
+    pub(super) browser_cdp: Option<Arc<super::browser_cdp::Bridge>>,
     pub(super) automations: Option<super::automations::Handle>,
     /// Answers Work board reads; absent before startup and after shutdown.
     pub(super) work: Option<super::work::Handle>,
@@ -1402,6 +1402,16 @@ impl HostState {
         {
             self.recheck_history_readers();
         }
+        // A pane opened, closed or handed over, or a session ended: who may
+        // drive which browser pane is read again, off this lock.
+        if let Some(bridge) = &self.browser_cdp
+            && (effects.browser_agents.is_some()
+                || !effects.views.is_empty()
+                || !effects.agents.is_empty()
+                || !effects.removed_agents.is_empty())
+        {
+            bridge.owners_changed();
+        }
         if let Some(work) = &self.work
             && !(effects.projects.is_empty() && effects.removed_projects.is_empty())
         {
@@ -1747,6 +1757,19 @@ impl HostState {
     /// transcript, before its worker opens that file, so a transcript listed
     /// before this is read and named by none of these has no writer here.
     /// Erring towards inclusion only keeps a file one pass longer.
+    /// The working directory session `id` was launched in, while the
+    /// daemon hosts it.
+    pub(super) fn session_working_directory(&self, id: TerminalId) -> Option<PathBuf> {
+        self.terminals
+            .get(&id)
+            .map(|record| record.session.launch.working_directory.clone())
+            .or_else(|| {
+                self.chats
+                    .get(&id)
+                    .map(|record| record.session.launch.recipe.working_directory.clone())
+            })
+    }
+
     pub(crate) fn resident_terminals(&self) -> (Vec<TerminalId>, Vec<PathBuf>) {
         let mut resident: BTreeSet<TerminalId> = self.terminals.keys().copied().collect();
         resident.extend(self.spawning.iter().copied());

@@ -446,7 +446,11 @@ use crate::{
 /// Version 257 lets an update stop an agent's run as its own suspension,
 /// recorded before the turn stops, keeping the prompts queued behind it.
 /// Version 258 adds plan requests, which an older client is sent as approvals.
-pub const PROTOCOL_VERSION: u16 = 258;
+/// Version 259 appends `browser_agent::Request::Endpoint` and `Relay` with
+/// their replies: an agent asks for a loopback DevTools endpoint, and a window
+/// hands the daemon its browser's DevTools, so agents drive the panes they
+/// control.
+pub const PROTOCOL_VERSION: u16 = 259;
 /// The first protocol whose daemon takes `Operation::SuspendForUpdate`. An
 /// update from an older source stops agent runs as an interrupt does.
 pub const UPDATE_SUSPENSION_PROTOCOL: u16 = 257;

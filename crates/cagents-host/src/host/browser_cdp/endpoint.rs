@@ -32,8 +32,14 @@ const PATH: &str = "/devtools/browser/";
 /// Whose pages a connection reaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::host) enum Grant {
-    /// The pages an agent lineage controls, in its own profile.
-    Lineage(Lineage),
+    /// The pages an agent lineage controls, in its own profile, for the
+    /// lineage's session that minted it, beside whose pane new pages open
+    /// and from whose working directory files may be given. `None` once
+    /// that session had closed.
+    Lineage {
+        lineage: Lineage,
+        session: Option<crate::model::TerminalId>,
+    },
     /// Every page, for the person's own CLI.
     Person,
 }
@@ -112,10 +118,25 @@ impl Tokens {
         (now.duration_since(minted) < TOKEN_LIFETIME).then_some(grant)
     }
 
+    /// The lineages that hold unspent tokens.
+    pub(in crate::host) fn lineages(&self) -> Vec<Lineage> {
+        let mut lineages: Vec<Lineage> = self
+            .unspent
+            .values()
+            .filter_map(|(grant, _)| match grant {
+                Grant::Lineage { lineage, .. } => Some(*lineage),
+                Grant::Person => None,
+            })
+            .collect();
+        lineages.sort_unstable();
+        lineages.dedup();
+        lineages
+    }
+
     /// Expires every unspent token of `lineage`, when it ends.
     pub(in crate::host) fn revoke(&mut self, lineage: Lineage) {
         self.unspent
-            .retain(|_, (grant, _)| *grant != Grant::Lineage(lineage));
+            .retain(|_, (grant, _)| !matches!(grant, Grant::Lineage { lineage: held, .. } if *held == lineage));
     }
 }
 
@@ -214,7 +235,7 @@ mod tests {
     fn a_token_admits_one_connection_within_its_lifetime() {
         let mut tokens = Tokens::default();
         let start = Instant::now();
-        let grant = Grant::Lineage(lineage());
+        let grant = Grant::Lineage { lineage: lineage(), session: None };
         let token = tokens.mint(grant, start).unwrap();
         assert_eq!(tokens.redeem(token, start + Duration::from_secs(59)), Some(grant));
         assert_eq!(tokens.redeem(token, start + Duration::from_secs(59)), None);
@@ -227,7 +248,7 @@ mod tests {
     fn minting_past_the_bound_expires_the_oldest() {
         let mut tokens = Tokens::default();
         let start = Instant::now();
-        let grant = Grant::Lineage(lineage());
+        let grant = Grant::Lineage { lineage: lineage(), session: None };
         let minted: Vec<_> = (0..=UNSPENT_PER_CALLER as u64)
             .map(|step| tokens.mint(grant, start + Duration::from_millis(step)).unwrap())
             .collect();
@@ -242,12 +263,12 @@ mod tests {
     fn revoking_a_lineage_expires_only_its_tokens() {
         let mut tokens = Tokens::default();
         let now = Instant::now();
-        let own = tokens.mint(Grant::Lineage(lineage()), now).unwrap();
+        let own = tokens.mint(Grant::Lineage { lineage: lineage(), session: None }, now).unwrap();
         let other = Lineage(crate::model::TerminalId::new());
-        let theirs = tokens.mint(Grant::Lineage(other), now).unwrap();
+        let theirs = tokens.mint(Grant::Lineage { lineage: other, session: None }, now).unwrap();
         tokens.revoke(lineage());
         assert_eq!(tokens.redeem(own, now), None);
-        assert_eq!(tokens.redeem(theirs, now), Some(Grant::Lineage(other)));
+        assert_eq!(tokens.redeem(theirs, now), Some(Grant::Lineage { lineage: other, session: None }));
     }
 
     #[test]

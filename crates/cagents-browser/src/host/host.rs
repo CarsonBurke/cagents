@@ -75,6 +75,12 @@ struct Pane {
     field_frame: Option<String>,
     /// The agent profile it runs in; `None` for the person's.
     profile: Option<Profile>,
+    /// An agent drives it: see [`Request::SetDriven`]. An agent's pane
+    /// starts driven, until the UI says otherwise.
+    driven: bool,
+    /// Keeps the observer that hears which DevTools target the pane is,
+    /// until it has.
+    devtools: Option<Registration>,
 }
 
 /// Input held while a paste finishes: the paste's text arrives from the
@@ -498,7 +504,24 @@ pub fn handle(request: Option<Request>) {
         }
         Request::Ime { pane, ime } => input_method(pane, ime),
         Request::Paste { pane, id, text } => paste(pane, id, text),
+        Request::SetDriven { pane, driven } => with_host(|host| {
+            if let Some(state) = host.panes.get_mut(&pane) {
+                state.driven = driven && state.profile.is_some();
+            }
+        }),
     }
+}
+
+/// Whether an agent drives `pane`: see [`Request::SetDriven`].
+pub fn driven(pane: PaneId) -> bool {
+    with_host(|host| host.panes.get(&pane).is_some_and(|state| state.driven))
+}
+
+/// The pane's DevTools target was reported, or couldn't be.
+pub fn target_known(pane: PaneId) {
+    // Dropped outside the borrow: unregistering calls into CEF.
+    let registration = with_host(|host| host.panes.get_mut(&pane)?.devtools.take());
+    drop(registration);
 }
 
 /// Whether a key press is one Chromium pastes with on Linux: Ctrl+V, with
@@ -921,7 +944,9 @@ fn open(
                 last_press: None,
                 fields: HashMap::new(),
                 field_frame: None,
+                driven: profile.is_some(),
                 profile: profile.clone(),
+                devtools: None,
             },
         );
         true
@@ -1267,6 +1292,12 @@ pub fn copied(pane: PaneId, frame: &Frame, text: String) {
         eprintln!("cagents-browser: ignored a copy from a frame without focus");
         return;
     }
+    // An agent's copy is no copy of the person's, even with their focus
+    // still in the pane.
+    if driven(pane) {
+        eprintln!("cagents-browser: ignored a copy in a pane an agent drives");
+        return;
+    }
     if text.len() <= wire::MAX_INLINE_TEXT {
         send(Event::ClipboardWrite { pane, text }, Vec::new());
         return;
@@ -1428,6 +1459,25 @@ pub fn created(pane: PaneId, created: Browser) {
     }
     if focused {
         browser.set_focus(1);
+    }
+    // An agent's pane says which DevTools target it is, for the pipe.
+    let agents = with_host(|host| {
+        host.panes
+            .get(&pane)
+            .is_some_and(|state| state.profile.is_some())
+    });
+    if agents && crate::devtools::take_pipe() {
+        match crate::devtools::ask_target(pane, &browser) {
+            Some(registration) => with_host(|host| {
+                if let Some(state) = host.panes.get_mut(&pane) {
+                    state.devtools = Some(registration);
+                }
+            }),
+            None => eprintln!(
+                "cagents-browser: could not ask which DevTools target pane {} is",
+                pane.0
+            ),
+        }
     }
     if let (Some(url), Some(frame)) = (url, created.main_frame()) {
         frame.load_url(Some(&CefString::from(url.as_str())));

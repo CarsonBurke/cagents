@@ -431,6 +431,9 @@ pub struct ControlClient {
     /// On another device, the capability this connection proved for the
     /// calling session's lineage, used in place of the session's own.
     device_peer: Option<DevicePeer>,
+    /// A socket the next request carries in a descriptor frame right after
+    /// its own frame: see [`Self::browser_relay`].
+    attachment: Option<std::os::fd::OwnedFd>,
 }
 
 /// Sends a `SignDeviceChallenge` to this computer's daemon.
@@ -706,6 +709,7 @@ impl ControlClient {
             attached_chats: BTreeSet::new(),
             terminal_streams: BTreeSet::new(),
             device_peer: None,
+            attachment: None,
         })
     }
 
@@ -1388,6 +1392,22 @@ impl ControlClient {
         match self.request_strict(ClientRequest::Browser(request))? {
             ServerResponse::Browser(reply) => Ok(reply),
             response => Err(unexpected_response("a browser pane", &response)),
+        }
+    }
+
+    /// Hands the daemon `socket`, the window's end of the link its browser
+    /// host's DevTools pipe is relayed over: see
+    /// [`crate::browser_agent::devtools`].
+    pub fn browser_relay(&mut self, socket: std::os::fd::OwnedFd) -> Result<(), ControlError> {
+        self.attachment = Some(socket);
+        let reply = self.browser(crate::browser_agent::Request::Relay);
+        self.attachment = None;
+        match reply? {
+            crate::browser_agent::Reply::Relaying => Ok(()),
+            _ => Err(ControlError::UnexpectedResponse {
+                expected: "the browser relay",
+                actual: "another browser reply",
+            }),
         }
     }
 
@@ -3066,6 +3086,18 @@ impl ControlClient {
             )?;
         } else {
             write_frame_for(self.protocol, &mut self.stream, &envelope)?;
+        }
+        if let Some(attachment) = self.attachment.take() {
+            crate::descriptor_frame::send_json_with_fds_until(
+                &self.stream,
+                &(),
+                &[attachment.as_fd()],
+                Instant::now() + io_timeout(),
+                crate::browser_agent::RELAY_FRAME,
+                1,
+                crate::descriptor_frame::FrameByteOrder::LittleEndian,
+            )
+            .map_err(|error| ControlError::Configure(io::Error::other(error)))?;
         }
 
         loop {

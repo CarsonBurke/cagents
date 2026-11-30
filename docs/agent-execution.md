@@ -363,8 +363,31 @@ project, also removes its record. For ten minutes afterwards,
 again, and an agent's close of a pane the person closed says the person
 closed it. A pane reopened from history belongs to the person.
 
-Agents cannot yet drive a pane's page, for example over the DevTools
-protocol; for now an agent opens and closes panes for the person to see.
+An agent drives its panes over the Chrome DevTools Protocol.
+`cagents browser endpoint` prints a loopback WebSocket URL for a CDP client,
+as in `BU_CDP_WS=$(cagents browser endpoint) browser-harness`. Each URL is
+good for one connection within a minute of minting, and needs Full
+permission. The daemon serves it on 127.0.0.1 and refuses a connection that
+names a web origin, so a page cannot reach it.
+
+The connection is a browser session that sees only the pages of the panes
+its caller controls, as `cagents browser list` reports them, with their
+frames and workers; the person's own pages and other agents' panes are
+neither listed nor reachable. Run by the person, it sees every agent's
+panes. `Target.createTarget` opens a pane as `cagents browser open` does and
+answers with its target once the page starts, and `Target.closeTarget`
+closes one. Other commands to the browser itself are refused, as are page
+commands that reach past the page: the clipboard, download settings, and
+files outside the working directory of the session the URL was minted for,
+which `DOM.setFileInputFiles` may otherwise give a page. One session at a
+time may set a page's emulation.
+
+While an agent drives a pane, the pane does not hibernate, takes no input
+method, and refuses file choosers, permission prompts and clipboard writes.
+When the person takes it over, every agent session on it is detached with
+"Session with given id not found: the person took over this page", and the
+page shows again once it is handed back. When the lineage ends, its unused
+endpoint URLs stop working and its connections close.
 
 ## Reading your channel
 

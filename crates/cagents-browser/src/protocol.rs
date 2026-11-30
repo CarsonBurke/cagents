@@ -18,11 +18,19 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
 pub const SOCKET_ENV: &str = "CAGENTS_BROWSER_SOCKET";
+
+/// Set to `pipe` when the UI started the host with a DevTools pipe on file
+/// descriptors 3 (the host reads) and 4 (the host writes), for agents to
+/// drive their panes through. See `cagents::browser_agent::devtools`.
+pub const DEVTOOLS_ENV: &str = "CAGENTS_BROWSER_DEVTOOLS";
+
+/// The longest DevTools target identifier [`Event::Target`] carries.
+pub const MAX_TARGET_ID: usize = 128;
 
 /// The largest message either side sends or accepts.
 pub const MAX_MESSAGE: usize = 64 * 1024;
@@ -320,6 +328,15 @@ pub enum Request {
         pane: PaneId,
         ime: Ime,
     },
+    /// Whether an agent drives the pane, which runs in its profile: the
+    /// person hasn't taken it over and its agent hasn't ended. A driven
+    /// pane cancels file dialogs, denies permission prompts and never
+    /// writes the system clipboard, so nothing an agent does in it reaches
+    /// the person's desktop.
+    SetDriven {
+        pane: PaneId,
+        driven: bool,
+    },
     /// The system clipboard's text, answering [`Event::ClipboardRead`];
     /// `None` when it holds none. Empty with a memfd attached when longer
     /// than [`MAX_INLINE_TEXT`].
@@ -424,6 +441,13 @@ pub enum Event {
         scheme: String,
         /// It would have opened a window.
         popup: bool,
+    },
+    /// The DevTools target the pane's browser is, which an agent's pane
+    /// reports once its browser exists, for the DevTools pipe. Its page
+    /// keeps the target across navigations.
+    Target {
+        pane: PaneId,
+        target: String,
     },
     /// The pane can't go on: its page's process ended, or its frames can't
     /// be shown. `reason` is for the person using the app.
@@ -553,6 +577,7 @@ impl Event {
             } => bound_history(entries, current),
             Self::ClipboardWrite { text, .. } if text.len() > MAX_INLINE_TEXT => text.clear(),
             Self::Refused { scheme: text, .. } => clip(text, MAX_SCHEME),
+            Self::Target { target, .. } => clip(target, MAX_TARGET_ID),
             _ => {}
         }
         self
@@ -574,6 +599,7 @@ impl Event {
             | Self::TextInput { pane, .. }
             | Self::ClipboardWrite { pane, .. }
             | Self::ClipboardRead { pane, .. }
+            | Self::Target { pane, .. }
             | Self::Terminated { pane, .. }
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,

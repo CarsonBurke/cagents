@@ -64,6 +64,8 @@ pub(crate) struct CoalescedCommands {
     /// Widget-owned real geometry; see [`BrowserHandle::set_presented`].
     pub presented: Option<bool>,
     pub focused: Option<bool>,
+    /// Whether an agent controls the pane; see [`BrowserHandle::set_driven`].
+    pub driven: Option<bool>,
     pub pointer_motion: Option<BrowserInput>,
     pub wheel: Option<BrowserInput>,
 }
@@ -609,12 +611,12 @@ impl BrowserHandle {
     /// CEF client thread when CEF is selected, starting that thread if it is
     /// not already running.
     ///
-    /// `profile` names the agent profile the page runs in, apart from the
-    /// person's; only an engine that [separates
-    /// profiles](super::separates_profiles) opens one.
+    /// `agent` names the agent's pane this is, whose page runs in the
+    /// agent's profile, apart from the person's; only an engine that
+    /// [separates profiles](super::separates_profiles) opens one.
     pub fn spawn(
         restore: BrowserRestoreState,
-        profile: Option<super::Profile>,
+        agent: Option<super::AgentPane>,
         visible: bool,
         fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
     ) -> Result<Self, BrowserError> {
@@ -631,6 +633,7 @@ impl BrowserHandle {
         }
         #[cfg(all(test, feature = "browser-protocol-fixture"))]
         if let Some(spawns) = SPAWN_FIXTURE.with(|active| active.borrow().clone()) {
+            let profile = agent.map(|agent| agent.profile);
             spawns.borrow_mut().push((restore, profile, visible));
             return Ok(Self::fixture());
         }
@@ -646,8 +649,8 @@ impl BrowserHandle {
             teardown,
         };
         if super::cef::selected() {
-            super::cef::register(registration, profile)?;
-        } else if profile.is_some() {
+            super::cef::register(registration, agent)?;
+        } else if agent.is_some() {
             return Err(BrowserError::Host(super::AGENT_ENGINE_NEEDED.into()));
         } else {
             runtime::register(registration)?;
@@ -725,6 +728,14 @@ impl BrowserHandle {
     /// [`set_presented`](Self::set_presented), owned by the widget. The worker
     /// runs Servo only while both are true, so neither owner can clobber the
     /// other's decision by writing last in a frame.
+    /// Whether the agent whose pane this is controls it, rather than the
+    /// person. A driven pane stays open and rendering while off screen, and
+    /// opens no input method, dialog or prompt on the person's desktop.
+    pub fn set_driven(&self, driven: bool) -> Result<(), BrowserError> {
+        self.mailbox
+            .update_coalesced(|state| state.driven = Some(driven))
+    }
+
     pub fn set_visible(&self, visible: bool) -> Result<(), BrowserError> {
         self.mailbox
             .update_capture(visible, |state| state.residency = Some(visible))

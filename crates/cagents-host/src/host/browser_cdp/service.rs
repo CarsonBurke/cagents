@@ -76,6 +76,15 @@ impl Service {
             .revoke(lineage);
     }
 
+    /// The lineages holding URLs not yet spent.
+    pub(in crate::host) fn lineages(&self) -> Vec<Lineage> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .tokens
+            .lineages()
+    }
+
     fn listen(self: &Arc<Self>) -> Result<u16, String> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .map_err(|error| format!("listen on a loopback port for browser connections: {error}"))?;
