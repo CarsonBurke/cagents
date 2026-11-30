@@ -522,6 +522,49 @@ class FixtureDevice(Home):
         result = self.ssh_command("--", "fixture-device", "printf reached")
         self.assertEqual((result.returncode, result.stdout), (0, "reached"), result.stderr)
 
+    def open_link(self, command):
+        return subprocess.Popen([*self.matched_caller(), str(self.ssh), "--", "fixture-device", command],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                env=self.env, cwd=self.home)
+
+    def test_a_dropped_link_ends_open_sessions_and_refuses_new_ones(self):
+        link = self.open_link("cat")
+        try:
+            link.stdin.write(b"before\n")
+            link.stdin.flush()
+            self.assertEqual(link.stdout.readline(), b"before\n")
+            (self.device / "drop").touch()
+            self.assertEqual(link.wait(timeout=5), 255)
+            self.assertIn(b"closed by remote host", link.stderr.read())
+            result = self.ssh_command("--", "fixture-device", "printf reached")
+            self.assertEqual((result.returncode, result.stdout), (255, ""))
+            (self.device / "drop").unlink()
+            result = self.ssh_command("--", "fixture-device", "printf reached")
+            self.assertEqual((result.returncode, result.stdout), (0, "reached"), result.stderr)
+        finally:
+            link.kill()
+            link.wait()
+            for stream in (link.stdin, link.stdout, link.stderr):
+                stream.close()
+
+    def test_a_frozen_link_carries_nothing_until_it_thaws(self):
+        link = self.open_link("cat")
+        try:
+            (self.device / "freeze").touch()
+            link.stdin.write(b"held\n")
+            link.stdin.flush()
+            ready, _, _ = select.select([link.stdout], [], [], 0.6)
+            self.assertEqual(ready, [])
+            (self.device / "freeze").unlink()
+            self.assertEqual(link.stdout.readline(), b"held\n")
+            link.stdin.close()
+            self.assertEqual(link.wait(timeout=5), 0)
+        finally:
+            link.kill()
+            link.wait()
+            for stream in (link.stdin, link.stdout, link.stderr):
+                stream.close()
+
     def test_multiplexing_controls_succeed_without_running_anything(self):
         result = self.ssh_command("-O", "exit", "fixture-device")
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -781,7 +781,12 @@ where
         }
     }
     if let TopCommand::Daemon {
-        command: DaemonCommand::Bridge { mobile, pair },
+        command:
+            DaemonCommand::Bridge {
+                mobile,
+                pair,
+                multiplex,
+            },
     } = cli.command
     {
         if let Some(directory) = pair {
@@ -795,6 +800,11 @@ where
         }
         let served = if mobile {
             cagents::mobile::serve_bridge()
+        } else if multiplex {
+            // Before anything that can wait on the daemon, so the computer
+            // that started this knows SSH got this far.
+            cagents::device::report_bridge_started();
+            cagents::device::serve_multiplexed()
         } else {
             // Before anything that can wait on the daemon, so the computer
             // that started this knows SSH got this far.

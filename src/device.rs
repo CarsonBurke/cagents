@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod multiplex;
 #[cfg(test)]
 mod no_start_tests;
 mod output_hangup;
@@ -399,6 +400,8 @@ struct StreamStatus {
     reached: std::sync::atomic::AtomicU8,
     /// The private master socket used by this stream, when multiplexing.
     control: Option<String>,
+    /// The session this stream is carried on, whose progress is its own.
+    session: Mutex<Option<Arc<StreamStatus>>>,
     failure: Mutex<StreamFailure>,
 }
 #[derive(Clone, Default)]
@@ -447,7 +450,16 @@ impl StreamStatus {
             .fetch_max(reached as u8, std::sync::atomic::Ordering::AcqRel);
     }
     fn reached(&self) -> Option<Reached> {
-        match self.reached.load(std::sync::atomic::Ordering::Acquire) {
+        let own = self.reached.load(std::sync::atomic::Ordering::Acquire);
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map_or(0, |session| {
+                session.reached.load(std::sync::atomic::Ordering::Acquire)
+            });
+        match own.max(session) {
             1 => Some(Reached::LoggedIn),
             2 => Some(Reached::BridgeStarted),
             _ => None,
@@ -694,19 +706,6 @@ impl Cancellation {
     fn is_cancelled(&self) -> bool {
         self.flag.load(std::sync::atomic::Ordering::Acquire)
     }
-    /// Waits up to `timeout` for cancellation, and says whether it came.
-    fn wait(&self, timeout: Duration) -> bool {
-        use std::os::fd::AsRawFd;
-        let mut descriptor = libc::pollfd {
-            fd: self.reader.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let milliseconds = libc::c_int::try_from(timeout.as_millis()).unwrap_or(libc::c_int::MAX);
-        // SAFETY: one valid pollfd, which outlives the call.
-        unsafe { libc::poll(&mut descriptor, 1, milliseconds) };
-        self.is_cancelled()
-    }
     fn cancel(&self) {
         self.flag.store(true, std::sync::atomic::Ordering::Release);
         let _ = self.writer.shutdown(std::net::Shutdown::Both);
@@ -784,7 +783,7 @@ impl Drop for Bridge {
         }
     }
 }
-fn join_bounded(worker: thread::JoinHandle<()>, timeout: Duration) {
+fn join_bounded<T>(worker: thread::JoinHandle<T>, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !worker.is_finished() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
@@ -1071,72 +1070,9 @@ fn run_bridge(listener: UnixListener, transport: Arc<Transport>) {
 fn run_bridge_with(
     listener: UnixListener,
     transport: Arc<Transport>,
-    mut accept: impl FnMut(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>,
+    accept: impl FnMut(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>,
 ) {
-    let mut workers = Vec::new();
-    let mut backoff = Duration::ZERO;
-    while !transport.cancelled.is_cancelled() {
-        // Reap completed connections during normal operation, not just on close.
-        let mut index = 0;
-        while index < workers.len() {
-            if thread::JoinHandle::is_finished(&workers[index]) {
-                let _ = workers.swap_remove(index).join();
-            } else {
-                index += 1;
-            }
-        }
-        match accept(&listener) {
-            Ok((stream, _)) => {
-                backoff = Duration::ZERO;
-                let owned = transport.clone();
-                if let Ok(worker) = thread::Builder::new().name("cagents-device-connection".into())
-                    .spawn(move || {
-                        if let Err(error) = forward(&owned, stream)
-                            && !owned.cancelled.is_cancelled()
-                        {
-                            tracing::warn!(device = owned.device.name, %error, "remote daemon connection ended; verify SSH access");
-                        }
-                    }) { workers.push(worker); }
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if wait_transport_io(
-                    listener.as_fd(),
-                    libc::POLLIN,
-                    Some(&transport.cancelled),
-                    None,
-                    None,
-                )
-                .is_err()
-                {
-                    break;
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            // Streams already connected keep working; new connections wait
-            // until there is room for them again.
-            Err(error) if transient_accept_error(&error) => {
-                if backoff.is_zero() {
-                    tracing::warn!(device = transport.device.name, %error, "the device bridge could not accept a connection; retrying");
-                }
-                record_bridge_error(&transport, &error);
-                backoff = (backoff * 2).clamp(Duration::from_millis(10), ACCEPT_BACKOFF_LIMIT);
-                if transport.cancelled.wait(backoff) {
-                    break;
-                }
-            }
-            Err(error) => {
-                tracing::warn!(device = transport.device.name, %error, "the device bridge stopped accepting connections; the next connection starts another");
-                record_bridge_error(&transport, &error);
-                break;
-            }
-        }
-    }
-    transport.cancelled.cancel();
-    drop(listener);
-    let deadline = Instant::now() + MASTER_EXIT_TIMEOUT;
-    for worker in workers {
-        join_bounded(worker, deadline.saturating_duration_since(Instant::now()));
-    }
+    multiplex::run(listener, transport, Arc::new(multiplex::ssh_link), accept);
 }
 /// Spawn one stream. When its master is not listening this stream becomes it
 /// (`ControlMaster=auto`, which also reconnects alone past a stale, unresponsive
@@ -1653,11 +1589,10 @@ impl Receipt {
 /// How much of the end of SSH's stderr is kept for its own error.
 const DIAGNOSTIC_TAIL: usize = 512;
 fn capture_diagnostics(
-    mut stderr: std::process::ChildStderr,
+    mut stderr: impl io::Read + AsFd,
     stop: &Cancellation,
     status: &StreamStatus,
 ) -> ForwardingDiagnostics {
-    use std::io::Read;
     let mut captured = Vec::new();
     let mut tail = std::collections::VecDeque::with_capacity(DIAGNOSTIC_TAIL);
     let mut chunk = [0u8; 1024];
@@ -1771,6 +1706,12 @@ fn forward(transport: &Arc<Transport>, stream: UnixStream) -> io::Result<()> {
 /// it lacks, and find the daemon, starting it unless `--no-start` says not
 /// to. Returns the daemon's socket.
 pub(crate) fn bridge_socket() -> io::Result<PathBuf> {
+    bridge_preflight()?;
+    bridge_daemon_socket()
+}
+
+/// What a bridge checks once, before it serves any connection.
+fn bridge_preflight() -> io::Result<()> {
     if std::env::var_os(crate::agent_execution::AUTHORITY_ENV).is_some() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -1793,11 +1734,23 @@ pub(crate) fn bridge_socket() -> io::Result<PathBuf> {
         let directory = bridge_runtime_directory(std::path::Path::new("/run/user"), unsafe {
             libc::geteuid()
         })?;
-        return Err(Command::new(std::env::current_exe()?)
+        let mut command = Command::new(std::env::current_exe()?);
+        // Started by the same name, so a multiplexed bridge still sees an
+        // upgrade that repoints the link it was invoked through.
+        if let Some(name) = std::env::args_os().next() {
+            command.arg0(name);
+        }
+        return Err(command
             .args(std::env::args_os().skip(1))
             .env("XDG_RUNTIME_DIR", directory)
             .exec());
     }
+    Ok(())
+}
+
+/// The device's daemon socket for one bridged connection, starting the
+/// daemon unless `--no-start` says not to.
+fn bridge_daemon_socket() -> io::Result<PathBuf> {
     if crate::control::daemon_autostart_disabled() {
         crate::terminal::ipc::daemon_socket_path()
     } else {
@@ -1808,7 +1761,24 @@ pub(crate) fn bridge_socket() -> io::Result<PathBuf> {
 /// Runs on the selected host through SSH. stdout contains only framed protocol
 /// bytes; diagnostics stay on stderr. EOF detaches the UI, leaving jobs alive.
 pub fn serve_stdio() -> io::Result<()> {
-    let path = bridge_socket()?;
+    bridge_preflight()?;
+    let stream = connect_bridged_daemon()?;
+    // A single reader owns stdin. Use an unbuffered handle so a readiness
+    // check cannot block while stdio still has bytes buffered in userspace.
+    let stdin = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    relay_stdio(stream, stdin, &mut io::stdout().lock())
+}
+
+/// Every daemon connection the computer that started this makes, over this
+/// one SSH session: `cagents daemon bridge --multiplex`.
+pub fn serve_multiplexed() -> io::Result<()> {
+    multiplex::serve_stdio()
+}
+
+/// Connects one bridged connection to the device's daemon. A daemon that is
+/// absent or between owners is a typed error the bridge reports as such.
+fn connect_bridged_daemon() -> io::Result<UnixStream> {
+    let path = bridge_daemon_socket()?;
     let stream = match crate::control::connect_control_socket(&path, Duration::from_secs(5)) {
         Ok(stream) => stream,
         Err(error)
@@ -1836,10 +1806,7 @@ pub fn serve_stdio() -> io::Result<()> {
         }
         Err(error) => return Err(error),
     };
-    // A single reader owns stdin. Use an unbuffered handle so a readiness
-    // check cannot block while stdio still has bytes buffered in userspace.
-    let stdin = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
-    relay_stdio(stream, stdin, &mut io::stdout().lock())
+    Ok(stream)
 }
 
 fn relay_stdio(
@@ -2263,8 +2230,14 @@ mod tests {
             fs::create_dir(&runtime).unwrap();
             fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
             // The device echoes; what is measured is this computer's side.
+            // It predates multiplexing, so each connection is its own stream,
+            // as with a device running an older cagents.
             let ssh = bin.join("ssh");
-            fs::write(&ssh, b"#!/bin/sh\nexec cat\n").unwrap();
+            fs::write(
+                &ssh,
+                b"#!/bin/sh\ncase \"$*\" in *--multiplex*)\n  echo \"error: unexpected argument '--multiplex' found\" >&2\n  exit 2;;\nesac\nexec cat\n",
+            )
+            .unwrap();
             fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", TEST, "--nocapture"])
@@ -2400,6 +2373,8 @@ mod tests {
                     Err(io::Error::from_raw_os_error(libc::EBADF))
                 })
             });
+            // Accepting is tried once a connection waits.
+            let _waiting = UnixStream::connect(&stopped).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             while !worker.is_finished() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(5));
