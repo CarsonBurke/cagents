@@ -2148,7 +2148,26 @@ structure job refuses missing, symlinked or unlisted suites and shell syntax
 errors in seconds, then the suites run as parallel jobs beside formatting and
 the protocol contract; a long suite is split
 into shards that partition its tests. The `Script contracts` check passes only
-when every job passed. Run the same steps locally:
+when every job passed.
+
+A pull request whose change is only Rust sources (`.rs` files under `src/`,
+`crates/`, `tests/`, `examples/` or `vendor/`) or Markdown, outside
+`tests/fixtures/`, runs only the suites that test or read one of them;
+formatting and the protocol checks always run. Nothing here compiles Rust or
+renders documentation, so most suites cannot be affected by such a change. A
+suite reads one of these files when it is among the suite's `sources`, or
+matches one of its `reads` globs, which scanning suites such as the
+credential guard declare. Any other changed path, any other event, or a diff
+the plan cannot compute runs every suite, and every `main` push runs them all,
+so a dependency the manifest misses is caught as soon as it merges. When a
+suite starts reading Rust sources or Markdown from the checkout, directly or
+through Git, list them in its `sources` or `reads`; `verify` refuses a `reads`
+glob that matches no file. The structure job runs the planner's own suite,
+`tests/script_contracts.py`, before planning, since the selection could skip
+it. When no suite is selected, the suite jobs are skipped and `Script
+contracts` passes on the remaining jobs.
+
+Run the same steps locally:
 
 ```sh
 mise run test:scripts                       # verify, then every job unsharded
@@ -2156,6 +2175,7 @@ mise run test:scripts tooling
 mise run test:scripts "native evidence" 2/3
 mise run ci                                 # with formatting and the protocol checks
 python3 -I -B scripts/script-contracts plan # the CI matrix
+python3 -I -B scripts/script-contracts plan --base origin/main # for this branch's commits
 ```
 
 Locally, each suite prints one line, starting with its name as it begins, such
