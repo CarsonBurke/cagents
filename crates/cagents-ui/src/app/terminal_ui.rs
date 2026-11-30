@@ -405,15 +405,9 @@ mod tests {
     }
 
     fn escape_event() -> keyboard::Event {
-        keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        }
+        crate::app::tests::KeyPress::named(keyboard::key::Named::Escape)
+            .code(keyboard::key::Code::Escape)
+            .event()
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! A private framed peer gates cleanup and owns no providers or real daemon.
 //! Mounted widget events are headless component evidence, not native acceptance.
 use super::*;
+use crate::app::tests::repository_runtime;
 use crate::terminal::ipc::{
     ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage, ServerResponse,
     read_frame, write_frame,
@@ -202,13 +203,6 @@ fn peer_close_retains_a_late_clean_recovery_owner_until_resolution() {
         "app::project_ui::close_edit_regression::peer_close_retains_a_late_clean_recovery_owner_until_resolution",
         Case::RecoveryDuringCleanup,
     );
-}
-
-fn editor(app: &Cagents, card: CardId) -> &RepositoryRuntime {
-    let Some(CardRuntime::Repository(editor)) = app.cards.get(&card) else {
-        panic!("the original editor must remain installed");
-    };
-    editor
 }
 
 async fn repository_output(task: iced::Task<RepositoryAction>) -> RepositoryAction {
@@ -658,13 +652,16 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                     card,
                     overwrite: false,
                 }));
-                assert!(editor(&app, card).is_saving());
+                assert!(repository_runtime(&app, card).is_saving());
                 // Returning to the old disk bytes must not hide the pending
                 // write: is_dirty() alone would miss this late barrier.
                 drop(app.update(Message::Repository(RepositoryAction::Undo { card })));
-                assert!(!editor(&app, card).is_dirty());
-                assert!(editor(&app, card).is_saving());
-                assert_eq!(editor(&app, card).editor_text().as_deref(), Some(BASELINE));
+                assert!(!repository_runtime(&app, card).is_dirty());
+                assert!(repository_runtime(&app, card).is_saving());
+                assert_eq!(
+                    repository_runtime(&app, card).editor_text().as_deref(),
+                    Some(BASELINE)
+                );
                 pending_save = Some(save);
             } else if matches!(case, Case::DurabilityDuringCleanup) {
                 assert!(app.prepare_editor_save(card));
@@ -681,10 +678,10 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                     RepositoryAction::RetainedSaveFinished { result: Ok(outcome), .. }
                         if outcome.recovery_authority().is_none()));
                 drop(app.update(Message::Repository(saved)));
-                assert!(!editor(&app, card).is_dirty());
-                assert!(!editor(&app, card).is_saving());
-                assert!(!editor(&app, card).has_editor_recovery());
-                assert!(editor(&app, card).has_durability_warning());
+                assert!(!repository_runtime(&app, card).is_dirty());
+                assert!(!repository_runtime(&app, card).is_saving());
+                assert!(!repository_runtime(&app, card).has_editor_recovery());
+                assert!(repository_runtime(&app, card).has_durability_warning());
             }
         }
         Case::RecoveryDuringCleanup => {
@@ -714,10 +711,10 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                     }),
                 },
             )));
-            assert!(editor(&app, card).has_editor_recovery());
-            assert!(!editor(&app, card).is_dirty());
-            assert!(!editor(&app, card).is_saving());
-            assert!(!editor(&app, card).has_durability_warning());
+            assert!(repository_runtime(&app, card).has_editor_recovery());
+            assert!(!repository_runtime(&app, card).is_dirty());
+            assert!(!repository_runtime(&app, card).is_saving());
+            assert!(!repository_runtime(&app, card).has_durability_warning());
             assert!(app.operation_recovery_pending());
             recovery = Some((authority, attempts));
         }
@@ -760,7 +757,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
         | Case::SaveDuringCleanup
         | Case::DurabilityDuringCleanup
         | Case::RecoveryDuringCleanup => {
-            assert!(editor(&app, card).blocks_navigation());
+            assert!(repository_runtime(&app, card).blocks_navigation());
             assert!(app.card_state(card).unwrap().existence.is_open());
             assert!(app.sidebar_model.project(project).is_some());
             assert!(app.workspace.card(card).is_some());
@@ -781,12 +778,21 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
                     .any(|entry| entry.notice.message.contains("finish closing it here"))
             );
             if matches!(case, Case::SaveDuringCleanup) {
-                assert_eq!(editor(&app, card).editor_text().as_deref(), Some(BASELINE));
-                assert!(editor(&app, card).is_saving());
+                assert_eq!(
+                    repository_runtime(&app, card).editor_text().as_deref(),
+                    Some(BASELINE)
+                );
+                assert!(repository_runtime(&app, card).is_saving());
             } else if let Some(text) = &edited_text {
-                assert_eq!(editor(&app, card).editor_text().as_ref(), Some(text));
+                assert_eq!(
+                    repository_runtime(&app, card).editor_text().as_ref(),
+                    Some(text)
+                );
             } else {
-                assert_eq!(editor(&app, card).editor_text().as_deref(), Some(BASELINE));
+                assert_eq!(
+                    repository_runtime(&app, card).editor_text().as_deref(),
+                    Some(BASELINE)
+                );
             }
         }
         Case::NoEdit => {
@@ -795,8 +801,11 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             assert!(app.sidebar_model.project(project).is_none());
         }
         Case::ReopenBeforeCompletion => {
-            assert_eq!(editor(&app, card).editor_text().as_deref(), Some(BASELINE));
-            assert!(!editor(&app, card).is_dirty());
+            assert_eq!(
+                repository_runtime(&app, card).editor_text().as_deref(),
+                Some(BASELINE)
+            );
+            assert!(!repository_runtime(&app, card).is_dirty());
             assert!(app.card_state(card).unwrap().existence.is_open());
             assert!(app.sidebar_model.project(project).is_some());
         }
@@ -821,8 +830,8 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             .await
             .unwrap();
             drop(app.update(saved));
-            assert!(!editor(&app, card).is_saving());
-            assert!(editor(&app, card).is_dirty());
+            assert!(!repository_runtime(&app, card).is_saving());
+            assert!(repository_runtime(&app, card).is_dirty());
             // The earlier Undo is still visible. Explicit Discard now adopts
             // the completed save's bytes, rather than throwing that write away.
             app.update(Message::Repository(RepositoryAction::DiscardEdits { card }))
@@ -834,8 +843,8 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             let retry = app.update(Message::OperationRecovery(
                 crate::operation_recovery::Action::Retry(authority.clone()),
             ));
-            assert!(editor(&app, card).has_editor_recovery());
-            assert!(!editor(&app, card).is_dirty());
+            assert!(repository_runtime(&app, card).has_editor_recovery());
+            assert!(!repository_runtime(&app, card).is_dirty());
             assert!(!app.project_ui.close_in_flight.contains(&project));
             let failed = tokio::time::timeout(WAIT, recovery_output(retry))
                 .await
@@ -848,11 +857,14 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
             assert!(!authority.is_resolved());
             assert!(app.operation_recovery_pending());
-            assert!(editor(&app, card).has_editor_recovery());
-            assert!(editor(&app, card).blocks_navigation());
-            assert!(!editor(&app, card).is_dirty());
-            assert!(!editor(&app, card).is_saving());
-            assert_eq!(editor(&app, card).editor_text().as_deref(), Some(BASELINE));
+            assert!(repository_runtime(&app, card).has_editor_recovery());
+            assert!(repository_runtime(&app, card).blocks_navigation());
+            assert!(!repository_runtime(&app, card).is_dirty());
+            assert!(!repository_runtime(&app, card).is_saving());
+            assert_eq!(
+                repository_runtime(&app, card).editor_text().as_deref(),
+                Some(BASELINE)
+            );
             assert!(app.card_state(card).unwrap().existence.is_open());
             assert_eq!(app.project_ui.closing.get(&project), Some(&root));
             assert_eq!(
@@ -865,7 +877,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             let retry = app.update(Message::OperationRecovery(
                 crate::operation_recovery::Action::Retry(authority.clone()),
             ));
-            assert!(editor(&app, card).blocks_navigation());
+            assert!(repository_runtime(&app, card).blocks_navigation());
             assert!(!app.project_ui.close_in_flight.contains(&project));
             let resolved = tokio::time::timeout(WAIT, recovery_output(retry))
                 .await
@@ -883,15 +895,18 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             assert!(!app.project_ui.close_in_flight.contains(&project));
             let resume = app.update(resolved);
             assert!(!app.operation_recovery_pending());
-            assert!(!editor(&app, card).has_editor_recovery());
-            assert_eq!(editor(&app, card).editor_text().as_deref(), Some(BASELINE));
+            assert!(!repository_runtime(&app, card).has_editor_recovery());
+            assert_eq!(
+                repository_runtime(&app, card).editor_text().as_deref(),
+                Some(BASELINE)
+            );
             // A clean resolved editor needs no Reload or incidental file
             // event. Finished itself must resume fresh checked cleanup.
             resume
         } else {
             let reload = app.update(Message::Repository(RepositoryAction::Reload { card }));
             // Reload keeps the old document fenced until its actual read lands.
-            assert!(editor(&app, card).blocks_navigation());
+            assert!(repository_runtime(&app, card).blocks_navigation());
             assert!(!app.project_ui.close_in_flight.contains(&project));
             let mut stream = iced::runtime::task::into_stream(reload).unwrap();
             let loaded = tokio::time::timeout(WAIT, async {
@@ -909,7 +924,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
             .unwrap();
             app.update(loaded)
         };
-        assert!(!editor(&app, card).blocks_navigation());
+        assert!(!repository_runtime(&app, card).blocks_navigation());
         assert!(app.project_ui.close_in_flight.contains(&project));
         assert_eq!(
             app.project_ui.close_generation.get(&project),

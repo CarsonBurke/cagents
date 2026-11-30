@@ -1167,15 +1167,9 @@ mod tests {
     }
 
     fn key(named: keyboard::key::Named) -> keyboard::Event {
-        keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(named),
-            modified_key: keyboard::Key::Named(named),
-            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        }
+        crate::app::tests::KeyPress::named(named)
+            .code(keyboard::key::Code::Tab)
+            .event()
     }
 
     #[test]
