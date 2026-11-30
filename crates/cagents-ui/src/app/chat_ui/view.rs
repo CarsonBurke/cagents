@@ -6327,7 +6327,13 @@ impl Runtime {
                             widget::column::with_children(listed.collect::<Vec<_>>())
                                 .spacing(space::XXS)
                                 .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                            move |text| action(Action::SearchType(target, text)),
+                            move |text| {
+                                action(Action::SearchType(
+                                    target,
+                                    super::SearchPicker::Account,
+                                    text,
+                                ))
+                            },
                         ))
                         .id(card_control_id(target.card, super::ACCOUNT_LIST))
                         .direction(iced::widget::scrollable::Direction::Vertical(
@@ -10262,7 +10268,7 @@ fn model_list<'a>(
             widget::scrollable(crate::interaction::type_to_search(
                 widget::column::with_children(rows)
                     .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                move |text| action(Action::SearchType(target, text)),
+                move |text| action(Action::SearchType(target, super::SearchPicker::Model, text)),
             ))
             .id(card_control_id(target.card, MODEL_LIST))
             .direction(iced::widget::scrollable::Direction::Vertical(

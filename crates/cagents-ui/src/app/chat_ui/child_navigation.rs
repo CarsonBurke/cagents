@@ -1028,7 +1028,13 @@ impl Runtime {
         // A letter typed on a row goes on searching, as it would in the field.
         let list = crate::interaction::type_to_search(
             crate::interaction::keyed_list_rows(list),
-            move |text| action(Action::SearchType(target, text)),
+            move |text| {
+                action(Action::SearchType(
+                    target,
+                    super::SearchPicker::Subagent,
+                    text,
+                ))
+            },
         );
         let header = widget::column::with_children(vec![
             widget::row::with_children(vec![
@@ -1404,6 +1410,26 @@ mod tests {
         assert_eq!(
             Runtime::selected_task(&children[0]),
             Some(children[0].description.as_str()),
+        );
+    }
+
+    /// The chooser, as drawn, sends a letter typed on one of its rows to its
+    /// own search (#5618).
+    #[test]
+    fn a_letter_typed_on_a_chooser_row_searches() {
+        use chat::ToolStatus::*;
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+        std::sync::Arc::make_mut(&mut runtime.snapshot).subagents =
+            vec![named("live", "Explore", Running, false)];
+        runtime.child_picker = Some(runtime.child_picker_for_now());
+        let card = runtime.target.card;
+        assert_eq!(
+            super::super::tests::typed_on_row(
+                runtime.child_picker_view().expect("an open chooser"),
+                card_control_id(card, "chat-subagent-live"),
+                "e",
+            ),
+            [(super::super::SearchPicker::Subagent, "e".to_owned())]
         );
     }
 
