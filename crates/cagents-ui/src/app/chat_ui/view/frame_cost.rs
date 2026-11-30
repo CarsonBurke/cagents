@@ -17,6 +17,16 @@ use std::time::{Duration, Instant};
 
 #[cfg(feature = "measurements")]
 pub(super) mod measurements;
+/// Without the feature, a filter for these workloads selects this instead of
+/// nothing, so a run that forgot the feature fails rather than passes empty.
+#[cfg(not(feature = "measurements"))]
+mod measurements {
+    #[test]
+    #[ignore = "the timing workloads need the cagents-ui `measurements` feature"]
+    fn need_the_measurements_feature() {
+        panic!("build with `--features measurements` to run these timing workloads");
+    }
+}
 
 const WINDOW: Size = Size::new(960.0, 1_200.0);
 
