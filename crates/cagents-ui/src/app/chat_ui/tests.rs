@@ -3550,6 +3550,157 @@ fn history_report_from_loaded_rows_cancels_an_earlier_landing() {
     assert_eq!(chat_runtime(&app, card).scroll_memory.landing(), None);
 }
 
+/// A turn adding items while the reader is above the newest ones pushes
+/// the oldest out of a window that follows them, into the space standing
+/// for unloaded history right where the reader is, and nothing asks for
+/// them back while the reader holds still. Scrolling off the end holds the
+/// window on what they read; coming back to the end follows the turn again.
+#[test]
+fn a_reader_off_the_end_holds_the_window_until_they_return() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = history_fixture(&mut app);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.has_earlier = false;
+    snapshot.history = chat::HistoryExtent {
+        before: 200,
+        after: 0,
+        unfetched: Some(0),
+    };
+    snapshot.items = (0..3)
+        .map(|index| {
+            Arc::new(chat::Item {
+                id: format!("step-{index}"),
+                role: chat::Role::Assistant,
+                content: text("Ran 2 commands"),
+                started_at: None,
+                at: None,
+            })
+        })
+        .collect();
+    handle.publish_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    let unloaded = view::Unloaded {
+        before: 20_000.0,
+        after: 0.0,
+    };
+    let scroll = |top| view::Scroll::new(top, 21_000.0, 400.0).with_unloaded(unloaded);
+
+    // Layout reports at the end leave the window following the turn.
+    drop(app.handle_chat_ui(Action::Scrolled(target, None, scroll(20_600.0), None)));
+    assert!(chat_runtime(&app, card).commands.is_idle());
+    // A wheel up among the loaded rows holds it on its newest item.
+    drop(app.handle_chat_ui(Action::Scrolled(
+        target,
+        None,
+        scroll(20_300.0),
+        Some(view::Page::Earlier),
+    )));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.window_held);
+    assert!(runtime.commands.in_flight().unwrap().seeks());
+    assert_eq!(runtime.sought, None, "no landing moves the reader");
+    settle(&mut app, card, Ok(()));
+    // Reading on does not ask again.
+    drop(app.handle_chat_ui(Action::Scrolled(
+        target,
+        None,
+        scroll(20_250.0),
+        Some(view::Page::Earlier),
+    )));
+    assert!(chat_runtime(&app, card).commands.is_idle());
+    // The turn's new items arrive after the held window, and the jump to
+    // them shows.
+    assert!(!chat_runtime(&app, card).unseen_activity);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.has_later = true;
+    snapshot.history.after = 5;
+    handle.publish_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    assert!(chat_runtime(&app, card).unseen_activity);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.has_later = false;
+    snapshot.history.after = 0;
+    handle.publish_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    // Back at the end, the window follows the turn again.
+    drop(app.handle_chat_ui(Action::Scrolled(
+        target,
+        None,
+        scroll(20_600.0),
+        Some(view::Page::Newer),
+    )));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.window_held);
+    assert_eq!(
+        runtime.commands.in_flight().unwrap().page,
+        Some(view::Page::Latest)
+    );
+    settle(&mut app, card, Ok(()));
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    handle.publish_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    assert_eq!(chat_runtime(&app, card).page_request, None);
+    // End refreshes a held window even when it has no later history.
+    drop(app.handle_chat_ui(Action::Scrolled(
+        target,
+        None,
+        scroll(20_300.0),
+        Some(view::Page::Earlier),
+    )));
+    settle(&mut app, card, Ok(()));
+    assert!(chat_runtime(&app, card).window_held);
+    drop(app.handle_chat_ui(Action::Latest(target)));
+    assert_eq!(
+        chat_runtime(&app, card).commands.in_flight().unwrap().page,
+        Some(view::Page::Latest)
+    );
+}
+
+/// A fling past the loaded rows into the space standing for unloaded
+/// history still moves the window to the reader rather than only holding
+/// it.
+#[test]
+fn a_fling_into_unloaded_history_seeks_the_reader_not_the_window_end() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = history_fixture(&mut app);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.has_earlier = false;
+    snapshot.history = chat::HistoryExtent {
+        before: 200,
+        after: 0,
+        unfetched: Some(0),
+    };
+    snapshot.items = vec![Arc::new(chat::Item {
+        id: "step".into(),
+        role: chat::Role::Assistant,
+        content: text("Ran 2 commands"),
+        started_at: None,
+        at: None,
+    })];
+    handle.publish_snapshot_for_test(snapshot);
+    app.chat_runtime_mut(target).unwrap().refresh();
+    let scroll = view::Scroll::new(10_000.0, 21_000.0, 400.0).with_unloaded(view::Unloaded {
+        before: 20_000.0,
+        after: 0.0,
+    });
+    drop(app.handle_chat_ui(Action::Scrolled(
+        target,
+        None,
+        scroll,
+        Some(view::Page::Earlier),
+    )));
+    let runtime = chat_runtime(&app, card);
+    let sought = runtime.sought.expect("the window moves to the reader");
+    assert!(sought < 200);
+    assert!(runtime.commands.in_flight().unwrap().seeks());
+    assert!(runtime.window_held);
+}
+
 /// A reader who clicked far into history the provider has not handed over
 /// waits there while the window pages back toward them: each page that
 /// arrives off the window's start sends it back there for the next.

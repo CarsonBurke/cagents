@@ -1536,6 +1536,10 @@ impl Scroll {
     pub(super) fn with_unloaded(self, unloaded: Unloaded) -> Self {
         Self { unloaded, ..self }
     }
+    /// The same geometry scrolled to `from_top`.
+    pub(super) fn at(self, from_top: f32) -> Self {
+        Self { from_top, ..self }
+    }
     /// How far the transcript can be scrolled.
     fn travel(self) -> f32 {
         (self.content - self.window).max(0.0)

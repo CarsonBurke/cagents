@@ -39,6 +39,8 @@ word:
   refuse      ends the turn with the `refusal` stop reason
   auth        refuses the prompt until the user signs in
   allowance   refuses the prompt as a login with no usage allowance
+  long        thinks and runs two commands, round after round, for a
+              long live turn (FAKE_ACP_LONG_STEPS rounds, default 160)
   /compact    answers as a compaction command
 
 Anything else is answered with a short thought and a streamed reply.
@@ -61,6 +63,7 @@ Environment switches:
   FAKE_ACP_LOG=FILE         append every frame received, one per line
   FAKE_ACP_BACKGROUND_SECONDS=N
                             how long the `background` turn's command runs
+  FAKE_ACP_LONG_STEPS=N     how many rounds the `long` turn runs
   FAKE_ACP_WORK=FILE        Claude Code transcript lines the `work` turn
                             replays, as tests/fixtures/conversation-work.py
                             writes them
@@ -749,6 +752,8 @@ class Agent:
             stop = self.permission(session)
         elif "hold" in words:
             stop = self.hold(session)
+        elif "long" in words:
+            stop = self.long(session)
         elif "background" in words:
             stop = self.background(session)
         elif "subagent" in words:
@@ -962,6 +967,33 @@ class Agent:
                 return "cancelled"
             self.answer_steered(session)
         self.say(session, "Finished holding.")
+        return "end_turn"
+
+    def long(self, session):
+        """A long live turn as Antigravity streams one: a titled thought,
+        then two commands, again and again, faster than a reader scrolls,
+        until it has run FAKE_ACP_LONG_STEPS rounds (default 160)."""
+        rounds = int(os.environ.get("FAKE_ACP_LONG_STEPS") or 160)
+        for round in range(1, rounds + 1):
+            thought = (f"**Evaluating Current State and Improvement {round}**\n\n"
+                       f"Round {round} checks what the last two commands showed "
+                       "before deciding what to run next.")
+            for start in range(0, len(thought), 16):
+                session.update({"sessionUpdate": "agent_thought_chunk",
+                                "content": {"type": "text", "text": thought[start:start + 16]}})
+            for line in (f"git status --short # round {round}",
+                         f"cargo check --quiet # round {round}"):
+                call = "call_" + uuid.uuid4().hex[:12]
+                session.update({"sessionUpdate": "tool_call", "toolCallId": call, "title": line,
+                                "kind": "execute", "status": "in_progress",
+                                "rawInput": {"CommandLine": line, "Cwd": session.cwd}})
+                session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                                "status": "completed",
+                                "rawOutput": {"output": f"ok {round}\n", "exit_code": 0}})
+            if self.pause(0.15, session):
+                return "cancelled"
+            self.answer_steered(session)
+        self.say(session, f"Finished {rounds} rounds.")
         return "end_turn"
 
     def background(self, session):
