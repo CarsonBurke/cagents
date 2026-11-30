@@ -8,6 +8,7 @@ import { RELEASES_PATH } from "./releases.js";
 
 export const pages = {
   home: { source: "index.html", path: "" },
+  features: { source: "features/index.html", path: "features/" },
   releases: { source: `${RELEASES_PATH}index.html`, path: RELEASES_PATH },
   ...Object.fromEntries(Object.entries(features).map(([name, { path }]) => [name, { source: `${path}index.html`, path }])),
   // GitHub Pages serves it for any address that has no page.

@@ -10,7 +10,7 @@ import { SITE } from "../lib/downloads.js";
 import { escapeHtml } from "../lib/html.js";
 import { PLATFORMS, RELEASE_API } from "../lib/release.js";
 import { RELEASES_API } from "../lib/releases.js";
-import { features, renderFeature } from "../lib/features.js";
+import { features, HUB, renderFeature } from "../lib/features.js";
 import { DIGESTS, previewCard } from "../lib/og.js";
 import { pages } from "../lib/pages.js";
 import { loadScreens } from "../lib/screens.js";
@@ -32,6 +32,14 @@ function node(schema, type) {
   const nodes = schema["@graph"].filter((entry) => entry["@type"] === type);
   assert.equal(nodes.length, 1, `one ${type}`);
   return nodes[0];
+}
+
+// One title first, and no heading skips a level below it.
+function assertOutline(html, page) {
+  const headings = [...html.matchAll(/<h([1-6])\b/g)].map(([, level]) => Number(level));
+  assert.equal(headings.filter((level) => level === 1).length, 1, page);
+  assert.equal(headings[0], 1, page);
+  headings.reduce((previous, level) => (assert.ok(level <= previous + 1, `${page}: h${previous} then h${level}`), level));
 }
 
 function pngSize(image) {
@@ -125,6 +133,7 @@ test("the built home page has a canonical preview and structured data matching i
   assert.match(feed, /^<\?xml version="1\.0" encoding="utf-8"\?>\n<feed xmlns="http:\/\/www\.w3\.org\/2005\/Atom">/);
   assert.deepEqual([...feed.matchAll(/<title>cagents (v[^<]+)<\/title>/g)].map(([, tag]) => tag).slice(0, 2), ["v0.3.0", "v0.2.6"]);
   assert.match(feed, /<updated>2026-12-04T10:00:00Z<\/updated>\n  <author>/, "the feed is as new as its newest release");
+  assert.ok(sitemap.includes(`<loc>${SITE}${HUB.path}</loc>`));
   const titles = new Set([html.match(/<title>([^<]+)<\/title>/)[1]]);
   const descriptions = new Set([html.match(/<meta name="description" content="([^"]+)"/)[1]]);
   for (const path of paths) {
@@ -144,13 +153,23 @@ test("the built home page has a canonical preview and structured data matching i
     assert.equal(node(graph, "WebPage").about["@id"], app["@id"]);
     assert.equal(node(graph, "WebPage").isPartOf["@id"], website["@id"]);
     assert.deepEqual(node(graph, "BreadcrumbList").itemListElement.map(({ name, item }) => [name, item]),
-      [["cagents", SITE], [features[key].name, canonical]]);
-    const headings = [...feature.matchAll(/<h([1-6])\b/g)].map(([, level]) => Number(level));
-    assert.deepEqual(headings, [1, 2]);
+      [["cagents", SITE], [HUB.name, new URL(HUB.path, SITE).href], [features[key].name, canonical]]);
+    assertOutline(feature, path);
+    // The structured answers are the ones the page shows.
+    const faq = node(graph, "FAQPage").mainEntity.map(({ name, acceptedAnswer }) => [name, acceptedAnswer.text]);
+    const shown = [...feature.match(/<section\b[^>]*\bid="faq"[\s\S]*?<\/section>/)[0].matchAll(/<summary>([^<]+)<\/summary>/g)].map(([, question]) => question);
+    assert.ok(faq.length >= 3);
+    assert.deepEqual(faq.map(([question]) => escapeHtml(question)), shown);
+    // Answers are plain text: no markup, and every character reference decoded.
+    for (const [, answer] of faq) assert.ok(answer.length > 40 && !/[<>]|&#?\w+;/.test(answer), answer);
     assert.match(feature, /<img src="\/assets\/[^\"]+\.webp" width="\d+" height="\d+" alt="[^\"]+"/);
     const main = feature.slice(feature.indexOf("<main"), feature.indexOf("</main>"));
-    assert.equal([...main.matchAll(/class="button primary[^\"]*"/g)].length, 1);
-    assert.ok(feature.includes('href="/#downloads"'));
+    // The hero offers each visitor one download.
+    const hero = main.slice(0, main.indexOf("</section>"));
+    for (const platform of ["linux", "mac"]) {
+      assert.equal([...hero.matchAll(/class="button primary[^"]*" data-for="([^"]+)"/g)].filter(([, list]) => list.split(" ").includes(platform)).length, 1, platform);
+    }
+    assert.ok(feature.includes('data-download-item="linux"'), "every feature page closes with the downloads");
     assert.ok(feature.includes('href="/"'));
     if (path === "ceditor/") {
       assert.match(feature, /href="https:\/\/github\.com\/CarsonBurke\/cagents\/blob\/main\/docs\/installation\.md#install-standalone-ceditor-on-linux">Install standalone <span class="arrow-tail">Ceditor/);
@@ -160,13 +179,24 @@ test("the built home page has a canonical preview and structured data matching i
       assert.ok(feature.includes(`href="/${other}"`));
     }
   }
-  assert.equal(titles.size, paths.length + 1);
-  assert.equal(descriptions.size, paths.length + 1);
+  // The features page lists and links every feature.
+  const hub = await readFile(join(outDir, HUB.path, "index.html"), "utf8");
+  titles.add(hub.match(/<title>([^<]+)<\/title>/)[1]);
+  descriptions.add(hub.match(/<meta name="description" content="([^"]+)"/)[1]);
+  assertOutline(hub, HUB.path);
+  const collection = node(structuredData(hub), "CollectionPage");
+  assert.equal(collection.url, new URL(HUB.path, SITE).href);
+  assert.deepEqual(collection.hasPart.map(({ url }) => url), paths.map((path) => new URL(path, SITE).href));
+  for (const path of paths) assert.ok(hub.includes(`<a class="card-link" href="/${path}">`), path);
+  assert.ok(html.includes(`href="/${HUB.path}"`));
+  assert.equal(titles.size, paths.length + 2);
+  assert.equal(descriptions.size, paths.length + 2);
 
   // GitHub Pages serves the not-found page at any depth, so it links only by
   // absolute address, and search engines leave it out.
   const missing = await readFile(join(outDir, "404.html"), "utf8");
   assert.match(missing, /<meta name="robots" content="noindex" \/>/);
+  assertOutline(missing, "404.html");
   assert.doesNotMatch(missing, /rel="canonical"|<!--[\w:-]+-->/);
   assert.doesNotMatch(sitemap, /404/);
   const urls = [...missing.matchAll(/\b(?:href|src)="([^"]+)"/g)].map(([, url]) => url);
@@ -222,19 +252,15 @@ test("the platform and update answers name only the installers the release carri
   assert.match(nothing.at(-1).acceptedAnswer.text, /isn't released yet/);
 });
 
-test("a feature page shows each listed screenshot in order, loading the first eagerly", (t) => {
+test("a feature page leads with its own screenshot, loaded first, and the rest load lazily", () => {
   const screens = loadScreens(new URL("../", import.meta.url));
-  const template = "<!--page-metadata--><main><!--feature-screenshots--><!--related-features--></main>";
-  const { screenshots, captions } = features.chat;
-  t.after(() => Object.assign(features.chat, { screenshots, captions }));
-  features.chat.screenshots = ["agents", "editor"];
-  features.chat.captions = { agents: "The chat" };
-  const html = renderFeature(template, "chat", screens);
-  const images = [...html.matchAll(/<div class="shot pane">[\s\S]*?<img src="\/src\/screens\/([a-z-]+)-dark\.webp"[^>]*(fetchpriority="high"|loading="lazy")/g)]
+  const page = (markers) => `<!--page-metadata--><main><!--feature-hero-->${markers}<!--related-features--></main>`;
+  assert.throws(() => renderFeature(page("<!--screenshot:agents-->"), "chat", screens), /must lead with <!--screenshot:agents:eager-->/);
+  const html = renderFeature(page("<!--screenshot:agents:eager--><!--screenshot:editor-->"), "chat", screens);
+  const images = [...html.matchAll(/<img src="\/src\/screens\/([a-z-]+)-dark\.webp"[^>]*(fetchpriority="high"|loading="lazy")/g)]
     .map(([, name, loading]) => [name, loading]);
   assert.deepEqual(images, [["agents", 'fetchpriority="high"'], ["editor", 'loading="lazy"']]);
-  assert.match(html, /<div class="feature-shots"><figure class="feature-shot"><div class="shot pane">/);
-  assert.match(html, /<\/div><figcaption>The chat<\/figcaption><\/figure>/);
-  features.chat.screenshots = ["accounts"];
-  assert.match(renderFeature(template, "chat", screens), /<div class="shot pane portrait">/);
+  // The other features follow, the chat page's own group first.
+  const related = [...html.matchAll(/<a class="card-link" href="\/([^"]+)">/g)].map(([, path]) => path);
+  assert.deepEqual(related, ["accounts/", "ceditor/"]);
 });

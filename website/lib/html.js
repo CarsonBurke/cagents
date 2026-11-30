@@ -1,2 +1,18 @@
 export const escapeHtml = (text) =>
   String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\u00a0" };
+
+function decodeReference(reference, name) {
+  if (name.startsWith("#")) {
+    const hex = /^#x/i.test(name);
+    return String.fromCodePoint(Number.parseInt(name.slice(hex ? 2 : 1), hex ? 16 : 10));
+  }
+  if (!(name in ENTITIES)) throw new Error(`plainText can't decode ${reference}; write the character itself`);
+  return ENTITIES[name];
+}
+
+// The text of a fragment of HTML, with its whitespace collapsed. A named
+// character reference it doesn't know fails rather than leaking into text.
+export const plainText = (html) =>
+  String(html).replace(/<[^>]*>/g, "").replace(/&(#x[\da-f]+|#\d+|\w+);/gi, decodeReference).replace(/\s+/g, " ").trim();

@@ -1,9 +1,8 @@
 // Turns one page's source into the HTML the site serves. The build and the
 // tests both render pages through this, so they check what visitors get.
 import { renderDownloads } from "./downloads.js";
-import { features, renderFeature } from "./features.js";
+import { featureCard, features, renderFeature, renderHub } from "./features.js";
 import { renderLayout } from "./layout.js";
-import { renderFeaturesMenu } from "./nav.js";
 import { renderArrowLinks } from "./links.js";
 import { renderReleasesPage } from "./releases.js";
 import { renderPage } from "./screens.js";
@@ -12,8 +11,10 @@ import { renderHomeSeo, renderNotFoundSeo } from "./seo.js";
 const renderers = {
   home: (html, { screens, release }) =>
     renderHomeSeo(renderPage(html, { screens }), release, Object.values(features).map(({ summary }) => summary)),
+  features: (html) => renderHub(html),
   releases: (html, { releases }) => renderReleasesPage(html, releases),
-  "not-found": (html) => renderNotFoundSeo(html).replace("<!--feature-cards-->", () => renderFeaturesMenu({ scope: "page" })),
+  "not-found": (html) => renderNotFoundSeo(html)
+    .replace("<!--feature-cards-->", () => Object.values(features).map((page) => featureCard(page)).join("")),
 };
 
 // `page` names the page as lib/pages.js does; `releases` lists the release

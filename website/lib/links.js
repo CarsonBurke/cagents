@@ -6,7 +6,7 @@ import { escapeHtml } from "./html.js";
 
 // A chevron, and a shaft that appears beside it on hover. The down arrow, for
 // links within the page, is the same drawing turned a quarter.
-const ARROW = `<svg class="arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="arrow-shaft" d="M1.5 6h7" /><path class="arrow-head" d="M4.5 2.25 8.25 6 4.5 9.75" /></svg>`;
+export const ARROW = `<svg class="arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="arrow-shaft" d="M1.5 6h7" /><path class="arrow-head" d="M4.5 2.25 8.25 6 4.5 9.75" /></svg>`;
 
 const ANCHOR = /<a\b([^>]*\bclass="(?:[^"]*\s)?arrow-link(?:\s[^"]*)?"[^>]*)>([\s\S]*?)<\/a>/g;
 
