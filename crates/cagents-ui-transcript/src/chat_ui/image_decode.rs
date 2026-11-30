@@ -20,6 +20,7 @@ const PIXEL_BUDGET: usize = 128 * 1024 * 1024;
 pub const DECODE_BUDGET: usize = 512 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = MAX_PIXELS * 16;
 
+/// Semaphores for encoded bytes, decoder working sets and retained pixels.
 pub struct Budget {
     encoded: Arc<tokio::sync::Semaphore>,
     pixels: Arc<tokio::sync::Semaphore>,
@@ -33,8 +34,9 @@ impl Budget {
             decode: Arc::new(tokio::sync::Semaphore::new(DECODE_BUDGET)),
         }
     }
-    /// Waits for `bytes` of transient decoding memory, as encoding a decoded
-    /// image (for Copy image) needs, inside an image worker.
+    /// Waits for `bytes` of transient decoding memory, such as encoding a
+    /// decoded image needs, inside an image worker. It fails only once the
+    /// budget's semaphore is closed, which it never is in practice.
     pub fn admit_transient(&self, bytes: u32) -> Result<tokio::sync::OwnedSemaphorePermit, Loaded> {
         DecodeAdmission::Wait.reserve(&self.decode, bytes)
     }
@@ -139,6 +141,7 @@ impl AsRef<[u8]> for Pixels {
         &self.bytes
     }
 }
+/// The outcome of reading an image within the budget.
 #[derive(Clone)]
 pub enum Loaded {
     Ready(iced::widget::image::Handle),
@@ -162,6 +165,10 @@ fn bounded_handle_within(bytes: Vec<u8>, budget: &Budget, bound: Option<(u32, u3
     )
 }
 
+/// How a read takes the budget's permits: `Defer` returns
+/// [`Loaded::Deferred`] at once when memory is short, for previews read
+/// outside a worker that retry later; `Wait` blocks until it is free, for a
+/// caller that already holds an image worker and needs the whole image.
 #[derive(Clone, Copy)]
 pub enum DecodeAdmission {
     Defer,
@@ -186,6 +193,9 @@ impl DecodeAdmission {
     }
 }
 
+/// Decodes `bytes` into an RGBA handle no larger than `bound`, with its
+/// encoded bytes, decoder working set and retained pixels admitted by
+/// `budget`.
 pub fn decode_handle(
     bytes: &[u8],
     budget: &Budget,

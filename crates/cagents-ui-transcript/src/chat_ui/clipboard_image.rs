@@ -62,7 +62,7 @@ pub enum StagingError {
 }
 
 impl StagingError {
-    pub fn message(&self) -> &str {
+    fn message(&self) -> &str {
         match self {
             Self::Refused(message) | Self::Failed(message) => message,
         }
@@ -88,7 +88,7 @@ fn storage_error(message: String) -> StagingError {
 pub type Progress<'a> = &'a mut dyn FnMut(u64, u64);
 
 #[cfg(test)]
-pub fn save(image: Image, max_bytes: u64) -> Result<crate::chat::Attachment, String> {
+fn save(image: Image, max_bytes: u64) -> Result<crate::chat::Attachment, String> {
     save_checked(
         image,
         max_bytes,
