@@ -96,6 +96,8 @@ SCENES = (
 )
 
 NOT_APPLICABLE = {
+    "agent-browser-scene.sh": "all writes go through native-evidence env, behind the shared guard",
+    "agent-browser-pages.py": "loopback page server; writes only in the directory the guarded scene gives it",
     "chat-footer-scene.sh": "all writes go through native-evidence env/cli",
     "declined-send-scene.sh": "all writes go through native-evidence env/cli",
     "delivery-notices-scene.sh": "all writes go through native-evidence env/cli",

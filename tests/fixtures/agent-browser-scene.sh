@@ -18,8 +18,8 @@
 #   scripts/native-evidence stop
 #
 # `live` starts the page server, opens the fixture's project, starts a channel
-# named "Agent pages" and, in it, the terminal agent bea, whose first turn
-# opens /set: a page that signs bea's profile in with a cookie. It waits for
+# named "Agent pages", shows it and, in it, the terminal agent bea, whose first
+# turn opens /set: a page that signs bea's profile in with a cookie. It waits for
 # the page to load. `agent NAME PATH [COUNT]` starts another agent in the
 # channel that opens PATH COUNT times (default 1); 8 is all an agent may have
 # open, so a popup from its pages is refused. `requests` prints what the
@@ -35,19 +35,22 @@ set -euo pipefail
 
 here=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/scripts/native-evidence}" "$@"; }
+# The shared guard, sent along to run where the fixture is.
+guard=$(<"$here/tests/fixtures/lib/fixture-home.sh")
 # Runs a shell script in the fixture's environment, with the scene's
-# directory in $pages. It writes nowhere outside the marked fixture.
+# directory in $pages. It refuses unless the fixture and the provider
+# configuration it would write to are inside a marked fixture home.
 in_fixture() {
     local script=$1
     shift
     evidence env bash -c '
         set -euo pipefail
-        [ -f "$CAGENTS_EVIDENCE_FIXTURE/.cagents-fixture-root" ] || {
-            echo "agent-browser-scene: $CAGENTS_EVIDENCE_FIXTURE is not a fixture" >&2
-            exit 1
-        }
+        eval "$1"
+        shift
+        require_fixture_home CAGENTS_EVIDENCE_FIXTURE
+        require_fixture_home CLAUDE_CONFIG_DIR
         pages=$CAGENTS_EVIDENCE_FIXTURE/agent-pages
-        '"$script" bash "$@"
+        '"$script" bash "$guard" "$@"
 }
 
 page() {
@@ -56,24 +59,41 @@ page() {
     printf 'http://127.0.0.1:%s%s\n' "$port" "$1"
 }
 
-# How many requests the server has seen for page $1.
-requests_for() {
-    in_fixture 'awk -v page="$1" "\$1 == page" "$pages/requests.log" | wc -l' "$1" | tail -n 1
-}
-
 stop_server() {
     in_fixture '[ ! -s "$pages/server.pid" ] || kill "$(cat "$pages/server.pid")" 2>/dev/null || true
         rm -f "$pages/server.pid"'
 }
 
+# How many open panes agent $1 holds at address $2, as the daemon lists them.
+panes_of() {
+    evidence cli --json browser list |
+        jq -r --arg owner "$1" --arg url "$2" \
+            '[.data.browsers[] | select(.owner == $owner and .url == $url)] | length'
+}
+
+# How many requests the server has seen for page $1.
+requests_for() {
+    in_fixture 'awk -v page="$1" "\$1 == page" "$pages/requests.log" | wc -l' "$1" | tail -n 1
+}
+
+# Waits up to a minute for command $1 ... to succeed.
+await() {
+    for _ in $(seq 60); do
+        "$@" && return 0
+        sleep 1
+    done
+    return 1
+}
+
 # Starts agent $1 in the scene's channel, opening page $2 $3 times in its
-# first turn, and waits for the server to see that many more requests for it.
+# first turn, and waits for the daemon to list that many of its panes there.
+# Only the panes the window shows load, so a page that may be out of view is
+# not waited for.
 start_agent() {
-    local name=$1 path=$2 count=${3:-1} cagents channel url command before seen=0
+    local name=$1 path=$2 count=${3:-1} cagents channel url command
     cagents=$(in_fixture 'printf "%s\n" "$CARGO_TARGET_DIR/dev-runtime/cagents"' | tail -n 1)
     channel=$(in_fixture 'cat "$pages/channel"' | tail -n 1)
     url=$(page "$path")
-    before=$(requests_for "$path")
     command="for page in \$(seq $count); do '$cagents' browser open '$url' || exit; done"
     # The synthetic Claude runs this as a Bash tool call in its next turn,
     # with the authority the daemon gave its session.
@@ -81,13 +101,11 @@ start_agent() {
     evidence cli --json agent spawn --provider claude --surface terminal \
         --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)" \
         --channel "$channel" --name "$name" "Open $path" >/dev/null
-    for _ in $(seq 60); do
-        seen=$(($(requests_for "$path") - ${before:-0}))
-        [ "$seen" -ge "$count" ] && return 0
-        sleep 1
-    done
-    echo "agent-browser-scene: $name opened $seen of $count pages at $path" >&2
-    return 1
+    opened() { [ "$(panes_of "$name" "$url")" -ge "$count" ]; }
+    await opened || {
+        echo "agent-browser-scene: $name opened $(panes_of "$name" "$url") of $count pages at $path" >&2
+        return 1
+    }
 }
 
 serve() {
@@ -120,7 +138,18 @@ live)
     channel=$(evidence cli --json channel spawn --repository "$project" --title 'Agent pages' |
         jq -er '.data.channel.id')
     in_fixture 'printf "%s\n" "$1" >"$pages/channel"' "$channel"
+    # A pane loads only in a channel the window shows, so show this one
+    # by its sidebar row before an agent opens pages in it.
+    shown=false
+    for _ in $(seq 15); do
+        evidence drive click 'Agent pages' >/dev/null 2>&1 && { shown=true; break; }
+        sleep 2
+    done
+    [ "$shown" = true ] || { echo "agent-browser-scene: could not show the channel" >&2; exit 1; }
     start_agent bea /set
+    # bea's page sits beside its pane, in view: wait for it to sign in.
+    signed_in() { [ "$(requests_for /set)" -ge 1 ]; }
+    await signed_in || { echo "agent-browser-scene: bea's page did not load" >&2; exit 1; }
     echo "$channel"
     ;;
 agent)
