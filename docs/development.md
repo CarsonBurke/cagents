@@ -2146,11 +2146,11 @@ request's merge result, which is also where GitHub reads the workflow from, so
 the suite list and the files it tests always come from the same tree. A
 structure job refuses missing, symlinked or unlisted suites and shell syntax
 errors in seconds, then the suites run as parallel jobs beside formatting and
-the protocol contract. The plan packs the suites into jobs of about two and a
-half minutes by how long each took on a hosted runner, recorded in
+the protocol contract. The plan packs the suites into jobs of about two
+minutes by how long each took on a hosted runner, recorded in
 `scripts/script-contracts-durations.json`, and splits a suite longer than
-`SHARD_SECONDS` into shards that partition its tests, so a full run takes about
-as long as its slowest job. The `Script contracts` check passes only when every
+`SHARD_SECONDS` into shards that partition its tests, each with its own
+recorded duration, so a full run takes about as long as its slowest job. The `Script contracts` check passes only when every
 job passed.
 
 A pull request whose change is only Rust sources (`.rs` files under `src/`,
@@ -2197,7 +2197,9 @@ A new `tests/` file that imports `unittest` must be added to a group, or to
 `UNSCHEDULED` when CI deliberately does not run it; `verify` refuses it
 otherwise. A suite without a recorded duration plans as a short one. When
 suites are added or their running time changes much, record the durations of
-a full run, such as a `main` push's, and commit the file:
+a full run, such as a `main` push's, and commit the file. Given several runs'
+logs, it averages them, since a hosted runner's speed varies by a tenth or
+more from run to run:
 
 ```sh
 gh run view RUN_ID --log -R CarsonBurke/cagents | python3 -I -B scripts/script-contracts durations

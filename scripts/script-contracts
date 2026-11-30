@@ -410,7 +410,7 @@ DURATIONS = Path(__file__).resolve().with_name("script-contracts-durations.json"
 # CI packs suites into jobs of about this many seconds each, splitting a suite
 # longer than SHARD_SECONDS into shards so that it packs too. A suite with no
 # recorded duration counts as UNRECORDED_SECONDS until a run records one.
-JOB_SECONDS = 150
+JOB_SECONDS = 120
 SHARD_SECONDS = 75
 UNRECORDED_SECONDS = 15
 # Hosted runners a full run may take at once, beside its other jobs.
@@ -445,7 +445,14 @@ def total_seconds(suite, durations):
 
 
 def shard_count(suite, durations):
-    return max(1, math.ceil(total_seconds(suite, durations) / SHARD_SECONDS))
+    """A suite's shards: about SHARD_SECONDS each, or those recorded while
+    their count stays within one of that and each still fits a job, so the
+    shards keep their tests, and their recorded durations, from run to run."""
+    recorded = durations.get(suite.name)
+    count = max(1, math.ceil(total_seconds(suite, durations) / SHARD_SECONDS))
+    if isinstance(recorded, list) and abs(len(recorded) - count) <= 1 and max(recorded) <= JOB_SECONDS:
+        return len(recorded)
+    return count
 
 
 def shard_seconds(suite, durations):
@@ -830,7 +837,7 @@ def unit_list(text):
 
 def logged_durations(lines):
     """Each suite's seconds in verbose logs, or a sharded one's shards', from
-    runs that logged every shard; the last run of a shard counts."""
+    runs that logged every shard, averaged over the runs logged."""
     shards = {}
     for line in lines:
         _, mark, record = line.partition(DURATION_MARK)
@@ -842,11 +849,11 @@ def logged_durations(lines):
             suite, seconds = entry["suite"], float(entry["seconds"])
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
-        shards.setdefault((suite, count), {})[index] = seconds
+        shards.setdefault((suite, count), {}).setdefault(index, []).append(seconds)
     durations = {}
     for (suite, count), seconds in shards.items():
         if len(seconds) == count:
-            recorded = [max(1, math.ceil(seconds[index])) for index in range(1, count + 1)]
+            recorded = [max(1, math.ceil(sum(seconds[index]) / len(seconds[index]))) for index in range(1, count + 1)]
             durations[suite] = recorded if count > 1 else recorded[0]
     return durations
 

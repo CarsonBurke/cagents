@@ -676,6 +676,12 @@ class Selection(unittest.TestCase):
 
 
 class Packing(unittest.TestCase):
+    def setUp(self):
+        for name, value in (("JOB_SECONDS", 150), ("SHARD_SECONDS", 75)):
+            patch = unittest.mock.patch.object(contracts, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def plan(self, durations, unrecorded=()):
         names = [*durations, *unrecorded]
         jobs = (Job("group", tuple(Suite(name, f"tests/{name}.py") for name in names)),)
@@ -685,7 +691,6 @@ class Packing(unittest.TestCase):
         entries = self.plan({"long": 70, "middle": 60, "short": 50, "shorter": 40, "tiny": 30, "tinier": 25,
                              "least": 25})
         # 300 seconds make two jobs of JOB_SECONDS, the most loaded listed first.
-        self.assertEqual(contracts.JOB_SECONDS, 150)
         self.assertEqual(entries, [
             {"label": "middle and 3 more", "seconds": 160,
              "units": [["middle", "1/1"], ["short", "1/1"], ["tinier", "1/1"], ["least", "1/1"]]},
@@ -708,11 +713,19 @@ class Packing(unittest.TestCase):
             (160, [["evidence", "2/4"], ["evidence", "3/4"], ["evidence", "4/4"], ["doctor", "1/1"]]),
             (140, [["evidence", "1/4"]]),
         ])
-        # Once the total calls for other shards, they split it evenly.
-        entries = self.plan({"evidence": [100, 100]})
-        self.assertEqual(sorted(unit for entry in entries for unit in entry["units"]),
-                         [["evidence", "1/3"], ["evidence", "2/3"], ["evidence", "3/3"]])
-        self.assertEqual(sorted(entry["seconds"] for entry in entries), [67, 133])
+
+    def test_recorded_shards_stay_while_they_still_fit(self):
+        def shards(recorded):
+            return [unit[1] for entry in self.plan({"evidence": recorded}) for unit in entry["units"]]
+
+        # About SHARD_SECONDS each would be three, but the two recorded still fit a job.
+        self.assertEqual(sorted(shards([100, 100])), ["1/2", "2/2"])
+        # One no longer fits, or the total now calls for two more: they split it evenly.
+        self.assertEqual(sorted(shards([160, 40])), ["1/3", "2/3", "3/3"])
+        entries = self.plan({"evidence": [100] * 4})
+        self.assertEqual(sorted(unit[1] for entry in entries for unit in entry["units"]),
+                         [f"{index}/6" for index in range(1, 7)])
+        self.assertEqual([entry["seconds"] for entry in entries], [133, 133, 133])
 
     def test_an_unrecorded_suite_counts_as_a_short_one(self):
         entries = self.plan({"known": 20}, unrecorded=("new",))
@@ -747,7 +760,7 @@ class Durations(Tree):
             contracts.run(self.root, "job", jobs=jobs, verbose=False)
             self.assertNotIn(contracts.DURATION_MARK, read())
 
-    def test_a_suite_counts_the_sum_of_its_shards_only_when_every_shard_logged(self):
+    def test_a_suite_counts_each_shard_only_when_every_shard_logged(self):
         mark = contracts.DURATION_MARK
 
         def line(suite, shard, seconds):
@@ -756,10 +769,10 @@ class Durations(Tree):
         self.assertEqual(contracts.logged_durations([
             line("whole", "1/1", 4.2), line("split", "1/2", 30.0), line("split", "2/2", 40.5),
             line("partial", "1/3", 9.0), line("partial", "3/3", 9.0),
-            # A rerun's shard replaces the earlier one.
+            # Runs of the same shard average.
             line("rerun", "1/1", 50.0), line("rerun", "1/1", 10.0), line("quick", "1/1", 0.1),
             mark + "{broken", mark + '{"suite": "x"}', "unrelated line",
-        ]), {"whole": 5, "split": [30, 41], "rerun": 10, "quick": 1})
+        ]), {"whole": 5, "split": [30, 41], "rerun": 30, "quick": 1})
 
     def test_recording_updates_the_logged_suites_and_keeps_the_rest_in_manifest_order(self):
         path = self.root / "durations.json"
