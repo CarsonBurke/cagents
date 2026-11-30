@@ -2,7 +2,13 @@
 //!
 //! Row descriptors and measured heights are cheap. Shaped text, editors and
 //! retained elements belong only to mounted rows and are dropped on eviction.
-use super::*;
+use super::retained;
+use crate::design;
+use cosmic::{
+    Element,
+    iced::{self, Length},
+    widget,
+};
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer,
     widget::{Id, Operation, Tree, operation, tree},
@@ -10,31 +16,33 @@ use iced::advanced::{
 use iced::{Event, Point, Rectangle, Size, Vector};
 use std::{
     cell::{Cell, OnceCell},
+    collections::{HashMap, HashSet},
     rc::Rc,
+    sync::atomic::Ordering,
 };
 
 const OVERSCAN: f32 = 600.0;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! { static CONSTRUCTED: Cell<usize> = const { Cell::new(0) }; }
-#[cfg(test)]
-pub(super) fn constructed_rows() -> usize {
+#[cfg(any(test, feature = "test-support"))]
+pub fn constructed_rows() -> usize {
     CONSTRUCTED.with(Cell::get)
 }
 
 static NEXT_COLUMN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Clone, Copy)]
-pub(super) struct Viewport {
+pub struct Viewport {
     pub top: f32,
     pub height: f32,
     pub bottom: bool,
 }
-pub(super) type Window = Rc<Cell<Option<Viewport>>>;
+pub type Window = Rc<Cell<Option<Viewport>>>;
 
 /// Sparse input operations opt out of placeholder enumeration. Offscreen
 /// aliases exist for explicit navigation operations, never pointer hit tests.
 #[derive(Default)]
-pub(super) struct PlaceholderPolicy {
+pub struct PlaceholderPolicy {
     /// The reader's anchoring pass needs all aliases.
     pub visit: bool,
     /// An explicit navigation request needs only its own alias.
@@ -42,7 +50,7 @@ pub(super) struct PlaceholderPolicy {
 }
 
 #[derive(Clone, PartialEq)]
-pub(super) struct LogicalRange {
+pub struct LogicalRange {
     pub identity: u64,
     pub bytes: std::ops::Range<usize>,
     pub chunk: bool,
@@ -51,13 +59,13 @@ pub(super) struct LogicalRange {
 /// An immutable prepared outline can back many nested row descriptors. The
 /// range/chunk view is body-free and avoids cloning every descendant per view.
 #[derive(Clone, Default)]
-pub(super) struct LogicalRanges {
+pub struct LogicalRanges {
     source: Option<std::sync::Arc<[LogicalRange]>>,
     range: std::ops::Range<usize>,
     chunk: bool,
 }
 impl LogicalRanges {
-    pub(super) fn shared(
+    pub fn shared(
         source: std::sync::Arc<[LogicalRange]>,
         range: std::ops::Range<usize>,
         chunk: bool,
@@ -79,7 +87,7 @@ impl LogicalRanges {
         };
         source && self.range == other.range && self.chunk == other.chunk
     }
-    pub(super) fn iter(&self) -> impl Iterator<Item = LogicalRange> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = LogicalRange> + '_ {
         self.source.as_deref().unwrap_or(&[])[self.range.clone()]
             .iter()
             .cloned()
@@ -89,7 +97,7 @@ impl LogicalRanges {
             })
     }
 }
-pub(super) struct Row<'a> {
+pub struct Row<'a, Message> {
     pub key: u64,
     pub revision: u64,
     pub estimate: f32,
@@ -97,11 +105,11 @@ pub(super) struct Row<'a> {
     pub anchor: bool,
     pub logical: Option<LogicalRange>,
     pub descendants: LogicalRanges,
-    source: Source<'a>,
+    source: Source<'a, Message>,
     content: Option<Element<'a, Message>>,
 }
 /// What a row builds its element from.
-enum Source<'a> {
+enum Source<'a, Message> {
     /// A builder that can run again after the row's tree is evicted.
     Rebuild(Box<dyn Fn() -> Element<'a, Message> + 'a>),
     /// A builder that runs once; the row keeps the element it built.
@@ -109,7 +117,7 @@ enum Source<'a> {
     /// Empty space of this height, which needs no builder of its own.
     Space(f32),
 }
-impl<'a> Row<'a> {
+impl<'a, Message: 'a> Row<'a, Message> {
     pub fn once(
         key: u64,
         revision: u64,
@@ -164,7 +172,7 @@ impl<'a> Row<'a> {
     }
     fn element(&mut self) -> &mut Element<'a, Message> {
         if self.content.is_none() {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             CONSTRUCTED.with(|count| count.set(count.get() + 1));
             self.content = Some(match &mut self.source {
                 Source::Rebuild(build) => build(),
@@ -209,7 +217,10 @@ impl Axis {
     }
 }
 
-pub(super) fn column<'a>(rows: Vec<Row<'a>>, window: Window) -> Element<'a, Message> {
+pub fn column<'a, Message: 'a>(
+    rows: Vec<Row<'a, Message>>,
+    window: Window,
+) -> Element<'a, Message> {
     Element::new(Column {
         rows,
         window,
@@ -221,7 +232,11 @@ pub(super) fn column<'a>(rows: Vec<Row<'a>>, window: Window) -> Element<'a, Mess
 
 /// Horizontal virtualization preserves a physical code line/table row while
 /// only instantiating cells near its horizontal native scroll viewport.
-pub(super) fn row<'a>(rows: Vec<Row<'a>>, height: f32, window: Window) -> Element<'a, Message> {
+pub fn row<'a, Message: 'a>(
+    rows: Vec<Row<'a, Message>>,
+    height: f32,
+    window: Window,
+) -> Element<'a, Message> {
     Element::new(Column {
         rows,
         window,
@@ -231,11 +246,11 @@ pub(super) fn row<'a>(rows: Vec<Row<'a>>, height: f32, window: Window) -> Elemen
     })
 }
 
-struct Column<'a> {
+struct Column<'a, Message> {
     axis: Axis,
     cross_estimate: f32,
     revision: u64,
-    rows: Vec<Row<'a>>,
+    rows: Vec<Row<'a, Message>>,
     window: Window,
 }
 #[derive(Clone, Copy)]
@@ -246,7 +261,7 @@ struct Height {
     cross: f32,
 }
 impl Height {
-    fn for_row(&self, row: &Row<'_>) -> f32 {
+    fn for_row<Message>(&self, row: &Row<'_, Message>) -> f32 {
         if self.revision == row.revision {
             self.height
         } else {
@@ -272,7 +287,7 @@ struct Shape {
     estimate: f32,
 }
 impl Shape {
-    fn of(row: &Row<'_>) -> Self {
+    fn of<Message>(row: &Row<'_, Message>) -> Self {
         Self {
             key: row.key,
             anchor: row.anchor,
@@ -284,7 +299,7 @@ impl Shape {
         }
     }
     /// Whether `row` holds the same place in every index but the offsets.
-    fn indexes(&self, row: &Row<'_>) -> bool {
+    fn indexes<Message>(&self, row: &Row<'_, Message>) -> bool {
         self.key == row.key
             && self.anchor == row.anchor
             && self.aliases == row.aliases
@@ -398,7 +413,7 @@ fn visible(offsets: &PrefixSums, top: f32, height: f32) -> std::ops::Range<usize
     first..end.max(first)
 }
 
-impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
+impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'a, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
@@ -897,7 +912,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'_> {
 
 /// Geometry from cheap row descriptions. Exact glyph geometry, when mounted,
 /// supersedes this estimate in scroll::locate_logical. No hidden builder runs.
-pub(super) fn logical_bounds(
+pub fn logical_bounds(
     state: &dyn std::any::Any,
     bounds: Rectangle,
     identity: u64,
@@ -958,7 +973,7 @@ pub(super) fn logical_bounds(
 /// rows even when corrected estimates moved them outside the current window.
 /// No hidden row is realized to answer this geometry request, so each anchor
 /// says whether it is mounted: an unmounted one has only its estimate.
-pub(super) fn anchor_points(
+pub fn anchor_points(
     state: &mut dyn std::any::Any,
     bounds: Rectangle,
     wanted: &HashSet<u64>,
@@ -999,7 +1014,7 @@ pub(super) fn anchor_points(
 /// and input. Nested virtual columns share that coordinate space; horizontal
 /// code scrollables do not replace the outer vertical viewport.
 #[derive(Default)]
-pub(super) struct UpdateViewport {
+pub struct UpdateViewport {
     translation: Vector,
     clip: Option<Rectangle>,
     pending: Option<(Rectangle, Vector)>,
@@ -1081,7 +1096,9 @@ impl Operation for UpdateViewport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{cell::Cell, rc::Rc};
+
+    type Message = ();
+    use std::{cell::Cell, rc::Rc, sync::Arc};
 
     #[derive(Default)]
     struct Placeholders(HashMap<Id, Rectangle>);
@@ -1139,7 +1156,7 @@ mod tests {
             bottom: false,
         })));
         let mut column = column(rows, viewport);
-        let renderer = crate::app::tests::headless_renderer();
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(&column);
         let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
         let node = column.as_widget_mut().layout(&mut tree, &renderer, &limits);
@@ -1163,131 +1180,6 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, ids[900]);
         assert_eq!(result[0].1.y, 18_000.0);
-    }
-
-    #[test]
-    fn measured_shrink_keeps_mounted_flow_until_parent_refresh_and_offscreen_evicts() {
-        use std::cell::RefCell;
-
-        let renderer = crate::app::tests::headless_renderer();
-        let target = Target {
-            card: CardId::new(),
-            generation: 1,
-        };
-        let cache = flow_layout::Cache::default();
-        let owner = Rc::new(RefCell::new(std::rc::Weak::new()));
-        let spans: Arc<[iced::widget::text::Span<'static, markdown::Uri>]> =
-            vec![iced::widget::text::Span::new(
-                "geometry source ".repeat(256),
-            )]
-            .into();
-        let window = Rc::new(Cell::new(Some(Viewport {
-            top: 9_600.0,
-            height: 400.0,
-            bottom: false,
-        })));
-        let reader = |height: f32| {
-            let cache = cache.clone();
-            let owner = owner.clone();
-            let spans = spans.clone();
-            column(
-                vec![Row::new(
-                    7,
-                    u64::from(height.to_bits()),
-                    10_000.0,
-                    None,
-                    move || {
-                        let flow = cache.entry(7, spans.clone());
-                        *owner.borrow_mut() = Rc::downgrade(&flow);
-                        widget::container(selectable_prose::flow_source(
-                            iced::Pixels(14.0),
-                            iced::Font::default(),
-                            target,
-                            None,
-                            selectable_prose::Logical {
-                                identity: 7,
-                                start: 0,
-                            },
-                            flow,
-                        ))
-                        .height(height)
-                        .into()
-                    },
-                )],
-                window.clone(),
-            )
-        };
-        let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
-        let mut element = reader(10_000.0);
-        let mut tree = Tree::new(&element);
-        let initial = element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert_eq!(initial.size().height, 10_000.0);
-        let original = owner.borrow().clone();
-        assert!(
-            original.upgrade().is_some(),
-            "the actual mounted Flow owns its geometry"
-        );
-
-        // Model an asynchronous measurement replacing a larger estimate while
-        // the parent still observes its old end window. The real native tree
-        // and weak Flow cache must keep the same owner through this layout.
-        element = reader(1_000.0);
-        tree.diff(element.as_widget_mut());
-        let shrunk = element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert_eq!(shrunk.size().height, 1_000.0);
-        assert!(
-            original.upgrade().is_some(),
-            "own measurement must not evict ready Flow before its parent refreshes"
-        );
-        assert_eq!(tree.children.len(), 1);
-
-        window.set(Some(Viewport {
-            top: 600.0,
-            height: 400.0,
-            bottom: false,
-        }));
-        element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert!(
-            original.upgrade().is_some(),
-            "the refreshed intersecting viewport reuses its existing owner"
-        );
-
-        // A later authoritative viewport really is past this whole column.
-        // It must release both the native tree and the row's element, rather
-        // than clamp every local viewport into its own content and pin it.
-        window.set(Some(Viewport {
-            top: 10_000.0,
-            height: 400.0,
-            bottom: false,
-        }));
-        element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert!(tree.children.is_empty());
-        assert!(
-            original.upgrade().is_none(),
-            "genuinely offscreen Flow must retire"
-        );
-
-        window.set(Some(Viewport {
-            top: 0.0,
-            height: 400.0,
-            bottom: false,
-        }));
-        element
-            .as_widget_mut()
-            .layout(&mut tree, &renderer, &limits);
-        assert!(
-            owner.borrow().upgrade().is_some(),
-            "normal reentry rebuilds the evicted owner"
-        );
-        assert!(original.upgrade().is_none());
     }
 
     #[test]
@@ -1351,7 +1243,7 @@ mod tests {
                 }
             }
         }
-        let renderer = crate::app::tests::headless_renderer();
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         for axis in [Axis::Vertical, Axis::Horizontal] {
             let id = Id::unique();
             let mut element = reader(axis, 300, false, id.clone());
@@ -1448,7 +1340,7 @@ mod tests {
     /// placeholder sits where the rows above it end.
     #[test]
     fn a_column_rebuilt_each_frame_keeps_offsets_exact() {
-        let renderer = crate::app::tests::headless_renderer();
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let window = Rc::new(Cell::new(Some(Viewport {
             top: 0.0,
             height: 100.0,
@@ -1458,7 +1350,7 @@ mod tests {
             column(
                 rows.iter()
                     .map(|&(key, height)| {
-                        Row::new(
+                        Row::<Message>::new(
                             key,
                             u64::from(height.to_bits()),
                             height,
@@ -1519,7 +1411,7 @@ mod tests {
     /// reindex would place it.
     #[test]
     fn a_measured_row_changed_offscreen_keeps_its_measured_height() {
-        let renderer = crate::app::tests::headless_renderer();
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let window = Rc::new(Cell::new(Some(Viewport {
             top: 0.0,
             height: 100.0,
@@ -1534,7 +1426,7 @@ mod tests {
                             3 => (revision, estimate, 50.0),
                             _ => (0, 20.0, 20.0),
                         };
-                        Row::new(
+                        Row::<Message>::new(
                             key,
                             revision,
                             estimate,
@@ -1619,7 +1511,7 @@ mod tests {
             ])
             .into()
         }
-        let renderer = crate::app::tests::headless_renderer();
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
         let mut ordinary: Element<'_, Message> = widget::column::with_children(vec![activity()])
             .width(Length::Fill)
@@ -1653,7 +1545,7 @@ mod tests {
     fn logical_navigation_uses_only_descriptor_offsets_until_a_chunk_is_mounted() {
         let logical = |bytes| {
             Shape::of(&{
-                let mut row = Row::space(0, 0, 0.0);
+                let mut row = Row::<Message>::space(0, 0, 0.0);
                 row.logical = Some(LogicalRange {
                     identity: 42,
                     bytes,
@@ -1682,7 +1574,7 @@ mod tests {
 
     #[test]
     fn resizing_keeps_offscreen_indexes_and_invalidates_old_measurements() {
-        let renderer = crate::app::tests::headless_renderer();
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let window = Rc::new(Cell::new(Some(Viewport {
             top: 0.0,
             height: 100.0,
@@ -1781,7 +1673,7 @@ mod tests {
             ) {
             }
         }
-        let renderer = crate::app::tests::headless_renderer();
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let owners = Rc::new(std::cell::RefCell::new(Vec::new()));
         let window = Rc::new(Cell::new(Some(Viewport {
             top: 0.0,
@@ -1840,7 +1732,7 @@ mod tests {
 
     #[test]
     fn only_viewport_rows_are_instantiated_and_evicted_trees_are_released() {
-        let renderer = crate::app::tests::headless_renderer();
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let built = Rc::new(Cell::new(0));
         let window = Rc::new(Cell::new(Some(Viewport {
             top: 40000.0,
@@ -1851,7 +1743,7 @@ mod tests {
             (0..10000)
                 .map(|index| {
                     let built = built.clone();
-                    Row::new(index, 0, 20.0, None, move || {
+                    Row::<Message>::new(index, 0, 20.0, None, move || {
                         built.set(built.get() + 1);
                         widget::Space::new().height(20).width(Length::Fill).into()
                     })

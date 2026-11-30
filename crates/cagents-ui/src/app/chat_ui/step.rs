@@ -490,7 +490,7 @@ impl Runtime {
     pub(super) fn step_strip<'a>(
         &self,
         turn: &turn::Turn,
-        steps: impl FnOnce() -> Vec<virtualized::Row<'a>>,
+        steps: impl FnOnce() -> Vec<virtualized::Row<'a, Message>>,
     ) -> Element<'a, Message> {
         let target = self.target;
         let key = turn.key.as_str();

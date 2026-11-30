@@ -350,7 +350,7 @@ impl Rhythm {
 /// Existing action footers provide separation. Count that space toward the
 /// next semantic boundary instead of adding another gap after an invisible row.
 struct VirtualRows<'a> {
-    children: Vec<virtualized::Row<'a>>,
+    children: Vec<virtualized::Row<'a, Message>>,
     /// The kind of the last row drawn, which the next row's gap is measured
     /// from. A row that draws nothing leaves it as it was.
     last: Option<Rhythm>,
@@ -412,7 +412,7 @@ impl<'a> VirtualRows<'a> {
     /// is spaced from the one before it as if it were not there.
     fn append(
         &mut self,
-        mut row: virtualized::Row<'a>,
+        mut row: virtualized::Row<'a, Message>,
         rhythm: Option<Rhythm>,
         footer: f32,
     ) -> usize {
@@ -8986,7 +8986,7 @@ fn child_placeholder(agent: &chat::Subagent, closing: bool) -> Option<&'static s
 /// among its steps: a finished thought's line, which only its time names.
 /// It keeps a step row's height and the air above it, so the strip's pitch
 /// is unchanged.
-fn pause_row<'a>(id: &str, millis: u64) -> virtualized::Row<'a> {
+fn pause_row<'a>(id: &str, millis: u64) -> virtualized::Row<'a, Message> {
     let label = format!("Thought for {}", disclosure::duration(millis));
     virtualized::Row::once(
         selection::logical_identity(id, &[9]),

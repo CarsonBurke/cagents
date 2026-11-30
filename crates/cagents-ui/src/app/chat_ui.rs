@@ -81,9 +81,9 @@ macro_rules! application_atomic {
 // `chat_ui::fold`, from when they were this module's.
 pub(super) use cagents_ui_transcript::chat_ui::patch_view;
 use cagents_ui_transcript::chat_ui::{
-    attachment_draft, attachment_tile, draft_choice, draft_images, find, fold, hover, markdown,
-    markdown_source, monospace, pull_request_links, reader_source, reasoning, revised, row_owners,
-    tool_title, unloaded,
+    attachment_draft, attachment_tile, draft_choice, draft_images, find, fold, hover, layout,
+    markdown, markdown_source, monospace, pull_request_links, reader_source, reasoning, retained,
+    revised, row_owners, tool_title, unloaded, virtualized,
 };
 mod artifacts;
 mod auth_recovery;
@@ -117,7 +117,6 @@ mod kept_draft;
 use kept_draft::ConfirmedLoss;
 use revised::Revised;
 mod held_first_send;
-mod layout;
 mod literal_content;
 mod logical_prose;
 mod opening_name;
@@ -132,7 +131,6 @@ mod prose;
 mod prose_document;
 pub(super) use pull_request_links::Board as PullRequestBoard;
 mod reattach;
-mod retained;
 pub(super) use closed_draft::closed_draft_source_matches;
 pub(super) mod blocked_recovery;
 pub(in crate::app) use update_recovery::UpdateWait;
@@ -150,7 +148,6 @@ mod tool_text;
 mod turn;
 mod update_recovery;
 mod view;
-mod virtualized;
 mod warm;
 
 pub(super) fn invalidate_copy_intent() {

@@ -14,7 +14,11 @@
 //! font changed while it runs reaches a kept exchange's measurements the next
 //! time the exchange changes or is given different room.
 
-use super::*;
+use cagents::performance::chat_stage::{self, Stage};
+use cosmic::{
+    Element,
+    iced::{self, Length},
+};
 use iced::advanced::{
     Clipboard, Layout, Shell, Widget,
     clipboard::DndDestinationRectangles,
@@ -24,11 +28,11 @@ use iced::advanced::{
 use iced::{Event, Rectangle, Size, Vector};
 use std::cell::RefCell;
 
-type Dyn<'a> = dyn Widget<Message, cosmic::Theme, cosmic::Renderer> + 'a;
+type Dyn<'a, Message> = dyn Widget<Message, cosmic::Theme, cosmic::Renderer> + 'a;
 
 /// An exchange kept for as long as `fingerprint` names what it draws, built by
 /// `build` only when it does not.
-pub(super) fn kept<'a>(
+pub fn kept<'a, Message: 'static>(
     fingerprint: u64,
     build: impl Fn() -> Element<'static, Message> + 'a,
 ) -> Element<'a, Message> {
@@ -41,12 +45,12 @@ pub(super) fn kept<'a>(
 
 /// Bracket an exchange so an operation that changes descendant layout can
 /// discard its cached node, including changes made during a layout pass.
-pub(super) enum LayoutInvalidation {
+pub enum LayoutInvalidation {
     Enter,
     Exit { changed: bool },
 }
 
-struct Retained<'a> {
+struct Retained<'a, Message> {
     fingerprint: u64,
     build: Box<dyn Fn() -> Element<'static, Message> + 'a>,
     /// The tree of an element built by `state`, handed to `children`, which
@@ -56,39 +60,38 @@ struct Retained<'a> {
 
 /// What a kept exchange keeps: its element, what it was built for, and its
 /// last layout with the limits it was computed for.
-#[derive(Default)]
-struct Memo {
+struct Memo<Message> {
     kept: Option<(u64, Element<'static, Message>)>,
     laid_out: Option<(layout::Limits, layout::Node)>,
 }
 
-impl Memo {
+impl<Message> Memo<Message> {
     fn fingerprint(&self) -> Option<u64> {
         self.kept.as_ref().map(|(fingerprint, _)| *fingerprint)
     }
 }
 
-impl<'a> Retained<'a> {
+impl<Message: 'static> Retained<'_, Message> {
     /// The element this frame draws and the tree it draws from.
-    fn parts<'t>(&'t mut self, tree: &'t mut Tree) -> (&'t mut Dyn<'t>, &'t mut Tree) {
+    fn parts<'t>(&'t mut self, tree: &'t mut Tree) -> (&'t mut Dyn<'t, Message>, &'t mut Tree) {
         let Tree {
             state, children, ..
         } = tree;
-        let memo = state.downcast_mut::<Memo>();
+        let memo = state.downcast_mut::<Memo<Message>>();
         let (_, element) = memo.kept.as_mut().expect("a kept exchange is built");
         (element.as_widget_mut(), &mut children[0])
     }
 
-    fn parts_ref<'t>(&'t self, tree: &'t Tree) -> (&'t Dyn<'t>, &'t Tree) {
-        let memo = tree.state.downcast_ref::<Memo>();
+    fn parts_ref<'t>(&'t self, tree: &'t Tree) -> (&'t Dyn<'t, Message>, &'t Tree) {
+        let memo = tree.state.downcast_ref::<Memo<Message>>();
         let (_, element) = memo.kept.as_ref().expect("a kept exchange is built");
         (element.as_widget(), &tree.children[0])
     }
 }
 
-impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Retained<'_> {
+impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Retained<'_, Message> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Memo>()
+        tree::Tag::of::<Memo<Message>>()
     }
 
     fn state(&self) -> tree::State {
@@ -108,7 +111,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Retained<'_> {
         let Tree {
             state, children, ..
         } = tree;
-        let memo = state.downcast_mut::<Memo>();
+        let memo = state.downcast_mut::<Memo<Message>>();
         if memo.fingerprint() == Some(self.fingerprint) {
             return;
         }
@@ -130,7 +133,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Retained<'_> {
         renderer: &cosmic::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        if let Some((kept_limits, node)) = &tree.state.downcast_ref::<Memo>().laid_out
+        if let Some((kept_limits, node)) = &tree.state.downcast_ref::<Memo<Message>>().laid_out
             && kept_limits == limits
         {
             let _stage = chat_stage::scope(Stage::RetainedClone);
@@ -138,7 +141,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Retained<'_> {
         }
         let (element, child) = self.parts(tree);
         let node = element.layout(child, renderer, limits).share_children();
-        tree.state.downcast_mut::<Memo>().laid_out = Some((*limits, node.clone()));
+        tree.state.downcast_mut::<Memo<Message>>().laid_out = Some((*limits, node.clone()));
         node
     }
 
@@ -155,7 +158,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Retained<'_> {
         let mut exit = LayoutInvalidation::Exit { changed: false };
         operation.custom(None, layout.bounds(), &mut exit);
         if matches!(exit, LayoutInvalidation::Exit { changed: true }) {
-            tree.state.downcast_mut::<Memo>().laid_out = None;
+            tree.state.downcast_mut::<Memo<Message>>().laid_out = None;
         }
     }
 
@@ -182,7 +185,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Retained<'_> {
             child, event, layout, cursor, renderer, clipboard, &mut inner, viewport,
         );
         if inner.is_layout_invalid() {
-            tree.state.downcast_mut::<Memo>().laid_out = None;
+            tree.state.downcast_mut::<Memo<Message>>().laid_out = None;
         }
         shell.merge(inner, std::convert::identity);
     }
@@ -250,6 +253,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Retained<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Message = ();
+    use cosmic::widget;
     use iced::advanced::clipboard;
     use iced::runtime::{UserInterface, user_interface::Cache};
     use std::cell::Cell;
@@ -310,7 +316,7 @@ mod tests {
     impl Frames {
         fn new() -> Self {
             Self {
-                renderer: crate::app::tests::headless_renderer(),
+                renderer: crate::ui_controls::accessibility_probe::headless_renderer(),
                 cache: Cache::new(),
                 layouts: Rc::default(),
             }
@@ -354,8 +360,8 @@ mod tests {
 
     #[test]
     fn retained_layouts_share_descendants_and_place_each_root_independently() {
-        let renderer = crate::app::tests::headless_renderer();
-        let mut element = kept(1, || {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut element = kept::<Message>(1, || {
             widget::container(widget::Space::new().width(Length::Fill).height(20))
                 .padding(5)
                 .into()

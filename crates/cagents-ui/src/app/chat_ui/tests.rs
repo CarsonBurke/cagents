@@ -1034,7 +1034,8 @@ fn preview_pressure_admits_newer_images_only_after_retained_trees_release_pixels
         let handle = runtime.cache[&item.id].image.clone().unwrap();
         // Exercise the real Memo's retained content, not just a handle
         // variable: dropping the frame leaves its tree owning pixels.
-        let mut frame = retained::kept(1, move || iced::widget::image(handle.clone()).into());
+        let mut frame =
+            retained::kept::<Message>(1, move || iced::widget::image(handle.clone()).into());
         let mut tree = Tree::new(frame.as_widget());
         frame.as_widget_mut().layout(
             &mut tree,
