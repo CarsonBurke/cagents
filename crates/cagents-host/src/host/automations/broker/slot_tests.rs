@@ -491,6 +491,7 @@ fn an_update_drain_holds_new_automation_turns_until_it_ends() {
     let (_, waiting) = fixture.waiting("Slot wait during a drain", now);
     // A firing claimed before the drain, given a slot of its own, whose run
     // ends before the scheduler next looks: only the drained wake settles it.
+    // Its launch is left out, so the run is ended here as its provider would.
     fixture
         .registry
         .lock()
@@ -503,7 +504,33 @@ fn an_update_drain_holds_new_automation_turns_until_it_ends() {
         .claim(&fixture.create("Claimed before a drain"), now)
         .firing;
     assert!(claimed.run.is_some(), "{claimed:?}");
-    fixture.settled(&claimed);
+    {
+        use crate::agent_execution::{State, Update};
+        let run = claimed.run.unwrap();
+        let mut registry = fixture.registry.lock().unwrap();
+        let revision = registry.agent_run(run).unwrap().revision;
+        let started = registry
+            .update_agent_run(
+                run,
+                revision,
+                Update::Started {
+                    provider_key: "claimed-turn".into(),
+                },
+                now + 2,
+            )
+            .unwrap();
+        registry
+            .update_agent_run(
+                run,
+                started.revision,
+                Update::Finished {
+                    state: State::Succeeded,
+                    result: Default::default(),
+                },
+                now + 3,
+            )
+            .unwrap();
+    }
     assert!(fixture.saved(&claimed).state.is_active());
     let manual = fixture.create("Manual during a drain");
     let scheduled = fixture.create("Scheduled during a drain");
