@@ -19,7 +19,7 @@ use std::io;
 ///
 /// Returns the underlying error when the clock cannot be read.
 #[cfg(target_os = "linux")]
-pub(crate) fn start_ticks_now() -> io::Result<u64> {
+pub fn start_ticks_now() -> io::Result<u64> {
     let ticks = u128::from(clock_ticks_per_second()?);
     u64::try_from(since_boot()?.as_nanos() * ticks / 1_000_000_000).map_err(io::Error::other)
 }
@@ -32,7 +32,7 @@ pub(crate) fn start_ticks_now() -> io::Result<u64> {
 ///
 /// Never fails on Darwin. The signature matches the Linux reading, which can.
 #[cfg(target_os = "macos")]
-pub(crate) fn start_ticks_now() -> io::Result<u64> {
+pub fn start_ticks_now() -> io::Result<u64> {
     // libc deprecates its binding in favour of the mach2 crate; one function
     // from <mach/mach_time.h> doesn't warrant another dependency.
     unsafe extern "C" {

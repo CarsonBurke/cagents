@@ -1,7 +1,7 @@
 //! Bounded synchronous process execution shared by UI services and daemon workers.
 
 #[cfg(any(feature = "host", feature = "ui", test))]
-pub(crate) mod clock;
+pub mod clock;
 pub mod identity;
 mod image;
 #[cfg(target_os = "macos")]
@@ -24,7 +24,7 @@ pub(crate) use image::{mapped_executable_identity, mapped_region_identity};
 
 use crate::descriptor::set_nonblocking;
 #[cfg(all(target_os = "macos", feature = "host"))]
-pub(crate) use identity::group_members;
+pub use identity::group_members;
 use identity::{child_exit_status, child_identity};
 #[cfg(all(test, target_os = "linux"))]
 use std::os::fd::FromRawFd;

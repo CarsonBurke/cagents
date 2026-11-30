@@ -25,12 +25,12 @@ mod worker;
 
 /// Raw PTY bytes retained per terminal transcript. Full-screen apps repaint
 /// constantly, so an unbounded log turns one animated pane into endless writes.
-pub(crate) const DEFAULT_TRANSCRIPT_MAX_BYTES: u64 = 1 << 20;
+pub const DEFAULT_TRANSCRIPT_MAX_BYTES: u64 = 1 << 20;
 
 /// Appended once when a writer drops output at the cap. Pruning allows room
 /// for this marker in addition to the PTY bytes.
 #[cfg(any(feature = "host", feature = "ui"))]
-pub(crate) const TRANSCRIPT_TRUNCATED_MARKER: &[u8] =
+pub const TRANSCRIPT_TRUNCATED_MARKER: &[u8] =
     b"\n[cagents transcript truncated: size cap reached]\n";
 
 /// The holder may take this long to report a newly spawned process. Keep the
@@ -46,15 +46,14 @@ pub use hosted::{
 };
 pub use hosted::{connect_ready_daemon_for_explicit_action, existing_daemon_socket_path};
 pub use snapshot::{
-    CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, RenderSnapshot, Rgb,
-    RowSnapshot, ScrollSnapshot, Underline,
+    CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, HyperlinkSpan, RenderSnapshot,
+    Rgb, RowSnapshot, ScrollSnapshot, Underline,
 };
 #[cfg(feature = "ui")]
 pub use surface::TerminalSurface;
 pub use types::{
     KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton, MouseInput, PasteOrigin,
-    TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize,
-    TerminalStartError, TerminalWake,
+    TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize, TerminalWake,
 };
 #[cfg(feature = "ui")]
 pub use widget::ReviewInputBarrier;
@@ -68,6 +67,8 @@ pub use worker::RenderStreamFixture;
 pub use worker::TerminalHandle;
 #[cfg(feature = "host")]
 pub use worker::TerminalRetirement;
+#[cfg(feature = "host")]
+pub use worker::TerminalStartError;
 #[cfg(feature = "host")]
 pub use worker::UpgradeSnapshot;
 #[cfg(feature = "host")]

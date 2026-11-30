@@ -14,6 +14,8 @@ mod pty_reader;
 #[cfg(test)]
 mod pty_reader_tests;
 mod scrollback_compression;
+mod search;
+mod visual;
 
 use close_processes::{FrozenFamily, RootIdentity, SessionStatus};
 use pty_reader::Reader;
@@ -56,15 +58,26 @@ use crate::{
 };
 
 use super::{
-    TRANSCRIPT_TRUNCATED_MARKER, TerminalTheme,
-    service_init::ServiceInit,
-    snapshot::{RenderSnapshot, VisualResources},
-    types::{
-        KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton, MouseInput, PasteOrigin,
-        TerminalConfig, TerminalEvent, TerminalKey, TerminalSendError, TerminalSize,
-        TerminalStartError, TerminalWake,
-    },
+    KeyAction, KeyInput, KeyModifiers, MouseAction, MouseButton, MouseInput, PasteOrigin,
+    RenderSnapshot, TRANSCRIPT_TRUNCATED_MARKER, TerminalConfig, TerminalEvent, TerminalKey,
+    TerminalSendError, TerminalSize, TerminalTheme, TerminalWake, service_init::ServiceInit,
 };
+use visual::VisualResources;
+
+#[derive(Debug, thiserror::Error)]
+pub enum TerminalStartError {
+    #[error("terminal worker failed to start: {0}")]
+    Worker(String),
+    #[error("terminal worker exited before startup completed")]
+    WorkerExited,
+    /// The original worker and already-read output remain owned. This is not
+    /// a successful startup, and callers must retain the handle for recovery.
+    #[error("terminal startup retained original custody: {message}")]
+    CustodyRetained {
+        handle: TerminalHandle,
+        message: String,
+    },
+}
 
 const PTY_READ_SIZE: usize = 16 * 1024;
 const PTY_BATCH_LIMIT: usize = 256 * 1024;
@@ -4723,7 +4736,7 @@ impl Worker {
                     let _ = reply.send(if self.visual.is_none() {
                         Ok(base)
                     } else {
-                        super::snapshot::capture_viewport(
+                        visual::capture_viewport(
                             &self.terminal,
                             &base,
                             offset,
@@ -4989,7 +5002,7 @@ impl Worker {
                 case_sensitive,
                 latest,
             } => {
-                match super::search::search(&self.terminal, &query, case_sensitive, || {
+                match search::search(&self.terminal, &query, case_sensitive, || {
                     latest.load(Ordering::Acquire) != request
                 }) {
                     Ok(Some((matches, truncated))) => self.emit(TerminalEvent::SearchResults {
@@ -5009,7 +5022,7 @@ impl Worker {
                 self.publish_snapshot(true);
             }
             Command::CopySelection { request, selection } => {
-                match super::search::selected_text(&self.terminal, selection) {
+                match search::selected_text(&self.terminal, selection) {
                     Ok(text) => self.emit(TerminalEvent::ClipboardText { request, text }),
                     Err(error) => self.error("copy terminal selection", error),
                 }
@@ -5423,7 +5436,7 @@ impl Worker {
         let base = self.published.snapshot.load_full();
         for (offset, rows, reply, _permit) in std::mem::take(&mut self.viewport_reads) {
             let rows = rows.unwrap_or(base.rows);
-            let result = super::snapshot::capture_viewport(&self.terminal, &base, offset, rows)
+            let result = visual::capture_viewport(&self.terminal, &base, offset, rows)
                 .map_err(|error| error.to_string());
             let _ = reply.send(result);
         }

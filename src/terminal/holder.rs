@@ -43,7 +43,7 @@ pub struct Recovery {
 }
 
 impl Recovery {
-    pub(super) fn compact_history(mut self) -> Result<Self, String> {
+    pub fn compact_history(mut self) -> Result<Self, String> {
         if self.archived_history.is_none() && self.previous_sources.len() > 1 {
             let store = crate::upgrade::handoff::Store::discover()?;
             let archived =
@@ -57,7 +57,7 @@ impl Recovery {
         Ok(self)
     }
 
-    pub(super) fn transfer_history_from(mut self, current: &Self) -> Result<Self, String> {
+    pub fn transfer_history_from(mut self, current: &Self) -> Result<Self, String> {
         let Some(prior) = &current.archived_history else {
             return self.compact_history();
         };
@@ -80,7 +80,7 @@ impl Recovery {
         Ok(self)
     }
 
-    pub(super) fn preserves_history(&self, current: &Self) -> Result<bool, String> {
+    pub fn preserves_history(&self, current: &Self) -> Result<bool, String> {
         if let (Some(reference), Some(prior)) = (&self.archived_history, &current.archived_history)
         {
             if self.source == current.source {
@@ -105,7 +105,7 @@ impl Recovery {
             .all(|source| next.previous_sources.contains(source)))
     }
 
-    pub(super) fn with_history(mut self) -> Result<Self, String> {
+    pub fn with_history(mut self) -> Result<Self, String> {
         if let Some(reference) = self.archived_history.take() {
             let store = crate::upgrade::handoff::Store::observe_existing()?
                 .ok_or("The terminal holder lineage store is missing")?;
@@ -137,7 +137,7 @@ impl Recovery {
         Ok(self)
     }
 
-    pub(super) fn legacy_history(
+    pub fn legacy_history(
         &self,
         record: &Record,
     ) -> Result<Option<Option<crate::upgrade::handoff::TerminalHistory>>, String> {
@@ -147,7 +147,7 @@ impl Recovery {
         )
     }
 
-    pub(super) fn bind_legacy_history(&self, record: &Record) -> Result<(), String> {
+    pub fn bind_legacy_history(&self, record: &Record) -> Result<(), String> {
         crate::upgrade::handoff::Store::discover()?.write_holder_lineage_binding(
             record,
             cleanup::digest(&self.source)?,
@@ -155,7 +155,7 @@ impl Recovery {
         )
     }
 
-    pub(crate) fn validate(&self, boot: &BootId, terminal: TerminalId) -> Result<(), String> {
+    pub fn validate(&self, boot: &BootId, terminal: TerminalId) -> Result<(), String> {
         let proof = self
             .source
             .continuity

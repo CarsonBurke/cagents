@@ -118,7 +118,7 @@ pub fn wait_for_activity(
 /// retry opens the winner's file, or reports `EEXIST` under `O_EXCL`. A
 /// removed directory keeps answering `ENOENT`, which is returned once the
 /// bounded retries are spent.
-pub(crate) fn openat(
+pub fn openat(
     directory: RawFd,
     name: &std::ffi::CStr,
     flags: libc::c_int,
@@ -148,7 +148,7 @@ pub(crate) fn openat(
 
 /// Marks `descriptor` close-on-exec, which Linux sets at creation instead.
 #[cfg(target_os = "macos")]
-pub(crate) fn set_close_on_exec(descriptor: BorrowedFd<'_>) -> io::Result<()> {
+pub fn set_close_on_exec(descriptor: BorrowedFd<'_>) -> io::Result<()> {
     // SAFETY: the descriptor is borrowed for the call; FD_CLOEXEC is the only flag.
     if unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
         return Err(io::Error::last_os_error());

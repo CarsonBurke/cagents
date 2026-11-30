@@ -75,8 +75,8 @@ pub fn localize<S: AsRef<str>>(url: &mut Url, local_host: impl FnOnce() -> Optio
 /// into the links they print, when [`localize`] will recognize it as this
 /// machine's: `None` exactly when [`host_name`] is. Tests that need a real
 /// name skip without one.
-#[cfg(test)]
-pub(crate) fn test_host_name() -> Option<String> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_host_name() -> Option<String> {
     system_host_name().filter(|name| url_host(name).is_some())
 }
 

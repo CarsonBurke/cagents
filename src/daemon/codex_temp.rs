@@ -49,7 +49,7 @@ impl PrivateDir {
 
     /// Codex makes TMPDIR a writable sandbox root. Keep its synthetic files
     /// private while inheriting the filesystem selected for temporary files.
-    pub(crate) fn create(inherited: Option<&OsStr>, cwd: Option<&Path>) -> io::Result<Self> {
+    pub fn create(inherited: Option<&OsStr>, cwd: Option<&Path>) -> io::Result<Self> {
         let base = base(inherited, cwd)?;
         let namespace = pid_namespace()?;
         let owner = Process::read(std::process::id() as i32)?;

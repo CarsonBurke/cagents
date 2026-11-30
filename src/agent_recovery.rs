@@ -48,7 +48,7 @@ impl AgentProcess {
 impl AgentProcessIdentity {
     /// Foreground departure alone says nothing about this provider's life.
     /// Only a kernel-confirmed exit or PID reuse can settle its request.
-    pub(crate) fn has_exited(self) -> bool {
+    pub fn has_exited(self) -> bool {
         let Ok(pid) = u32::try_from(self.pid) else {
             return false;
         };
@@ -282,7 +282,7 @@ fn interactive_recipe(launch: &LaunchRecipe, selector: Selector) -> Option<Launc
 }
 
 #[cfg(feature = "host")]
-pub(crate) const CLAUDE_ATTRIBUTION_OVERLAY: &str = "CAGENTS_CLAUDE_ATTRIBUTION_OVERLAY";
+pub const CLAUDE_ATTRIBUTION_OVERLAY: &str = "CAGENTS_CLAUDE_ATTRIBUTION_OVERLAY";
 
 #[cfg(feature = "host")]
 #[derive(Debug, Serialize, Deserialize)]
@@ -524,7 +524,7 @@ pub fn process_identity(stat: &[u8]) -> Option<(i32, u64)> {
     Some((group, fields.nth(16)?.parse().ok()?))
 }
 
-pub(crate) fn process_stat_fields(stat: &[u8]) -> Option<std::str::SplitAsciiWhitespace<'_>> {
+pub fn process_stat_fields(stat: &[u8]) -> Option<std::str::SplitAsciiWhitespace<'_>> {
     // The command name can contain arbitrary bytes. The fields after it
     // contain the process identity.
     let name_end = stat.iter().rposition(|&byte| byte == b')')?;
@@ -539,7 +539,7 @@ pub(crate) fn process_stat_fields(stat: &[u8]) -> Option<std::str::SplitAsciiWhi
 /// or conversation evidence: exec can retain PID/start/group, so changed facts
 /// and recovery still require the full foreground observation.
 #[cfg(feature = "host")]
-pub(crate) fn process_in_foreground(process: &AgentProcess, group: i32) -> bool {
+pub fn process_in_foreground(process: &AgentProcess, group: i32) -> bool {
     process.pid > 0
         && group > 0
         && ProcessView::native(process.pid).identity() == Some((group, process.start))
@@ -1732,11 +1732,11 @@ fn foreground_group(pid: libc::pid_t) -> Option<i32> {
 /// Both kinds of foreground evidence, resolved from a single descent.
 #[cfg(feature = "host")]
 #[derive(Debug, Default)]
-pub(crate) struct ForegroundObservation {
+pub struct ForegroundObservation {
     /// Recovery authority for the foreground conversation, if it has any.
-    pub(crate) hint: Option<String>,
+    pub hint: Option<String>,
     /// Raw executable/script/account identity of the foreground agent.
-    pub(crate) agent: Option<AgentProcess>,
+    pub agent: Option<AgentProcess>,
 }
 
 /// Follow the actual PTY foreground group's launcher children once, answering
@@ -1773,8 +1773,8 @@ pub(crate) fn foreground_observation(
 /// Observe raw executable/script/account identity through the same bounded
 /// foreground walker as recovery, without resolving conversation authority.
 #[cfg(feature = "host")]
-pub(crate) fn foreground_agent(pid: libc::pid_t) -> Option<AgentProcess> {
-    #[cfg(test)]
+pub fn foreground_agent(pid: libc::pid_t) -> Option<AgentProcess> {
+    #[cfg(any(test, feature = "test-support"))]
     FOREGROUND_AGENT_OBSERVATIONS.with(|count| count.set(count.get() + 1));
     let group = foreground_group(pid)?;
     walk_foreground(
@@ -1793,10 +1793,10 @@ pub(crate) fn foreground_agent(pid: libc::pid_t) -> Option<AgentProcess> {
     .flatten()
 }
 
-#[cfg(all(test, feature = "host"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "host"))]
 thread_local! {
     /// Owner-thread discovery count for the unchanged-observation regression.
-    pub(crate) static FOREGROUND_AGENT_OBSERVATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub static FOREGROUND_AGENT_OBSERVATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(all(test, feature = "host"))]
