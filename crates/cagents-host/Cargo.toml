@@ -28,6 +28,13 @@ name = "cagentsd"
 test = false
 bench = false
 
+# Qualifies a real Codex executable for durable continuity; three of its four
+# cases need one, so `--tests` and `--all-targets` leave it out. Select it with
+# `--test codex_continuity_qualification` (docs/daemon.md).
+[[test]]
+name = "codex_continuity_qualification"
+test = false
+
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["host"] }
 cagents-chat-host = { path = "../cagents-chat-host", default-features = false }

@@ -20918,7 +20918,7 @@ pub(super) fn draft_launch_for_test(
 
 /// Opens a prepared live chat on `card` whose `turns` answers each link to
 /// three pull requests, from #1000 up in `acme/widgets`, shown or not.
-#[cfg(test)]
+#[cfg(all(test, feature = "measurements"))]
 pub(super) fn open_linked_chat_for_test(
     app: &mut Cagents,
     card: CardId,
@@ -20932,7 +20932,7 @@ pub(super) fn open_linked_chat_for_test(
 }
 
 /// Runs every chat's queued preparation and installs what it prepared.
-#[cfg(test)]
+#[cfg(all(test, feature = "measurements"))]
 pub(super) fn drain_preparation_for_test(app: &mut Cagents) {
     for runtime in app.cards.values_mut() {
         if let CardRuntime::Chat(runtime) = runtime {

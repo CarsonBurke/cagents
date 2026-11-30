@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cargo_warnings
@@ -56,6 +57,15 @@ LANES = {
 APPLICATION_LANES = {"app", "browser"}
 # The targets a lane checks, when not all of them.
 LANE_TARGETS = {"daemon": ["--lib", "--bins"], "transcript": ["--lib"]}
+# Opt-in test code that `--all-targets` leaves out of every ordinary build,
+# which a lane also checks so that it keeps compiling: the Codex continuity
+# qualification, a `test = false` target, and the UI's timing workloads,
+# behind a feature. Each applies once a commit has it.
+OPT_INS = {
+    "host": [("crates/cagents-host/tests/codex_continuity_qualification.rs", None,
+              ["--test", "codex_continuity_qualification"])],
+    "app": [("crates/cagents-ui/Cargo.toml", "measurements", ["--features", "cagents-ui/measurements"])],
+}
 # Use the same cross-compilation tasks as development. On the sentinel's
 # persistent checkout Cargo keeps Darwin artifacts under the target triple.
 MACOS_CHECKS = {
@@ -271,6 +281,23 @@ def present(arguments, packages):
     return kept
 
 
+def opt_ins(lane, checkout):
+    """The arguments that add a lane's opt-in test code which `checkout` has:
+    a file it contains or, with a feature named, a feature its manifest declares."""
+    arguments = []
+    for path, feature, added in OPT_INS.get(lane, ()):
+        try:
+            if feature is None:
+                present = (checkout / path).is_file()
+            else:
+                present = feature in tomllib.loads((checkout / path).read_text()).get("features", {})
+        except (OSError, tomllib.TOMLDecodeError):
+            present = False
+        if present:
+            arguments += added
+    return arguments
+
+
 def check_lane(command, checkout, environment, log_path, warnings_path, packages):
     """Runs one lane's check, writing its diagnostics to the log as Cargo
     renders them, and the workspace's own warnings, once each, to their own
@@ -364,7 +391,7 @@ def check_commit(repository, directory, sha, lanes):
                 continue
             command = [str(checkout / "scripts/cargo-gate"), "clippy", "--locked",
                        "--no-default-features", *LANE_TARGETS.get(lane, ["--all-targets"]),
-                       *present(LANES[lane], packages)]
+                       *present(LANES[lane], packages), *opt_ins(lane, checkout)]
         print(f"main-build-sentinel: {sha} {lane}", flush=True)
         statuses[lane], warnings[lane] = check_lane(command, checkout, environment, log, warnings_log, packages)
     return statuses, warnings

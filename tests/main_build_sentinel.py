@@ -114,8 +114,12 @@ if sys.argv[1] == 'test':
 assert sys.argv[-2:] == ['--message-format', 'json'], sys.argv
 arguments = sys.argv[sys.argv.index('--no-default-features') + 1:-2]
 targets = json.loads(os.environ['SENTINEL_LANE_TARGETS'])
-lane = next(name for name, value in json.loads(os.environ['SENTINEL_LANES']).items()
-            if arguments == [*targets.get(name, ['--all-targets']), *value])
+# A lane may append its opt-ins, so the longest lane selection that begins
+# the arguments names it.
+lane = max((name for name, value in json.loads(os.environ['SENTINEL_LANES']).items()
+            if arguments[:len(targets.get(name, ['--all-targets'])) + len(value)]
+            == [*targets.get(name, ['--all-targets']), *value]),
+           key=lambda name: len(targets.get(name, ['--all-targets'])) + len(json.loads(os.environ['SENTINEL_LANES'])[name]))
 sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
 with open(os.environ['SENTINEL_CALLS'], 'a') as out:
     out.write(json.dumps([sha, lane, sys.argv[1:], os.environ.get('CAGENTS_BUILD_REMOTE')]) + '\\n')
@@ -334,6 +338,28 @@ if Path('warning-' + lane).exists():
                              ['clippy', '--locked', '--no-default-features', *targets])
             self.assertEqual(entry[2][-2:], ['--message-format', 'json'])
             self.assertEqual(entry[3], 'fw16')
+
+    def test_lanes_add_opt_in_test_code_once_a_commit_has_it(self):
+        self.tick()
+        qualification = self.origin / "crates/cagents-host/tests/codex_continuity_qualification.rs"
+        qualification.parent.mkdir(parents=True)
+        qualification.write_text("")
+        (self.origin / "crates/cagents-ui/Cargo.toml").write_text(
+            '[package]\nname = "cagents-ui"\n\n[features]\nmeasurements = []\n')
+        later = self.commit("opt-in test code")
+        self.now += 120
+        self.tick()
+        added = {"host": ["--test", "codex_continuity_qualification"],
+                 "app": ["--features", "cagents-ui/measurements"]}
+        self.assertLessEqual(set(added), {entry[1] for entry in self.recorded() if entry[0] == later})
+        for sha in (self.first, later):
+            for entry in self.recorded():
+                if entry[0] != sha or entry[1] not in sentinel.LANES:
+                    continue
+                with self.subTest(sha=sha, lane=entry[1]):
+                    expected = [*sentinel.LANE_TARGETS.get(entry[1], ["--all-targets"]), *sentinel.LANES[entry[1]],
+                                *(added.get(entry[1], []) if sha == later else [])]
+                    self.assertEqual(entry[2][3:-2], expected)
 
     def test_commit_before_the_application_package_skips_only_its_lanes(self):
         self.tick()

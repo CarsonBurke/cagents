@@ -17,6 +17,8 @@ development = ["cagents/development"]
 hot-reload = ["development", "dep:iced_hot", "iced_hot/hot"]
 # Opt-in local redraw-scheduling fixture; ordinary builds use a zero-state recorder.
 latency-harness = ["cagents/latency-harness", "cagents-ui-kit/latency-harness"]
+# Opt-in timing workloads in the library tests; ordinary test builds leave them out.
+measurements = []
 # Controlled registry tests only; never an ordinary UI dev-dependency.
 browser-protocol-fixture = ["integrated-browser", "dep:wayland-server", "wayland-protocols/server"]
 integrated-browser = [

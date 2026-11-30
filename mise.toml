@@ -86,15 +86,18 @@ description = "Type-check and lint the control CLI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.cli}} "$@"'
 
+# --all-targets leaves out the opt-in Codex qualification (`test = false`), so
+# the default check names it to keep it compiling.
 [tasks."check:host"]
 description = "Type-check and lint the terminal daemon lane: the daemon and the shared library it builds on"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
-run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.host}} "$@"'
+run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --test codex_continuity_qualification ;; esac; exec scripts/cargo-lane clippy {{vars.host}} "$@"'
 
+# Likewise the UI's opt-in timing workloads, behind the `measurements` feature.
 [tasks."check:ui"]
 description = "Type-check and lint the browserless UI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
-run = 'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane clippy {{vars.ui}} "$@"'
+run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements ;; esac; exec scripts/cargo-lane clippy {{vars.ui}} "$@"'
 
 [tasks."check:browser"]
 description = "Type-check and lint the integrated-browser UI lane"

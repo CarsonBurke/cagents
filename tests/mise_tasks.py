@@ -286,12 +286,32 @@ class Behavior(unittest.TestCase):
         self.assertEqual({task["name"] for task in json.loads(result.stdout)}, set(load()["tasks"]))
 
     def test_a_lane_defaults_to_all_targets(self):
-        result = self.mise_run("check:host")
+        result = self.mise_run("check:cli")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.calls(), [
-            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-chat-host",
-             "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
+            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-cli",
+             "--all-targets"],
         ])
+
+    def test_the_host_check_also_lints_the_opt_in_codex_qualification(self):
+        # `test = false` keeps it out of --all-targets; only the default
+        # selection adds it, so a narrowed check stays narrow.
+        host = ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package",
+                "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host"]
+        result = self.mise_run("check:host")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [[*host, "--all-targets", "--test", "codex_continuity_qualification"]])
+        self.log.unlink()
+        result = self.mise_run("check:host", "--", "--bin", "cagentsd")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [[*host, "--bin", "cagentsd"]])
+
+    def test_the_ui_check_also_lints_the_opt_in_measurements(self):
+        ui = ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package",
+              "cagents-ui", "--package", "cagents-ui-kit", "--features", "cagents/ui"]
+        result = self.mise_run("check:ui")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [[*ui, "--all-targets", "--features", "cagents-ui/measurements"]])
 
     def test_forwarded_arguments_replace_the_target_selection_and_keep_quoting(self):
         result = self.mise_run("test:ui", "--", "--lib", "app::chat ui", "--", "--exact")
@@ -381,8 +401,9 @@ class Behavior(unittest.TestCase):
         isolation, *builds = self.calls()
         self.assertEqual(isolation, ["check-lane-isolation"])
         lanes = sorted(tuple(features(call)) for call in builds)
-        self.assertEqual(lanes, [(), ("host",), ("ui",)])
-        self.assertTrue(all(call[-1] == "--all-targets" for call in builds))
+        # The UI check adds its opt-in measurements feature.
+        self.assertEqual(lanes, [(), ("host",), ("measurements", "ui")])
+        self.assertTrue(all("--all-targets" in call for call in builds))
         self.log.unlink()
         # A leaked graph stops it before any build.
         self.assertEqual(self.mise_run("check", status=1).returncode, 1)
