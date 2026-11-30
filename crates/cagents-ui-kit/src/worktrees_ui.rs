@@ -32,6 +32,9 @@ use crate::{
     work_ui::Layout,
 };
 
+/// The filter field, which Find in pane focuses.
+pub const FILTER_ID: &str = "worktrees.filter";
+
 const MENU_WIDTH: f32 = 280.0;
 /// A worktree row's height before it has been measured: name and facts, then
 /// its path and the panes working in it.
@@ -523,6 +526,7 @@ impl<'a> View<'a> {
             "Filter by project, branch or pull request",
             &self.state.query,
         )
+        .id(widget::Id::new(FILTER_ID))
         .on_input(Action::Query)
         .width(Length::Fill);
         if !self.state.query.is_empty() {

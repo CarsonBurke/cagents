@@ -94,6 +94,12 @@ impl CardRef {
 pub const SCOPE_CONTROL_ID: &str = "work.scope";
 /// The control that opens what the board could not read.
 pub const PROBLEMS_CONTROL_ID: &str = "work.problems";
+/// The search button the card filter opens from, and returns to.
+pub const FILTER_TOGGLE_ID: &str = "work.filter.toggle";
+/// The card filter's field, while it is open.
+pub const FILTER_ID: &str = "work.filter";
+/// The widest the open card filter grows; a narrower pane gives it less.
+const FILTER_WIDTH: f32 = 280.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Layout {
@@ -201,6 +207,14 @@ pub enum Action {
     /// Shows one project, by repository, or all of them.
     Scope(Option<PathBuf>),
     Query(String),
+    /// Opens the card filter from its search button or Find in pane, and
+    /// gives it the keyboard.
+    OpenFilter,
+    /// The keyboard or a click left the filter: an empty one folds back
+    /// into its button, one holding text stays open.
+    FilterLeft,
+    /// Escape in the filter: clears it and folds it back into its button.
+    CloseFilter,
     Layout(Layout),
     /// Rescans every project and polls GitHub now.
     Refresh,
@@ -280,6 +294,9 @@ pub struct State {
     /// Whether the details of what the board could not read are open.
     problems_open: bool,
     query: String,
+    /// Whether the card filter is open though it may be empty, because the
+    /// user just opened it. One holding text is open regardless.
+    filter_open: bool,
     layout: Layout,
     /// The board layout last shown, which the board returns to from
     /// [`Layout::Worktrees`].
@@ -475,6 +492,27 @@ impl State {
             Action::Query(query) => {
                 self.query = query;
                 None
+            }
+            Action::OpenFilter => {
+                self.filter_open = true;
+                self.menu = None;
+                self.scope_menu = false;
+                self.problems_open = false;
+                Some(Effect::Focus(widget::Id::new(FILTER_ID)))
+            }
+            Action::FilterLeft => {
+                // Text keeps the field shown; without it, nothing does.
+                self.filter_open = false;
+                if self.query.trim().is_empty() {
+                    self.query.clear();
+                }
+                None
+            }
+            Action::CloseFilter => {
+                let open = self.filter_shown();
+                self.query.clear();
+                self.filter_open = false;
+                open.then(|| Effect::Focus(widget::Id::new(FILTER_TOGGLE_ID)))
             }
             Action::Layout(layout) => {
                 self.layout = layout;
@@ -722,9 +760,21 @@ impl State {
             .map(|(item, _)| item)
     }
 
-    pub fn view(&self) -> Element<'_, Action> {
-        let view: Element<'_, Action> =
-            crate::ui_controls::responsive(move |size| self.layout_view(size.width)).into();
+    /// Whether the card filter shows as a field rather than its button:
+    /// while the user has it open, and whenever it holds text, so a filter
+    /// hiding cards is never out of sight.
+    pub fn filter_shown(&self) -> bool {
+        self.filter_open || !self.query.is_empty()
+    }
+
+    /// The pane. `shortcuts` name the chord that opens the card filter.
+    pub fn view<'a>(
+        &'a self,
+        shortcuts: &'a crate::settings::KeyboardShortcuts,
+    ) -> Element<'a, Action> {
+        let view: Element<'a, Action> =
+            crate::ui_controls::responsive(move |size| self.layout_view(size.width, shortcuts))
+                .into();
         let pane = self.pane;
         owned(
             pane,
@@ -732,8 +782,12 @@ impl State {
         )
     }
 
-    fn layout_view(&self, width: f32) -> Element<'_, Action> {
-        let header = self.header();
+    fn layout_view<'a>(
+        &'a self,
+        width: f32,
+        shortcuts: &'a crate::settings::KeyboardShortcuts,
+    ) -> Element<'a, Action> {
+        let header = self.header(shortcuts);
         let body = match &self.board {
             None => self.waiting(),
             Some(board) if board.projects.is_empty() => placeholder("No Git projects are open")
@@ -775,7 +829,10 @@ impl State {
         }
     }
 
-    fn header(&self) -> Element<'_, Action> {
+    fn header<'a>(
+        &'a self,
+        shortcuts: &'a crate::settings::KeyboardShortcuts,
+    ) -> Element<'a, Action> {
         let layout = layout_switch(self.layout);
         let refresh: Element<'_, Action> = if self.refreshing.is_some() {
             crate::interaction::tooltip(
@@ -791,27 +848,12 @@ impl State {
                 .on_press_maybe(self.board.is_some().then_some(Action::Refresh))
                 .into()
         };
-        let mut search = crate::ui_controls::field::search("Filter cards", &self.query)
-            .on_input(Action::Query)
-            .width(Length::Fill);
-        if !self.query.is_empty() {
-            search = search.trailing_icon(crate::ui_controls::field::clear(Action::Query(
-                String::new(),
-            )));
-        }
-        let toolbar = widget::row::with_children(vec![
-            design::title("Work").into(),
-            self.scope_picker(),
-            widget::container(search)
-                .max_width(360)
-                .width(Length::Fill)
-                .into(),
-            widget::Space::new().width(Length::Fill).into(),
-            layout,
-            refresh,
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center);
+        let mut toolbar = vec![design::title("Work").into(), self.scope_picker()];
+        toolbar.extend(self.filter(shortcuts));
+        toolbar.extend([layout, refresh]);
+        let toolbar = widget::row::with_children(toolbar)
+            .spacing(space::S)
+            .align_y(Alignment::Center);
         let mut header = widget::column::with_children(vec![toolbar.into()]).spacing(space::XS);
         if let Some(status) = self.status() {
             header = header.push(status);
@@ -820,6 +862,46 @@ impl State {
             .padding(Padding::from([space::S, space::L]))
             .width(Length::Fill)
             .into()
+    }
+
+    /// The card filter, as the sidebar's project search is: a search button
+    /// naming its chord, which opens into a field. The field takes the room
+    /// between the picker and the layout switch, up to [`FILTER_WIDTH`], so
+    /// opening it moves nothing else. Escape clears and closes it; leaving
+    /// it closes it only while it is empty. With the space before it, it
+    /// is the toolbar's one flexible element.
+    fn filter<'a>(
+        &'a self,
+        shortcuts: &'a crate::settings::KeyboardShortcuts,
+    ) -> Vec<Element<'a, Action>> {
+        if !self.filter_shown() {
+            let open = icon_button(Icon::Search, "Filter cards")
+                .shortcut(
+                    crate::workspace_widget::GlobalShortcut::FindInPane,
+                    shortcuts,
+                )
+                .id(widget::Id::new(FILTER_TOGGLE_ID))
+                .on_press_maybe(self.board.is_some().then_some(Action::OpenFilter));
+            return vec![widget::Space::new().width(Length::Fill).into(), open.into()];
+        }
+        let mut field = crate::ui_controls::field::search("Filter cards", &self.query)
+            .id(widget::Id::new(FILTER_ID))
+            .on_input(Action::Query)
+            .on_focus(Action::OpenFilter)
+            .on_unfocus(Action::FilterLeft)
+            .width(Length::Fill);
+        if !self.query.is_empty() {
+            field = field.trailing_icon(crate::ui_controls::field::clear(Action::Query(
+                String::new(),
+            )));
+        }
+        let field = crate::interaction::focused_escape(field, || Action::CloseFilter);
+        vec![
+            widget::container(widget::container(field).max_width(FILTER_WIDTH))
+                .align_x(Alignment::End)
+                .width(Length::Fill)
+                .into(),
+        ]
     }
 
     /// The scope's name, opening the list of projects with their card counts.
@@ -2901,6 +2983,134 @@ mod tests {
         assert_eq!(state.scope, None);
     }
 
+    /// Each focusable control the header lays out `width` wide, by id.
+    fn header_controls(state: &State, width: f32) -> HashMap<String, iced::Rectangle> {
+        use cosmic::iced::advanced::widget::{Id, Operation, Tree, operation::Focusable};
+        use cosmic::iced::advanced::{Layout, layout};
+        struct Controls<'a>(&'a mut HashMap<String, iced::Rectangle>);
+        impl Operation for Controls<'_> {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                bounds: iced::Rectangle,
+                _: &mut dyn Focusable,
+            ) {
+                for name in [FILTER_ID, FILTER_TOGGLE_ID, SCOPE_CONTROL_ID] {
+                    if id == Some(&Id::new(name)) {
+                        self.0.insert(name.to_owned(), bounds);
+                    }
+                }
+            }
+        }
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let mut element = state.header(&shortcuts);
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 200.0)),
+        );
+        let mut controls = HashMap::new();
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut Controls(&mut controls),
+        );
+        controls
+    }
+
+    #[test]
+    fn the_card_filter_opens_from_its_button_and_folds_away_only_when_empty() {
+        let focuses = |effect: Option<Effect>, name: &'static str| matches!(effect, Some(Effect::Focus(id)) if id == widget::Id::new(name));
+        let mut state = State::default();
+        watched(
+            &mut state,
+            1,
+            board(vec![
+                item("feat/board", "cagents"),
+                item("fix/login", "redact"),
+            ]),
+        );
+        // At rest it is a button, not a field taking the header's room.
+        let controls = header_controls(&state, 1200.0);
+        assert!(controls.contains_key(FILTER_TOGGLE_ID));
+        assert!(!controls.contains_key(FILTER_ID));
+
+        // Opening it gives the field the keyboard; leaving it empty folds it.
+        assert!(focuses(state.update(Action::OpenFilter), FILTER_ID));
+        let controls = header_controls(&state, 1200.0);
+        assert!(controls.contains_key(FILTER_ID));
+        assert!(!controls.contains_key(FILTER_TOGGLE_ID));
+        assert!(state.update(Action::FilterLeft).is_none());
+        assert!(!header_controls(&state, 1200.0).contains_key(FILTER_ID));
+
+        // Text keeps it open after the keyboard leaves, so a filter hiding
+        // cards never hides itself.
+        state.update(Action::OpenFilter);
+        state.update(Action::Query("login".into()));
+        state.update(Action::FilterLeft);
+        assert!(header_controls(&state, 1200.0).contains_key(FILTER_ID));
+        assert_eq!(
+            state.visible().map(Item::label).collect::<Vec<_>>(),
+            ["fix/login"]
+        );
+        // Emptied by its clear control while unfocused, it folds away.
+        state.update(Action::Query(String::new()));
+        assert!(header_controls(&state, 1200.0).contains_key(FILTER_TOGGLE_ID));
+
+        // Escape clears and folds it, and the keyboard returns to its button.
+        state.update(Action::OpenFilter);
+        state.update(Action::Query("board".into()));
+        assert!(focuses(state.update(Action::CloseFilter), FILTER_TOGGLE_ID));
+        assert!(state.query.is_empty());
+        assert_eq!(state.visible().count(), 2);
+        assert!(header_controls(&state, 1200.0).contains_key(FILTER_TOGGLE_ID));
+        // A second Escape, with nothing open, moves nothing.
+        assert!(state.update(Action::CloseFilter).is_none());
+    }
+
+    #[test]
+    fn the_open_filter_takes_only_its_width_beside_the_picker_in_any_pane() {
+        let mut state = State::default();
+        watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
+        state.update(Action::OpenFilter);
+        for width in [1600.0, 720.0, 540.0] {
+            let controls = header_controls(&state, width);
+            let field = controls[FILTER_ID];
+            let picker = controls[SCOPE_CONTROL_ID];
+            assert!(
+                field.width <= FILTER_WIDTH + 0.5,
+                "{width}: the field stays a filter's width: {field:?}"
+            );
+            assert!(
+                field.width >= 96.0,
+                "{width}: the field keeps room to type in: {field:?}"
+            );
+            assert!(
+                field.x >= picker.x + picker.width,
+                "{width}: the field follows the picker: {field:?} {picker:?}"
+            );
+            assert!(
+                field.x + field.width <= width,
+                "{width}: the field stays in the pane: {field:?}"
+            );
+        }
+        // Wide, it ends where the button it opened from ended.
+        state.update(Action::FilterLeft);
+        let button = header_controls(&state, 1600.0)[FILTER_TOGGLE_ID];
+        state.update(Action::OpenFilter);
+        let field = header_controls(&state, 1600.0)[FILTER_ID];
+        assert!(
+            (field.x + field.width - (button.x + button.width)).abs() < 0.5,
+            "{field:?} ends where {button:?} did"
+        );
+    }
+
     /// The daemon sends each board newest activity first. While agents edit
     /// two cards by turns, the cards hold still until a minute has passed
     /// since they were sorted, or a card comes or goes.
@@ -3649,6 +3859,7 @@ mod tests {
             None,
         ];
         let millis = |took: Duration| took.as_secs_f64() * 1e3;
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
         let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let theme = cosmic::Theme::dark();
         let style = iced::advanced::renderer::Style::default();
@@ -3694,7 +3905,7 @@ mod tests {
                 for frame in 0..WARMUP + FRAMES {
                     let clock = Instant::now();
                     let mut ui = UserInterface::build(
-                        state.view(),
+                        state.view(&shortcuts),
                         SCREEN,
                         std::mem::replace(&mut cache, Cache::new()),
                         &mut renderer,
@@ -3717,7 +3928,7 @@ mod tests {
                 }
                 let [build, draw] = stages.map(|stage| millis(stage) / FRAMES as f64);
 
-                let view = state.view();
+                let view = state.view(&shortcuts);
                 let mut ui = UserInterface::build(view, SCREEN, cache, &mut renderer);
                 let cursor = iced::mouse::Cursor::Available(pointer);
                 ui.draw(&mut renderer, &theme, &style, cursor);
@@ -3817,10 +4028,11 @@ mod tests {
             .collect();
         let mut state = State::default();
         connected(&mut state, 1, board(items));
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
         let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         // Too narrow for every lane, so the board scrolls sideways.
         let mut ui = UserInterface::build(
-            state.view(),
+            state.view(&shortcuts),
             iced::Size::new(1000.0, 700.0),
             Cache::new(),
             &mut renderer,

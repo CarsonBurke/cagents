@@ -7830,6 +7830,24 @@ fn project_search_shortcut_does_not_redirect_to_focused_settings_find() {
 }
 
 #[test]
+fn find_in_pane_opens_the_focused_work_boards_card_filter() {
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.cards.insert(card, CardRuntime::Work);
+    app.card_state_mut(card).unwrap().kind = CardKind::Work;
+    assert!(!app.work_ui.filter_shown());
+    drop(app.run_workspace_command(
+        workspace_widget::GlobalShortcut::FindInPane,
+        keyboard::Modifiers::empty(),
+    ));
+    assert!(app.work_ui.filter_shown());
+    // Escape in the field clears it and folds it back into its button.
+    drop(app.update(Message::WorkUi(crate::work_ui::Action::CloseFilter)));
+    assert!(!app.work_ui.filter_shown());
+    assert_eq!(app.workspace.focused(), Some(card));
+}
+
+#[test]
 fn one_unreadable_project_keeps_every_other_project_listed() {
     let mut app = context_inspector_test_app(false);
     let broken = ProjectId::new();
