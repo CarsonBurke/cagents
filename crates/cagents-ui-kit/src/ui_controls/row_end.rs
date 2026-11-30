@@ -95,6 +95,10 @@ impl<'a, Message: 'a> RowEnd<'a, Message> {
     /// `actions`, ending where the marks do, drawn over them and the end of
     /// the title on `fill` while the pointer is over `region` or one of them
     /// has keyboard focus.
+    ///
+    /// The row inside `region` must press as a whole: a press over it that
+    /// no action takes is shown pressed in the actions' fill, as the row's
+    /// button shows it.
     pub fn actions(
         mut self,
         actions: impl Into<Element<'a, Message>>,
@@ -252,9 +256,10 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
         // The row fills what it is given, unless it is asked to shrink or
         // given no end, when it is as wide as what it shows.
         let size = limits.resolve(Length::Fill, Length::Shrink, Size::new(natural, height));
+        // Marks wider than the row overflow its end rather than its start.
         let size = Size {
             width: if size.width.is_finite() {
-                size.width
+                size.width.max(natural)
             } else {
                 natural
             },

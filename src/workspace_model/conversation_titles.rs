@@ -246,7 +246,7 @@ fn without_markdown_links(text: &str) -> std::borrow::Cow<'_, str> {
     }
     let bytes = text.as_bytes();
     let parens = matching_parens(bytes);
-    let spans = code_spans(bytes);
+    let spans = CodeSpans::new(bytes);
     // What is kept, and the spans of it that open links found later, which
     // are left out once every link is known.
     let mut kept = Vec::with_capacity(bytes.len());
@@ -256,7 +256,15 @@ fn without_markdown_links(text: &str) -> std::borrow::Cow<'_, str> {
     while index < bytes.len() {
         let next = match bytes[index] {
             b'\\' if index + 1 < bytes.len() => index + 2,
-            b'`' => spans[index].unwrap_or(index + 1),
+            b'`' => {
+                // A run, or what an escape left of one, is literal unless a
+                // run as long closes it.
+                let mut end = index;
+                while end < bytes.len() && bytes[end] == b'`' {
+                    end += 1;
+                }
+                spans.close(index, end).unwrap_or(end)
+            }
             b'[' => {
                 let image = index > 0 && bytes[index - 1] == b'!' && !escaped(bytes, index - 1);
                 openers.push(kept.len() - usize::from(image));
@@ -306,12 +314,15 @@ fn escaped(bytes: &[u8], index: usize) -> bool {
 }
 
 /// For each `(`, the index of the `)` that closes it past nested pairs, as
-/// a path or a URL holds them.
+/// a path or a URL holds them, and past escaped ones.
 fn matching_parens(bytes: &[u8]) -> Vec<Option<usize>> {
     let mut matches = vec![None; bytes.len()];
     let mut open = Vec::new();
-    for (index, &byte) in bytes.iter().enumerate() {
-        match byte {
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            // An escaped parenthesis is part of the target.
+            b'\\' => index += 1,
             b'(' => open.push(index),
             b')' => {
                 if let Some(start) = open.pop() {
@@ -320,49 +331,41 @@ fn matching_parens(bytes: &[u8]) -> Vec<Option<usize>> {
             }
             _ => {}
         }
+        index += 1;
     }
     matches
 }
 
-/// For each run of backticks that opens a code span, the index just past
-/// the run of as many that closes it.
-fn code_spans(bytes: &[u8]) -> Vec<Option<usize>> {
-    let mut runs = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'`' {
+/// The runs of backticks in `bytes`, by length, each in order: a code span
+/// opened by a run ends at the next run exactly as long.
+struct CodeSpans(std::collections::HashMap<usize, Vec<(usize, usize)>>);
+
+impl CodeSpans {
+    fn new(bytes: &[u8]) -> Self {
+        let mut runs: std::collections::HashMap<usize, Vec<(usize, usize)>> =
+            std::collections::HashMap::new();
+        let mut index = 0;
+        while index < bytes.len() {
             let start = index;
             while index < bytes.len() && bytes[index] == b'`' {
                 index += 1;
             }
-            runs.push((start, index));
-        } else {
-            index += 1;
-        }
-    }
-    let mut spans = vec![None; bytes.len()];
-    // Walking back, the nearest later run of each length closes a run.
-    let mut later = std::collections::HashMap::new();
-    for &(start, end) in runs.iter().rev() {
-        let length = end - start;
-        spans[start] = later.insert(length, end);
-    }
-    // A run that closes one span cannot open the next.
-    let mut index = 0;
-    while index < bytes.len() {
-        match spans[index] {
-            Some(close) => {
-                let mut cleared = index + 1;
-                while cleared < close {
-                    spans[cleared] = None;
-                    cleared += 1;
-                }
-                index = close;
+            if index > start {
+                runs.entry(index - start).or_default().push((start, index));
+            } else {
+                index += 1;
             }
-            None => index += 1,
         }
+        Self(runs)
     }
-    spans
+
+    /// Past the code span the backticks from `start` to `end` open, if any
+    /// run as long closes it.
+    fn close(&self, start: usize, end: usize) -> Option<usize> {
+        let runs = self.0.get(&(end - start))?;
+        let next = runs.partition_point(|&(run, _)| run < end);
+        runs.get(next).map(|&(_, close)| close)
+    }
 }
 
 #[cfg(feature = "host")]
@@ -506,6 +509,12 @@ mod tests {
             r"Keep \[a](b), `[c](d)` and ``e`[f](g)``"
         );
         assert_eq!(without_markdown_links("`x [a](b)"), "`x a");
+        // A code span is paired as the text is read, past link targets and
+        // escapes.
+        assert_eq!(without_markdown_links("[a](b`c) `d` [e](f)"), "a `d` e");
+        assert_eq!(without_markdown_links(r"\`a` [b](c)`"), r"\`a` [b](c)`");
+        assert_eq!(without_markdown_links(r"\``[a](b)`"), r"\``[a](b)`");
+        assert_eq!(without_markdown_links(r"[a](b\)c)"), "a");
     }
 
     /// Text full of what never closes into a link stays as written.
