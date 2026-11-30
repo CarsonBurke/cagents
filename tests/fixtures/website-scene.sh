@@ -17,27 +17,31 @@
 #   tests/fixtures/website-scene.sh live        # each session
 #   tests/fixtures/website-scene.sh board       # or this, for the Work board
 #   tests/fixtures/website-scene.sh automations # after live, for the dialog
+#   tests/fixtures/website-scene.sh cli         # after live, for the CLI frames
 #   tests/fixtures/website-scene.sh terminals   # or this, for agent terminals,
 #   tests/fixtures/website-scene.sh terminal-agents # then this
 #
 # `prepare` seeds the website profile, writes the provider homes, saves the
 # device build-server and switches the offline forge on, so the app finds
-# avatars as it starts, then saves the seed. `live` writes the homes again, so reset times count from now, dates
-# the worktrees for the Work board (website-scene.py board), links the two
-# extra Claude Code accounts and starts the channel's two chats, and a chat on
-# the work account in acme-api's feat-webhook-retries worktree. It prints the
-# channel's id. The chats finish their first turn within seconds and stay
+# avatars as it starts, then saves the seed. `live` writes the homes again, so
+# reset times count from now, dates the worktrees for the Work board
+# (website-scene.py board), links the two extra Claude Code accounts, names
+# them Work and Side project, and starts the channel's two chats, and a chat
+# on the work account in acme-api's feat-webhook-retries worktree. It prints
+# the channel's id. The chats finish their first turn within seconds and stay
 # idle, so the dark and light frames of a scene, taken one after the other
 # from the same window, show the same content. docs/fixtures.md ("The website
 # scene") explains how to switch theme between them. `board` only dates the
 # worktrees, for a session of the Work board alone: without live's chats, no
-# card's age is counted in minutes, so it reads the same in both frames.
-# `automations` saves and enables two automations in acme-api for the
-# Automations dialog; run it after `live`, with the daemon up. `terminals`
-# and then `terminal-agents` set up agent CLIs in terminal panes: Claude Code
-# and Codex busy side by side in a billing-service channel, and Claude Code in
-# acme-api stopped at a permission prompt. Their turns are in
-# website-scene/*-terminal-turns.json and stay on screen until the session ends.
+# card's age is counted in minutes, so it reads the same in both frames. `cli`
+# reads every Claude Code account's usage afresh, just before the CLI frames,
+# so `cagents ls` shows what each has left. `automations` saves and enables
+# two automations in acme-api for the Automations dialog; run it after `live`,
+# with the daemon up. `terminals` and then `terminal-agents` set up agent CLIs
+# in terminal panes: Claude Code and Codex busy side by side in a
+# billing-service channel, and Claude Code in acme-api stopped at a permission
+# prompt. Their turns are in website-scene/*-terminal-turns.json and stay on
+# screen until the session ends.
 set -euo pipefail
 fixture_guard=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh
 . "$fixture_guard"
@@ -59,6 +63,9 @@ prepare)
     mkdir -p "$fixture/devices/build-server/home" "$fixture/config/cagents-development"
     printf '%s\n' '{"devices":[{"name":"build-server","host":"build-server"}]}' \
         >"$fixture/config/cagents-development/devices.json"
+    # The same calm load on every machine, below the bar's amber at 80%, and
+    # none of the build host's own.
+    printf '%s\n' 'cpu=18,memory=42,disk=57' >"$fixture/device-stats"
     evidence save-seed
     ;;
 board)
@@ -72,6 +79,7 @@ live)
     work=$(evidence cli --json account link claude '~/claude-work' |
         jq -er '[.. | strings | select(startswith("claude/"))] | first')
     evidence cli account link claude '~/claude-side' >/dev/null
+    python3 -I "$scene" labels "$fixture"
     channel=$(evidence cli --json channel spawn --repository "$project" \
         --title 'Fix the token refresh race' | jq -er '.data.channel.id // .data.id')
     evidence cli agent spawn --provider claude --model default --channel "$channel" \
@@ -84,6 +92,17 @@ live)
         --worktree "$project/.worktrees/feat-webhook-retries" \
         'Review the empty-cart case in src/api.rs.' >/dev/null
     printf '%s\n' "$channel"
+    ;;
+cli)
+    # Just before the CLI frames: a fresh usage reading of every Claude Code
+    # account, so `cagents ls` lists what each has left rather than a stale
+    # or unknown allowance.
+    python3 -I "$scene" homes "$fixture"
+    evidence cli --json account list --provider claude |
+        jq -er '[.. | objects | select(has("provider")) | .id] | unique | .[]' |
+        while read -r account; do
+            evidence cli account info --account "$account" --refresh >/dev/null
+        done
     ;;
 automations)
     for name in triage dependencies; do

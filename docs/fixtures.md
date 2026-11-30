@@ -291,7 +291,7 @@ width×height+left+top in its pixels:
 | `compare-claude-chat-mobile` | The chat after `scripts/native-evidence nested niri msg action set-column-width 534` narrows the window | 840x1850+100+90 |
 | `compare-claude-terminal-mobile` | Its terminal in the same narrowed window | 840x740+100+90 |
 | `worktrees-pane` | The Worktrees pane (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) beside feat-webhook-retries' source control | 1530x1858+1652+90 |
-| `cli` | A terminal in acme-api after `cagents ls` and `cagents agent spawn --wait`, run in `env PS1='$ ' bash --norc` | 2310x1420+104+142 |
+| `cli` | After `tests/fixtures/website-scene.sh cli`, a terminal in acme-api after `cagents ls` and `cagents agent spawn --provider claude --worktree . --wait "Fix the token refresh race, then run the auth tests"`, run in `env PS1='$ ' bash --norc` | 2310x1420+104+142 |
 | `devices` | The status bar's device menu open, listing the scene's build-server | 780x390+2420+1610 |
 | `account-picker` | A new chat in feat-webhook-retries with its account picker open (<kbd>Ctrl</kbd>+<kbd>A</kbd>) | 1248x460+1852+1480 |
 | `sidebar-attention` | The Projects sidebar with its attention filter (the bell) on | 520x1320+0+90 |

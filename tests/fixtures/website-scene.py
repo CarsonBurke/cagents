@@ -28,6 +28,13 @@ are dated the same; some get an open, draft or approved pull request on the
 offline forge. Run it after the session starts, since restoring the seed
 dates every file then. The board shows the pull requests within seconds.
 
+    website-scene.py labels ROOT
+
+names the linked Claude Code accounts, after `cagents account link` has
+registered them, as a reader would in the Accounts page: LABELS gives each
+home's name. It edits the fixture's accounts.toml under its lock, as every
+window does, so `cagents ls` lists them by name rather than by key alone.
+
     website-scene.py automation ROOT PROJECT NAME
 
 prints one of the scene's saved automations in PROJECT as the JSON definition
@@ -47,7 +54,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from fixture_home import require_fixture_home
 
 import datetime
+import fcntl
 import json
+import re
 import os
 import subprocess
 import time
@@ -70,6 +79,8 @@ REPLIES = {
     ".claude": ("token-fix-reply.md", "token-fix-tools.jsonl"),
     "claude-work": ("empty-cart-reply.md", None),
 }
+# The names the reader gave the linked homes.
+LABELS = {"claude-work": "Work", "claude-side": "Side project"}
 CODEX = ("personal@example.test", 22, 35, 44 * 60, 3 * DAY + 22 * HOUR)
 # Long enough to see the turn arrive, short enough that it has finished, with
 # no interrupt in its history, before the scene hands it to a terminal.
@@ -213,6 +224,37 @@ def homes(root):
     write(base / ".config" / "fixture-forge", "")
 
 
+def labels(root):
+    root = Path(root)
+    config = require_fixture_home("fixture config", root / "config" / "cagents-development")
+    path = config / "accounts.toml"
+    homes = {str(require_fixture_home("HOME", root / "home") / home): label
+             for home, label in LABELS.items()}
+    with open(config / "accounts.toml.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        text = path.read_text()
+        tables = re.split(r"(?m)^(?=\[\[account\]\]\n)", text)
+        named = set()
+        for index, table in enumerate(tables):
+            home = re.search(r'(?m)^linked_home = "(.*)"\n', table)
+            if not home or home[1] not in homes:
+                continue
+            label = homes[home[1]]
+            table = re.sub(r"(?m)^label = .*\n", "", table)
+            tables[index] = table[:home.end()] + f"label = {json.dumps(label)}\n" + table[home.end():]
+            named.add(home[1])
+        if missing := sorted(homes.keys() - named):
+            raise SystemExit(f"website-scene.py: link {', '.join(missing)} before naming it")
+        text = "".join(tables)
+        revision = re.search(r"(?m)^revision = (\d+)$", text)
+        text = (text[:revision.start(1)] + str(int(revision[1]) + 1) + text[revision.end(1):]
+                if revision else f"revision = 1\n{text}")
+        temporary = path.with_name(f".accounts.toml.{os.getpid()}")
+        temporary.write_text(text)
+        temporary.chmod(0o600)
+        temporary.replace(path)
+
+
 def regression_turn(root, worktree):
     codex = require_fixture_home("CODEX_HOME", Path(root) / "home/.codex")
     turn = json.loads((DATA / "regression-test-turn.json").read_text())
@@ -328,6 +370,8 @@ def main():
             board(root)
         case ["code", root]:
             code(root)
+        case ["labels", root]:
+            labels(root)
         case ["automation", root, project, name] if name in AUTOMATIONS:
             automation(root, project, name)
         case _:
