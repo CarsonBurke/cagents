@@ -13193,9 +13193,10 @@ impl Cagents {
             }
             if browser_runtime.is_some_and(|browser| browser.input_unavailable) {
                 rows.push(
-                    crate::design::caption(
+                    widget::container(crate::design::caption(
                         "This browser can't be clicked, scrolled or typed in yet. Use the address bar and the buttons beside it.",
-                    )
+                    ))
+                    .padding([space::XS, space::S])
                     .into(),
                 );
             }
