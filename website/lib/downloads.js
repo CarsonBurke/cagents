@@ -21,12 +21,14 @@ const WORDING = {
   linux: {
     direct: {
       button: "Download for Linux",
+      nav: "Download",
       action: "Download the AppImage",
       detail: "One AppImage for x86_64. It installs cagents the first time it runs.",
       note: "",
     },
     guide: {
       button: "Install on Linux",
+      nav: "Install",
       action: "Install steps",
       detail: "For x86_64, with a verified installer and Debian packages.",
       note: "",
@@ -35,12 +37,14 @@ const WORDING = {
   mac: {
     direct: {
       button: "Download for macOS",
+      nav: "Download",
       action: "Download the disk image",
       detail: "For Apple Silicon Macs with macOS 11 or newer and Git 2.36 or newer. On first launch, choose Open Anyway in Privacy & Security.",
       note: `On first launch, choose Open Anyway in Privacy &amp; Security. ${arrowLink(macGuide, "Install steps")}`,
     },
     guide: {
       button: "Install on macOS",
+      nav: "Install",
       action: "Install steps",
       detail: "For Apple Silicon Macs with macOS 11 or newer and Git 2.36 or newer.",
       note: "Installed from Terminal.",
@@ -109,7 +113,7 @@ function androidQrItem() {
             </li>`;
 }
 
-const FIELDS = /%%(linux|mac|android)\.(href|heroHref|button|section|action|detail|note)%%/g;
+const FIELDS = /%%(linux|mac|android)\.(href|heroHref|button|nav|section|action|detail|note)%%/g;
 
 // Replaces `%%PLATFORM.FIELD%%`, `<!--platform-script-->` and
 // `<!--qr:android-->` in the page.
