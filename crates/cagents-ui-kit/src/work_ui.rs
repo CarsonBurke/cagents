@@ -2949,7 +2949,7 @@ mod tests {
     /// Each focusable control the header lays out `width` wide, by id.
     fn header_controls(state: &State, width: f32) -> HashMap<String, iced::Rectangle> {
         let shortcuts = crate::settings::KeyboardShortcuts::default();
-        crate::ui_controls::search_toggle::focusable_bounds(
+        crate::ui_controls::accessibility_probe::focusable_bounds(
             state.header(&shortcuts),
             width,
             &[FILTER_ID, FILTER_TOGGLE_ID, SCOPE_CONTROL_ID],
@@ -3032,6 +3032,23 @@ mod tests {
         assert!(header_controls(&state, 1200.0).contains_key(FILTER_TOGGLE_ID));
         // A second Escape, with nothing open, moves nothing.
         assert!(state.update(Action::Filter(SearchEvent::Close)).is_none());
+    }
+
+    /// Folded, the filter is a button that stays in the toolbar, after the
+    /// picker, down to the narrowest pane.
+    #[test]
+    fn the_folded_filter_stays_in_any_pane() {
+        let mut state = State::default();
+        watched(&mut state, 1, board(vec![item("feat/board", "cagents")]));
+        for width in [1600.0, 720.0, 560.0, 540.0, 360.0] {
+            let controls = header_controls(&state, width);
+            let button = controls[FILTER_TOGGLE_ID];
+            let picker = controls[SCOPE_CONTROL_ID];
+            assert!(
+                button.x >= picker.x + picker.width && button.x + button.width <= width,
+                "{width}: the button stays in the pane after the picker: {button:?}"
+            );
+        }
     }
 
     #[test]

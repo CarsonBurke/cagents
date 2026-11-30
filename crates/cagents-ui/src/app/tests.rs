@@ -7891,6 +7891,23 @@ fn find_in_pane_opens_the_focused_work_boards_card_filter() {
     );
     assert!(!app.work_ui.shows_worktrees());
     assert!(!app.worktrees_ui.filter_shown());
+
+    // Opening the pane again on its checkouts folds an empty filter left
+    // open, but one holding text stays in sight.
+    drop(app.open_worktrees());
+    find(&mut app);
+    assert!(app.worktrees_ui.filter_shown());
+    drop(app.open_worktrees());
+    assert!(app.work_ui.shows_worktrees());
+    assert!(!app.worktrees_ui.filter_shown());
+    find(&mut app);
+    drop(
+        app.update(Message::WorktreesUi(crate::worktrees_ui::Action::Filter(
+            crate::ui_controls::search_toggle::Event::Input("fix".into()),
+        ))),
+    );
+    drop(app.open_worktrees());
+    assert!(app.worktrees_ui.filter_shown());
 }
 
 #[test]

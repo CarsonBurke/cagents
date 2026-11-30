@@ -149,57 +149,6 @@ impl SearchToggle {
     }
 }
 
-/// The bounds of each focusable control in `element`, laid out `width`
-/// wide, whose id is one of `names`.
-#[cfg(test)]
-pub(crate) fn focusable_bounds<Message>(
-    mut element: Element<'_, Message>,
-    width: f32,
-    names: &[&'static str],
-) -> std::collections::HashMap<String, cosmic::iced::Rectangle> {
-    use cosmic::iced::advanced::widget::{Id, Operation, Tree, operation::Focusable};
-    use cosmic::iced::advanced::{Layout, layout};
-    struct Controls<'a> {
-        names: &'a [&'static str],
-        found: std::collections::HashMap<String, cosmic::iced::Rectangle>,
-    }
-    impl Operation for Controls<'_> {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-            operate(self);
-        }
-        fn focusable(
-            &mut self,
-            id: Option<&Id>,
-            bounds: cosmic::iced::Rectangle,
-            _: &mut dyn Focusable,
-        ) {
-            for name in self.names {
-                if id == Some(&Id::new(*name)) {
-                    self.found.insert((*name).to_owned(), bounds);
-                }
-            }
-        }
-    }
-    let renderer = super::accessibility_probe::headless_renderer();
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(
-            cosmic::iced::Size::ZERO,
-            cosmic::iced::Size::new(width, 2000.0),
-        ),
-    );
-    let mut controls = Controls {
-        names,
-        found: std::collections::HashMap::new(),
-    };
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut controls);
-    controls.found
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

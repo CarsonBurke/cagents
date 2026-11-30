@@ -234,9 +234,10 @@ impl State {
         self.filter.fold();
     }
 
-    /// Forgets what the view derived when the pane closes; the query stays.
+    /// Forgets the view when the pane closes, its filter with it, as the
+    /// board forgets its own.
     pub fn reset(&mut self) {
-        self.filter.fold();
+        self.filter = SearchToggle::default();
         self.menu = None;
         self.entries.clear();
         self.listed = None;
@@ -320,7 +321,12 @@ impl State {
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         match action {
             Action::Filter(event) => {
-                self.menu = None;
+                // Opening or typing in the filter takes over from a row's
+                // menu. Leaving the field does not: a press anywhere outside
+                // it blurs it, including one inside the open menu.
+                if matches!(event, SearchEvent::Open | SearchEvent::Input(_)) {
+                    self.menu = None;
+                }
                 // Listed again by the next projection, which follows this
                 // update, if the query changed.
                 self.filter.update(event, FILTER).map(Effect::Focus)
@@ -337,12 +343,8 @@ impl State {
             }
             // A dismissal queued behind another close moves nothing.
             Action::Dismiss(opener) => self.menu.take().map(|_| Effect::Focus(opener)),
-            Action::Layout(layout) => {
-                // The board replaces the field, and the blur that would fold
-                // it empty.
-                self.filter.fold();
-                Some(Effect::Layout(layout))
-            }
+            // The application folds the filter as the board replaces it.
+            Action::Layout(layout) => Some(Effect::Layout(layout)),
             Action::Sidebar(action) => {
                 self.menu = None;
                 Some(Effect::Sidebar(action))
@@ -1592,7 +1594,7 @@ mod tests {
             modal_open: false,
             shortcuts: &shortcuts,
         };
-        crate::ui_controls::search_toggle::focusable_bounds(
+        crate::ui_controls::accessibility_probe::focusable_bounds(
             view.header(),
             width,
             &[FILTER_ID, FILTER_TOGGLE_ID],
@@ -1655,10 +1657,11 @@ mod tests {
         assert_eq!(worktree_labels(&state, &projects).len(), 3);
         assert!(header_controls(&state, &projects, 900.0).contains_key(FILTER_TOGGLE_ID));
 
-        // Switching to the board folds an empty one, whose blur never comes.
-        drop(state.update(Action::Filter(SearchEvent::Open)));
-        drop(state.update(Action::Layout(Layout::Board)));
-        assert!(header_controls(&state, &projects, 900.0).contains_key(FILTER_TOGGLE_ID));
+        // Closing the pane forgets it.
+        drop(state.update(Action::Filter(SearchEvent::Input("fix".into()))));
+        state.reset();
+        assert!(!state.filter_shown());
+        assert!(state.filter.query().is_empty());
     }
 
     #[test]
@@ -1822,6 +1825,32 @@ mod tests {
         state.refresh(2, &projects);
         assert_eq!(worktree_labels(&state, &projects), ["# cagents", "main"]);
         assert_eq!(state.menu, None, "the deleted worktree's menu closed");
+    }
+
+    /// A press in a row's menu blurs the filter's field, which must not
+    /// close the menu under it; opening or typing in the filter does.
+    #[test]
+    fn leaving_the_filter_keeps_a_rows_menu_open() {
+        let projects = vec![project(
+            "cagents",
+            vec![
+                worktree("/src/cagents", "main", 0),
+                worktree("/src/cagents-fix", "fix", 1),
+            ],
+        )];
+        let menu = Menu::Worktree(projects[0].id, projects[0].worktrees[1].id);
+        let mut state = State::default();
+        state.refresh(1, &projects);
+        drop(state.update(Action::Filter(SearchEvent::Open)));
+        drop(state.update(Action::Filter(SearchEvent::Input("fix".into()))));
+        drop(state.update(Action::Menu(Some(menu))));
+        drop(state.update(Action::Filter(SearchEvent::Left)));
+        assert_eq!(state.menu, Some(menu));
+        drop(state.update(Action::Filter(SearchEvent::Open)));
+        assert_eq!(state.menu, None);
+        drop(state.update(Action::Menu(Some(menu))));
+        drop(state.update(Action::Filter(SearchEvent::Input("fi".into()))));
+        assert_eq!(state.menu, None);
     }
 
     /// The accessible names a project's header publishes, in tree order.

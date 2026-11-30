@@ -26,13 +26,25 @@ impl Cagents {
         ])
     }
 
-    pub(super) fn update_work_ui(&mut self, action: Action) -> Task<Message> {
-        let effect = self.work_ui.update(action);
-        if !self.work_ui.shows_worktrees() {
-            // The board replaced the checkouts' filter field, and the blur
-            // that would have folded it empty.
+    /// Opens the Work pane on its checkouts or its board.
+    pub(super) fn open_work(&mut self, worktrees: bool) -> Task<Message> {
+        self.work_ui.show(worktrees);
+        self.fold_worktrees_filter(true);
+        self.open_utility_card(CardKind::Work)
+    }
+
+    /// Folds the checkouts' empty filter where its field went away without
+    /// the blur that would fold it: when the board replaces the checkouts,
+    /// or, `reopened`, when the pane is opened again.
+    fn fold_worktrees_filter(&mut self, reopened: bool) {
+        if reopened || !self.work_ui.shows_worktrees() {
             self.worktrees_ui.fold_filter();
         }
+    }
+
+    pub(super) fn update_work_ui(&mut self, action: Action) -> Task<Message> {
+        let effect = self.work_ui.update(action);
+        self.fold_worktrees_filter(false);
         let Some(effect) = effect else {
             return Task::none();
         };

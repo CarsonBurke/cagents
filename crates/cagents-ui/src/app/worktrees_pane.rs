@@ -9,8 +9,7 @@ use crate::worktrees_ui::{Action, Agent, AgentState, Agents, Effect};
 impl Cagents {
     /// Shows the Work pane on its checkouts, where the user is.
     pub(super) fn open_worktrees(&mut self) -> Task<Message> {
-        self.work_ui.show(true);
-        self.open_utility_card(CardKind::Work)
+        self.open_work(true)
     }
 
     pub(super) fn update_worktrees_ui(&mut self, action: Action) -> Task<Message> {

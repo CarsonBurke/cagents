@@ -2344,9 +2344,10 @@ mod tests {
     }
 
     /// The toggle ends whichever row leads the open inspector, centred on it
-    /// as that row's text is, and at a toolbar control's size: on the
-    /// activity block, as tall as the pane header beside it, and on the
-    /// first section's header when the block is left out.
+    /// as that row's text is, and sized to that row's controls: a toolbar
+    /// control on the activity block, as tall as the pane header beside it,
+    /// and a section header's compact control on the first section's header
+    /// when the block is left out.
     #[test]
     fn the_open_inspectors_toggle_is_centred_on_the_row_it_ends() {
         let size = iced::Size::new(1400.0, 800.0);
