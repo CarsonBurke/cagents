@@ -396,9 +396,10 @@ over a 3 MiB image. Remove the file for full speed.
 The status bar shows the build host's real processor, memory and disk load
 unless `$CAGENTS_EVIDENCE_FIXTURE/device-stats` names fixed figures, such as
 `cpu=18,memory=42,disk=57` (each a whole percent, every part once); the
-website scene writes that file. The session passes it to the daemon as
-`CAGENTS_DEVELOPMENT_DEVICE_STATS`, which only development builds read, and a
-daemon given a malformed value refuses to start and says why in its log.
+website scene writes that file. The session passes it to the daemon, and to the fixture
+device's daemon, as `CAGENTS_DEVELOPMENT_DEVICE_STATS`, which only development
+builds read; a daemon given a malformed value refuses to start and says why in
+its log.
 
 To lose the device, create `devices/fixture-device/unreachable`: from the next
 connection on, `ssh` refuses it as it would a computer gone off the network,

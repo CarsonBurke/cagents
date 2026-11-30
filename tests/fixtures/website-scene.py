@@ -239,9 +239,9 @@ def labels(root):
             home = re.search(r'(?m)^linked_home = "(.*)"\n', table)
             if not home or home[1] not in homes:
                 continue
-            label = homes[home[1]]
             table = re.sub(r"(?m)^label = .*\n", "", table)
-            tables[index] = table[:home.end()] + f"label = {json.dumps(label)}\n" + table[home.end():]
+            end = re.search(r'(?m)^linked_home = ".*"\n', table).end()
+            tables[index] = table[:end] + f"label = {json.dumps(homes[home[1]])}\n" + table[end:]
             named.add(home[1])
         if missing := sorted(homes.keys() - named):
             raise SystemExit(f"website-scene.py: link {', '.join(missing)} before naming it")
@@ -250,9 +250,15 @@ def labels(root):
         text = (text[:revision.start(1)] + str(int(revision[1]) + 1) + text[revision.end(1):]
                 if revision else f"revision = 1\n{text}")
         temporary = path.with_name(f".accounts.toml.{os.getpid()}")
-        temporary.write_text(text)
-        temporary.chmod(0o600)
-        temporary.replace(path)
+        try:
+            descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, "w") as file:
+                file.write(text)
+                file.flush()
+                os.fsync(file.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def regression_turn(root, worktree):
