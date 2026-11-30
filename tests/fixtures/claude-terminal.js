@@ -156,25 +156,30 @@ function wrap(text, width, limit) {
     return kept;
 }
 
-// The working directory as the banner shows it. Inside a fixture, its root
-// stands in for ~ (a made-up home, not the fixture's HOME), so a capture reads
-// like ~/projects/acme-api. Elsewhere a path under HOME is shown from ~, and
-// any other path by its last component, so the host's home never appears.
+// The working directory as the banner shows it. Inside a fixture, a path
+// under the fixture's own HOME is shown from ~, and any other from the
+// fixture's root standing in for ~, so a capture reads like
+// ~/projects/acme-api wherever the profile puts its projects. Outside one, a
+// path under HOME is shown from ~, and any other path by its last component,
+// so the host's home never appears.
 function shownDirectory(directory) {
+    const within = (root) => directory === root || directory.startsWith(`${root}${path.sep}`);
     const relative = (root) => {
         const inside = path.relative(root, directory);
         return inside ? `~/${inside}` : '~';
     };
+    const home = process.env.HOME;
     for (let current = directory; ; current = path.dirname(current)) {
         try {
-            if (fs.lstatSync(path.join(current, '.cagents-fixture-root')).isFile()) return relative(current);
+            if (fs.lstatSync(path.join(current, '.cagents-fixture-root')).isFile()) {
+                return relative(home && within(home) && home.startsWith(`${current}${path.sep}`) ? home : current);
+            }
         } catch {
             // No marker at this level.
         }
         if (path.dirname(current) === current) break;
     }
-    const home = process.env.HOME;
-    if (home && (directory === home || directory.startsWith(`${home}${path.sep}`))) return relative(home);
+    if (home && within(home)) return relative(home);
     return path.basename(directory) || directory;
 }
 
