@@ -29212,3 +29212,123 @@ fn held_prompts_go_ahead_of_those_written_before_they_were_restored() {
         Some("held over the update\nwritten here")
     );
 }
+
+/// Held prompts restored once a message written here is on its way can
+/// no longer go ahead of it: they follow it, numbered after it.
+#[test]
+fn held_prompts_restored_behind_a_message_on_its_way_follow_it() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    write(&mut app, card, "sent from here");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let written = chat_runtime(&app, card)
+        .commands
+        .in_flight()
+        .and_then(|pending| pending.outgoing.as_ref())
+        .expect("the message is on its way")
+        .written;
+    app.chat_ui.held_for_update.insert(
+        card,
+        vec![crate::model::UpdateHeldPrompt {
+            text: "held over the update".into(),
+            ..Default::default()
+        }],
+    );
+    drop(app.dispatch_queued(target));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.followups.len(), 1, "held behind it");
+    assert!(runtime.followups[0].id > written);
+    assert_eq!(
+        runtime
+            .commands
+            .in_flight()
+            .and_then(|pending| pending.outgoing.as_ref())
+            .map(|outgoing| outgoing.written),
+        Some(written),
+        "what is on its way keeps its place"
+    );
+}
+
+/// An update's message to resume stopped work goes ahead of the prompts
+/// held after it, whichever this window restores first.
+#[test]
+fn an_updates_resume_message_goes_ahead_of_prompts_held_after_it() {
+    for resume_first in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("reopened"));
+        let target = chat_runtime(&app, card).target;
+        show_said(&mut app, card, &[("u-1", "Start")], |snapshot| {
+            snapshot.busy = true;
+        });
+        let resume = || HeldUpdateResume {
+            text: "Continue where you stopped.".into(),
+            point: None,
+        };
+        let held = vec![crate::model::UpdateHeldPrompt {
+            text: "held over the update".into(),
+            ..Default::default()
+        }];
+        if resume_first {
+            app.chat_ui.held_for_start.insert(card, resume());
+            app.chat_ui.held_for_update.insert(card, held);
+            drop(app.dispatch_queued(target));
+        } else {
+            app.chat_ui.held_for_update.insert(card, held);
+            drop(app.dispatch_queued(target));
+            app.chat_ui.held_for_start.insert(card, resume());
+            drop(app.dispatch_queued(target));
+        }
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime
+                .followups
+                .iter()
+                .map(|followup| (followup.text.as_str(), followup.id))
+                .collect::<Vec<_>>(),
+            [
+                ("Continue where you stopped.", 0),
+                ("held over the update", 1)
+            ],
+            "resume first: {resume_first}"
+        );
+    }
+}
+
+/// A prompt this window has yet to look for keeps where it was held; one
+/// that is this window's to send is saved with where the conversation
+/// stands now, past a message reading the same that came since.
+#[test]
+fn held_prompts_are_saved_with_the_latest_place_only_this_window_can_vouch_for() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("reopened"));
+    let target = chat_runtime(&app, card).target;
+    show_said(&mut app, card, &[("u-1", "Start")], |_| {});
+    let mut held = held_after(&app, card, "u-1", &["looked for"]);
+    held.push(crate::model::UpdateHeldPrompt {
+        text: "saved before anchors".into(),
+        ..Default::default()
+    });
+    show_said(
+        &mut app,
+        card,
+        &[("u-1", "Start"), ("u-2", "saved before anchors")],
+        |snapshot| snapshot.busy = true,
+    );
+    app.chat_ui.held_for_update.insert(card, held);
+    drop(app.dispatch_queued(target));
+    let saved = app.persistent_workspace().chat_update_held[&card].clone();
+    let last = |index: usize| {
+        saved[index]
+            .anchor
+            .as_ref()
+            .and_then(|anchor| anchor.last_user.as_deref())
+    };
+    assert_eq!(last(0), Some("u-1"), "an earlier window may have sent it");
+    assert_eq!(
+        last(1),
+        Some("u-2"),
+        "not sent from here, so not before now"
+    );
+}

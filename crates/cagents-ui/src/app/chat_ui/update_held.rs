@@ -76,7 +76,12 @@ impl Runtime {
     /// The held follow-ups saved to send on their own once the conversation
     /// reopens, in the order they were written: every one while an update
     /// `holds` its turns, and otherwise those an earlier window saved, until
-    /// they are sent. One saved before keeps the anchor it was saved with.
+    /// they are sent.
+    ///
+    /// Each is saved with where the conversation stands now, which is
+    /// after anything that could read the same before it was held, unless
+    /// that cannot be told now, or an earlier window may have sent it: one
+    /// this window has yet to look for keeps the anchor it came with.
     pub(super) fn update_held_prompts(&self, holds: bool) -> Vec<UpdateHeldPrompt> {
         let mut now = None;
         let mut held = Vec::new();
@@ -84,12 +89,13 @@ impl Runtime {
             if !holds && followup.restored.is_none() {
                 continue;
             }
-            let anchor = match (&followup.anchor, followup.restored) {
-                (Some(anchor), _) => Some(anchor.clone()),
-                (None, Some(_)) => None,
-                // Not yet sent, as it is still held here: where the
-                // conversation stands now precedes it as well.
-                (None, None) => now.get_or_insert_with(|| self.held_prompt_anchor()).clone(),
+            let anchor = if followup.restored == Some(Restored::Unchecked) {
+                followup.anchor.clone()
+            } else {
+                // Still held here, and so not yet sent from here.
+                now.get_or_insert_with(|| self.held_prompt_anchor())
+                    .clone()
+                    .or_else(|| followup.anchor.clone())
             };
             held.push(UpdateHeldPrompt {
                 text: followup.text.clone(),
@@ -114,25 +120,67 @@ impl Runtime {
     /// Queues prompts an earlier window saved while an update held them.
     ///
     /// They were written before anything written in this window, so they
-    /// take their place after any saved before them and ahead of the rest,
-    /// which make room in the order written. Once anything here is on its
-    /// way they can no longer go ahead of it, and follow what is held.
+    /// take their place after the update's message to resume stopped work
+    /// and any saved before them, ahead of the rest.
     pub(super) fn hold_update_prompts(&mut self, held: Vec<UpdateHeldPrompt>) {
-        if held.is_empty() {
-            return;
+        let at = self
+            .written_earlier_at(|followup| followup.restored.is_some() || followup.resumes_work);
+        let restored = held
+            .into_iter()
+            .map(|prompt| {
+                let mut followup = Followup::new(0, prompt.text, prompt.attachments, prompt.anchor);
+                followup.restored = Some(if followup.anchor.is_some() {
+                    Restored::Unchecked
+                } else {
+                    Restored::Checked
+                });
+                followup
+            })
+            .collect();
+        self.insert_written_earlier(at, restored);
+        let _ = self.present();
+    }
+
+    /// Queues the update's message to resume stopped work, which it wrote
+    /// before anything held after it: ahead of all but another such message.
+    pub(super) fn hold_update_resume(&mut self, held: HeldUpdateResume) {
+        let at = self.written_earlier_at(|followup| followup.resumes_work);
+        let mut followup = Followup::new(0, held.text, Vec::new(), self.held_prompt_anchor());
+        followup.resumes_work = true;
+        let id = self.insert_written_earlier(at, vec![followup]);
+        if let Some(point) = held.point {
+            self.resume_guards.push(ResumeGuard {
+                id,
+                point,
+                checked: None,
+            });
         }
-        let count = held.len() as u64;
+        let _ = self.present();
+    }
+
+    /// Where follow-ups written before this window belong among those held:
+    /// after the leading ones that were written earlier still, as `earlier`
+    /// tells, and ahead of the rest. Once anything here is on its way they
+    /// can no longer go ahead of it, and follow everything held.
+    fn written_earlier_at(&self, earlier: impl Fn(&Followup) -> bool) -> usize {
         let on_its_way = !self.commands.is_idle()
             || self.commands.outgoing().next().is_some()
             || !self.commands.unconfirmed().is_empty();
-        let at = if on_its_way {
-            self.followups.len()
-        } else {
-            self.followups
-                .iter()
-                .position(|followup| followup.restored.is_none())
-                .unwrap_or(self.followups.len())
-        };
+        if on_its_way {
+            return self.followups.len();
+        }
+        self.followups
+            .iter()
+            .position(|followup| !earlier(followup))
+            .unwrap_or(self.followups.len())
+    }
+
+    /// Puts `followups` at `at` among those held, numbered in the order
+    /// written: those after make room, with whatever names them by ID. Only
+    /// held follow-ups carry IDs here, as nothing is on its way unless `at`
+    /// is the end. The first one's ID.
+    fn insert_written_earlier(&mut self, at: usize, mut followups: Vec<Followup>) -> u64 {
+        let count = followups.len() as u64;
         let first = self
             .followups
             .get(at)
@@ -146,17 +194,11 @@ impl Runtime {
             }
         }
         self.next_written += count;
-        let restored = held.into_iter().zip(first..).map(|(prompt, id)| {
-            let mut followup = Followup::new(id, prompt.text, prompt.attachments, prompt.anchor);
-            followup.restored = Some(if followup.anchor.is_some() {
-                Restored::Unchecked
-            } else {
-                Restored::Checked
-            });
-            followup
-        });
-        self.followups.splice(at..at, restored);
-        let _ = self.present();
+        for (followup, id) in followups.iter_mut().zip(first..) {
+            followup.id = id;
+        }
+        self.followups.splice(at..at, followups);
+        first
     }
 
     /// Lets go of the restored prompts `snapshot` shows already sent, or
@@ -250,7 +292,7 @@ impl Runtime {
             after = after.max(index + 1);
         }
         let (text, _) = combine_followups(restored.into_iter());
-        let text = text.trim();
+        let text = text.trim_matches('\n');
         if text.is_empty() {
             return Some(false);
         }
@@ -273,11 +315,13 @@ impl Runtime {
 /// together are. A `message` that may not be `whole` cannot show that its
 /// last line ends where `part` does.
 fn holds_lines(message: &str, part: &str, whole: bool) -> bool {
-    let message = message.trim();
-    message.match_indices(part).any(|(at, _)| {
-        let end = at + part.len();
-        (at == 0 || message[..at].ends_with('\n'))
-            && (end == message.len() && whole || message[end..].starts_with('\n'))
+    let message = message.trim_end();
+    let starts = std::iter::once(0).chain(message.match_indices('\n').map(|(at, _)| at + 1));
+    starts.into_iter().any(|at| {
+        let Some(rest) = message[at..].strip_prefix(part) else {
+            return false;
+        };
+        rest.starts_with('\n') || rest.is_empty() && whole
     })
 }
 
@@ -293,7 +337,7 @@ mod tests {
             "first\nsecond",
             true
         ));
-        assert!(holds_lines("  first\nsecond\n", "first\nsecond", true));
+        assert!(holds_lines("first\nsecond\n", "first\nsecond", true));
         assert!(!holds_lines(
             "first\nsecond thoughts",
             "first\nsecond",
@@ -306,5 +350,14 @@ mod tests {
             "a preview may stop partway through its last line"
         );
         assert!(holds_lines("first\nsecond\nmore", "first\nsecond", false));
+        assert!(
+            holds_lines("ab\nab\na", "ab\na", true),
+            "past a false start"
+        );
+        assert!(holds_lines(
+            "earlier\n  indented\nnext",
+            "  indented\nnext",
+            true
+        ));
     }
 }

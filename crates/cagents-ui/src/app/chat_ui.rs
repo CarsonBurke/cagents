@@ -3640,6 +3640,8 @@ struct Followup {
     /// For a prompt an earlier window saved for an update, whether this
     /// window has looked for it in the conversation.
     restored: Option<update_held::Restored>,
+    /// Whether this is an update's message to resume the work it stopped.
+    resumes_work: bool,
 }
 
 impl Followup {
@@ -3656,6 +3658,7 @@ impl Followup {
             attachments,
             anchor,
             restored: None,
+            resumes_work: false,
         }
     }
 }
@@ -5593,25 +5596,14 @@ impl Runtime {
 
     /// Holds `text` for the turn after the running one, as a message written
     /// in the composer and queued would be.
-    fn hold_followup(&mut self, text: String) -> u64 {
+    #[cfg(test)]
+    fn hold_followup(&mut self, text: String) {
         let id = self.next_written;
         self.next_written += 1;
         let anchor = self.held_prompt_anchor();
         self.followups
             .push(Followup::new(id, text, Vec::new(), anchor));
         let _ = self.present();
-        id
-    }
-
-    fn hold_update_resume(&mut self, held: HeldUpdateResume) {
-        let id = self.hold_followup(held.text);
-        if let Some(point) = held.point {
-            self.resume_guards.push(ResumeGuard {
-                id,
-                point,
-                checked: None,
-            });
-        }
     }
 
     fn discard_superseded_resumes(&mut self) -> bool {
@@ -6122,6 +6114,9 @@ impl Runtime {
     /// retire old insert ownership before those callbacks become unreachable.
     fn retarget(&mut self, target: Target) {
         if self.target != target {
+            // A look back scheduled for restored prompts is addressed to
+            // the old target, and would not find this runtime.
+            self.restored_wait = None;
             self.cancel_attachment_jobs();
             self.attachment_chooser_pending = None;
             if self.draft_permission.pending.is_some() {
@@ -14875,6 +14870,10 @@ impl Cagents {
                     return self.dispatch_queued(target);
                 }
             }
+        } else {
+            // Restored prompts are only waited for while nothing else
+            // holds them: a turn that runs long is no reason to give up.
+            runtime.restored_wait = None;
         }
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
