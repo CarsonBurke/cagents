@@ -8,6 +8,7 @@ import { build } from "vite";
 import { SITE } from "../lib/downloads.js";
 import { escapeHtml } from "../lib/html.js";
 import { PLATFORMS, RELEASE_API } from "../lib/release.js";
+import { RELEASES_API } from "../lib/releases.js";
 import { features, renderFeature } from "../lib/features.js";
 import { loadScreens } from "../lib/screens.js";
 import { renderHomeSeo } from "../lib/seo.js";
@@ -29,13 +30,20 @@ test("the built home page has a canonical preview and structured data matching i
   const offline = process.env.CAGENTS_SITE_OFFLINE;
   delete process.env.CAGENTS_SITE_OFFLINE;
   if (offline !== undefined) t.after(() => { process.env.CAGENTS_SITE_OFFLINE = offline; });
+  // The release notes read GitHub's list once; the downloads, the latest release.
+  const published = [
+    { tag_name: "v0.2.6", published_at: "2026-11-29T19:03:04Z", draft: false, prerelease: false },
+    { tag_name: "v0.3.0", published_at: "2026-12-04T10:00:00Z", draft: false, prerelease: false },
+    { tag_name: "v0.3.1", published_at: "2026-12-05T10:00:00Z", draft: true, prerelease: false },
+  ];
   const request = t.mock.method(globalThis, "fetch", async (url) => {
+    if (url === RELEASES_API) return new Response(JSON.stringify(published));
     assert.equal(url, RELEASE_API);
     return new Response(JSON.stringify(release));
   });
 
   await build({ root, logLevel: "silent", build: { outDir, emptyOutDir: true } });
-  assert.equal(request.mock.callCount(), 1);
+  assert.deepEqual(request.mock.calls.map(({ arguments: [url] }) => url).sort(), [RELEASES_API, RELEASE_API].sort());
 
   const html = await readFile(join(outDir, "index.html"), "utf8");
   assert.equal([...html.matchAll(/<title>[^<]+<\/title>/g)].length, 1);
@@ -84,7 +92,20 @@ test("the built home page has a canonical preview and structured data matching i
   assert.ok(robots.includes(`Sitemap: ${SITE}sitemap.xml`));
   const paths = ["accounts/", "ceditor/", "chat/"];
   assert.deepEqual([...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map(([, url]) => url),
-    [SITE, ...paths.map((path) => new URL(path, SITE).href)]);
+    [SITE, ...[...paths, "releases/"].map((path) => new URL(path, SITE).href)]);
+
+  // The release notes page and its feed, from releases.json and GitHub's list:
+  // the published, uncurated v0.3.0 joins the curated v0.2.6; the draft stays out.
+  const notes = await readFile(join(outDir, "releases", "index.html"), "utf8");
+  assert.ok(notes.includes(`<link rel="canonical" href="${SITE}releases/"`));
+  assert.ok(notes.includes(`<link rel="alternate" type="application/atom+xml" title="cagents releases" href="${SITE}releases.xml"`));
+  assert.deepEqual([...notes.matchAll(/<article class="release[^"]*" id="([^"]+)"/g)].map(([, tag]) => tag).slice(0, 2), ["v0.3.0", "v0.2.6"]);
+  assert.doesNotMatch(notes, /v0\.3\.1/);
+  assert.ok(notes.includes('href="../#top"'), "the release notes page links home");
+  const feed = await readFile(join(outDir, "releases.xml"), "utf8");
+  assert.match(feed, /^<\?xml version="1\.0" encoding="utf-8"\?>\n<feed xmlns="http:\/\/www\.w3\.org\/2005\/Atom">/);
+  assert.deepEqual([...feed.matchAll(/<title>cagents (v[^<]+)<\/title>/g)].map(([, tag]) => tag).slice(0, 2), ["v0.3.0", "v0.2.6"]);
+  assert.match(feed, /<updated>2026-12-04T10:00:00Z<\/updated>\n  <author>/, "the feed is as new as its newest release");
   const titles = new Set([html.match(/<title>([^<]+)<\/title>/)[1]]);
   const descriptions = new Set([html.match(/<meta name="description" content="([^"]+)"/)[1]]);
   for (const path of paths) {

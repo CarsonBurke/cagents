@@ -440,6 +440,16 @@ steps, each through `mise run release` (`scripts/release --help`). From 0.2.5
 on, GitHub Actions builds and signs it instead, and it is published once its
 draft is rehearsed; see [Signing in GitHub Actions](#signing-in-github-actions).
 
+Before publishing, land the release's summary for the website's
+[release notes](https://cagents.carsonburke.com/releases/) by adding it to
+`website/releases.json` on main: the tag, the date, a one-sentence headline,
+three to five New and up to four Fixed items, and any platform notes. Write
+each item as one short sentence about what a person can now do or what no
+longer goes wrong; leave out internal, test and release-tooling changes. The
+site shows a summary only once its release is published, and publishing
+rebuilds the site from main, so the summary appears with the release. A
+release without one is listed with its date and a link to its GitHub notes.
+
 1. `mise run release -- cut --key KEY` picks the newest bundle of main whose
    tests passed in main's sentinel. It shows how many commits that bundle is
    behind main and offers to wait for a prebuild of the tip instead; `--wait`
