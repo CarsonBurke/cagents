@@ -284,6 +284,19 @@ wrap_load_handler! {
                 send_history(pane, &browser);
             }
         }
+
+        fn on_load_start(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            // A new document has no focused text field yet. CEF reports a
+            // field losing focus only when another took it with a click.
+            if frame.is_some_and(|frame| frame.is_main() == 1) {
+                host::text_field(self.pane.0, false);
+            }
+        }
     }
 }
 

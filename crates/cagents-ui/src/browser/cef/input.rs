@@ -57,7 +57,9 @@ pub(super) fn request(pane: PaneId, input: BrowserInput) -> Option<Request> {
             location,
             modifiers,
             repeat,
-            composing,
+            // The host follows input method composition itself: the
+            // widget's flag is also set while one is merely enabled.
+            composing: _,
         } => Request::Key {
             pane,
             pressed: state == ButtonState::Pressed,
@@ -74,7 +76,6 @@ pub(super) fn request(pane: PaneId, input: BrowserInput) -> Option<Request> {
             },
             modifiers: modifiers_of(modifiers),
             repeat,
-            composing,
         },
         BrowserInput::Ime(ime) => Request::Ime {
             pane,

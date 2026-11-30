@@ -24,6 +24,7 @@ use std::{
 };
 
 use cagents_browser::protocol::{self as wire, Event, PaneId, Request};
+use cosmic::iced::mouse::Interaction;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use url::Url;
 
@@ -349,8 +350,11 @@ impl Client {
             if let Some(host) = &mut self.host {
                 host.send(Request::Close { pane });
             }
-            // A closed browser has no text field for an input method.
+            // A closed browser has no text field for an input method, and
+            // its pointer shape goes with it.
             card.events.semantic(BrowserEvent::InputMethod(None));
+            card.events
+                .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
         }
         card.surface = None;
     }
@@ -784,6 +788,8 @@ impl Client {
                 card.pane = None;
                 card.surface = None;
                 card.events.semantic(BrowserEvent::InputMethod(None));
+                card.events
+                    .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
                 card.events.semantic(BrowserEvent::ClosedByContent);
             }
             Event::Failed { message, .. } => {

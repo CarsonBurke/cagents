@@ -52,7 +52,9 @@ struct Pane {
     copy_failures: u8,
     input: Input,
     popup: Popup,
-    cursor: wire::Cursor,
+    /// The pointer shape last reported; none before the first, which is
+    /// always sent.
+    cursor: Option<wire::Cursor>,
     /// What the UI was last told of the focused text field.
     text_input: Option<wire::Rect>,
 }
@@ -72,6 +74,19 @@ struct Input {
     /// The caret's place, in DIPs, from the last composition.
     caret: Option<Rect>,
     composing: bool,
+    /// The input method emptied its preedit: the composition ends without
+    /// text unless a commit follows.
+    emptied: bool,
+}
+
+impl Input {
+    /// Forgets the held buttons and modifiers: their releases go elsewhere
+    /// once the pane loses focus or is hidden.
+    fn forget_held(&mut self) {
+        self.modifiers = wire::Modifiers::default();
+        self.buttons.clear();
+        self.click = None;
+    }
 }
 
 /// The last press, which the next one may continue as a double click.
@@ -94,6 +109,8 @@ const DOUBLE_CLICK_DISTANCE: f32 = 5.0;
 #[derive(Default)]
 struct Popup {
     shown: bool,
+    /// Where CEF placed it, in DIPs.
+    requested: Option<Rect>,
     /// Where it is in the view, in DIPs, moved to fit inside it.
     rect: Option<Rect>,
     /// How far it was moved to fit: input over it goes back by as much.
@@ -204,6 +221,21 @@ pub fn handle(request: Option<Request>) {
         quit();
         return;
     };
+    // An input method empties its preedit just before it commits; anything
+    // else after the empty preedit ends the composition without text.
+    match &request {
+        Request::Ime {
+            ime: wire::Ime::Commit { .. } | wire::Ime::Preedit { .. },
+            ..
+        } => {}
+        Request::Pointer { pane, .. }
+        | Request::Wheel { pane, .. }
+        | Request::Key { pane, .. }
+        | Request::Ime { pane, .. }
+        | Request::SetFocus { pane, .. }
+        | Request::SetHidden { pane, .. } => end_emptied_composition(*pane),
+        _ => {}
+    }
     match request {
         Request::Hello { protocol, display } => {
             if protocol != wire::PROTOCOL_VERSION {
@@ -276,6 +308,9 @@ pub fn handle(request: Option<Request>) {
                 state.scale = scale;
                 Some((scaled, resized))
             });
+            if changed.is_some() {
+                refit_popup(pane);
+            }
             if let (Some((scaled, resized)), Some(browser)) = (changed, browser_host(pane)) {
                 if scaled {
                     browser.notify_screen_info_changed();
@@ -290,6 +325,9 @@ pub fn handle(request: Option<Request>) {
             with_host(|host| {
                 if let Some(state) = host.panes.get_mut(&pane) {
                     state.focused = focused;
+                    if !focused {
+                        state.input.forget_held();
+                    }
                 }
             });
             if let Some(browser) = browser_host(pane) {
@@ -318,7 +356,6 @@ pub fn handle(request: Option<Request>) {
             location,
             modifiers,
             repeat,
-            composing,
         } => {
             let Some(translated) = with_host(|host| {
                 let input = &mut host.panes.get_mut(&pane)?.input;
@@ -331,7 +368,7 @@ pub fn handle(request: Option<Request>) {
                     location,
                     modifiers,
                     repeat,
-                    composing || input.composing,
+                    input.composing,
                 ))
             }) else {
                 return;
@@ -511,11 +548,23 @@ fn wheel(pane: PaneId, x: f32, y: f32, dx: f32, dy: f32) {
     }
 }
 
+fn end_emptied_composition(pane: PaneId) {
+    let emptied = with_host(|host| {
+        host.panes
+            .get_mut(&pane)
+            .is_some_and(|state| std::mem::take(&mut state.input.emptied))
+    });
+    if emptied && let Some(browser) = browser_host(pane) {
+        browser.ime_cancel_composition();
+    }
+}
+
 fn input_method(pane: PaneId, ime: wire::Ime) {
     let Some(was_composing) = with_host(|host| {
         let input = &mut host.panes.get_mut(&pane)?.input;
-        let was = input.composing;
+        let was = input.composing || input.emptied;
         input.composing = matches!(&ime, wire::Ime::Preedit { text, .. } if !text.is_empty());
+        input.emptied = was && matches!(&ime, wire::Ime::Preedit { text, .. } if text.is_empty());
         Some(was)
     }) else {
         return;
@@ -552,10 +601,10 @@ fn input_method(pane: PaneId, ime: wire::Ime) {
         wire::Ime::Commit { text } => {
             browser.ime_commit_text(Some(&CefString::from(text.as_str())), Some(&NO_RANGE), 0);
         }
-        wire::Ime::Preedit { .. } | wire::Ime::Cancel if was_composing => {
-            browser.ime_cancel_composition();
-        }
-        wire::Ime::Preedit { .. } | wire::Ime::Cancel => {}
+        // Kept until the next request shows whether a commit follows.
+        wire::Ime::Preedit { .. } => {}
+        wire::Ime::Cancel if was_composing => browser.ime_cancel_composition(),
+        wire::Ime::Cancel => {}
     }
 }
 
@@ -580,7 +629,7 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
                 copy_failures: 0,
                 input: Input::default(),
                 popup: Popup::default(),
-                cursor: wire::Cursor::Default,
+                cursor: None,
                 text_input: None,
             },
         );
@@ -625,6 +674,10 @@ fn set_hidden(pane: PaneId, hidden: bool) {
     let retired = with_host(|host| {
         let mut state = host.panes.remove(&pane)?;
         state.hidden = hidden;
+        if hidden {
+            state.input.forget_held();
+        }
+        let popup = state.popup.shown;
         // A hidden pane paints nothing, so its buffers would only hold
         // memory; it allocates new ones when it is shown.
         let retired = if hidden {
@@ -633,15 +686,21 @@ fn set_hidden(pane: PaneId, hidden: bool) {
             None
         };
         host.panes.insert(pane, state);
-        Some(retired)
+        Some((retired, popup))
     });
-    let Some(retired) = retired else { return };
+    let Some((retired, popup)) = retired else {
+        return;
+    };
     if let Some(pool) = retired {
         send(Event::PoolRetired { pane, pool }, Vec::new());
     }
     if let Some(browser) = browser_host(pane) {
         browser.was_hidden(hidden.into());
         if !hidden {
+            // Hiding gave up the popup's image too.
+            if popup {
+                browser.invalidate(PaintElementType::POPUP);
+            }
             browser.invalidate(PaintElementType::VIEW);
         }
     }
@@ -702,7 +761,7 @@ pub fn cursor_changed(pane: PaneId, cursor: wire::Cursor) {
     let changed = with_host(|host| {
         host.panes
             .get_mut(&pane)
-            .is_some_and(|state| std::mem::replace(&mut state.cursor, cursor) != cursor)
+            .is_some_and(|state| state.cursor.replace(cursor) != Some(cursor))
     });
     if changed {
         send(Event::Cursor { pane, cursor }, Vec::new());
@@ -717,6 +776,7 @@ pub fn text_field(pane: PaneId, focused: bool) {
             if !focused {
                 state.input.caret = None;
                 state.input.composing = false;
+                state.input.emptied = false;
             }
         }
     });
@@ -782,6 +842,7 @@ pub fn popup_shown(pane: PaneId, shown: bool) {
         if shown {
             return None;
         }
+        state.popup.requested = None;
         state.popup.rect = None;
         state.popup.shift = (0, 0);
         let image = state.popup.image.take();
@@ -803,7 +864,20 @@ pub fn popup_shown(pane: PaneId, shown: bool) {
 /// would otherwise be cut off.
 pub fn popup_rect(pane: PaneId, rect: &Rect) {
     with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.popup.requested = Some(rect.clone());
+        }
+    });
+    refit_popup(pane);
+}
+
+/// Fits the popup inside the view again, as placed or since resized.
+fn refit_popup(pane: PaneId) {
+    with_host(|host| {
         let Some(state) = host.panes.get_mut(&pane) else {
+            return;
+        };
+        let Some(rect) = state.popup.requested.clone() else {
             return;
         };
         let scale = scale_of(state);
@@ -1010,6 +1084,10 @@ fn keep_popup(
         Ok(()) => true,
         Err(message) => {
             eprintln!("cagents-browser: can't copy a popup's frame: {message}");
+            // An image never copied into holds nothing to show.
+            if let Some(image) = state.popup.image.take() {
+                blitter.destroy_target(image);
+            }
             false
         }
     }
@@ -1020,11 +1098,13 @@ fn popup_placement(state: &Pane) -> Option<wire::Rect> {
     let rect = state.popup.rect.as_ref().filter(|_| state.popup.shown)?;
     let image = state.popup.image.as_ref()?;
     let scale = scale_of(state);
+    let physical = |value: i32| (value.max(0) as f32 * scale).round() as u32;
+    // The frame may be padded past the popup's own size: only that shows.
     Some(wire::Rect {
-        x: (rect.x.max(0) as f32 * scale).round() as u32,
-        y: (rect.y.max(0) as f32 * scale).round() as u32,
-        width: image.width,
-        height: image.height,
+        x: physical(rect.x),
+        y: physical(rect.y),
+        width: image.width.min(physical(rect.width).max(1)),
+        height: image.height.min(physical(rect.height).max(1)),
     })
 }
 

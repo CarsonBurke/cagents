@@ -14,9 +14,11 @@ page's pointer shape, and open a page's own drop-down lists over it.
 Copying, pasting and file pickers don't reach CEF panes yet, and touch
 input is dropped. Cookie import is refused, and a page's popup becomes a
 new-window request. A hibernated pane reopens at its last address but
-without its back and forward history. An input method turns on only when
-a text field is focused by a click or tap; a field focused with the Tab
-key or by the page takes plain typing only.
+without its back and forward history. CEF tells the host about text
+fields only when one is clicked, so an input method turns on only for a
+field focused by a click, and stays on after a click elsewhere on the
+page until the next page loads. A field focused with the Tab key or by
+the page takes plain typing only.
 
 ## How it works
 

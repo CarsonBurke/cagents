@@ -293,8 +293,6 @@ pub enum Request {
         location: KeyLocation,
         modifiers: Modifiers,
         repeat: bool,
-        /// An input method is composing text, so the key types nothing.
-        composing: bool,
     },
     Ime {
         pane: PaneId,
@@ -610,7 +608,6 @@ mod tests {
                     ..Modifiers::default()
                 },
                 repeat: false,
-                composing: false,
             },
             Request::Ime {
                 pane: PaneId(3),
@@ -663,7 +660,6 @@ mod tests {
                 location: KeyLocation::Numpad,
                 modifiers: Modifiers::default(),
                 repeat: true,
-                composing: false,
             },
             Request::Ime {
                 pane: PaneId(1),

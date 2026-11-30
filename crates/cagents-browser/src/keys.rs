@@ -552,6 +552,17 @@ pub fn translate(
         _ => None,
     };
     let units = typed.as_deref().and_then(short_utf16).unwrap_or_default();
+    // A key reaching the page while an input method composes is one it
+    // processed, as Chromium's own input method support reports it, so the
+    // page doesn't also act on it.
+    let (dom_key, windows_key_code) = if composing {
+        (cef_dom_key_t::CEF_DOM_KEY_PROCESS as u32, 0xE5)
+    } else {
+        (
+            dom_key(&meaning),
+            windows_key_code(&meaning, key, code, location),
+        )
+    };
     let event = KeyboardEvent {
         kind: if pressed {
             KeyKind::RawKeyDown
@@ -560,8 +571,8 @@ pub fn translate(
         },
         modifiers: flags,
         dom_code: dom_code(code),
-        dom_key: dom_key(&meaning),
-        windows_key_code: windows_key_code(&meaning, key, code, location),
+        dom_key,
+        windows_key_code,
         text: units,
         unmodified_text: units,
     };
@@ -737,6 +748,12 @@ mod tests {
             true,
         );
         assert_eq!(composing.events.len(), 1);
+        assert_eq!(composing.events[0].windows_key_code, 0xE5);
+        assert_eq!(
+            composing.events[0].dom_key,
+            cef_dom_key_t::CEF_DOM_KEY_PROCESS as u32
+        );
+        assert_eq!(composing.events[0].dom_code, dom_code("KeyA"));
         let family = "\u{1F468}\u{200D}\u{1F469}";
         let long = press(family, "", Modifiers::default());
         assert_eq!(long.events.len(), 1);
