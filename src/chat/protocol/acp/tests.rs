@@ -5000,8 +5000,7 @@ fn skipping_stopping_or_ending_a_turn_answers_a_question_as_the_form_expects() {
         .as_ref()
         .unwrap()
         .requests
-        .iter()
-        .next()
+        .first()
         .copied()
         .unwrap();
     let step = acp.receive(agy_questions(&session)).unwrap();
