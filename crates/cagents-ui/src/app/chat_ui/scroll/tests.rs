@@ -3130,10 +3130,21 @@ fn native_geometry_updates_the_reader_without_echoing_a_model_message() {
         &mut Shell::new(&mut messages),
         &bounds,
     );
+    // Leaving the end is told once, so the window there can stop following
+    // the newest items out from under the reader.
     assert!(
-        messages.is_empty(),
-        "leaving the end updates direct observations without paging"
+        matches!(
+            messages.as_slice(),
+            [Message::ChatUi(Action::Scrolled(
+                _,
+                None,
+                _,
+                Some(view::Page::Earlier)
+            ))]
+        ),
+        "leaving the end is reported once"
     );
+    messages.clear();
     assert!(
         !observations.borrow()[&None].at_bottom(),
         "the real wheel moved away from the end"
@@ -3597,6 +3608,38 @@ fn wheel_navigation_respects_direction_and_nested_capture() {
     assert!(navigation_input(Some(590.0), 590.0, bottom, Some(-1.0), true, BOTH).is_none());
     assert!(navigation_input(Some(100.0), 200.0, bottom, None, false, BOTH).is_some());
     assert!(navigation_input(Some(10.0), 10.0, top, Some(0.0), false, BOTH).is_none());
+}
+
+/// The wheel notch that takes the reader off the transcript's newest end
+/// is reported, even with no page to fetch, so the window there can stop
+/// following a turn's new items out from under them. Notches further up
+/// are only reading.
+#[test]
+fn the_notch_leaving_the_newest_end_is_reported() {
+    let none = Pages {
+        earlier: false,
+        later: false,
+    };
+    let geometry = Scroll::new(0.0, 10_000.0, 800.0);
+    let end = 9_200.0;
+    let left = end - 400.0;
+    assert!(geometry.at(end).at_bottom() && !geometry.at(left).at_bottom());
+    assert_eq!(
+        navigation_input(Some(end), left, geometry.at(left), Some(1.0), false, none),
+        Some(view::Page::Earlier)
+    );
+    let further = left - 400.0;
+    assert_eq!(
+        navigation_input(
+            Some(left),
+            further,
+            geometry.at(further),
+            Some(1.0),
+            false,
+            none
+        ),
+        None
+    );
 }
 
 fn kept(older_end: f32, newer_start: f32) -> Option<view::Kept> {

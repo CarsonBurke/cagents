@@ -1603,6 +1603,7 @@ The first of these words a prompt contains chooses what it does:
 | `hold` | runs a long step and thinks until stopped |
 | `background` | starts a build in the background, says it is waiting, and stays silent until the build ends after `FAKE_ACP_BACKGROUND_SECONDS` (default 20); Stop fails the build |
 | `subagent` | starts a Release Checker subagent as Antigravity 1.5.17 does, whose `make check` asks for approval under its own session ID. Once allowed, it runs for two seconds and reports. Deny leaves the checks unrun. Stop fails them. A loaded conversation replays only the call that started it. Add `parallel` to start two roles and have the one whose prompt gives no command ask first. Add `late` to start two roles and have only Release Checker stream steps, with its command first appearing in the approval request |
+| `long` | runs `FAKE_ACP_LONG_STEPS` rounds (default 160) as Antigravity's long turns do, each a streamed thought and two commands, so the transcript grows past its window while the reader scrolls; Stop ends it, and a steer is answered between rounds |
 | `garbage` | writes a line that is not JSON between two parts of its answer |
 | `files` | asks the client to read a file and reports the error it got |
 | `mode` | moves to the next mode and reports it |
@@ -1631,6 +1632,7 @@ These variables add failures:
 | `FAKE_ACP_REPLAY=N` | loading a session first replays `N` invented exchanges |
 | `FAKE_ACP_LOG=PATH` | every frame the agent receives is appended to `PATH` |
 | `FAKE_ACP_BACKGROUND_SECONDS=N` | how long the `background` turn's build runs |
+| `FAKE_ACP_LONG_STEPS=N` | how many rounds the `long` turn runs |
 | `FAKE_ACP_WORK=PATH` | the Claude Code transcript a `work` prompt replays. The installed `agy` and `muse-upstream` read the fixture's `home/.claude/fixture-frames.jsonl`, which `conversation-work.py` writes |
 | `FAKE_ACP_AUTH_FILE=PATH` | the sign-in record Muse's `login` writes and `logout` removes; only ever a fixture's own file |
 | `FAKE_ACP_VERSION=V` | the version `initialize` reports; the default, `fixture`, stands for a current one |
@@ -1648,6 +1650,7 @@ These files under `FAKE_ACP_STATE` switch states that last across processes:
 | `quota-unavailable` | Antigravity's `/usage` answers that no quota summary is available for the account |
 | `quota-hangs` | Antigravity's `/usage` stalls for 30 seconds, past the account check's deadline |
 | `background-seconds` | in the native-evidence fixture only, how long a `background` prompt's build runs, where `FAKE_ACP_BACKGROUND_SECONDS` cannot reach the app's agent |
+| `long-steps` | in the native-evidence fixture only, how many rounds a `long` prompt runs, in place of `FAKE_ACP_LONG_STEPS` |
 
 Run with `--app-data-dir DIR`, as the Antigravity account probe runs
 `agy acp`, it saves each new session's files under `~/.gemini/DIR` the way

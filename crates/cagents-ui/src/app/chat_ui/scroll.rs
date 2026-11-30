@@ -1729,10 +1729,16 @@ fn navigation_input(
                 // A wheel within reach of a loaded edge is a reader heading
                 // there: the page they are heading for is fetched ahead of
                 // them, and past it the window moves to them. Elsewhere a
-                // notch is only reading, and asks nothing of the model.
+                // notch is only reading, and asks nothing of the model,
+                // except the one that leaves the newest end: the window
+                // there follows a turn's new items, and a reader who has
+                // left it would see what they read pushed out of it.
                 let unseen = scroll.unseen().is_some();
                 before.and_then(|old| {
-                    if top < old && (unseen || (pages.earlier && scroll.prefetch_earlier())) {
+                    let leaves_end = scroll.at(old).at_bottom() && !scroll.at_bottom();
+                    if top < old
+                        && (unseen || leaves_end || (pages.earlier && scroll.prefetch_earlier()))
+                    {
                         Some(view::Page::Earlier)
                     } else if top > old && (unseen || (pages.later && scroll.prefetch_later())) {
                         Some(view::Page::Newer)

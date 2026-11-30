@@ -154,6 +154,26 @@ enum Slide {
     Earlier { from: Cursor },
     Later { from: Cursor },
 }
+/// Whether the window follows the newest history or stays with a reader
+/// who moved away from it.
+///
+/// A window read back from the conversation's end shows its newest items, so
+/// each item that arrives pushes its oldest out. That is right for a reader
+/// following along at the end, but one who has scrolled up into it would
+/// see what they were reading drop out from under them, into the space
+/// standing for unloaded history, while they hold still. A seek says the
+/// reader is elsewhere ([`Store::seek`]); going to the end
+/// ([`Store::latest`]) says they follow again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reading {
+    /// The reader follows the newest history.
+    Newest,
+    /// The reader moved away from the newest history. A window that reaches
+    /// it still starts no later than `from`, the first part of the last such
+    /// window, while it has room; the history that arrives after that is
+    /// later history, as after any page. Unknown until a window reaches it.
+    Held { from: Option<Cursor> },
+}
 #[derive(Clone, Copy)]
 enum LatestBoundary {
     BeforeAll,
@@ -244,6 +264,7 @@ pub struct Store {
     forward: Option<Cursor>,
     slide: Option<Slide>,
     paging: bool,
+    reading: Reading,
     cached_earlier: bool,
     provider_earlier: bool,
     /// How many items the provider said it holds before its latest page,
@@ -630,6 +651,7 @@ impl Store {
                 forward: None,
                 slide: None,
                 paging: false,
+                reading: Reading::Newest,
                 cached_earlier: false,
                 provider_earlier: false,
                 provider_unfetched: None,
@@ -1078,6 +1100,10 @@ impl Store {
             remap(self.pending_earlier)?,
             remap(self.pending_pivot)?,
         );
+        let reading = match self.reading {
+            Reading::Held { from } => Reading::Held { from: remap(from)? },
+            Reading::Newest => Reading::Newest,
+        };
         let slide = match self.slide {
             Some(Slide::Earlier { from }) => remap(Some(from))?.map(|from| Slide::Earlier { from }),
             Some(Slide::Later { from }) => remap(Some(from))?.map(|from| Slide::Later { from }),
@@ -1122,6 +1148,7 @@ impl Store {
         self.middle = middle;
         self.forward = forward;
         self.slide = slide;
+        self.reading = reading;
         self.pending_earlier = pending_earlier;
         self.pending_pivot = pending_pivot;
         self.latest_boundary = latest_boundary;
@@ -1608,6 +1635,7 @@ impl Store {
                 self.forward = None;
                 self.slide = None;
                 self.paging = false;
+                self.reading = Reading::Newest;
                 self.provider_earlier = false;
                 self.provider_unfetched = None;
                 self.provider_floor = None;
@@ -1800,6 +1828,19 @@ impl Store {
             Err("No earlier transcript is available".into())
         }
     }
+    /// The reader moved away from the newest history. When what they were
+    /// last shown was the newest window, the window keeps starting where it
+    /// did as items arrive, rather than dropping what they are reading.
+    fn hold(&mut self) {
+        if self.reading == Reading::Newest {
+            let from = if self.end.is_none() && self.forward.is_none() {
+                self.first
+            } else {
+                None
+            };
+            self.reading = Reading::Held { from };
+        }
+    }
     /// Whether to ask the provider for an earlier page that nobody asked
     /// for, and if so record that it is on its way. A provider hands history
     /// over in pages of its own records, which can amount to only a few
@@ -1887,7 +1928,9 @@ impl Store {
     /// own first row is left out, so the item is in the window even when it
     /// or the items around it are large, with room both ways to
     /// read on before the next page. Where the latest window holds it, this is
-    /// the latest window, which keeps following the conversation.
+    /// the latest window. Either way the reader is somewhere other than the
+    /// conversation's end, so the window stays with them as it grows
+    /// ([`Reading::Held`]); the newest window shown is kept as it was.
     pub fn seek(&mut self, index: u64) -> Result<bool, String> {
         self.flush_text()?;
         let total = self.item_count;
@@ -1902,7 +1945,12 @@ impl Store {
             WINDOW_BYTES,
         )?;
         if index >= total.saturating_sub(latest.0) {
-            self.latest();
+            if self.end.is_some() || self.forward.is_some() || self.paging {
+                self.latest();
+                self.reading = Reading::Held { from: None };
+            } else {
+                self.hold();
+            }
             return Ok(true);
         }
         // The item, and what the window charges for its first row: its
@@ -1945,6 +1993,7 @@ impl Store {
         self.end = None;
         self.slide = None;
         self.paging = false;
+        self.reading = Reading::Held { from: None };
         self.pending_earlier = None;
         self.pending_pivot = None;
         self.dirty = true;
@@ -1978,7 +2027,10 @@ impl Store {
         }
         Ok((count, last))
     }
+    /// Follow the conversation's newest history again, as a reader at its
+    /// end does.
     pub fn latest(&mut self) {
+        self.reading = Reading::Newest;
         self.paging = false;
         self.forward = None;
         self.end = None;
@@ -2440,6 +2492,16 @@ impl Store {
                 _ => {}
             }
         }
+        // A held window read back from the end would have dropped what the
+        // reader was shown; it is read on from where that started instead.
+        if let Reading::Held { from: Some(from) } = self.reading
+            && self.forward.is_none()
+            && self.end.is_none()
+            && first.is_some_and(|first| first > from)
+        {
+            self.forward = Some(from);
+            return self.window_reusing(previous);
+        }
         if self.forward.is_none() {
             items.reverse();
             copy_projection.reverse();
@@ -2490,6 +2552,11 @@ impl Store {
         // The next live update may now use the regular trailing window. The
         // just-published forward page stays intact until data actually changes.
         if !has_later {
+            // Where a held window that reaches the newest history starts is
+            // where it goes on starting.
+            if let Reading::Held { from } = &mut self.reading {
+                *from = first;
+            }
             self.forward = None;
             self.end = None;
         }
@@ -3519,12 +3586,113 @@ mod tests {
         let start = store.window().unwrap();
         assert_eq!(start.items[0].id, "row-000");
         assert_eq!(start.history.before, 0);
-        // Near the end, a seek is the latest window, which follows new items.
+        // Near the end, a seek is the latest window.
         store.seek(390).unwrap();
         let end = store.window().unwrap();
         assert!(!end.has_later);
         assert_eq!(end.items.last().unwrap().id, "row-399");
         assert_eq!(end.history.after, 0);
+    }
+
+    /// A reader who scrolled up into the newest window of a live turn, which
+    /// the UI says with a seek there, keeps what they are reading while items
+    /// keep arriving: the window stops following until the reader returns to
+    /// the end. Following, it pushed their rows out into the space standing
+    /// for unloaded history, where no gesture asked for them back.
+    #[test]
+    fn a_reader_away_from_the_end_keeps_their_window_as_the_turn_grows() {
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        for n in 0..300 {
+            store
+                .apply(Event::Item(history_item(&format!("row-{n:03}"), "step")))
+                .unwrap();
+        }
+        let shown = store.window().unwrap();
+        let first = shown.items[0].id.clone();
+        assert_eq!(first, format!("row-{:03}", 300 - WINDOW_ITEMS));
+        // The reader scrolled up within it.
+        assert!(store.seek(299).unwrap());
+        assert!(!store.dirty, "holding the window shown rebuilds nothing");
+        for n in 300..340 {
+            store
+                .apply(Event::Item(history_item(&format!("row-{n:03}"), "step")))
+                .unwrap();
+        }
+        let held = store.window().unwrap();
+        assert_eq!(held.items[0].id, first, "what the reader read stays");
+        assert_eq!(held.items.last().unwrap().id, "row-299");
+        assert!(held.has_later);
+        assert_eq!(held.history.before, 300 - WINDOW_ITEMS as u64);
+        assert_eq!(held.history.after, 40);
+        assert_eq!(held.history.total(held.items.len()), 340);
+        // Paging on toward the end reaches it, and stays where that page
+        // starts as more arrives.
+        assert!(store.later().unwrap());
+        let reached = store.window().unwrap();
+        assert!(!reached.has_later);
+        assert_eq!(reached.items.last().unwrap().id, "row-339");
+        let start = reached.items[0].id.clone();
+        // That page has room, which what arrives fills, and then it holds.
+        for n in 340..340 + WINDOW_ITEMS {
+            store
+                .apply(Event::Item(history_item(&format!("row-{n:03}"), "step")))
+                .unwrap();
+            let grown = store.window().unwrap();
+            assert!(
+                grown.items[0].id <= start,
+                "{} dropped what the reader was shown",
+                grown.items[0].id
+            );
+        }
+        let outgrown = store.window().unwrap();
+        assert!(outgrown.has_later);
+        // Back at the end, the window follows again.
+        store.latest();
+        let latest = store.window().unwrap();
+        assert!(!latest.has_later);
+        let newest = format!("row-{:03}", 339 + WINDOW_ITEMS);
+        assert_eq!(latest.items.last().unwrap().id, newest);
+        store
+            .apply(Event::Item(history_item("row-999", "step")))
+            .unwrap();
+        let following = store.window().unwrap();
+        assert!(!following.has_later);
+        assert_eq!(following.items.last().unwrap().id, "row-999");
+    }
+
+    /// A held window with room for what arrives shows it, and the reader's
+    /// place survives the ordinal rebalance a crowded insert forces.
+    #[test]
+    fn a_held_window_with_room_grows_and_survives_rebalancing() {
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        for n in 0..20 {
+            store
+                .apply(Event::Item(history_item(&format!("row-{n:03}"), "step")))
+                .unwrap();
+        }
+        store.window().unwrap();
+        assert!(store.seek(5).unwrap());
+        for n in 20..30 {
+            store
+                .apply(Event::Item(history_item(&format!("row-{n:03}"), "step")))
+                .unwrap();
+        }
+        let grown = store.window().unwrap();
+        assert_eq!(grown.items.len(), 30);
+        assert!(!grown.has_later);
+        store.rebalance().unwrap();
+        for n in 30..WINDOW_ITEMS + 10 {
+            store
+                .apply(Event::Item(history_item(&format!("row-{n:03}"), "step")))
+                .unwrap();
+        }
+        let full = store.window().unwrap();
+        assert_eq!(full.items[0].id, "row-000");
+        assert!(full.has_later);
+        assert_eq!(
+            full.history.total(full.items.len()),
+            WINDOW_ITEMS as u64 + 10
+        );
     }
 
     #[test]

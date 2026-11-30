@@ -4187,6 +4187,10 @@ pub(super) struct Runtime {
     /// The conversation index the window was last moved to, while the
     /// reader is still in the unloaded history around it.
     sought: Option<u64>,
+    /// The conversation's window was last told to stay with the reader
+    /// rather than follow its newest items: by a seek, which holds it, and
+    /// until a refresh, which follows them again.
+    window_held: bool,
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
     deferred_page: Option<HistoryNavigation>,
@@ -6191,6 +6195,7 @@ impl Runtime {
             scroll: view::Scroll::default(),
             history_estimate: Default::default(),
             sought: None,
+            window_held: false,
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
@@ -6225,6 +6230,7 @@ impl Runtime {
         self.scroll = view::Scroll::default();
         self.history_estimate.take();
         self.sought = None;
+        self.window_held = false;
         self.observed_scroll.borrow_mut().clear();
         self.scroll_memory.clear();
         self.selection_document.get_mut().clear();
@@ -7846,23 +7852,29 @@ impl Runtime {
         {
             Arc::make_mut(&mut snapshot).permission_mode = Some(mode.clone());
         }
+        // A window held on what the reader is reading has the turn's new
+        // items after it rather than at its end.
+        let held_activity = self.window_held
+            && snapshot.has_later
+            && snapshot.history.after > self.snapshot.history.after;
         if !self.parent_scroll().at_bottom()
-            && !snapshot.has_later
-            && self.page_request.is_none()
-            && !snapshot.history_loading
-            && snapshot.items.last().is_some_and(|item| {
-                let token = ChangeToken::of(&item.content);
-                self.cache
-                    .get(row_cache_key(&self.parent_cache_keys, item))
-                    .map_or_else(
-                        || {
-                            self.last_presented_tail
-                                .as_ref()
-                                .is_none_or(|(id, previous)| id != &item.id || *previous != token)
-                        },
-                        |cached| cached.token != token,
-                    )
-            })
+            && (held_activity
+                || !snapshot.has_later
+                    && self.page_request.is_none()
+                    && !snapshot.history_loading
+                    && snapshot.items.last().is_some_and(|item| {
+                        let token = ChangeToken::of(&item.content);
+                        self.cache
+                            .get(row_cache_key(&self.parent_cache_keys, item))
+                            .map_or_else(
+                                || {
+                                    self.last_presented_tail.as_ref().is_none_or(
+                                        |(id, previous)| id != &item.id || *previous != token,
+                                    )
+                                },
+                                |cached| cached.token != token,
+                            )
+                    }))
         {
             self.unseen_activity = true;
         }
@@ -15000,6 +15012,7 @@ impl Cagents {
             // The fetch survives Home, Find, or a wheel; its original snap does not.
             HistoryNavigation::Latest
                 if runtime.snapshot.has_later
+                    || runtime.window_held
                     || runtime.snapshot.history_loading
                     || runtime
                         .page_request
@@ -15234,6 +15247,11 @@ impl Cagents {
         let id = runtime.next_command;
         let mut pending = commands::PendingCommand::new(id, &command);
         pending.queued = step;
+        match command {
+            Command::Seek { .. } => runtime.window_held = true,
+            Command::Refresh => runtime.window_held = false,
+            _ => {}
+        }
         if let Some(page) = pending.page {
             if page == view::Page::Latest {
                 match latest_reader {
@@ -19748,6 +19766,7 @@ impl Cagents {
                             .request_edge(None, scroll::Edge::Latest);
                     }
                     if runtime.snapshot.has_later
+                        || runtime.window_held
                         || runtime.snapshot.history_loading
                         || runtime
                             .page_request
@@ -20606,6 +20625,34 @@ impl Cagents {
                     runtime.later_asked = None;
                     return self.follow_into_history(target, sought);
                 }
+                // The window holding the newest items follows them, each one
+                // that arrives pushing the oldest out. A reader who moves
+                // off its end holds it where it is, so that a turn going on
+                // meanwhile does not push what they are reading out into the
+                // space standing for unloaded history, where nothing asks
+                // for it back while they hold still. Coming back to the end
+                // follows the turn again, as End does, once whatever is
+                // pending lets it.
+                if runtime.window_held && scroll.at_bottom() && !runtime.snapshot.has_later {
+                    return self.handle_chat_action(Action::Latest(target));
+                }
+                let mut hold = Task::none();
+                if !runtime.window_held
+                    && direction.is_some()
+                    && !scroll.at_bottom()
+                    && !runtime.snapshot.has_later
+                    && runtime.commands.is_idle()
+                    && runtime.queued.is_none()
+                    && !runtime.disconnected
+                    && let Some(index) = (runtime.snapshot.history.before
+                        + runtime.window_items().count() as u64)
+                        .checked_sub(1)
+                {
+                    hold = self.chat_send(target, Command::Seek { index }, false);
+                }
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return hold;
+                };
                 // Pages are fetched ahead of the reader, within a couple of
                 // screens of a loaded edge rather than at it.
                 let (at_top, at_bottom) = (scroll.prefetch_earlier(), scroll.prefetch_later());
@@ -20644,7 +20691,7 @@ impl Cagents {
                         {
                             runtime.deferred_page = Some(HistoryNavigation::EarlierEdge);
                         }
-                        return Task::none();
+                        return hold;
                     }
                     return self.chat_send(target, Command::LoadEarlier, false);
                 }
@@ -20657,10 +20704,11 @@ impl Cagents {
                         if runtime.deferred_page.is_none() {
                             runtime.deferred_page = Some(HistoryNavigation::NewerEdge);
                         }
-                        return Task::none();
+                        return hold;
                     }
                     return self.chat_send(target, Command::LoadLater, false);
                 }
+                return hold;
             }
             Action::ModelPicker(target, open) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
