@@ -160,6 +160,13 @@ mod tests {
             links(&approval).is_empty(),
             "approval payloads are not review artifacts"
         );
+        // The button shortens a long label where it draws it; links keep it whole.
+        let long = "Screenshot of the expanded tree after the collapsed rows were restored from the saved layout file";
+        assert!(long.chars().count() > 80);
+        assert_eq!(
+            links(&question(&format!("[ {long} ](docs/tree.png)"))),
+            vec![(long.into(), "docs/tree.png".into())]
+        );
     }
     #[test]
     fn review_artifact_coordinates_preserve_bare_names_and_exact_opening_targets() {
