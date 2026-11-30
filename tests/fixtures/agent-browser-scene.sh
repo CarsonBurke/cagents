@@ -54,13 +54,24 @@ page() {
     printf 'http://127.0.0.1:%s%s\n' "$port" "$1"
 }
 
+# How many requests the server has seen for page $1.
+requests_for() {
+    in_fixture 'awk -v page="$1" "\$1 == page" "$pages/requests.log" | wc -l' "$1" | tail -n 1
+}
+
+stop_server() {
+    in_fixture '[ ! -s "$pages/server.pid" ] || kill "$(cat "$pages/server.pid")" 2>/dev/null || true
+        rm -f "$pages/server.pid"'
+}
+
 # Starts agent $1 in the scene's channel, opening page $2 $3 times in its
-# first turn, and waits for the server to see that many requests for it.
+# first turn, and waits for the server to see that many more requests for it.
 start_agent() {
-    local name=$1 path=$2 count=${3:-1} cagents channel url command seen=0
+    local name=$1 path=$2 count=${3:-1} cagents channel url command before seen=0
     cagents=$(in_fixture 'printf "%s\n" "$CARGO_TARGET_DIR/dev-runtime/cagents"' | tail -n 1)
     channel=$(in_fixture 'cat "$pages/channel"' | tail -n 1)
     url=$(page "$path")
+    before=$(requests_for "$path")
     command="for page in \$(seq $count); do '$cagents' browser open '$url' || exit; done"
     # The synthetic Claude runs this as a Bash tool call in its next turn,
     # with the authority the daemon gave its session.
@@ -69,7 +80,7 @@ start_agent() {
         --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)" \
         --channel "$channel" --name "$name" "Open $path" >/dev/null
     for _ in $(seq 60); do
-        seen=$(in_fixture 'grep -c "^$1 " "$pages/requests.log" || true' "$path" | tail -n 1)
+        seen=$(($(requests_for "$path") - ${before:-0}))
         [ "$seen" -ge "$count" ] && return 0
         sleep 1
     done
@@ -80,6 +91,7 @@ start_agent() {
 case "${1:-}" in
 live)
     server=$(<"$here/tests/fixtures/agent-browser-pages.py")
+    stop_server
     in_fixture '
         mkdir -p "$pages"
         rm -f "$pages/port" "$pages/requests.log"
@@ -111,8 +123,7 @@ requests)
     in_fixture 'cat "$pages/requests.log"'
     ;;
 stop)
-    in_fixture '[ ! -s "$pages/server.pid" ] || kill "$(cat "$pages/server.pid")" 2>/dev/null || true
-        rm -f "$pages/server.pid"'
+    stop_server
     ;;
 *)
     echo "usage: $0 live | agent NAME PATH [COUNT] | url PATH | requests | stop" >&2
