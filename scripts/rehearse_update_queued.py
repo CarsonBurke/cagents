@@ -100,8 +100,9 @@ def send_item(rehearsal, work, kind, index, *, held=False):
     return item
 
 
-def queue_behind(rehearsal, prompts, agent=AGENT):
-    """Queue PROMPTS prompts and one message behind AGENT's running turn."""
+def queue_behind(rehearsal, prompts, agent=AGENT, *, turn_seconds=None):
+    """Queue PROMPTS prompts and one message behind AGENT's running turn,
+    recording how long each of its turns lasts (`--turn-seconds`)."""
     record = None
     for _ in range(100):
         listed = [row for row in rehearsal.listed_agents(start=True) if row.get('name') == agent]
@@ -109,7 +110,7 @@ def queue_behind(rehearsal, prompts, agent=AGENT):
             record = rehearsal.agent_record(listed[0]['id'], start=True, check=False)
             break
         time.sleep(.1)
-    work = {'agent': agent, 'nonce': uuid.uuid4().hex[:12], 'items': [],
+    work = {'agent': agent, 'nonce': uuid.uuid4().hex[:12], 'items': [], 'turn_seconds': turn_seconds,
             'agent_id': record['agent']['id'] if record else None,
             'original_run': record['run'] if record else None,
             'original_state': record['state'] if record else None}
@@ -324,7 +325,8 @@ def wait_for_runs(rehearsal, work, deadline):
         if not run:
             continue
         remaining = max(1, int(deadline-time.monotonic()))
-        code, response = rehearsal.cli('agent', 'wait', run, '--timeout', str(remaining), check=False)
+        code, response = rehearsal.cli('agent', 'wait', run, '--timeout', str(remaining), check=False,
+                                       timeout=remaining+30)
         waits[run] = {'exit': code, 'response': response}
         results = (response.get('data') or {}).get('results') if isinstance(response, dict) else None
         state = None
@@ -347,8 +349,7 @@ def verify(rehearsal, *, new_version, phases, owners=None, wait_for_idle=False, 
     """Wait for the queued work on NEW, measure it and save the record."""
     root = rehearsal.root
     work = read_work(root)
-    seconds_file = root/TURN_SECONDS
-    turn_seconds = int(seconds_file.read_text().split()[0]) if seconds_file.exists() else None
+    turn_seconds = work.get('turn_seconds')
     # Every item runs one turn on NEW at most; leave room for each.
     deadline = time.monotonic() + 90 + (turn_seconds or 2)*2*len(work['items'])
     wait_for_starts(root, work, deadline)

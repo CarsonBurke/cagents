@@ -996,12 +996,12 @@ class Rehearsal:
             raise RuntimeError(f'{args}: exit {code}: {output[-1500:]}')
         return code, output
 
-    def cli(self, *args, project=None, check=True):
+    def cli(self, *args, project=None, check=True, timeout=90):
         command = ['env', 'cagents', '--json', *args]
         if project:
             command = ['env', 'sh', '-c', 'cd "$1"; shift; exec cagents --json "$@"', 'sh',
                        str(self.root/'home/src'/project), *args]
-        code, output = self.call(*command, check=check)
+        code, output = self.call(*command, check=check, timeout=timeout)
         try:
             data = json.loads(output)
         except ValueError:
@@ -2314,6 +2314,16 @@ class Rehearsal:
         details_id = details['response'].get('data',{}).get('channel',{}).get('id')
         placement = ['--channel',details_id] if details_id else []
         seed('named-chat', ['agent','spawn','--provider','claude','--surface','chat','--name','chat-alpha',*placement,'Seeded alpha chat'], 'alpha')
+        if getattr(args,'turn_seconds',0):
+            # Only chat-alpha's turns last: its provider read the knob when it
+            # started, and the other seeded chats and console keep their usual
+            # turns, which the rest of the rehearsal expects.
+            deadline = time.monotonic()+30
+            while not queued.starts(queued.turn_log(self.root),'Seeded alpha chat') and time.monotonic()<deadline:
+                time.sleep(.1)
+            if not queued.starts(queued.turn_log(self.root),'Seeded alpha chat'):
+                self.errors.append('chat-alpha never started its first turn, so its turn length is unconfirmed')
+            (self.root/queued.TURN_SECONDS).unlink(missing_ok=True)
         if not args.no_console:
             seed('console', ['agent','spawn','--provider','claude','--surface','terminal','--name','console-alpha','Seeded console'], 'alpha')
         ended_chat = None
@@ -2457,7 +2467,7 @@ class Rehearsal:
                 self.errors.append('could not identify the unreachable terminal holder')
         evidence.append({'state':'verified-sessions-list','exit':0,'response':session_list})
         if getattr(args,'queue_behind',0):
-            work = queued.queue_behind(self, args.queue_behind)
+            work = queued.queue_behind(self, args.queue_behind, turn_seconds=args.turn_seconds or None)
             evidence.append({'state':'queued-behind-running-turn','exit':int(any(item['exit'] for item in work['items'])),
                              'response':work})
         (self.root/'seeds.json').write_text(json.dumps({'items':evidence,'errors':self.errors},indent=2,sort_keys=True)+'\n')
@@ -2900,7 +2910,7 @@ def seed_options(parser):
     parser.add_argument('--queue-behind',type=int,default=0,metavar='N',
                         help=f'queue N prompts, and one message after the first, behind {queued.AGENT}\'s running turn; after the update each must run once, in order, on NEW')
     parser.add_argument('--turn-seconds',type=int,default=0,metavar='SECONDS',
-                        help='every fake Claude turn, the first included, ends by itself after SECONDS unless interrupted')
+                        help=f'every turn of {queued.AGENT}, the first included, ends by itself after SECONDS unless interrupted')
 
 
 def seed_flags(args):

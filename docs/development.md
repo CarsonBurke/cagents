@@ -3407,12 +3407,13 @@ N prompts with `agent send` and, after the first of them, one message with
 `send`. Each holds a unique token. `--send-while-draining` also sends one
 prompt the first time the confirmed update waits for turns to finish, which
 the update must hold for NEW. `--queue-behind` needs `--turn-seconds SECONDS`,
-which has every fake Claude turn end by itself after that long, the first
-included, so a queue keeps the agent working. The update carries the Claude
+which has every turn of `chat-alpha` end by itself after that long, the first
+included, so a queue keeps the agent working. Other seeded Claude sessions keep
+their usual turns. The update carries the Claude
 chat's retained actor, running turn and all, so the queue moves only once that
 turn ends. Make the turn outlast seeding and the update's review, or the queue
 starts before confirmation. The seed writes it to
-`home/.claude/fixture-turn-seconds`.
+`home/.claude/fixture-turn-seconds` until `chat-alpha`'s provider has started.
 
 The Claude fake appends each turn's start and end to
 `home/.claude/fixture-turns.jsonl`. Each line names the time, the provider's
