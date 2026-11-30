@@ -253,8 +253,8 @@ impl CloseSafetyShell {
             self.terminal.close_checked(true),
             TerminalCloseResult::Closed
         );
-        // The holder's tree decided every inspection, without a census of
-        // the host.
+        // The holder's tree decided every inspection; none fell back to the
+        // census.
         #[cfg(target_os = "linux")]
         {
             let (decided, census) =
