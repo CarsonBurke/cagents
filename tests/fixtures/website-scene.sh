@@ -1,10 +1,10 @@
 #!/bin/bash
-# The scene behind the website's screenshots: the sidebar seed's ten projects,
+# The scene behind the website's screenshots: the website seed's ten projects,
 # three Claude Code accounts and one Codex account with usage to compare, a
 # channel where Claude Code fixes a token refresh race while Codex adds its
 # regression test, and a Work board with cards in Active, In progress, In
 # review and Stale. Every login is an invented example.test address and every
-# path lies under the fixture.
+# path lies under the fixture's HOME, so the app shows it from ~.
 #
 # Run from a checkout on the build host, with CAGENTS_EVIDENCE_TASK naming a
 # scripts/native-evidence task (see "Native evidence" in docs/development.md):
@@ -16,19 +16,32 @@
 #   scripts/native-evidence nested niri msg output winit scale 2
 #   tests/fixtures/website-scene.sh live        # each session
 #   tests/fixtures/website-scene.sh board       # or this, for the Work board
+#   tests/fixtures/website-scene.sh automations # after live, for the dialog
+#   tests/fixtures/website-scene.sh cli         # after live, for the CLI frames
+#   tests/fixtures/website-scene.sh terminals   # or this, for agent terminals,
+#   tests/fixtures/website-scene.sh terminal-agents # then this
 #
-# `prepare` seeds the sidebar profile, writes the provider homes and switches
-# the offline forge on, so the app finds avatars as it starts, then saves the
-# seed. `live` writes the homes again, so reset times count from now, dates
-# the worktrees for the Work board (website-scene.py board), links the two
-# extra Claude Code accounts and starts the channel's two chats, and a chat on
-# the work account in acme-api's feat-webhook-retries worktree. It prints the
-# channel's id. The chats finish their first turn within seconds and stay
+# `prepare` seeds the website profile, writes the provider homes, saves the
+# device build-server and switches the offline forge on, so the app finds
+# avatars as it starts, then saves the seed. `live` writes the homes again, so
+# reset times count from now, dates the worktrees for the Work board
+# (website-scene.py board), links the two extra Claude Code accounts, names
+# them Work and Side project, and starts the channel's two chats, and a chat
+# on the work account in acme-api's feat-webhook-retries worktree. It prints
+# the channel's id. The chats finish their first turn within seconds and stay
 # idle, so the dark and light frames of a scene, taken one after the other
 # from the same window, show the same content. docs/fixtures.md ("The website
 # scene") explains how to switch theme between them. `board` only dates the
 # worktrees, for a session of the Work board alone: without live's chats, no
-# card's age is counted in minutes, so it reads the same in both frames.
+# card's age is counted in minutes, so it reads the same in both frames. `cli`
+# reads every Claude Code account's usage afresh, just before the CLI frames,
+# so `cagents ls` shows what each has left. `automations` saves and enables
+# two automations in acme-api for the Automations dialog; run it after `live`,
+# with the daemon up. `terminals` and then `terminal-agents` set up agent CLIs
+# in terminal panes: Claude Code and Codex busy side by side in a
+# billing-service channel, and Claude Code in acme-api stopped at a permission
+# prompt. Their turns are in website-scene/*-terminal-turns.json and stay on
+# screen until the session ends.
 set -euo pipefail
 fixture_guard=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh
 . "$fixture_guard"
@@ -39,12 +52,20 @@ here=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/scripts/native-evidence}" "$@"; }
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
 scene=$here/tests/fixtures/website-scene.py
-project=$fixture/projects/acme-api
+project=$fixture/home/projects/acme-api
 
 case "${1:-}" in
 prepare)
-    evidence seed --profile sidebar --seed 4
+    evidence seed --profile website --seed 4
     python3 -I "$scene" homes "$fixture"
+    # A second computer for the device menu, named as a real one would be:
+    # the fixture's ssh resolves every host under devices/ to its own daemon.
+    mkdir -p "$fixture/devices/build-server/home" "$fixture/config/cagents-development"
+    printf '%s\n' '{"devices":[{"name":"build-server","host":"build-server"}]}' \
+        >"$fixture/config/cagents-development/devices.json"
+    # The same calm load on every machine, below the bar's amber at 80%, and
+    # none of the build host's own.
+    printf '%s\n' 'cpu=18,memory=42,disk=57' >"$fixture/device-stats"
     evidence save-seed
     ;;
 board)
@@ -52,11 +73,13 @@ board)
     ;;
 live)
     python3 -I "$scene" homes "$fixture"
+    python3 -I "$scene" code "$fixture"
     python3 -I "$scene" board "$fixture"
     python3 -I "$scene" regression-turn "$fixture" "$project"
     work=$(evidence cli --json account link claude '~/claude-work' |
         jq -er '[.. | strings | select(startswith("claude/"))] | first')
     evidence cli account link claude '~/claude-side' >/dev/null
+    python3 -I "$scene" labels "$fixture"
     channel=$(evidence cli --json channel spawn --repository "$project" \
         --title 'Fix the token refresh race' | jq -er '.data.channel.id // .data.id')
     evidence cli agent spawn --provider claude --model default --channel "$channel" \
@@ -69,6 +92,55 @@ live)
         --worktree "$project/.worktrees/feat-webhook-retries" \
         'Review the empty-cart case in src/api.rs.' >/dev/null
     printf '%s\n' "$channel"
+    ;;
+cli)
+    # Just before the CLI frames: a fresh usage reading of every Claude Code
+    # account, so `cagents ls` lists what each has left rather than a stale
+    # or unknown allowance.
+    python3 -I "$scene" homes "$fixture"
+    evidence cli --json account list --provider claude |
+        jq -er '[.. | objects | select(has("provider")) | .id] | unique | .[]' |
+        while read -r account; do
+            evidence cli account info --account "$account" --refresh >/dev/null
+        done
+    ;;
+automations)
+    for name in triage dependencies; do
+        definition=$fixture/automation-$name.json
+        python3 -I "$scene" automation "$fixture" "$project" "$name" >"$definition"
+        created=$(evidence cli --json automation create --definition "$definition")
+        id=$(jq -er '[.. | objects | select(has("revision")) | .id] | first' <<<"$created")
+        revision=$(jq -er '[.. | objects | select(has("revision")) | .revision] | first' <<<"$created")
+        evidence cli automation enable "$id" --revision "$revision" --confirm >/dev/null
+    done
+    ;;
+terminals)
+    # Agent CLIs at work in terminal panes: a billing-service channel for
+    # Claude Code and Codex, and Claude Code in acme-api waiting for
+    # permission to run a command, which the window adopts on its own. Each
+    # CLI is the fixture's interactive one, started on its prompt.
+    python3 -I "$scene" homes "$fixture"
+    evidence cli channel spawn --repository "$fixture/home/projects/billing-service" \
+        --title 'Cut the invoice export'"'"'s memory' >/dev/null
+    evidence cli terminal spawn --cwd "$project" -- \
+        claude 'Run the ignored webhook integration tests and fix what fails.' >/dev/null
+    ;;
+terminal-agents)
+    # After `terminals`, with that channel open and two terminals opened in it
+    # (Ctrl+Shift+T): starts Claude Code in one and Codex in the other. A
+    # terminal the window adopts is a pane of no channel, so the CLIs are
+    # typed into shells the channel already holds.
+    billing=$fixture/home/projects/billing-service
+    mapfile -t shells < <(evidence cli terminal list |
+        awk -v directory="$billing" '$2 == "running" && $NF == directory && $(NF-1) == "billing-service" && $(NF-2) == "·" { print $1 }')
+    [ "${#shells[@]}" -eq 2 ] || {
+        printf 'website-scene: open exactly two terminals in the billing-service channel first (found %s)\n' "${#shells[@]}" >&2
+        exit 1
+    }
+    evidence cli terminal write "${shells[0]}" \
+        "clear; exec claude 'Profile the invoice export and cut its memory use.'"$'\n' >/dev/null
+    evidence cli terminal write "${shells[1]}" \
+        "clear; exec codex 'Add a test that exports 10k invoices and checks the CSV header and totals.'"$'\n' >/dev/null
     ;;
 *)
     sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2

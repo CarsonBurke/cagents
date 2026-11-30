@@ -6,6 +6,9 @@ Run it in a session, once the app has started, before opening the review:
 
 Pass --live to open the review without a cached snapshot. The forge serves
 the review and its Git refs offline, with a different URL casing than Git.
+Add --website, with --live in a fresh fixture, for the website's review: the
+pull request also keys src/handler.rs and adds tests/cache.rs, and GitHub
+reports docs/caching.md and src/handler.rs as already viewed.
 
 It commits a base and a pull request head to the fixture project, checks the
 head out as the worktree .worktrees/cache-key on fix/cache-key, gives the
@@ -109,6 +112,46 @@ fn key(locale: &str, path: &str) -> String {
     format!("{locale}:{path}")
 }
 """
+HANDLER = """use crate::cache::Cache;
+
+pub fn respond(cache: &mut Cache, path: &str) -> String {
+    if let Some(body) = cache.get(path) {
+        return body.clone();
+    }
+    let body = render(path);
+    cache.insert(path, body.clone());
+    body
+}
+
+fn render(path: &str) -> String {
+    format!("<h1>{path}</h1>")
+}
+"""
+HANDLER_KEYED = """use crate::cache::Cache;
+
+pub fn respond(cache: &mut Cache, locale: &str, path: &str) -> String {
+    if let Some(body) = cache.get(locale, path) {
+        return body.clone();
+    }
+    let body = render(locale, path);
+    cache.insert(locale, path, body.clone());
+    body
+}
+
+fn render(locale: &str, path: &str) -> String {
+    format!("<h1 lang=\\"{locale}\\">{path}</h1>")
+}
+"""
+CACHE_TESTS = """use app::cache::Cache;
+
+#[test]
+fn a_page_cached_in_one_locale_is_not_served_in_another() {
+    let mut cache = Cache::new();
+    cache.insert("en", "/pricing", "Pricing".into());
+    assert_eq!(cache.get("de", "/pricing"), None);
+    assert_eq!(cache.get("en", "/pricing").map(String::as_str), Some("Pricing"));
+}
+"""
 CACHING = "# Caching\n\nResponses are cached per locale and path, so a page never comes back in another language.\n"
 # The draft's line, on the head side of src/cache.rs.
 ANCHORED = '    format!("{locale}:{path}")'
@@ -137,7 +180,7 @@ def commit(directory, files, message, date):
     return git(directory, "rev-parse", "HEAD")
 
 
-def prepare_commits(project):
+def prepare_commits(project, website=False):
     """The pull request's base and head, made once. Returns their oids."""
     worktree = project / ".worktrees" / "cache-key"
     if not git(project, "for-each-ref", f"refs/heads/{BRANCH}"):
@@ -152,11 +195,15 @@ def prepare_commits(project):
         if ".worktrees/" not in excluded:
             with exclude.open("a") as file:
                 file.write(".worktrees/\n")
-        base = commit(project, {"src/cache.rs": CACHE}, "Cache responses by path", "2026-11-18T09:00:00Z")
+        base_files = {"src/cache.rs": CACHE}
+        head_files = {"src/cache.rs": CACHE_KEYED, "docs/caching.md": CACHING}
+        if website:
+            base_files["src/handler.rs"] = HANDLER
+            head_files |= {"src/handler.rs": HANDLER_KEYED, "tests/cache.rs": CACHE_TESTS}
+        base = commit(project, base_files, "Cache responses by path", "2026-11-18T09:00:00Z")
         git(project, "update-ref", "refs/remotes/origin/main", base)
         git(project, "worktree", "add", "--quiet", "-b", BRANCH, str(worktree), base)
-        head = commit(worktree, {"src/cache.rs": CACHE_KEYED, "docs/caching.md": CACHING},
-                      "Key the response cache by locale", "2026-11-18T09:40:00Z")
+        head = commit(worktree, head_files, "Key the response cache by locale", "2026-11-18T09:40:00Z")
         # Pushed to origin, so the forge's seed is this worktree's pull request.
         git(project, "config", f"branch.{BRANCH}.remote", "origin")
         git(project, "config", f"branch.{BRANCH}.merge", f"refs/heads/{BRANCH}")
@@ -209,7 +256,7 @@ def diff_entries(project, oids):
     return entries
 
 
-def seed_live_review(fixture, project, config, oids, entries):
+def seed_live_review(fixture, project, config, oids, entries, viewed=()):
     """Serve the actual Git refs without changing the configured GitHub identity."""
     upstream = fixture / "review-upstream.git"
     if require_fixture_home("fixture Git remote", upstream) != upstream:
@@ -225,9 +272,12 @@ def seed_live_review(fixture, project, config, oids, entries):
     seed["fixtureReviewFiles"] = [
         {"path": os.fsdecode(bytes(entry["path"])), "changeType": entry["kind"].upper(),
          "additions": entry["added_lines"], "deletions": entry["removed_lines"],
-         "viewerViewedState": "UNVIEWED"}
+         "viewerViewedState": "VIEWED" if os.fsdecode(bytes(entry["path"])) in viewed else "UNVIEWED"}
         for entry in entries
     ]
+    seed["additions"] = sum(entry["added_lines"] for entry in entries)
+    seed["deletions"] = sum(entry["removed_lines"] for entry in entries)
+    seed["changedFiles"] = len(entries)
     return seed
 
 
@@ -310,9 +360,10 @@ def write(path, content):
 
 
 def main():
-    if sys.argv[1:] not in ([], ["--live"]):
-        fail(f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live]")
+    if sys.argv[1:] not in ([], ["--live"], ["--live", "--website"]):
+        fail(f"usage: scripts/native-evidence env python3 {sys.argv[0]} [--live [--website]]")
     live = bool(sys.argv[1:])
+    website = "--website" in sys.argv[2:]
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
@@ -338,7 +389,7 @@ def main():
         if not database.is_file():
             fail(f"{database} does not exist yet; start a session with this side's app first")
         database = require_fixture_home("workspace database", database)
-    oids = prepare_commits(project)
+    oids = prepare_commits(project, website)
     entries = diff_entries(project, oids)
     config.mkdir(exist_ok=True)
     # The switch goes on before the remote appears: a failed read while the
@@ -350,7 +401,8 @@ def main():
     summary = {"project": str(project), "worktree": str(project / ".worktrees" / "cache-key"),
                "pull_request": f"{REMOTE}/pull/{NUMBER}", **oids}
     if live:
-        pr = seed_live_review(fixture, project, config, oids, entries)
+        pr = seed_live_review(fixture, project, config, oids, entries,
+                              {"docs/caching.md", "src/handler.rs"} if website else ())
     else:
         pr = pull_request(oids)
         write_cache(database, oids, entries)

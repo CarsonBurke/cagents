@@ -11,6 +11,9 @@
 #   terminal-escape  terminal-escape-codex.py: streamed terminal escapes.
 #   usage-resets     codex-usage-resets.py: invented reset inventory/consumes.
 #
+# On a terminal, any of them runs codex-terminal.js instead, Codex's
+# interactive CLI as a terminal pane shows it.
+#
 # Each peer wants a private root (mode 0700, the fixture), CODEX_HOME beneath
 # it and a private XDG_RUNTIME_DIR; this supplies the root and CODEX_HOME.
 set -eu
@@ -37,6 +40,16 @@ if [ "${1:-}" = login ]; then
     fi
     printf '%s\n' 'Successfully logged in'
     exit 0
+fi
+# A terminal pane runs Codex's interactive CLI rather than an app server: hand
+# it to the offline terminal Codex, under node as an npm installation runs, so
+# cagents recognizes and observes it as Codex.
+terminal_codex=$fixture/libexec/codex-terminal/codex
+if [ -t 0 ] && [ -t 1 ] && [ -f "$terminal_codex" ]; then
+    case ${1:-} in
+        app-server | exec | mcp | mcp-server | --version) ;;
+        *) exec node "$terminal_codex" "$@" ;;
+    esac
 fi
 peer=$(cat -- "$peers/peer" 2>/dev/null) || peer=
 case $peer in

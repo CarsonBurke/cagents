@@ -73,6 +73,9 @@ class Profile:
     avatars: int = 0  # Projects with a GitHub remote and a cached avatar.
     dirty_worktrees: int = 0  # Live worktrees with uncommitted changes.
     unread: tuple = ()  # Open chats with unread agent updates, per channel.
+    # Projects in HOME/projects rather than beside it, so the app shows their
+    # paths from ~ instead of the fixture's absolute location.
+    projects_in_home: bool = False
     oversized_mib: int = 260
     large_record_mib: int = 31
     large_transcript_mib: int = 220
@@ -210,6 +213,11 @@ PROFILES = {
         unread=(3, 12, 120, 1, 9),
     ),
 }
+
+# The website's screenshots: the sidebar's states, with every path shown from ~.
+PROFILES["website"] = dataclasses.replace(
+    PROFILES["sidebar"], name="website", projects_in_home=True,
+    description="The sidebar profile with its projects in HOME, as the website's screenshots show them.")
 
 SCALED = ("historical_worktree_scopes", "view_edits", "second_window_cards", "claude_transcripts", "codex_rollouts")
 

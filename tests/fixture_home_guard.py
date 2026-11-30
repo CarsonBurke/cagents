@@ -120,6 +120,7 @@ NOT_APPLICABLE = {
 EXTERNAL_GUARDED = {
     "rehearsal-startup-bind.c": "tests/rehearse_update_retry_bind.py",
     "claude-terminal.js": "NewWriterContracts",
+    "codex-terminal.js": "NewWriterContracts",
     "cleared-terminal-recovery.py": "NewWriterContracts",
     "stale-chat-copy.py": "NewWriterContracts",
     "offline-review-cache.py": "NewWriterContracts and tests/offline_review_cache_fixture.py",
@@ -1270,6 +1271,16 @@ class NewWriterContracts(Home):
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stderr.strip(), "claude-terminal fixture: needs a terminal")
 
+    def test_terminal_codex_checks_its_effective_home_before_starting(self):
+        self.marked()
+        self.env["CODEX_HOME"] = str(self.account)
+        command = [self.node(), str(FIXTURES / "codex-terminal.js")]
+        self.assert_untouched(command, "CODEX_HOME", self.account)
+        self.env["CODEX_HOME"] = str(self.home / "home/.codex")
+        result = self.run_command(command)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr.strip(), "codex-terminal fixture: needs a terminal")
+
     def test_fixture_seeders_refuse_an_unmarked_fixture(self):
         for script in ("work-board.py", "work-board-projects.py", "offline-review-cache.py",
                        "stale-chat-copy.py"):
@@ -1284,7 +1295,7 @@ class NewWriterContracts(Home):
             (["homes", str(self.home)], "HOME", self.home / "home"),
             (["regression-turn", str(self.home), str(self.home / "project")],
              "CODEX_HOME", self.home / "home/.codex"),
-            (["board", str(self.home)], "fixture project", self.home / "projects/acme-api"),
+            (["board", str(self.home)], "fixture project", self.home / "home/projects/acme-api"),
         ):
             with self.subTest(step=arguments[0]):
                 self.assert_untouched([sys.executable, "-I", scene, *arguments], variable, path)

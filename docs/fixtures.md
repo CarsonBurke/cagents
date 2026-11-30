@@ -283,9 +283,20 @@ width×height+left+top in its pixels:
 | `accounts` | The Accounts page in the right half | 1328x1610+1858+100 |
 | `agents` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1250x1060+528+100 |
 | `agents-terminal` | The same chat switched to its terminal | 1240x800+528+140 |
-| `review` | The work account's chat, with source control and the diff of `src/api.rs` beside it | 2310x1216+886+88 |
-| `editor` | The same chat, with `src/api.rs` open in the editor | 2400x1263+528+88 |
+| `review` | feat-webhook-retries' working-tree diff of `src/api.rs` filling the workspace, with source control beside it | 3092x1858+104+90 |
+| `editor` | The same file open in the editor, with source control beside it | 3092x1858+104+90 |
 | `worktrees` | The Work board filling the window | 2668x1404+528+88 |
+| `compare-claude-chat` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1330x1856+522+90 |
+| `compare-claude-terminal` | The same chat switched to its terminal | 1330x800+522+90 |
+| `compare-claude-chat-mobile` | The chat after `scripts/native-evidence nested niri msg action set-column-width 534` narrows the window | 840x1850+100+90 |
+| `compare-claude-terminal-mobile` | Its terminal in the same narrowed window | 840x740+100+90 |
+| `worktrees-pane` | The Worktrees pane (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) beside feat-webhook-retries' source control | 1530x1858+1652+90 |
+| `cli` | After `tests/fixtures/website-scene.sh cli`, a terminal in acme-api after `cagents ls` and `cagents agent spawn --provider claude --worktree . --wait "Fix the token refresh race, then run the auth tests"`, run in `env PS1='$ ' bash --norc` | 2310x1420+104+142 |
+| `devices` | The status bar's device menu open, listing the scene's build-server | 780x390+2420+1610 |
+| `account-picker` | A new chat in feat-webhook-retries with its account picker open (<kbd>Ctrl</kbd>+<kbd>A</kbd>) | 1248x460+1852+1480 |
+| `sidebar-attention` | The Projects sidebar with its attention filter (the bell) on | 520x1320+0+90 |
+| `terminals` | After `terminals` and `terminal-agents` (below), the billing-service channel's two agent terminals | 3200x1944+0+0 |
+| `pr-review` | In a task of its own, [the fresh review](#a-fresh-review-from-the-offline-forge) run with `--live --website`: #57 with the Worktrees tab and source control closed, `src/cache.rs` selected and a comment typed on new line 23 | 2668x1855+522+90 |
 
 Take both themes of a scene in the same session, one shot straight after the
 other, and move the pointer off every control first, so neither frame has a
@@ -298,6 +309,15 @@ can't confirm its saved session, so switch **App theme** in Settings for that
 scene instead. A few things only settle after a step of their own:
 
 - The accounts linked by `live` appear after the first relaunch.
+- For `terminals`, run `tests/fixtures/website-scene.sh terminals` instead of
+  `live`, open the **Cut the invoice export's memory** channel in
+  billing-service, open two terminals in it with
+  <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd>, and run
+  `tests/fixtures/website-scene.sh terminal-agents`, which starts Claude Code
+  in one and Codex in the other. A terminal started from the CLI is a pane of
+  no channel, so the agents are typed into shells the channel already holds.
+  Switch **App theme** in Settings between the frames: a relaunch would end
+  the agents' turns.
 - Reset times count down, so press each account's refresh button just before
   each accounts shot.
 - Take the Work board in a session of its own, running
@@ -372,6 +392,13 @@ To see a transfer's progress, slow the link: a positive whole number in
 `devices/fixture-device/link-bytes-per-second` paces what this computer sends
 the device from the next connection on, so `400000` takes about eight seconds
 over a 3 MiB image. Remove the file for full speed.
+
+The status bar shows the build host's real processor, memory and disk load
+unless `$CAGENTS_EVIDENCE_FIXTURE/device-stats` names fixed figures, such as
+`cpu=18,memory=42,disk=57` (each a whole percent, every part once); the
+website scene writes that file. The session passes it to the daemon as
+`CAGENTS_DEVELOPMENT_DEVICE_STATS`, which only development builds read, and a
+daemon given a malformed value refuses to start and says why in its log.
 
 To lose the device, create `devices/fixture-device/unreachable`: from the next
 connection on, `ssh` refuses it as it would a computer gone off the network,
@@ -742,6 +769,15 @@ as `bin/codex`. That passes the fixture as the peer's private root and
 `$HOME/.codex` as `CODEX_HOME` unless the app names another, and every peer
 checks that both are private to you. Each start installs the peer afresh, so a
 seed doesn't carry one into a session that didn't ask for it.
+
+In a terminal pane the same `codex`, run without a subcommand, hands over to
+[`tests/fixtures/codex-terminal.js`](../tests/fixtures/codex-terminal.js)
+under `node`, as an npm installation of Codex runs, so cagents recognizes the
+terminal as Codex. `codex PROMPT` starts on that prompt: a turn for it in
+`home/.codex/fixture-terminal-turns.json` draws its steps and stays working,
+with its rollout held open and the turn unfinished, which is what cagents
+reads a Codex terminal's activity from, and it names the terminal after the
+turn's `title`; any other prompt gets an invented reply and finishes.
 
 ```sh
 scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-rows \

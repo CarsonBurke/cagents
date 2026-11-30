@@ -624,6 +624,11 @@ fixture_env() {
     if [ -f "$fixture/dictation-input.wav" ]; then
         passed+=("CAGENTS_DICTATION_INPUT=wav:$fixture/dictation-input.wav")
     fi
+    # The device's load the status bar shows, fixed in place of this
+    # machine's, such as `cpu=18,memory=42,disk=57` (src/device_stats.rs).
+    if [ -f "$fixture/device-stats" ]; then
+        passed+=("CAGENTS_DEVELOPMENT_DEVICE_STATS=$(<"$fixture/device-stats")")
+    fi
     env -i "${passed[@]}" \
         HOME="$fixture/home" XDG_RUNTIME_DIR="$runtime" \
         CLAUDE_CONFIG_DIR="$fixture/home/.claude" CODEX_HOME="$fixture/home/.codex" \
@@ -844,6 +849,10 @@ install_codex() {
     install -m 644 -t "$peers" -- "$tool_root"/tests/fixtures/{terminal-escape-codex,codex-tool-rows,codex-child-errors,codex-usage-resets,usage-reset-fixture}.py
     printf '%s\n' "$peer" >"$peers/peer"
     install -m 755 "$tool_root/tests/fixtures/fixture-codex.sh" "$fixture/bin/codex"
+    # Its interactive terminal form, which it runs under node in a terminal pane.
+    rm -rf -- "$fixture/libexec/codex-terminal"
+    install -D -m 755 "$tool_root/tests/fixtures/codex-terminal.js" "$fixture/libexec/codex-terminal/codex"
+    install -m 644 "$tool_root/tests/fixtures/lib/fixture-home.js" "$fixture/libexec/codex-terminal/fixture-home.js"
 }
 
 # An agy or muse on PATH makes the app list Antigravity or Muse as
