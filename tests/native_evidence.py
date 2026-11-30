@@ -405,7 +405,9 @@ class Evidence(unittest.TestCase):
             """
             #!/bin/bash
             printf '%s\\n' "$*" >> "$STUB_LOG/runner"
-            env >> "$STUB_LOG/runner-env"
+            # Whole, so a test that waits for the file never reads it half written.
+            { cat "$STUB_LOG/runner-env" 2>/dev/null; env; } > "$STUB_LOG/runner-env.$$"
+            mv "$STUB_LOG/runner-env.$$" "$STUB_LOG/runner-env"
             [ ! -e "$STUB_LOG/runner-checks" ] || cargo check --locked
             [ ! -e "$STUB_LOG/runner-exits" ] || exit 7
             common="--locked --profile dev-runtime --no-default-features --features"
