@@ -3804,9 +3804,10 @@ impl Worker {
         // The holder reaps the root, so its pid identifies it only while the
         // pin still reaches an unreaped process: checked after the capture,
         // that proves the capture read the root and not a reused pid.
-        let child_identity = RootIdentity::capture(held.child.pid(), executable)
-            .ok()
-            .filter(|_| held.child.unreaped());
+        let child_identity =
+            RootIdentity::capture(held.child.pid(), executable, held.child.reaper())
+                .ok()
+                .filter(|_| held.child.unreaped());
         let duplicate = |purpose: &str| {
             held.master
                 .duplicate()
@@ -7091,7 +7092,7 @@ fn wait_for_exited_family(
             .map_err(|error| format!("observe child exit: {error}"))
             .and_then(|exited| {
                 if exited {
-                    close_processes::session_status(child.pid(), deadline)
+                    close_processes::session_status(child.pid(), child.reaper(), deadline)
                 } else {
                     Ok(SessionStatus::Live)
                 }

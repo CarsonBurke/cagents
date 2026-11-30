@@ -3522,7 +3522,7 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
             }
         }
         assert_eq!(&ready, b"ready");
-        let root = RootIdentity::capture(held.child.pid(), None).unwrap();
+        let root = RootIdentity::capture(held.child.pid(), None, held.child.reaper()).unwrap();
         let started = std::time::Instant::now();
         let shutdown = || shutdown_child_exit(&held.child, Some(&root), &exits, false, budget);
         #[cfg(target_os = "macos")]
@@ -3550,7 +3550,7 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
                 "shutdown with expected exit {expected_code:?} failed after {:?}: {error}; root exited {:?}; session census {:?}",
                 started.elapsed(),
                 held.child.exited_within(Duration::ZERO),
-                close_processes::session_status(held.child.pid(), Instant::now() + Duration::from_secs(2)),
+                close_processes::session_status(held.child.pid(), held.child.reaper(), Instant::now() + Duration::from_secs(2)),
             );
         });
         // Escalation follows the hangup grace, long before the deadline's
@@ -3598,6 +3598,75 @@ fn shutdown_does_not_fabricate_completion_when_holder_reporting_fails() {
         Some(TerminalEvent::Error { .. })
     ));
     let _ = exits.recv_timeout(CHILD_SHUTDOWN_DEADLINE);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holder_adopts_and_reaps_its_terminals_orphans() {
+    struct Cleanup<'a>(&'a holder::HeldChild);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.force_kill();
+        }
+    }
+    let parent = |pid: libc::pid_t| -> Option<libc::pid_t> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    };
+    let wait_for = |what: &str, mut ready: Box<dyn FnMut() -> bool + '_>| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !ready() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    command.args([
+        "-c",
+        r#"(sleep 1 & echo $! > "$DIR/orphan.tmp"; mv "$DIR/orphan.tmp" "$DIR/orphan"); exec sleep 30"#,
+    ]);
+    command.env("DIR", directory.path());
+    let (sender, _exits) = crossbeam_channel::bounded(1);
+    let held = holder::spawn(
+        command,
+        portable_pty::PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        },
+        sender,
+    )
+    .unwrap();
+    let _cleanup = Cleanup(&held.child);
+    assert!(
+        held.child.reaper().is_some(),
+        "the holder reports adopting its terminal's orphans"
+    );
+    let holder = parent(held.child.pid()).unwrap();
+    let path = directory.path().join("orphan");
+    wait_for("the orphan's pid", Box::new(|| path.exists()));
+    let orphan: libc::pid_t = std::fs::read_to_string(&path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Its parent exited: the holder, not the user's service manager, adopts it.
+    wait_for(
+        "the holder to adopt the orphan",
+        Box::new(|| parent(orphan) == Some(holder)),
+    );
+    // And reaps it once it exits, rather than keeping a zombie.
+    wait_for(
+        "the holder to reap the orphan",
+        Box::new(|| !std::path::Path::new(&format!("/proc/{orphan}")).exists()),
+    );
 }
 
 #[test]

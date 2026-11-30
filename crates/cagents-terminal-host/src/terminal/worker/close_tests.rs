@@ -984,7 +984,7 @@ fn shutdown_background_job(shell: &CloseSafetyShell) -> ShutdownJob {
 /// a host with many processes, or a loaded one, can run out of them.
 fn census_cost() -> String {
     let started = Instant::now();
-    let result = close_processes::session_status(0, started + Duration::from_secs(30));
+    let result = close_processes::session_status(0, None, started + Duration::from_secs(30));
     format!("{result:?} in {:?}", started.elapsed())
 }
 
