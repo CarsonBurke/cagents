@@ -311,6 +311,40 @@ or recovered conversation has a new ID. Its `lineage` in JSON names the
 original session and stays the same across relaunches and recoveries. JSON
 omits `lineage` while the session is its own root.
 
+### Browser panes
+
+A hosted session with Full permission opens a browser pane with
+`cagents browser open [URL]`. The pane opens directly right of the session's
+own pane, in the same channel or worktree, at a blank page if no URL is given.
+It does not take focus. Agent panes load only http and https pages and the
+blank page. `cagents browser list` shows the panes the caller controls: those
+its lineage opened and those of the agents it delegated to directly. A
+delegated agent does not see or control its parent's panes. The list shows
+who controls each pane. `cagents browser close ID` closes one; the ID can be
+a unique prefix, and closing also needs Full permission. With `--json`,
+`browser.open`, `browser.list` and `browser.close` return the pane's
+`browser` ID, `pane` card, `scope`, `url`, `title`, `control`, `owner` and
+`lineage`.
+
+Each lineage can have at most 8 panes open at once, and all agents together
+at most 24. Ended panes do not count toward either limit. Each lineage's
+panes run in their own in-memory browser profile, so an agent starts signed
+out and never shares the person's cookies.
+
+The person takes a pane over by clicking or typing in it, or with its Take
+over button, and gives it back with "Return to NAME". The agent receives a
+message each time. While the person has a pane, an agent can list it but
+cannot close it. When the agent is closed, its panes stay open and become the
+person's for good, labelled "Opened by NAME"; nothing closes them
+automatically. A pane opened by a session the person started has no agent to
+close, so it stays under that session's control until someone closes the
+pane. Closing a pane by any means, from a window or by closing its channel or
+project, also removes its record. A pane reopened from history belongs to the
+person.
+
+Agents cannot yet drive a pane's page, for example over the DevTools
+protocol; for now an agent opens and closes panes for the person to see.
+
 ## Reading your channel
 
 `cagents ls --channel` lists the sessions in the caller's channel, or in `--channel CHANNEL`. It includes native chats whose provider has exited, for example after a usage limit, until their card is closed, and lists the most recently active first, with when each conversation was last saved. With `--json` it returns `data.channel` and `data.sessions`, rows as `cagents ls` reports them without the channel, each with `failure` and `active_at` where known; an exited member's `state` is `exited`. `whoami` marks the peers that share the caller's channel.

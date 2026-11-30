@@ -22,6 +22,7 @@ mod accounts;
 mod agent_start_authority_tests;
 mod agents;
 mod boot;
+mod browsers;
 
 #[cfg(test)]
 mod automation_work_authority_tests;
@@ -717,7 +718,7 @@ where
     // handle the command. Legacy reads keep their original routing; a scoped
     // legacy write uses this client's selected host.
     let project_channel_context =
-        legacy_model_command_mutates(&cli.command).then(ProjectChannelContext::capture);
+        scoped_model_command(&cli.command).then(ProjectChannelContext::capture);
     // Preserve the original caller before operational recovery or delegation
     // to a staged CLI whose caller-scoped service transport may predate this policy.
     let service_context = (matches!(
@@ -895,6 +896,7 @@ fn staged_command_requires_daemon(command: &TopCommand) -> bool {
         | TopCommand::Terminal { .. }
         | TopCommand::Project { .. }
         | TopCommand::Channel { .. }
+        | TopCommand::Browser { .. }
         | TopCommand::Automation { .. }
         | TopCommand::Work { .. }
         | TopCommand::Account { .. }
@@ -1145,6 +1147,10 @@ fn execute_with_model_context(
             Some(context) => execute_channel_as(command, &context),
             None => execute_channel(command),
         },
+        TopCommand::Browser { command } => browsers::execute(
+            command,
+            &project_channel_context.unwrap_or_else(ProjectChannelContext::capture),
+        ),
         TopCommand::UpdateWorker { job_id } => {
             cagents::update::run_worker(&job_id).map_err(|error| AppError::new("update", error))?;
             Ok(CommandOutput {
@@ -2515,12 +2521,19 @@ fn legacy_model_command_mutates(command: &TopCommand) -> bool {
     }
 }
 
+/// Commands the daemon scopes to the calling session, which keep its
+/// authority: the legacy mutations, and every browser pane request, since
+/// even a list is of the caller's panes.
+fn scoped_model_command(command: &TopCommand) -> bool {
+    legacy_model_command_mutates(command) || matches!(command, TopCommand::Browser { .. })
+}
+
 fn routes_to_staged_owner_as(
     command: &TopCommand,
     context: Option<&ProjectChannelContext>,
 ) -> bool {
     routes_to_staged_owner(command)
-        && !(legacy_model_command_mutates(command)
+        && !(scoped_model_command(command)
             && context.is_some_and(|context| context.authority.token().is_some()))
 }
 
@@ -4742,6 +4755,7 @@ mod tests {
             assert_eq!(title, "probe");
             let model = WorkspaceModel {
                 project_order: Vec::new(),
+                browser_agents: Vec::new(),
                 navigation_orders: Vec::new(),
                 identity: uuid::Uuid::new_v4(),
                 sequence: 2,
@@ -5005,6 +5019,7 @@ mod tests {
             );
             let model = WorkspaceModel {
                 project_order: Vec::new(),
+                browser_agents: Vec::new(),
                 navigation_orders: Vec::new(),
                 identity: uuid::Uuid::new_v4(),
                 sequence: 4,
@@ -5080,6 +5095,7 @@ mod tests {
                 views: Vec::new(),
                 agents: Vec::new(),
                 project_order: vec![PathBuf::from("/window/.git")],
+                browser_agents: Vec::new(),
             };
             write_frame(
                 &mut server_stream,
@@ -5203,6 +5219,7 @@ mod tests {
                     peer_proof,
                     WorkspaceModel {
                         project_order: Vec::new(),
+                        browser_agents: Vec::new(),
                         navigation_orders: Vec::new(),
                         identity: uuid::Uuid::new_v4(),
                         sequence: 9,
@@ -5683,6 +5700,7 @@ mod tests {
     ) -> WorkspaceModel {
         WorkspaceModel {
             project_order: Vec::new(),
+            browser_agents: Vec::new(),
             navigation_orders: Vec::new(),
             identity: uuid::Uuid::new_v4(),
             sequence: 8,
