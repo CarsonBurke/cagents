@@ -1,8 +1,6 @@
 use super::*;
-use iced::advanced::{
-    Layout, layout,
-    widget::{Operation, Tree},
-};
+use crate::app::chat_ui::test_support::{Prose, a11y_nodes, centre, operated};
+use iced::advanced::{Layout, layout, widget::Tree};
 
 fn context(body: &str) -> chat::Item {
     chat::Item {
@@ -46,37 +44,10 @@ fn rendered(runtime: &mut Runtime, width: f32, expanded: bool) {
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    assert!(
-        accessible
-            .root()
-            .iter()
-            .chain(accessible.children())
-            .any(
-                |node| node.node().role() == iced_accessibility::accesskit::Role::Button
-                    && node.node().label() == Some("Claude context")
-            )
-    );
-    #[derive(Default)]
-    struct Text(Vec<String>);
-    impl Operation for Text {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn custom(
-            &mut self,
-            _: Option<&iced::advanced::widget::Id>,
-            _: iced::Rectangle,
-            state: &mut dyn std::any::Any,
-        ) {
-            if let Some(text) = state.downcast_ref::<selectable_prose::State>() {
-                self.0.push(text.plain.to_string());
-            }
-        }
-    }
-    let mut text = Text::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut text);
+    assert!(a11y_nodes(&accessible).any(|node| node.node().role()
+        == iced_accessibility::accesskit::Role::Button
+        && node.node().label() == Some("Claude context")));
+    let text = operated(&mut element, &mut tree, &node, &renderer, Prose::default());
     let ItemContent::Delivery { body, .. } = &item.content else {
         unreachable!()
     };
@@ -109,19 +80,13 @@ fn copy_action(runtime: &Runtime) -> Action {
         footer
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let bounds = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
+    let bounds = a11y_nodes(&accessible)
         .find(|node| node.node().label() == Some("Copy this message"))
         .expect("the context footer retains an accessible Copy action")
         .node()
         .bounds()
         .unwrap();
-    let cursor = iced::mouse::Cursor::Available(iced::Point::new(
-        ((bounds.x0 + bounds.x1) / 2.0) as f32,
-        ((bounds.y0 + bounds.y1) / 2.0) as f32,
-    ));
+    let cursor = iced::mouse::Cursor::Available(centre(bounds));
     let mut messages = Vec::new();
     for event in [
         iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left),

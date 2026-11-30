@@ -2,8 +2,9 @@
 //! whatever its length, whether it folds, and whether it is folded.
 
 use super::*;
+use crate::app::chat_ui::test_support::{operated, said};
 use iced::advanced::{
-    Layout, layout,
+    layout,
     widget::{Operation, Tree, operation::Focusable},
 };
 use iced::{Rectangle, Size};
@@ -30,17 +31,7 @@ fn markdown(lines: usize) -> String {
 }
 
 fn prompt(text: String) -> chat::Item {
-    chat::Item {
-        id: "prompt".into(),
-        role: chat::Role::User,
-        content: ItemContent::Text {
-            text,
-            thinking: false,
-            phase: chat::Phase::Final,
-        },
-        started_at: None,
-        at: None,
-    }
+    said("prompt", chat::Role::User, text)
 }
 
 /// Where the message's text and its "Show more" or "Show less" row are drawn.
@@ -92,10 +83,7 @@ fn draw(runtime: &Runtime, width: f32) -> Drawn {
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut found = Found::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+    let found = operated(&mut element, &mut tree, &node, &renderer, Found::default());
     let [text] = found.text[..] else {
         panic!("one text block, found {:?}", found.text);
     };

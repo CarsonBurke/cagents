@@ -1,9 +1,10 @@
 //! Pictures one after another in a turn are drawn as one gallery of
 //! uniform tiles (#3153).
 use super::*;
+use crate::app::chat_ui::test_support::{a11y_nodes, laid_out, operated, said};
 use iced::advanced::{
-    Layout, layout,
-    widget::{Operation, Tree, operation::Focusable},
+    Layout,
+    widget::{Operation, operation::Focusable},
 };
 use iced::{Rectangle, Size};
 
@@ -44,18 +45,6 @@ fn picture(id: &str, role: chat::Role, description: &str) -> chat::Item {
             path: "data:image/png;base64,AAAA".into(),
             description: description.into(),
             reference: None,
-        },
-    )
-}
-
-fn said(id: &str, role: chat::Role, text: &str) -> chat::Item {
-    item(
-        id,
-        role,
-        ItemContent::Text {
-            text: text.into(),
-            thinking: false,
-            phase: Default::default(),
         },
     )
 }
@@ -247,24 +236,13 @@ fn drawn_row(items: &[chat::Item], width: f32) -> Drawn {
     let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_PROSE);
     let mut element = runtime.turn_part_view(turn, part, settings);
     let renderer = crate::app::tests::headless_renderer();
-    let mut tree = Tree::new(element.as_widget());
-    let node = element.as_widget_mut().layout(
-        &mut tree,
-        &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(width, 10_000.0)),
-    );
-    let mut tiles = Tiles::default();
-    element
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut tiles);
+    let (mut tree, node) = laid_out(&mut element, &renderer, Size::new(width, 10_000.0));
+    let tiles = operated(&mut element, &mut tree, &node, &renderer, Tiles::default());
     let accessible =
         element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let names = accessible
-        .root()
-        .iter()
-        .chain(accessible.children())
+    let names = a11y_nodes(&accessible)
         .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
         .filter_map(|node| node.node().label().map(str::to_owned))
         .collect();
