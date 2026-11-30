@@ -362,6 +362,7 @@ fn shell_toolbar_actions_stay_in_the_header_when_find_is_open() {
                 .on_press(ShellMessage::Preview)
                 .into(),
         ),
+        &crate::shortcut_hints::EditorChords::default(),
         |_| ShellMessage::Repository,
     )
     .unwrap();

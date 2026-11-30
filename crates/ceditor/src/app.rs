@@ -386,6 +386,24 @@ pub(crate) enum EditorShortcut {
     ReviewPreviousChange,
 }
 impl crate::preferences::EditorShortcuts {
+    /// The chord bound to `action`, for a tooltip; `None` while unbound.
+    fn chord(&self, action: EditorShortcut) -> Option<String> {
+        let value = self.value(action).trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    }
+
+    /// The chords the shared editor and review surfaces show for the
+    /// commands this editor binds.
+    fn chords(&self) -> cagents_ui_kit::shortcut_hints::EditorChords {
+        cagents_ui_kit::shortcut_hints::EditorChords {
+            save: self.chord(EditorShortcut::SaveFile),
+            toggle_viewed: self.chord(EditorShortcut::ReviewToggleViewed),
+            next_unviewed: self.chord(EditorShortcut::ReviewNextUnviewed),
+            next_change: self.chord(EditorShortcut::ReviewNextChange),
+            previous_change: self.chord(EditorShortcut::ReviewPreviousChange),
+        }
+    }
+
     fn set(&mut self, action: EditorShortcut, value: String) {
         match action {
             EditorShortcut::NewTab => self.new_tab = value,
@@ -1082,6 +1100,7 @@ fn create_new_file(path: &Path, text: &str) -> Result<(), String> {
 fn review_panel<'a>(
     review: &'a pull_request_review::State,
     modal_open: bool,
+    chords: &cagents_ui_kit::shortcut_hints::EditorChords,
 ) -> Element<'a, pull_request_review::Action> {
     if !review.is_open() {
         return review.browser(modal_open);
@@ -1091,7 +1110,7 @@ fn review_panel<'a>(
         design::horizontal_rule(),
         review.summary(modal_open),
         review.notice(modal_open),
-        review.file_list(modal_open),
+        review.file_list(modal_open, chords),
     ];
     widget::column::with_children(rows)
         .spacing(0)
@@ -2520,7 +2539,8 @@ impl Editor {
             widget::column::with_children(vec![
                 widget::row::with_children(vec![
                     widget::text::title3("Notices").width(Length::Fill).into(),
-                    icon_button(Icon::Close, "Close notices (Escape)")
+                    icon_button(Icon::Close, "Close notices")
+                        .chord(Some("Escape"))
                         .on_press(Message::DismissNotices(widget::Id::new(NOTICES_CONTROL_ID)))
                         .id(widget::Id::new("ceditor.notices.close"))
                         .into(),
@@ -3255,6 +3275,12 @@ fn tab_strip(editor: &Editor) -> Element<'_, Message> {
                                 title,
                             ),
                             icon_button(Icon::Close, "Close tab")
+                                // The shortcut closes the active tab.
+                                .chord(
+                                    selected
+                                        .then(|| editor.shortcuts.chord(EditorShortcut::CloseTab))
+                                        .flatten(),
+                                )
                                 .on_press_maybe(
                                     (!editor.modal_open()).then_some(Message::CloseTab(tab.id)),
                                 )
@@ -3292,7 +3318,8 @@ fn tab_strip(editor: &Editor) -> Element<'_, Message> {
     // Keep the tab strip on the same fixed baseline as the app header.
     let mut tab_row = tabs;
     tab_row.push(
-        icon_button(Icon::Plus, "New tab (Ctrl+T)")
+        icon_button(Icon::Plus, "New tab")
+            .chord(editor.shortcuts.chord(EditorShortcut::NewTab))
             .on_press_maybe((!editor.modal_open()).then_some(Message::NewTab))
             .id(widget::Id::new("ceditor.tabs.new"))
             .into(),
@@ -5271,13 +5298,16 @@ impl Application for Editor {
                     "Show sidebar"
                 },
             )
+            .chord(self.shortcuts.chord(EditorShortcut::ToggleSidebar))
             .selected(self.sidebar_open)
             .on_press_maybe((!self.modal_open()).then_some(Message::ToggleSidebar))
             .into(),
-            icon_button(Icon::OpenFile, "Open file (Ctrl+O)")
+            icon_button(Icon::OpenFile, "Open file")
+                .chord(self.shortcuts.chord(EditorShortcut::OpenFile))
                 .on_press_maybe((!self.modal_open()).then_some(Message::Choose(false)))
                 .into(),
-            icon_button(Icon::OpenFolder, "Open folder (Ctrl+Shift+O)")
+            icon_button(Icon::OpenFolder, "Open folder")
+                .chord(self.shortcuts.chord(EditorShortcut::OpenFolder))
                 .on_press_maybe((!self.modal_open()).then_some(Message::Choose(true)))
                 .into(),
         ]
@@ -5315,7 +5345,9 @@ impl Application for Editor {
             }
             if tab.runtime.lsp_document().is_some() {
                 toolbar_controls.push(toolbar_actions(vec![
-                    icon_button(Icon::InsertText, "Complete (Ctrl+Space)")
+                    // Completion is a fixed chord; see `is_completion_chord`.
+                    icon_button(Icon::InsertText, "Complete")
+                        .chord(Some("Ctrl+Space"))
                         .on_press_maybe((!self.modal_open()).then_some(Message::Complete))
                         .into(),
                     icon_button(Icon::Info, "Show symbol information")
@@ -5324,7 +5356,8 @@ impl Application for Editor {
                 ]));
             }
             toolbar_controls.push(
-                icon_button(Icon::Search, "Find in file (Ctrl+F)")
+                icon_button(Icon::Search, "Find in file")
+                    .chord(self.shortcuts.chord(EditorShortcut::FindInFile))
                     .selected(tab.runtime.find_is_open())
                     .on_press_maybe((!self.modal_open()).then_some(Message::FindInFile))
                     .into(),
@@ -5339,6 +5372,7 @@ impl Application for Editor {
                 tab.id,
                 &tab.runtime,
                 Some(trailing),
+                &self.shortcuts.chords(),
                 Message::Repository,
             ) {
                 editor.push(toolbar);
@@ -5444,7 +5478,7 @@ impl Application for Editor {
                         self.modal_open(),
                         panel,
                         tab.git,
-                        review_panel(&tab.review, self.modal_open())
+                        review_panel(&tab.review, self.modal_open(), &self.shortcuts.chords())
                             .map(move |action| Message::PullRequestReview(id, action)),
                         self.settings_footer(),
                         Message::Sidebar,

@@ -223,10 +223,11 @@ fn attachment_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
             ..design::button_style()
         }
     };
-    widget::button::custom(
+    let control = widget::button::custom(
         widget::container(widget::icon(Icon::Close.handle()).size(10))
             .center(Length::Fixed(ATTACHMENT_CLOSE)),
     )
+    .name("Remove attachment")
     .padding(0)
     .width(Length::Fixed(ATTACHMENT_CLOSE))
     .height(Length::Fixed(ATTACHMENT_CLOSE))
@@ -236,8 +237,8 @@ fn attachment_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
         disabled: Box::new(move |theme| style(false)(false, theme)),
         hovered: Box::new(style(true)),
         pressed: Box::new(style(true)),
-    })
-    .into()
+    });
+    crate::interaction::tooltip_above(control, "Remove attachment")
 }
 
 /// The composer editor's padding: its vertical inset, and its sides with the
@@ -5137,7 +5138,16 @@ impl Runtime {
             .iter()
             .any(|request| request.kind == chat::RequestKind::Approval);
         let notice = permissions::notice(snapshot).map(|notice| {
-            widget::button::custom(
+            // A narrow footer shows the mark alone, so the tooltip says what
+            // it is waiting on.
+            let tip = if fit == FooterFit::Wide {
+                crate::interaction::TipBody::from("Resolve blocked permissions")
+            } else {
+                crate::interaction::RichTip::new("Resolve blocked permissions")
+                    .note(notice.clone())
+                    .into()
+            };
+            let control = widget::button::custom(
                 widget::row::with_children(
                     // A pending approval is the permission wait every other
                     // surface marks; a blocked tool stays a caution.
@@ -5169,8 +5179,8 @@ impl Runtime {
                 None,
             ))
             .padding(CONTROL_PADDING)
-            .on_press(action(Action::ResolvePermissions(target)))
-            .into()
+            .on_press(action(Action::ResolvePermissions(target)));
+            crate::interaction::tooltip_above(control, tip)
         });
         // Money a reader is spending: two decimals, because four decimals of
         // a dollar is a number nobody reads.

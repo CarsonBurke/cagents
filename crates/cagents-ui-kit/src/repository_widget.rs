@@ -10738,7 +10738,12 @@ pub fn selected_file_toolbar(
     card: CardId,
     runtime: &RepositoryRuntime,
 ) -> Option<Element<'_, RepositoryAction>> {
-    selected_file_toolbar_with(card, runtime, None)
+    selected_file_toolbar_with(
+        card,
+        runtime,
+        None,
+        &crate::shortcut_hints::EditorChords::default(),
+    )
 }
 
 /// [`selected_file_toolbar`] with a shell's own control group at its trailing
@@ -10747,16 +10752,19 @@ pub fn selected_file_toolbar_with<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     trailing: Option<Element<'a, RepositoryAction>>,
+    chords: &crate::shortcut_hints::EditorChords,
 ) -> Option<Element<'a, RepositoryAction>> {
-    selected_file_toolbar_mapped_with(card, runtime, trailing, std::convert::identity)
+    selected_file_toolbar_mapped_with(card, runtime, trailing, chords, std::convert::identity)
 }
 
 /// Compose shell actions into the file header while retaining the find strip
-/// as a separate row. The shell owns its message type and its extra controls.
+/// as a separate row. The shell owns its message type and its extra controls,
+/// and says which chords it binds to the header's commands.
 pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     trailing: Option<Element<'a, M>>,
+    chords: &crate::shortcut_hints::EditorChords,
     map: impl Fn(RepositoryAction) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
     let selected = runtime.selected.as_ref()?;
@@ -10918,6 +10926,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
                     "Save file"
                 },
             )
+            .chord(chords.save.clone())
             .selected(runtime.is_dirty())
             .on_press_maybe(runtime.can_save().then(|| RepositoryAction::Save {
                 card,
@@ -10960,7 +10969,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
         controls.push(diff_basis_controls(card, runtime));
     }
     if runtime.source_surface == SourceSurface::Diff {
-        controls.push(diff_review_controls(card, runtime));
+        controls.push(diff_review_controls(card, runtime, chords));
     }
     if editing && runtime.lsp_document.is_some() {
         let errors = runtime
@@ -10975,17 +10984,20 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
             .iter()
             .filter(|diagnostic| diagnostic.severity == crate::lsp::LspSeverity::Warning)
             .count();
-        controls.push(
+        controls.push(crate::interaction::tooltip(
             widget::button::custom(crate::design::caption(format!(
                 "{errors} errors · {warnings} warnings"
             )))
+            .name(format!(
+                "Show problems: {errors} errors, {warnings} warnings"
+            ))
             .class(crate::ui_controls::control_style(false, None))
             .on_press(RepositoryAction::Language {
                 card,
                 action: EditorLspAction::Diagnostics,
-            })
-            .into(),
-        );
+            }),
+            "Show problems",
+        ));
     }
     let mut secondary = Vec::new();
     if !runtime.standalone
@@ -12306,10 +12318,11 @@ fn diff_basis_controls(card: CardId, runtime: &RepositoryRuntime) -> Element<'_,
     ])
 }
 
-fn diff_review_controls(
+fn diff_review_controls<'a>(
     card: CardId,
-    runtime: &RepositoryRuntime,
-) -> Element<'_, RepositoryAction> {
+    runtime: &'a RepositoryRuntime,
+    chords: &crate::shortcut_hints::EditorChords,
+) -> Element<'a, RepositoryAction> {
     let model = match runtime.displayed_diff_state() {
         Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
         _ => None,
@@ -12358,6 +12371,7 @@ fn diff_review_controls(
         // Navigation commands are a plain cluster, distinct from mode choices.
         toolbar_group(vec![
             icon_button(Icon::ChevronUp, "Previous change")
+                .chord(chords.previous_change.clone())
                 .on_press_maybe(
                     (runtime.can_navigate_diff() && runtime.change_target(false).is_some())
                         .then(|| RepositoryAction::PreviousChange { card }),
@@ -12381,6 +12395,7 @@ fn diff_review_controls(
                 basis_label(&runtime.diff_basis),
             ),
             icon_button(Icon::ChevronDown, "Next change")
+                .chord(chords.next_change.clone())
                 .on_press_maybe(
                     (runtime.can_navigate_diff() && runtime.change_target(true).is_some())
                         .then(|| RepositoryAction::NextChange { card }),

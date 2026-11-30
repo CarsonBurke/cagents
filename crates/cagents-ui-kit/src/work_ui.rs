@@ -851,6 +851,7 @@ impl State {
         .class(crate::ui_controls::control_style(self.scope_menu, None))
         .padding([space::XS, space::S])
         .on_press_maybe((!projects.is_empty()).then_some(Action::ScopeMenu(!self.scope_menu)));
+        let anchor = crate::interaction::tooltip(anchor, "Choose project");
         let content = self.scope_menu.then(|| {
             let board = self.board.as_deref();
             let mut counts = HashMap::new();
@@ -1014,6 +1015,9 @@ impl State {
         .class(crate::ui_controls::control_style(open, None))
         .padding([space::XXS, space::XS])
         .on_press(Action::Problems(!open));
+        // The summary fades where the toolbar runs out of room, so the
+        // tooltip says what pressing it shows.
+        let anchor = crate::interaction::tooltip(anchor, "Show problems");
         let content = open.then(|| {
             let mut sections = Vec::with_capacity(problems.len() * 2);
             for (index, problem) in problems.iter().enumerate() {

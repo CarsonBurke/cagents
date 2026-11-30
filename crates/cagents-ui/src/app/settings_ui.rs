@@ -1800,7 +1800,8 @@ fn shortcut_input<'a>(
             let mut remaining = chords.clone();
             remaining.remove(index);
             let keys = crate::interaction::KeyChord::new(chord.as_str());
-            widget::button::custom(
+            let name = format!("Remove {keys} shortcut for {label}");
+            let control = widget::button::custom(
                 widget::container(
                     widget::row::with_children(vec![
                         crate::interaction::key_caps(&keys),
@@ -1811,15 +1812,15 @@ fn shortcut_input<'a>(
                 )
                 .center_y(Length::Fill),
             )
-            .name(format!("Remove {keys} shortcut for {label}"))
+            .name(name.clone())
             .class(crate::ui_controls::button::quiet_class())
             .padding([0.0, space::S])
             .height(design::DENSE_ROW_HEIGHT)
             .on_press(Message::SettingsDraftChanged {
                 field,
                 value: settings::format_chords(&remaining),
-            })
-            .into()
+            });
+            crate::interaction::tooltip(control, name)
         })
         .collect();
     // Record, Reset and Source end the row as one unit: they never part

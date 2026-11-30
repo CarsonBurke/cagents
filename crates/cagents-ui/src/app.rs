@@ -3158,6 +3158,16 @@ fn is_save_press(event: &keyboard::Event) -> bool {
     )
 }
 
+/// The chords [`browser_shortcut`] answers, as its toolbar's tooltips show them.
+#[cfg(feature = "integrated-browser")]
+const BROWSER_BACK_CHORD: &str = "Alt+Left";
+#[cfg(feature = "integrated-browser")]
+const BROWSER_FORWARD_CHORD: &str = "Alt+Right";
+#[cfg(feature = "integrated-browser")]
+fn browser_reload_chord() -> String {
+    format!("{}+R", settings::ModifierNames::CURRENT.primary)
+}
+
 #[cfg(feature = "integrated-browser")]
 fn browser_shortcut(card: CardId, event: &keyboard::Event) -> Option<Message> {
     use keyboard::{Key, key::Named};
@@ -8595,7 +8605,10 @@ impl Cagents {
             side.push(design::horizontal_rule());
             side.push(review.summary(modal_open));
             side.push(review.notice(modal_open));
-            side.push(review.file_list(modal_open));
+            side.push(review.file_list(
+                modal_open,
+                &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
+            ));
         } else {
             let heading = pane
                 .project(&self.sidebar_model)
@@ -8663,6 +8676,7 @@ impl Cagents {
             id,
             &pane.runtime,
             Some(crate::ui_controls::toolbar_actions(review_controls)),
+            &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
             Message::Repository,
         ) {
             main.push(toolbar);
@@ -13053,7 +13067,7 @@ impl Cagents {
                                 .width(ICON_CONTROL_SIZE)
                                 .height(ICON_CONTROL_SIZE)
                                 .on_press_maybe(can_go_back.then_some(Message::BrowserBack(id))),
-                            "Back",
+                            crate::interaction::RichTip::new("Back").shortcut(BROWSER_BACK_CHORD),
                         ),
                         crate::interaction::tooltip_above(
                             widget::button::icon(Icon::ChevronRight)
@@ -13067,7 +13081,8 @@ impl Cagents {
                                 .on_press_maybe(
                                     can_go_forward.then_some(Message::BrowserForward(id)),
                                 ),
-                            "Forward",
+                            crate::interaction::RichTip::new("Forward")
+                                .shortcut(BROWSER_FORWARD_CHORD),
                         ),
                         crate::interaction::tooltip_above(
                             widget::button::icon(if browser_loading {
@@ -13087,7 +13102,13 @@ impl Cagents {
                             } else {
                                 Message::BrowserReload(id)
                             })),
-                            if browser_loading { "Stop" } else { "Reload" },
+                            if browser_loading {
+                                crate::interaction::TipBody::from("Stop")
+                            } else {
+                                crate::interaction::RichTip::new("Reload")
+                                    .shortcut(browser_reload_chord())
+                                    .into()
+                            },
                         ),
                         address_input.into(),
                         crate::ui_controls::button::secondary("Open in system browser")
@@ -13761,6 +13782,7 @@ impl Cagents {
                 id,
                 runtime,
                 trailing,
+                &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
                 Message::Repository,
             ) {
                 rows.push(toolbar);

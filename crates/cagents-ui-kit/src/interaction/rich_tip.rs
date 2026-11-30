@@ -31,7 +31,7 @@ pub enum TipBody<'a> {
     Rich(RichTip<'a>),
 }
 
-impl TipBody<'_> {
+impl<'a> TipBody<'a> {
     /// What the tooltip names: its whole label, or a rich tip's title. This
     /// is what a control that shows the tip is called.
     pub fn title(&self) -> &str {
@@ -64,6 +64,19 @@ impl TipBody<'_> {
             .chain(tip.notes.iter().map(|(text, _)| text.to_string()))
             .collect();
         (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// This tip with `chord` beside its title as key caps, for a control a
+    /// shortcut also runs. A plain label becomes a rich tip's title; `None`,
+    /// as for an action the user has unbound, leaves the tip as it was.
+    pub fn shortcut(self, chord: Option<impl Into<KeyChord<'a>>>) -> TipBody<'a> {
+        let Some(chord) = chord else {
+            return self;
+        };
+        match self {
+            Self::Text(title) => Self::Rich(RichTip::new(title).shortcut(chord)),
+            Self::Rich(tip) => Self::Rich(tip.shortcut(chord)),
+        }
     }
 }
 

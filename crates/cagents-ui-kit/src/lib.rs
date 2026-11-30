@@ -56,11 +56,14 @@ pub mod repository_widget;
 pub mod revision;
 pub mod session;
 pub mod settings_widgets;
+pub mod shortcut_hints;
 pub mod sidebar;
 pub mod startup_window;
 mod sticky_tree;
 pub mod tab_history;
 pub mod tab_strip;
+#[cfg(test)]
+mod tooltip_audit;
 pub mod ui_controls;
 pub mod ui_memory;
 pub mod window_system;
