@@ -99,9 +99,9 @@ cli)
     # or unknown allowance.
     python3 -I "$scene" homes "$fixture"
     evidence cli --json account list --provider claude |
-        jq -er '[.. | objects | select(has("provider")) | .id] | unique | .[]' |
+        jq -er '.data.accounts[].id' |
         while read -r account; do
-            evidence cli account info --account "$account" --refresh >/dev/null
+            evidence cli account info --account "$account" --refresh </dev/null >/dev/null
         done
     ;;
 automations)

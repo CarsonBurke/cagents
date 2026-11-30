@@ -137,9 +137,10 @@ impl Sampler {
             home: std::env::var_os("HOME")
                 .filter(|home| !home.is_empty())
                 .and_then(|home| std::ffi::CString::new(home.into_vec()).ok()),
-            // The daemon refuses to start on a malformed value, so only a
-            // caller that skipped that check can reach this panic, and it
-            // must not report the device's own load in the fixture's place.
+            // The daemon refuses to start on a malformed value, and the
+            // value is read once per process, so only a caller that skipped
+            // that check can reach this panic; it must not report the
+            // device's own load in the fixture's place.
             #[cfg(any(debug_assertions, feature = "development"))]
             fixed: development_reading().unwrap_or_else(|error| panic!("{error}")),
         }
@@ -183,7 +184,7 @@ impl Sampler {
 #[cfg(all(feature = "host", any(debug_assertions, feature = "development")))]
 pub const FIXED_ENV: &str = "CAGENTS_DEVELOPMENT_DEVICE_STATS";
 
-/// The fixed reading [`FIXED_ENV`] names, read once per process, or an error
+/// The fixed reading `CAGENTS_DEVELOPMENT_DEVICE_STATS` names, read once per process, or an error
 /// naming what is wrong with its value. The daemon checks this before it
 /// starts and refuses to start on an error, so a fixture with a mistyped
 /// value fails at once rather than showing the device's real load. Always

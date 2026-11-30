@@ -195,4 +195,5 @@ os._exit(code if code >= 0 else 255)
     CLAUDE_CONFIG_DIR="$claude" \
     CODEX_HOME="$codex" \
     CAGENTS_FIXTURE_DEVICE_OF="$fixture" \
+    ${CAGENTS_DEVELOPMENT_DEVICE_STATS+CAGENTS_DEVELOPMENT_DEVICE_STATS="$CAGENTS_DEVELOPMENT_DEVICE_STATS"} \
     /bin/sh -c "$*"

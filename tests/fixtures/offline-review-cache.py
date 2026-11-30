@@ -210,6 +210,10 @@ def prepare_commits(project, website=False):
         git(project, "update-ref", f"refs/remotes/origin/{BRANCH}", head)
     head = git(project, "rev-parse", BRANCH)
     base = git(project, "rev-parse", "refs/remotes/origin/main")
+    website_head = bool(git(project, "ls-tree", "--name-only", head, "--", "tests/cache.rs"))
+    if website != website_head:
+        fail(f"{BRANCH} was made {'with' if website_head else 'without'} --website; "
+             "use a fresh native-evidence fixture")
     # The private mirrors a review's fetch writes; they keep both reachable.
     git(project, "update-ref", f"refs/cagents/pull/{NUMBER}/head", head)
     git(project, "update-ref", f"refs/cagents/pull/{NUMBER}/base", base)
