@@ -2453,9 +2453,17 @@ impl State {
 
     /// The file tree with a viewed mark per file and a tri-state mark per
     /// directory. Folders start open and may be folded independently.
-    pub fn file_list(&self, modal_open: bool) -> Element<'_, Action> {
+    ///
+    /// `chords` are the shell's bindings for the review's commands, which the
+    /// controls that run them show in their tooltips.
+    pub fn file_list(
+        &self,
+        modal_open: bool,
+        chords: &crate::shortcut_hints::EditorChords,
+    ) -> Element<'_, Action> {
+        let toggle_viewed = chords.toggle_viewed.clone();
         let list: Element<'_, Action> = crate::ui_controls::responsive(move |size| {
-            self.file_scrollable(modal_open, size.height)
+            self.file_scrollable(modal_open, size.height, toggle_viewed.as_deref())
         })
         .into();
         let (mode_icon, mode_label, next_mode) = match self.file_list_mode {
@@ -2478,6 +2486,7 @@ impl State {
             .on_press_maybe((!modal_open).then_some(Action::ToggleHideViewed))
             .into(),
             icon_button(Icon::ChevronRight, "Next unviewed file")
+                .chord(chords.next_unviewed.clone())
                 .on_press_maybe(
                     (!modal_open && self.files.iter().any(|file| !file.viewed))
                         .then_some(Action::NextUnviewed),
@@ -2543,7 +2552,12 @@ impl State {
             .collect()
     }
 
-    fn file_scrollable(&self, modal_open: bool, height: f32) -> Element<'_, Action> {
+    fn file_scrollable(
+        &self,
+        modal_open: bool,
+        height: f32,
+        toggle_viewed: Option<&str>,
+    ) -> Element<'_, Action> {
         let tallies = directory_tallies(&self.rows, &self.files);
         let mut rows: Vec<crate::sticky_tree::Row<'_, Action>> = Vec::new();
         let displayed = self.displayed_file_rows(&tallies);
@@ -2565,7 +2579,7 @@ impl State {
             }
             previous = position + 1;
             let element = match row.file {
-                Some(file) => self.file_row(row, &self.files[file], modal_open),
+                Some(file) => self.file_row(row, &self.files[file], modal_open, toggle_viewed),
                 None => {
                     let (viewed, total, unknown) = tallies[index];
                     self.directory_row(row, viewed, total, unknown, modal_open)
@@ -2633,6 +2647,7 @@ impl State {
         row: &'a Row,
         file: &'a ReviewFile,
         modal_open: bool,
+        toggle_viewed: Option<&str>,
     ) -> Element<'a, Action> {
         let selected = self.selected.as_ref() == Some(&row.path);
         let counts = line_change_counts(file.entry.added_lines, file.entry.removed_lines);
@@ -2674,6 +2689,8 @@ impl State {
                 "Mark viewed"
             },
             "Mark not viewed",
+            // The shortcut marks the file the review shows.
+            toggle_viewed.filter(|_| selected),
             self.context.is_some() && file.sync != ViewedSync::Pending && !modal_open,
             self.fenced(Action::ToggleViewed(row.path.clone())),
         ));
@@ -2765,6 +2782,7 @@ impl State {
                 mark,
                 "Mark folder viewed",
                 "Mark folder not viewed",
+                None,
                 self.context.is_some() && !modal_open && total > 0 && unknown == 0,
                 self.fenced(Action::SetDirectoryViewed {
                     directory: row.path.clone(),
@@ -3299,6 +3317,7 @@ fn viewed_control<'a>(
     mark: Mark,
     label_when_unchecked: &'static str,
     label_when_checked: &'static str,
+    chord: Option<&str>,
     enabled: bool,
     action: Action,
 ) -> Element<'a, Action> {
@@ -3307,7 +3326,9 @@ fn viewed_control<'a>(
         Mark::Mixed => (Icon::CheckboxMixed, label_when_unchecked),
         Mark::Checked => (Icon::CheckboxChecked, label_when_checked),
     };
-    let control = icon_button(icon, label).on_press_maybe(enabled.then_some(action));
+    let control = icon_button(icon, label)
+        .chord(chord.map(str::to_owned))
+        .on_press_maybe(enabled.then_some(action));
     match mark {
         Mark::Unchecked => control.into(),
         Mark::Mixed | Mark::Checked => control

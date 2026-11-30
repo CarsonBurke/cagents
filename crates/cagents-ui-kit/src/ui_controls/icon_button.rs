@@ -105,6 +105,25 @@ impl<'a, Message> IconButton<'a, Message> {
         self.id = Some(id);
         self
     }
+
+    /// Shows the chord bound to `action` beside the tooltip's title, read
+    /// from the user's bindings, so the tooltip follows a rebind and says
+    /// nothing for an action left unbound.
+    pub fn shortcut(
+        self,
+        action: crate::workspace_widget::GlobalShortcut,
+        shortcuts: &crate::settings::KeyboardShortcuts,
+    ) -> Self {
+        self.chord(crate::workspace_widget::primary_shortcut(action, shortcuts))
+    }
+
+    /// Shows `chord` beside the tooltip's title, for a key the control's own
+    /// surface handles, such as Escape, or a binding outside the workspace's
+    /// table. Prefer [`Self::shortcut`] for a workspace action.
+    pub fn chord(mut self, chord: Option<impl Into<crate::interaction::KeyChord<'a>>>) -> Self {
+        self.label = self.label.shortcut(chord);
+        self
+    }
 }
 
 impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Message> {
