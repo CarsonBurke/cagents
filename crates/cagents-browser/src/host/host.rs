@@ -43,6 +43,11 @@ struct Pane {
     closing: bool,
     frames: Frames,
     targets: Vec<vk::Target>,
+    /// Its frames can't be shown; the UI was told once, with
+    /// [`Event::Terminated`].
+    stopped: bool,
+    /// Frame copies that failed in a row.
+    copy_failures: u8,
 }
 
 #[derive(Default)]
@@ -59,34 +64,56 @@ thread_local! {
     static HOST: RefCell<Host> = RefCell::new(Host::default());
 }
 
-static OUTBOX: OnceLock<Mutex<Sender<(Event, Vec<OwnedFd>)>>> = OnceLock::new();
+type Outbox = Option<Sender<(Event, Vec<OwnedFd>)>>;
+
+static OUTBOX: OnceLock<Mutex<Outbox>> = OnceLock::new();
 
 /// Starts the thread that writes events to the UI, in the order sent.
-pub fn start(channel: Arc<Channel>) {
+pub fn start(channel: Arc<Channel>) -> std::thread::JoinHandle<()> {
     let (sender, receiver) = mpsc::channel::<(Event, Vec<OwnedFd>)>();
-    let _ = OUTBOX.set(Mutex::new(sender));
+    let _ = OUTBOX.set(Mutex::new(Some(sender)));
     std::thread::Builder::new()
         .name("cagents-browser-events".into())
         .spawn(move || {
             for (event, fds) in receiver {
                 let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
-                if let Err(error) = channel.send(&event, &borrowed) {
-                    eprintln!("cagents-browser: could not send to the UI: {error}");
-                    let _ = channel.shutdown();
-                    break;
+                match channel.send(&event, &borrowed) {
+                    Ok(()) => {}
+                    // One message that doesn't fit is lost, not the channel.
+                    Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                        eprintln!("cagents-browser: dropped an event: {error}");
+                    }
+                    Err(error) => {
+                        eprintln!("cagents-browser: could not send to the UI: {error}");
+                        let _ = channel.shutdown();
+                        break;
+                    }
                 }
             }
         })
-        .expect("start the event writer");
+        .expect("start the event writer")
 }
 
 pub fn send(event: Event, fds: Vec<OwnedFd>) {
-    if let Some(outbox) = OUTBOX.get() {
-        let _ = outbox
+    if let Some(Some(outbox)) = OUTBOX.get().map(|outbox| {
+        outbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .send((event, fds));
+            .clone()
+    }) {
+        let _ = outbox.send((event.bounded(), fds));
     }
+}
+
+/// Lets the writer send what was queued, then end.
+pub fn finish(writer: std::thread::JoinHandle<()>) {
+    if let Some(outbox) = OUTBOX.get() {
+        outbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    }
+    let _ = writer.join();
 }
 
 /// Runs a request, or the end of the requests, on the message loop.
@@ -128,13 +155,12 @@ pub fn handle(request: Option<Request>) {
     match request {
         Request::Hello { protocol, display } => {
             if protocol != wire::PROTOCOL_VERSION {
+                // Every version answers Hello with Ready, so the UI can tell
+                // which protocol this host speaks and say what to do.
                 send(
-                    Event::Failed {
-                        pane: None,
-                        message: format!(
-                            "the UI speaks protocol {protocol}, this host {}",
-                            wire::PROTOCOL_VERSION
-                        ),
+                    Event::Ready {
+                        protocol: wire::PROTOCOL_VERSION,
+                        engine: engine_version(),
                     },
                     Vec::new(),
                 );
@@ -250,6 +276,8 @@ fn open(pane: PaneId, url: String, size: wire::Size, scale: f32, hidden: bool, f
                 closing: false,
                 frames: Frames::default(),
                 targets: Vec::new(),
+                stopped: false,
+                copy_failures: 0,
             },
         );
         true
@@ -463,7 +491,7 @@ pub fn painted(pane: PaneId, dirty: &[Rect], info: &AcceleratedPaintInfo) {
         let Some(mut state) = host.panes.remove(&pane) else {
             return;
         };
-        if !state.hidden && !state.closing {
+        if !state.hidden && !state.closing && !state.stopped {
             paint(
                 host,
                 pane,
@@ -497,18 +525,18 @@ fn paint(
         let opened = vk::Blitter::new(display.main_device);
         match &opened {
             Ok(blitter) => eprintln!("cagents-browser: copying frames on {}", blitter.name),
-            Err(message) => outgoing.push((
-                Event::Failed {
-                    pane: None,
-                    message: message.clone(),
-                },
-                Vec::new(),
-            )),
+            Err(message) => eprintln!("cagents-browser: can't copy frames: {message}"),
         }
         opened
     });
-    let Ok(blitter) = blitter.as_mut() else {
-        return;
+    let blitter = match blitter {
+        Ok(blitter) => blitter,
+        Err(message) => {
+            let reason =
+                format!("The browser can't copy its frames on this computer's GPU: {message}");
+            give_up(pane, state, reason, outgoing);
+            return;
+        }
     };
 
     if let Some(size) = state.frames.needs_pool(coded) {
@@ -527,13 +555,12 @@ fn paint(
                     for target in targets {
                         blitter.destroy_target(target);
                     }
-                    outgoing.push((
-                        Event::Failed {
-                            pane: Some(pane),
-                            message,
-                        },
-                        Vec::new(),
-                    ));
+                    give_up(
+                        pane,
+                        state,
+                        format!("The browser couldn't allocate frame buffers: {message}"),
+                        outgoing,
+                    );
                     return;
                 }
             }
@@ -559,13 +586,12 @@ fn paint(
                 .map(|_| target.fd.try_clone())
                 .collect();
             let Ok(fds) = fds else {
-                outgoing.push((
-                    Event::Failed {
-                        pane: Some(pane),
-                        message: "could not share a frame buffer".into(),
-                    },
-                    Vec::new(),
-                ));
+                give_up(
+                    pane,
+                    state,
+                    "The browser couldn't share its frame buffers with cagents.".into(),
+                    outgoing,
+                );
                 return;
             };
             outgoing.push((
@@ -591,25 +617,57 @@ fn paint(
         return;
     };
     match blitter.copy(source, &mut state.targets[copy.index], &copy.regions) {
-        Ok(()) => outgoing.push((
-            Event::Frame {
-                pane,
-                pool,
-                index: copy.index as u32,
-                content: coded,
-                damage: copy.damage,
-            },
-            Vec::new(),
-        )),
-        Err(message) => {
-            state.frames.abandon(copy.index, copy.damage);
+        Ok(()) => {
+            state.copy_failures = 0;
             outgoing.push((
-                Event::Failed {
-                    pane: Some(pane),
-                    message,
+                Event::Frame {
+                    pane,
+                    pool,
+                    index: copy.index as u32,
+                    content: coded,
+                    damage: copy.damage,
                 },
                 Vec::new(),
             ));
         }
+        Err(message) => {
+            state.frames.abandon(copy.index, copy.damage);
+            state.copy_failures = state.copy_failures.saturating_add(1);
+            // One failed copy may be a passing hiccup; a stalled GPU or
+            // copies that keep failing won't recover.
+            if blitter.stalled() || state.copy_failures >= MAX_COPY_FAILURES {
+                give_up(
+                    pane,
+                    state,
+                    format!("The browser stopped copying its frames: {message}"),
+                    outgoing,
+                );
+            } else {
+                outgoing.push((
+                    Event::Failed {
+                        pane: Some(pane),
+                        message,
+                    },
+                    Vec::new(),
+                ));
+            }
+        }
+    }
+}
+
+/// Frame copies that may fail in a row before the pane stops.
+const MAX_COPY_FAILURES: u8 = 3;
+
+/// Tells the UI, once, that the pane's frames can't be shown, and paints it
+/// no more.
+fn give_up(
+    pane: PaneId,
+    state: &mut Pane,
+    reason: String,
+    outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
+) {
+    if !std::mem::replace(&mut state.stopped, true) {
+        eprintln!("cagents-browser: {reason}");
+        outgoing.push((Event::Terminated { pane, reason }, Vec::new()));
     }
 }

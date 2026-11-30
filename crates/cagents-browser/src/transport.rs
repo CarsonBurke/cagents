@@ -190,6 +190,28 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_message_is_refused_and_the_channel_carries_on() {
+        let (host, ui) = Channel::pair().unwrap();
+        let address = Event::Address {
+            pane: PaneId(1),
+            url: "a".repeat(MAX_MESSAGE),
+        };
+        let error = host.send(&address, &[]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        // Bounded, the same event fits.
+        host.send(&address.clone().bounded(), &[]).unwrap();
+        host.send(&Event::Pong { serial: 1 }, &[]).unwrap();
+        assert!(matches!(
+            ui.recv::<Event>().unwrap().unwrap().message,
+            Event::Address { .. }
+        ));
+        assert_eq!(
+            ui.recv::<Event>().unwrap().unwrap().message,
+            Event::Pong { serial: 1 }
+        );
+    }
+
+    #[test]
     fn a_closed_peer_reads_as_the_end_and_an_empty_queue_would_block() {
         let (ui, host) = Channel::pair().unwrap();
         let error = host.try_recv::<Event>().unwrap_err();

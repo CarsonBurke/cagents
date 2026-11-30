@@ -6,10 +6,13 @@ Browser panes are moving from Servo to Chromium, embedded through CEF
 CEF instead. In development, `mise run dev:browser -- --cef` builds the CEF
 browser host as well and sets the variable.
 
-CEF works on Linux only so far. So far CEF panes render pages, resize,
-follow navigation and history, and report their address, title and loading
-state. They don't take input yet. Clipboard requests, file pickers and
-cookie import are refused or dropped, and a page's popup becomes a
+CEF works on Linux only so far. CEF panes render pages, resize, follow
+navigation and history, and report their address, title and loading state.
+
+**Clicking, scrolling and typing in a CEF pane don't work yet.** Navigate
+with the address bar and the back, forward and reload buttons; the app says
+so once, when the first CEF pane opens. Clipboard requests, file pickers
+and cookie import are refused or dropped, and a page's popup becomes a
 new-window request. A hibernated pane reopens at its last address but
 without its back and forward history.
 
@@ -42,7 +45,16 @@ Chromium's subprocesses.
 - Each cagents instance has its own CEF profile, `browser-cef` in its data
   directory, apart from Servo's.
 - When the host exits, every open CEF pane shows that the browser stopped,
-  and the next pane to open starts a new host. The host dies with the UI's
+  and why when the host can tell: it couldn't start, its CEF runtime is
+  missing, or it speaks another version's protocol. The next pane to open
+  starts a new host.
+- A pane whose frames can't be shown, because the desktop refuses the
+  buffers or the GPU can't copy them, stops with that reason rather than
+  staying blank.
+- One message carries at most 64 KB. Addresses are cut to 16 KB, titles to
+  2 KB, and a history list to 40 KB around its current entry, so a page
+  with a megabyte-long address can't break the connection; an address
+  typed longer than 16 KB isn't opened. The host dies with the UI's
   client thread, and the UI kills its process group if it doesn't exit
   within five seconds of being asked to stop.
 

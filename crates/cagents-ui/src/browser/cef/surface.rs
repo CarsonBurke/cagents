@@ -5,7 +5,7 @@
 //! The presenter has a queue of its own on the window's display, so the
 //! client thread reads and dispatches its events without the UI thread or
 //! any other engine. Buffers are imported asynchronously: a buffer the
-//! compositor refuses is reported, where a refused immediate import would
+//! compositor refuses ends its pane, where a refused immediate import would
 //! end the whole connection.
 
 use std::{
@@ -313,7 +313,6 @@ struct Slot {
     held: bool,
     /// Its pool is retired: destroy it once the compositor lets go.
     retired: bool,
-    refused: bool,
 }
 
 /// A frame whose buffer the compositor has not created yet.
@@ -353,7 +352,6 @@ impl PaneSurface {
                 buffer: None,
                 held: false,
                 retired: false,
-                refused: false,
             },
         );
     }
@@ -386,21 +384,6 @@ impl PaneSurface {
         }
     }
 
-    /// The compositor refused a buffer. Returns it to the host if a frame
-    /// was waiting on it.
-    pub(super) fn refused(&mut self, pool: u32, index: u32) -> Vec<(u32, u32)> {
-        if let Some(slot) = self.slots.get_mut(&(pool, index)) {
-            slot.refused = true;
-        }
-        match self.waiting.take() {
-            Some(waiting) if (waiting.pool, waiting.index) == (pool, index) => vec![(pool, index)],
-            other => {
-                self.waiting = other;
-                Vec::new()
-            }
-        }
-    }
-
     /// A frame is ready. Returns the buffers the host may paint into again:
     /// a frame that cannot be shown, or one waiting that this one replaces.
     pub(super) fn frame(
@@ -413,7 +396,7 @@ impl PaneSurface {
         let Some(slot) = self
             .slots
             .get(&(pool, index))
-            .filter(|slot| self.visible && !slot.retired && !slot.refused)
+            .filter(|slot| self.visible && !slot.retired)
         else {
             return vec![(pool, index)];
         };

@@ -378,6 +378,14 @@ impl Client {
                 let coalesced = self.cards[index].mailbox.drain_coalesced();
                 self.apply_coalesced(index, coalesced);
             }
+            Command::Navigate(url) if url.as_str().len() > wire::MAX_URL => {
+                self.cards[index]
+                    .events
+                    .semantic(BrowserEvent::Error(BrowserError::Host(format!(
+                        "the address is longer than the {} KB the browser opens",
+                        wire::MAX_URL / 1024
+                    ))));
+            }
             Command::Navigate(url) => {
                 let card = &mut self.cards[index];
                 if card.pane.is_none() {
@@ -531,7 +539,11 @@ impl Client {
                     if error.kind() != std::io::ErrorKind::UnexpectedEof {
                         tracing::warn!(%error, "the browser host's socket failed");
                     }
-                    self.host_gone(HOST_GONE.to_owned());
+                    let reason = self
+                        .host
+                        .as_mut()
+                        .map_or_else(|| HOST_GONE.to_owned(), host::Host::ended);
+                    self.host_gone(reason);
                     return;
                 }
             }
@@ -554,6 +566,9 @@ impl Client {
     fn host_event(&mut self, event: Event, fds: Vec<OwnedFd>) {
         let pane = match &event {
             Event::Ready { protocol, engine } => {
+                if let Some(host) = &mut self.host {
+                    host.ready = true;
+                }
                 if *protocol != wire::PROTOCOL_VERSION {
                     self.host_gone(
                         "The browser host is from a different version of cagents. Restart cagents to use it."
@@ -565,6 +580,14 @@ impl Client {
                 return;
             }
             Event::Pong { .. } => return,
+            Event::Failed {
+                pane: None,
+                message,
+            } if self.host.as_ref().is_some_and(|host| !host.ready) => {
+                // Its last word before exiting.
+                self.host_gone(format!("The browser couldn't start: {message}"));
+                return;
+            }
             Event::Failed {
                 pane: None,
                 message,
@@ -724,17 +747,16 @@ impl Client {
                     let Some(index) = self.card_for(key.pane) else {
                         continue;
                     };
-                    self.cards[index]
-                        .events
-                        .semantic(BrowserEvent::Error(BrowserError::Host(
-                            "the compositor could not show the browser's frame".into(),
-                        )));
-                    let released = self.cards[index]
-                        .surface
-                        .as_mut()
-                        .map(|surface| surface.refused(key.pool, key.index))
-                        .unwrap_or_default();
-                    (key, released)
+                    // The host's buffers all share a format the compositor
+                    // has just turned down, so later frames would be too.
+                    let card = &mut self.cards[index];
+                    let close = card.pane.take();
+                    card.surface = None;
+                    card.fault("The desktop can't show this browser's frames.".to_owned());
+                    if let (Some(pane), Some(host)) = (close, &mut self.host) {
+                        host.send(Request::Close { pane });
+                    }
+                    continue;
                 }
                 surface::Presentation::Released(key) => {
                     let released = self

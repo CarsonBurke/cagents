@@ -23,6 +23,18 @@ pub const SOCKET_ENV: &str = "CAGENTS_BROWSER_SOCKET";
 /// The largest message either side sends or accepts.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
+/// The longest address a message carries. A page can make its address
+/// megabytes long, with a `data:` URL or `history.pushState`; a longer one is
+/// cut short, so the address bar still shows how it starts.
+pub const MAX_URL: usize = 16 * 1024;
+
+/// The longest title, reason or message a message carries.
+pub const MAX_TEXT: usize = 2 * 1024;
+
+/// The most bytes of addresses an [`Event::History`] carries. The entries
+/// farthest from the current one are left out first.
+pub const MAX_HISTORY: usize = 40 * 1024;
+
 /// The most descriptors one message carries: one per DMA-BUF plane.
 pub const MAX_FDS: usize = 4;
 
@@ -201,7 +213,8 @@ pub enum Event {
         pane: PaneId,
         url: Option<String>,
     },
-    /// The pane's renderer process ended.
+    /// The pane can't go on: its page's process ended, or its frames can't
+    /// be shown. `reason` is for the person using the app.
     Terminated {
         pane: PaneId,
         reason: String,
@@ -220,7 +233,72 @@ pub enum Event {
     },
 }
 
+/// Cuts `text` to at most `max` bytes, on a character boundary, ending it
+/// with an ellipsis when it was longer.
+pub fn clip(text: &mut String, max: usize) {
+    if text.len() <= max {
+        return;
+    }
+    let mut end = max.saturating_sub('…'.len_utf8());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push('…');
+}
+
+/// Clips each entry to [`MAX_URL`] and leaves out the entries farthest from
+/// `current` until the rest fit [`MAX_HISTORY`], keeping `current` on the
+/// same entry.
+fn bound_history(entries: &mut Vec<String>, current: &mut usize) {
+    for entry in entries.iter_mut() {
+        clip(entry, MAX_URL);
+    }
+    *current = (*current).min(entries.len().saturating_sub(1));
+    let mut total: usize = entries.iter().map(String::len).sum();
+    while total > MAX_HISTORY && entries.len() > 1 {
+        let behind = *current;
+        let ahead = entries.len() - 1 - *current;
+        let left_out = if behind >= ahead {
+            *current -= 1;
+            entries.remove(0)
+        } else {
+            entries.pop().unwrap_or_default()
+        };
+        total -= left_out.len();
+    }
+}
+
+impl Request {
+    /// The request with its text cut to fit one message.
+    pub fn bounded(mut self) -> Self {
+        match &mut self {
+            Self::Open { url, .. } | Self::Navigate { url, .. } => clip(url, MAX_URL),
+            _ => {}
+        }
+        self
+    }
+}
+
 impl Event {
+    /// The event with its text cut to fit one message.
+    pub fn bounded(mut self) -> Self {
+        match &mut self {
+            Self::Ready { engine: text, .. }
+            | Self::Title {
+                title: Some(text), ..
+            }
+            | Self::Terminated { reason: text, .. }
+            | Self::Failed { message: text, .. } => clip(text, MAX_TEXT),
+            Self::Address { url, .. } | Self::Popup { url: Some(url), .. } => clip(url, MAX_URL),
+            Self::History {
+                entries, current, ..
+            } => bound_history(entries, current),
+            _ => {}
+        }
+        self
+    }
+
     /// The pane this event concerns, if any.
     pub fn pane(&self) -> Option<PaneId> {
         match self {
@@ -273,6 +351,85 @@ mod tests {
         let text = serde_json::to_string(&event).unwrap();
         assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
         assert_eq!(event.pane(), Some(PaneId(7)));
+    }
+
+    #[test]
+    fn long_text_is_cut_on_a_character_boundary() {
+        let mut text = "é".repeat(10);
+        clip(&mut text, 7);
+        assert_eq!(text, "éé…");
+        let mut short = "short".to_owned();
+        clip(&mut short, 5);
+        assert_eq!(short, "short");
+    }
+
+    #[test]
+    fn every_bounded_event_fits_one_message() {
+        let huge = format!("data:text/plain,{}", "a".repeat(2 * 1024 * 1024));
+        let events = [
+            Event::Address {
+                pane: PaneId(1),
+                url: huge.clone(),
+            },
+            Event::Title {
+                pane: PaneId(1),
+                title: Some("\"".repeat(1024 * 1024)),
+            },
+            Event::Popup {
+                pane: PaneId(1),
+                url: Some(huge.clone()),
+            },
+            Event::Failed {
+                pane: None,
+                message: huge.clone(),
+            },
+            Event::History {
+                pane: PaneId(1),
+                entries: vec![huge.clone(); 50],
+                current: 49,
+            },
+        ];
+        for event in events {
+            let bytes = serde_json::to_vec(&event.bounded()).unwrap();
+            assert!(bytes.len() <= MAX_MESSAGE, "{} bytes", bytes.len());
+        }
+        let request = Request::Navigate {
+            pane: PaneId(1),
+            url: huge,
+        }
+        .bounded();
+        assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_MESSAGE);
+    }
+
+    #[test]
+    fn bounded_history_keeps_the_current_entry_and_its_neighbours() {
+        let entries: Vec<String> = (0..50)
+            .map(|n| format!("https://example.test/{n}/{}", "p".repeat(4000)))
+            .collect();
+        let Event::History {
+            entries: kept,
+            current,
+            ..
+        } = (Event::History {
+            pane: PaneId(1),
+            entries: entries.clone(),
+            current: 40,
+        })
+        .bounded()
+        else {
+            unreachable!()
+        };
+        assert!(kept.iter().map(String::len).sum::<usize>() <= MAX_HISTORY);
+        assert_eq!(kept[current], entries[40]);
+        // What is kept is one run around the current entry, about as far
+        // back as forward.
+        let first = 40 - current;
+        assert_eq!(kept, entries[first..first + kept.len()]);
+        let ahead = kept.len() - 1 - current;
+        assert!(
+            current.abs_diff(ahead) <= 1,
+            "{current} behind, {ahead} ahead"
+        );
     }
 
     #[test]

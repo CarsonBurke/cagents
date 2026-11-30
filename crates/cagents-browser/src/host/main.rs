@@ -41,17 +41,29 @@ fn main() -> ExitCode {
     if subprocess {
         return u8::try_from(code.max(0)).unwrap_or(1).into();
     }
-    match run(&args, &mut app) {
+    let channel = match take_channel() {
+        Ok(channel) => Arc::new(channel),
+        Err(message) => {
+            eprintln!("cagents-browser: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match run(&args, &mut app, &channel) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("cagents-browser: {message}");
+            // Before Ready, the UI shows this as why the browser didn't start.
+            let failed = wire::Event::Failed {
+                pane: None,
+                message,
+            };
+            let _ = channel.send(&failed.bounded(), &[]);
             ExitCode::FAILURE
         }
     }
 }
 
-fn run(args: &Args, app: &mut App) -> Result<(), String> {
-    let channel = Arc::new(take_channel()?);
+fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String> {
     let runtime = runtime_directory();
     let profile = std::env::var_os("CAGENTS_BROWSER_PROFILE")
         .map(PathBuf::from)
@@ -82,7 +94,7 @@ fn run(args: &Args, app: &mut App) -> Result<(), String> {
     {
         return Err("CEF failed to initialize; see cef.log in the profile".into());
     }
-    host::start(channel.clone());
+    let writer = host::start(channel.clone());
     let requests = channel.clone();
     let reader = std::thread::Builder::new()
         .name("cagents-browser-requests".into())
@@ -91,6 +103,7 @@ fn run(args: &Args, app: &mut App) -> Result<(), String> {
     run_message_loop();
     host::stop();
     shutdown();
+    host::finish(writer);
     // The loop also ends on the host's own account, as when the UI speaks
     // another protocol; closing the socket ends the reader and tells the UI.
     let _ = channel.shutdown();

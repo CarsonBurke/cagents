@@ -28,6 +28,9 @@ pub(super) struct Host {
     child: Child,
     /// Requests the socket could not take yet, in order.
     outbox: VecDeque<Request>,
+    /// It answered the greeting. Before that, a host-wide failure is why it
+    /// couldn't start.
+    pub(super) ready: bool,
 }
 
 impl Host {
@@ -74,6 +77,7 @@ impl Host {
             channel: ours,
             child,
             outbox: VecDeque::new(),
+            ready: false,
         };
         host.send(Request::Hello {
             protocol: wire::PROTOCOL_VERSION,
@@ -88,7 +92,7 @@ impl Host {
 
     /// Queues a request; it goes as soon as the socket takes it.
     pub(super) fn send(&mut self, request: Request) {
-        self.outbox.push_back(request);
+        self.outbox.push_back(request.bounded());
     }
 
     /// Whether requests wait for room in the socket.
@@ -98,16 +102,7 @@ impl Host {
 
     /// Sends what the socket takes without waiting.
     pub(super) fn flush(&mut self) -> io::Result<()> {
-        while let Some(request) = self.outbox.front() {
-            match self.channel.try_send(request, &[]) {
-                Ok(()) => {
-                    self.outbox.pop_front();
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
+        drain(&self.channel, &mut self.outbox)
     }
 
     /// The next event if one is queued. `Ok(None)` means none is; an
@@ -119,6 +114,22 @@ impl Host {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Why the host, whose socket just closed, is gone, as the panes it
+    /// served say it. Its exit follows the socket's closing at once.
+    pub(super) fn ended(&mut self) -> String {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let status = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => break None,
+            }
+        };
+        describe_exit(status)
     }
 
     /// Asks the host to close its browsers and exit, and kills its process
@@ -163,4 +174,87 @@ fn profile() -> Result<PathBuf, String> {
             .map_err(|error| format!("could not protect {}: {error}", directory.display()))?;
     }
     Ok(directory)
+}
+
+/// Sends `outbox`'s requests in order until the socket is full.
+fn drain(channel: &Channel, outbox: &mut VecDeque<Request>) -> io::Result<()> {
+    while let Some(request) = outbox.front() {
+        match channel.try_send(request, &[]) {
+            Ok(()) => {
+                outbox.pop_front();
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            // One request that doesn't fit is lost, not the host.
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                tracing::warn!(%error, "dropped a request to the browser host");
+                outbox.pop_front();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// What a pane says about a host that exited with `status`.
+fn describe_exit(status: Option<std::process::ExitStatus>) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match status {
+        // The dynamic loader's status when a library is missing: the host
+        // never ran.
+        Some(status) if status.code() == Some(127) => {
+            "The browser couldn't start: its CEF runtime \
+            (libcef.so) is missing. Run scripts/cef-dist ensure, or reinstall cagents."
+                .to_owned()
+        }
+        Some(status) => match status.signal() {
+            Some(signal) => format!("{} (signal {signal})", super::HOST_GONE),
+            None => super::HOST_GONE.to_owned(),
+        },
+        None => super::HOST_GONE.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    use super::*;
+
+    #[test]
+    fn an_exit_says_why_the_host_is_gone() {
+        assert!(describe_exit(Some(ExitStatus::from_raw(127 << 8))).contains("libcef.so"));
+        assert_eq!(
+            describe_exit(Some(ExitStatus::from_raw(libc::SIGSEGV))),
+            format!("{} (signal {})", super::super::HOST_GONE, libc::SIGSEGV)
+        );
+        assert_eq!(describe_exit(None), super::super::HOST_GONE);
+        assert_eq!(
+            describe_exit(Some(ExitStatus::from_raw(1 << 8))),
+            super::super::HOST_GONE
+        );
+    }
+
+    #[test]
+    fn a_request_too_large_to_send_is_dropped_and_the_rest_go() {
+        let (ours, theirs) = Channel::pair().unwrap();
+        let mut outbox = VecDeque::from([
+            Request::Ping { serial: 1 },
+            // Queued past `send`, which would have clipped it.
+            Request::Navigate {
+                pane: wire::PaneId(1),
+                url: "a".repeat(wire::MAX_MESSAGE),
+            },
+            Request::Ping { serial: 2 },
+        ]);
+        drain(&ours, &mut outbox).unwrap();
+        assert!(outbox.is_empty());
+        let serials: Vec<_> = std::iter::from_fn(|| theirs.try_recv::<Request>().ok().flatten())
+            .map(|received| received.message)
+            .collect();
+        assert_eq!(
+            serials,
+            [Request::Ping { serial: 1 }, Request::Ping { serial: 2 }]
+        );
+    }
 }

@@ -468,6 +468,11 @@ impl Blitter {
 
     /// Copies `regions` of a CEF frame into `target` and waits for the copy,
     /// so CEF may reuse its buffer when the paint callback returns.
+    /// Whether a copy never finished, so no more can be made.
+    pub fn stalled(&self) -> bool {
+        self.stalled
+    }
+
     pub fn copy(
         &mut self,
         source: &Source<'_>,

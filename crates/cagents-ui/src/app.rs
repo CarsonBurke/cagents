@@ -12966,7 +12966,18 @@ impl Cagents {
             BrowserEvent::Unrenderable(document) => {
                 tasks.push(self.browser_document_found(id, document));
             }
-            BrowserEvent::Ready { .. } => {
+            BrowserEvent::Ready { backend } => {
+                // Once a run: CEF panes show pages before they take input.
+                static CEF_INPUT_EXPLAINED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if backend.selected == crate::browser::BrowserBackend::CefHost
+                    && !CEF_INPUT_EXPLAINED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    self.status = Some(TransientNotice::warning(
+                        "CEF browser panes don't take clicks, scrolling or typing yet; use the address bar to navigate"
+                            .to_owned(),
+                    ));
+                }
                 if self.finish_initial_hydration(id, Ok(())) {
                     let delay = Duration::from_millis(self.settings.hibernation_delay_ms);
                     tasks.push(self.request_lifecycle_sweep(delay));
