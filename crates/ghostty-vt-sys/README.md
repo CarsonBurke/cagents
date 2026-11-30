@@ -76,6 +76,10 @@ where to get them.
    prefix fails the run until its enum is added there.
 4. Bump Zig in `mise.toml` and the release builders if the release needs a
    newer one, then run `mise run check:host` and `mise run test:host`.
+5. Update the cagentsd section of `packaging/THIRD-PARTY-NOTICES` from the
+   release's `deps/libghostty-vt-third-party.json`: every entry whose `use` is
+   `linked` and whose code the built library contains (`nm` the archive in
+   the cache), and the Zig version.
 
 1.x releases only add to the ABI, so bindings generated from 1.0 remain valid
 against a later 1.x library linked through `GHOSTTY_VT_SYSTEM`.
