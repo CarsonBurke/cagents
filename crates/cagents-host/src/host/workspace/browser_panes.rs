@@ -72,8 +72,7 @@ pub(in crate::host) fn browser(
                     "People open pages from the app. `cagents browser open` opens a pane for the agent session it runs in",
                 ));
             };
-            let session =
-                session.ok_or_else(|| refused("Only a live agent session opens a browser pane"))?;
+            let session = session.ok_or_else(|| refused(refusals::SESSION_CLOSED))?;
             let url = match url {
                 Some(url) => url,
                 None => BLANK_PAGE.parse().expect("the blank page is a URL"),

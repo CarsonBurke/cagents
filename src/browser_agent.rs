@@ -11,8 +11,9 @@
 //!
 //! - A lineage controls the browser panes it opened, and those of the
 //!   terminals it started and the agents it delegated to directly, as it
-//!   controls those sessions. A delegated agent never controls its parent's
-//!   panes or its own delegates', and no lineage controls another's.
+//!   controls those sessions. Control does not pass down further, to the
+//!   panes of the sessions those started, nor up to a parent's panes, and
+//!   no lineage controls another's.
 //! - Opening or closing a pane takes the caller's Full permission ceiling, as
 //!   starting a terminal does: a browser reads `file:` URLs and reaches the
 //!   network from an unsandboxed process, which a limited agent's sandbox

@@ -53,8 +53,28 @@ fn live(lineage: &str) -> String {
                   OR (kind = 'terminal'
                       AND NOT EXISTS(SELECT 1 FROM session_lineages
                           WHERE session_lineages.session_id = panes.resource)
-                      AND (json_extract(descriptor, '$.predecessor') IN ({members})
-                          OR json_extract(descriptor, '$.recovery_origin') IN ({members}))))))"
+                      AND ({predecessor} IN ({members})
+                          OR {origin} IN ({members}))))))",
+        predecessor = descriptor_field("descriptor", "predecessor"),
+        origin = descriptor_field("descriptor", "recovery_origin"),
+    )
+}
+
+/// The `field` of the pane descriptor `descriptor`, an SQL expression, or
+/// NULL when the descriptor is damaged, which would otherwise abort the
+/// statement.
+fn descriptor_field(descriptor: &str, field: &str) -> String {
+    format!("(CASE WHEN json_valid({descriptor}) THEN json_extract({descriptor}, '$.{field}') END)")
+}
+
+/// Ends the panes of the lineage a terminal pane, whose descriptor is
+/// `descriptor`, was relaunched from, unless a session of it still lives.
+/// Before the relaunch starts, its own ID names no lineage.
+fn end_relaunched_from(descriptor: &str) -> String {
+    format!(
+        "{}{}",
+        end_unless_live(&descriptor_field(descriptor, "predecessor")),
+        end_unless_live(&descriptor_field(descriptor, "recovery_origin")),
     )
 }
 
@@ -71,12 +91,20 @@ fn end_unless_live(session: &str) -> String {
     )
 }
 
-/// Ends the panes of every lineage no live session is left in.
-fn end_every_unlive() -> String {
+/// Ends the panes of the lineage the terminal pane showing `session`, an SQL
+/// expression, was relaunched from, unless a session of it still lives: a
+/// relaunch that starts a lineage of its own leaves the one it came from.
+fn end_left_by(session: &str) -> String {
+    let field = |name| {
+        format!(
+            "(SELECT {} FROM panes WHERE kind = 'terminal' AND resource = {session})",
+            descriptor_field("descriptor", name)
+        )
+    };
     format!(
-        "UPDATE browser_owners SET control = 'ended'
-         WHERE control <> 'ended' AND NOT {};",
-        live("browser_owners.lineage")
+        "{}{}",
+        end_unless_live(&field("predecessor")),
+        end_unless_live(&field("recovery_origin"))
     )
 }
 
@@ -122,14 +150,15 @@ pub(super) fn schema() -> String {
          CREATE TRIGGER browser_owners_end_deleted_agent
          AFTER DELETE ON agents WHEN OLD.session_id IS NOT NULL BEGIN {old_agent} END;
          CREATE TRIGGER browser_owners_end_removed_pane
-         AFTER DELETE ON panes WHEN OLD.kind IN ('chat', 'terminal') BEGIN {old_pane} END;
+         AFTER DELETE ON panes WHEN OLD.kind IN ('chat', 'terminal')
+         BEGIN {old_pane}{old_relaunch} END;
          CREATE TRIGGER browser_owners_end_rebound_pane
          AFTER UPDATE OF kind, resource ON panes
          WHEN OLD.kind IN ('chat', 'terminal')
              AND (NEW.kind IS NOT OLD.kind OR NEW.resource IS NOT OLD.resource)
-         BEGIN {old_pane} END;
+         BEGIN {old_pane}{old_relaunch} END;
          CREATE TRIGGER browser_owners_end_left_lineage
-         AFTER INSERT ON session_lineages BEGIN {any} END;
+         AFTER INSERT ON session_lineages BEGIN {joined} END;
          CREATE TRIGGER browser_owners_forget_rebound_browser
          AFTER UPDATE OF kind, resource ON panes
          WHEN OLD.kind = 'browser'
@@ -138,7 +167,8 @@ pub(super) fn schema() -> String {
         closed = end_unless_live("NEW.session_id"),
         old_agent = end_unless_live("OLD.session_id"),
         old_pane = end_unless_live("OLD.resource"),
-        any = end_every_unlive(),
+        old_relaunch = end_relaunched_from("OLD.descriptor"),
+        joined = end_left_by("NEW.session_id"),
         now = NOW_MS,
         kept = CLOSE_KEPT_MS,
     )
@@ -187,7 +217,8 @@ pub(in crate::host) enum Closer {
     /// An agent, with `cagents browser close`.
     Agent,
     /// The person, from a window, by closing its channel or project, or
-    /// with `cagents browser close`.
+    /// with `cagents browser close`. A pane that stopped showing its browser
+    /// by any other path, which windows cannot send, counts as theirs too.
     Person,
 }
 
@@ -1192,6 +1223,46 @@ mod tests {
         assert_eq!(control(&registry, browser), BrowserControl::Agent);
         // It starts a lineage of its own, as a rival would.
         join(&registry, second, Lineage(second));
+        assert_eq!(control(&registry, browser), BrowserControl::Ended);
+    }
+
+    /// Closing a relaunched pane before the relaunch starts leaves its
+    /// lineage with no session, as closing the session's pane would.
+    #[test]
+    fn closing_a_relaunch_before_it_starts_ends_the_lineage() {
+        let (_directory, mut registry) = registry();
+        let scope = channel(&mut registry);
+        let session = TerminalId::new();
+        let lineage = Lineage(session);
+        let shown = terminal_pane(session);
+        change(
+            &mut registry,
+            &scope,
+            Change::Insert {
+                pane: shown.clone(),
+                before: None,
+            },
+        );
+        let (browser, ..) = open(&mut registry, &scope, lineage).unwrap();
+        let mut next = terminal_pane(TerminalId::new());
+        let CardKind::Terminal(terminal) = &mut next.kind else {
+            unreachable!()
+        };
+        terminal.recovery_origin = Some(session);
+        terminal.predecessor = Some(session);
+        registry
+            .db
+            .execute(
+                "UPDATE panes SET resource = ?2, descriptor = ?3 WHERE id = ?1",
+                [
+                    shown.id.to_string(),
+                    terminal.id.to_string(),
+                    serde_json::to_string(&next.kind).unwrap(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(control(&registry, browser), BrowserControl::Agent);
+        change(&mut registry, &scope, Change::Remove { id: shown.id });
         assert_eq!(control(&registry, browser), BrowserControl::Ended);
     }
 

@@ -707,15 +707,16 @@ pub enum ChannelCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum BrowserCommand {
-    /// Open a browser pane directly right of this session's pane, without
-    /// focusing it. Needs full permissions.
+    /// Open a browser pane right of this session's pane and the browser
+    /// panes it already opened there, without focusing it. Needs full
+    /// permissions.
     Open {
         /// An http or https address, or a host such as `localhost:3000`
         /// (defaults to a blank page).
         url: Option<String>,
     },
-    /// List the browser panes this session and the agents it started opened,
-    /// and who controls each.
+    /// List the browser panes this session controls: its own, and those of
+    /// the terminals and agents it started. Says who controls each.
     #[command(visible_alias = "ls")]
     List,
     /// Close a browser pane this session controls. Needs full permissions.

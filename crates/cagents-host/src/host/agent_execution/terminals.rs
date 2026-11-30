@@ -458,8 +458,8 @@ pub(in crate::host) fn agent_session(
 
 /// Whether `lineage` controls the browser panes of `owner`, as it would
 /// control a terminal of that lineage: its own, those of the terminals it
-/// started and those of the agents it delegated to directly. A delegated
-/// agent's lineage controls neither its parent's nor its own delegates'.
+/// started and those of the agents it delegated to directly. It does not
+/// control those of the sessions they started in turn, nor its parent's.
 pub(in crate::host) fn controls_lineage(
     registry: &super::super::model::Registry,
     lineage: Lineage,
@@ -508,7 +508,12 @@ pub(in crate::host) fn authorize_move(
                                 browser.id
                             )));
                         }
-                        crate::browser_agent::BrowserControl::Ended => false,
+                        crate::browser_agent::BrowserControl::Ended => {
+                            return Err(denied(format!(
+                                "Browser pane {} is the person's now that the session that opened it closed",
+                                browser.id
+                            )));
+                        }
                     }
                 }
                 _ => false,
