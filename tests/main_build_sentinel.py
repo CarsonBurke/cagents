@@ -341,15 +341,13 @@ if Path('warning-' + lane).exists():
 
     def test_lanes_add_opt_in_test_code_once_a_commit_has_it(self):
         self.tick()
-        qualification = self.origin / "crates/cagents-host/tests/codex_continuity_qualification.rs"
-        qualification.parent.mkdir(parents=True)
-        qualification.write_text("")
+        (self.origin / "crates/cagents-host/Cargo.toml").write_text('[package]\nname = "cagents-host"\n\n[features]\nqualification = []\n')
         (self.origin / "crates/cagents-ui/Cargo.toml").write_text(
             '[package]\nname = "cagents-ui"\n\n[features]\nmeasurements = []\n')
         later = self.commit("opt-in test code")
         self.now += 120
         self.tick()
-        added = {"host": ["--test", "codex_continuity_qualification"],
+        added = {"host": ["--features", "cagents-host/qualification"],
                  "app": ["--features", "cagents-ui/measurements"]}
         self.assertLessEqual(set(added), {entry[1] for entry in self.recorded() if entry[0] == later})
         for sha in (self.first, later):

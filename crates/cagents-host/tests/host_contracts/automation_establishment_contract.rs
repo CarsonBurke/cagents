@@ -13,8 +13,8 @@
 //!
 //! ```sh
 //! cargo test --locked --no-default-features -p cagents-host \
-//!     --test automation_establishment_contract -- --ignored --exact \
-//!     failed_first_reuse_start_releases_and_new_firings_establish_then_reuse_one_provider \
+//!     --test host_contracts -- --ignored --exact \
+//!     automation_establishment_contract::failed_first_reuse_start_releases_and_new_firings_establish_then_reuse_one_provider \
 //!     --nocapture --test-threads=1
 //! ```
 use crate::precheck_receipt_guardian as guardian;

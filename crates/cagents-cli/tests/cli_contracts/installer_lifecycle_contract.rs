@@ -453,7 +453,7 @@ fn coordinated_release_mode(
     let coordinator_bin = home.path().join("coordinator-bin");
     fs::create_dir(&coordinator_bin).unwrap();
     let real_cli = coordinator_bin.join("cagents");
-    fs::copy(env!("CARGO_BIN_EXE_cagents"), &real_cli).unwrap();
+    crate::copy_executable(env!("CARGO_BIN_EXE_cagents"), &real_cli);
     install_source_inspector_fixture(&coordinator_bin.join("cagentsd"));
     let data = home.path().join("data with spaces");
     let prefix = data.join("cagents-install");
@@ -1041,7 +1041,7 @@ os.execv(target, [target, *sys.argv[1:]])
         let directory = home.path().join("bootstrap");
         fs::create_dir(&directory).unwrap();
         let shell = directory.join("sh");
-        fs::copy("/bin/bash", &shell).unwrap();
+        crate::copy_executable("/bin/bash", &shell);
         executable(
             &bootstrap_hook,
             r#"printf 'poisoned\n' > "$FIXTURE_BOOTSTRAP_POISON"

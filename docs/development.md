@@ -2379,9 +2379,9 @@ A target stays separate only when the process is part of what it tests:
 `crates/cagents-cli/tests/version_stamp_contract.rs` stamps the process's
 version from a constructor before `main`. The opt-in
 `codex_continuity_qualification`, which needs a real Codex executable, is
-declared with `test = false`, so `--tests` and `--all-targets` leave it out and
-only `--test codex_continuity_qualification` builds it ([qualifying a Codex
-version](daemon.md#native-provider-continuity)).
+built only with the host's `qualification` feature ([qualifying a Codex
+version](daemon.md#native-provider-continuity)); `check:host` enables it so
+the target keeps compiling.
 
 The 40,000-path mutation regression lives in `repository_scale_contract`, so a
 library-suite run does not also create and mutate that filesystem fixture.

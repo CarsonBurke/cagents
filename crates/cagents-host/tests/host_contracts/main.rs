@@ -4,6 +4,7 @@
 //! explicit `--test` selects.
 
 #[macro_use]
+#[allow(unused_macros, reason = "every caller is Linux-only")]
 #[path = "../../../../tests/support/test_name.rs"]
 mod test_name;
 

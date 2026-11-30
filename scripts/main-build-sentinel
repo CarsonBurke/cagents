@@ -59,11 +59,11 @@ APPLICATION_LANES = {"app", "browser"}
 LANE_TARGETS = {"daemon": ["--lib", "--bins"], "transcript": ["--lib"]}
 # Opt-in test code that `--all-targets` leaves out of every ordinary build,
 # which a lane also checks so that it keeps compiling: the Codex continuity
-# qualification, a `test = false` target, and the UI's timing workloads,
-# behind a feature. Each applies once a commit has it.
+# qualification and the UI's timing workloads, each behind its package's
+# feature. Each applies once a commit's manifest has the feature.
 OPT_INS = {
-    "host": [("crates/cagents-host/tests/codex_continuity_qualification.rs", None,
-              ["--test", "codex_continuity_qualification"])],
+    "host": [("crates/cagents-host/Cargo.toml", "qualification",
+              ["--features", "cagents-host/qualification"])],
     "app": [("crates/cagents-ui/Cargo.toml", "measurements", ["--features", "cagents-ui/measurements"])],
 }
 # Use the same cross-compilation tasks as development. On the sentinel's
@@ -283,14 +283,11 @@ def present(arguments, packages):
 
 def opt_ins(lane, checkout):
     """The arguments that add a lane's opt-in test code which `checkout` has:
-    a file it contains or, with a feature named, a feature its manifest declares."""
+    each whose feature its manifest declares."""
     arguments = []
-    for path, feature, added in OPT_INS.get(lane, ()):
+    for manifest, feature, added in OPT_INS.get(lane, ()):
         try:
-            if feature is None:
-                present = (checkout / path).is_file()
-            else:
-                present = feature in tomllib.loads((checkout / path).read_text()).get("features", {})
+            present = feature in tomllib.loads((checkout / manifest).read_text()).get("features", {})
         except (OSError, tomllib.TOMLDecodeError):
             present = False
         if present:

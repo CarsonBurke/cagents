@@ -18,6 +18,8 @@ workspace = true
 default = ["full"]
 # Product identity, as the shared library's `full` feature.
 full = ["cagents/full", "cagents-chat-host/full"]
+# Builds the opt-in Codex continuity qualification (docs/daemon.md).
+qualification = []
 development = ["cagents/development", "cagents-chat-host/development"]
 
 [lib]
@@ -29,11 +31,11 @@ test = false
 bench = false
 
 # Qualifies a real Codex executable for durable continuity; three of its four
-# cases need one, so `--tests` and `--all-targets` leave it out. Select it with
-# `--test codex_continuity_qualification` (docs/daemon.md).
+# cases need one, so ordinary builds leave it out. The `qualification` feature
+# builds it (docs/daemon.md).
 [[test]]
 name = "codex_continuity_qualification"
-test = false
+required-features = ["qualification"]
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["host"] }

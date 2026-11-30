@@ -294,13 +294,13 @@ class Behavior(unittest.TestCase):
         ])
 
     def test_the_host_check_also_lints_the_opt_in_codex_qualification(self):
-        # `test = false` keeps it out of --all-targets; only the default
-        # selection adds it, so a narrowed check stays narrow.
+        # Only the default selection adds its feature, so a narrowed check
+        # stays narrow.
         host = ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents", "--package",
                 "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host"]
         result = self.mise_run("check:host")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.calls(), [[*host, "--all-targets", "--test", "codex_continuity_qualification"]])
+        self.assertEqual(self.calls(), [[*host, "--all-targets", "--features", "cagents-host/qualification"]])
         self.log.unlink()
         result = self.mise_run("check:host", "--", "--bin", "cagentsd")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -400,9 +400,9 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("check").returncode, 0)
         isolation, *builds = self.calls()
         self.assertEqual(isolation, ["check-lane-isolation"])
-        lanes = sorted(tuple(features(call)) for call in builds)
-        # The UI check adds its opt-in measurements feature.
-        self.assertEqual(lanes, [(), ("host",), ("measurements", "ui")])
+        lanes = sorted(tuple(sorted(features(call))) for call in builds)
+        # The host and UI checks add their opt-in test code's features.
+        self.assertEqual(lanes, [(), ("host", "qualification"), ("measurements", "ui")])
         self.assertTrue(all("--all-targets" in call for call in builds))
         self.log.unlink()
         # A leaked graph stops it before any build.

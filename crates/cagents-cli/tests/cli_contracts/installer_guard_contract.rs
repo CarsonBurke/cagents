@@ -665,7 +665,7 @@ impl OwnedProcess {
         Ok(())
     }
     fn window(executable: &Path, runtime: &Path, ready: &Path) -> Self {
-        fs::copy(std::env::current_exe().unwrap(), executable).unwrap();
+        crate::copy_executable(std::env::current_exe().unwrap(), executable);
         let child = Command::new(executable)
             .args([
                 "--exact",
@@ -762,7 +762,7 @@ fn external_installer_saves_closes_and_reopens_windows_even_on_failure() {
         let fixture_bin = root.path().join("bin");
         fs::create_dir(&fixture_bin).unwrap();
         let cli = fixture_bin.join("cagents");
-        fs::copy(env!("CARGO_BIN_EXE_cagents"), &cli).unwrap();
+        crate::copy_executable(env!("CARGO_BIN_EXE_cagents"), &cli);
         if status != "inspector-missing" {
             install_source_inspector_fixture(&fixture_bin.join("cagentsd"));
         }
@@ -1215,7 +1215,7 @@ fn staged_candidate_startup_authenticates_the_inherited_coordinator_fence() {
         }
     }
     let candidate = prefix.join("versions/new/bin/cagents");
-    fs::copy(env!("CARGO_BIN_EXE_cagents"), &candidate).unwrap();
+    crate::copy_executable(env!("CARGO_BIN_EXE_cagents"), &candidate);
     fs::write(
         prefix.join(".cagents-install-root"),
         "cagents install root\n",
@@ -1320,7 +1320,7 @@ fn staged_candidate_startup_authenticates_the_inherited_coordinator_fence() {
     fs::create_dir_all(&daemon_dir).unwrap();
     fs::set_permissions(&daemon_dir, fs::Permissions::from_mode(0o700)).unwrap();
     let candidate_daemon = prefix.join("versions/new/bin/cagentsd");
-    fs::copy("/bin/sleep", &candidate_daemon).unwrap();
+    crate::copy_executable("/bin/sleep", &candidate_daemon);
     let daemon_lock_path = daemon_dir.join("cagentsd.lock");
     let daemon_lock = file(&daemon_lock_path);
     assert_eq!(
@@ -1341,7 +1341,7 @@ fn staged_candidate_startup_authenticates_the_inherited_coordinator_fence() {
     let daemon = OwnedProcess(command.spawn().unwrap());
     fs::write(&daemon_lock_path, format!(r#"{{"pid":{}}}"#, daemon.0.id())).unwrap();
     let native = prefix.join("versions/new/bin/cagents-ui");
-    fs::copy(std::env::current_exe().unwrap(), &native).unwrap();
+    crate::copy_executable(std::env::current_exe().unwrap(), &native);
     let reopened = Command::new(&native)
         .args([
             "--exact",
@@ -1464,9 +1464,9 @@ fn public_staged_launcher_routes_scoped_agent_calls_only_to_the_verified_source(
     let public = home.join(".local/bin/cagents");
     fs::create_dir_all(public.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(prefix.join("current/bin/cagents"), &public).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_cagents"), new.join("cagents")).unwrap();
-    fs::copy(std::env::current_exe().unwrap(), old.join("cagentsd")).unwrap();
-    fs::copy("/bin/false", new.join("cagentsd")).unwrap();
+    crate::copy_executable(env!("CARGO_BIN_EXE_cagents"), new.join("cagents"));
+    crate::copy_executable(std::env::current_exe().unwrap(), old.join("cagentsd"));
+    crate::copy_executable("/bin/false", new.join("cagentsd"));
     let old_cli = old.join("cagents");
     fs::write(
         &old_cli,
@@ -1563,9 +1563,9 @@ fn staged_cli_routes_new_windows_and_control_to_kernel_verified_matched_owner() 
         "cagents install root\n",
     )
     .unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_cagents"), new.join("cagents")).unwrap();
+    crate::copy_executable(env!("CARGO_BIN_EXE_cagents"), new.join("cagents"));
     for bin in [&old, &new] {
-        fs::copy("/bin/sleep", bin.join("cagentsd")).unwrap();
+        crate::copy_executable("/bin/sleep", bin.join("cagentsd"));
         fs::write(bin.join("cagents-ui"), "complete matched fixture").unwrap();
     }
     fs::write(old.join("cagents"), "#!/bin/sh\nprintf '%s\\n' \"$*\"\n").unwrap();
@@ -1628,7 +1628,7 @@ fn staged_cli_routes_new_windows_and_control_to_kernel_verified_matched_owner() 
     }
     // Exercise the real native launch resolver from a matched candidate path.
     // An older updater reopens that exact UI path without retiring our marker.
-    fs::copy(std::env::current_exe().unwrap(), new.join("cagents-ui")).unwrap();
+    crate::copy_executable(std::env::current_exe().unwrap(), new.join("cagents-ui"));
     let native_route = |expected: &str| {
         let output = Command::new(new.join("cagents-ui"))
             .args([
@@ -1990,7 +1990,7 @@ fn staged_cli_handoff_starts_its_matched_daemon_after_the_old_owner_exits() {
     .unwrap();
     std::os::unix::fs::symlink("versions/new", prefix.join("current")).unwrap();
     let new = prefix.join("versions/new/bin");
-    fs::copy(env!("CARGO_BIN_EXE_cagents"), new.join("cagents")).unwrap();
+    crate::copy_executable(env!("CARGO_BIN_EXE_cagents"), new.join("cagents"));
     let marker = prefix.join("versions/new/.deferred-owner.json");
     fs::write(&marker, r#"{"version":1,"owner_version":"old"}"#).unwrap();
     fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
@@ -2481,7 +2481,7 @@ fn selection_withdraws_and_restores_a_staged_build_without_touching_live_owners(
         &old.join("cagents"),
         "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_OLD_CLI\"\nprintf '%s\\n' \"$*\"\n",
     );
-    fs::copy("/bin/sleep", old.join("cagentsd")).unwrap();
+    crate::copy_executable("/bin/sleep", old.join("cagentsd"));
     executable(&old.join("cagents-dictate"), "#!/bin/sh\nexit 90\n");
     // This version was once staged itself. Its marker must stay obsolete.
     let obsolete = prefix
@@ -2530,7 +2530,7 @@ fn selection_withdraws_and_restores_a_staged_build_without_touching_live_owners(
 
     let real_cli = root.join("coordinator/cagents");
     fs::create_dir(real_cli.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_cagents"), &real_cli).unwrap();
+    crate::copy_executable(env!("CARGO_BIN_EXE_cagents"), &real_cli);
     let (archive, checksums) = coordinator_release(&root.join("dist"), staged);
     let census_log = root.join("census-log");
     let install = |args: &[&str], race: Option<&str>| {
@@ -2648,7 +2648,7 @@ fn selection_withdraws_and_restores_a_staged_build_without_touching_live_owners(
     let recorded_json: serde_json::Value = serde_json::from_slice(&recorded).unwrap();
     assert_eq!(recorded_json["owner_version"], running);
     // Give the staged tree a real native resolver, as an actual release has.
-    fs::copy(std::env::current_exe().unwrap(), &staged_ui).unwrap();
+    crate::copy_executable(std::env::current_exe().unwrap(), &staged_ui);
     assert_eq!(offer(None)["offered"], staged_ui.to_str().unwrap());
     launch_route("old");
     owners_untouched(&mut daemon, &mut window);
