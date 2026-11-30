@@ -985,11 +985,11 @@ Third-party software in cagentsd
 ================================
 
 cagentsd, the daemon that hosts terminals, statically links libghostty-vt
-1.0.2, built from Ghostty's release with the projects below compiled in. Where
-a project offers a choice of licenses, cagents uses it under the one named on
-its line. Their licenses follow.
+1.0.2, built from Ghostty's release. The projects below are compiled into it.
+Where a project offers a choice of licenses, cagents uses it under the one
+named on its line. The full license texts come after the list.
 
-Ghostty (libghostty-vt)         MIT           https://ghostty.org
+Ghostty 1.0.2 (libghostty-vt)   MIT           https://ghostty.org
   Copyright (c) 2024 Mitchell Hashimoto, Ghostty contributors
 simdutf 9.0.0                   MIT           https://github.com/simdutf/simdutf
   (offered under Apache-2.0 OR MIT)
@@ -999,9 +999,9 @@ Highway 1.2.0                   BSD-3-Clause  https://github.com/google/highway
   Copyright (c) The Highway Project Authors
 uucode 0.2.0                    MIT           https://github.com/jacobsandlund/uucode
   Copyright (c) 2026 Jacob Sandlund
-  Its UTF-8 decoder follows Bjoern Hoehrmann's, under the MIT license, and
-  its tables derive from the Unicode Character Database, under Unicode's
-  license; both texts follow.
+  Its UTF-8 decoder is based on Bjoern Hoehrmann's, under the MIT license,
+  and its tables derive from the Unicode Character Database 18.0.0, under
+  Unicode's license; both texts are below.
 Zig standard library and        MIT           https://ziglang.org
 compiler-rt 0.17.1
   Copyright (c) Zig contributors
@@ -1142,14 +1142,14 @@ THE SOFTWARE.
 
 
 ------------------------------------------------------------------------------
-Unicode License v3, for the Unicode data in uucode
+Unicode License v3, for the Unicode 18.0.0 data in uucode
 ------------------------------------------------------------------------------
 
 UNICODE LICENSE V3
 
 COPYRIGHT AND PERMISSION NOTICE
 
-Copyright © 1991-2023 Unicode, Inc.
+Copyright © 1991-2026 Unicode, Inc.
 
 NOTICE TO USER: Carefully read the following legal agreement. BY
 DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
