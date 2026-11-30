@@ -395,6 +395,32 @@ enum Asks {
     },
 }
 
+/// What became of a request's questions.
+enum Outcome<'a> {
+    /// The reader answered with this form content.
+    Answered(&'a Value),
+    /// Nobody answered, for this reason.
+    Unanswered(&'a str),
+}
+
+impl Asks {
+    /// What the transcript keeps of a form once its card is gone: each
+    /// question it asked, with its answer or why it has none. An approval's
+    /// call says for itself how it ended, so it has none.
+    fn record(&self, outcome: Outcome) -> Option<String> {
+        let Asks::Form { form, fields } = self else {
+            return None;
+        };
+        Some(match (outcome, form) {
+            (Outcome::Answered(content), Some(form)) if !fields.is_empty() => {
+                form.summary(content, fields)
+            }
+            (Outcome::Answered(_), _) => elicitation::unanswered(fields, "Answered"),
+            (Outcome::Unanswered(why), _) => elicitation::unanswered(fields, why),
+        })
+    }
+}
+
 impl Permission {
     /// The answer to a request the reader can no longer answer, as each
     /// kind of request is answered when its turn stops or ends.
@@ -1262,6 +1288,11 @@ impl Acp {
             for (id, permission) in &unanswered {
                 step.writes
                     .push(rpc::result(&permission.rpc, permission.cancelled()));
+                self.unanswered(
+                    permission,
+                    "The turn ended before it was answered",
+                    &mut step.events,
+                );
                 step.events.push(Event::RequestResolved { id: id.clone() });
             }
             self.released(unanswered.into_values(), &mut step.events);
@@ -1675,6 +1706,13 @@ impl Acp {
                         },
                     ];
                     let shown = fields.clone();
+                    // Antigravity introduces its questions only by counting
+                    // them, under a title that already says it asks.
+                    let description = if elicitation::counts_questions(message) {
+                        String::new()
+                    } else {
+                        message.to_owned()
+                    };
                     (
                         Asks::Form {
                             form: Some(form),
@@ -1682,7 +1720,7 @@ impl Acp {
                         },
                         shown,
                         actions,
-                        message.to_owned(),
+                        description,
                     )
                 }
                 // A form that cannot be shown faithfully is still the
@@ -1740,6 +1778,22 @@ impl Acp {
         );
     }
 
+    /// Keeps `record`, what became of a form's questions, as the output of
+    /// the call that asked them, so the transcript still says so once the
+    /// card is gone.
+    fn record(&mut self, permission: &Permission, record: String, events: &mut Vec<Event>) {
+        if let Some((id, content)) = self.calls.answered(&permission.call, record) {
+            events.push(Event::Item(tool_item(id, content)));
+        }
+    }
+
+    /// Records a form that went unanswered, saying `why`.
+    fn unanswered(&mut self, permission: &Permission, why: &str, events: &mut Vec<Event>) {
+        if let Some(record) = permission.asks.record(Outcome::Unanswered(why)) {
+            self.record(permission, record, events);
+        }
+    }
+
     /// Notes that the call `id`, the parent's or a subagent's, will not run:
     /// the reader refused it, or its request was cancelled. A subagent it
     /// would have started ends as `status`.
@@ -1779,6 +1833,13 @@ impl Acp {
             return;
         };
         let withdrawn = self.permissions.remove(&id);
+        if let Some(permission) = &withdrawn {
+            self.unanswered(
+                permission,
+                "Withdrawn before it was answered",
+                &mut step.events,
+            );
+        }
         step.writes
             .push(rpc::error(rpc, rpc::REQUEST_CANCELLED, "Request cancelled"));
         step.events.push(Event::RequestResolved { id });
@@ -2426,6 +2487,11 @@ impl Adapter for Acp {
                     for (id, permission) in &cancelled {
                         step.writes
                             .push(rpc::result(&permission.rpc, permission.cancelled()));
+                        self.unanswered(
+                            permission,
+                            "Stopped before it was answered",
+                            &mut step.events,
+                        );
                         step.events.push(Event::RequestResolved { id: id.clone() });
                     }
                     self.released(cancelled.into_values(), &mut step.events);
@@ -2457,18 +2523,17 @@ impl Adapter for Acp {
                         };
                         (json!({"outcome": outcome}), None)
                     }
-                    Asks::Form { form, fields } => match (action.as_str(), form) {
+                    Asks::Form { form, .. } => match (action.as_str(), form) {
                         ("accept", Some(form)) => {
                             let content = form.content(&answers)?;
-                            let summary = form.summary(&content, fields);
-                            (
-                                json!({"action": "accept", "content": content}),
-                                Some(summary),
-                            )
+                            let record = permission.asks.record(Outcome::Answered(&content));
+                            (json!({"action": "accept", "content": content}), record)
                         }
                         ("decline" | "cancel", _) => (
                             json!({"action": action}),
-                            Some("Skipped without answering".to_owned()),
+                            permission
+                                .asks
+                                .record(Outcome::Unanswered("Skipped without answering")),
                         ),
                         _ => return Err(format!("{label} did not offer that choice.")),
                     },
@@ -2482,10 +2547,8 @@ impl Adapter for Acp {
                 }
                 // The question goes with its card; its call keeps what was
                 // asked and answered.
-                if let Some(record) = record
-                    && let Some((id, content)) = self.calls.answered(&permission.call, record)
-                {
-                    step.events.push(Event::Item(tool_item(id, content)));
+                if let Some(record) = record {
+                    self.record(&permission, record, &mut step.events);
                 }
                 step.writes.push(rpc::result(&permission.rpc, result));
                 step.events.push(Event::RequestResolved { id: request_id });

@@ -21,6 +21,8 @@ const MAX_DIFFS: usize = 64;
 #[derive(Debug, Clone, Default)]
 struct Call {
     title: String,
+    /// The tool's own name, which Antigravity sends beside its title.
+    name: String,
     kind: String,
     status: Option<ToolStatus>,
     /// Text the call produced, from its `content` blocks.
@@ -67,6 +69,9 @@ impl Calls {
         let call = self.calls.entry(id.to_owned()).or_default();
         if let Some(title) = update["title"].as_str() {
             call.title = title.to_owned();
+        }
+        if let Some(name) = update["name"].as_str() {
+            call.name = name.to_owned();
         }
         if let Some(kind) = update["kind"].as_str() {
             call.kind = kind.to_owned();
@@ -274,8 +279,14 @@ impl Call {
                 }
             }
             None => ItemContent::Tool {
-                name: if self.title.is_empty() {
-                    "Tool".to_owned()
+                name: if self.title.is_empty() || self.placeholder_title() {
+                    // A tool named only "Run ask_question" is known by its
+                    // name, which says what it does without the verb.
+                    if self.name.is_empty() {
+                        "Tool".to_owned()
+                    } else {
+                        self.name.clone()
+                    }
                 } else {
                     self.title.clone()
                 },
@@ -288,6 +299,18 @@ impl Call {
                 status,
             },
         }
+    }
+}
+
+impl Call {
+    /// Whether the title says no more than that the tool runs, as
+    /// Antigravity's "Run ask_question" does.
+    fn placeholder_title(&self) -> bool {
+        !self.name.is_empty()
+            && self
+                .title
+                .strip_prefix("Run ")
+                .is_some_and(|named| named == self.name)
     }
 }
 

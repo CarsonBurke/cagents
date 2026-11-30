@@ -123,6 +123,22 @@ struct Offer {
     value: String,
 }
 
+/// Whether `message` only counts the questions, as Antigravity's "The agent
+/// has a question." and "The agent has 2 questions." do: each field carries
+/// its own question, so the count tells the reader nothing.
+pub(super) fn counts_questions(message: &str) -> bool {
+    let Some(count) = message
+        .strip_prefix("The agent has ")
+        .and_then(|rest| rest.strip_suffix('.'))
+    else {
+        return false;
+    };
+    count == "a question"
+        || count.strip_suffix(" questions").is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
 /// Reads `schema` as a form, and the fields the reader is shown for it.
 pub(super) fn form(schema: &Value) -> Result<(Form, Vec<Field>), String> {
     let object = schema.as_object().ok_or("the form is not an object")?;
@@ -515,22 +531,46 @@ impl Form {
             {
                 answered.push(typed.to_owned());
             }
-            let question = if shown.description.is_empty() {
-                &shown.label
-            } else {
-                &shown.description
-            };
-            lines.push(format!(
-                "{question}\n{}",
+            lines.push((
+                shown,
                 if answered.is_empty() {
-                    "No answer".to_owned()
+                    "Not answered".to_owned()
                 } else {
-                    answered.join(", ")
-                }
+                    format!("Answered: {}", answered.join(", "))
+                },
             ));
         }
-        lines.join("\n\n")
+        record(lines)
     }
+}
+
+/// What the reader was asked in `field`: its question, or its label when
+/// that is all it has.
+fn question(field: &Field) -> &str {
+    if field.description.is_empty() {
+        &field.label
+    } else {
+        &field.description
+    }
+}
+
+/// The record of a form the transcript keeps once its card is gone: each
+/// question, then on its own line what became of it.
+fn record<'a>(outcomes: impl IntoIterator<Item = (&'a Field, String)>) -> String {
+    outcomes
+        .into_iter()
+        .map(|(field, outcome)| format!("{}\n{outcome}", question(field)))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The record of `fields` none of which was answered, saying `why`. A form
+/// with nothing shown to answer is only `why`.
+pub(super) fn unanswered(fields: &[Field], why: &str) -> String {
+    if fields.is_empty() {
+        return why.to_owned();
+    }
+    record(fields.iter().map(|field| (field, why.to_owned())))
 }
 
 /// The values of the choices among `values`, each once, in the order the
@@ -719,6 +759,21 @@ mod tests {
     }
 
     #[test]
+    fn only_antigravity_s_count_of_its_questions_goes_unsaid() {
+        for message in ["The agent has a question.", "The agent has 2 questions."] {
+            assert!(counts_questions(message), "{message}");
+        }
+        for message in [
+            "The agent has questions.",
+            "The agent has 2 questions about the deploy.",
+            "Choose where the build goes.",
+            "",
+        ] {
+            assert!(!counts_questions(message), "{message}");
+        }
+    }
+
+    #[test]
     fn antigravity_questions_are_choices_with_their_own_typed_answer() {
         let (_, fields) = form(&antigravity()).unwrap();
         assert_eq!(fields.len(), 2, "a write-in is not a question of its own");
@@ -759,7 +814,7 @@ mod tests {
         assert_eq!(content, json!({"q1": "1", "q2": ["1", "2"]}));
         assert_eq!(
             form.summary(&content, &fields),
-            "Which color should the logo use?\n(Recommended) green\n\nWhich platforms to target?\nlinux, mac"
+            "Which color should the logo use?\nAnswered: (Recommended) green\n\nWhich platforms to target?\nAnswered: linux, mac"
         );
         // A typed answer in place of a choice, as recorded with 1.5.20.
         let content = form
@@ -785,7 +840,7 @@ mod tests {
         assert_eq!(content, json!({}));
         assert_eq!(
             form.summary(&content, &fields),
-            "Which color should the logo use?\nNo answer\n\nWhich platforms to target?\nNo answer"
+            "Which color should the logo use?\nNot answered\n\nWhich platforms to target?\nNot answered"
         );
     }
 
