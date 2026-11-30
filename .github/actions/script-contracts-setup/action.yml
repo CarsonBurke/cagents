@@ -20,6 +20,16 @@ runs:
         fi
         git rev-parse 'HEAD^{tree}'
 
+    # Downloading the toolchain's components takes most of this setup in every
+    # job; a main run saves them for every later job to restore.
+    - name: Restore the pinned toolchain
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.rustup/toolchains/1.93.0-x86_64-unknown-linux-gnu
+          ~/.rustup/update-hashes/1.93.0-x86_64-unknown-linux-gnu
+        key: rustup-1.93.0-x86_64-unknown-linux-gnu-minimal-rustfmt-${{ runner.os }}
+
     - name: Install the pinned formatter
       shell: bash
       run: |

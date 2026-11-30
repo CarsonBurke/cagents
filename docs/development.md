@@ -2146,9 +2146,12 @@ request's merge result, which is also where GitHub reads the workflow from, so
 the suite list and the files it tests always come from the same tree. A
 structure job refuses missing, symlinked or unlisted suites and shell syntax
 errors in seconds, then the suites run as parallel jobs beside formatting and
-the protocol contract; a long suite is split
-into shards that partition its tests. The `Script contracts` check passes only
-when every job passed.
+the protocol contract. The plan packs the suites into jobs of about two and a
+half minutes by how long each took on a hosted runner, recorded in
+`scripts/script-contracts-durations.json`, and splits a suite longer than
+`SHARD_SECONDS` into shards that partition its tests, so a full run takes about
+as long as its slowest job. The `Script contracts` check passes only when every
+job passed.
 
 A pull request whose change is only Rust sources (`.rs` files under `src/`,
 `crates/`, `tests/`, `examples/` or `vendor/`) or Markdown, outside
@@ -2170,13 +2173,17 @@ contracts` passes on the remaining jobs.
 Run the same steps locally:
 
 ```sh
-mise run test:scripts                       # verify, then every job unsharded
-mise run test:scripts tooling
-mise run test:scripts "native evidence" 2/3
+mise run test:scripts                       # verify, then every group of suites
+mise run test:scripts tooling               # one group
+mise run test:scripts --units '[["native evidence", "2/6"]]' # what one CI job ran
 mise run ci                                 # with formatting and the protocol checks
 python3 -I -B scripts/script-contracts plan # the CI matrix
 python3 -I -B scripts/script-contracts plan --base origin/main # for this branch's commits
 ```
+
+The groups in `scripts/script-contracts` are for running related suites
+together locally; CI ignores them. Each CI job's log names its units in the
+`UNITS` of its run step.
 
 Locally, each suite prints one line, starting with its name as it begins, such
 as `doctor ... ok (10 tests, 1.1s)`. A suite that fails, or is interrupted,
@@ -2186,10 +2193,17 @@ whole output. `mise run test:scripts --verbose tooling` (or
 instead: every test by name, and the SHA-256 of each file the suite tests.
 GitHub Actions runs verbose by default.
 
-A new `tests/` file that imports `unittest` must be added to a job, or to
+A new `tests/` file that imports `unittest` must be added to a group, or to
 `UNSCHEDULED` when CI deliberately does not run it; `verify` refuses it
-otherwise. Keep each job to a few minutes on a hosted runner, and raise a
-job's shard count rather than its timeout.
+otherwise. A suite without a recorded duration plans as a short one. When
+suites are added or their running time changes much, record the durations of
+a full run, such as a `main` push's, and commit the file:
+
+```sh
+gh run view RUN_ID --log -R CarsonBurke/cagents | python3 -I -B scripts/script-contracts durations
+```
+
+`verify` refuses a recorded duration whose suite no longer exists.
 
 The selected IPC source contract can be checked without compiling Rust:
 
