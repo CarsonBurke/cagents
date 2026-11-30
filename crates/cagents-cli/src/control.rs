@@ -204,11 +204,36 @@ fn control_daemon_client() -> Result<ControlClient, AppError> {
     connect_ready_daemon_client()
 }
 
+/// A daemon that answered but would not connect. One speaking another
+/// protocol is told apart, since a command it lacks fails the same way and
+/// the fix is to make the pair match, not to retry.
+fn daemon_connection_error(error: ControlError) -> AppError {
+    let ControlError::UnsupportedVersion { actual } = error else {
+        return AppError::new("daemon_connection", error);
+    };
+    let message = if actual < PROTOCOL_VERSION {
+        format!(
+            "The running cagents daemon is older than this cagents command (protocol {actual}; it needs {PROTOCOL_VERSION}). Restart cagents so the daemon updates, then run the command again"
+        )
+    } else {
+        format!(
+            "The running cagents daemon is newer than this cagents command (protocol {actual}; it speaks {PROTOCOL_VERSION}). Run the cagents that came with the daemon, or update this one"
+        )
+    };
+    AppError {
+        kind: "daemon_incompatible",
+        message,
+        details: Some(json!({ "protocol": actual, "expected": PROTOCOL_VERSION })),
+    }
+}
+
 fn connect_existing_daemon_client() -> Result<ControlClient, AppError> {
     let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
-    existing_daemon_client(&socket, ControlClient::connect(&socket), |error| {
-        AppError::new("daemon_connection", error)
-    })
+    existing_daemon_client(
+        &socket,
+        ControlClient::connect(&socket),
+        daemon_connection_error,
+    )
 }
 
 /// [`terminal::connect_ready_daemon`], failing as a CLI command reports a
@@ -2492,7 +2517,7 @@ impl ProjectChannelContext {
         connect: impl FnOnce(&Path) -> Result<ControlClient, ControlError>,
     ) -> Result<ControlClient, AppError> {
         let scoped_mutation = self.authority.token().is_some() && mutation;
-        let connection_error = |error| AppError::new("daemon_connection", error);
+        let connection_error = daemon_connection_error;
         let mut client = if scoped_mutation {
             connect(&existing()?).map_err(connection_error)?
         } else if self.no_start {

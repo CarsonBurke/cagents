@@ -199,4 +199,35 @@ mod tests {
         );
         assert!(lines[1].ends_with("(taken over by the person from scout)"));
     }
+
+    /// A daemon from before browser panes refuses the connection by its
+    /// protocol, which the command reports as a daemon to update.
+    #[test]
+    fn an_older_daemon_is_reported_as_one_to_update() {
+        let context = ProjectChannelContext {
+            authority: Authority::session("browser-scope".into()),
+            no_start: false,
+        };
+        let error = context
+            .connect_with(
+                true,
+                || Ok("/nonexistent/cagents.sock".into()),
+                || panic!("a scoped caller starts no daemon"),
+                |_| {
+                    Err(ControlError::UnsupportedVersion {
+                        actual: PROTOCOL_VERSION - 1,
+                    })
+                },
+            )
+            .expect_err("an older daemon refuses the connection");
+        assert_eq!(error.kind, "daemon_incompatible");
+        assert!(
+            error
+                .message
+                .starts_with("The running cagents daemon is older than this cagents command")
+                && error.message.contains("Restart cagents"),
+            "{}",
+            error.message
+        );
+    }
 }
