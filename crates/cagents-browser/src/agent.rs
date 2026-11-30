@@ -73,22 +73,32 @@ pub fn navigation_allowed(url: &str, main_frame: bool, current: Option<&str>) ->
         "about" => rest == "blank" || (!main_frame && rest == "srcdoc"),
         "blob" => match web_origin(rest) {
             Some(_) if !main_frame => true,
-            Some(origin) => current.and_then(web_origin) == Some(origin),
+            Some(origin) => current.and_then(page_origin) == Some(origin),
             None => false,
         },
         _ => false,
     }
 }
 
+/// The web origin of the page at `url`: that of a `blob:` page is the
+/// origin that made it.
+fn page_origin(url: &str) -> Option<String> {
+    match url.split_once(':') {
+        Some((scheme, inner)) if scheme.eq_ignore_ascii_case("blob") => web_origin(inner),
+        _ => web_origin(url),
+    }
+}
+
 /// The origin of http(s) URL `url`, as `scheme://host:port` in lower case
 /// without its credentials; `None` for any other URL, or one with no host.
+/// A backslash ends the host as a slash does, as browsers read web URLs.
 fn web_origin(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return None;
     }
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let authority = &rest[..rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len())];
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
@@ -234,6 +244,28 @@ mod tests {
         ] {
             assert!(!navigation_allowed(blob, true, other), "{other:?}");
         }
+        // A blob open already counts as its origin's page.
+        assert!(navigation_allowed(
+            blob,
+            true,
+            Some("blob:https://example.com/5c1d")
+        ));
+        assert!(!navigation_allowed(
+            blob,
+            true,
+            Some("blob:https://example.org/5c1d")
+        ));
+        // A backslash ends the host, so nothing after it passes as one.
+        assert!(!navigation_allowed(
+            "blob:https://evil.example\\@example.com/0b8f3a52",
+            true,
+            Some("https://example.com/")
+        ));
+        assert!(!navigation_allowed(
+            blob,
+            true,
+            Some("https://evil.example\\@example.com/")
+        ));
     }
 
     #[test]
