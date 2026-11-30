@@ -1189,6 +1189,7 @@ impl Cagents {
     pub(super) fn install_workspace_model_snapshot(&mut self, mut model: WorkspaceModel) -> bool {
         let snapshot_sequence = model.sequence;
         if model.identity != self.workspace_model.identity {
+            self.browser_agents.forget_registry();
             self.shared_views.snapshot_sequence = 0;
             self.shared_views.metadata_revisions.clear();
             self.shared_views.view_sequences.clear();
@@ -1341,6 +1342,7 @@ impl Cagents {
         // caller's original read sequence is the complete baseline's floor.
         self.shared_views.snapshot_sequence =
             self.shared_views.snapshot_sequence.max(snapshot_sequence);
+        self.browser_agents.known_through(snapshot_sequence);
         self.shared_views
             .metadata_revisions
             .retain(|_, sequence| *sequence > self.shared_views.snapshot_sequence);
@@ -1470,6 +1472,23 @@ impl Cagents {
         &mut self,
         update: ModelUpdate,
     ) -> (Task<Message>, Projection) {
+        let (task, projection) = self.apply_workspace_model_update_rows(update);
+        // Agent panes the update listed, or panes waiting for it to say
+        // whose they are.
+        let (settled, settled_projection) = self.settle_browser_agents();
+        // An update that settled nothing keeps its own task as it is.
+        let task = if settled.units() == 0 {
+            task
+        } else {
+            Task::batch([task, settled])
+        };
+        (task, projection.widen(settled_projection))
+    }
+
+    fn apply_workspace_model_update_rows(
+        &mut self,
+        update: ModelUpdate,
+    ) -> (Task<Message>, Projection) {
         // Another client's move of a pane out of the channel this window
         // shows, read before the move empties it here. Both reads are of the
         // window's channels, which in a run hold only the edges reconciled so
@@ -1570,6 +1589,11 @@ impl Cagents {
         };
         if foreign {
             return (Task::none(), Projection::Unchanged);
+        }
+        if let ModelUpdate::Changed { sequence, .. } = &update {
+            // The observer delivers every edge in order, each with the agent
+            // panes when it changes them.
+            self.browser_agents.known_through(*sequence);
         }
         let update = match update {
             ModelUpdate::Committed {

@@ -531,7 +531,12 @@ pub struct BrowserHandle {
 }
 
 #[cfg(all(test, feature = "browser-protocol-fixture"))]
-type RecordedSpawns = std::rc::Rc<std::cell::RefCell<Vec<(BrowserRestoreState, bool)>>>;
+type RecordedSpawns = std::rc::Rc<std::cell::RefCell<Vec<RecordedSpawn>>>;
+
+/// What one spawn asked for: the page, the agent profile, and whether it
+/// was visible.
+#[cfg(all(test, feature = "browser-protocol-fixture"))]
+pub(crate) type RecordedSpawn = (BrowserRestoreState, Option<super::Profile>, bool);
 
 #[cfg(all(test, feature = "browser-protocol-fixture"))]
 thread_local! {
@@ -544,7 +549,7 @@ pub(crate) struct SpawnFixture(RecordedSpawns);
 
 #[cfg(all(test, feature = "browser-protocol-fixture"))]
 impl SpawnFixture {
-    pub(crate) fn spawns(&self) -> Vec<(BrowserRestoreState, bool)> {
+    pub(crate) fn spawns(&self) -> Vec<RecordedSpawn> {
         self.0.borrow().clone()
     }
 }
@@ -591,8 +596,13 @@ impl BrowserHandle {
     /// Registers a browser card on the shared Servo engine thread, or the
     /// CEF client thread when CEF is selected, starting that thread if it is
     /// not already running.
+    ///
+    /// `profile` names the agent profile the page runs in, apart from the
+    /// person's; only an engine that [separates
+    /// profiles](super::separates_profiles) opens one.
     pub fn spawn(
         restore: BrowserRestoreState,
+        profile: Option<super::Profile>,
         visible: bool,
         fallback: Option<Arc<dyn WaylandSubsurfaceFactory>>,
     ) -> Result<Self, BrowserError> {
@@ -609,7 +619,7 @@ impl BrowserHandle {
         }
         #[cfg(all(test, feature = "browser-protocol-fixture"))]
         if let Some(spawns) = SPAWN_FIXTURE.with(|active| active.borrow().clone()) {
-            spawns.borrow_mut().push((restore, visible));
+            spawns.borrow_mut().push((restore, profile, visible));
             return Ok(Self::fixture());
         }
         let mailbox = CommandMailbox::new();
@@ -624,7 +634,9 @@ impl BrowserHandle {
             teardown,
         };
         if super::cef::selected() {
-            super::cef::register(registration)?;
+            super::cef::register(registration, profile)?;
+        } else if profile.is_some() {
+            return Err(BrowserError::Host(super::AGENT_ENGINE_NEEDED.into()));
         } else {
             runtime::register(registration)?;
         }

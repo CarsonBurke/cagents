@@ -24,7 +24,10 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-use cagents_browser::protocol::{self as wire, Event, PaneId, Request};
+use cagents_browser::{
+    agent::Profile,
+    protocol::{self as wire, Event, PaneId, Request},
+};
 use cosmic::iced::mouse::Interaction;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use url::Url;
@@ -51,7 +54,7 @@ pub(crate) fn selected() -> bool {
 const HOST_GONE: &str = "The browser host stopped unexpectedly";
 
 struct ClientThread {
-    registrations: Sender<Registration>,
+    registrations: Sender<(Registration, Option<Profile>)>,
     wake: Arc<Wake>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -72,8 +75,12 @@ fn lock_registry() -> std::sync::MutexGuard<'static, Registry> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Hands a pane to the client thread, starting it with the first pane.
-pub(crate) fn register(registration: Registration) -> Result<(), BrowserError> {
+/// Hands a pane to the client thread, starting it with the first pane. An
+/// agent's pane names its `profile`, which keeps it apart from the person's.
+pub(crate) fn register(
+    registration: Registration,
+    profile: Option<Profile>,
+) -> Result<(), BrowserError> {
     let mut slot = lock_registry();
     if slot.shutting_down {
         return Err(BrowserError::ThreadStopped);
@@ -98,7 +105,7 @@ pub(crate) fn register(registration: Registration) -> Result<(), BrowserError> {
     }
     let live = slot.live.as_ref().ok_or(BrowserError::ThreadStopped)?;
     live.registrations
-        .send(registration)
+        .send((registration, profile))
         .map_err(|_| BrowserError::ThreadStopped)?;
     live.wake.wake();
     Ok(())
@@ -167,6 +174,8 @@ struct Card {
     visible: bool,
     focused: bool,
     placement: SurfacePlacement,
+    /// The agent profile its browsers run in; `None` for the person's.
+    profile: Option<Profile>,
     /// The pane the host has a browser for, if any. Each browser the card
     /// opens gets a new one, so events for one it closed are ignored.
     pane: Option<PaneId>,
@@ -203,7 +212,7 @@ impl Card {
 }
 
 struct Client {
-    registrations: Option<Receiver<Registration>>,
+    registrations: Option<Receiver<(Registration, Option<Profile>)>>,
     wake: Arc<Wake>,
     cards: Vec<Card>,
     host: Option<host::Host>,
@@ -212,7 +221,7 @@ struct Client {
 }
 
 impl Client {
-    fn run(registrations: Receiver<Registration>, wake: Arc<Wake>) {
+    fn run(registrations: Receiver<(Registration, Option<Profile>)>, wake: Arc<Wake>) {
         crate::runtime_state::enter_browser_engine_thread();
         let mut client = Client {
             registrations: Some(registrations),
@@ -247,7 +256,7 @@ impl Client {
                 return;
             };
             match registrations.try_recv() {
-                Ok(registration) => self.register(registration),
+                Ok((registration, profile)) => self.register(registration, profile),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
                     // The process is ending: every pane closes.
@@ -261,7 +270,7 @@ impl Client {
         }
     }
 
-    fn register(&mut self, registration: Registration) {
+    fn register(&mut self, registration: Registration, profile: Option<Profile>) {
         let Registration {
             mailbox,
             events,
@@ -284,6 +293,7 @@ impl Client {
             focused: false,
             placement: SurfacePlacement::unclipped(restore.viewport, restore.scale_factor),
             restore,
+            profile,
             pane: None,
             requests: HashMap::new(),
             surface: None,
@@ -333,6 +343,7 @@ impl Client {
                 scale: card.restore.scale_factor,
                 hidden: !card.visible,
                 focused: card.focused,
+                profile: card.profile.clone(),
             },
             fds,
         );

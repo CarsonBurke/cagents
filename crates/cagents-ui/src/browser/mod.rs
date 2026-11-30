@@ -40,3 +40,31 @@ pub use types::{
     PhysicalViewport, SurfacePlacement, TouchState, WheelUnit,
 };
 pub use widget::BrowserWidget;
+
+/// The profile an agent's pane runs in, apart from the person's.
+pub use cagents_browser::agent::Profile;
+
+/// Why an agent's pane doesn't load under an engine without profiles.
+pub const AGENT_ENGINE_NEEDED: &str = "Agent pages need the Chromium engine";
+
+/// Whether this process's engine runs each agent's pages in a profile of its
+/// own. Servo has one profile for every page, so it opens no agent's pane.
+pub fn separates_profiles() -> bool {
+    #[cfg(test)]
+    if let Some(separates) = SEPARATE_PROFILES.with(std::cell::Cell::get) {
+        return separates;
+    }
+    cef::selected()
+}
+
+#[cfg(test)]
+thread_local! {
+    static SEPARATE_PROFILES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Answers [`separates_profiles`] on this thread as CEF (`true`) or Servo
+/// (`false`) would, or as the selected engine does again (`None`).
+#[cfg(test)]
+pub(crate) fn assume_profiles_separate(separates: Option<bool>) {
+    SEPARATE_PROFILES.with(|cell| cell.set(separates));
+}

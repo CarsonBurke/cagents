@@ -130,6 +130,7 @@ pub struct BrowserWidget<'a, Message> {
     obscured: bool,
     virtual_offset: f32,
     on_focus: Option<Message>,
+    on_direct_input: Option<Message>,
     on_shortcut: Option<Box<dyn Fn(keyboard::Event) -> Option<Message> + 'a>>,
     on_error: Option<Arc<ErrorMapper<Message>>>,
     _message: PhantomData<fn() -> Message>,
@@ -158,6 +159,7 @@ impl<'a, Message> BrowserWidget<'a, Message> {
             shortcuts_focused: false,
             obscured: false,
             on_focus: None,
+            on_direct_input: None,
             on_shortcut: None,
             on_error: None,
             _message: PhantomData,
@@ -236,6 +238,23 @@ impl<'a, Message> BrowserWidget<'a, Message> {
     pub fn on_focus(mut self, message: Message) -> Self {
         self.on_focus = Some(message);
         self
+    }
+
+    /// Published when the person presses in the page, touches it, or types
+    /// or commits text into it, before the input reaches the page. Moving
+    /// the pointer over the page or scrolling it doesn't count.
+    pub fn on_direct_input(mut self, message: Option<Message>) -> Self {
+        self.on_direct_input = message;
+        self
+    }
+
+    fn publish_direct_input(&self, shell: &mut Shell<'_, Message>)
+    where
+        Message: Clone,
+    {
+        if let Some(message) = self.on_direct_input.clone() {
+            shell.publish(message);
+        }
     }
 
     pub fn on_error(
@@ -319,6 +338,27 @@ impl<'a, Message> BrowserWidget<'a, Message> {
             preedit: state.preedit.as_ref().map(Preedit::as_ref),
         });
     }
+}
+
+fn is_modifier(key: keyboard::key::Named) -> bool {
+    use keyboard::key::Named;
+    matches!(
+        key,
+        Named::Shift
+            | Named::Control
+            | Named::Alt
+            | Named::AltGraph
+            | Named::Super
+            | Named::Meta
+            | Named::Hyper
+            | Named::CapsLock
+            | Named::Fn
+            | Named::FnLock
+            | Named::NumLock
+            | Named::ScrollLock
+            | Named::Symbol
+            | Named::SymbolLock
+    )
 }
 
 impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Message> {
@@ -435,6 +475,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                         state.focus_requested = true;
                         shell.publish(message);
                     }
+                    self.publish_direct_input(shell);
                     state.pointer_capture.insert(*button);
                     state.last_cursor =
                         Some(Point::new(bounds.x + position.x, bounds.y + position.y));
@@ -492,6 +533,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             Event::Touch(event) => {
                 let (touch_state, id, position) = match event {
                     touch::Event::FingerPressed { id, position } if bounds.contains(*position) => {
+                        self.publish_direct_input(shell);
                         state.touch_capture.insert(id.0);
                         (TouchState::Down, id.0, *position)
                     }
@@ -550,6 +592,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 if !self.model_focused {
                     return;
                 }
+                // A modifier alone may only begin a chord or a zoom.
+                if !repeat && !matches!(key, keyboard::Key::Named(named) if is_modifier(*named)) {
+                    self.publish_direct_input(shell);
+                }
                 self.send(
                     iced_key(
                         ButtonState::Pressed,
@@ -606,6 +652,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                         );
                     }
                     input_method::Event::Commit(text) => {
+                        self.publish_direct_input(shell);
                         state.preedit = None;
                         self.send(BrowserInput::Ime(ImeInput::Commit(text.clone())), shell);
                     }

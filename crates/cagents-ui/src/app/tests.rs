@@ -11864,6 +11864,13 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_crash_notices: HashMap::new(),
         shared_views: shared_views::State::default(),
         workspace_model: Default::default(),
+        // A fixture's model is complete as it stands: its browser panes are
+        // the person's unless it lists them as an agent's.
+        browser_agents: {
+            let mut agents = browser_agents::State::default();
+            agents.known_through(0);
+            agents
+        },
         workspace_model_opens: HashSet::new(),
         workspace_model_rx: async_channel::unbounded().1,
         // Unbounded and unread: a fixture publishes into a queue nobody
