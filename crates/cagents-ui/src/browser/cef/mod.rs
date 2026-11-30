@@ -9,11 +9,13 @@
 //! panes' mailboxes signal, so a busy or hung host cannot stall the UI or
 //! its compositor traffic.
 //!
-//! This first phase renders pages and follows navigation. Input, the
-//! clipboard, popups as panes and hibernation's restored history come in
-//! later phases; until then those commands are dropped.
+//! Panes render pages, follow navigation and take the pointer, the wheel,
+//! the keyboard and input methods. The clipboard, file pickers, touch,
+//! popups as panes and hibernation's restored history come in later phases
+//! of #5557; until then those commands are dropped.
 
 mod host;
+mod input;
 mod surface;
 
 use std::{
@@ -22,12 +24,14 @@ use std::{
 };
 
 use cagents_browser::protocol::{self as wire, Event, PaneId, Request};
+use cosmic::iced::mouse::Interaction;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use url::Url;
 
 use super::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
-    BrowserRestoreState, DelegateRequest, PhysicalViewport, SurfacePlacement,
+    BrowserRestoreState, DelegateRequest, DelegateRequestId, InputMethodState, PhysicalViewport,
+    SurfacePlacement,
     fallback::WaylandSubsurfaceFactory,
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
     lifecycle::LifecycleMachine,
@@ -314,14 +318,19 @@ impl Client {
         let pane = PaneId(self.panes);
         let card = &mut self.cards[index];
         let host = self.host.as_mut().ok_or("no browser host")?;
-        host.send(Request::Open {
-            pane,
-            url: card.restore.url.to_string(),
-            size: size(card.restore.viewport),
-            scale: card.restore.scale_factor,
-            hidden: !card.visible,
-            focused: card.focused,
-        });
+        // A saved address too long for a message still opens.
+        let (url, fds) = address(&card.restore.url)?;
+        host.send_with(
+            Request::Open {
+                pane,
+                url,
+                size: size(card.restore.viewport),
+                scale: card.restore.scale_factor,
+                hidden: !card.visible,
+                focused: card.focused,
+            },
+            fds,
+        );
         card.pane = Some(pane);
         card.surface = Some(surface);
         let _ = card.lifecycle.resources_created(card.visible);
@@ -337,10 +346,15 @@ impl Client {
     /// Closes card `index`'s browser. The host's confirmation is not awaited.
     fn close_browser(&mut self, index: usize) {
         let card = &mut self.cards[index];
-        if let Some(pane) = card.pane.take()
-            && let Some(host) = &mut self.host
-        {
-            host.send(Request::Close { pane });
+        if let Some(pane) = card.pane.take() {
+            if let Some(host) = &mut self.host {
+                host.send(Request::Close { pane });
+            }
+            // A closed browser has no text field for an input method, and
+            // its pointer shape goes with it.
+            card.events.semantic(BrowserEvent::InputMethod(None));
+            card.events
+                .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
         }
         card.surface = None;
     }
@@ -378,12 +392,12 @@ impl Client {
                 let coalesced = self.cards[index].mailbox.drain_coalesced();
                 self.apply_coalesced(index, coalesced);
             }
-            Command::Navigate(url) if url.as_str().len() > wire::MAX_URL => {
+            Command::Navigate(url) if url.as_str().len() > wire::MAX_ATTACHED_URL => {
                 self.cards[index]
                     .events
                     .semantic(BrowserEvent::Error(BrowserError::Host(format!(
-                        "the address is longer than the {} KB the browser opens",
-                        wire::MAX_URL / 1024
+                        "the address is longer than the {} MB the browser opens",
+                        wire::MAX_ATTACHED_URL / (1024 * 1024)
                     ))));
             }
             Command::Navigate(url) => {
@@ -401,10 +415,17 @@ impl Client {
                     card.publish_history();
                 }
                 card.restore.url = url.clone();
-                self.send(index, |pane| Request::Navigate {
-                    pane,
-                    url: url.to_string(),
-                });
+                match address(&url) {
+                    Ok((url, fds)) => {
+                        if let (Some(pane), Some(host)) = (card.pane, &mut self.host) {
+                            host.send_with(Request::Navigate { pane, url }, fds);
+                        }
+                    }
+                    Err(error) => {
+                        card.events
+                            .semantic(BrowserEvent::Error(BrowserError::Host(error)));
+                    }
+                }
             }
             Command::Back => self.send(index, |pane| Request::Back { pane }),
             Command::Forward => self.send(index, |pane| Request::Forward { pane }),
@@ -417,12 +438,29 @@ impl Client {
                     "Importing cookies into a CEF browser pane is not supported yet.".into(),
                 ));
             }
-            // Input, the clipboard and file pickers reach CEF panes in a
-            // later phase of #5557.
-            Command::Input(_)
-            | Command::Keys(_)
-            | Command::ClipboardText { .. }
-            | Command::FilePickerResult { .. } => {}
+            Command::Input(event) => self.input(index, event),
+            Command::Keys(keys) => {
+                for key in keys {
+                    self.input(index, key);
+                }
+            }
+            // The clipboard and file pickers reach CEF panes in a later
+            // phase of #5557.
+            Command::ClipboardText { .. } | Command::FilePickerResult { .. } => {}
+        }
+    }
+
+    /// Sends one input event to the pane's browser. A hidden pane takes
+    /// none, as Servo's don't.
+    fn input(&mut self, index: usize, event: super::BrowserInput) {
+        let card = &self.cards[index];
+        if !card.visible {
+            return;
+        }
+        if let (Some(pane), Some(host)) = (card.pane, &mut self.host)
+            && let Some(request) = input::request(pane, event)
+        {
+            host.send(request);
         }
     }
 
@@ -491,6 +529,13 @@ impl Client {
         if let Some(focused) = commands.focused {
             self.cards[index].focused = focused;
             self.send(index, |pane| Request::SetFocus { pane, focused });
+        }
+        // Motion and scrolling come after the geometry they are measured in.
+        for event in [commands.pointer_motion, commands.wheel]
+            .into_iter()
+            .flatten()
+        {
+            self.input(index, event);
         }
     }
 
@@ -702,6 +747,30 @@ impl Client {
                     card.publish_history();
                 }
             }
+            Event::Cursor { cursor, .. } => {
+                card.events
+                    .semantic(BrowserEvent::CursorChanged(input::interaction(cursor)));
+            }
+            Event::TextInput { caret, .. } => {
+                card.events
+                    .semantic(BrowserEvent::InputMethod(caret.map(|caret| {
+                        InputMethodState {
+                            id: DelegateRequestId(0),
+                            text: String::new(),
+                            insertion_point: None,
+                            device_rect: (
+                                caret.x as i32,
+                                caret.y as i32,
+                                caret.width as i32,
+                                caret.height as i32,
+                            ),
+                            multiline: true,
+                            allow_virtual_keyboard: true,
+                            // CEF doesn't say which fields are for passwords.
+                            secure: false,
+                        }
+                    })));
+            }
             Event::Popup { url, .. } => {
                 let url = url.and_then(|url| Url::parse(&url).ok());
                 card.events
@@ -718,6 +787,9 @@ impl Client {
                 // is one the page closed itself.
                 card.pane = None;
                 card.surface = None;
+                card.events.semantic(BrowserEvent::InputMethod(None));
+                card.events
+                    .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
                 card.events.semantic(BrowserEvent::ClosedByContent);
             }
             Event::Failed { message, .. } => {
@@ -891,6 +963,24 @@ impl Client {
             }
         }
     }
+}
+
+/// An address as a request carries it: in the message, or in a memfd
+/// attached to it when too long for one.
+fn address(url: &Url) -> Result<(String, Vec<OwnedFd>), String> {
+    let url = url.as_str();
+    if url.len() <= wire::MAX_URL {
+        return Ok((url.to_owned(), Vec::new()));
+    }
+    if url.len() > wire::MAX_ATTACHED_URL {
+        return Err(format!(
+            "the address is longer than the {} MB the browser opens",
+            wire::MAX_ATTACHED_URL / (1024 * 1024)
+        ));
+    }
+    let fd = cagents_browser::transport::sealed_text(url)
+        .map_err(|error| format!("could not pass on a long address: {error}"))?;
+    Ok((String::new(), vec![fd]))
 }
 
 fn size(viewport: PhysicalViewport) -> wire::Size {

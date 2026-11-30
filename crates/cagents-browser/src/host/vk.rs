@@ -31,6 +31,8 @@ pub struct Target {
     /// The exported DMA-BUF, which every plane shares.
     pub fd: OwnedFd,
     pub planes: Vec<Plane>,
+    pub width: u32,
+    pub height: u32,
     /// Whether a copy has written it, after which its layout is GENERAL.
     written: bool,
 }
@@ -42,6 +44,13 @@ pub struct Source<'a> {
     pub modifier: u64,
     pub width: u32,
     pub height: u32,
+}
+
+/// One of the host's images copied over a frame, as a popup widget is over
+/// the view it opened from, at `at` in the target.
+pub struct Overlay<'a> {
+    pub image: &'a Target,
+    pub at: Rect,
 }
 
 struct Imported {
@@ -296,6 +305,8 @@ impl Blitter {
                 modifier,
                 fd,
                 planes,
+                width,
+                height,
                 written: false,
             };
             let destroy = || {
@@ -471,13 +482,15 @@ impl Blitter {
         self.stalled
     }
 
-    /// Copies `regions` of a CEF frame into `target` and waits for the copy,
-    /// so CEF may reuse its buffer when the paint callback returns.
+    /// Copies `regions` of a CEF frame into `target`, then `overlay` over it,
+    /// and waits for the copy, so CEF may reuse its buffer when the paint
+    /// callback returns.
     pub fn copy(
         &mut self,
         source: &Source<'_>,
         target: &mut Target,
         regions: &[Rect],
+        overlay: Option<Overlay<'_>>,
     ) -> Result<(), String> {
         if self.stalled {
             return Err("the GPU stopped copying frames".into());
@@ -507,6 +520,7 @@ impl Blitter {
                 image,
                 target,
                 regions,
+                overlay.as_ref(),
             )?;
             let commands = [self.command];
             self.device
@@ -606,6 +620,7 @@ unsafe fn record(
     source: vk::Image,
     target: &Target,
     regions: &[Rect],
+    overlay: Option<&Overlay<'_>>,
 ) -> Result<(), String> {
     let range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -617,7 +632,7 @@ unsafe fn record(
     let foreign = vk::QUEUE_FAMILY_FOREIGN_EXT;
     // Ownership of both images comes from, and returns to, the foreign queue
     // family: Chromium's GPU process and the compositor.
-    let acquire = [
+    let mut acquire = vec![
         vk::ImageMemoryBarrier::default()
             .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
             .old_layout(vk::ImageLayout::GENERAL)
@@ -674,7 +689,7 @@ unsafe fn record(
             }
         })
         .collect();
-    let release = [
+    let mut release = vec![
         vk::ImageMemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::TRANSFER_READ)
             .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
@@ -692,6 +707,60 @@ unsafe fn record(
             .image(target.image)
             .subresource_range(range),
     ];
+    // An overlay was written by an earlier copy, which left it, like the
+    // frames, with the foreign queue family.
+    let overlay_copy = overlay.and_then(|overlay| {
+        let extent = |at: u32, size: u32, available: u32| size.min(available.saturating_sub(at));
+        let width = extent(overlay.at.x, overlay.at.width, target.width);
+        let height = extent(overlay.at.y, overlay.at.height, target.height);
+        (width > 0 && height > 0).then(|| vk::ImageCopy {
+            src_subresource: layer,
+            src_offset: vk::Offset3D::default(),
+            dst_subresource: layer,
+            dst_offset: vk::Offset3D {
+                x: overlay.at.x as i32,
+                y: overlay.at.y as i32,
+                z: 0,
+            },
+            extent: vk::Extent3D {
+                width: width.min(overlay.image.width),
+                height: height.min(overlay.image.height),
+                depth: 1,
+            },
+        })
+    });
+    if let (Some(overlay), Some(_)) = (overlay, overlay_copy) {
+        acquire.push(
+            vk::ImageMemoryBarrier::default()
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::GENERAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(foreign)
+                .dst_queue_family_index(family)
+                .image(overlay.image.image)
+                .subresource_range(range),
+        );
+        release.push(
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(family)
+                .dst_queue_family_index(foreign)
+                .image(overlay.image.image)
+                .subresource_range(range),
+        );
+    }
+    // The overlay's copy writes over what the frame's copy wrote.
+    let between = [vk::ImageMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(target.image)
+        .subresource_range(range)];
     // SAFETY: the caller owns the command buffer and waits for it.
     unsafe {
         device
@@ -721,6 +790,25 @@ unsafe fn record(
                 target.image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &copies,
+            );
+        }
+        if let (Some(overlay), Some(overlay_copy)) = (overlay, overlay_copy) {
+            device.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &between,
+            );
+            device.cmd_copy_image(
+                command,
+                overlay.image.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                target.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[overlay_copy],
             );
         }
         device.cmd_pipeline_barrier(

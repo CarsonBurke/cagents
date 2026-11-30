@@ -120,9 +120,13 @@ type ErrorMapper<Message> = dyn Fn(BrowserError) -> Message + Send + Sync + 'sta
 pub struct BrowserWidget<'a, Message> {
     handle: &'a BrowserHandle,
     ime: Option<InputMethodState>,
+    cursor: Option<mouse::Interaction>,
     scale_factor: f32,
     ui_scale: f32,
     model_focused: bool,
+    /// The pane has the keyboard but a control beside the page, such as
+    /// the address bar, takes the typing: the pane's shortcuts still work.
+    shortcuts_focused: bool,
     obscured: bool,
     virtual_offset: f32,
     on_focus: Option<Message>,
@@ -146,10 +150,12 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         Self {
             handle,
             ime: None,
+            cursor: None,
             scale_factor: 1.0,
             ui_scale: 1.0,
             virtual_offset: 0.0,
             model_focused: false,
+            shortcuts_focused: false,
             obscured: false,
             on_focus: None,
             on_shortcut: None,
@@ -192,8 +198,21 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         self
     }
 
+    /// The pointer's shape over the page, if the engine reports one.
+    pub fn cursor(mut self, cursor: Option<mouse::Interaction>) -> Self {
+        self.cursor = cursor;
+        self
+    }
+
     pub fn model_focused(mut self, focused: bool) -> Self {
         self.model_focused = focused;
+        self
+    }
+
+    /// Whether the pane's shortcuts answer even while the page doesn't
+    /// take the typing.
+    pub fn shortcuts_focused(mut self, focused: bool) -> Self {
+        self.shortcuts_focused = focused;
         self
     }
 
@@ -504,25 +523,31 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 );
                 shell.capture_event();
             }
+            // The page's `key` is what the key means with the modifiers
+            // held, such as "A" with Shift; iced's `key` leaves them out.
             Event::Keyboard(keyboard::Event::KeyPressed {
-                key,
+                modified_key: key,
                 physical_key,
                 location,
                 modifiers,
                 repeat,
                 ..
-            }) if self.model_focused => {
+            }) if self.model_focused || self.shortcuts_focused => {
                 if let Some(message) = self.on_shortcut.as_ref().and_then(|callback| {
                     let Event::Keyboard(event) = event else {
                         return None;
                     };
                     callback(event.clone())
                 }) {
-                    if !repeat {
+                    // Only a page that saw the press has a release to hold.
+                    if !repeat && self.model_focused {
                         self.handle.shortcut_pressed(*physical_key);
                     }
                     shell.publish(message);
                     shell.capture_event();
+                    return;
+                }
+                if !self.model_focused {
                     return;
                 }
                 self.send(
@@ -540,7 +565,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 shell.capture_event();
             }
             Event::Keyboard(keyboard::Event::KeyReleased {
-                key,
+                modified_key: key,
                 physical_key,
                 location,
                 modifiers,
@@ -616,7 +641,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         if tree.state.downcast_ref::<WidgetState>().cursor_inside {
-            mouse::Interaction::Pointer
+            self.cursor.unwrap_or(mouse::Interaction::Pointer)
         } else {
             mouse::Interaction::default()
         }
@@ -752,6 +777,71 @@ mod tests {
                 .pointer_capture
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_address_bar_keeps_the_typing_but_not_the_pane_shortcuts() {
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        // Ctrl+R is the pane's reload; anything else is typing.
+        let mut widget = BrowserWidget::<&'static str>::new(&handle)
+            .model_focused(false)
+            .shortcuts_focused(true)
+            .on_shortcut(|event| match event {
+                keyboard::Event::KeyPressed { modifiers, .. } if modifiers.control() => {
+                    Some("reload")
+                }
+                _ => None,
+            });
+        let mut tree = Tree::new(&widget as &dyn Widget<&'static str, Theme, Renderer>);
+        let node = layout::Node::new(Size::new(200.0, 200.0));
+        let press = |character: &str, modifiers| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(character.into()),
+                modified_key: keyboard::Key::Character(character.into()),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyR),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+        let mut messages = Vec::new();
+        for event in [
+            press("r", keyboard::Modifiers::CTRL),
+            press("r", keyboard::Modifiers::empty()),
+        ] {
+            widget.update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0)),
+            );
+        }
+        assert_eq!(messages, ["reload"]);
+        while let Some(command) = handle.mailbox.try_recv() {
+            assert!(
+                !matches!(
+                    command,
+                    super::super::handle::Command::Input(_)
+                        | super::super::handle::Command::Keys(_)
+                ),
+                "the page got a key"
+            );
+        }
     }
 
     #[test]

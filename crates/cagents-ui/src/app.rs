@@ -5922,9 +5922,8 @@ struct BrowserRuntime {
     address: BrowserAddress,
     address_focused: bool,
     address_error: bool,
-    /// The engine shows pages but doesn't take clicks, scrolling or typing
-    /// yet, as CEF panes don't (#5557).
-    input_unavailable: bool,
+    /// The pointer's shape over the page, from engines that report it.
+    cursor: Option<cosmic::iced::mouse::Interaction>,
     progress_phase: f32,
     load_state: Option<String>,
     /// A page the browser loaded and couldn't show, such as a PDF, which the
@@ -12852,6 +12851,11 @@ impl Cagents {
                     browser.ime = ime;
                 }
             }
+            BrowserEvent::CursorChanged(cursor) => {
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
+                    browser.cursor = Some(cursor);
+                }
+            }
             BrowserEvent::Delegate(delegate) => match delegate {
                 DelegateRequest::ClipboardRead { id: request } => {
                     tasks.push(
@@ -12965,11 +12969,7 @@ impl Cagents {
             BrowserEvent::Unrenderable(document) => {
                 tasks.push(self.browser_document_found(id, document));
             }
-            BrowserEvent::Ready { backend } => {
-                if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
-                    browser.input_unavailable =
-                        backend.selected == crate::browser::BrowserBackend::CefHost;
-                }
+            BrowserEvent::Ready { .. } => {
                 if self.finish_initial_hydration(id, Ok(())) {
                     let delay = Duration::from_millis(self.settings.hibernation_delay_ms);
                     tasks.push(self.request_lifecycle_sweep(delay));
@@ -13185,15 +13185,6 @@ impl Cagents {
             if browser_runtime.is_some_and(|browser| browser.address_error) {
                 rows.push(
                     crate::design::caption("Invalid URL — edit the address and try again.").into(),
-                );
-            }
-            if browser_runtime.is_some_and(|browser| browser.input_unavailable) {
-                rows.push(
-                    widget::container(crate::design::caption(
-                        "This browser can't be clicked, scrolled or typed in yet. Use the address bar and the buttons beside it.",
-                    ))
-                    .padding([space::XS, space::S])
-                    .into(),
                 );
             }
             {
@@ -13442,7 +13433,10 @@ impl Cagents {
                 // page's native surface must not draw over the document.
                 .obscured(self.pane_content_inputs_blocked(id) || browser.document.is_some())
                 .on_shortcut(move |event| browser_shortcut(id, &event))
-                .model_focused(card_focused)
+                // Typing in the address bar is not typing in the page, but
+                // the pane's shortcuts, such as reload, still answer there.
+                .model_focused(card_focused && !browser.address_focused)
+                .shortcuts_focused(card_focused)
                 .on_focus(Message::PaneWidgetFocused(id))
                 .scale_factor(effective_surface_scale(
                     self.window_scale_factor,
@@ -13451,6 +13445,7 @@ impl Cagents {
                 .ui_scale(self.settings.ui_scale)
                 .virtual_offset(self.workspace.camera().offset())
                 .input_method(browser.ime.clone())
+                .cursor(browser.cursor)
                 .on_error(move |error| Message::BrowserError {
                     card: id,
                     message: error.to_string(),
@@ -20645,12 +20640,26 @@ impl Cagents {
                     _ => return Task::none(),
                 };
                 match url {
-                    Ok(url) => browser_command(
-                        &self.cards,
-                        card,
-                        |handle| handle.navigate(url),
-                        &mut self.status,
-                    ),
+                    Ok(url) => {
+                        let navigate = browser_command(
+                            &self.cards,
+                            card,
+                            |handle| handle.navigate(url),
+                            &mut self.status,
+                        );
+                        // The page takes the keyboard once its address is
+                        // opened, as in other browsers, so Space or Page
+                        // Down scrolls it rather than editing the address.
+                        if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
+                            browser.address_focused = false;
+                        }
+                        Task::batch([
+                            navigate,
+                            iced::runtime::task::effect(iced::runtime::Action::widget(
+                                iced::advanced::widget::operation::focusable::unfocus(),
+                            )),
+                        ])
+                    }
                     Err(_) => {
                         self.status = Some(TransientNotice::error("invalid browser location"));
                         Task::none()
@@ -21753,7 +21762,7 @@ fn spawn_browser(
             progress_phase: 0.0,
             address_focused: false,
             address_error: false,
-            input_unavailable: false,
+            cursor: None,
             handle,
             ime: None,
             lifecycle: if visible {

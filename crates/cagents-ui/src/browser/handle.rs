@@ -355,6 +355,7 @@ enum EventKind {
     Load,
     Focus,
     InputMethod,
+    Cursor,
     Error,
     ClipboardMutation,
     Ready,
@@ -371,6 +372,7 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
         BrowserEvent::LoadStateChanged(_) => Some(EventKind::Load),
         BrowserEvent::FocusChanged(_) => Some(EventKind::Focus),
         BrowserEvent::InputMethod(_) => Some(EventKind::InputMethod),
+        BrowserEvent::CursorChanged(_) => Some(EventKind::Cursor),
         BrowserEvent::Error(_) => Some(EventKind::Error),
         BrowserEvent::Delegate(
             DelegateRequest::ClipboardClear | DelegateRequest::ClipboardWrite { .. },

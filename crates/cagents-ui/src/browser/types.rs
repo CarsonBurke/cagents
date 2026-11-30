@@ -323,6 +323,8 @@ pub enum BrowserEvent {
     LoadStateChanged(String),
     FocusChanged(bool),
     InputMethod(Option<InputMethodState>),
+    /// The pointer's shape over the page changed.
+    CursorChanged(cosmic::iced::mouse::Interaction),
     Delegate(DelegateRequest),
     LifecycleChanged(BrowserLifecycle),
     ClosedByContent,
