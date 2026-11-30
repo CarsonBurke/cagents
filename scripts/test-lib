@@ -5,7 +5,8 @@ Cargo starts the harness through this script, as its runner, wherever the gate
 runs the tests: on the build host, in the slot that built them, or here after a
 local build. There it lists the harness, resolves the selection to exact names
 and replaces itself with the harness, so tests find the checkout that Cargo's
-CARGO_MANIFEST_DIR names.
+CARGO_MANIFEST_DIR names. The lane's check follows the tests, in the same
+build host slot when there is one.
 """
 
 import argparse
@@ -55,6 +56,8 @@ RUNNER = "--cargo-runner"
 # a runner configured for the exact target to this `cfg(all())` one; libtest
 # would then refuse this option rather than run the names as loose filters.
 SELECTION = "--test-lib-selection"
+# Set, by scripts/cargo-offload, in a command `cargo-gate exec --hold` runs.
+HELD = "CAGENTS_BUILD_OFFLOAD_HELD"
 
 
 def refuse(message):
@@ -107,6 +110,27 @@ def outside_admission():
         ancestor = next(int(line.split()[1]) for line in status.splitlines() if line.startswith("PPid:"))
 
 
+def hold_for_both():
+    """Replaces this process with itself under one held build slot when the
+    gate builds on a build host, so the tests' build and run and the check
+    after them wait for a slot there once, and the check finds the slot the
+    tests built in. Building here, the hold would keep the build's memory
+    shares through the tests, which run without them."""
+    if os.environ.get(HELD):
+        return
+    try:
+        where = subprocess.run([str(ROOT / "scripts/cargo-offload"), "--host"],
+                               stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    except OSError:
+        return
+    if where.returncode:
+        return
+    sys.stdout.flush()
+    gate = str(ROOT / "scripts/cargo-gate")
+    os.execv(gate, [gate, "exec", "--hold", sys.executable, "-I", "-B", str(ROOT / "scripts/test-lib"),
+                     *sys.argv[1:]])
+
+
 def identity(path):
     info = path.stat()
     if not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK):
@@ -157,6 +181,7 @@ def main():
     selection(parser, args)
     os.chdir(ROOT)
     outside_admission()
+    hold_for_both()
     package, _manifest, features = LANES[args.lane]
     # Cargo resolves the runner's relative path from its working directory,
     # this checkout's root here and its copy's root on the build host, and

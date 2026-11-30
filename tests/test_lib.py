@@ -612,6 +612,46 @@ class TestLib(unittest.TestCase):
         self.assertEqual(self.invoke("cli", "module::one").returncode, 1)
         self.assertEqual(len(self.checks()), 1)
 
+    def test_on_a_build_host_the_tests_and_their_check_share_one_held_slot(self):
+        # A stand-in for the offload: a build host, a hold that runs its
+        # command with the marker, and builds run here with fixture Cargo.
+        offload = self.root / "scripts/cargo-offload"
+        offload.write_text(
+            "#!/usr/bin/python3\nimport json, os, subprocess, sys\nfrom pathlib import Path\n"
+            "root = Path(os.environ['TEST_ROOT'])\n"
+            "arguments = sys.argv[1:]\n"
+            "if arguments[:1] == ['--host']:\n"
+            "    print('fixture-host')\n"
+            "    sys.exit(0)\n"
+            "with open(root / 'offloaded.jsonl', 'a') as log:\n"
+            "    log.write(json.dumps([arguments[0], os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD')]) + '\\n')\n"
+            "if arguments[0] == '--hold':\n"
+            "    environment = dict(os.environ, CAGENTS_BUILD_OFFLOAD_HELD='fixture-hold')\n"
+            "    sys.exit(subprocess.run(arguments[1:], env=environment).returncode)\n"
+            "os.execvp('cargo', ['cargo', *arguments])\n")
+        offload.chmod(0o755)
+        lane = self.root / "scripts/cargo-lane"
+        lane.write_text(
+            "#!/usr/bin/python3\nimport json, os, sys\nfrom pathlib import Path\n"
+            "root = Path(os.environ['TEST_ROOT'])\n"
+            "with open(root / 'checked.jsonl', 'a') as log:\n"
+            "    log.write(json.dumps([os.environ.get('CAGENTS_BUILD_OFFLOAD_HELD'), *sys.argv[1:2]]) + '\\n')\n"
+            "sys.exit(json.loads((root / 'control.json').read_text()).get('check_exit', 0))\n")
+        env = dict(self.env)
+        del env["CAGENTS_BUILD_REMOTE"]
+        result = self.invoke("cli", "module::one", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        offloaded = [json.loads(line) for line in (self.root / "offloaded.jsonl").read_text().splitlines()]
+        self.assertEqual(offloaded, [["--hold", None], ["test", "fixture-hold"]])
+        self.assertEqual(self.checks(), [["fixture-hold", "clippy"]])
+        self.assertEqual({tuple(event["arguments"]) for event in self.events("test")},
+                         {("--exact", "module::one")})
+        # The hold ends with the command, whose status is the task's.
+        (self.root / "offloaded.jsonl").unlink()
+        self.configure(test_exit=43)
+        self.assertEqual(self.invoke("cli", "module::one", env=env).returncode, 43)
+        self.assertEqual(len((self.root / "offloaded.jsonl").read_text().splitlines()), 2)
+
     def test_compile_diagnostics_and_failure_status_are_preserved(self):
         self.configure(diagnostics=True, build_exit=41)
         result = self.invoke("cli", "module::one")

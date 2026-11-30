@@ -2503,6 +2503,59 @@ class RemoteRun(unittest.TestCase):
                     agent.stdin.close()
                     self.assertFalse(crate.exists())
 
+    def test_what_cargo_says_of_the_workspace_is_kept_until_a_manifest_changes(self):
+        with FixtureDirectory() as scope:
+            slot = Path(scope.name, "slot-0")
+            target = slot / "src/target"
+            (slot / "src/crate").mkdir(parents=True)
+            manifest = slot / "src/Cargo.toml"
+            manifest.write_text("[workspace]\n")
+            described = slot / "described"
+            package = {"id": "probe", "manifest_path": str(slot / "src/Cargo.toml")}
+            metadata = {"target_directory": str(target), "build_directory": str(target),
+                        "workspace_members": ["probe"], "packages": [package]}
+            cargo = slot / "cargo"
+            cargo.write_text(f"#!/bin/sh\ntest \"$1\" = metadata\necho >>'{described}'\n"
+                             f"printf '%s\\n' '{json.dumps(metadata)}'\n")
+            cargo.chmod(0o755)
+            host = ("import json, os\n"
+                    f"assert os.environ['CAGENTS_BUILD_OFFLOAD_BUILD_DIR'] == {str(target)!r}\n"
+                    "assert json.loads(os.environ['CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS']) == "
+                    f"[{os.path.realpath(slot / 'src')!r}]\n")
+
+            def run(manifests, environment=None):
+                agent = self.agent(scope, "run", str(slot), ".", str(cargo), "check",
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                request = {"environment": environment or {}, "tools": {"build-host": host},
+                           "metadata": [[], []], "manifests": manifests, "report_directories": True}
+                agent.stdin.write(json.dumps(request).encode() + b"\n")
+                agent.stdin.flush()
+                # The request channel stays open while it runs, as a build's does.
+                self.assertEqual(agent.wait(timeout=HANG_GUARD), 0, agent.stderr.read().decode())
+                agent.stdin.close()
+                stdout, _ = agent.communicate(timeout=HANG_GUARD)
+                self.assertEqual(json.loads(stdout.decode().removeprefix(offload.DIRECTORIES_MARKER)),
+                                 {"target": str(target), "build": str(target)})
+                return len(described.read_text().splitlines())
+
+            self.assertEqual(run(["Cargo.toml"]), 1)
+            self.assertEqual(run(["Cargo.toml"]), 1)
+            # Rewritten, even as it was.
+            manifest.write_text("[workspace]\n")
+            self.assertEqual(run(["Cargo.toml"]), 2)
+            # A member it did not have, as a workspace's pattern finds one.
+            (slot / "src/crate/Cargo.toml").write_text("[package]\n")
+            self.assertEqual(run(["Cargo.toml", "crate/Cargo.toml"]), 3)
+            self.assertEqual(run(["Cargo.toml", "crate/Cargo.toml"]), 3)
+            # Settings that move Cargo's directories, and their files.
+            self.assertEqual(run(["Cargo.toml", "crate/Cargo.toml"], {"CARGO_TARGET_DIR": str(target)}), 4)
+            (slot / ".cargo").mkdir()
+            (slot / ".cargo/config.toml").write_text("[build]\n")
+            self.assertEqual(run(["Cargo.toml", "crate/Cargo.toml"]), 5)
+            # Without the caller's names, Cargo is asked each time.
+            self.assertEqual(run(None), 6)
+            self.assertEqual(run(None), 7)
+
     def test_a_run_channel_closed_while_waiting_cannot_start_cargo(self):
         with FixtureDirectory() as scope:
             slot = Path(scope.name, "slot-0")
@@ -2865,6 +2918,82 @@ class RemoteRun(unittest.TestCase):
                 waits.next(1.5)
             line.close()
             self.assertEqual(json.loads(waits.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+
+    def recorded_holds(self, base, moved, stayed, count=20):
+        """A record of leases held for `moved` seconds in another checkout's
+        slot and `stayed` in their own, `count` of each."""
+        with open(Path(base, "holds.log"), "w") as record:
+            for held, own in [(moved, False), (stayed, True)] * count:
+                record.write(json.dumps({"time": 0, "slot": 0, "key": "k", "own": own,
+                                         "held": held}) + "\n")
+
+    def test_a_checkout_waits_for_its_own_busy_slot_while_that_is_worth_it(self):
+        with self.slots() as base:
+            # Moving costs some four minutes; its own slot's command, a
+            # moment old, is expected to end well before.
+            self.recorded_holds(base, moved=300, stayed=40)
+            lock = self.hold(base, 0, {"build": "", "key": "key", "own": True})
+            self.slot_leased(base, 1, "checkout-1", 600)
+            lease, lines = self.lease(base)
+            self.assertEqual(lines.next(HANG_GUARD), "wait own")
+            with self.assertRaises(TimeoutError):
+                lines.next(1.5)
+            # Out of the queue meanwhile: another checkout's build goes on.
+            queue = open(Path(base, "queue"), "a")
+            self.addCleanup(queue.close)
+            fcntl.flock(queue, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            queue.close()
+            lock.close()
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 0)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            records = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+            self.assertTrue(records[-1]["own"])
+            self.assertGreater(records[-1]["waited"], 1)
+            # Its release records how long it held the slot, in its own.
+            held = json.loads(Path(base, "holds.log").read_text().splitlines()[-1])
+            self.assertEqual((held["slot"], held["key"], held["own"]), (0, "key", True))
+            self.assertGreaterEqual(held["held"], 0)
+
+    def test_a_checkout_does_not_wait_for_its_own_slot_when_that_is_not_worth_it(self):
+        cases = {
+            # Nothing recorded yet.
+            "unmeasured": None,
+            # Moving costs nothing.
+            "no gain": (40, 40),
+            # Its own slot's command has gone on longer than any recorded.
+            "overdue": (300, 40),
+        }
+        for case, holds in cases.items():
+            with self.subTest(case=case), self.slots() as base:
+                if holds:
+                    self.recorded_holds(base, *holds)
+                self.hold(base, 0)
+                if case == "overdue":
+                    old = time.time() - 3600
+                    os.utime(Path(base, "slot-0", "owner"), (old, old))
+                self.slot_leased(base, 1, "checkout-1", 600)
+                self.assertEqual(self.leased_slot(base, 2), 1)
+                records = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+                self.assertEqual((records[-1]["own"], records[-1]["waited"]), (False, 0))
+
+    def test_the_wait_for_a_checkouts_own_slot_ends_when_it_is_no_longer_worth_it(self):
+        with self.slots() as base:
+            # Moving costs two seconds, and its own slot's command is
+            # expected to end in one; then it has gone on longer than any.
+            self.recorded_holds(base, moved=42, stayed=40)
+            self.hold(base, 0, {"build": "", "key": "key", "own": True})
+            old = time.time() - 39
+            os.utime(Path(base, "slot-0", "owner"), (old, old))
+            self.slot_leased(base, 1, "checkout-1", 600)
+            lease, lines = self.lease(base)
+            self.assertEqual(lines.next(HANG_GUARD), "wait own")
+            self.assertEqual(json.loads(lines.next(HANG_GUARD).removeprefix("slot "))["index"], 1)
+            lease.stdin.close()
+            self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
+            records = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+            self.assertFalse(records[-1]["own"])
+            self.assertGreaterEqual(records[-1]["waited"], 0.5)
 
     def test_the_same_build_from_another_checkout_is_not_waited_for(self):
         with self.slots() as base:
